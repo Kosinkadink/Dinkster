@@ -48,11 +48,22 @@ from tests.fixtures.environments.build import KEYS, build, wheel
 def test_home_removal_guards_and_preserves_user_files(
     cleanup_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
+    import os
     import shutil
     import sqlite3
 
     from dinkster_supervisor import environment_removal
     from dinkster_supervisor.environment_stores import registry_path, volume
+
+    def directory_link(link: Path, target: Path) -> None:
+        if os.name == "nt":
+            subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                capture_output=True,
+                check=True,
+            )
+        else:
+            link.symlink_to(target, target_is_directory=True)
 
     root = cleanup_project
     store = tmp_path.parent / (tmp_path.name + "-store")
@@ -102,9 +113,7 @@ def test_home_removal_guards_and_preserves_user_files(
         (store / "shared-wheel").write_bytes(b"shared software")
         if case == "shared-reference":
             shutil.rmtree(peer / "builds/3/python")
-            (peer / "builds/3/python").symlink_to(
-                root / "builds/3/python", target_is_directory=True
-            )
+            directory_link(peer / "builds/3/python", root / "builds/3/python")
         if case == "shared-source":
             write_document(
                 peer / "builds/3/development-sources.json",
@@ -141,9 +150,7 @@ def test_home_removal_guards_and_preserves_user_files(
                         {"version": 1, "locations": [{"path": str(root / "builds/3/models")}]},
                     )
                 else:
-                    (peer / "builds/3/shared-python").symlink_to(
-                        root / "builds/3/python", target_is_directory=True
-                    )
+                    directory_link(peer / "builds/3/shared-python", root / "builds/3/python")
             observed(stage, completed, total)
 
         monkeypatch.setattr(environment_removal, "preparation_progress", add_reference)
@@ -165,7 +172,7 @@ def test_home_removal_guards_and_preserves_user_files(
         )
     elif case == "linked":
         (root / "builds/3").rename(root / "saved-build")
-        (root / "builds/3").symlink_to(root / "saved-build", target_is_directory=True)
+        directory_link(root / "builds/3", root / "saved-build")
     elif case == "record":
         value = json.loads((root / "builds/3/build.json").read_text())
         value["files"]["../outside"] = "sha256:" + "0" * 64
@@ -234,6 +241,8 @@ def test_home_removal_guards_and_preserves_user_files(
                 assert result["error"]["code"] == (
                     "user-location-inside-software"
                     if case == "late-model"
+                    else "peer-reference-unreadable"
+                    if os.name == "nt"
                     else "removal-needs-repair"
                 )
                 assert {p: p.read_bytes() for p in before} == before
