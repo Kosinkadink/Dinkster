@@ -33,15 +33,23 @@ from tests.fixtures.environments.build import KEYS, build, wheel
         "linked",
         "record",
         "shared",
+        "shared-reference",
+        "shared-source",
+        "late-model",
+        "late-peer",
+        "wal",
+        "wal-preferences",
         "unknown",
         "cancel",
         "interrupted",
+        "recovery-user",
     ],
 )
 def test_home_removal_guards_and_preserves_user_files(
     cleanup_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     import shutil
+    import sqlite3
 
     from dinkster_supervisor import environment_removal
     from dinkster_supervisor.environment_stores import registry_path, volume
@@ -63,7 +71,24 @@ def test_home_removal_guards_and_preserves_user_files(
     release = threading.Event()
     peer = tmp_path.parent / (tmp_path.name + "-peer")
     original_delete = environment_removal.shutil.rmtree
-    if case == "shared":
+    database: sqlite3.Connection | None = None
+    if case in {"wal", "wal-preferences"}:
+        (root / "library").mkdir()
+        database = sqlite3.connect(root / "library/records.sqlite")
+        database.execute("PRAGMA journal_mode=WAL")
+        database.execute("CREATE TABLE settings_records (document TEXT NOT NULL)")
+        database.commit()
+        if case == "wal":
+            database.close()
+            database = None
+        else:
+            database.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            database.execute(
+                "INSERT INTO settings_records VALUES (?)",
+                (json.dumps({"path": str(root / "builds/3/models")}),),
+            )
+            database.commit()
+    if case in {"shared", "shared-reference", "shared-source", "late-peer"}:
         shutil.copytree(root, peer)
         write_document(
             peer / "environment.json",
@@ -74,6 +99,16 @@ def test_home_removal_guards_and_preserves_user_files(
             {"format": "dinkster.store/1", "projects": [str(root), str(peer)]},
         )
         (store / "shared-wheel").write_bytes(b"shared software")
+        if case == "shared-reference":
+            shutil.rmtree(peer / "builds/3/python")
+            (peer / "builds/3/python").symlink_to(
+                root / "builds/3/python", target_is_directory=True
+            )
+        if case == "shared-source":
+            write_document(
+                peer / "builds/3/development-sources.json",
+                {"sources": [{"path": str(root / "builds/3/python"), "live": True}]},
+            )
     elif case == "unknown":
         monkeypatch.setattr(environment_removal, "_tree_size", lambda _: None)
     elif case == "cancel":
@@ -86,7 +121,7 @@ def test_home_removal_guards_and_preserves_user_files(
             observed(stage, completed, total)
 
         monkeypatch.setattr(environment_removal, "preparation_progress", pause)
-    elif case == "interrupted":
+    elif case in {"interrupted", "recovery-user"}:
 
         def fail_delete(path: Path, *args: Any, **kwargs: Any) -> None:
             if ".removal" in path.parts:
@@ -94,6 +129,23 @@ def test_home_removal_guards_and_preserves_user_files(
             original_delete(path, *args, **kwargs)
 
         monkeypatch.setattr(environment_removal.shutil, "rmtree", fail_delete)
+    if case in {"late-model", "late-peer"}:
+        observed = environment_removal.preparation_progress
+
+        def add_reference(stage: str, completed: int = 0, total: int = 0) -> None:
+            if stage == "preparing-removal" and completed == total:
+                if case == "late-model":
+                    write_document(
+                        root / "account/model-settings.json",
+                        {"version": 1, "locations": [{"path": str(root / "builds/3/models")}]},
+                    )
+                else:
+                    (peer / "builds/3/shared-python").symlink_to(
+                        root / "builds/3/python", target_is_directory=True
+                    )
+            observed(stage, completed, total)
+
+        monkeypatch.setattr(environment_removal, "preparation_progress", add_reference)
     if case == "model":
         write_document(
             root / "account/model-settings.json",
@@ -118,6 +170,7 @@ def test_home_removal_guards_and_preserves_user_files(
         value["files"]["../outside"] = "sha256:" + "0" * 64
         write_document(root / "builds/3/build.json", value)
     before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    listing = set(root.rglob("*"))
 
     async def scenario() -> None:
         home = Home(default_root=root)
@@ -128,20 +181,30 @@ def test_home_removal_guards_and_preserves_user_files(
             assert response.status == 200, await response.text()
             plan = (await response.json())["plan"]
             assert {p: p.read_bytes() for p in before} == before
-            if case == "shared":
+            assert set(root.rglob("*")) == listing
+            if case in {"shared", "shared-reference", "shared-source", "late-peer"}:
                 assert plan["retainedSharedSoftware"][0]["installations"] == [
                     {"root": str(peer), "name": "Other installation"}
                 ]
+            if case in {"shared-reference", "shared-source"}:
+                assert {
+                    "path": str(root / "builds/3"),
+                    "reason": "installation-reference",
+                    "installations": [{"root": str(peer), "name": "Other installation"}],
+                } in plan["retainedSharedSoftware"]
+                assert str(root / "builds/3") not in {
+                    row["path"] for row in plan["deletedManagedSoftware"]
+                }
             if case == "unknown":
                 assert plan["sizeBytes"] is None
             response = await client.post(
                 "/supervisor/installations/remove", json={"planId": plan["id"]}
             )
-            if case in {"model", "mount", "linked", "record"}:
+            if case in {"model", "mount", "linked", "record", "wal-preferences"}:
                 assert response.status == 409, await response.text()
                 expected = (
                     "user-location-inside-software"
-                    if case in {"model", "mount"}
+                    if case in {"model", "mount", "wal-preferences"}
                     else "linked-path"
                     if case == "linked"
                     else "invalid-record"
@@ -157,21 +220,42 @@ def test_home_removal_guards_and_preserves_user_files(
             if case == "cancel":
                 try:
                     assert await asyncio.to_thread(boundary.wait, 20)
+                    with pytest.raises(ValueError, match="being removed"):
+                        await home.open(root, "main")
                     cancelled = await client.delete(f"/supervisor/installations/jobs/{job['id']}")
                     assert cancelled.status == 202
                 finally:
                     release.set()
             await asyncio.wait_for(home.setup._task, timeout=60)
             result = await (await client.get(f"/supervisor/installations/jobs/{job['id']}")).json()
+            if case in {"late-model", "late-peer"}:
+                assert result["state"] == "failed", result
+                assert result["error"]["code"] == (
+                    "user-location-inside-software"
+                    if case == "late-model"
+                    else "removal-needs-repair"
+                )
+                assert {p: p.read_bytes() for p in before} == before
+                assert str(root) in json.loads((store / "projects.json").read_text())["projects"]
+                assert json.loads((root / "removal.json").read_text())["stage"] == "rolled-back"
+                return
             if case == "cancel":
                 assert result["state"] == "cancelled", result
                 assert {p: p.read_bytes() for p in before} == before
                 assert str(root) in json.loads((store / "projects.json").read_text())["projects"]
                 return
-            if case == "interrupted":
+            if case in {"interrupted", "recovery-user"}:
                 assert result["state"] == "failed", result
                 assert str(root) in json.loads((store / "projects.json").read_text())["projects"]
                 assert json.loads((root / "removal.json").read_text())["stage"] == "deleting"
+                if case == "recovery-user":
+                    configured = root / ".removal/builds-3/models"
+                    configured.mkdir()
+                    (configured / "sentinel").write_bytes(b"user model")
+                    write_document(
+                        root / "account/model-settings.json",
+                        {"version": 1, "locations": [{"path": str(configured)}]},
+                    )
                 monkeypatch.setattr(environment_removal.shutil, "rmtree", original_delete)
                 retry = (
                     await (
@@ -180,6 +264,15 @@ def test_home_removal_guards_and_preserves_user_files(
                         )
                     ).json()
                 )["plan"]
+                if case == "recovery-user":
+                    assert retry["refusal"]["code"] == "user-location-inside-software"
+                    assert (
+                        root / ".removal/builds-3/models/sentinel"
+                    ).read_bytes() == b"user model"
+                    assert (
+                        str(root) in json.loads((store / "projects.json").read_text())["projects"]
+                    )
+                    return
                 assert retry["refusal"] is None, retry
                 response = await client.post(
                     "/supervisor/installations/remove", json={"planId": retry["id"]}
@@ -189,16 +282,20 @@ def test_home_removal_guards_and_preserves_user_files(
                 await home.setup._task
                 result = await home.setup.get((await response.json())["id"])
             assert result["state"] == "completed", result
-            assert not (root / "builds/3").exists()
+            assert (root / "builds/3").exists() == (case in {"shared-reference", "shared-source"})
             assert protected.read_text() == "workflows"
             assert str(root) not in json.loads((store / "projects.json").read_text())["projects"]
             assert root.exists()
             assert cast("dict[str, object]", result["result"])["retainedUserFiles"]
-            if case == "shared":
+            if case in {"shared", "shared-reference", "shared-source"}:
                 assert (store / "shared-wheel").read_bytes() == b"shared software"
                 assert (peer / "builds/3/python/module.py").read_bytes() == b"ANSWER = 42\n"
 
-    run_scenario(scenario())
+    try:
+        run_scenario(scenario())
+    finally:
+        if database is not None:
+            database.close()
 
 
 @pytest.mark.parametrize("stop_refused", [False, True])

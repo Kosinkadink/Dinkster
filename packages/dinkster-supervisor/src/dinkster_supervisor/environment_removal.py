@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import sqlite3
+import tempfile
 import tomllib
 from contextlib import ExitStack, closing
 from pathlib import Path
@@ -90,7 +91,7 @@ def _paths(value: object, base: Path) -> list[Path]:
     return result
 
 
-def _user_paths(root: Path) -> list[Path]:
+def _user_paths(root: Path, *, include_sources: bool = True) -> list[Path]:
     library = Path(library_root(root))
     result = [
         library.resolve(),
@@ -118,16 +119,57 @@ def _user_paths(root: Path) -> list[Path]:
     ):
         if path.exists():
             _unlinked(path)
-            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-                for (document,) in db.execute(query):
+            # Query a private copy including committed WAL frames. Opening even mode=ro
+            # on the original can create WAL and shared-memory files beside it.
+            wal = path.with_name(path.name + "-wal")
+            _unlinked(wal)
+            snapshot = {path: path.read_bytes()}
+            if wal.exists():
+                snapshot[wal] = wal.read_bytes()
+            with tempfile.TemporaryDirectory(prefix="dinkster-removal-preview-") as temporary:
+                copied = Path(temporary) / path.name
+                for source, data in snapshot.items():
+                    (Path(temporary) / source.name).write_bytes(data)
+                if any(source.read_bytes() != data for source, data in snapshot.items()) or (
+                    wal.exists() != (wal in snapshot)
+                ):
+                    raise RemovalRefused(
+                        "plan-changed", "Folder preferences changed during preview."
+                    )
+                with closing(sqlite3.connect(copied)) as db:
+                    documents = list(db.execute(query))
+                for (document,) in documents:
                     result.extend(_paths(json.loads(document), root))
-    for path in (root / "builds").glob("*/development-sources.json"):
+    source_records = (
+        [
+            *(root / "builds").glob("*/development-sources.json"),
+            *(root / ".removal").glob("builds-*/development-sources.json"),
+        ]
+        if include_sources
+        else []
+    )
+    for path in source_records:
         _unlinked(path)
         selection = read_document(path)
         for row in cast("list[dict[str, object]]", selection.get("sources", [])):
             if row.get("live"):
                 result.extend(_paths(row, root))
     return result
+
+
+def _software_references(root: Path) -> list[Path]:
+    references: list[Path] = []
+    for base in (root / "builds", root / "scratch"):
+        if not base.exists():
+            continue
+        for directory, dirs, files in os.walk(base, followlinks=False, onerror=_walk_error):
+            for name in (*dirs, *files):
+                path = Path(directory) / name
+                if path.is_symlink() or path.is_junction():
+                    references.append(path.resolve())
+                elif name == "development-sources.json":
+                    references.extend(_paths(read_document(path), root))
+    return references
 
 
 def _tree_size(tree: Path) -> int | None:
@@ -182,7 +224,6 @@ def _removal_record(root: Path) -> dict[str, object] | None:
         value.get("format") != "dinkster.removal/1"
         or value.get("stage") not in {"preparing", "deleting", "complete", "rolled-back"}
         or not isinstance(roots, list)
-        or not roots
         or any(
             not isinstance(name, str)
             or len(Path(name).parts) != 2
@@ -273,6 +314,8 @@ def removal_facts(root: Path) -> dict[str, object]:
         if store.is_relative_to(root) or root.is_relative_to(store):
             raise RemovalRefused("invalid-record", "The store and installation must be separate.")
         peers: list[dict[str, str]] = []
+        shared: list[dict[str, object]] = []
+        referenced: dict[Path, list[dict[str, str]]] = {}
         references = store_projects(store)
         if str(root) not in references:
             raise RemovalRefused("unknown-installation", "The installation is not registered.")
@@ -293,9 +336,19 @@ def removal_facts(root: Path) -> dict[str, object]:
                 if (peer / "store").read_text(encoding="utf-8").strip() != str(peer_store):
                     raise EnvironmentError("peer store reference disagrees")
                 _generations(peer)
-                users.extend(_user_paths(peer))
+                users.extend(_user_paths(peer, include_sources=False))
+                identity = {"root": name, "name": str(settings.get("name") or peer.name)}
+                for reference in _software_references(peer):
+                    for tree in trees:
+                        if any(
+                            reference.is_relative_to(location) or location.is_relative_to(reference)
+                            for location in (tree, _parked(root, tree))
+                        ):
+                            owners = referenced.setdefault(tree, [])
+                            if identity not in owners:
+                                owners.append(identity)
                 if peer_store == store:
-                    peers.append({"root": name, "name": str(settings.get("name") or peer.name)})
+                    peers.append(identity)
             except (OSError, ValueError, sqlite3.Error) as error:
                 raise RemovalRefused("peer-reference-unreadable", str(error)) from error
         for tree in trees:
@@ -309,6 +362,20 @@ def removal_facts(root: Path) -> dict[str, object]:
                     "user-location-inside-software", f"A configured user location is inside {tree}."
                 )
             _guard_tree(_parked(root, tree) if pending and not tree.exists() else tree, root)
+            if tree in referenced:
+                shared.append(
+                    {
+                        "path": str(tree),
+                        "reason": "installation-reference",
+                        "installations": referenced[tree],
+                    }
+                )
+        if pending and shared:
+            raise RemovalRefused(
+                "removal-needs-repair",
+                "Another installation references software in removal recovery.",
+            )
+        trees = [tree for tree in trees if tree not in referenced]
         deleted = [
             {
                 "path": str(tree),
@@ -338,7 +405,8 @@ def removal_facts(root: Path) -> dict[str, object]:
             ),
         ]
         facts["retainedSharedSoftware"] = [
-            {"path": str(store), "reason": "shared-store", "installations": peers}
+            {"path": str(store), "reason": "shared-store", "installations": peers},
+            *shared,
         ]
     except (OSError, ValueError, sqlite3.Error) as error:
         facts["refusal"] = {
@@ -396,13 +464,16 @@ def remove_installation(
             _rollback(root, record)
         deleting = record is not None and record["stage"] in {"deleting", "complete"}
         try:
-            for tree in trees:
-                if tree.parent.name != "builds":
-                    continue
-                for engine in engine_assignments(root, int(tree.name)):
+            numbers = {
+                int(tree.name)
+                for tree in [*(root / "builds").iterdir(), *trees]
+                if tree.parent.name == "builds"
+            }
+            for number in sorted(numbers):
+                for engine in engine_assignments(root, number):
                     preparation_progress("stopping-engines")
-                    stop_engine(root, cast("str", engine["name"]), generation=int(tree.name))
-                if any(row["running"] for row in engine_assignments(root, int(tree.name))):
+                    stop_engine(root, cast("str", engine["name"]), generation=number)
+                if any(row["running"] for row in engine_assignments(root, number)):
                     raise EnvironmentError("An engine is still running")
         except (OSError, ValueError) as error:
             raise RemovalRefused("stop-refused", str(error)) from error
@@ -430,6 +501,13 @@ def remove_installation(
         if checked["refusal"] is not None:
             reason = cast("dict[str, str]", checked["refusal"])
             raise RemovalRefused(reason["code"], reason["message"])
+        if any(
+            checked.get(key) != current.get(key)
+            for key in ("deletedManagedSoftware", "retainedSharedSoftware")
+        ):
+            raise RemovalRefused(
+                "plan-changed", "Software references changed while stopping engines."
+            )
         journal = root / "removal.json"
         quarantine = root / ".removal"
         _unlinked(quarantine)
@@ -450,6 +528,10 @@ def remove_installation(
                     durable_rename(tree, _parked(root, tree))
                     _guard_tree(_parked(root, tree), root)
                 preparation_progress("preparing-removal", len(trees), len(trees))
+                checked = removal_facts(root)
+                if checked["refusal"] is not None:
+                    reason = cast("dict[str, str]", checked["refusal"])
+                    raise RemovalRefused(reason["code"], reason["message"])
             except BaseException:
                 _rollback(root, record)
                 raise

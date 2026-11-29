@@ -757,6 +757,14 @@ class Home:
             await self._replace_locked(target)
 
     async def _replace_locked(self, target: OpenTarget) -> None:
+        job = self.setup.active_job
+        if (
+            job is not None
+            and job.get("operation") == "remove"
+            and job.get("root") == str(target.root)
+            and (self.setup.busy or job.get("state") == "completed")
+        ):
+            raise ValueError("The installation is being removed.")
         await self._cancel()
         self.target = target
         if target not in self.opened:
