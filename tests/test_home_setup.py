@@ -22,8 +22,9 @@ from tests.fixtures.environments.build import KEYS, build
 
 
 @pytest.mark.usefixtures("signed_channels")
+@pytest.mark.parametrize("refresh_error", [False, True])
 def test_home_move_checks_rechecks_cancels_and_moves_real_installation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refresh_error: bool
 ) -> None:
     from dinkster_supervisor import environment_move
     from dinkster_supervisor.environment_runtime import engine_status, stop_engine
@@ -66,6 +67,14 @@ environment_move.preparation_progress = progress
         return await launch(executable, *arguments, **kwargs)
 
     monkeypatch.setattr(home_setup.asyncio, "create_subprocess_exec", process)
+    moved = Home._moved
+
+    async def refresh(home: Home, source: Path, target: Path) -> None:
+        await moved(home, source, target)
+        if refresh_error and source != target:
+            raise OSError("Home refresh unavailable")
+
+    monkeypatch.setattr(Home, "_moved", refresh)
 
     async def scenario() -> None:
         nonlocal cancel
@@ -84,6 +93,9 @@ environment_move.preparation_progress = progress
         home = Home(default_root=root, watch_interval=0.01)
         path = "/supervisor/installations/move"
         async with TestClient(TestServer(create_home_app(home, frontend=None))) as client:
+            assert (await (await client.get("/supervisor/setup/active")).json()) == {
+                "activeJob": None
+            }
             await home.open(root, "main")
             for _ in range(600):
                 if home.link.state == "ready":
@@ -105,7 +117,9 @@ environment_move.preparation_progress = progress
                 plan = (await response.json())["plan"]
                 assert plan["refusal"]["code"] == code
                 response = await client.post(path, json={"planId": plan["id"]})
-                assert response.status == 409 and (await response.json())["refusal"]["code"] == code
+                assert response.status == 409
+                refused = await response.json()
+                assert refused["error"] == refused["refusal"]["code"] == code
             with monkeypatch.context() as patch:
                 patch.setattr(
                     environment_move.shutil, "disk_usage", lambda _: SimpleNamespace(free=0)
@@ -165,6 +179,9 @@ environment_move.preparation_progress = progress
                         and not requested
                         and progress.with_suffix(".boundary").exists()
                     ):
+                        active = await (await client.get("/supervisor/setup/active")).json()
+                        assert active["activeJob"]["id"] == job["id"]
+                        assert active["activeJob"]["root"] == str(root)
                         assert (await client.delete(job_path)).status == 202
                         requested = True
                     if job["state"] not in {"running", "cancelling"}:
@@ -184,6 +201,12 @@ environment_move.preparation_progress = progress
                     assert requested and not destination.exists()
                 else:
                     assert job["installation"]["root"] == str(destination)
+                    assert job["root"] == str(root) and read_current(root) is None
+                    if refresh_error:
+                        assert job["error"]["code"] == "move-cleanup-failed"
+                        assert job["error"]["detail"] == "Home refresh unavailable"
+                    else:
+                        assert job["error"] is None
                 cancel = False
 
     try:
@@ -192,10 +215,12 @@ environment_move.preparation_progress = progress
         stop_engine(destination if (destination / "current").exists() else root, "main")
 
 
+@pytest.mark.parametrize("cancel", [False, True])
 def test_home_development_build_records_history_and_restores_previous_snapshot(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel: bool
 ) -> None:
-    from dinkster_supervisor.environment_runtime import stop_engine
+    from dinkster_supervisor.environment_runtime import engine_status, stop_engine
+    from dinkster_supervisor.environment_state import Generation, read_current
 
     variant = {"win32": "win-cpu", "darwin": "mac-arm64"}.get(sys.platform, "linux-cpu")
     monkeypatch.setenv("DINKSTER_LIBRARY_ROOT", str(tmp_path / "library"))
@@ -205,6 +230,42 @@ def test_home_development_build_records_history_and_restores_previous_snapshot(
     editor = tmp_path / "editor"
     editor.mkdir()
     (editor / "index.html").write_text("<main>Selected source editor</main>")
+    launch = asyncio.create_subprocess_exec
+
+    async def process(executable: str, *arguments: str, **kwargs: Any):
+        if (
+            cancel
+            and arguments[:3] == ("-I", "-m", "dinkster_supervisor.environment")
+            and "develop" in arguments
+            and "--yes" in arguments
+            and "--progress" in arguments
+        ):
+            arguments = (
+                "-I",
+                "-c",
+                """
+import sys, time
+from pathlib import Path
+from dinkster_supervisor import environment
+observe = environment.preparation_progress
+def progress(stage, completed=0, total=0):
+    if stage == 'starting-engine':
+        marker = Path(sys.argv[sys.argv.index('--progress') + 1])
+        marker.with_suffix('.boundary').touch()
+        deadline = time.monotonic() + 30
+        while not marker.with_name(marker.name + '.cancel').exists():
+            if time.monotonic() > deadline:
+                raise ValueError('test did not cancel development build')
+            time.sleep(0.01)
+    observe(stage, completed, total)
+environment.preparation_progress = progress
+environment.main()
+""",
+                *arguments[3:],
+            )
+        return await launch(executable, *arguments, **kwargs)
+
+    monkeypatch.setattr(home_setup.asyncio, "create_subprocess_exec", process)
 
     async def scenario() -> None:
         assert (
@@ -246,17 +307,31 @@ def test_home_development_build_records_history_and_restores_previous_snapshot(
             response = await client.post(path, json={"planId": plan["id"]})
             assert response.status == 202, await response.text()
             job = await response.json()
+            progress = home_setup.dinkster_home() / "setup-jobs" / (job["id"] + ".json")
+            requested = False
             for _ in range(2400):
                 job = await (await client.get("/supervisor/installations/jobs/" + job["id"])).json()
+                if cancel and not requested and progress.with_suffix(".boundary").exists():
+                    response = await client.delete("/supervisor/installations/jobs/" + job["id"])
+                    assert response.status == 202
+                    requested = True
                 if job["state"] not in {"running", "cancelling"}:
                     break
                 await asyncio.sleep(0.05)
+            if cancel:
+                assert requested and job["state"] == "cancelled", job
+                assert job["installation"] is None and read_current(root) == 1
+                assert Generation.read(root / "builds/1/build.json").drift(root / "builds/1") == ()
+                assert any(row["state"] == "ready" for row in engine_status(root))
+                assert not progress.exists()
+                assert not progress.with_name(progress.name + ".cancel").exists()
+                return
             assert job["state"] == "completed", json.dumps(job)
             history = await (
                 await client.get("/supervisor/installations/history", params={"root": str(root)})
             ).json()
             entries = history["history"]
-            assert entries[-1]["development"] is True, entries[-1]
+            assert entries[-1]["buildKind"] == "development", entries[-1]
             metadata = entries[-1]["snapshot"]["metadata"]
             assert json.loads(metadata["development-sources.json"])["frontendRoot"] == str(editor)
             assert (root / "builds/1/build.json").is_file()
@@ -308,14 +383,39 @@ def test_home_source_field_refusals_and_destination_space(
             )
             assert response.status == 200, await response.text()
             plan = (await response.json())["plan"]
-            assert set(plan["refusals"]) == {"engine", "packs.0", "editor"}
-            assert all(row["code"] == "invalid-source" for row in plan["refusals"].values())
+            assert {field: row["code"] for field, row in plan["refusals"].items()} == {
+                "engine.location": "empty-source",
+                "packs.0.location": "invalid-source",
+                "editor.location": "remote-dev-server",
+            }
             response = await client.post(
                 "/supervisor/installations/development", json={"planId": plan["id"]}
             )
             assert (
                 response.status == 409 and (await response.json())["refusals"] == plan["refusals"]
             )
+            for engine, packs, editor, expected in (
+                (
+                    {"kind": "git", "location": "https://example.com/repo.git", "version": ""},
+                    [{"kind": "git", "location": "https://example.com/pack.git", "live": True}],
+                    {"kind": "dev", "location": "not an origin"},
+                    {"engine.version", "packs.0.live", "editor.location"},
+                ),
+                (None, [None], {"kind": "unknown"}, {"engine", "packs.0", "editor"}),
+            ):
+                response = await client.post(
+                    "/supervisor/installations/development/plan",
+                    json={
+                        "root": str(tmp_path),
+                        "engine": engine,
+                        "packs": packs,
+                        "editor": editor,
+                    },
+                )
+                assert response.status == 200, await response.text()
+                refusals = (await response.json())["plan"]["refusals"]
+                assert set(refusals) == expected
+                assert all(row["code"] == "invalid-source" for row in refusals.values())
             monkeypatch.setattr(
                 home_sources.shutil,
                 "disk_usage",

@@ -2,15 +2,17 @@
 
 POST installations/{move,development}/plan accepts the form and returns
 {plan,activeJob}. plan has id, operation, root, refusal; development also has
-refusals keyed by engine, packs.<index>, editor. POST the operation with
+refusals keyed by request property path, such as engine.location or packs.0.live.
+POST the operation with
 {planId} rechecks it and starts the existing installation job (bare job, 202).
 Refused starts return 409 with refusal/refusals in the same shape as the plan.
 Plans are process-local and bounded, not durable approvals.
 
 Move refusals use empty-destination, destination-exists, parent-missing,
 insufficient-space (with neededBytes), inside-installation, or other.
-Development field refusals use invalid-source; changed reviewed inputs use
-plan-changed. detail is for logs, never a sentence for the form to display.
+Development field refusals use empty-source, invalid-source, remote-dev-server,
+or other; changed reviewed inputs use plan-changed. detail is for logs, never
+a sentence for the form to display.
 
 GET installations/git-refs?address=... returns branches, tags, defaultBranch,
 refusal (not-git-address, unreachable, or timeout). GET installations/space
@@ -86,6 +88,7 @@ def development_arguments(body: dict[str, object]) -> tuple[list[str], dict[str,
     refusals: dict[str, object] = {}
 
     def source(value: object, field: str, kind: str) -> None:
+        code = "invalid-source"
         try:
             if not isinstance(value, dict):
                 raise ValueError("supply a source")
@@ -96,27 +99,38 @@ def development_arguments(body: dict[str, object]) -> tuple[list[str], dict[str,
             selected_kind = row.get("kind")
             if selected_kind == "released" and kind == "editor":
                 return
+            if selected_kind not in {"git", "folder"} and not (
+                selected_kind == "dev" and kind == "editor"
+            ):
+                raise ValueError("choose a folder or Git source")
+            parent = field
+            field = parent + ".location"
             if not isinstance(location, str) or not location.strip():
+                code = "empty-source"
                 raise ValueError("supply a source location")
             if selected_kind == "dev" and kind == "editor":
+                frontend_development_url(location, allow_remote=True)
+                code = "remote-dev-server"
                 frontend_development_url(location)
                 arguments.extend(("--frontend-dev", location))
                 return
-            if selected_kind not in {"git", "folder"}:
-                raise ValueError("choose a folder or Git source")
+            field = parent + ".live"
             if "live" in row and not isinstance(row["live"], bool):
                 raise ValueError("live must be boolean")
+            if selected_kind == "git" and row.get("live"):
+                raise ValueError("live sources require a local folder")
+            field = parent + ".location"
             if selected_kind == "git":
                 url, ref, directory = parse_git_source(location)
                 version = row.get("version", ref)
+                field = parent + ".version"
                 if version is not None and (not isinstance(version, str) or not version.strip()):
                     raise ValueError("choose a nonempty Git version")
                 options = {"subdirectory": directory}
                 if version is not None:
                     options["ref"] = version
                 location = urlunsplit(urlsplit(url)._replace(fragment=urlencode(options)))
-                if row.get("live"):
-                    raise ValueError("live sources require a local folder")
+                field = parent + ".location"
                 with fetched_git_source(location) as (folder, _origin):
                     validate(folder, kind)
             else:
@@ -136,7 +150,10 @@ def development_arguments(body: dict[str, object]) -> tuple[list[str], dict[str,
                 elif kind == "pack":
                     arguments.extend(("--live-pack", location))
         except (OSError, ValueError) as error:
-            refusals[field] = {"code": "invalid-source", "detail": str(error)}
+            refusals[field] = {
+                "code": "other" if isinstance(error, OSError) else code,
+                "detail": str(error),
+            }
 
     def validate(folder: Path, kind: str) -> None:
         if kind == "engine":

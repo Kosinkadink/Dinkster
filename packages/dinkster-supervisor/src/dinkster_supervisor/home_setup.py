@@ -417,7 +417,12 @@ class SetupJobs:
             if operation in {"move", "development"}:
                 facts = await self.plan_sources(previous, operation=operation)
                 if facts.get("refusal") or facts.get("refusals"):
-                    raise SetupRefused("plan-refused", "Review the refused fields.", plan=facts)
+                    reason = (
+                        cast("dict[str, str]", facts["refusal"])["code"]
+                        if operation == "move"
+                        else "plan-refused"
+                    )
+                    raise SetupRefused(reason, "Review the refused fields.", plan=facts)
                 if operation == "development" and facts.get("approval") != previous.get("approval"):
                     facts["refusal"] = {"code": "plan-changed"}
                     raise SetupRefused("plan-changed", "Review changed source inputs.", plan=facts)
@@ -720,17 +725,24 @@ class SetupJobs:
                 ):
                     await self._updated(root)
             except (OSError, ValueError, RuntimeError) as exc:
-                outcome = {
-                    "state": "failed",
-                    "error": {
-                        "code": f"{operation}-cleanup-failed",
-                        **(
-                            {"message": "The installation operation failed.", "detail": str(exc)}
-                            if operation in {"move", "development"}
-                            else {"message": str(exc)}
-                        ),
-                    },
+                committed = operation in {"move", "development"} and outcome["state"] == "completed"
+                outcome["error"] = {
+                    "code": f"{operation}-cleanup-failed",
+                    **(
+                        {
+                            "message": (
+                                "The installation operation completed, but Home could not refresh."
+                                if committed
+                                else "The installation operation failed."
+                            ),
+                            "detail": str(exc),
+                        }
+                        if operation in {"move", "development"}
+                        else {"message": str(exc)}
+                    ),
                 }
+                if not committed:
+                    outcome = {"state": "failed", "error": outcome["error"]}
             finally:
                 job.update(outcome)
                 self._running_plan = None
@@ -784,6 +796,14 @@ class SetupJobs:
 
 
 SETUP_KEY = web.AppKey("home_setup", SetupJobs)
+
+
+async def handle_active(request: web.Request) -> web.Response:
+    jobs = request.app[SETUP_KEY]
+    active = jobs.active_job
+    return web.json_response(
+        {"activeJob": None if active is None else await jobs.get(cast("str", active["id"]))}
+    )
 
 
 async def handle_plan(request: web.Request) -> web.Response:

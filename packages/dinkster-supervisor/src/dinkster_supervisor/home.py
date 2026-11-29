@@ -63,7 +63,7 @@ unknown requests. Origins include execution parts, not operator grants.
 ``GET /supervisor/installations/history`` takes an absolute registered ``root``
 and returns ``root``, ``current`` and the recorded ``history``, including entries
 whose build trees were collected. Unreadable history answers 503, not an empty list.
-Each history entry's ``development`` flag identifies builds from selected sources.
+History entries with ``buildKind: development`` identify builds from selected sources.
 ``GET /supervisor/installations/facts`` returns the registered root's selected
 ``current`` generation, recorded ``build`` identity with its friendly ``label``,
 observed ``engines`` and ``host`` (``kind: local`` or configured ``kind: wsl``
@@ -161,6 +161,7 @@ from .home_setup import (
     SETUP_KEY,
     SetupJobs,
     SetupRefused,
+    handle_active,
     handle_job,
     handle_plan,
     handle_sources_plan,
@@ -1394,9 +1395,14 @@ async def _handle_installation_history(request: web.Request) -> web.Response:
         entries = [
             {
                 **entry,
-                "development": "development-sources.json"
-                in cast(
-                    "dict[str, object]", cast("dict[str, object]", entry["snapshot"])["metadata"]
+                **(
+                    {"buildKind": "development"}
+                    if "development-sources.json"
+                    in cast(
+                        "dict[str, object]",
+                        cast("dict[str, object]", entry["snapshot"])["metadata"],
+                    )
+                    else {}
                 ),
             }
             for entry in entries
@@ -1774,6 +1780,7 @@ def create_home_app(
     app.router.add_get("/supervisor/installations/restore", _handle_restore_plan)
     app.router.add_post("/supervisor/installations/restore", handle_start)
     app.router.add_post("/supervisor/setup", handle_start)
+    app.router.add_get("/supervisor/setup/active", handle_active)
     app.router.add_get("/supervisor/setup/{id}", handle_job)
     app.router.add_delete("/supervisor/setup/{id}", handle_job)
     app.router.add_get("/supervisor/installations/jobs/{id}", handle_job)
