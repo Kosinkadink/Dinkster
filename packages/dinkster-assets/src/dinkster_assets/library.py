@@ -18,6 +18,7 @@ import importlib
 import json
 import mimetypes
 import os
+import stat
 import threading
 import time
 from collections.abc import Callable, Generator, Iterable, Mapping
@@ -31,6 +32,7 @@ from dinkster_library.index_format import INDEX_NAME as INDEX_NAME
 from dinkster_library.index_format import PARTIAL_DOWNLOAD_EXTENSIONS as PARTIAL_DOWNLOAD_EXTENSIONS
 from dinkster_library.index_format import WRITES_SIDECAR_NAME as WRITES_SIDECAR_NAME
 from dinkster_library.index_format import IgnoreRules, retain_missing_versions
+from dinkster_library.reading import wait_for_workflows
 
 from .catalog import AssetCatalog, AssetEntry, FolderListing, validate_virtual_path
 from .identity import AssetError, is_digest
@@ -45,6 +47,7 @@ class AssetScanProgress:
     bytes_done: int
     bytes_total: int
     elapsed_seconds: float
+    waiting_for_run: bool = False
 
 
 class _Fcntl(Protocol):
@@ -233,6 +236,88 @@ class LocalAssetLibrary:
         snapshot must point its IndexedAssetResolver at."""
         return self._index_path
 
+    def folder_size(self, *, deadline: float) -> int | None:
+        """Observe logical file bytes without reading contents. Run off-loop.
+
+        Hidden/ignored files, partial downloads, the index and child symlinks
+        are excluded. Each regular pathname counts once, including hardlinks.
+        A failed or budget-limited traversal never reports a partial total.
+        """
+        try:
+            root = self._root.resolve(strict=True)
+            original = root.stat()
+            visited = 0
+            descriptor_reads = os.scandir in os.supports_fd and os.open in os.supports_dir_fd
+            flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+
+            def read(directory: Path, descriptor: int | None) -> int | None:
+                nonlocal visited
+                if (
+                    time.monotonic() >= deadline
+                    or len(directory.relative_to(root).parts) >= 64
+                    or directory.resolve(strict=True) != directory
+                ):
+                    return None
+                before = directory.stat(follow_symlinks=False)
+                if not stat.S_ISDIR(before.st_mode) or (
+                    descriptor is not None and not os.path.samestat(before, os.fstat(descriptor))
+                ):
+                    return None
+                total = 0
+                with os.scandir(descriptor if descriptor is not None else directory) as entries:
+                    for entry in entries:
+                        visited += 1
+                        if visited > 100_000 or time.monotonic() >= deadline:
+                            return None
+                        member = directory / entry.name
+                        relative = member.relative_to(root).as_posix()
+                        if (
+                            entry.name.startswith(".")
+                            or self._ignore.matches(relative, entry.name)
+                            or member.suffix.lower() in PARTIAL_DOWNLOAD_EXTENSIONS
+                            or member == self._index_path
+                        ):
+                            continue
+                        metadata = entry.stat(follow_symlinks=False)
+                        if stat.S_ISLNK(metadata.st_mode) or getattr(
+                            metadata, "st_file_attributes", 0
+                        ) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0):
+                            continue
+                        if stat.S_ISDIR(metadata.st_mode):
+                            child = (
+                                os.open(entry.name, flags, dir_fd=descriptor)
+                                if descriptor is not None
+                                else None
+                            )
+                            try:
+                                size = read(member, child)
+                            finally:
+                                if child is not None:
+                                    os.close(child)
+                            if size is None:
+                                return None
+                            total += size
+                        elif stat.S_ISREG(metadata.st_mode):
+                            total += metadata.st_size
+                if directory.resolve(strict=True) != directory or not os.path.samestat(
+                    before, directory.stat(follow_symlinks=False)
+                ):
+                    return None
+                return total
+
+            descriptor = os.open(root, flags) if descriptor_reads else None
+            try:
+                total = read(root, descriptor)
+            finally:
+                if descriptor is not None:
+                    os.close(descriptor)
+            current = self._root.stat()
+            if (current.st_dev, current.st_ino) != (original.st_dev, original.st_ino):
+                return None
+            return total
+        except (OSError, RuntimeError):
+            return None
+
     def refresh_index(self) -> int:
         """Load a helper-published catalog without scanning or hashing files."""
         index = {
@@ -295,13 +380,38 @@ class LocalAssetLibrary:
         if progress_interval < 0:
             raise ValueError("progress_interval must be nonnegative")
         started = time.monotonic()
+        files_done = bytes_done = files_total = bytes_total = 0
+
+        def waiting_progress(waiting: bool) -> None:
+            if on_progress is not None:
+                on_progress(
+                    AssetScanProgress(
+                        files_done,
+                        files_total,
+                        bytes_done,
+                        bytes_total,
+                        time.monotonic() - started,
+                        waiting,
+                    )
+                )
+
+        wait_for_workflows(waiting_progress)
         index = self._load_index()
         # Just-written files carry known digests in the writes sidecar;
         # absorbing them here means a scan right after a save costs a
         # stat, not a rehash.
-        index.update(load_write_records(self._root))
+        index.update(
+            (relative, row)
+            for relative, row in load_write_records(self._root).items()
+            if not self._ignore.matches(relative, Path(relative).name)
+        )
         candidates: list[tuple[Path, str, os.stat_result]] = []
-        for path in sorted(self._root.rglob("*")):
+        paths = iter(self._root.rglob("*"))
+        while True:
+            wait_for_workflows(waiting_progress)
+            path = next(paths, None)
+            if path is None:
+                break
             if not path.is_file() or path.name.startswith("."):
                 continue
             if any(part.startswith(".") for part in path.relative_to(self._root).parts):
@@ -358,7 +468,8 @@ class LocalAssetLibrary:
         if candidates:
             time.sleep(0.1)
         pending: list[tuple[Path, str, os.stat_result]] = []
-        for path, relative, stat in candidates:
+        for path, relative, stat in sorted(candidates):
+            wait_for_workflows(waiting_progress)
             try:
                 settled = path.stat()
             except FileNotFoundError:
@@ -414,6 +525,7 @@ class LocalAssetLibrary:
             self._current_index = fresh_index
         report(force=True)
         for path, relative, stat in pending:
+            wait_for_workflows(waiting_progress)
             try:
                 digest, record = digest_file_with_record(path)
                 stat = path.stat()
@@ -607,6 +719,8 @@ class LocalAssetLibrary:
         """Publish valid writer-sidecar rows into the live catalog."""
         for relative, row in load_write_records(self._root).items():
             path = self._root / relative
+            if self._ignore.matches(relative, path.name):
+                continue
             try:
                 stat = path.stat()
             except OSError:
@@ -680,7 +794,11 @@ class LocalAssetLibrary:
             return {}
         if not isinstance(loaded, dict):
             return {}
-        return {str(key): val for key, val in cast("dict[object, object]", loaded).items()}
+        return {
+            str(key): val
+            for key, val in cast("dict[object, object]", loaded).items()
+            if not self._ignore.matches(str(key), Path(str(key)).name)
+        }
 
     def _save_index(
         self, index: dict[str, dict[str, object]], *, only_if_missing: bool = False

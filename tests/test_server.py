@@ -25,7 +25,7 @@ from dinkster_engine import (
     EventListener,
     ExecutionRuntime,
 )
-from dinkster_graph import Graph, GraphNode, Link, graph_to_wire
+from dinkster_graph import Graph, GraphNode, Link, graph_to_wire, validate
 from dinkster_memory import (
     ConsumerItem,
     MemoryGovernor,
@@ -40,10 +40,12 @@ from dinkster_protocol import (
     PackSettingsSchema,
 )
 from dinkster_schema import (
+    Formula,
     Input,
     MappingSource,
     Node,
     NodeSchema,
+    NumberWidget,
     Output,
     ReplacementCase,
     ReplacementRule,
@@ -73,8 +75,8 @@ from dinkster_values import (
     register_core_types,
     register_curve_type,
 )
-from dinkster_values.model import PyObjPayload, Value, ValueMeta
 from dinkster_workers import InProcessWorker
+from dinkster_workers.catalog import CatalogTypes
 from scaffold_nodes import (
     SCAFFOLD_NODES,
     register_scaffold_types,
@@ -301,6 +303,41 @@ class MappingAuthenticator:
 
     async def authenticate(self, token: str) -> Principal | None:
         return self.principals.get(token)
+
+
+def test_numeric_limit_diagnostics_name_cycles_without_rejecting_the_catalog() -> None:
+    async def scenario() -> None:
+        integer = TypeExpr.concrete("INT")
+        limited = NodeSchema(
+            node_type="test.limited",
+            body=(
+                Input("amount", integer, pin=False, widget=NumberWidget(max=Formula("cap"))),
+                Input("cap", integer, pin=False, default=0, automatic=Formula("amount - 1")),
+                Input("other", integer, pin=False, widget=NumberWidget(min=Formula("floor"))),
+                Input("floor", integer, pin=False),
+            ),
+        )
+        client = TestClient(
+            TestServer(create_app(make_engine, {**SCHEMAS, "test.limited": limited}))
+        )
+        await client.start_server()
+        try:
+            response = await client.get("/api/diagnostics")
+            assert response.status == 200
+            problems = (await response.json())["numericLimitProblems"]
+            assert len(problems) == 1
+            assert problems[0]["nodeType"] == "test.limited"
+            assert problems[0]["field"] == "amount"
+            assert problems[0]["limit"] == "max"
+            assert problems[0]["cycle"] == ["amount", "cap", "amount"]
+            assert "treated as unknown" in problems[0]["message"]
+            catalog = await client.get("/api/nodes")
+            assert catalog.status == 200
+            assert "test.limited" in (await catalog.json())["nodes"]
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
 
 
 def test_authentication_failures_are_structured_and_never_echo_tokens() -> None:
@@ -804,6 +841,130 @@ def submit_body(graph: Graph, targets: list[str], **overrides: object) -> dict[s
     return body
 
 
+@pytest.mark.parametrize("cold", [False, True])
+def test_node_catalog_reports_run_validation_type_acceptance(cold: bool) -> None:
+    from dinkster.lazy_worker import CatalogTypeRegistry
+
+    async def scenario() -> None:
+        registry = TypeRegistry()
+        register_core_types(registry)
+        atoms = ("compat.value", "native.value", "other.value", "incoming.value")
+        registry.claim_types("native-pack~plain", ("native",))
+        pairs = {"compat.value": "native.value", "native.value": "compat.value"}
+        if cold:
+            authority = CatalogTypeRegistry(
+                registry,
+                (
+                    CatalogTypes.from_wire(
+                        {
+                            "typeIds": list(atoms),
+                            "equivalences": pairs,
+                            "assetDecoders": ["native.value", "list<native.value>"],
+                            "batchMerges": ["native.value"],
+                        }
+                    ),
+                    CatalogTypes.from_wire(
+                        {
+                            "typeIds": ["incoming.value", "native.value"],
+                            "equivalences": {
+                                "incoming.value": "native.value",
+                                "native.value": "incoming.value",
+                            },
+                            "assetDecoders": [],
+                            "batchMerges": [],
+                        }
+                    ),
+                ),
+            )
+        else:
+            for type_id in atoms:
+                registry.register(type_id)
+            registry.register_type_equivalence(
+                "compat.value", "native.value", provider_id="test.value@1"
+            )
+            for target in ("native.value", "list<native.value>"):
+                registry.register_asset_decoder(
+                    target, provider_id="test.decode@1", decode=lambda ref: ref
+                )
+            registry.register_batch_merge("native.value", provider_id="test.merge@1", merge=list)
+            authority = registry
+
+        runtime = replace(make_engine().pin_execution(), known_types=authority)
+
+        def factory(on_event: EventListener) -> Engine:
+            return Engine(
+                schemas=SCHEMAS,
+                registry=registry,
+                worker=runtime.worker,
+                cache=MemoryLRUCache(),
+                pin_execution=lambda: runtime,
+                on_event=on_event,
+            )
+
+        async with TestClient(TestServer(create_app(factory, SCHEMAS))) as client:
+            response = await client.get("/api/nodes")
+            assert response.status == 200
+            catalog = await response.json()
+            assert catalog["typeOwners"]["native.value"] == "native-pack"
+            assert catalog["typeOwners"]["other.value"] is None
+            facts = catalog["dinkster"]["typeAcceptance"]
+            assert facts["atoms"]["native.value"] == (
+                ["compat.value", "incoming.value", "native.value"]
+                if cold
+                else ["compat.value", "native.value"]
+            )
+            assert facts["atoms"]["compat.value"] == ["compat.value", "native.value"]
+            assert facts["atoms"]["other.value"] == ["other.value"]
+            assert facts["atoms"]["incoming.value"] == ["incoming.value"]
+            assert facts["assetDecoders"] == ["list<native.value>", "native.value"]
+            assert facts["batchMerges"] == ["native.value"]
+            graph = Graph(
+                {
+                    "source": GraphNode("source", {}),
+                    "sink": GraphNode("sink", {"value": Link("source", "value")}),
+                }
+            )
+            for source, expected, accepted in (
+                (TypeExpr.concrete("native.value"), TypeExpr.concrete("native.value"), True),
+                (TypeExpr.concrete("compat.value"), TypeExpr.concrete("native.value"), True),
+                (TypeExpr.concrete("incoming.value"), TypeExpr.concrete("native.value"), cold),
+                (TypeExpr.concrete("native.value"), TypeExpr.concrete("incoming.value"), False),
+                (TypeExpr.concrete("other.value"), TypeExpr.concrete("native.value"), False),
+                (
+                    TypeExpr.list_of(TypeExpr.concrete("compat.value")),
+                    TypeExpr.list_of(TypeExpr.concrete("native.value")),
+                    False,
+                ),
+                (
+                    TypeExpr.asset_of(TypeExpr.concrete("native.value")),
+                    TypeExpr.concrete("native.value"),
+                    True,
+                ),
+                (
+                    TypeExpr.list_of(TypeExpr.asset_of(TypeExpr.concrete("native.value"))),
+                    TypeExpr.concrete("native.value"),
+                    True,
+                ),
+                (
+                    TypeExpr.asset_of(TypeExpr.concrete("other.value")),
+                    TypeExpr.concrete("other.value"),
+                    False,
+                ),
+            ):
+                schemas = {
+                    "source": NodeSchema("source", body=(Output("value", source),)),
+                    "sink": NodeSchema("sink", body=(Input("value", expected),)),
+                }
+                problems = validate(graph, schemas, ["sink"], known_types=authority)
+                assert (not problems) is accepted, (source, problems)
+
+            runtime = replace(runtime, known_types=frozenset(authority.type_ids()))
+            response = await client.get("/api/nodes")
+            assert "typeAcceptance" not in (await response.json())["dinkster"]
+
+    run_scenario(scenario())
+
+
 def test_host_node_unavailability_is_visible_and_refused_before_queueing() -> None:
     async def scenario() -> None:
         registry = TypeRegistry()
@@ -1163,6 +1324,88 @@ def test_invalid_retired_node_value_is_an_admission_error_not_a_server_error() -
             assert body["error"] == "node-replacement"
             assert "value" in body["message"] and "numeric" in body["message"]
             assert (await (await client.get("/api/jobs")).json())["jobs"] == []
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("terminal", ("completed", "failed", "cancelled"))
+def test_folder_scan_waits_only_during_http_job_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, terminal: str
+) -> None:
+    from dinkster_library import LibraryClient
+
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "home"))
+    root = tmp_path / "models"
+    root.mkdir()
+    (root / "model.bin").write_bytes(b"model bytes")
+    output = tmp_path / "index.json"
+
+    async def scenario() -> None:
+        reset_sleeper()
+        preparing = asyncio.Event()
+        finish_preparing = asyncio.Event()
+
+        async def prepare(_project: str) -> None:
+            preparing.set()
+            await finish_preparing.wait()
+
+        async def scan_state(helper: LibraryClient, identifier: object, expected: str) -> None:
+            async with asyncio.timeout(10):
+                while True:
+                    result = await asyncio.to_thread(helper.call, "index.progress", id=identifier)
+                    if result["state"] == expected:
+                        return
+                    assert result["state"] != "failed", result
+                    await asyncio.sleep(0.01)
+
+        client = TestClient(
+            TestServer(create_app(make_engine, SCHEMAS, prepare_project_run=prepare))
+        )
+        await client.start_server()
+        with LibraryClient(tmp_path / "library") as helper:
+            try:
+                assert (await client.post("/api/queue/pause")).status == 200
+                nodes = {"n": GraphNode("test.sleeper", {"tag": "x"})}
+                target = "n"
+                if terminal == "failed":
+                    nodes["fail"] = GraphNode("test.boom", {"tag": Link("n", "out")})
+                    target = "fail"
+                response = await client.post("/api/jobs", json=submit_body(Graph(nodes), [target]))
+                assert response.status == 202
+                first = await asyncio.to_thread(
+                    helper.call, "index.scan", root=str(root), output=str(output)
+                )
+                await scan_state(helper, first["id"], "complete")
+                assert (await client.post("/api/queue/resume")).status == 200
+                async with asyncio.timeout(10):
+                    await preparing.wait()
+                prerequisite = await asyncio.to_thread(
+                    helper.call, "index.scan", root=str(root), output=str(output)
+                )
+                await scan_state(helper, prerequisite["id"], "complete")
+                finish_preparing.set()
+                async with asyncio.timeout(10):
+                    await Sleeper.entered.wait()
+                second = await asyncio.to_thread(
+                    helper.call, "index.scan", root=str(root), output=str(output)
+                )
+                await scan_state(helper, second["id"], "waiting")
+                if terminal == "cancelled":
+                    assert (await client.delete("/api/jobs/c1/j1")).status == 200
+                else:
+                    Sleeper.gate.set()
+                async with asyncio.timeout(10):
+                    while True:
+                        state = (await (await client.get("/api/jobs/c1/j1")).json())["state"]
+                        if state == terminal:
+                            break
+                        await asyncio.sleep(0.01)
+                await scan_state(helper, second["id"], "complete")
+                assert json.loads(output.read_text())["model.bin"]["size"] == len(b"model bytes")
+            finally:
+                finish_preparing.set()
+                Sleeper.gate.set()
+                await client.close()
 
     run_scenario(scenario())
 
@@ -2015,13 +2258,21 @@ class CurveOutput(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.curve_output",
-            body=(Output("curve", TypeExpr.concrete(CURVE_TYPE)),),
+            body=(
+                Input("oversized", TypeExpr.concrete("BOOLEAN"), default=False),
+                Output("curve", TypeExpr.concrete(CURVE_TYPE)),
+            ),
         )
 
     @classmethod
-    def execute(cls) -> Mapping[str, object]:
+    def execute(cls, *, oversized: bool = False) -> Mapping[str, object]:
         return cls.outputs(
-            curve=Curve(((0.0, 0.125), (1.25, 0.875), (4.0, 0.25)), "monotone_cubic")
+            curve=Curve(
+                tuple((float(index), float(index)) for index in range(4097))
+                if oversized
+                else ((0.0, 0.125), (1.25, 0.875), (4.0, 0.25)),
+                "monotone_cubic",
+            )
         )
 
 
@@ -2218,7 +2469,14 @@ def test_values_endpoint_element_traversal() -> None:
 def test_values_endpoint_file3d_manifest_preserves_named_asset_authority(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from dinkster_assets import AssetRef, AssetVault, digest_bytes, register_file3d_types
+    from dinkster_assets import (
+        AssetRef,
+        AssetVault,
+        LibraryStore,
+        digest_bytes,
+        register_file3d_types,
+    )
+    from dinkster_server import ServerLibrary
 
     vault = AssetVault(tmp_path / "vault")
     monkeypatch.setenv("DINKSTER_ASSET_VAULT", str(vault.root))
@@ -2262,7 +2520,10 @@ def test_values_endpoint_file3d_manifest_preserves_named_asset_authority(
         )
 
     async def scenario() -> None:
-        client = TestClient(TestServer(create_app(factory, schemas)))
+        library = ServerLibrary(vault, LibraryStore(tmp_path / "library"))
+        for ref in refs:
+            library.store.grant_asset("local", ref.digest, ref.local_path())
+        client = TestClient(TestServer(create_app(factory, schemas, library=library)))
         await client.start_server()
         try:
             await finish_job(client, Graph(nodes={"model": GraphNode("test.model", {})}), ["model"])
@@ -2330,17 +2591,15 @@ def test_values_endpoint_curve_points_rendition_is_authoritative_and_bounded() -
                 ],
             }
 
-            job = cast(TestServer, client.server).app[STATE_KEY].queue.get("c1", "j1")
-            assert job is not None and job.result is not None
-            outputs = cast(dict[str, dict[str, Value]], job.result.outputs)
-            oversized = {"points": [{"position": index, "value": index} for index in range(4097)]}
-            outputs["curve"]["curve"] = Value(
-                type_id=CURVE_TYPE,
-                fingerprint="oversized-curve",
-                meta=ValueMeta({"pointCount": 4097, "start": 0.0, "end": 4096.0}),
-                payload=PyObjPayload(oversized),
+            await finish_job(
+                client,
+                Graph(nodes={"curve": GraphNode("test.curve_output", {"oversized": True})}),
+                ["curve"],
+                job_id="oversized",
             )
-            response = await client.get(url + "&rendition=curve-points")
+            response = await client.get(
+                values_url("curve", output_id="curve", job_id="oversized", rendition="curve-points")
+            )
             refusal = await response.json()
             assert (response.status, refusal["available"], refusal["reason"]) == (
                 404,

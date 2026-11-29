@@ -22,7 +22,7 @@ import contextlib
 import os
 import time
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
 from typing import Any, TypeVar, cast
@@ -74,6 +74,7 @@ from dinkster_schema import (
     combo_choices_json_bytes,
     schema_from_wire,
     schema_to_wire,
+    validate_claim,
     validate_name,
 )
 from dinkster_schema.body import LookupMark
@@ -526,6 +527,7 @@ class BoundarySession:
         # Events for an id with no sink (caller passed none, or the result
         # already landed) are dropped - they are chatter by contract.
         self._event_sinks: dict[str, OnInvocationEvent] = {}
+        self._network_invocations: dict[str, Invocation] = {}
         self._run_controls: dict[str, Invocation] = {}
         self._run_control_requests: set[tuple[str, str]] = set()
         self._run_control_tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
@@ -577,6 +579,7 @@ class BoundarySession:
         self._compat_skips: dict[str, CompatGateDiagnostic] = {}
         self._lookup_marks: dict[str, LookupMark] = {}
         self._body_arms: dict[str, tuple[str, ...]] | None = None
+        self._record_namespaces: tuple[str, ...] | None = None
         self._vision_providers: tuple[VisionProvider, ...] | None = None
         self._generation_providers: tuple[GenerationProvider, ...] | None = None
         self._lazy_status = False
@@ -717,6 +720,11 @@ class BoundarySession:
         return self._body_arms
 
     @property
+    def record_namespaces(self) -> tuple[str, ...] | None:
+        """Record ownership claims, or None when the peer omitted them."""
+        return self._record_namespaces
+
+    @property
     def vision_providers(self) -> tuple[VisionProvider, ...] | None:
         """Provider declarations, or None when an older peer omitted them."""
         if self._schemas is None:
@@ -853,9 +861,14 @@ class BoundarySession:
         header, _ = frame
         protocol = header.get("protocol")
         if type(protocol) is not int or protocol != PROTOCOL_VERSION:
+            reason = (
+                "; this worker cannot receive linked record declarations; update the worker"
+                if protocol == 14
+                else ""
+            )
             raise RuntimeError(
                 f"{self._role} '{self._pack}' protocol mismatch: "
-                f"engine speaks {PROTOCOL_VERSION}, worker spoke {protocol!r}"
+                f"engine speaks {PROTOCOL_VERSION}, worker spoke {protocol!r}{reason}"
             )
         self._pack = str(header.get("pack", self._pack))
         declarations = PackDeclarations(header, role=self._role, pack=self._pack)
@@ -868,6 +881,15 @@ class BoundarySession:
         self._compat_skips = declarations.compat_skips
         self._lookup_marks = declarations.lookup_marks
         self._body_arms = declarations.body_arms
+        claims = header.get("recordNamespaces", [])
+        if not isinstance(claims, list) or any(
+            not isinstance(claim, str) or validate_claim(claim) is not None
+            for claim in cast("list[object]", claims)
+        ):
+            raise RuntimeError(f"{self._role} '{self._pack}' carried malformed recordNamespaces")
+        self._record_namespaces = (
+            tuple(cast("list[str]", claims)) if "recordNamespaces" in header else None
+        )
         self._vision_providers = None
         if "visionProviders" in header:
             try:
@@ -1572,6 +1594,33 @@ class BoundarySession:
             if files:
                 await self._blob_transfer.ensure_peer_holds(files)
 
+    @property
+    def active_network_nodes(self) -> tuple[str, ...]:
+        return tuple(invocation.node_id for invocation in self._network_invocations.values())
+
+    def report_network_denied(
+        self,
+        origin: str,
+        *,
+        candidates: tuple[str, ...] | None = None,
+        packs: tuple[str, ...] | None = None,
+    ) -> None:
+        nodes = candidates if candidates is not None else self.active_network_nodes
+        for invocation_id in tuple(self._network_invocations):
+            sink = self._event_sinks.get(invocation_id)
+            if sink is not None:
+                sink(
+                    InvocationEvent(
+                        "sandbox-network-denied",
+                        {
+                            "pack": self.pack,
+                            "origin": origin,
+                            "nodeIds": nodes,
+                            "candidatePacks": packs or (self.pack,),
+                        },
+                    )
+                )
+
     async def invoke(
         self,
         invocation: Invocation,
@@ -1609,6 +1658,7 @@ class BoundarySession:
             self._run_controls[invocation.invocation_id] = invocation
         if on_event is not None:
             self._event_sinks[invocation.invocation_id] = on_event
+        self._network_invocations[invocation.invocation_id] = invocation
         started_at_ns = time.time_ns()
         started = time.perf_counter()
         try:
@@ -1649,6 +1699,7 @@ class BoundarySession:
             await self._cancel_invocation(key)
             raise
         finally:
+            self._network_invocations.pop(invocation.invocation_id, None)
             self._event_sinks.pop(invocation.invocation_id, None)
             self._run_controls.pop(invocation.invocation_id, None)
             control_tasks = [
@@ -1684,7 +1735,34 @@ class BoundarySession:
                 raise
             self._forget_invocation(invocation.invocation_id)
             self._emit(invocation, input_stats, {}, execute_ms, round_trip_ms)
-            return InvocationResult(error=error_from_wire(error_wire))
+            error = error_from_wire(error_wire)
+            if any(hint.code == "sandbox-network-destination-unknown" for hint in error.hints):
+                if on_event is not None:
+                    on_event(
+                        InvocationEvent(
+                            "sandbox-network-denied",
+                            {"pack": self.pack, "origin": None, "nodeIds": (invocation.node_id,)},
+                        )
+                    )
+                    error = replace(
+                        error,
+                        hints=tuple(
+                            hint
+                            for hint in error.hints
+                            if hint.code != "sandbox-network-destination-unknown"
+                        ),
+                    )
+                else:
+                    error = replace(
+                        error,
+                        hints=tuple(
+                            replace(hint, message=f"Pack {self.pack!r}: {hint.message}")
+                            if hint.code == "sandbox-network-destination-unknown"
+                            else hint
+                            for hint in error.hints
+                        ),
+                    )
+            return InvocationResult(error=error)
 
         consumed: list[str] = []
         try:
@@ -2331,6 +2409,9 @@ class BoundarySession:
                     if future is not None and not future.done():
                         future.set_result((header, blobs))
                 elif kind == "invocationEvent":
+                    # Only the host's egress endpoint can attest a policy refusal.
+                    if header.get("name") == "sandbox-network-denied":
+                        continue
                     invocation_id = str(header.get("invocationId"))
                     if self._resumable:
                         key = InvocationKey.from_header(header)
