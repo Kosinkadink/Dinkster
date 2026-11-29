@@ -2602,21 +2602,24 @@ def test_read_only_model_root_exposes_present_kinds_and_keeps_real_failures(
             assert (root / "loras").read_bytes() == b"invalid existing category"
             assert (root / "vae").read_bytes() == b"another invalid category"
 
-            denied = root / "controlnet"
-            mkdir(denied)
+            denied = {root / "controlnet", root / "private_models"}
+            for folder in denied:
+                mkdir(folder)
             original_stat = Path.stat
 
             def deny_child_metadata(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
-                if path == denied:
+                if path in denied:
                     raise PermissionError(f"Permission denied: {path}")
                 return original_stat(path, follow_symlinks=follow_symlinks)
 
             monkeypatch.setattr(Path, "stat", deny_child_metadata)
             state = await (await client.get("/api/models/settings")).json()
-            assert "studio-controlnet" in state["locations"][0]["mounts"]
+            assert {"studio-controlnet", "studio-private-models"} <= set(
+                state["locations"][0]["mounts"]
+            )
             assert "readError" not in state["locations"][0]
             rows = (await (await client.get("/api/mounts")).json())["mounts"]
-            assert any(row["id"] == "studio-controlnet" for row in rows)
+            assert {"studio-controlnet", "studio-private-models"} <= {row["id"] for row in rows}
             monkeypatch.setattr(Path, "stat", original_stat)
 
             downloads = tmp_path / "downloads"
