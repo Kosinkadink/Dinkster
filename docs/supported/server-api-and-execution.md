@@ -74,6 +74,12 @@
   governance, cache trim/export; asset library and history routes when a
   library root is configured, including classified bounded latent upload
 - The node catalog and native job submission use `/api/nodes` and `/api/jobs`.
+  The catalog's `dinkster.typeAcceptance` describes each input atom's accepted
+  source atoms, asset decoder targets and batch-merge types from the run's
+  validation authority, including cold pack declarations. Exact structural
+  matching still follows the port's type expression; atom equivalences do not
+  lift through wrappers. Hosts without enumerable validation facts omit this
+  metadata, rather than advertising compatibility from a different registry.
   There is no separate ComfyUI schema catalog or prompt submission endpoint.
 - A development snapshot's node catalog carries `dinkster.development` with
   `mode: development`, `reproducible: false` and an explanation. Captured runtime
@@ -134,12 +140,14 @@
   updates return their owner; project-filtered library browsing selects only
   that owner's workflows, and its cursor binds the project and media type.
 - Saved workflows can belong to a project; putting one in another project
-  requires a copy. Project pack needs combine packs actually used by saved
-  workflows with explicitly added packs. Engines recompute needs from verified
+  requires a copy. New and Default projects enable every installed pack unless
+  the user explicitly selects a narrower set. Project pack needs combine packs
+  actually used by saved workflows with the selected packs. Engines recompute needs from verified
   workflow bytes, using saved node attribution or installed host attribution for
   unstamped nodes. Unrecognized workflows remain unknown rather than guessed.
   Project needs also report the running environment's installed pack IDs and
-  versions, including disabled packs and versionless local packs. These facts
+  versions, including disabled packs and versionless local packs, whether any
+  installed nodes exist, and whether the caller may change the project. These facts
   do not enable packs or approve software changes.
   `/api/nodes?project=ID` publishes only that project's enabled packs and core
   nodes; without a project it retains the installed catalog. Removing an extra
@@ -225,7 +233,12 @@
   selecting one file does not scan or retire its siblings.
   Outside, revoked, excluded, missing and unsafe paths return an explicit
   refusal without revealing host paths. Authentication, malformed requests and
-  server failures remain distinct errors, not upload-fallback signals.
+  server failures remain distinct errors, not upload-fallback signals. With
+  mount changes enabled, a separate operator-authorized file import can copy
+  an absolute regular file into the selected project import folder using
+  bounded chunks, the engine's upload limits and byte-derived classification.
+  Latents retain their validated scoped vault storage. Native import never
+  grants the source directory or puts its host path in the returned asset.
 - Setup, environment-managed snapshot serving, and serving with mount changes
   enabled initialize a writable
   `<library-root>/imports` folder and a selected writable
@@ -238,13 +251,19 @@
   New default folders become available to existing projects without resetting
   folder order, exclusions, project-only grants or output selections.
 - Managed environments can persist separate generic and classified image, audio,
-  video and model3d upload byte caps through `dinkster-env uploads`. Defaults
-  remain unchanged; overrides may lower but never bypass transport/media
-  ceilings. Declared and chunked lengths enforce the effective caps, oversized
+  video and model3d upload byte caps through `dinkster-env uploads`. Engines with
+  no saved policy enforce the default caps; existing saved lower limits remain
+  enabled. The off-by-default "No upload size limit" setting is enabled with
+  `uploads --no-upload-size-limit`, while standalone engines use
+  `--no-upload-size-limit`. An absent or null override policy does not disable
+  limits. Operator-authorized native file copies have no size cap, without
+  exempting ordinary HTTP uploads. Overrides may lower but never raise
+  enabled ceilings. Declared and chunked lengths enforce the effective caps, oversized
   requests return 413 without publishing partial assets, and restart retains
-  the policy. `GET /api/assets/upload-limits` reports the same effective caps
-  for clients. Codec, digest and decoded-media validation remain mandatory;
-  structured latent/image-document safety budgets are independent.
+  the policy. `GET /api/assets/upload-limits` and `/api/nodes`'s
+  `dinkster.uploadLimits` report null when uncapped or the effective caps when
+  enabled, including latents. Codec, digest, parser-integrity and decoded-media
+  validation remain mandatory; latent disk headroom is reserved as bytes stream.
 - Named file and classified media uploads in the managed server use original
   filenames in the configured imports folder, with collision-safe numbering and no durable
   vault duplicate. Requests can select another writable project folder and

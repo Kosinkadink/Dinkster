@@ -224,6 +224,44 @@ def test_input_and_output_labels_and_visible_take_formulas_outside_the_signature
         Output("y", int_type, label=cast("Any", 3))
 
 
+def test_read_only_and_disabled_inputs_are_layout_and_may_read_editor_only_state() -> None:
+    from dinkster_schema.body import Formula, State
+    from dinkster_schema.model import Input, NodeSchema, TypeExpr
+    from dinkster_schema.wire import schema_from_wire, schema_signature, schema_to_wire
+
+    int_type = TypeExpr.concrete("INT")
+    locked = State("locked", TypeExpr.concrete("BOOLEAN"), default=False, part_of_run=False)
+    plain = NodeSchema("test.blocked", body=(locked, Input("x", int_type), Input("y", int_type)))
+    schema = NodeSchema(
+        "test.blocked",
+        body=(
+            locked,
+            Input("x", int_type, read_only=Formula("locked")),
+            Input(
+                "y",
+                int_type,
+                disabled=True,
+                disabled_reason=Formula('"Set by x" if x > 0 else ""'),
+            ),
+        ),
+    )
+    wire = schema_to_wire(schema)
+    rows = {row.get("id"): row for row in cast("list[dict[str, object]]", wire["body"])}
+    assert rows["x"]["readOnly"] == {"formula": "locked"}
+    assert "disabled" not in rows["x"] and "disabledReason" not in rows["x"]
+    assert rows["y"]["disabled"] is True
+    assert rows["y"]["disabledReason"] == {"formula": '"Set by x" if x > 0 else ""'}
+    assert "readOnly" not in rows["y"]
+    assert schema_from_wire(wire).body == schema.body
+    assert schema_signature(schema) == schema_signature(plain)
+    with pytest.raises(ValueError, match="missing"):
+        NodeSchema("test.unknown", body=(Input("x", int_type, disabled=Formula("missing")),))
+    with pytest.raises(ValueError, match="read_only must be a bool or a Formula"):
+        Input("x", int_type, read_only=cast("Any", "yes"))
+    with pytest.raises(ValueError, match="text or a Formula"):
+        Input("x", int_type, disabled_reason=cast("Any", 3))
+
+
 def test_an_editor_names_the_rows_it_writes_and_reads_where_it_stands() -> None:
     from dinkster_schema.body import Choice, Editor, Group, Numbered, Option, Row, State
     from dinkster_schema.model import (
@@ -663,6 +701,44 @@ def looks_with_context(context: CallContext, folder: str) -> list[str]:
     return [folder]
 
 
+def test_rule_fixes_keep_their_declared_button_label_and_refuse_unlabeled_fixes() -> None:
+    from dinkster_schema.body import Formula, Rule, Set
+    from dinkster_schema.model import Input, NodeSchema, TypeExpr
+    from dinkster_schema.wire import schema_from_wire, schema_to_wire
+
+    def schema(rule: Rule) -> NodeSchema:
+        return NodeSchema(
+            "test.count",
+            body=(Input("count", TypeExpr.concrete("INT"), default=0),),
+            validate=(rule,),
+        )
+
+    fix = (Set("count", 3),)
+    rule = Rule(Formula("count > 0"), "Needs a count", fix=fix, fix_label="Use three")
+    labeled = schema(rule)
+    wire = schema_to_wire(labeled)
+    wire_rule = cast("list[dict[str, Any]]", wire["validate"])[0]
+    assert wire_rule["fixLabel"] == "Use three"
+    assert schema_from_wire(wire) == labeled
+
+    with pytest.raises(ValueError, match="label"):
+        Rule(Formula("count > 0"), "Needs a count", fix=fix)
+    for label in ("", " ", None, 7):
+        with pytest.raises(ValueError, match="label"):
+            Rule(Formula("count > 0"), "Needs a count", fix=fix, fix_label=cast("Any", label))
+        wire_rule["fixLabel"] = label
+        with pytest.raises(ValueError, match="label|fixLabel"):
+            schema_from_wire(wire)
+    del wire_rule["fixLabel"]
+    with pytest.raises(ValueError, match="label|fixLabel"):
+        schema_from_wire(wire)
+
+    no_fix = schema(Rule(Formula("count > 0"), "Needs a count"))
+    no_fix_wire = schema_to_wire(no_fix)
+    assert "fixLabel" not in cast("list[dict[str, Any]]", no_fix_wire["validate"])[0]
+    assert schema_from_wire(no_fix_wire) == no_fix
+
+
 def test_button_steps_are_checked_where_they_run() -> None:
     from dinkster_schema.body import (
         AddNode,
@@ -730,7 +806,12 @@ def test_button_steps_are_checked_where_they_run() -> None:
     with pytest.raises(ValueError, match="field 'image' does not fit parameter image"):
         node(Call(takes_asset, args=("image",), writes=("note",)))
     with pytest.raises(ValueError, match="a Rule's fix cannot Call"):
-        Rule(Formula("count > 0"), "Needs a count", fix=(Call(bake_note, ("count",), ("note",)),))
+        Rule(
+            Formula("count > 0"),
+            "Needs a count",
+            fix=(Call(bake_note, ("count",), ("note",)),),
+            fix_label="Bake note",
+        )
     with pytest.raises(ValueError, match="input 'seen' has no pin"):
         NodeSchema(
             "test.hidden",

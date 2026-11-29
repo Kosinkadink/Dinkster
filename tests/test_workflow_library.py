@@ -370,6 +370,183 @@ def test_catalog_asset_roots_include_other_scopes_and_reachable_dependencies(
         store.close()
 
 
+def test_unsaved_publications_grant_only_the_producing_job_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster_api.v1 import VIDEO_TYPE
+    from dinkster_assets import register_video_value_type, resolver_from_env
+    from dinkster_assets.value import ASSET_TYPE, register_asset_type
+    from dinkster_server.auth import Principal, StaticBearerAuthenticator
+    from dinkster_values import video_from_source
+    from produced_video_nodes import ProduceVideo
+
+    video = ProduceVideo.execute()["video"]
+    assert isinstance(video, dict)
+    encoded = video["source"]
+    assert isinstance(encoded, bytes)
+    vault = AssetVault(tmp_path / "vault")
+    scratch = tmp_path / "scratch"
+    monkeypatch.setenv("DINKSTER_ASSET_VAULT", str(vault.root))
+    monkeypatch.setenv("DINKSTER_PACK_SCRATCH", str(scratch / "packs" / "producer"))
+    published: list[str] = []
+    productions: list[bytes] = []
+    reads: list[tuple[bool, str]] = []
+    library = ServerLibrary(vault, make_store(tmp_path), scratch_root=scratch)
+
+    class RepeatVideo(ProduceVideo):
+        @classmethod
+        def execute(cls) -> Mapping[str, object]:
+            productions.append(encoded)
+            return cls.outputs(video=video_from_source(encoded))
+
+    class ReadVideo(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                node_type="test.read_video",
+                body=(Input("video", TypeExpr.concrete(VIDEO_TYPE)), Output("digest", STRING)),
+            )
+
+        @classmethod
+        def execute(cls, *, video: object) -> Mapping[str, object]:
+            from dinkster_values.video_codec import render_video_original
+
+            digest = digest_bytes(render_video_original(video))
+            reads.append((library.store.has_asset_grant("b", digest), digest))
+            return cls.outputs(digest=digest)
+
+    class ReferenceExisting(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                node_type="test.reference_existing",
+                body=(Output("asset", TypeExpr.concrete(ASSET_TYPE)),),
+            )
+
+        @classmethod
+        def execute(cls) -> Mapping[str, object]:
+            path = vault.resolve(published[0])
+            assert path is not None
+            return cls.outputs(asset=AssetRef(published[0], "claimed.mkv", path.stat().st_size))
+
+    nodes = (RepeatVideo, ReferenceExisting, ReadVideo)
+    schemas = build_schemas(nodes)
+
+    def engine(on_event: EventListener) -> Engine:
+        registry = TypeRegistry()
+        register_core_types(registry)
+        register_asset_type(registry)
+        register_video_value_type(registry, VIDEO_TYPE, resolver_from_env())
+        return Engine(
+            schemas=schemas,
+            registry=registry,
+            worker=InProcessWorker(build_node_types(nodes), registry, saved_preview_vault=vault),
+            cache=MemoryLRUCache(),
+            on_event=on_event,
+        )
+
+    async def scenario() -> None:
+        client = TestClient(
+            TestServer(
+                create_app(
+                    engine,
+                    schemas,
+                    library=library,
+                    authenticator=StaticBearerAuthenticator(
+                        {
+                            scope: Principal(
+                                scope,
+                                {scope: frozenset({"jobs:submit", "jobs:read", "assets:read"})},
+                            )
+                            for scope in ("a", "b")
+                        }
+                    ),
+                )
+            )
+        )
+        await client.start_server()
+        try:
+            for scope, job_id, node_type, cached in (
+                ("a", "producer", "vproducer.make", True),
+                ("a", "same-scope", "vproducer.make", True),
+                ("b", "claim", "test.reference_existing", True),
+                ("b", "cached", "vproducer.make", True),
+                ("b", "fresh", "vproducer.make", False),
+            ):
+                headers = {"Authorization": f"Bearer {scope}"}
+                graph_nodes = {"producer": {"nodeType": node_type, "inputs": {}}}
+                if job_id == "cached":
+                    graph_nodes["reader"] = {
+                        "nodeType": "test.read_video",
+                        "inputs": {"video": {"$link": {"node": "producer", "output": "video"}}},
+                    }
+                response = await client.post(
+                    "/api/jobs",
+                    headers=headers,
+                    json={
+                        "clientId": "client",
+                        "jobId": job_id,
+                        "cacheEnabled": cached,
+                        "graph": {"nodes": graph_nodes},
+                        "targets": ["reader" if job_id == "cached" else "producer"],
+                    },
+                )
+                assert response.status == 202, await response.text()
+                async with asyncio.timeout(10):
+                    while True:
+                        status = await (
+                            await client.get(f"/api/jobs/client/{job_id}", headers=headers)
+                        ).json()
+                        if status["state"] in {"completed", "failed", "cancelled"}:
+                            break
+                        await asyncio.sleep(0)
+                assert status["state"] == "completed", status
+                if job_id == "cached":
+                    assert reads == [(True, digest_bytes(encoded))]
+                    assert len(productions) == 2
+                elif job_id == "same-scope":
+                    assert len(productions) == 1
+                if job_id != "claim":
+                    url = (
+                        f"/api/values?clientId=client&jobId={job_id}&nodeId=producer"
+                        "&outputId=video&rendition=default"
+                    )
+                    rendition = await client.get(
+                        url,
+                        headers=headers,
+                    )
+                    assert rendition.status == 200
+                    assert await rendition.read() == encoded
+                if not published:
+                    published.extend(status["resultOffers"]["producer"]["video"]["digests"])
+                    assert published == [digest_bytes(encoded)]
+                digest = published[0]
+                for reader in ("a", "b"):
+                    response = await client.get(
+                        f"/api/assets/{digest}",
+                        headers={"Authorization": f"Bearer {reader}"},
+                    )
+                    allowed = reader == "a" or job_id in {"cached", "fresh"}
+                    assert response.status == (200 if allowed else 404), (job_id, reader)
+                    assert library.store.has_asset_grant(reader, digest) is allowed
+                    if allowed:
+                        assert await response.read() == encoded
+                assert status["artifacts"] == []
+            path = vault.resolve(published[0])
+            assert path is not None
+            path.unlink()
+            response = await client.get(
+                "/api/values?clientId=client&jobId=producer&nodeId=producer"
+                "&outputId=video&rendition=default",
+                headers={"Authorization": "Bearer a", "If-None-Match": "*"},
+            )
+            assert response.status == 404
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
 @pytest.mark.parametrize("nested", (False, True))
 def test_job_result_offers_bind_persisted_roots_before_event_replay(
     tmp_path: Path, nested: bool
@@ -452,6 +629,10 @@ def test_job_result_offers_bind_persisted_roots_before_event_replay(
                 writer.write(payload)
                 writer.commit()
         library = ServerLibrary(vault, make_store(tmp_path))
+        for digest in (DIGEST_A, DIGEST_B):
+            path = vault.resolve(digest)
+            assert path is not None
+            library.store.grant_asset("local", digest, path)
         history = HistoryStore(tmp_path / "history.sqlite")
         client = TestClient(
             TestServer(create_app(engine, schemas, library=library, history=history))
@@ -726,6 +907,10 @@ def test_completed_artifacts_are_cataloged_in_the_submitted_project(
             assert library.store.query_assets("local") == []
             assert library.store.query_assets("other", project="film") == []
             assert library.store.media_grant("local", digest_bytes(data), "media/video") is None
+            if not failure:
+                grant = library.store.media_grant("local", digest_bytes(data), "asset/file")
+                assert grant is not None and grant.byte_size == len(data)
+                assert library.store.media_grant("other", digest_bytes(data), "asset/file") is None
             assert library.vault.digests() == ([preview_digest] if with_preview else [])
             assert (root / "result_00001.txt").read_bytes() == data
             terminal_url = f"/api/library/terminal-results/{submitted['jobRef']}?scope=local"
@@ -1161,6 +1346,8 @@ def test_named_model_upload_streams_to_folder_without_redirecting_workflows(tmp_
                 assert await response.read() == data
             library = client.app[LIBRARY_KEY]
             assert library.vault.digests() == []
+            grant = library.store.media_grant("local", digest_bytes(data), "asset/file")
+            assert grant is not None and grant.byte_size == len(data)
             assert library.store.media_grant("local", digest_bytes(data), "media/image") is None
             assert library.store.media_grant("local", digest_bytes(data), "media/video") is None
             assert not list(library.vault.root.glob(".media-upload-*"))
@@ -1316,6 +1503,7 @@ def test_asset_availability_is_read_only_and_checks_local_identity(tmp_path: Pat
         missing_body = b"same name is not identity"
         digests = [digest_bytes(body) for body in (mounted_body, missing_body, vault_body)]
         try:
+            client.app[LIBRARY_KEY].store.grant_asset("local", digests[0], mounted)
             upload = await client.post("/api/assets", data=vault_body)
             assert upload.status == 201
             vault = client.app[LIBRARY_KEY].vault
@@ -1332,6 +1520,7 @@ def test_asset_availability_is_read_only_and_checks_local_identity(tmp_path: Pat
                     before = sorted(
                         path.relative_to(tmp_path).as_posix() for path in tmp_path.rglob("*")
                     )
+                    catalog_before = client.app[LIBRARY_KEY].store.query_assets("local")
                     response = await client.get(
                         "/api/assets/availability",
                         params=[
@@ -1350,6 +1539,7 @@ def test_asset_availability_is_read_only_and_checks_local_identity(tmp_path: Pat
                         ]
                     }
                     assert str(tmp_path) not in json.dumps(result)
+                    assert client.app[LIBRARY_KEY].store.query_assets("local") == catalog_before
                     assert (
                         sorted(
                             path.relative_to(tmp_path).as_posix() for path in tmp_path.rglob("*")
@@ -1381,9 +1571,6 @@ def test_asset_availability_is_read_only_and_checks_local_identity(tmp_path: Pat
             ):
                 response = await client.get("/api/assets/availability", params=query)
                 assert response.status == 400
-            assert await (await client.get("/api/assets/catalog?scope=local")).json() == {
-                "assets": []
-            }
             assert not list(vault.root.glob(".ingest-*"))
             assert not (vault.root / ".upload-observations").exists()
         finally:
@@ -1571,6 +1758,7 @@ def test_asset_get_falls_through_to_resolver(tmp_path: Path) -> None:
     async def scenario() -> None:
         client = await make_client(tmp_path, resolver=OneFileResolver())
         try:
+            client.app[LIBRARY_KEY].store.grant_asset("local", digest, mounted)
             resp = await client.get(f"/api/assets/{digest}")
             assert resp.status == 200
             assert await resp.read() == payload
@@ -1593,11 +1781,14 @@ def test_asset_get_falls_through_to_resolver(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("destination", ("anonymous", "named", "transfer"))
-def test_upload_declared_digest_and_limits(tmp_path: Path, destination: str) -> None:
+@pytest.mark.parametrize("limited", (False, True, None))
+def test_upload_declared_digest_and_limits(
+    tmp_path: Path, destination: str, limited: bool | None
+) -> None:
     async def oversized_chunks():
         yield b"x" * 32
         await asyncio.sleep(0)
-        yield b"x" * 33
+        yield b"x" * 65
 
     async def scenario() -> None:
         root = tmp_path / "imports"
@@ -1608,7 +1799,11 @@ def test_upload_declared_digest_and_limits(tmp_path: Path, destination: str) -> 
         client = await make_client(
             tmp_path,
             upload_limit=96,
-            upload_limits={"generic": 64, "media/image": 2**40},
+            **(
+                {}
+                if limited is None
+                else {"upload_limits": {"generic": 64, "media/image": 2**40} if limited else None}
+            ),
             resolver=mounts,
             upload_writer=AssetWriter(mounts),
             project_folders_for=lambda _project: AssetFolderContext(("imports",)),
@@ -1623,13 +1818,19 @@ def test_upload_declared_digest_and_limits(tmp_path: Path, destination: str) -> 
             guidance = await client.get("/api/assets/upload-limits")
             assert guidance.status == 200
             assert guidance.headers["Cache-Control"] == "no-store"
-            assert await guidance.json() == {
-                "generic": 64,
+            expected_limits = {
+                "generic": 96 if limited is None else 64,
                 "media/image": 256 * 1024**2,
                 "media/audio": 1024**3,
                 "media/video": 1024**3,
                 "media/model3d": 1024**3,
+                "data/latent": 1024**3,
             }
+            assert await guidance.json() == (None if limited is False else expected_limits)
+            catalog = await (await client.get("/api/nodes")).json()
+            assert catalog["dinkster"]["uploadLimits"] == (
+                None if limited is False else expected_limits
+            )
             body = b'{"graphs": {}}'
             resp = await client.post(
                 path, data=body, headers={**headers, "X-Dinkster-Digest": DIGEST_B}
@@ -1643,16 +1844,38 @@ def test_upload_declared_digest_and_limits(tmp_path: Path, destination: str) -> 
             assert resp.status == 201
             saved_files = sorted(entry.name for entry in root.iterdir())
 
-            assert (await client.post(path, data=b"x" * 65, headers=headers)).status == 413
-            assert (await client.post(path, data=oversized_chunks(), headers=headers)).status == 413
+            oversized = b"x" * 97
+            headers["X-Dinkster-Digest"] = digest_bytes(oversized)
+            for index, data in enumerate((oversized, oversized_chunks())):
+                response = await client.post(path, data=data, headers=headers)
+                expected = (
+                    413
+                    if limited is not False
+                    else 201
+                    if destination == "named" or index == 0
+                    else 200
+                )
+                assert response.status == expected
             assert (await client.post(path, data=b"", headers=headers)).status == 400
             if destination == "named":
                 assert (root / "source.bin").read_bytes() == body
-                assert sorted(entry.name for entry in root.iterdir()) == saved_files
+                if limited is not False:
+                    assert sorted(entry.name for entry in root.iterdir()) == saved_files
+                else:
+                    assert sorted(entry.read_bytes() for entry in root.glob("*.bin")) == [
+                        oversized,
+                        oversized,
+                        body,
+                    ]
                 assert client.app[LIBRARY_KEY].vault.digests() == []
-            elif destination == "transfer":
+            else:
                 assert not (root / "source.bin").exists()
-                assert client.app[LIBRARY_KEY].vault.digests() == [digest_bytes(body)]
+                expected_digests = [digest_bytes(body)]
+                if limited is False:
+                    expected_digests.append(digest_bytes(oversized))
+                    fetched = await client.get(f"/api/assets/{digest_bytes(oversized)}")
+                    assert await fetched.read() == oversized
+                assert sorted(client.app[LIBRARY_KEY].vault.digests()) == sorted(expected_digests)
             assert not list(client.app[LIBRARY_KEY].vault.root.glob(".media-upload-*"))
             boundary = b"b" * 64
             accepted = await client.post("/api/assets", data=boundary)
@@ -1664,10 +1887,11 @@ def test_upload_declared_digest_and_limits(tmp_path: Path, destination: str) -> 
     run_scenario(scenario())
 
 
-def test_project_node_catalog_tracks_used_and_added_packs_without_changing_other_projects(
+def test_project_node_catalog_defaults_to_installed_packs_and_preserves_explicit_selection(
     tmp_path: Path,
 ) -> None:
     from dinkster_server import PackInfo
+    from dinkster_server.auth import Principal, StaticBearerAuthenticator
     from dinkster_server.projects import add_project_routes
 
     async def scenario() -> None:
@@ -1685,10 +1909,51 @@ def test_project_node_catalog_tracks_used_and_added_packs_without_changing_other
             library=library,
             packs={"tools": PackInfo("Tools"), "other": PackInfo("Other", version="8.0")},
             node_packs={"test.echo": "tools", "other.tool": "other"},
+            authenticator=StaticBearerAuthenticator(
+                {
+                    "writer": Principal(
+                        "writer",
+                        {"local": frozenset({"assets:read", "assets:write", "schemas:read"})},
+                    ),
+                    "reader": Principal("reader", {"local": frozenset({"assets:read"})}),
+                }
+            ),
         )
         add_project_routes(app, tmp_path, engine_version="0.0.15")
-        async with TestClient(TestServer(app)) as client:
+        async with TestClient(
+            TestServer(app), headers={"Authorization": "Bearer writer"}
+        ) as client:
             await client.post("/api/projects", json={"id": "film"})
+            writable = await (await client.get("/api/projects/film/needs")).json()
+            assert writable["canWrite"] is True
+            readonly = await (
+                await client.get(
+                    "/api/projects/film/needs", headers={"Authorization": "Bearer reader"}
+                )
+            ).json()
+            assert readonly["canWrite"] is False
+            assert readonly["hasInstalledNodes"] is True
+            for project in ("default", "film"):
+                fresh = await (await client.get(f"/api/nodes?project={project}")).json()
+                assert set(fresh["nodes"]) == set(schemas)
+                assert set(fresh["packs"]) == {"core", "tools", "other"}
+            updated = await client.patch(
+                "/api/projects/default",
+                json={"revision": 1, "patch": {"packs": {"extra": ["wanted"]}}},
+            )
+            assert updated.status == 200, await updated.text()
+            assert (await updated.json())["project"]["packs"]["allInstalled"] is True
+            assert set(
+                (await (await client.get("/api/projects/default/needs")).json())["extra"]
+            ) == {"core", "tools", "other", "wanted"}
+            assert set(
+                (await (await client.get("/api/nodes?project=default")).json())["nodes"]
+            ) == set(schemas)
+            narrowed = await client.patch(
+                "/api/projects/film",
+                json={"revision": 1, "patch": {"packs": {"extra": [], "allInstalled": False}}},
+            )
+            assert narrowed.status == 200, await narrowed.text()
             document = {
                 "format": "dinkster-workflow",
                 "formatVersion": 1,
@@ -1716,11 +1981,11 @@ def test_project_node_catalog_tracks_used_and_added_packs_without_changing_other
             assert set(film["nodes"]) == {"core.tool", "test.echo"}
             assert set(film["packs"]) == {"core", "tools"}
             default = await (await client.get("/api/nodes?project=default")).json()
-            assert set(default["nodes"]) == {"core.tool"}
-            assert set(default["packs"]) == {"core"}
+            assert set(default["nodes"]) == set(schemas)
+            assert set(default["packs"]) == {"core", "tools", "other"}
             assert len((await (await client.get("/api/nodes")).json())["nodes"]) == 3
             added = await client.patch(
-                "/api/projects/film", json={"revision": 1, "patch": {"packs": {"extra": ["other"]}}}
+                "/api/projects/film", json={"revision": 2, "patch": {"packs": {"extra": ["other"]}}}
             )
             assert added.status == 200, await added.text()
             assert set(
@@ -1728,7 +1993,7 @@ def test_project_node_catalog_tracks_used_and_added_packs_without_changing_other
             ) == set(schemas)
             assert await (await client.get("/api/nodes?project=default")).json() == default
             removed = await client.patch(
-                "/api/projects/film", json={"revision": 2, "patch": {"packs": {"extra": []}}}
+                "/api/projects/film", json={"revision": 3, "patch": {"packs": {"extra": []}}}
             )
             assert removed.status == 200
             assert await (await client.get("/api/nodes?project=film")).json() == film
@@ -1793,8 +2058,28 @@ def test_project_node_catalog_tracks_used_and_added_packs_without_changing_other
             assert invalid["unknown"] == [{"scope": "local", "id": invalid_record["id"]}]
             assert [pack["pack"] for pack in invalid["packs"]] == ["tools"]
             assert (await client.get("/api/nodes?project=missing")).status == 404
-            await client.delete("/api/projects/film", json={"revision": 3})
+            restored = await client.patch(
+                "/api/projects/film",
+                json={"revision": 4, "patch": {"packs": {"extra": [], "allInstalled": True}}},
+            )
+            assert restored.status == 200, await restored.text()
+            assert set(
+                (await (await client.get("/api/nodes?project=film")).json())["nodes"]
+            ) == set(schemas)
+            deleted = await client.delete("/api/projects/film", json={"revision": 5})
+            assert deleted.status == 200, await deleted.text()
             assert (await client.get("/api/nodes?project=film")).status == 404
+        empty_library = ServerLibrary(
+            AssetVault(tmp_path / "empty-vault"), LibraryStore(tmp_path / "empty.sqlite")
+        )
+        empty_app = create_app(
+            make_engine, {}, library=empty_library, packs={"metadata": PackInfo("Metadata")}
+        )
+        add_project_routes(empty_app, tmp_path / "empty", engine_version="0.0.15")
+        async with TestClient(TestServer(empty_app)) as client:
+            empty = await (await client.get("/api/projects/default/needs")).json()
+            assert empty["hasInstalledNodes"] is False
+            assert empty["canWrite"] is True
         library.store.close()
 
     run_scenario(scenario())
@@ -2136,7 +2421,7 @@ def test_concurrent_project_runs_retry_compatible_revision_changes(
             project = (await (await client.get("/api/projects/default")).json())["project"]
             assert project["environment"]["id"] == "a" * 32
             assert project["environment"]["lastSnapshot"] == "3"
-            assert project["packs"] == {"extra": []}
+            assert project["packs"] == {"extra": [], "allInstalled": True}
 
     run_scenario(scenario())
 
@@ -2521,9 +2806,11 @@ def test_saved_workflow_updates_project_needs_without_changing_legacy_schema(
                         "publisher": None,
                     }
                 ],
-                "extra": [],
+                "extra": ["core"],
                 "unknown": [],
                 "installed": [{"pack": "core", "version": None}],
+                "hasInstalledNodes": True,
+                "canWrite": True,
             }
             registered = await client.post("/api/projects", json={"id": "film"})
             assert registered.status == 200
@@ -2612,9 +2899,11 @@ def test_saved_workflow_updates_project_needs_without_changing_legacy_schema(
             needs = await (await client.get("/api/projects/default/needs")).json()
             assert needs == {
                 "packs": [],
-                "extra": [],
+                "extra": ["core"],
                 "unknown": [{"scope": "local", "id": record["id"]}],
                 "installed": [{"pack": "core", "version": None}],
+                "hasInstalledNodes": True,
+                "canWrite": True,
             }
             deleted = await client.delete("/api/projects/film", json={"revision": 1})
             assert deleted.status == 200
@@ -2689,7 +2978,7 @@ def test_library_crud_over_http(tmp_path: Path) -> None:
                     "mediaType": WORKFLOW_MEDIA_TYPE,
                 },
             )
-            assert resp.status == 409
+            assert resp.status == 404
 
             resp = await client.post(
                 "/api/library",
@@ -2726,7 +3015,7 @@ def test_library_crud_over_http(tmp_path: Path) -> None:
             resp = await client.patch(
                 path, json={"scope": "local", "revision": 2, "digest": DIGEST_B}
             )
-            assert resp.status == 409  # bytes not held
+            assert resp.status == 404  # no scoped grant
 
             # DELETE removes the record, never the bytes.
             assert (await client.delete(path + "?scope=other")).status == 404

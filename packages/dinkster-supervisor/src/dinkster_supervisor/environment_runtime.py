@@ -29,7 +29,17 @@ from urllib.request import (
 )
 
 from .environment_listener import PublicListener, read_response_compression, read_runtime_offline
-from .environment_process import cancel_pending_process, prepare_process, process_state
+from .environment_process import (
+    cancel_pending_process,
+    prepare_process,
+    process_document,
+    process_state,
+)
+from .environment_sandbox import (
+    internet_addresses,
+    read_sandbox_settings,
+    sandbox_command_arguments,
+)
 from .environment_state import (
     EnvironmentError,
     Generation,
@@ -39,11 +49,15 @@ from .environment_state import (
     read_current,
     read_document,
     read_environment_identity,
+    write_document,
     writer_lock,
 )
+from .home_context import installation_context
 
 __all__ = [
     "engine_assignments",
+    "engine_connection",
+    "engine_provenance",
     "engine_status",
     "generation_runtime_lock",
     "generation_runtime_reason",
@@ -75,11 +89,14 @@ def generation_runtime_lock(root: Path) -> Generator[None]:
 
 def run_generation(root: Path, command: list[str]) -> int:
     """Keep the active interpreter protected from collection while a tool uses it."""
+    from .environment_removal import require_complete_installation
+
     if command[:1] == ["--"]:
         command = command[1:]
     if not command:
         raise EnvironmentError("run requires a command after --")
     with writer_lock(root):
+        require_complete_installation(root)
         current = read_current(root)
         if current is None:
             raise EnvironmentError("environment has no active snapshot; run develop or setup first")
@@ -110,6 +127,8 @@ def run_generation(root: Path, command: list[str]) -> int:
 
 def sandbox_readiness(root: Path, generation: int) -> dict[str, object]:
     """Ask the selected engine's worker launcher, not the tools host, about isolation."""
+    if (context := installation_context(root)) is not None:
+        return cast("dict[str, object]", context.call(root, "readiness", generation))
     with generation_runtime_lock(root):
         target = root / "builds" / str(generation)
         Generation.read(target / "build.json")
@@ -255,11 +274,16 @@ def start_engine(
 ) -> dict[str, object]:
     """Start one generation through its identity-bound managed supervisor."""
     root = Path(root)
+    if (root / "pack-sandbox.json").exists():
+        sandbox_packs = read_sandbox_settings(root)["sandboxPacks"]
     if sandbox_packs:
         readiness = sandbox_readiness(root, generation)
         if not readiness["available"]:
             raise EnvironmentError(f"pack sandbox unavailable: {readiness['detail']}")
     with generation_runtime_lock(root):
+        from .environment_removal import require_complete_installation
+
+        require_complete_installation(root)
         return _start_engine(
             root,
             generation,
@@ -365,10 +389,20 @@ def _start_engine(
     token = secrets.token_urlsafe(32)
     lifecycle = _process_directory(_runtime_path(root, name, generation), instance)
     url = listener.url(port)
+    library = library_root(root)
+    library_path = Path(library).resolve()
+    library_path.mkdir(parents=True, exist_ok=True)
+    library_stat = library_path.stat()
     record: dict[str, object] = {
         "publicListener": listener.document(),
         "responseCompression": compression,
         "runtimeOffline": runtime_offline,
+        "environmentId": identity,
+        "library": {
+            "path": str(library_path),
+            "device": library_stat.st_dev,
+            "inode": library_stat.st_ino,
+        },
         "name": name,
         "generation": generation,
         "port": port,
@@ -402,7 +436,6 @@ def _start_engine(
     bound_endpoint = isinstance(capabilities, list) and "bound-endpoint/1" in capabilities
     from dinkster_store import library_lock
 
-    library = library_root(root)
     command = [
         sys.executable,
         "-m",
@@ -454,7 +487,12 @@ def _start_engine(
         ),
     ]
     if sandbox_packs:
-        command.append("--sandbox-packs")
+        metadata = installation_pack_metadata(root, name, snapshot=generation)
+        if not metadata["available"]:
+            raise EnvironmentError(str(metadata.get("message", "pack metadata unavailable")))
+        command.extend(
+            sandbox_command_arguments(cast("list[dict[str, object]]", metadata["packs"]))
+        )
     if selected_packs:
         command.append("--selected-packs")
     if frontend_root is not None:
@@ -462,6 +500,9 @@ def _start_engine(
     if frontend_dev is not None:
         command.extend(["--frontend-dev", frontend_dev])
     prepare_process(lifecycle, instance)
+    if activation_journal is not None:
+        # Only the supervisor can publish an address it has actually bound.
+        write_document(lifecycle / "listener.json", {"instance": instance, "port": None})
     _write_record(root, name, record)
     log_path = _runtime_path(root, name, generation).with_suffix(".log")
     with log_path.open("ab") as log:
@@ -561,6 +602,9 @@ def _startup_failure(
 
 def stop_engine(root: Path, name: str, *, generation: int | None = None) -> None:
     """Stop only the supervisor whose live status proves its recorded identity."""
+    if (context := installation_context(root)) is not None:
+        context.call(root, "stop", name, generation)
+        return
     _validate_name(name)
     root = Path(root)
     selected = generation if generation is not None else read_current(root)
@@ -629,6 +673,8 @@ def stop_engine(root: Path, name: str, *, generation: int | None = None) -> None
 
 def engine_status(root: Path) -> tuple[dict[str, object], ...]:
     """Return the selected generation's engines without trusting a reused PID."""
+    if (context := installation_context(root)) is not None:
+        return tuple(cast("list[dict[str, object]]", context.call(root, "status")))
     runtime = Path(root) / "runtime"
     if not runtime.is_dir():
         return ()
@@ -640,6 +686,62 @@ def engine_status(root: Path) -> tuple[dict[str, object], ...]:
     for path in sorted(paths):
         rows.append(_public_row(_inspect(_parse_record(path))))
     return tuple(rows)
+
+
+def engine_provenance(root: Path, name: str) -> dict[str, object] | None:
+    """The ready local runtime's verified identity, never an HTTP claim alone."""
+    if _ENGINE_NAME.fullmatch(name) is None:
+        return None
+    generation = read_current(root)
+    if generation is None:
+        return None
+    record = _load_record(root, name, generation)
+    identity = read_environment_identity(root)
+    if record is None or identity is None or record.get("environmentId") != identity:
+        return None
+    inspected = _inspect(record)
+    library = Path(library_root(root))
+    if (
+        inspected["state"] != "ready"
+        or not _identity_matches(inspected)
+        or not isinstance(inspected["_engineInstance"], str)
+        or not inspected["_engineInstance"]
+        or not library.is_absolute()
+    ):
+        return None
+    library = library.resolve()
+    identity_stat = library.stat()
+    filesystem = {
+        "path": str(library),
+        "device": identity_stat.st_dev,
+        "inode": identity_stat.st_ino,
+    }
+    if record.get("library") != filesystem:
+        return None
+    return {
+        "installation": {"id": identity, "root": str(root.resolve())},
+        "engine": {
+            "name": name,
+            "generation": generation,
+            "instance": inspected["instance"],
+            "url": inspected["url"],
+        },
+        "library": filesystem,
+        "processInstance": inspected["_engineInstance"],
+    }
+
+
+def engine_connection(root: Path, name: str) -> dict[str, str]:
+    """The verified supervisor endpoint and public instance identity, never its shutdown token."""
+    _validate_name(name)
+    generation = read_current(root)
+    record = None if generation is None else _load_record(root, name, generation)
+    if record is None:
+        raise EnvironmentError("engine has no supervisor record")
+    inspected = _inspect(record)
+    if not _identity_matches(inspected):
+        raise EnvironmentError("engine supervisor identity is not verified")
+    return {key: cast("str", inspected[key]) for key in ("url", "instance")}
 
 
 def engine_assignments(root: Path, generation: int) -> list[dict[str, object]]:
@@ -683,7 +785,7 @@ def generation_runtime_reason(
             state_path = lifecycle / "state.json"
             if state_path.is_symlink():
                 raise EnvironmentError("collection refuses linked lifecycle state")
-            instance = read_document(state_path).get("instance")
+            instance = process_document(lifecycle).get("instance")
             if (
                 not isinstance(instance, str)
                 or not instance
@@ -695,7 +797,7 @@ def generation_runtime_reason(
                 return "managed supervisor is live or its child cleanup is unproven"
             if (
                 state == "stopped"
-                and read_document(state_path).get("descendantsStopped") is not True
+                and process_document(lifecycle).get("descendantsStopped") is not True
             ):
                 if sys.platform == "darwin":
                     from .macos_process_family import RESTART_REQUIRED, supersede_stopped_receipt
@@ -789,8 +891,87 @@ def _validate_name(name: str) -> None:
         raise EnvironmentError("engine name must be a portable engine id")
 
 
+def installation_pack_metadata(
+    root: Path, name: str, *, snapshot: int | None = None
+) -> dict[str, object]:
+    """Ask the selected snapshot for installed requests without starting an engine."""
+    if (context := installation_context(root)) is not None:
+        result = cast("dict[str, object]", context.call(root, "packs", name, snapshot))
+        result["root"] = str(root)
+        return result
+    _validate_name(name)
+    answer: dict[str, object] = {
+        "root": str(root),
+        "engine": name,
+        "snapshot": None,
+        "available": False,
+        "packs": None,
+    }
+    try:
+        current = read_current(root) if snapshot is None else snapshot
+        if current is None:
+            raise EnvironmentError("no installed snapshot")
+        answer["snapshot"] = str(current)
+        generation = root / "builds" / str(current)
+        result = subprocess.run(
+            [
+                str(interpreter(generation)),
+                "-I",
+                "-B",
+                "-m",
+                "dinkster.manager",
+                "--root",
+                "",
+                "pack-metadata",
+                "--generation",
+                str(generation),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if result.returncode:
+            raise EnvironmentError(
+                "installed pack metadata is unavailable; update or repair this installation"
+            )
+        metadata = json.loads(result.stdout)
+        if not isinstance(metadata, dict):
+            raise EnvironmentError("invalid installed pack metadata")
+        packs = cast("dict[str, object]", metadata).get("packs")
+        if not isinstance(packs, list):
+            raise EnvironmentError("invalid installed pack metadata")
+        if snapshot is None and read_current(root) != current:
+            raise EnvironmentError("installation changed; read its packs again")
+        settings = read_sandbox_settings(root)
+        for row in cast("list[dict[str, object]]", packs):
+            origins = row.get("networkOrigins")
+            row["internetAddresses"] = (
+                internet_addresses(str(row["pack"]), cast("list[str]", origins), settings)
+                if isinstance(origins, list)
+                else None
+            )
+            graphics_value = row.get("graphicsCard")
+            graphics: dict[str, object] = (
+                cast("dict[str, object]", graphics_value)
+                if isinstance(graphics_value, dict)
+                else {"requested": None, "granted": None}
+            )
+            row["graphicsCard"] = graphics
+            graphics["granted"] = (
+                settings["sandboxPacks"] and graphics["requested"] is True
+                if graphics["requested"] is not None
+                else None
+            )
+        answer.update(available=True, packs=cast("list[object]", packs))
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        answer["message"] = str(exc)
+    return answer
+
+
 def engine_log_tail(root: Path, name: str) -> dict[str, str | bool]:
     """Read at most 64 KiB of the current snapshot's engine output, even after stop."""
+    if (context := installation_context(root)) is not None:
+        return cast("dict[str, str | bool]", context.call(root, "log", name))
     _validate_name(name)
     generation = read_current(root)
     empty: dict[str, str | bool] = {"available": False, "text": "", "truncated": False}
@@ -886,6 +1067,7 @@ def _inspect(record: dict[str, object]) -> dict[str, object]:
     inspected = dict(record)
     inspected["_verifiedIdentity"] = False
     inspected["_engineExitCode"] = None
+    inspected["_engineInstance"] = None
     lifecycle = cast("Path", record["_processState"])
     if lifecycle.is_dir():
         state = process_state(
@@ -906,7 +1088,11 @@ def _inspect(record: dict[str, object]) -> dict[str, object]:
     if listener.is_file():
         binding = read_document(listener)
         port = binding.get("port")
-        if binding.get("instance") != inspected["instance"] or type(port) is not int:
+        if binding.get("instance") != inspected["instance"] or "port" not in binding:
+            raise EnvironmentError("invalid supervisor listener record")
+        if port is None:
+            return inspected
+        if type(port) is not int:
             raise EnvironmentError("invalid supervisor listener record")
         validate_assignment(
             cast("int", inspected["generation"]),
@@ -954,6 +1140,7 @@ def _inspect(record: dict[str, object]) -> dict[str, object]:
     engine = status_document.get("engine")
     if isinstance(engine, dict):
         inspected["_engineExitCode"] = cast("dict[str, object]", engine).get("exitCode")
+        inspected["_engineInstance"] = cast("dict[str, object]", engine).get("instance")
     return inspected
 
 

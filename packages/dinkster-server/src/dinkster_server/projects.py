@@ -123,9 +123,10 @@ async def workflow_record_wire(
     if client is None or record.media_type != "application/x-dinkster-workflow+json":
         return wire
     from .app import STATE_KEY
-    from .library import LIBRARY_KEY
+    from .library import LIBRARY_KEY, require_asset_read
     from .workflow_facts import workflow_facts
 
+    await require_asset_read(request, record.digest, scope=record.scope)
     library = request.app[LIBRARY_KEY]
 
     def read_facts() -> dict[str, object] | None:
@@ -171,15 +172,33 @@ async def workflow_record_wire(
 
 async def project_needs(request: web.Request, identifier: str) -> dict[str, object]:
     from .app import STATE_KEY
-    from .library import LIBRARY_KEY
+    from .auth import principal_for, resolve_scope
+    from .library import LIBRARY_KEY, require_asset_read
     from .workflow_facts import workflow_facts
 
     selected = await request.app[PROJECTS_KEY].call(
         "projects.needs", id=identifier, includeWorkflows=True
     )
+    workflows = cast("list[dict[str, str]]", selected["workflows"])
+    # Scope refusal must not reveal whether another record has a byte grant.
+    try:
+        for record in workflows:
+            resolve_scope(principal_for(request), "assets:read", record["scope"])
+    except web.HTTPForbidden as error:
+        raise web.HTTPForbidden(
+            text='{"error": "project needs are unavailable"}', content_type="application/json"
+        ) from error
+    for record in workflows:
+        try:
+            await require_asset_read(request, record["digest"], scope=record["scope"])
+        except web.HTTPNotFound as error:
+            raise web.HTTPConflict(
+                text='{"error": "project needs are unavailable"}', content_type="application/json"
+            ) from error
     state = request.app[STATE_KEY]
     library = request.app[LIBRARY_KEY]
     schemas, node_packs = state.schemas, state.node_packs
+    can_write = principal_for(request).allows("assets:write")
     installed = [
         {"pack": pack, "version": info.version or None}
         for pack, info in sorted(state.packs.items())
@@ -188,7 +207,7 @@ async def project_needs(request: web.Request, identifier: str) -> dict[str, obje
     def compute() -> dict[str, object]:
         packs: dict[str, dict[str, object]] = {}
         unknown: list[dict[str, object]] = []
-        for record in cast("list[dict[str, str]]", selected["workflows"]):
+        for record in workflows:
             try:
                 data = AssetRef(
                     record["digest"], record["name"], 0, resolver=library.vault
@@ -210,9 +229,18 @@ async def project_needs(request: web.Request, identifier: str) -> dict[str, obje
                     packs[json.dumps(pack, sort_keys=True)] = pack
         return {
             "packs": [packs[key] for key in sorted(packs)],
-            "extra": selected["extra"],
+            "extra": (
+                sorted(
+                    set(cast("list[str]", selected["extra"]))
+                    | {cast("str", pack["pack"]) for pack in installed}
+                )
+                if selected["allInstalled"]
+                else selected["extra"]
+            ),
             "unknown": unknown,
             "installed": installed,
+            "hasInstalledNodes": bool(schemas),
+            "canWrite": can_write,
         }
 
     return await asyncio.to_thread(compute)
@@ -309,8 +337,10 @@ def add_project_routes(
         )
         relay: asyncio.Task[None] | None = None
         try:
-            if "changes.head" not in cast("list[str]", client.sync.hello["capabilities"]):
-                raise LibraryError("capability", "Library change relay requires updated tools.")
+            if not {"changes.head", "projects.pack-selection"}.issubset(
+                cast("list[str]", client.sync.hello["capabilities"])
+            ):
+                raise LibraryError("capability", "Project library requires updated tools.")
             identity = os.environ.get("DINKSTER_ENGINE_IDENTITY")
             if identity is not None:
                 value: object = json.loads(identity)

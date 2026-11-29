@@ -5,9 +5,9 @@ composed in dinkster-serve, dinkster-server stays mount-agnostic, and this
 module is the seam.
 
 - GET    /api/mounts                     every mount: id, mode, source,
-                                         state, entryCount/scanProgress/error; operator
-                                         mounts include real path, semantic
-                                         model mounts include kind instead
+                                         state, entryCount, folderSize, scanProgress,
+                                         error/saveError; operator mounts include real path,
+                                         semantic model mounts include kind instead
 - GET    /api/mounts/{id}/list?path=     one level of a mount's virtual
                                          tree (file-picker navigation)
 - GET    /api/mounts/{id}/entries?q=&path=&recursive=&cursor=&limit=
@@ -17,6 +17,7 @@ module is the seam.
                                          mismatch)
 - POST   /api/mounts                     {id, path, mode?, priority?} grant a
                                          directory at runtime
+- PUT    /api/mounts/{id}/access         {mode, revision} change save access
 - DELETE /api/mounts/{id}                revoke a config-sourced grant
 
 The mutation half is policy-gated (--allow-mount-changes): the routes
@@ -33,16 +34,29 @@ and cannot be deleted here - re-point the config instead.
 Every mutation and every finished scan publishes {"type":
 "mounts_changed"} non-droppable, the schema_changed pattern: a ping to
 refetch GET /api/mounts, never a diff.
+
+folderSize is {status: "available", bytes: N, folder: "opaque identity"} or
+{status: "unavailable"}. It observes logical regular-file bytes in finished
+grants without hashing, excluding hidden/ignored files, partial downloads,
+indexes and child symlinks. Alias grants share a canonical-folder identity;
+overlapping parent/child grants are separate observations, not additive disk
+usage. Reads share a cooperative one-second budget, with at most 100,000
+entries and 64 directory levels per grant; an OS call can outlast that budget.
+Failed, incomplete, pending and restart-required observations have no byte
+count. Empty is zero.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import os
+import re
+import stat
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import replace
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from threading import RLock
@@ -58,6 +72,8 @@ from dinkster_assets import (
     MountTable,
     dump_mounts,
     is_asset_kind,
+    load_mounts,
+    load_output_mount,
 )
 from dinkster_assets.identity import require_digest
 from dinkster_assets.integrity import verified_local_path
@@ -68,7 +84,7 @@ from dinkster_protocol import AssetFolderContext
 from dinkster_schema import core_logger
 from dinkster_server import STATE_KEY, decode_cursor, encode_cursor
 from dinkster_server.auth import principal_for, resolve_scope
-from dinkster_server.library import LIBRARY_KEY, run_owned_thread
+from dinkster_server.library import ASSET_GRANTS_KEY, LIBRARY_KEY, import_file, run_owned_thread
 from dinkster_server.lookups import announce_asset_kinds
 from dinkster_server.projects import PROJECTS_KEY, validate_project
 from dinkster_values.asset_folders import use_asset_folders
@@ -76,6 +92,7 @@ from dinkster_values.asset_folders import use_asset_folders
 from .model_settings import ModelSettings, ModelSettingsConflict
 from .model_settings_api import add_model_settings_routes
 from .project_folders import ProjectFolders
+from .storelock import StoreLockTimeout, hold_lock
 
 __all__ = ["MountService", "add_mount_routes"]
 
@@ -86,6 +103,17 @@ _log = core_logger("mounts")
 _PAGE_LIMIT_DEFAULT = 100
 _PAGE_LIMIT_MAX = 500
 _SCAN_PROGRESS_INTERVAL = 1.0
+
+
+class MountSettingsConflict(MountsError):
+    """A different writer changed filesystem grants after this edit was opened."""
+
+
+def _mount_revision(
+    mounts: Sequence[MountDef], output: str | None, revision: int | None = None
+) -> str:
+    configuration = dump_mounts(mounts, output_mount=output)
+    return hashlib.sha256(f"{revision}:{configuration}".encode()).hexdigest()
 
 
 def _json_error(status: int, message: str) -> web.Response:
@@ -130,6 +158,7 @@ class MountService:
         self.settings_table = table
         self._config_path = config_path
         self._scan_lock = asyncio.Lock()
+        self._folder_size_lock = asyncio.Lock()
         self._tasks: set[asyncio.Task[None]] = set()
         self._queued_scans: set[str] = set()
         self._resolution_store: ResolutionStore | None = None
@@ -218,6 +247,7 @@ class MountService:
             )
             or self.table.output_mount != self.settings_table.output_mount
             or self.model_modes() != self.model_modes(settings=True)
+            or self.model_settings() != self.model_settings(settings=True)
         )
         return {"restartRequired": changed, "pendingRemovals": removed}
 
@@ -227,11 +257,16 @@ class MountService:
             return ()
         with self._model_lock:
             settings = ModelSettings.load(self.library)
-            if settings == self._model_settings:
+            desired = {mount.id: mount for mount in settings.prepare()}
+            if settings == self._model_settings and desired == {
+                str(row["id"]): self.settings_table.get(str(row["id"]))
+                for row in self.settings_table.descriptors()
+                if row["source"] == "shared-models"
+            }:
                 return ()
-            desired = {mount.id: mount for mount in settings.mounts()}
             candidate = self.copy_settings()
-            for mount_id in desired:
+            for mount in settings.mounts(include_absent=True):
+                mount_id = mount.id
                 if (
                     candidate.get(mount_id) is not None
                     and candidate.source(mount_id) != "shared-models"
@@ -268,11 +303,13 @@ class MountService:
             assert live_settings is not None
             self.projects.initialize(
                 self.mount_ids(),
-                shared_defaults=tuple(mount.id for mount in live_settings.mounts()),
+                shared_defaults=tuple(
+                    mount.id for mount in live_settings.mounts(include_absent=True)
+                ),
                 groups=tuple(
                     tuple(
                         mount.id
-                        for mount in replace(location, kind="").mounts(0)
+                        for mount in replace(location, kind="").mounts(0, include_absent=True)
                         if self.table.get(mount.id) is None
                         or self.table.source(mount.id) == "shared-models"
                     )
@@ -303,7 +340,13 @@ class MountService:
         }
 
     def update_project(
-        self, project: str, mounts: object, output: str | None, *, input_mount: str | None = None
+        self,
+        project: str,
+        mounts: object,
+        output: str | None,
+        *,
+        input_mount: str | None = None,
+        group_choice: tuple[tuple[str, ...], bool] | None = None,
     ) -> None:
         with self._model_lock:
             self.refresh_models()
@@ -311,10 +354,12 @@ class MountService:
                 mount = self.settings_table.get(input_mount)
                 if mount is None or mount.mode != "readwrite":
                     raise MountsError("inputMount must name a writable grant")
+                mount.require_writable()
             if output is not None:
                 mount = self.settings_table.get(output)
                 if mount is None or mount.mode != "readwrite":
                     raise MountsError("outputMount must name a writable grant or be null")
+                mount.require_writable()
             if (
                 self.restart_for_changes
                 and self.model_settings(settings=True) != self.model_settings()
@@ -335,11 +380,12 @@ class MountService:
                     if mode == "always-on"
                 ),
                 groups=tuple(
-                    tuple(mount.id for mount in location.mounts(0))
+                    tuple(mount.id for mount in location.mounts(0, include_absent=True))
                     for location in settings.locations
                 )
                 if settings is not None
                 else (),
+                group_choice=group_choice,
                 grant_revision=self._folder_revision,
                 preserve_output=self.library is not None,
             )
@@ -353,13 +399,25 @@ class MountService:
         selected = self.projects.output(project, self.settings_table.output_mount)
         return {
             "project": project,
+            "revision": self.mount_revision(),
             "mounts": [rows[mount_id] for mount_id in order],
-            "outputMount": selected if selected in order else None,
+            "outputMount": selected
+            if selected in order and not rows[selected].get("saveError")
+            else None,
             "inputMount": self.projects.input(project, None),
             "activeOutputMount": self.project_context(project).output_mount,
             "mountChangesAllowed": self.allow_changes,
             **self.pending_changes(),
         }
+
+    def mount_revision(self) -> str:
+        return _mount_revision(
+            self.settings_table.config_defs(),
+            self.settings_table.output_mount
+            if self.settings_table.source(self.settings_table.output_mount or "") == "config"
+            else None,
+            self._folder_revision,
+        )
 
     def project_context(self, project: str) -> AssetFolderContext:
         self.refresh_models()
@@ -368,8 +426,11 @@ class MountService:
             self.table.set_model_file_selections(settings.file_selections())
         order = self.projects.ordered(project, self.mount_ids(), modes=self.model_modes())
         output = self.projects.output(project, self.table.output_mount)
+        unavailable = {str(row["id"]) for row in self.table.descriptors() if row.get("saveError")}
         return AssetFolderContext(
-            order, output if output in order else None, self.projects.hidden_models(project)
+            order,
+            output if output in order and output not in unavailable else None,
+            self.projects.hidden_models(project),
         )
 
     def attach_resolution_store(self, store: ResolutionStore, scopes: tuple[str, ...]) -> None:
@@ -402,6 +463,7 @@ class MountService:
         table: MountTable | None = None,
         *,
         registration: tuple[str, str, bool] | None = None,
+        expected_revision: str | None = None,
     ) -> None:
         """Durably replace settings before publishing changed live grants."""
         table = self.settings_table if table is None else table
@@ -427,14 +489,23 @@ class MountService:
         )
         tmp = self._config_path.with_name(self._config_path.name + f".tmp-{os.getpid()}")
         self._config_path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            with tmp.open("w", encoding="utf-8", newline="\n") as file:
-                file.write(text)
-                file.flush()
-                os.fsync(file.fileno())
-            os.replace(tmp, self._config_path)
-        finally:
-            tmp.unlink(missing_ok=True)
+        with hold_lock(self._config_path.with_suffix(".lock"), timeout=5):
+            if expected_revision is not None:
+                current = _mount_revision(
+                    load_mounts(self._config_path), load_output_mount(self._config_path)
+                )
+                if current != expected_revision:
+                    raise MountSettingsConflict(
+                        "mount settings changed on disk; restart before editing"
+                    )
+            try:
+                with tmp.open("w", encoding="utf-8", newline="\n") as file:
+                    file.write(text)
+                    file.flush()
+                    os.fsync(file.fileno())
+                os.replace(tmp, self._config_path)
+            finally:
+                tmp.unlink(missing_ok=True)
 
     def _scan_index(
         self,
@@ -467,6 +538,7 @@ class MountService:
                             cast(int, result["bytesDone"]),
                             cast(int, result["bytesTotal"]),
                             cast(float, result["elapsed"]),
+                            result["state"] == "waiting",
                         )
                     )
                 if result["state"] == "complete":
@@ -490,7 +562,10 @@ class MountService:
             if pending_only and mount_id not in self.table.pending():
                 return
             loop = asyncio.get_running_loop()
-            announced_files_done = 0
+            announced_progress = (0, False)
+            mount = self.table.get(mount_id)
+            store = app.get(ASSET_GRANTS_KEY)
+            granted: set[str] = set()
 
             def publish_progress(progress: AssetScanProgress) -> None:
                 _log.info(
@@ -504,10 +579,11 @@ class MountService:
                 )
 
                 def announce() -> None:
-                    nonlocal announced_files_done
-                    if progress.files_done == announced_files_done:
+                    nonlocal announced_progress
+                    current = (progress.files_done, progress.waiting_for_run)
+                    if current == announced_progress:
                         return
-                    announced_files_done = progress.files_done
+                    announced_progress = current
                     self.refresh_resolution_store()
                     self.publish(app)
 
@@ -515,6 +591,14 @@ class MountService:
                     loop.call_soon_threadsafe(announce)
                 except RuntimeError:
                     pass  # the hashing thread may outlive server shutdown
+
+            def admit_progress(progress: AssetScanProgress) -> None:
+                if progress.files_done and store is not None and self.table.get(mount_id) is mount:
+                    for entry in self.table.entries(mount_id):
+                        if entry.digest not in granted:
+                            store.grant_asset("local", entry.digest, entry.ref(resolver=self.table))
+                            granted.add(entry.digest)
+                publish_progress(progress)
 
             helper = app.get(PROJECTS_KEY)
 
@@ -530,7 +614,7 @@ class MountService:
                     asyncio.to_thread(
                         self.table.scan,
                         mount_id,
-                        on_progress=publish_progress,
+                        on_progress=admit_progress,
                         progress_interval=_SCAN_PROGRESS_INTERVAL,
                         scan_index=scan_index if helper is not None else None,
                     )
@@ -569,10 +653,19 @@ class MountService:
         if mount_id in self._queued_scans:
             return
         self._queued_scans.add(mount_id)
-        task = asyncio.create_task(self.scan(app, mount_id, pending_only=pending_only))
+
+        async def scan_current() -> None:
+            try:
+                await self.scan(app, mount_id, pending_only=pending_only)
+                # A settings change can replace the row while its old scan is running.
+                while mount_id in self.table.pending():
+                    await self.scan(app, mount_id, pending_only=True)
+            finally:
+                self._queued_scans.discard(mount_id)
+
+        task = asyncio.create_task(scan_current())
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
-        task.add_done_callback(lambda _task: self._queued_scans.discard(mount_id))
 
     async def scan_all(self, app: web.Application) -> None:
         for mount_id in self.table.pending():
@@ -588,6 +681,7 @@ class MountService:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
         self._tasks.clear()
+        self._queued_scans.clear()
 
     def publish(
         self,
@@ -613,7 +707,28 @@ async def handle_mounts_list(request: web.Request) -> web.Response:
     project = request.query.get("project", "default")
     await validate_project(request, project)
     try:
+        async with service._folder_size_lock:
+            body = service.project_response(project)
+            rows = cast(list[dict[str, object]], body["mounts"])
+            grants = {
+                str(row["id"]): service.table.get(str(row["id"]))
+                for row in rows
+                if row["state"] == "ready"
+            }
+            sizes = await run_owned_thread(lambda: service.table.folder_sizes(tuple(grants)))
+        await validate_project(request, project)
         body = service.project_response(project)
+        library = request.app.get(LIBRARY_KEY)
+        if library is not None and library.upload_writer is not None:
+            body["importMount"] = library.import_mount_for(project)
+        rows = cast(list[dict[str, object]], body["mounts"])
+        for row in rows:
+            mount_id = str(row["id"])
+            row["folderSize"] = (
+                sizes.get(mount_id, {"status": "unavailable"})
+                if row["state"] == "ready" and service.table.get(mount_id) == grants.get(mount_id)
+                else {"status": "unavailable"}
+            )
         for mount_id in service.table.pending():
             source = service.table.source(mount_id)
             if source == "shared-models" or (service.library is not None and source == "config"):
@@ -626,6 +741,8 @@ async def handle_mounts_list(request: web.Request) -> web.Response:
             row.pop("path", None)
             if "error" in row:
                 row["error"] = "mount unavailable"
+            if "saveError" in row:
+                row["saveError"] = "Cannot save here"
     return web.json_response(body)
 
 
@@ -639,12 +756,19 @@ async def handle_mount_locations(request: web.Request) -> web.Response:
         return _json_error(400, "unknown or repeated location query field")
     project = request.query.get("project", "default")
     await validate_project(request, project)
-    body: dict[str, object] = {"importMount": None, "resolvePath": True}
+    body: dict[str, object] = {
+        "importMount": None,
+        "resolvePath": True,
+        "importFile": False,
+        "importProgress": False,
+    }
     library = request.app.get(LIBRARY_KEY)
     if library is not None:
         body["vault"] = str(library.vault.root.resolve())
         if library.upload_writer is not None and library.project_folders_for is not None:
             body["importMount"] = library.import_mount_for(project)
+            body["importFile"] = service.allow_changes
+            body["importProgress"] = service.allow_changes
     if "digest" in request.query:
         scope = resolve_scope(principal_for(request), "assets:read", request.query.get("scope"))
         try:
@@ -739,6 +863,42 @@ async def handle_mount_locations(request: web.Request) -> web.Response:
     return web.json_response(body, headers={"Cache-Control": "no-store"})
 
 
+async def handle_mount_import_file(request: web.Request) -> web.StreamResponse:
+    _require_operator(request)
+    service = request.app[MOUNTS_KEY]
+    if not service.allow_changes:
+        return _json_error(403, "mount-changes-disabled")
+    if LIBRARY_KEY not in request.app:
+        return _json_error(503, "file-import-unavailable")
+    resolve_scope(principal_for(request), "assets:write", request.query.get("scope"))
+    try:
+        body = await request.json()
+        if (
+            not isinstance(body, dict)
+            or set(body) != {"path", "mediaType"}
+            or not isinstance(body["path"], str)
+            or "\0" in body["path"]
+            or not Path(body["path"]).is_absolute()
+            or not isinstance(body["mediaType"], str)
+            or re.fullmatch(r"[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+", body["mediaType"])
+            is None
+        ):
+            return _json_error(400, "invalid-file-import")
+        descriptor = os.open(
+            body["path"],
+            os.O_RDONLY
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_NOFOLLOW", 0),
+        )
+        with os.fdopen(descriptor, "rb") as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                return _json_error(400, "invalid-file-import")
+            return await import_file(request, source, body["mediaType"])
+    except (ValueError, OSError):
+        return _json_error(400, "file-import-failed")
+
+
 async def handle_mount_resolve_path(request: web.Request) -> web.Response:
     _require_operator(request)
 
@@ -794,6 +954,9 @@ async def handle_mount_resolve_path(request: web.Request) -> web.Response:
                 mount_id
             ) is not grants.get(mount_id):
                 return respond(refused)
+            store = request.app.get(ASSET_GRANTS_KEY)
+            if store is not None and body["scope"] == "local":
+                await run_owned_thread(lambda: store.grant_asset("local", ref.digest, ref))
             service.refresh_resolution_store()
             service.publish(request.app, mount_ids=(mount_id,))
             return respond({"status": "resolved", "asset": ref.to_wire()})
@@ -866,6 +1029,8 @@ async def handle_mount_entries(request: web.Request) -> web.Response:
     Cursors bind scope and ordering, with the virtual path breaking ties.
     ``path`` and ``recursive`` optionally scope a single mount's traversal.
     Repeated ``mount`` values restrict the all-mount route to enabled mounts.
+    A shallow first page includes descendant file counts for each immediate
+    folder, using the same query, kind and project visibility as the entries.
     """
     service = request.app[MOUNTS_KEY]
     mount_id = request.match_info.get("mountId")
@@ -943,19 +1108,35 @@ async def handle_mount_entries(request: web.Request) -> web.Response:
 
     needle = query.lower()
     rows: list[tuple[AssetEntry, str]] = []
+    include_folders = mount_id is not None and not recursive and "cursor" not in request.query
+    folder_counts = (
+        {name: 0 for name in listings[mount_id].folders}
+        if include_folders and mount_id is not None
+        else {}
+    )
     with use_asset_folders(context):
         for item in mount_ids:
             mount_kind = service.table.kind(item)
             scope = f"mounts/{item}/" + (f"{path}/" if path else "")
-            entries = service.table.entries(item) if recursive else listings[item].entries
-            rows.extend(
-                (entry, mount_kind)
-                for entry in entries
-                if entry.virtual_path.startswith(scope)
-                and (not needle or needle in entry.virtual_path.lower())
-                and (not kind or _entry_kind(entry, mount_kind) == kind)
-                and not model_ref_is_hidden(replace(entry.ref(), resolver=service.table))
+            entries = (
+                service.table.entries(item)
+                if recursive or include_folders
+                else listings[item].entries
             )
+            for entry in entries:
+                if (
+                    not entry.virtual_path.startswith(scope)
+                    or (needle and needle not in entry.virtual_path.lower())
+                    or (kind and _entry_kind(entry, mount_kind) != kind)
+                    or model_ref_is_hidden(replace(entry.ref(), resolver=service.table))
+                ):
+                    continue
+                folder, separator, _ = entry.virtual_path[len(scope) :].partition("/")
+                if not recursive and separator:
+                    if include_folders:
+                        folder_counts[folder] = folder_counts.get(folder, 0) + 1
+                    continue
+                rows.append((entry, mount_kind))
     total = len(rows)
     rows.sort(key=lambda row: order_key(row[0]))
     if after is not None:
@@ -965,8 +1146,9 @@ async def handle_mount_entries(request: web.Request) -> web.Response:
         "entries": [_entry_wire(entry, mount_kind) for entry, mount_kind in page],
         "total": total,
     }
-    if mount_id is not None and not recursive and "cursor" not in request.query:
+    if include_folders and mount_id is not None:
         body["folders"] = list(listings[mount_id].folders)
+        body["folderCounts"] = folder_counts
     if remainder:
         body["cursor"] = encode_cursor(bound, order_key(page[-1][0]))
     return web.json_response(body)
@@ -1021,6 +1203,11 @@ async def handle_mount_add(request: web.Request) -> web.Response:
     if not mount.path.is_dir():
         return _json_error(400, f"not a directory: {mount.path}")
     try:
+        if mount.mode == "readwrite":
+            mount.require_writable()
+    except MountsError as exc:
+        return _json_error(400, str(exc))
+    try:
         candidate = service.copy_settings()
         if service.restart_for_changes and service.table.get(mount.id) is not None:
             return _json_error(409, "mount id remains active until restart")
@@ -1049,6 +1236,64 @@ async def handle_mount_add(request: web.Request) -> web.Response:
     descriptor = next(row for row in service.settings_descriptors() if row["id"] == mount.id)
     descriptor.update(service.pending_changes())
     return web.json_response(descriptor, status=201)
+
+
+async def handle_mount_access(request: web.Request) -> web.Response:
+    _require_operator(request)
+    service = request.app[MOUNTS_KEY]
+    if not service.allow_changes:
+        return _json_error(403, "mount-changes-disabled")
+    try:
+        body = await request.json()
+    except json.JSONDecodeError as exc:
+        return _json_error(400, f"invalid JSON: {exc}")
+    if (
+        not isinstance(body, dict)
+        or set(body) != {"mode", "revision"}
+        or body["mode"] not in ("read", "readwrite")
+        or not isinstance(body["revision"], str)
+    ):
+        return _json_error(400, "expected mode and revision")
+    project = request.query.get("project", "default")
+    await validate_project(request, project)
+    mount_id = request.match_info["mountId"]
+    try:
+        service.refresh_grants()
+        if service.mount_revision() != body["revision"]:
+            return _json_error(409, "mount settings changed; refresh before saving")
+        current = service.settings_table.get(mount_id)
+        if current is None:
+            return _json_error(404, f"unknown mount: {mount_id}")
+        if service.settings_table.source(mount_id) != "config":
+            return _json_error(409, "only configured mounts can change save access")
+        if body["mode"] == "read" and (
+            mount_id == service.settings_table.output_mount
+            or service.projects.output_projects(mount_id)
+        ):
+            return _json_error(409, "select replacement output folders before stopping saving")
+        if current.mode == body["mode"]:
+            return web.json_response(service.project_response(project))
+        candidate = service.copy_settings(refresh=False)
+        mounts = tuple(
+            replace(mount, mode=body["mode"]) if mount.id == mount_id else mount
+            for mount in candidate.config_defs()
+        )
+        if body["mode"] == "readwrite":
+            current.require_writable()
+        candidate.apply_configuration(mounts, output_mount=candidate.output_mount)
+        service.persist(candidate, expected_revision=body["revision"])
+        if service.restart_for_changes:
+            service.settings_table = candidate
+        else:
+            service.table.apply_configuration(mounts, output_mount=candidate.output_mount)
+            service.scan_soon(request.app, mount_id)
+        service.refresh_resolution_store()
+        service.publish(request.app, mount_ids=(mount_id,))
+        return web.json_response(service.project_response(project))
+    except (MountSettingsConflict, StoreLockTimeout) as exc:
+        return _json_error(409, str(exc))
+    except MountsError as exc:
+        return _folder_error(exc)
 
 
 async def handle_mount_remove(request: web.Request) -> web.Response:
@@ -1105,6 +1350,9 @@ async def handle_output_mount_update(request: web.Request) -> web.Response:
         return _json_error(400, "id must be a mount id")
     try:
         candidate = service.copy_settings()
+        mount = candidate.get(mount_id)
+        if mount is not None:
+            mount.require_writable()
         candidate.select_output_mount(mount_id)
         service.persist(candidate)
     except MountsError as exc:
@@ -1184,10 +1432,12 @@ def add_mount_routes(app: web.Application, service: MountService) -> None:
     app.router.add_get("/api/mounts/locations", handle_mount_locations)
     app.router.add_get("/api/mounts/entries", handle_mount_entries)
     app.router.add_post("/api/mounts/resolve-path", handle_mount_resolve_path)
+    app.router.add_post("/api/mounts/import-file", handle_mount_import_file)
     app.router.add_get("/api/mounts/{mountId}/list", handle_mount_folder)
     app.router.add_get("/api/mounts/{mountId}/entries", handle_mount_entries)
     app.router.add_put("/api/mounts/output", handle_output_mount_update)
     app.router.add_put("/api/mounts/projects/{project}", handle_project_update)
+    app.router.add_put("/api/mounts/{mountId}/access", handle_mount_access)
     app.router.add_post("/api/mounts/{mountId}/retry", handle_mount_retry)
     app.router.add_post("/api/mounts", handle_mount_add)
     app.router.add_delete("/api/mounts/{mountId}", handle_mount_remove)

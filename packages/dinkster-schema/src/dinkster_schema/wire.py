@@ -41,8 +41,10 @@ from .model import (
     NumberWidget,
     Output,
     OutputKnownValue,
+    OutputListCount,
     OutputProbeSpec,
     OutputRepresents,
+    RecordField,
     SaveTargetWidget,
     SearchVisibility,
     SelectorSpec,
@@ -826,6 +828,17 @@ def _widget_from_wire(widget_wire: object, wire_version: int) -> Widget:
 
 def type_expr_to_wire(expr: TypeExpr, wire_version: int = SCHEMA_WIRE_VERSION) -> dict[str, object]:
     wire: dict[str, object] = {"kind": expr.kind}
+    if expr.kind == "record":
+        wire["fields"] = [
+            {
+                "id": item.id,
+                "name": item.name,
+                "type": type_expr_to_wire(item.type, wire_version),
+                "optional": item.optional,
+                **({"default": item.default} if item.default is not None else {}),
+            }
+            for item in expr.fields
+        ]
     if expr.kind == "tuple":
         wire["elements"] = [type_expr_to_wire(item, wire_version) for item in expr.elements]
     if expr.kind == "variable":
@@ -901,6 +914,12 @@ def _input_entry_to_wire(spec: Input, wire_version: int) -> dict[str, object]:
         entry["afterRun"] = spec.after_run
     if spec.visible is not True:
         entry["visible"] = _formula_to_wire(spec.visible)
+    if spec.read_only is not False:
+        entry["readOnly"] = _formula_to_wire(spec.read_only)
+    if spec.disabled is not False:
+        entry["disabled"] = _formula_to_wire(spec.disabled)
+    if spec.disabled_reason:
+        entry["disabledReason"] = _formula_to_wire(spec.disabled_reason)
     if spec.on_edit:
         entry["onEdit"] = _steps_to_wire(spec.on_edit, wire_version)
     if spec.automatic is not None:
@@ -915,6 +934,8 @@ def _input_entry_to_wire(spec: Input, wire_version: int) -> dict[str, object]:
         entry["acceptsStream"] = True
     if spec.accepts_list:
         entry["acceptsList"] = True
+    if spec.list_count_of is not None:
+        entry["listCountOf"] = spec.list_count_of
     if spec.source_filename is not None:
         entry["sourceFilename"] = {
             "kind": spec.source_filename.kind,
@@ -954,6 +975,14 @@ def _output_entry_to_wire(out: Output, wire_version: int) -> dict[str, object]:
         if out.known_value.limits:
             known_value["limits"] = dict(out.known_value.limits)
         out_entry["knownValue"] = known_value
+    if out.list_count is not None:
+        if isinstance(out.list_count, OutputListCount):
+            count: dict[str, object] = {"input": out.list_count.input}
+            if out.list_count.group is not None:
+                count["group"] = out.list_count.group
+            out_entry["listCount"] = count
+        else:
+            out_entry["listCount"] = _formula_to_wire(out.list_count)
     return out_entry
 
 
@@ -1045,6 +1074,8 @@ def schema_to_wire(
         wire["executionContext"] = True
     if schema.input_values:
         wire["inputValues"] = True
+    if schema.input_types:
+        wire["inputTypes"] = True
     if schema.mirror is not None:
         mirror: dict[str, object] = {
             "kind": schema.mirror.kind,
@@ -1141,6 +1172,9 @@ def schema_signature(schema: NodeSchema) -> str:
     def strip_presentation(entry: dict[str, object]) -> None:
         entry.pop("doc", None)
         entry.pop("tooltip", None)
+        type_wire = entry.get("type")
+        if isinstance(type_wire, dict):
+            strip_record_presentation(cast("dict[str, object]", type_wire))
         if "onAbsent" in entry and entry["onAbsent"] == (
             "skip" if entry.get("required", True) else "omit"
         ):
@@ -1164,6 +1198,9 @@ def schema_signature(schema: NodeSchema) -> str:
         entry.pop("onEdit", None)
         entry.pop("afterRun", None)
         entry.pop("visible", None)
+        entry.pop("readOnly", None)
+        entry.pop("disabled", None)
+        entry.pop("disabledReason", None)
         # A lookup's name and arguments join no signature; the value it gives
         # does, as a stored value.
         automatic = entry.get("automatic")
@@ -1173,6 +1210,23 @@ def schema_signature(schema: NodeSchema) -> str:
         entry.pop("preview", None)
         entry.pop("represents", None)
         entry.pop("knownValue", None)
+        entry.pop("listCount", None)
+        entry.pop("listCountOf", None)
+
+    def strip_record_presentation(type_wire: dict[str, object]) -> None:
+        if type_wire.get("kind") == "record":
+            fields = cast("list[dict[str, object]]", type_wire["fields"])
+            fields.sort(key=lambda item: str(item["id"]))
+            for item in fields:
+                item.pop("name", None)
+                # Only the generated Make input consumes this default.
+                item.pop("default", None)
+                strip_record_presentation(cast("dict[str, object]", item["type"]))
+        element = type_wire.get("element")
+        if isinstance(element, dict):
+            strip_record_presentation(cast("dict[str, object]", element))
+        for item in cast("list[dict[str, object]]", type_wire.get("elements", [])):
+            strip_record_presentation(item)
 
     def dynamic_prompts_identity(widget: object) -> object | None:
         if not isinstance(widget, dict):
@@ -1456,6 +1510,26 @@ def type_expr_from_wire(wire: dict[str, Any], wire_version: int = SCHEMA_WIRE_VE
         type_expr_from_wire(_expect_object(item, "type.elements position"), wire_version)
         for item in cast(list[object], elements_wire)
     )
+    fields_wire = wire.get("fields", [])
+    if not isinstance(fields_wire, list):
+        raise ValueError("type.fields must be an array")
+    fields: list[RecordField] = []
+    for raw in cast(list[object], fields_wire):
+        entry = _expect_object(raw, "record field")
+        _reject_unknown_fields(
+            entry, frozenset({"id", "name", "type", "optional", "default"}), "record field"
+        )
+        fields.append(
+            RecordField(
+                id=_expect_str(entry.get("id"), "record field.id"),
+                name=_expect_str(entry.get("name"), "record field.name"),
+                type=type_expr_from_wire(
+                    _expect_object(entry.get("type"), "record field.type"), wire_version
+                ),
+                optional=_expect_bool(entry.get("optional", False), "record field.optional"),
+                default=entry.get("default"),
+            )
+        )
     return TypeExpr(
         kind=cast("Any", kind),
         types=types,
@@ -1464,6 +1538,7 @@ def type_expr_from_wire(wire: dict[str, Any], wire_version: int = SCHEMA_WIRE_VE
         elements=elements,
         input_id=_expect_str(wire.get("input", ""), "type.input"),
         index=wire.get("index"),
+        fields=tuple(fields),
     )
 
 
@@ -1482,6 +1557,9 @@ _INPUT_FIELDS = _MEDIA_POLICY_FIELDS | {
     "sent",
     "afterRun",
     "visible",
+    "readOnly",
+    "disabled",
+    "disabledReason",
     "onEdit",
     "automatic",
     "hidden",
@@ -1490,6 +1568,7 @@ _INPUT_FIELDS = _MEDIA_POLICY_FIELDS | {
     "acceptsStream",
     "acceptsList",
     "sourceFilename",
+    "listCountOf",
 }
 _OUTPUT_FIELDS = _MEDIA_POLICY_FIELDS | {
     "id",
@@ -1501,6 +1580,7 @@ _OUTPUT_FIELDS = _MEDIA_POLICY_FIELDS | {
     "preview",
     "represents",
     "knownValue",
+    "listCount",
 }
 
 
@@ -1538,6 +1618,11 @@ def _input_entry_from_wire(entry: dict[str, Any], wire_version: int) -> Input:
         visible=True
         if "visible" not in entry
         else cast("Any", _formula_from_wire(entry["visible"], "input.visible")),
+        read_only=cast("Any", _formula_from_wire(entry.get("readOnly", False), "input.readOnly")),
+        disabled=cast("Any", _formula_from_wire(entry.get("disabled", False), "input.disabled")),
+        disabled_reason=_text_or_formula_from_wire(
+            entry.get("disabledReason", ""), "input.disabledReason"
+        ),
         after_run=None
         if "afterRun" not in entry
         else cast("AfterRunMode", _expect_str(entry["afterRun"], "input.afterRun")),
@@ -1548,6 +1633,9 @@ def _input_entry_from_wire(entry: dict[str, Any], wire_version: int) -> Input:
         accepts_storage=_expect_bool(entry.get("acceptsStorage", False), "input.acceptsStorage"),
         accepts_stream=_expect_bool(entry.get("acceptsStream", False), "input.acceptsStream"),
         accepts_list=_expect_bool(entry.get("acceptsList", False), "input.acceptsList"),
+        list_count_of=None
+        if "listCountOf" not in entry
+        else _expect_str(entry["listCountOf"], "input.listCountOf"),
         **_media_policy_from_wire(entry, wire_version),
     )
 
@@ -1600,6 +1688,23 @@ def _output_entry_from_wire(entry: dict[str, Any], wire_version: int) -> Output:
             input=_expect_str(data.get("input"), "output.knownValue.input"),
             limits=limits,
         )
+    list_count: int | OutputListCount | body.Formula | None = None
+    if "listCount" in entry:
+        raw_count = entry["listCount"]
+        if type(raw_count) is int:
+            list_count = raw_count
+        else:
+            data = _expect_object(raw_count, "output.listCount")
+            if "formula" in data:
+                list_count = cast("body.Formula", _formula_from_wire(data, "output.listCount"))
+            else:
+                _reject_unknown_fields(data, frozenset({"input", "group"}), "output.listCount")
+                list_count = OutputListCount(
+                    input=_expect_str(data.get("input"), "output.listCount.input"),
+                    group=None
+                    if "group" not in data
+                    else _expect_str(data["group"], "output.listCount.group"),
+                )
     return Output(
         id=_expect_str(entry.get("id"), "output.id"),
         type=expr,
@@ -1608,6 +1713,7 @@ def _output_entry_from_wire(entry: dict[str, Any], wire_version: int) -> Output:
         preview=preview,
         represents=represents,
         known_value=known_value,
+        list_count=list_count,
         label=_text_or_formula_from_wire(entry.get("label", ""), "output.label"),
         visible=True
         if "visible" not in entry
@@ -1717,6 +1823,7 @@ def schema_from_wire(wire: dict[str, Any]) -> NodeSchema:
         ),
         execution_context=_expect_bool(wire.get("executionContext", False), "executionContext"),
         input_values=_expect_bool(wire.get("inputValues", False), "inputValues"),
+        input_types=_expect_bool(wire.get("inputTypes", False), "inputTypes"),
         mirror=_mirror_from_wire(wire.get("mirror"), wire_version),
         selector=selector,
         chunk_safe=chunk_safe,
@@ -2012,12 +2119,13 @@ def _rule_to_wire(rule: body.Rule, wire_version: int) -> dict[str, object]:
     wire: dict[str, object] = {"check": _formula_to_wire(rule.check), "message": rule.message}
     if rule.fix:
         wire["fix"] = _steps_to_wire(rule.fix, wire_version)
+        wire["fixLabel"] = rule.fix_label
     return wire
 
 
 def _rule_from_wire(value: object, wire_version: int) -> body.Rule:
     data = _expect_object(value, "rule")
-    _reject_unknown_fields(data, frozenset({"check", "message", "fix"}), "rule")
+    _reject_unknown_fields(data, frozenset({"check", "message", "fix", "fixLabel"}), "rule")
     check = _formula_from_wire(data.get("check"), "rule.check")
     if not isinstance(check, body.Formula):
         raise ValueError("rule.check is a formula")
@@ -2025,6 +2133,7 @@ def _rule_from_wire(value: object, wire_version: int) -> body.Rule:
         check,
         _expect_str(data.get("message"), "rule.message"),
         _steps_from_wire(data.get("fix", []), "rule.fix", wire_version),
+        _expect_str(data.get("fixLabel", ""), "rule.fixLabel"),
     )
 
 
