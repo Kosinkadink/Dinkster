@@ -73,6 +73,9 @@ metadata answers 503; this read never migrates or starts the installation.
 with the existing read-only managed-software physical allocation report.
 Its scope includes shared stores, excludes user data and preserves unknown
 allocation as null; a report that cannot be read answers 503.
+``GET /supervisor/installations/usage`` returns ``{root, projects}`` for the
+installation's recorded environment and library, excluding deleted projects.
+No recorded identity means ``projects: null``; unreadable usage answers 503.
 ``internetAddresses`` lists effective exact HTTPS origins with ``source`` of
 ``pack`` or ``user``; ``graphicsCard`` reports nullable ``requested`` and
 ``granted`` booleans. These describe next-start sandbox policy, not live devices.
@@ -1258,6 +1261,47 @@ async def _handle_installation_space(request: web.Request) -> web.Response:
         return web.json_response({"error": "space-unavailable", "message": str(error)}, status=503)
 
 
+def installation_project_usage(root: Path) -> dict[str, object]:
+    from dinkster_library import LibraryClient
+
+    from .environment_state import EnvironmentError, library_root, read_environment_identity
+
+    context = installation_context(root)
+    if context is not None:
+        return {
+            **cast("dict[str, object]", context.call(root, "project-usage")),
+            "root": str(root),
+        }
+    if not root.is_dir():
+        raise FileNotFoundError("the installation folder is missing")
+    identity = read_environment_identity(root)
+    if identity is None:
+        return {"root": str(root), "projects": None}
+    library = Path(library_root(root)).resolve()
+    if not (library / "records.sqlite").is_file():
+        raise FileNotFoundError("the installation's project library is missing")
+    count = 0
+    cursor = ""
+    with LibraryClient(library) as helper:
+        while True:
+            page = helper.call("projects.list", environment=identity, cursor=cursor, limit=1000)
+            count += len(cast("list[object]", page["items"]))
+            if page["cursor"] is None:
+                break
+            cursor = cast("str", page["cursor"])
+    if read_environment_identity(root) != identity or Path(library_root(root)).resolve() != library:
+        raise EnvironmentError("the installation's project library binding changed while reading")
+    return {"root": str(root), "projects": count}
+
+
+async def _handle_installation_usage(request: web.Request) -> web.Response:
+    root, _ = await _installation_fields(request, {"root"})
+    try:
+        return web.json_response(await asyncio.to_thread(installation_project_usage, root))
+    except (LibraryError, OSError, ValueError) as error:
+        return web.json_response({"error": "usage-unavailable", "message": str(error)}, status=503)
+
+
 async def _handle_installation_folder(request: web.Request) -> web.Response:
     opener = request.app[OPEN_FOLDER_KEY]
     if opener is None or not _can_open_folder(request):
@@ -1646,6 +1690,7 @@ def create_home_app(
     app.router.add_get("/supervisor/installations", _handle_installations)
     app.router.add_get("/supervisor/installations/facts", _handle_installation_facts)
     app.router.add_get("/supervisor/installations/space", _handle_installation_space)
+    app.router.add_get("/supervisor/installations/usage", _handle_installation_usage)
     app.router.add_post("/supervisor/installations/folder", _handle_installation_folder)
     app.router.add_get("/supervisor/installations/history", _handle_installation_history)
     app.router.add_get("/supervisor/installations/packs", _handle_installation_packs)

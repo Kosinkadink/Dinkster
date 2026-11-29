@@ -194,6 +194,8 @@ def _dispatch(root: Path, operation: str, arguments: list[object]) -> object:
     root = root.resolve()
     if root not in home.known_installations():
         raise EnvironmentError("not an installation Dinkster knows")
+    if operation == "project-usage":
+        return home.installation_project_usage(root)
     if operation == "update-facts":
         return home_setup.update_facts(root)
     if operation == "restore-plan":
