@@ -257,7 +257,7 @@ class MountService:
             return ()
         with self._model_lock:
             settings = ModelSettings.load(self.library)
-            desired = {mount.id: mount for mount in settings.mounts()}
+            desired = {mount.id: mount for mount in settings.prepare()}
             if settings == self._model_settings and desired == {
                 str(row["id"]): self.settings_table.get(str(row["id"]))
                 for row in self.settings_table.descriptors()

@@ -143,7 +143,7 @@ class ModelLocation:
             # Failed root reads still declare grants so scanning exposes the failure.
             children = []
         else:
-            if self.mode == "read" and not include_absent:
+            if not include_absent:
                 present = {child.name for child in children}
         known = {*folders.values(), *MODEL_FOLDER_ALIASES}
         for child in children:
@@ -533,8 +533,13 @@ class ModelSettings:
         }
 
     def prepare(self) -> tuple[MountDef, ...]:
-        mounts = self.mounts()
-        for mount in mounts:
-            if mount.mode == "readwrite":
-                mount.path.mkdir(parents=True, exist_ok=True)
-        return mounts
+        for location in self.locations:
+            if location.kind and location.mode == "read":
+                continue
+            for mount in location.mounts(0, include_absent=True):
+                try:
+                    mount.path.mkdir(parents=location.mode == "readwrite", exist_ok=True)
+                except OSError:
+                    # Missing optional kinds stay absent; existing failures remain scannable.
+                    pass
+        return self.mounts()

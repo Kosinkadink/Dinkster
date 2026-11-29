@@ -521,8 +521,7 @@ def test_declared_model_plan_pins_metadata_without_downloading_and_respects_fold
             assert isinstance(space["freeBytes"], int) and space["freeBytes"] >= 0
             assert isinstance(space["filesystem"], str) and space["filesystem"]
             assert str(tmp_path) not in space["filesystem"]
-            assert not destination_folder.exists()
-            destination_folder.mkdir()
+            assert destination_folder.is_dir()
             assert plan == {
                 "project": "work",
                 "status": "consent-required",
@@ -2039,7 +2038,7 @@ def test_model_folder_modes_persist_project_choices_and_follow_shared_changes(
     )
     required = tuple(f"required-{category}" for category in categories)
     common = tuple(f"common-{category}" for category in categories)
-    optional = ("private-checkpoint", "private-vae")
+    optional = tuple(f"private-{category}" for category in categories)
     for project in ("first", "second"):
         assert set(service.project_context(project).mounts) == set(required + common)
         with use_asset_folders(service.project_context(project)):
@@ -2458,7 +2457,12 @@ def test_model_settings_preserve_fixed_project_authority_until_restart(
         assert restarted.project_context("disabled").mounts == ("studio-checkpoint",)
     else:
         enabled = restarted.project_context("enabled").mounts
-        assert enabled == (() if change == "layout" else ("studio-checkpoint",))
+        if change == "layout":
+            assert "studio-checkpoint" in enabled
+            assert "studio-lora" in enabled
+            assert "other-checkpoint" not in enabled
+        else:
+            assert enabled == ("studio-checkpoint",)
         assert restarted.project_context("disabled").mounts == ()
     restarted.update_project(
         "enabled", [*restarted.project_context("enabled").mounts, "other-checkpoint"], None
@@ -2467,8 +2471,9 @@ def test_model_settings_preserve_fixed_project_authority_until_restart(
     assert (root / "keep.safetensors").read_bytes() == b"keep the original model"
 
 
+@pytest.mark.parametrize("denied_mode", ["read", "readwrite"])
 def test_read_only_model_root_exposes_present_kinds_and_keeps_real_failures(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, denied_mode: str
 ) -> None:
     from dinkster_assets import MountTable
 
@@ -2481,15 +2486,30 @@ def test_read_only_model_root_exposes_present_kinds_and_keeps_real_failures(
     root.mkdir()
     (root / "checkpoints").mkdir()
     (root / "checkpoints" / "kept.bin").write_bytes(b"checkpoint bytes")
+    permitted = tmp_path / "permitted"
+    permitted.mkdir()
+    (permitted / "checkpoints").mkdir()
+    (permitted / "checkpoints" / "kept.bin").write_bytes(b"unchanged model bytes")
+    mkdir = Path.mkdir
+
+    def refuse_kind_creation(
+        path: Path, mode: int = 0o777, parents: bool = False, exist_ok: bool = False
+    ) -> None:
+        if path.parent == root and not path.exists():
+            raise PermissionError("model folder does not allow creating children")
+        mkdir(path, mode=mode, parents=parents, exist_ok=exist_ok)
+
+    monkeypatch.setattr(Path, "mkdir", refuse_kind_creation)
     invalid = tmp_path / "not-a-folder"
     invalid.write_bytes(b"not a directory")
     (tmp_path / "model-settings.json").write_text(
         json.dumps(
             {
                 "version": 1,
-                "downloadLocation": None,
+                "downloadLocation": "studio" if denied_mode == "readwrite" else None,
                 "locations": [
-                    {"id": "studio", "path": str(root), "mode": "read"},
+                    {"id": "studio", "path": str(root), "mode": denied_mode},
+                    {"id": "permitted", "path": str(permitted), "mode": "read"},
                     {
                         "id": "invalid",
                         "path": str(invalid),
@@ -2511,10 +2531,17 @@ def test_read_only_model_root_exposes_present_kinds_and_keeps_real_failures(
             assert response.status == 200
             state = await response.json()
             assert state["locations"][0]["mounts"] == ["studio-checkpoint"]
+            assert (permitted / "loras").is_dir()
+            assert not any((permitted / "loras").iterdir())
+            assert (permitted / "checkpoints" / "kept.bin").read_bytes() == b"unchanged model bytes"
+            await wait_for_state(client, "permitted-lora", "ready")
             await wait_for_state(client, "studio-checkpoint", "ready")
             await wait_for_state(client, "invalid-vae", "failed")
             rows = (await (await client.get("/api/mounts")).json())["mounts"]
-            assert {row["id"] for row in rows} == {"studio-checkpoint", "invalid-vae"}
+            assert {row["id"] for row in rows if not str(row["id"]).startswith("permitted-")} == {
+                "studio-checkpoint",
+                "invalid-vae",
+            }
             checkpoint = next(row for row in rows if row["id"] == "studio-checkpoint")
             assert checkpoint["entryCount"] == 1
             failure = next(row for row in rows if row["id"] == "invalid-vae")
@@ -2533,16 +2560,18 @@ def test_read_only_model_root_exposes_present_kinds_and_keeps_real_failures(
             state = await (await client.get("/api/models/settings")).json()
             assert state["locations"][0]["enabled"] is False
             rows = (await (await client.get("/api/mounts")).json())["mounts"]
-            assert {row["id"] for row in rows} == {"invalid-vae"}
+            assert {row["id"] for row in rows if not str(row["id"]).startswith("permitted-")} == {
+                "invalid-vae"
+            }
             response = await client.put(
                 "/api/models/locations/studio/projects/default", json={"enabled": True}
             )
             assert response.status == 200, await response.text()
             assert (await response.json())["locations"][0]["enabled"] is True
 
-            (root / "clip").mkdir()
+            mkdir(root / "clip")
             (root / "clip" / "encoder.bin").write_bytes(b"alias bytes")
-            (root / "custom_model").mkdir()
+            mkdir(root / "custom_model")
             (root / "custom_model" / "custom.bin").write_bytes(b"custom bytes")
             (root / "loras").write_bytes(b"invalid existing category")
             state = await (await client.get("/api/models/settings")).json()
@@ -2556,7 +2585,11 @@ def test_read_only_model_root_exposes_present_kinds_and_keeps_real_failures(
                 await wait_for_state(client, name, "ready")
             await wait_for_state(client, "studio-lora", "failed")
             rows = (await (await client.get("/api/mounts")).json())["mounts"]
-            assert {row["id"] for row in rows if row["state"] == "ready"} == {
+            assert {
+                row["id"]
+                for row in rows
+                if row["state"] == "ready" and not str(row["id"]).startswith("permitted-")
+            } == {
                 "studio-checkpoint",
                 "studio-clip",
                 "studio-custom-model",
