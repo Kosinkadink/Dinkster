@@ -57,7 +57,8 @@ def test_home_removal_guards_and_preserves_user_files(
     root = cleanup_project
     store = tmp_path.parent / (tmp_path.name + "-store")
     store.mkdir()
-    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "account-data"))
+    for variable in ("XDG_DATA_HOME", "LOCALAPPDATA"):
+        monkeypatch.setenv(variable, str(tmp_path / "account-data"))
     monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "account"))
     monkeypatch.delenv("DINKSTER_LIBRARY_ROOT", raising=False)
     (root / "store").write_text(str(store))
@@ -160,7 +161,7 @@ def test_home_removal_guards_and_preserves_user_files(
     elif case == "mount":
         (root / "library").mkdir()
         (root / "library/mounts.toml").write_text(
-            f'[mounts.output]\npath="{root / "builds/3/output"}"\nmode="readwrite"\n'
+            f'[mounts.output]\npath={json.dumps(str(root / "builds/3/output"))}\nmode="readwrite"\n'
         )
     elif case == "linked":
         (root / "builds/3").rename(root / "saved-build")
@@ -311,7 +312,8 @@ def test_home_removal_stops_real_engines_before_deleting(
     root = tmp_path / "installation"
     store = tmp_path / "store"
     store.mkdir()
-    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "user-data"))
+    for variable in ("XDG_DATA_HOME", "LOCALAPPDATA"):
+        monkeypatch.setenv(variable, str(tmp_path / "user-data"))
     monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "account"))
     monkeypatch.delenv("DINKSTER_LIBRARY_ROOT", raising=False)
     _target(root, 1)
