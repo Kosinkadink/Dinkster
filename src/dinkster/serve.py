@@ -232,10 +232,17 @@ def _add_collaboration_routes(app: web.Application, database: Path | None) -> bo
         if not isinstance(document, dict):
             return
         document = cast("dict[str, object]", document)
+        # Direct media descriptors; nested fields such as a Board asset's origin are metadata.
         pending: list[object] = []
+        # Input values, searched at any depth for asset literals.
+        values: list[object] = []
         if kind == "board":
             items = cast("dict[str, dict[str, object]]", document["items"])
             pending.extend(item["asset"] for item in items.values() if "asset" in item)
+            for item in items.values():
+                card_values = item.get("values")
+                if isinstance(card_values, dict):
+                    values.extend(cast("dict[str, object]", card_values).values())
         elif kind == "image":
             resources = cast("dict[str, dict[str, object]]", document["resources"])
             pending.extend(resource for resource in resources.values() if "inline" not in resource)
@@ -252,26 +259,30 @@ def _add_collaboration_routes(app: web.Application, database: Path | None) -> bo
                     if isinstance(nodes, dict):
                         for node in cast("dict[str, object]", nodes).values():
                             if isinstance(node, dict):
-                                values = cast("dict[str, object]", node).get("values")
-                                if isinstance(values, dict):
-                                    pending.extend(cast("dict[str, object]", values).values())
+                                node_values = cast("dict[str, object]", node).get("values")
+                                if isinstance(node_values, dict):
+                                    values.extend(cast("dict[str, object]", node_values).values())
                     sources = graph.get("valueSources")
                     if isinstance(sources, dict):
                         for source in cast("dict[str, object]", sources).values():
                             if isinstance(source, dict) and "value" in source:
-                                pending.append(cast("dict[str, object]", source)["value"])
+                                values.append(cast("dict[str, object]", source)["value"])
         digests: set[str] = set()
-        while pending:
-            value = pending.pop()
+        for value in pending:
+            if isinstance(value, dict):
+                digest = cast("dict[str, object]", value).get("digest")
+                if isinstance(digest, str) and is_digest(digest):
+                    digests.add(digest)
+        while values:
+            value = values.pop()
             if isinstance(value, dict):
                 fields = cast("dict[str, object]", value)
                 digest = fields.get("digest")
                 if isinstance(digest, str) and is_digest(digest):
                     digests.add(digest)
-                if kind == "workflow":
-                    pending.extend(fields.values())
+                values.extend(fields.values())
             elif isinstance(value, list):
-                pending.extend(cast("list[object]", value))
+                values.extend(cast("list[object]", value))
         if not digests:
             return
         resolve_scope(principal_for(request), "assets:read", scope)

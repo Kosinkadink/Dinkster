@@ -1625,7 +1625,9 @@ def test_library_references_require_independently_granted_bytes(tmp_path: Path) 
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize("document_kind", ("board", "image", "workflow", "workflow value source"))
+@pytest.mark.parametrize(
+    "document_kind", ("board", "board card value", "image", "workflow", "workflow value source")
+)
 def test_shared_documents_admit_only_exact_scope_asset_grants(
     tmp_path: Path, document_kind: str
 ) -> None:
@@ -1684,8 +1686,24 @@ def test_shared_documents_admit_only_exact_scope_asset_grants(
         source_workflow["graphs"]["main"]["valueSources"] = {
             "shared": {"value": [{"nested": {"digest": digest, "name": "image.png"}}]}
         }
+        card_board = {
+            **board,
+            "items": {
+                "card": {
+                    "id": "card",
+                    "kind": "workflow",
+                    "name": "Card",
+                    "source": {"kind": "library", "recordId": "saved-workflow"},
+                    "values": {"image": {"nested": [{"digest": digest, "name": "image.png"}]}},
+                    "rect": {"x": 0, "y": 0, "width": 340, "height": 240},
+                }
+            },
+            "order": ["card"],
+        }
+        empty_board = {**board, "items": {}, "order": []}
         cases = (
-            ("board", "board", "board-one", board, {**board, "items": {}, "order": []}),
+            ("board", "board", "board-one", board, empty_board),
+            ("board card value", "board", "board-one", card_board, empty_board),
             ("image", "image", "lineage-1", image_document, empty_image),
             ("workflow", "workflow", "workflow-one", workflow, empty_workflow),
             ("workflow value source", "workflow", "workflow-two", source_workflow, empty_workflow),
@@ -1780,7 +1798,7 @@ def test_shared_documents_admit_only_exact_scope_asset_grants(
                 snapshot = await client.get(path + "/snapshot", headers=headers("b"))
                 assert await snapshot.json() == {"revision": 0, "document": empty}
                 # Independently supplied bytes authorize the same reference in B, not A's identity.
-                payload = media["sound"] if kind == "board" else data
+                payload = media["sound"] if document_kind == "board" else data
                 upload = await client.post(
                     "/api/assets?scope=b", data=payload, headers=headers("b")
                 )
