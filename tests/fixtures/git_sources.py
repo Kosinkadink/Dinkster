@@ -83,9 +83,9 @@ def git_server(tmp_path_factory: pytest.TempPathFactory, request: pytest.Fixture
         os.environ.get("GITHUB_ACTIONS") != "true"
         or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
     ):
-        pytest.fail(
-            "The HTTPS Git fixture needs a disposable hosted Windows runner "
-            "because native TLS requires machine trust."
+        pytest.skip(
+            "Git-mode coverage absent: the HTTPS fixture requires GITHUB_ACTIONS=true "
+            "and RUNNER_ENVIRONMENT=github-hosted for disposable Windows machine trust."
         )
     tmp_path = tmp_path_factory.mktemp("git-server")
     monkeypatch = pytest.MonkeyPatch()
@@ -140,6 +140,18 @@ def git_server(tmp_path_factory: pytest.TempPathFactory, request: pytest.Fixture
     )
     cert = tmp_path / "certificate.pem"
     cert.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
+    if os.name != "nt":
+        previous_cert_file = pygit2.settings.ssl_cert_file
+        try:
+            pygit2.settings.ssl_cert_file = str(cert)
+        except pygit2.GitError as error:
+            if "TLS backend doesn't support certificate locations" not in str(error):
+                raise
+            pytest.skip(
+                "Git-mode coverage absent: the native TLS backend does not support "
+                "certificate-file trust for the local HTTPS fixture."
+            )
+        request.addfinalizer(lambda: setattr(pygit2.settings, "ssl_cert_file", previous_cert_file))
     private = tmp_path / "private.pem"
     private.write_bytes(
         key.private_bytes(
@@ -234,8 +246,6 @@ def git_server(tmp_path_factory: pytest.TempPathFactory, request: pytest.Fixture
     previous = {level: pygit2.settings.search_path[level] for level in levels}
     for level in levels:
         pygit2.settings.search_path[level] = str(config)
-    if os.name != "nt":
-        monkeypatch.setattr(pygit2.settings, "ssl_cert_file", str(cert))
     for variable in (
         "HTTPS_PROXY",
         "HTTP_PROXY",
