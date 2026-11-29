@@ -6,10 +6,15 @@ from __future__ import annotations
 
 import asyncio
 import time
+import wave
 from collections.abc import Mapping, Sequence
+from fractions import Fraction
 from io import BytesIO
 from pathlib import Path
+from typing import Any, cast
 
+import av
+import numpy as np
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from dinkster_assets import AssetVault, LibraryStore
@@ -30,7 +35,8 @@ from dinkster_schema import (
 )
 from dinkster_schema.body import Formula, Lookup, State, lookup
 from dinkster_schema.model import AssetWidget, NumberWidget
-from dinkster_server import STATE_KEY, ServerLibrary, create_app
+from dinkster_server import STATE_KEY, Principal, ServerLibrary, create_app
+from dinkster_server.auth import StaticBearerAuthenticator
 from dinkster_server.history import HistoryStore, record_from_job
 from dinkster_values import TypeRegistry, register_core_types
 from dinkster_workers import InProcessWorker
@@ -159,25 +165,30 @@ class Unreadable(Node):
         return cls.outputs(fps_out=fps)
 
 
-class ImageWidth(Node):
+class FileFacts(Node):
     @classmethod
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
-            node_type="test.image_width",
+            node_type="test.file_facts",
             output_node=True,
             body=(
                 Input("file", TypeExpr.concrete(ASSET_TYPE), widget=AssetWidget()),
                 Input("width", INT, default=-1, automatic=Formula("width(file)")),
+                Input("frames", INT, default=-1, automatic=Formula("frames(file)")),
+                Input("fps", FLOAT, default=-1.0, automatic=Formula("fps(file)")),
+                Input("duration", FLOAT, default=-1.0, automatic=Formula("duration(file)")),
                 Output("width_out", INT),
             ),
         )
 
     @classmethod
-    def execute(cls, *, file: AssetRef, width: int) -> Mapping[str, object]:
+    def execute(
+        cls, *, file: AssetRef, width: int, frames: int, fps: float, duration: float
+    ) -> Mapping[str, object]:
         return cls.outputs(width_out=width)
 
 
-NODES = [FrameRate, Number, LookedUp, FromFile, Unreadable, ImageWidth]
+NODES = [FrameRate, Number, LookedUp, FromFile, Unreadable, FileFacts]
 SCHEMAS = build_schemas(NODES)
 
 
@@ -840,40 +851,100 @@ def test_automatic_formulas_and_lookups_use_the_picked_files_facts() -> None:
         assert tuple(node.inputs[field] for field in fields) == values
 
 
-def test_queue_uses_the_same_source_facts_as_asset_metadata(tmp_path: Path) -> None:
+@pytest.mark.parametrize("kind", ["image", "video", "audio", "text"])
+def test_queue_uses_the_same_source_facts_as_asset_metadata(tmp_path: Path, kind: str) -> None:
     async def scenario() -> None:
         library = ServerLibrary(
             vault=AssetVault(tmp_path / "vault"), store=LibraryStore(tmp_path / "library.sqlite")
         )
+        authenticator = StaticBearerAuthenticator(
+            {
+                "test-token": Principal(
+                    "reader",
+                    {
+                        "a": frozenset({"assets:read", "assets:write", "jobs:submit", "jobs:read"}),
+                        "b": frozenset({"assets:read", "jobs:submit"}),
+                    },
+                )
+            }
+        )
         async with TestClient(
-            TestServer(create_app(make_engine, SCHEMAS, library=library))
+            TestServer(
+                create_app(make_engine, SCHEMAS, library=library, authenticator=authenticator)
+            ),
+            headers={"Authorization": "Bearer test-token"},
         ) as client:
-            image = BytesIO()
-            Image.new("RGB", (13, 7), "red").save(image, format="PNG")
-            data = image.getvalue()
-            uploaded = await client.post("/api/assets", data=data)
+            source = BytesIO()
+            if kind == "image":
+                Image.new("RGB", (13, 7), "red").save(source, format="PNG")
+                expected = {"width": 13, "height": 7, "frames": 1}
+            elif kind == "video":
+                with av.open(source, "w", format="mp4") as opened:
+                    output = cast(Any, opened)
+                    stream = output.add_stream("libx264", rate=Fraction(25))
+                    stream.width, stream.height = 32, 16
+                    stream.pix_fmt = "yuv420p"
+                    for index in range(7):
+                        frame = av.VideoFrame.from_ndarray(
+                            np.full((16, 32, 3), index * 20, dtype=np.uint8), format="rgb24"
+                        )
+                        for packet in stream.encode(frame):
+                            output.mux(packet)
+                    for packet in stream.encode():
+                        output.mux(packet)
+                expected = {"width": 32, "height": 16, "frames": 7, "fps": 25.0, "duration": 0.28}
+            elif kind == "audio":
+                with wave.open(source, "wb") as audio:
+                    audio.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+                    audio.writeframes(b"\0\0" * 2400)
+                expected = {"duration": 0.3}
+            else:
+                source.write(b"not media")
+                expected = {}
+            data = source.getvalue()
+            uploaded = await client.post("/api/assets?scope=a", data=data)
             assert uploaded.status == 201
             digest = (await uploaded.json())["digest"]
             reference = {
                 "digest": digest,
                 "name": "wrong.txt",
                 "size": len(data),
-                "mediaType": "image/png",
+                "mediaType": "application/octet-stream",
             }
-            metadata = await client.get(f"/api/assets/{digest}/metadata")
+            graph = Graph({"n": GraphNode("test.file_facts", {"file": reference})})
+            for warm in (False, True):
+                if warm:
+                    metadata = await client.get(f"/api/assets/{digest}/metadata?scope=a")
+                    assert metadata.status == 200
+                    assert (await metadata.json())["metadata"].get("facts", {}) == expected
+                denied = await client.post(
+                    "/api/jobs?scope=a",
+                    json={**_submit(graph, "denied"), "scope": "b"},
+                )
+                assert denied.status == 409, await denied.text()
+                assert (await denied.json())["error"] == "assets-missing"
+            metadata = await client.get(f"/api/assets/{digest}/metadata?scope=a")
             assert metadata.status == 200
-            assert (await metadata.json())["metadata"]["facts"] == {
-                "width": 13,
-                "height": 7,
-                "frames": 1,
-            }
-            graph = Graph({"n": GraphNode("test.image_width", {"file": reference})})
-            submitted = await client.post("/api/jobs", json=_submit(graph, "facts"))
+            assert (await metadata.json())["metadata"].get("facts", {}) == expected
+            submitted = await client.post(
+                "/api/jobs", json={**_submit(graph, "facts"), "scope": "a"}
+            )
             assert submitted.status == 202, await submitted.text()
             job = await _finished(client, "facts")
             assert job["state"] == "completed", job
-            assert job["automaticValues"] == [
-                {"nodeId": "n", "inputId": "width", "value": 13, "source": "worked-out"}
-            ]
+            records = {
+                row["inputId"]: row for row in cast(list[dict[str, object]], job["automaticValues"])
+            }
+            for fact in ("width", "frames", "fps", "duration"):
+                if fact in expected:
+                    assert records[fact] == {
+                        "nodeId": "n",
+                        "inputId": fact,
+                        "value": expected[fact],
+                        "source": "worked-out",
+                    }
+                else:
+                    assert records[fact]["value"] == -1
+                    assert records[fact]["reason"] == "unknown"
 
     run_scenario(scenario())
