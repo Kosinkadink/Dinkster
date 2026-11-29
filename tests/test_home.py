@@ -1629,6 +1629,82 @@ def test_installation_facts_read_selected_records_without_starting_or_migrating(
     run_scenario(scenario())
 
 
+def test_installation_usage_counts_only_live_projects_in_its_recorded_library(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster_library import LibraryClient
+
+    monkeypatch.delenv("DINKSTER_LIBRARY_ROOT", raising=False)
+    libraries = [tmp_path / "library-a", tmp_path / "library-b"]
+    roots = [tmp_path / name for name in ("nightly", "stable", "zero", "legacy", "missing")]
+    for root, identity, library in zip(
+        roots,
+        ("a" * 32, "b" * 32, "c" * 32, None, "d" * 32),
+        (libraries[0], libraries[1], libraries[0], libraries[0], tmp_path / "absent-library"),
+        strict=True,
+    ):
+        root.mkdir()
+        if identity is not None:
+            (root / "environment-id").write_text(identity)
+        (root / "environment.json").write_text(json.dumps({"libraryRoot": str(library)}))
+    for library, identity, count in ((libraries[0], "a" * 32, 1001), (libraries[1], "b" * 32, 2)):
+        with LibraryClient(library) as helper:
+            for number in range(count + 1):
+                identifier = f"project-{number:04}"
+                helper.call("projects.register", id=identifier)
+                helper.call(
+                    "projects.patch",
+                    id=identifier,
+                    revision=1,
+                    patch={"environment": {"id": identity}},
+                )
+            helper.call("projects.delete", id=f"project-{count:04}", revision=2)
+            helper.call("projects.register", id="unassigned-decoy")
+            helper.call("projects.register", id="other-environment-decoy")
+            helper.call(
+                "projects.patch",
+                id="other-environment-decoy",
+                revision=1,
+                patch={"environment": {"id": "f" * 32}},
+            )
+
+    async def scenario() -> None:
+        home = Home(installations=lambda: frozenset(roots))
+        client = TestClient(TestServer(create_home_app(home, frontend=None, library=libraries[1])))
+        await client.start_server()
+        try:
+            endpoint = "/supervisor/installations/usage"
+            for query, expected in (
+                ({}, 400),
+                ({"root": "relative"}, 400),
+                ({"root": str(tmp_path / "unknown")}, 404),
+                ({"root": str(roots[0]), "environment": "b" * 32}, 400),
+                ([("root", str(roots[0])), ("root", str(roots[1]))], 400),
+            ):
+                assert (await client.get(endpoint, params=query)).status == expected
+            for root, expected in zip(roots[:4], (1001, 2, 0, None), strict=True):
+                response = await client.get(endpoint, params={"root": str(root)})
+                assert response.status == 200
+                assert await response.json() == {"root": str(root), "projects": expected}
+            assert not (roots[3] / "environment-id").exists()
+            missing = await client.get(endpoint, params={"root": str(roots[4])})
+            assert missing.status == 503
+            assert (await missing.json())["error"] == "usage-unavailable"
+            assert not (tmp_path / "absent-library").exists()
+            (libraries[1] / "records.sqlite").write_bytes(b"not a SQLite database")
+            unreadable = await client.get(endpoint, params={"root": str(roots[1])})
+            assert unreadable.status == 503
+            assert (await unreadable.json())["error"] == "usage-unavailable"
+            (roots[0] / "environment-id").write_text("invalid")
+            assert (await client.get(endpoint, params={"root": str(roots[0])})).status == 503
+            status = await (await client.get("/supervisor/status")).json()
+            assert status["state"] == "stopped" and "open" not in status
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
 def test_installation_history_reads_recorded_entries_without_retained_builds(
     tmp_path: Path,
 ) -> None:
