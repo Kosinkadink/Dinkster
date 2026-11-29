@@ -9,7 +9,7 @@ import threading
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -21,6 +21,368 @@ from test_environment_runtime import free_port
 
 from tests.async_scenarios import run_scenario
 from tests.fixtures.environments.build import KEYS, build, wheel
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "older",
+        "leftovers",
+        "model",
+        "mount",
+        "linked",
+        "record",
+        "shared",
+        "shared-reference",
+        "shared-source",
+        "late-model",
+        "late-peer",
+        "wal",
+        "wal-preferences",
+        "unknown",
+        "cancel",
+        "interrupted",
+        "recovery-user",
+    ],
+)
+def test_home_removal_guards_and_preserves_user_files(
+    cleanup_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    import os
+    import shutil
+    import sqlite3
+
+    from dinkster_supervisor import environment_removal
+    from dinkster_supervisor.environment_stores import registry_path, volume
+
+    def directory_link(link: Path, target: Path) -> None:
+        if os.name == "nt":
+            subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                capture_output=True,
+                check=True,
+            )
+        else:
+            link.symlink_to(target, target_is_directory=True)
+
+    root = cleanup_project
+    store = tmp_path.parent / (tmp_path.name + "-store")
+    store.mkdir()
+    for variable in ("XDG_DATA_HOME", "LOCALAPPDATA"):
+        monkeypatch.setenv(variable, str(tmp_path / "account-data"))
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "account"))
+    monkeypatch.delenv("DINKSTER_LIBRARY_ROOT", raising=False)
+    (root / "store").write_text(str(store))
+    write_document(root / "environment.json", {"libraryRoot": str(root / "library")})
+    write_document(store / "projects.json", {"format": "dinkster.store/1", "projects": [str(root)]})
+    write_document(
+        registry_path(), {"format": "dinkster.stores/1", "volumes": {volume(root): str(store)}}
+    )
+    protected = root / "workflows/sentinel"
+    boundary = threading.Event()
+    release = threading.Event()
+    peer = tmp_path.parent / (tmp_path.name + "-peer")
+    original_delete = environment_removal.shutil.rmtree
+    database: sqlite3.Connection | None = None
+    if case in {"wal", "wal-preferences"}:
+        (root / "library").mkdir()
+        database = sqlite3.connect(root / "library/records.sqlite")
+        database.execute("PRAGMA journal_mode=WAL")
+        database.execute("CREATE TABLE settings_records (document TEXT NOT NULL)")
+        database.commit()
+        if case == "wal":
+            database.close()
+            database = None
+        else:
+            database.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            database.execute(
+                "INSERT INTO settings_records VALUES (?)",
+                (json.dumps({"path": str(root / "builds/3/models")}),),
+            )
+            database.commit()
+    if case in {"shared", "shared-reference", "shared-source", "late-peer"}:
+        shutil.copytree(root, peer)
+        write_document(
+            peer / "environment.json",
+            {"name": "Other installation", "libraryRoot": str(peer / "library")},
+        )
+        write_document(
+            store / "projects.json",
+            {"format": "dinkster.store/1", "projects": [str(root), str(peer)]},
+        )
+        (store / "shared-wheel").write_bytes(b"shared software")
+        if case == "shared-reference":
+            shutil.rmtree(peer / "builds/3/python")
+            directory_link(peer / "builds/3/python", root / "builds/3/python")
+        if case == "shared-source":
+            write_document(
+                peer / "builds/3/development-sources.json",
+                {"sources": [{"path": str(root / "builds/3/python"), "live": True}]},
+            )
+    elif case == "unknown":
+        monkeypatch.setattr(environment_removal, "_tree_size", lambda _: None)
+    elif case == "cancel":
+        observed = environment_removal.preparation_progress
+
+        def pause(stage: str, completed: int = 0, total: int = 0) -> None:
+            if stage == "preparing-removal" and completed == 1:
+                boundary.set()
+                assert release.wait(20), "HTTP cancellation did not release removal"
+            observed(stage, completed, total)
+
+        monkeypatch.setattr(environment_removal, "preparation_progress", pause)
+    elif case in {"interrupted", "recovery-user"}:
+
+        def fail_delete(path: Path, *args: Any, **kwargs: Any) -> None:
+            if ".removal" in path.parts:
+                raise OSError("injected deletion interruption")
+            original_delete(path, *args, **kwargs)
+
+        monkeypatch.setattr(environment_removal.shutil, "rmtree", fail_delete)
+    if case in {"late-model", "late-peer"}:
+        observed = environment_removal.preparation_progress
+
+        def add_reference(stage: str, completed: int = 0, total: int = 0) -> None:
+            if stage == "preparing-removal" and completed == total:
+                if case == "late-model":
+                    write_document(
+                        root / "account/model-settings.json",
+                        {"version": 1, "locations": [{"path": str(root / "builds/3/models")}]},
+                    )
+                else:
+                    directory_link(peer / "builds/3/shared-python", root / "builds/3/python")
+            observed(stage, completed, total)
+
+        monkeypatch.setattr(environment_removal, "preparation_progress", add_reference)
+    if case == "model":
+        write_document(
+            root / "account/model-settings.json",
+            {
+                "version": 1,
+                "locations": [
+                    {"id": "models", "path": str(root / "builds/3/models"), "mode": "readwrite"}
+                ],
+                "downloadLocation": "models",
+            },
+        )
+    elif case == "mount":
+        (root / "library").mkdir()
+        (root / "library/mounts.toml").write_text(
+            f'[mounts.output]\npath={json.dumps(str(root / "builds/3/output"))}\nmode="readwrite"\n'
+        )
+    elif case == "linked":
+        (root / "builds/3").rename(root / "saved-build")
+        directory_link(root / "builds/3", root / "saved-build")
+    elif case == "record":
+        value = json.loads((root / "builds/3/build.json").read_text())
+        value["files"]["../outside"] = "sha256:" + "0" * 64
+        write_document(root / "builds/3/build.json", value)
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    listing = set(root.rglob("*"))
+
+    async def scenario() -> None:
+        home = Home(default_root=root)
+        async with TestClient(TestServer(create_home_app(home, frontend=None))) as client:
+            response = await client.post(
+                "/supervisor/installations/remove/plan", json={"root": str(root)}
+            )
+            assert response.status == 200, await response.text()
+            plan = (await response.json())["plan"]
+            assert {p: p.read_bytes() for p in before} == before
+            assert set(root.rglob("*")) == listing
+            if case in {"shared", "shared-reference", "shared-source", "late-peer"}:
+                assert plan["retainedSharedSoftware"][0]["installations"] == [
+                    {"root": str(peer), "name": "Other installation"}
+                ]
+            if case in {"shared-reference", "shared-source"}:
+                assert {
+                    "path": str(root / "builds/3"),
+                    "reason": "installation-reference",
+                    "installations": [{"root": str(peer), "name": "Other installation"}],
+                } in plan["retainedSharedSoftware"]
+                assert str(root / "builds/3") not in {
+                    row["path"] for row in plan["deletedManagedSoftware"]
+                }
+            if case == "unknown":
+                assert plan["sizeBytes"] is None
+            response = await client.post(
+                "/supervisor/installations/remove", json={"planId": plan["id"]}
+            )
+            if case in {"model", "mount", "linked", "record", "wal-preferences"}:
+                assert response.status == 409, await response.text()
+                expected = (
+                    "user-location-inside-software"
+                    if case in {"model", "mount", "wal-preferences"}
+                    else "linked-path"
+                    if case == "linked"
+                    else "invalid-record"
+                )
+                assert (await response.json())["refusal"]["code"] == expected
+                assert {p: p.read_bytes() for p in before} == before
+                return
+            assert plan["refusal"] is None
+            assert any(row["path"] == str(root / "workflows") for row in plan["retainedUserFiles"])
+            assert response.status == 202, await response.text()
+            job = await response.json()
+            assert home.setup._task is not None
+            if case == "cancel":
+                try:
+                    assert await asyncio.to_thread(boundary.wait, 20)
+                    with pytest.raises(ValueError, match="being removed"):
+                        await home.open(root, "main")
+                    cancelled = await client.delete(f"/supervisor/installations/jobs/{job['id']}")
+                    assert cancelled.status == 202
+                finally:
+                    release.set()
+            await asyncio.wait_for(home.setup._task, timeout=60)
+            result = await (await client.get(f"/supervisor/installations/jobs/{job['id']}")).json()
+            if case in {"late-model", "late-peer"}:
+                assert result["state"] == "failed", result
+                assert result["error"]["code"] == (
+                    "user-location-inside-software"
+                    if case == "late-model"
+                    else "peer-reference-unreadable"
+                    if os.name == "nt"
+                    else "removal-needs-repair"
+                )
+                assert {p: p.read_bytes() for p in before} == before
+                assert str(root) in json.loads((store / "projects.json").read_text())["projects"]
+                assert json.loads((root / "removal.json").read_text())["stage"] == "rolled-back"
+                return
+            if case == "cancel":
+                assert result["state"] == "cancelled", result
+                assert {p: p.read_bytes() for p in before} == before
+                assert str(root) in json.loads((store / "projects.json").read_text())["projects"]
+                return
+            if case in {"interrupted", "recovery-user"}:
+                assert result["state"] == "failed", result
+                assert str(root) in json.loads((store / "projects.json").read_text())["projects"]
+                assert json.loads((root / "removal.json").read_text())["stage"] == "deleting"
+                if case == "recovery-user":
+                    configured = root / ".removal/builds-3/models"
+                    configured.mkdir()
+                    (configured / "sentinel").write_bytes(b"user model")
+                    write_document(
+                        root / "account/model-settings.json",
+                        {"version": 1, "locations": [{"path": str(configured)}]},
+                    )
+                monkeypatch.setattr(environment_removal.shutil, "rmtree", original_delete)
+                retry = (
+                    await (
+                        await client.post(
+                            "/supervisor/installations/remove/plan", json={"root": str(root)}
+                        )
+                    ).json()
+                )["plan"]
+                if case == "recovery-user":
+                    assert retry["refusal"]["code"] == "user-location-inside-software"
+                    assert (
+                        root / ".removal/builds-3/models/sentinel"
+                    ).read_bytes() == b"user model"
+                    assert (
+                        str(root) in json.loads((store / "projects.json").read_text())["projects"]
+                    )
+                    return
+                assert retry["refusal"] is None, retry
+                response = await client.post(
+                    "/supervisor/installations/remove", json={"planId": retry["id"]}
+                )
+                assert response.status == 202, await response.text()
+                assert home.setup._task is not None
+                await home.setup._task
+                result = await home.setup.get((await response.json())["id"])
+            assert result["state"] == "completed", result
+            assert (root / "builds/3").exists() == (case in {"shared-reference", "shared-source"})
+            assert protected.read_text() == "workflows"
+            assert str(root) not in json.loads((store / "projects.json").read_text())["projects"]
+            assert root.exists()
+            assert cast("dict[str, object]", result["result"])["retainedUserFiles"]
+            if case in {"shared", "shared-reference", "shared-source"}:
+                assert (store / "shared-wheel").read_bytes() == b"shared software"
+                assert (peer / "builds/3/python/module.py").read_bytes() == b"ANSWER = 42\n"
+
+    try:
+        run_scenario(scenario())
+    finally:
+        if database is not None:
+            database.close()
+
+
+@pytest.mark.parametrize("stop_refused", [False, True])
+def test_home_removal_stops_real_engines_before_deleting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop_refused: bool
+) -> None:
+    from dinkster_supervisor import environment_removal
+    from dinkster_supervisor.environment_runtime import engine_status, start_engine, stop_engine
+    from dinkster_supervisor.environment_state import EnvironmentError
+    from dinkster_supervisor.environment_stores import registry_path, volume
+    from test_environment_transactions import _target
+
+    root = tmp_path / "installation"
+    store = tmp_path / "store"
+    store.mkdir()
+    for variable in ("XDG_DATA_HOME", "LOCALAPPDATA"):
+        monkeypatch.setenv(variable, str(tmp_path / "user-data"))
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "account"))
+    monkeypatch.delenv("DINKSTER_LIBRARY_ROOT", raising=False)
+    _target(root, 1)
+    write_document(root / "environment.json", {"libraryRoot": str(root / "library")})
+    (root / "store").write_text(str(store))
+    write_document(store / "projects.json", {"format": "dinkster.store/1", "projects": [str(root)]})
+    write_document(
+        registry_path(), {"format": "dinkster.stores/1", "volumes": {volume(root): str(store)}}
+    )
+    start_engine(root, 1, "main", free_port())
+    if stop_refused:
+
+        def refuse(*args: Any, **kwargs: Any) -> None:
+            raise EnvironmentError("Engine refuses shutdown")
+
+        monkeypatch.setattr(environment_removal, "stop_engine", refuse)
+    deleted = environment_removal.shutil.rmtree
+
+    def ensure_stopped(path: Path, *args: Any, **kwargs: Any) -> None:
+        if ".removal" in path.parts:
+            assert all(row["state"] == "stopped" for row in engine_status(root))
+        deleted(path, *args, **kwargs)
+
+    monkeypatch.setattr(environment_removal.shutil, "rmtree", ensure_stopped)
+
+    async def scenario() -> None:
+        home = Home(default_root=root)
+        async with TestClient(TestServer(create_home_app(home, frontend=None))) as client:
+            await home.open(root, "main")
+            plan = (
+                await (
+                    await client.post(
+                        "/supervisor/installations/remove/plan", json={"root": str(root)}
+                    )
+                ).json()
+            )["plan"]
+            assert plan["refusal"] is None, plan
+            response = await client.post(
+                "/supervisor/installations/remove", json={"planId": plan["id"]}
+            )
+            assert response.status == 202, await response.text()
+            assert home.setup._task is not None
+            await home.setup._task
+            result = await (
+                await client.get(f"/supervisor/installations/jobs/{(await response.json())['id']}")
+            ).json()
+            if stop_refused:
+                assert result["error"]["code"] == "stop-refused", result
+                assert (root / "builds/1/python").is_dir()
+                assert str(root) in json.loads((store / "projects.json").read_text())["projects"]
+            else:
+                assert result["state"] == "completed", result
+                assert not (root / "builds/1").exists()
+                assert all(row["state"] == "stopped" for row in engine_status(root))
+                assert home.target is None
+
+    try:
+        run_scenario(scenario())
+    finally:
+        stop_engine(root, "main", generation=1)
 
 
 @pytest.mark.usefixtures("signed_channels")
@@ -45,7 +407,8 @@ def test_home_move_checks_rechecks_cancels_and_moves_real_installation(
     fixture = build(tmp_path / "fixture", "fixture-cpu", free_port())
     monkeypatch.setattr(home_setup, "RELEASE_MIRROR", fixture["mirror"])
     monkeypatch.setenv("DINKSTER_LIBRARY_ROOT", str(tmp_path / "library"))
-    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "user-data"))
+    for variable in ("XDG_DATA_HOME", "LOCALAPPDATA"):
+        monkeypatch.setenv(variable, str(tmp_path / "user-data"))
     root = tmp_path / "installation"
     destination = tmp_path / "moved"
     launch = asyncio.create_subprocess_exec
@@ -327,7 +690,8 @@ def test_home_development_build_records_history_and_restores_previous_snapshot(
 
     variant = {"win32": "win-cpu", "darwin": "mac-arm64"}.get(sys.platform, "linux-cpu")
     monkeypatch.setenv("DINKSTER_LIBRARY_ROOT", str(tmp_path / "library"))
-    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "user-data"))
+    for variable in ("XDG_DATA_HOME", "LOCALAPPDATA"):
+        monkeypatch.setenv(variable, str(tmp_path / "user-data"))
     root = tmp_path / "installation"
     source = development_checkout
     editor = tmp_path / "editor"
@@ -654,7 +1018,7 @@ def test_home_git_refs_preserves_symbolic_default_branch(
 
     async def trusted(executable: str, *arguments: str, **kwargs: Any):
         certificate = str(git_server["root"] / "certificate.pem")
-        if arguments[:2] == ("-I", "-c"):
+        if sys.platform != "win32" and arguments[:2] == ("-I", "-c"):
             arguments = (
                 "-I",
                 "-c",

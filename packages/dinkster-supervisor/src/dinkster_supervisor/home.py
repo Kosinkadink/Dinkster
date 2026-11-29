@@ -589,7 +589,16 @@ class Home:
             updated=self._updated,
             moving=self._moving,
             moved=self._moved,
+            removed=self._removed,
         )
+
+    async def _removed(self, root: Path) -> None:
+        async with self._changing:
+            self.opened = [target for target in self.opened if target.root != root]
+            if self.target is not None and self.target.root == root:
+                await self._cancel()
+                self.target = None
+                self._set(state="stopped", base_url="")
 
     async def _moving(self, root: Path) -> None:
         async with self._changing:
@@ -773,6 +782,14 @@ class Home:
             await self._replace_locked(target)
 
     async def _replace_locked(self, target: OpenTarget) -> None:
+        job = self.setup.active_job
+        if (
+            job is not None
+            and job.get("operation") == "remove"
+            and job.get("root") == str(target.root)
+            and (self.setup.busy or job.get("state") == "completed")
+        ):
+            raise ValueError("The installation is being removed.")
         self.selection_epoch += 1
         await self._cancel()
         self.target = target
@@ -1937,6 +1954,8 @@ def create_home_app(
     app.router.add_get("/supervisor/installations/git-refs", handle_git_refs)
     app.router.add_post("/supervisor/installations/move/plan", handle_sources_plan)
     app.router.add_post("/supervisor/installations/move", handle_start)
+    app.router.add_post("/supervisor/installations/remove/plan", handle_sources_plan)
+    app.router.add_post("/supervisor/installations/remove", handle_start)
     app.router.add_post("/supervisor/installations/development/plan", handle_sources_plan)
     app.router.add_post("/supervisor/installations/development", handle_start)
     app.router.add_get("/supervisor/installations/usage", _handle_installation_usage)
