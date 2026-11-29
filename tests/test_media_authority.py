@@ -1625,7 +1625,7 @@ def test_library_references_require_independently_granted_bytes(tmp_path: Path) 
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize("document_kind", ("board", "image", "workflow"))
+@pytest.mark.parametrize("document_kind", ("board", "image", "workflow", "workflow value source"))
 def test_shared_documents_admit_only_exact_scope_asset_grants(
     tmp_path: Path, document_kind: str
 ) -> None:
@@ -1680,10 +1680,15 @@ def test_shared_documents_admit_only_exact_scope_asset_grants(
         workflow["graphs"]["main"]["nodes"]["source"]["values"].update(
             {"images": [{"nested": {"digest": digest, "name": "image.png"}}]}
         )
+        source_workflow = deepcopy(empty_workflow)
+        source_workflow["graphs"]["main"]["valueSources"] = {
+            "shared": {"value": [{"nested": {"digest": digest, "name": "image.png"}}]}
+        }
         cases = (
-            ("board", "board-one", board, {**board, "items": {}, "order": []}),
-            ("image", "lineage-1", image_document, empty_image),
-            ("workflow", "workflow-one", workflow, empty_workflow),
+            ("board", "board", "board-one", board, {**board, "items": {}, "order": []}),
+            ("image", "image", "lineage-1", image_document, empty_image),
+            ("workflow", "workflow", "workflow-one", workflow, empty_workflow),
+            ("workflow value source", "workflow", "workflow-two", source_workflow, empty_workflow),
         )
 
         def headers(token: str) -> dict[str, str]:
@@ -1717,8 +1722,8 @@ def test_shared_documents_admit_only_exact_scope_asset_grants(
                         "/api/assets?scope=b", data=payload, headers=headers("b")
                     )
                     assert upload.status == 201
-            for kind, identity, document, empty in cases:
-                if kind != document_kind:
+            for case, kind, identity, document, empty in cases:
+                if case != document_kind:
                     continue
                 body = {
                     "scope": "b",

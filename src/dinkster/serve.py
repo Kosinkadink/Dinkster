@@ -242,17 +242,24 @@ def _add_collaboration_routes(app: web.Application, database: Path | None) -> bo
         elif kind == "workflow":
             graphs = document.get("graphs")
             if isinstance(graphs, dict):
+                # The same semantic values derive_workflow_requirements collects:
+                # node values and shared value sources, never view or extension data.
                 for graph in cast("dict[str, object]", graphs).values():
                     if not isinstance(graph, dict):
                         continue
-                    nodes = cast("dict[str, object]", graph).get("nodes")
-                    if not isinstance(nodes, dict):
-                        continue
-                    for node in cast("dict[str, object]", nodes).values():
-                        if isinstance(node, dict):
-                            values = cast("dict[str, object]", node).get("values")
-                            if isinstance(values, dict):
-                                pending.extend(cast("dict[str, object]", values).values())
+                    graph = cast("dict[str, object]", graph)
+                    nodes = graph.get("nodes")
+                    if isinstance(nodes, dict):
+                        for node in cast("dict[str, object]", nodes).values():
+                            if isinstance(node, dict):
+                                values = cast("dict[str, object]", node).get("values")
+                                if isinstance(values, dict):
+                                    pending.extend(cast("dict[str, object]", values).values())
+                    sources = graph.get("valueSources")
+                    if isinstance(sources, dict):
+                        for source in cast("dict[str, object]", sources).values():
+                            if isinstance(source, dict) and "value" in source:
+                                pending.append(cast("dict[str, object]", source)["value"])
         digests: set[str] = set()
         while pending:
             value = pending.pop()
