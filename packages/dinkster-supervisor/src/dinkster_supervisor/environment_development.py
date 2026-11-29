@@ -322,6 +322,12 @@ def development_selection(
 
 def verify_development_sources(selection: dict[str, Any]) -> None:
     """Refuse changed author inputs before any generation is built."""
+    if (
+        "frontendRoot" in selection
+        and source_identity(source_files(Path(selection["frontendRoot"])))
+        != selection["frontendDigest"]
+    ):
+        raise EnvironmentError("development editor changed after planning; request a new plan")
     for row in selection["sources"]:
         if source_identity(source_files(Path(row["path"]))) != row["contentDigest"]:
             raise EnvironmentError(

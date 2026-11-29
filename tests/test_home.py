@@ -12,6 +12,7 @@ import json
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import aiohttp
@@ -32,6 +33,298 @@ def make_frontend(root: Path) -> Path:
     (root / "index.html").write_text("<!doctype html><title>Dinkster</title>")
     (root / "assets" / "index-abc.js").write_text("export const built = true\n", newline="\n")
     return root
+
+
+def test_home_folder_navigation_and_creation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    selected = tmp_path / "home"
+    selected.mkdir()
+    for name in ("Zulu", "Alpha"):
+        (selected / name).mkdir()
+    (selected / "file").write_text("not a folder")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: selected))
+
+    async def scenario() -> None:
+        @web.middleware
+        async def peer(request: web.Request, handler: Any) -> web.StreamResponse:
+            remote = request.headers.get("X-Test-Peer")
+            return await handler(request.clone(remote=remote) if remote else request)
+
+        app = create_home_app(Home(installations=frozenset), frontend=None)
+        app.middlewares.insert(0, peer)
+        async with TestClient(TestServer(app)) as client:
+            listing = {
+                "path": str(selected),
+                "parent": str(tmp_path),
+                "folders": [
+                    {"name": name, "path": str(selected / name)} for name in ("Alpha", "Zulu")
+                ],
+            }
+            for params in (
+                {},
+                {"path": ""},
+                {"path": str(selected / "lost" / "child"), "nearest": "true"},
+            ):
+                response = await client.get("/supervisor/folders", params=params)
+                assert response.status == 200
+                assert await response.json() == listing
+            response = await client.get("/supervisor/folders", headers={"X-Test-Peer": "::1"})
+            assert (response.status, await response.json()) == (200, listing)
+            for path, code, error in (
+                (str(selected / "missing"), 404, "not-found"),
+                (str(selected / "file"), 403, "cannot-open"),
+                ("relative", 403, "cannot-open"),
+                (str(selected) + "\0", 403, "cannot-open"),
+            ):
+                response = await client.get("/supervisor/folders", params={"path": path})
+                assert (response.status, await response.json()) == (code, {"error": error})
+            response = await client.get(
+                "/supervisor/folders", params={"path": str(selected / "file"), "nearest": "true"}
+            )
+            assert (response.status, await response.json()) == (403, {"error": "cannot-open"})
+            response = await client.get(
+                "/supervisor/folders", params={"path": str(selected / "Alpha")}
+            )
+            assert await response.json() == {
+                "path": str(selected / "Alpha"),
+                "parent": str(selected),
+                "folders": [],
+            }
+            root = Path(selected.anchor)
+            response = await client.get("/supervisor/folders", params={"path": str(root)})
+            assert (await response.json())["parent"] is None
+            response = await client.post(
+                "/supervisor/folders/create", json={"parent": str(selected), "name": "New folder"}
+            )
+            assert (response.status, await response.json()) == (
+                201,
+                {"path": str(selected / "New folder")},
+            )
+            assert (selected / "New folder").is_dir()
+            before = sorted(selected.iterdir())
+            for name in (
+                "",
+                "  ",
+                ".",
+                "..",
+                "../escape",
+                "a/b",
+                "a\\b",
+                "/absolute",
+                "C:drive",
+                "bad\0name",
+                "New folder",
+                "file",
+            ):
+                response = await client.post(
+                    "/supervisor/folders/create", json={"parent": str(selected), "name": name}
+                )
+                assert (response.status, await response.json()) == (409, {"error": "cannot-create"})
+                assert sorted(selected.iterdir()) == before
+            for parent in ("relative", str(selected / "missing"), str(selected / "file")):
+                response = await client.post(
+                    "/supervisor/folders/create", json={"parent": parent, "name": "child"}
+                )
+                assert (response.status, await response.json()) == (409, {"error": "cannot-create"})
+
+    run_scenario(scenario())
+
+
+def test_home_folder_routes_refuse_nonlocal_peers_before_filesystem_access(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unexpected(*args: object, **kwargs: object) -> Any:
+        raise AssertionError("nonlocal request touched the filesystem")
+
+    async def scenario() -> None:
+        @web.middleware
+        async def peer(request: web.Request, handler: Any) -> web.StreamResponse:
+            remote = request.headers["X-Test-Peer"]
+            cloned = request.clone(remote=remote)
+            if remote == "missing":
+                # clone(remote=None) retains the transport's real loopback address.
+                cloned._cache["remote"] = None
+            return await handler(cloned)
+
+        app = create_home_app(Home(installations=frozenset), frontend=None)
+        app.middlewares.insert(0, peer)
+        async with TestClient(TestServer(app)) as client:
+            with monkeypatch.context() as patch:
+                patch.setattr(Path, "home", unexpected)
+                patch.setattr(Path, "resolve", unexpected)
+                patch.setattr(Path, "mkdir", unexpected)
+                for remote in ("192.0.2.7", "missing", "invalid"):
+                    headers = {
+                        "X-Test-Peer": remote,
+                        "X-Forwarded-For": "127.0.0.1",
+                        "Forwarded": "for=127.0.0.1",
+                    }
+                    response = await client.get("/supervisor/folders/places", headers=headers)
+                    assert (response.status, await response.json()) == (200, {"places": []})
+                    response = await client.get(
+                        "/supervisor/folders", params={"path": str(tmp_path)}, headers=headers
+                    )
+                    assert (response.status, await response.json()) == (
+                        403,
+                        {"error": "cannot-open"},
+                    )
+                    response = await client.post(
+                        "/supervisor/folders/create", data="not json", headers=headers
+                    )
+                    assert (response.status, await response.json()) == (
+                        403,
+                        {"error": "cannot-create"},
+                    )
+                    response = await client.post(
+                        "/supervisor/folders/create",
+                        json={"parent": str(tmp_path), "name": "forbidden"},
+                        headers=headers,
+                    )
+                    assert (response.status, await response.json()) == (
+                        403,
+                        {"error": "cannot-create"},
+                    )
+        assert list(tmp_path.iterdir()) == []
+
+    run_scenario(scenario())
+
+
+def test_home_folders_return_canonical_paths_for_directory_links(tmp_path: Path) -> None:
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "child").mkdir()
+    alias = tmp_path / "alias"
+    symlink_or_skip(alias, target, target_is_directory=True)
+
+    async def scenario() -> None:
+        app = create_home_app(Home(installations=frozenset), frontend=None)
+        async with TestClient(TestServer(app)) as client:
+            response = await client.get("/supervisor/folders", params={"path": str(alias)})
+            assert (response.status, await response.json()) == (
+                200,
+                {
+                    "path": str(target.resolve()),
+                    "parent": str(tmp_path.resolve()),
+                    "folders": [{"name": "child", "path": str((target / "child").resolve())}],
+                },
+            )
+            response = await client.post(
+                "/supervisor/folders/create", json={"parent": str(alias), "name": "new"}
+            )
+            assert (response.status, await response.json()) == (
+                201,
+                {"path": str((target / "new").resolve())},
+            )
+            response = await client.get("/supervisor/folders", params={"path": str(tmp_path)})
+            folders = (await response.json())["folders"]
+            assert folders[0] == {"name": "alias", "path": str(target.resolve())}
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
+def test_home_folder_places_discover_disks_and_preserve_unknown_room(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str
+) -> None:
+    from dinkster_supervisor import home_folders, home_sources
+
+    home, disk, pseudo = (tmp_path / name for name in ("home", "disk space", "pseudo"))
+    for path in (home, disk, pseudo):
+        path.mkdir()
+    file = tmp_path / "file"
+    file.write_text("not a disk")
+    roots = [home, disk, disk / ".." / disk.name, file]
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(home_folders, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(
+        home_folders, "os", SimpleNamespace(listdrives=lambda: [str(p) for p in roots])
+    )
+    read_text, iterdir = Path.read_text, Path.iterdir
+
+    def mounts(path: Path, *args: Any, **kwargs: Any) -> str:
+        if path == Path("/proc/self/mountinfo"):
+            rows = []
+            for index, root in enumerate([*roots, pseudo]):
+                escaped = str(root).replace(" ", "\\040")
+                source, kind = ("tmpfs", "tmpfs") if root == pseudo else ("/dev/sda1", "ext4")
+                if root == disk:
+                    source, kind = "tank/data", "zfs"
+                rows.append(f"{index} 0 8:1 / {escaped} rw - {kind} {source} rw")
+            return "\n".join(rows)
+        return read_text(path, *args, **kwargs)
+
+    def volumes(path: Path) -> Any:
+        return iter([*roots, pseudo]) if path == Path("/Volumes") else iterdir(path)
+
+    def room(path: Any) -> Any:
+        if Path(path) == disk:
+            raise PermissionError
+        return SimpleNamespace(free=1234567)
+
+    monkeypatch.setattr(Path, "read_text", mounts)
+    monkeypatch.setattr(Path, "iterdir", volumes)
+    monkeypatch.setattr(Path, "is_mount", lambda path: path in roots)
+    monkeypatch.setattr(home_sources.shutil, "disk_usage", room)
+
+    async def scenario() -> None:
+        app = create_home_app(Home(installations=frozenset), frontend=None)
+        async with TestClient(TestServer(app)) as client:
+            response = await client.get("/supervisor/folders/places")
+            assert response.status == 200
+            expected = [{"kind": "home", "name": "Home", "path": str(home), "freeBytes": 1234567}]
+            if platform != "win32":
+                root = Path("/").resolve()
+                expected.append(
+                    {
+                        "kind": "disk",
+                        "name": str(Path("/")),
+                        "path": str(root),
+                        "freeBytes": 1234567,
+                    }
+                )
+            expected.append(
+                {"kind": "disk", "name": "disk space", "path": str(disk), "freeBytes": None}
+            )
+            assert await response.json() == {"places": expected}
+
+    run_scenario(scenario())
+
+
+def test_home_folder_permission_errors_are_safe_responses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    denied = tmp_path / "denied"
+    denied.mkdir()
+    iterdir, mkdir = Path.iterdir, Path.mkdir
+
+    def listing(path: Path) -> Any:
+        if path == denied:
+            raise PermissionError("private diagnostic")
+        return iterdir(path)
+
+    def create(path: Path, *args: Any, **kwargs: Any) -> None:
+        if path.parent == denied:
+            raise PermissionError("private diagnostic")
+        mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "iterdir", listing)
+    monkeypatch.setattr(Path, "mkdir", create)
+
+    async def scenario() -> None:
+        app = create_home_app(Home(installations=frozenset), frontend=None)
+        async with TestClient(TestServer(app)) as client:
+            response = await client.get(
+                "/supervisor/folders", params={"path": str(denied), "nearest": "true"}
+            )
+            assert (response.status, await response.json()) == (403, {"error": "cannot-open"})
+            response = await client.post(
+                "/supervisor/folders/create", json={"parent": str(denied), "name": "child"}
+            )
+            assert (response.status, await response.json()) == (409, {"error": "cannot-create"})
+            assert not (denied / "child").exists()
+
+    run_scenario(scenario())
 
 
 def make_engine(
@@ -2464,6 +2757,7 @@ def test_installation_history_reads_recorded_entries_without_retained_builds(
                 "0.4.2",
             ]
             assert [entry["reason"] for entry in body["history"]] == ["setup", "update"]
+            assert all("buildKind" not in entry for entry in body["history"])
             known_empty = await (await client.get(endpoint, params={"root": str(empty)})).json()
             assert known_empty == {"root": str(empty.resolve()), "current": None, "history": []}
             (empty / "history").write_text("not a directory")
