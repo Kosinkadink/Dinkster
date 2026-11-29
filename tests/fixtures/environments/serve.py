@@ -13,6 +13,7 @@ parser.add_argument("--bound-endpoint", type=Path)
 parser.add_argument("--generation", required=True)
 parser.add_argument("--library-root")
 parser.add_argument("--engine-state-root")
+parser.add_argument("--frontend-root", type=Path)
 parser.add_argument("--prepare-stale-catalogs", action="store_true")
 parser.add_argument("--allow-mount-changes", action="store_true")
 args = parser.parse_args()
@@ -20,6 +21,14 @@ args = parser.parse_args()
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/" and args.frontend_root is not None:
+            encoded = (args.frontend_root / "index.html").read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+            return
         if self.path == "/api/health":
             body = {"ok": True}
         elif self.path == "/api/queue/idle":
