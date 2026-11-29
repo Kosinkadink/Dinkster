@@ -149,6 +149,7 @@ from yarl import URL
 
 from .environment_state import dinkster_home, shared_library
 from .home_context import configured_wsl, installation_context, resolve_installation_root
+from .home_folders import handle_create_folder, handle_folders, handle_places
 from .home_frontend import (
     FrontendSource,
     dev_session,
@@ -1748,6 +1749,9 @@ def create_home_app(
     app.on_shutdown.append(close)
     app.on_cleanup.append(close_session)
     app.router.add_get(STATUS_PATH, _handle_status)
+    app.router.add_get("/supervisor/folders/places", handle_places)
+    app.router.add_get("/supervisor/folders", handle_folders)
+    app.router.add_post("/supervisor/folders/create", handle_create_folder)
     app.router.add_get("/supervisor/installations", _handle_installations)
     app.router.add_get("/supervisor/installations/facts", _handle_installation_facts)
     app.router.add_get("/supervisor/installations/space", _handle_installation_space)
