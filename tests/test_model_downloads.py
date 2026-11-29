@@ -2521,7 +2521,10 @@ def test_read_only_model_root_exposes_present_kinds_and_keeps_real_failures(
         )
     )
     service = MountService(
-        MountTable(), tmp_path / "mounts.toml", shared_models=True, allow_changes=True
+        MountTable(index_root=tmp_path / "indexes"),
+        tmp_path / "mounts.toml",
+        shared_models=True,
+        allow_changes=True,
     )
 
     async def scenario() -> None:
@@ -2621,6 +2624,29 @@ def test_read_only_model_root_exposes_present_kinds_and_keeps_real_failures(
             rows = (await (await client.get("/api/mounts")).json())["mounts"]
             assert {"studio-controlnet", "studio-private-models"} <= {row["id"] for row in rows}
             monkeypatch.setattr(Path, "stat", original_stat)
+
+            original_scandir = os.scandir
+
+            def deny_child_read(path: str | os.PathLike[str]):
+                if Path(path) in denied:
+                    raise PermissionError(f"Permission denied: {path}")
+                return original_scandir(path)
+
+            monkeypatch.setattr(os, "scandir", deny_child_read)
+            for name in ("studio-controlnet", "studio-private-models"):
+                response = await client.post(f"/api/mounts/{name}/retry")
+                assert response.status == 202, await response.text()
+                await wait_for_state(client, name, "failed")
+            rows = (await (await client.get("/api/mounts")).json())["mounts"]
+            failures = [
+                row for row in rows if row["id"] in {"studio-controlnet", "studio-private-models"}
+            ]
+            assert all("Permission denied" in row["error"] for row in failures)
+            monkeypatch.setattr(os, "scandir", original_scandir)
+            for name in ("studio-controlnet", "studio-private-models"):
+                response = await client.post(f"/api/mounts/{name}/retry")
+                assert response.status == 202, await response.text()
+                await wait_for_state(client, name, "ready")
 
             downloads = tmp_path / "downloads"
             settings = state["settings"]
