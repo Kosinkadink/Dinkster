@@ -1976,11 +1976,11 @@ def test_a_projects_output_folder_is_listed_and_opened_only_on_this_machine(
                 assert (refused.status, (await refused.json())["error"]) == (404, "no-file-manager")
             shown = await process.post(installation_folder, json={"root": str(root)})
             assert (shown.status, await shown.json()) == (200, {"folder": str(root.resolve())})
-            assert opened == [renders, renders, root.resolve()]
+            assert opened == [renders, parent, renders, parent, root.resolve()]
             root.rmdir()
             gone = await process.post(installation_folder, json={"root": str(root)})
             assert (gone.status, (await gone.json())["error"]) == (404, "no-folder")
-            assert opened == [renders, renders, root.resolve()]
+            assert opened == [renders, parent, renders, parent, root.resolve()]
 
     run_scenario(scenario())
 
