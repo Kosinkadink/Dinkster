@@ -3702,6 +3702,7 @@ def test_sandboxed_serve_rotates_remote_bearer_without_exposing_private_credenti
     published_library: Path,
     request: pytest.FixtureRequest,
 ) -> None:
+    import hashlib
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -3952,10 +3953,12 @@ def test_sandboxed_serve_rotates_remote_bearer_without_exposing_private_credenti
                 token.write_text("refresh-pending")
                 running = asyncio.create_task(read())
                 try:
+                    run_token = account.run_token_directory / hashlib.sha256(
+                        f"bearer-{serial + 1}".encode()
+                    ).hexdigest()
                     async with asyncio.timeout(10):
-                        while not any(
-                            path.read_text() == "refresh-pending"
-                            for path in account.run_token_directory.iterdir()
+                        while not (
+                            run_token.exists() and run_token.read_text() == "refresh-pending"
                         ):
                             await asyncio.sleep(0.05)
                     token.write_text("refreshed-in-flight")
