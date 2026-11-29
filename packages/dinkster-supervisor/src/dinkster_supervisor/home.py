@@ -80,9 +80,18 @@ unknown requests. Origins include execution parts, not operator grants.
 and returns ``root``, ``current`` and the recorded ``history``, including entries
 whose build trees were collected. Unreadable history answers 503, not an empty list.
 ``GET /supervisor/installations/facts`` returns the registered root's selected
-``current`` generation, recorded ``build`` identity and observed ``engines``.
+``current`` generation, recorded ``build`` identity with its friendly ``label``,
+observed ``engines`` and ``host`` (``kind: local`` or configured ``kind: wsl``
+with ``distribution``). Guest facts are read inside the configured host.
 No selected generation means ``build: null``. Unreadable or changing selected
 metadata answers 503; this read never migrates or starts the installation.
+``GET /supervisor/installations/space`` separately returns ``{root, space}``
+with the existing read-only managed-software physical allocation report.
+Its scope includes shared stores, excludes user data and preserves unknown
+allocation as null; a report that cannot be read answers 503.
+``GET /supervisor/installations/usage`` returns ``{root, projects}`` for the
+installation's recorded environment and library, excluding deleted projects.
+No recorded identity means ``projects: null``; unreadable usage answers 503.
 ``internetAddresses`` lists effective exact HTTPS origins with ``source`` of
 ``pack`` or ``user``; ``graphicsCard`` reports nullable ``requested`` and
 ``granted`` booleans. These describe next-start sandbox policy, not live devices.
@@ -96,7 +105,16 @@ Mutations persist without restarting; Home restart rebuilds engine authority.
 
 ``GET /supervisor/installations/update`` reviews a registered root's channel
 update without changing the installation. ``POST`` accepts only its retained
-``planId`` and refuses a changed selection or target. Setup and update share
+``planId`` and refuses a changed selection or target. ``GET`` on
+``/supervisor/installations/check`` retains a registered target; its ``POST``
+accepts only that ``planId`` and checks the current selection without opening
+or restarting its engine. Clean and drift reports are completed job ``result``
+values; diagnostic drift is not a failed job. ``GET/POST`` on
+``/supervisor/installations/cleanup`` reviews/runs narrow old-version cleanup by
+the same retained-target contract. Completed ``result`` preserves complete,
+deferred and disabled outcomes. Cancellation rolls back quarantine before commit;
+after commit it finishes deletion rather than claiming rollback. It does not edit
+retention policy, collect shared caches or stop engines. These operations share
 one process-owned job slot. ``GET/DELETE /supervisor/installations/jobs/{id}``
 observes or cooperatively cancels that job, including its cleanup. Update
 preserves engine assignments and never opens a stopped installation.
@@ -1332,6 +1350,20 @@ async def _handle_update_plan(request: web.Request) -> web.Response:
         )
 
 
+async def _handle_maintenance_plan(request: web.Request) -> web.Response:
+    root, _ = await _installation_fields(request, {"root"})
+    operation = "cleanup" if request.path.endswith("/cleanup") else "check"
+    try:
+        jobs = request.app[SETUP_KEY]
+        plan = await jobs.plan_maintenance(root, operation=operation)
+        return web.json_response({"plan": plan, "activeJob": jobs.active_job})
+    except (OSError, ValueError) as error:
+        return web.json_response(
+            {"error": getattr(error, "code", f"{operation}-unavailable"), "message": str(error)},
+            status=409 if isinstance(error, SetupRefused) else 503,
+        )
+
+
 async def _handle_restore_plan(request: web.Request) -> web.Response:
     root, fields = await _installation_fields(request, {"root", "entry"})
     try:
@@ -1351,37 +1383,128 @@ async def _handle_restore_plan(request: web.Request) -> web.Response:
         )
 
 
-async def _handle_installation_facts(request: web.Request) -> web.Response:
+def installation_facts(root: Path) -> dict[str, object]:
+    from .environment_hardware import build_label
     from .environment_runtime import engine_status
     from .environment_state import EnvironmentError, Generation, read_current
 
+    context = installation_context(root)
+    if context is not None:
+        result = cast("dict[str, object]", context.call(root, "installation-facts"))
+        return {
+            **result,
+            "root": str(root),
+            "host": {"kind": "wsl", "distribution": context.distribution},
+        }
+    if not root.is_dir():
+        raise FileNotFoundError("the installation folder is missing")
+    current = read_current(root)
+    build = None
+    if current is not None:
+        recorded = Generation.read(root / "builds" / str(current) / "build.json")
+        if recorded.number != current:
+            raise EnvironmentError("snapshot directory and recorded number disagree")
+        build = {
+            "version": recorded.engine_version,
+            "release": recorded.engine_release,
+            "variant": recorded.variant,
+            "label": build_label(recorded.variant),
+            "baseId": recorded.base,
+            "source": recorded.source,
+        }
+    engines = list(engine_status(root))
+    if read_current(root) != current:
+        raise EnvironmentError("the selected snapshot changed while reading installation facts")
+    return {
+        "root": str(root),
+        "host": {"kind": "local"},
+        "current": current,
+        "build": build,
+        "engines": engines,
+    }
+
+
+async def _handle_installation_facts(request: web.Request) -> web.Response:
     root, _ = await _installation_fields(request, {"root"})
 
-    def observe() -> dict[str, object]:
-        if not root.is_dir():
-            raise FileNotFoundError("the installation folder is missing")
-        current = read_current(root)
-        build = None
-        if current is not None:
-            recorded = Generation.read(root / "builds" / str(current) / "build.json")
-            if recorded.number != current:
-                raise EnvironmentError("snapshot directory and recorded number disagree")
-            build = {
-                "version": recorded.engine_version,
-                "release": recorded.engine_release,
-                "variant": recorded.variant,
-                "baseId": recorded.base,
-                "source": recorded.source,
-            }
-        engines = list(engine_status(root))
-        if read_current(root) != current:
-            raise EnvironmentError("the selected snapshot changed while reading installation facts")
-        return {"root": str(root), "current": current, "build": build, "engines": engines}
-
     try:
-        return web.json_response(await asyncio.to_thread(observe))
+        return web.json_response(await asyncio.to_thread(installation_facts, root))
     except (OSError, ValueError) as error:
         return web.json_response({"error": "facts-unavailable", "message": str(error)}, status=503)
+
+
+async def _handle_installation_space(request: web.Request) -> web.Response:
+    from .environment_space import space_report
+
+    root, _ = await _installation_fields(request, {"root"})
+
+    def observe() -> object:
+        context = installation_context(root)
+        return context.call(root, "space") if context is not None else space_report(root)
+
+    try:
+        return web.json_response({"root": str(root), "space": await asyncio.to_thread(observe)})
+    except (OSError, ValueError) as error:
+        return web.json_response({"error": "space-unavailable", "message": str(error)}, status=503)
+
+
+def installation_project_usage(root: Path) -> dict[str, object]:
+    from dinkster_library import LibraryClient
+
+    from .environment_state import EnvironmentError, library_root, read_environment_identity
+
+    context = installation_context(root)
+    if context is not None:
+        return {
+            **cast("dict[str, object]", context.call(root, "project-usage")),
+            "root": str(root),
+        }
+    if not root.is_dir():
+        raise FileNotFoundError("the installation folder is missing")
+    identity = read_environment_identity(root)
+    if identity is None:
+        return {"root": str(root), "projects": None}
+    library = Path(library_root(root)).resolve()
+    if not (library / "records.sqlite").is_file():
+        raise FileNotFoundError("the installation's project library is missing")
+    count = 0
+    cursor = ""
+    with LibraryClient(library) as helper:
+        while True:
+            page = helper.call("projects.list", environment=identity, cursor=cursor, limit=1000)
+            count += len(cast("list[object]", page["items"]))
+            if page["cursor"] is None:
+                break
+            cursor = cast("str", page["cursor"])
+    if read_environment_identity(root) != identity or Path(library_root(root)).resolve() != library:
+        raise EnvironmentError("the installation's project library binding changed while reading")
+    return {"root": str(root), "projects": count}
+
+
+async def _handle_installation_usage(request: web.Request) -> web.Response:
+    root, _ = await _installation_fields(request, {"root"})
+    try:
+        return web.json_response(await asyncio.to_thread(installation_project_usage, root))
+    except (LibraryError, OSError, ValueError) as error:
+        return web.json_response({"error": "usage-unavailable", "message": str(error)}, status=503)
+
+
+async def _handle_installation_folder(request: web.Request) -> web.Response:
+    opener = request.app[OPEN_FOLDER_KEY]
+    if opener is None or not _can_open_folder(request):
+        return web.json_response(
+            {"error": "no-file-manager", "message": "no file manager on this machine"}, status=404
+        )
+    root, _ = await _installation_fields(request, {"root"})
+    if not await asyncio.to_thread(root.is_dir):
+        return web.json_response(
+            {"error": "no-folder", "message": "the installation folder does not exist"}, status=404
+        )
+    try:
+        await opener(root)
+    except OSError as error:
+        return web.json_response({"error": "folder-unavailable", "message": str(error)}, status=503)
+    return web.json_response({"folder": str(root)})
 
 
 async def _handle_installation_history(request: web.Request) -> web.Response:
@@ -1753,6 +1876,9 @@ def create_home_app(
     app.router.add_get(STATUS_PATH, _handle_status)
     app.router.add_get("/supervisor/installations", _handle_installations)
     app.router.add_get("/supervisor/installations/facts", _handle_installation_facts)
+    app.router.add_get("/supervisor/installations/space", _handle_installation_space)
+    app.router.add_get("/supervisor/installations/usage", _handle_installation_usage)
+    app.router.add_post("/supervisor/installations/folder", _handle_installation_folder)
     app.router.add_get("/supervisor/installations/history", _handle_installation_history)
     app.router.add_get("/supervisor/installations/packs", _handle_installation_packs)
     app.router.add_get("/supervisor/installations/sandbox", _handle_installation_sandbox)
@@ -1768,6 +1894,10 @@ def create_home_app(
     app.router.add_get("/supervisor/setup", handle_plan)
     app.router.add_get("/supervisor/installations/update", _handle_update_plan)
     app.router.add_post("/supervisor/installations/update", handle_start)
+    app.router.add_get("/supervisor/installations/check", _handle_maintenance_plan)
+    app.router.add_post("/supervisor/installations/check", handle_start)
+    app.router.add_get("/supervisor/installations/cleanup", _handle_maintenance_plan)
+    app.router.add_post("/supervisor/installations/cleanup", handle_start)
     app.router.add_get("/supervisor/installations/restore", _handle_restore_plan)
     app.router.add_post("/supervisor/installations/restore", handle_start)
     app.router.add_post("/supervisor/setup", handle_start)

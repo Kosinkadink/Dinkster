@@ -1960,6 +1960,28 @@ def test_a_projects_output_folder_is_listed_and_opened_only_on_this_machine(
                 while (await events.receive_json())["type"] != "library_changed":
                     pass
 
+            installation_folder = "/supervisor/installations/folder"
+            root.mkdir()
+            for body, expected_status in (
+                ({"root": str(renders)}, 404),
+                ({"root": "relative"}, 400),
+                ({"root": str(root), "folder": str(renders)}, 400),
+            ):
+                refused = await process.post(installation_folder, json=body)
+                assert refused.status == expected_status
+            for client, headers in ((headless, {}), (process, {"X-Test-Peer": "192.0.2.7"})):
+                refused = await client.post(
+                    installation_folder, json={"root": str(root)}, headers=headers
+                )
+                assert (refused.status, (await refused.json())["error"]) == (404, "no-file-manager")
+            shown = await process.post(installation_folder, json={"root": str(root)})
+            assert (shown.status, await shown.json()) == (200, {"folder": str(root.resolve())})
+            assert opened == [renders, renders, root.resolve()]
+            root.rmdir()
+            gone = await process.post(installation_folder, json={"root": str(root)})
+            assert (gone.status, (await gone.json())["error"]) == (404, "no-folder")
+            assert opened == [renders, renders, root.resolve()]
+
     run_scenario(scenario())
 
 
@@ -2253,11 +2275,13 @@ def test_installation_facts_read_selected_records_without_starting_or_migrating(
             facts = await response.json()
             assert facts == {
                 "root": str(nightly),
+                "host": {"kind": "local"},
                 "current": 2,
                 "build": {
                     "version": "0.4.2",
                     "release": "sha256:" + "b" * 64,
                     "variant": "linux-cuda128",
+                    "label": "linux-cuda128",
                     "baseId": "sha256:" + "a" * 64,
                     "source": "source",
                 },
@@ -2274,8 +2298,10 @@ def test_installation_facts_read_selected_records_without_starting_or_migrating(
             other = await (await client.get(endpoint, params={"root": str(stable)})).json()
             assert other["current"] == 1 and other["build"]["version"] == "0.3.1"
             assert other["build"]["variant"] == "linux-cpu" and other["engines"] == []
+            assert other["build"]["label"] == "CPU only"
             assert await (await client.get(endpoint, params={"root": str(empty)})).json() == {
                 "root": str(empty),
+                "host": {"kind": "local"},
                 "current": None,
                 "build": None,
                 "engines": [],
@@ -2296,6 +2322,82 @@ def test_installation_facts_read_selected_records_without_starting_or_migrating(
             empty.rmdir()
             assert (await client.get(endpoint, params={"root": str(empty)})).status == 503
             assert not empty.exists()
+            status = await (await client.get("/supervisor/status")).json()
+            assert status["state"] == "stopped" and "open" not in status
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
+def test_installation_usage_counts_only_live_projects_in_its_recorded_library(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster_library import LibraryClient
+
+    monkeypatch.delenv("DINKSTER_LIBRARY_ROOT", raising=False)
+    libraries = [tmp_path / "library-a", tmp_path / "library-b"]
+    roots = [tmp_path / name for name in ("nightly", "stable", "zero", "legacy", "missing")]
+    for root, identity, library in zip(
+        roots,
+        ("a" * 32, "b" * 32, "c" * 32, None, "d" * 32),
+        (libraries[0], libraries[1], libraries[0], libraries[0], tmp_path / "absent-library"),
+        strict=True,
+    ):
+        root.mkdir()
+        if identity is not None:
+            (root / "environment-id").write_text(identity)
+        (root / "environment.json").write_text(json.dumps({"libraryRoot": str(library)}))
+    for library, identity, count in ((libraries[0], "a" * 32, 1001), (libraries[1], "b" * 32, 2)):
+        with LibraryClient(library) as helper:
+            for number in range(count + 1):
+                identifier = f"project-{number:04}"
+                helper.call("projects.register", id=identifier)
+                helper.call(
+                    "projects.patch",
+                    id=identifier,
+                    revision=1,
+                    patch={"environment": {"id": identity}},
+                )
+            helper.call("projects.delete", id=f"project-{count:04}", revision=2)
+            helper.call("projects.register", id="unassigned-decoy")
+            helper.call("projects.register", id="other-environment-decoy")
+            helper.call(
+                "projects.patch",
+                id="other-environment-decoy",
+                revision=1,
+                patch={"environment": {"id": "f" * 32}},
+            )
+
+    async def scenario() -> None:
+        home = Home(installations=lambda: frozenset(roots))
+        client = TestClient(TestServer(create_home_app(home, frontend=None, library=libraries[1])))
+        await client.start_server()
+        try:
+            endpoint = "/supervisor/installations/usage"
+            for query, expected in (
+                ({}, 400),
+                ({"root": "relative"}, 400),
+                ({"root": str(tmp_path / "unknown")}, 404),
+                ({"root": str(roots[0]), "environment": "b" * 32}, 400),
+                ([("root", str(roots[0])), ("root", str(roots[1]))], 400),
+            ):
+                assert (await client.get(endpoint, params=query)).status == expected
+            for root, expected in zip(roots[:4], (1001, 2, 0, None), strict=True):
+                response = await client.get(endpoint, params={"root": str(root)})
+                assert response.status == 200
+                assert await response.json() == {"root": str(root), "projects": expected}
+            assert not (roots[3] / "environment-id").exists()
+            missing = await client.get(endpoint, params={"root": str(roots[4])})
+            assert missing.status == 503
+            assert (await missing.json())["error"] == "usage-unavailable"
+            assert not (tmp_path / "absent-library").exists()
+            (libraries[1] / "records.sqlite").write_bytes(b"not a SQLite database")
+            unreadable = await client.get(endpoint, params={"root": str(roots[1])})
+            assert unreadable.status == 503
+            assert (await unreadable.json())["error"] == "usage-unavailable"
+            (roots[0] / "environment-id").write_text("invalid")
+            assert (await client.get(endpoint, params={"root": str(roots[0])})).status == 503
             status = await (await client.get("/supervisor/status")).json()
             assert status["state"] == "stopped" and "open" not in status
         finally:
