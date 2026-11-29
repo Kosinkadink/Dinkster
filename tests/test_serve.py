@@ -3920,9 +3920,10 @@ def test_sandboxed_serve_rotates_remote_bearer_without_exposing_private_credenti
         base = f"http://127.0.0.1:{port}"
         async with aiohttp.ClientSession() as session:
             serial = 0
+            run_token: Path | None = None
 
             async def read(project: str = "default") -> list[object]:
-                nonlocal serial
+                nonlocal serial, run_token
                 serial += 1
                 job = f"bearer-{serial}"
                 graph = Graph(nodes={"save": GraphNode("credentialprobe.read", {})})
@@ -3937,6 +3938,11 @@ def test_sandboxed_serve_rotates_remote_bearer_without_exposing_private_credenti
                     },
                 ) as response:
                     assert response.status == 202, await response.text()
+                    submitted = await response.json()
+                    run_token = (
+                        account.run_token_directory
+                        / hashlib.sha256(submitted["jobRef"].encode()).hexdigest()
+                    )
                 status = await _job_finish(session, base, job)
                 assert status["state"] == "completed", status
                 value = await _peek_value(session, base, job, "report")
@@ -3951,15 +3957,14 @@ def test_sandboxed_serve_rotates_remote_bearer_without_exposing_private_credenti
             assert first[3:] == ["fake", "slow"]
             if not external:
                 token.write_text("refresh-pending")
+                run_token = None
                 running = asyncio.create_task(read())
                 try:
-                    run_token = (
-                        account.run_token_directory
-                        / hashlib.sha256(f"bearer-{serial + 1}".encode()).hexdigest()
-                    )
                     async with asyncio.timeout(10):
                         while not (
-                            run_token.exists() and run_token.read_text() == "refresh-pending"
+                            run_token is not None
+                            and run_token.exists()
+                            and run_token.read_text() == "refresh-pending"
                         ):
                             await asyncio.sleep(0.05)
                     token.write_text("refreshed-in-flight")
