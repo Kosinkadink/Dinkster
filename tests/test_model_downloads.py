@@ -2531,6 +2531,10 @@ def test_read_only_model_root_exposes_present_kinds_and_keeps_real_failures(
             assert response.status == 200
             state = await response.json()
             assert state["locations"][0]["mounts"] == ["studio-checkpoint"]
+            assert "readError" not in state["locations"][0]
+            assert "readError" not in state["locations"][1]
+            assert str(invalid) in state["locations"][2]["readError"]
+            assert all("readError" not in row for row in state["settings"]["locations"])
             assert (permitted / "loras").is_dir()
             assert not any((permitted / "loras").iterdir())
             assert (permitted / "checkpoints" / "kept.bin").read_bytes() == b"unchanged model bytes"
@@ -2581,6 +2585,7 @@ def test_read_only_model_root_exposes_present_kinds_and_keeps_real_failures(
                 "studio-clip",
                 "studio-custom-model",
             }
+            assert "readError" not in state["locations"][0]
             for name in ("studio-clip", "studio-custom-model"):
                 await wait_for_state(client, name, "ready")
             await wait_for_state(client, "studio-lora", "failed")

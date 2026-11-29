@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
@@ -70,6 +71,11 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
                 )
             )
             row["space"] = filesystem_space(location.path)
+            try:
+                with os.scandir(location.path) as entries:
+                    next(entries, None)
+            except OSError as exc:
+                row["readError"] = str(exc)
         return web.json_response(
             {
                 "settings": settings.to_wire(),
