@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import sys
 import tempfile
 from dataclasses import dataclass, field, replace
@@ -144,7 +145,16 @@ class ModelLocation:
             children = []
         else:
             if not include_absent:
-                present = {child.name for child in children}
+                present = set()
+                for child in children:
+                    try:
+                        mode = child.stat().st_mode
+                    except OSError:
+                        # Keep unreadable children so scanning can report their failure.
+                        present.add(child.name)
+                    else:
+                        if stat.S_ISDIR(mode):
+                            present.add(child.name)
         known = {*folders.values(), *MODEL_FOLDER_ALIASES}
         for child in children:
             kind = f"model/{child.name.replace('_', '-')}"

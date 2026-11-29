@@ -2578,18 +2578,18 @@ def test_read_only_model_root_exposes_present_kinds_and_keeps_real_failures(
             mkdir(root / "custom_model")
             (root / "custom_model" / "custom.bin").write_bytes(b"custom bytes")
             (root / "loras").write_bytes(b"invalid existing category")
+            (root / "vae").write_bytes(b"another invalid category")
             state = await (await client.get("/api/models/settings")).json()
             assert set(state["locations"][0]["mounts"]) == {
                 "studio-checkpoint",
-                "studio-lora",
                 "studio-clip",
                 "studio-custom-model",
             }
             assert "readError" not in state["locations"][0]
             for name in ("studio-clip", "studio-custom-model"):
                 await wait_for_state(client, name, "ready")
-            await wait_for_state(client, "studio-lora", "failed")
             rows = (await (await client.get("/api/mounts")).json())["mounts"]
+            assert not any(row["id"] in {"studio-lora", "studio-vae"} for row in rows)
             assert {
                 row["id"]
                 for row in rows
@@ -2599,8 +2599,25 @@ def test_read_only_model_root_exposes_present_kinds_and_keeps_real_failures(
                 "studio-clip",
                 "studio-custom-model",
             }
-            failure = next(row for row in rows if row["id"] == "studio-lora")
-            assert str(root / "loras") in failure["error"]
+            assert (root / "loras").read_bytes() == b"invalid existing category"
+            assert (root / "vae").read_bytes() == b"another invalid category"
+
+            denied = root / "controlnet"
+            mkdir(denied)
+            original_stat = Path.stat
+
+            def deny_child_metadata(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+                if path == denied:
+                    raise PermissionError(f"Permission denied: {path}")
+                return original_stat(path, follow_symlinks=follow_symlinks)
+
+            monkeypatch.setattr(Path, "stat", deny_child_metadata)
+            state = await (await client.get("/api/models/settings")).json()
+            assert "studio-controlnet" in state["locations"][0]["mounts"]
+            assert "readError" not in state["locations"][0]
+            rows = (await (await client.get("/api/mounts")).json())["mounts"]
+            assert any(row["id"] == "studio-controlnet" for row in rows)
+            monkeypatch.setattr(Path, "stat", original_stat)
 
             downloads = tmp_path / "downloads"
             settings = state["settings"]
