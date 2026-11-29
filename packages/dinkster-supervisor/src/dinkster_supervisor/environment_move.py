@@ -324,7 +324,18 @@ def _prepare(plan: MovePlan, path: Path, journal: Journal) -> None:
         return result
 
     completed = 0
-    total = len(plan.files)
+    total = sum(
+        1
+        for item in source.rglob("*")
+        if item.is_file()
+        and not item.is_symlink()
+        and item != path
+        and item != source / ".lock"
+        and (
+            not plan.cross_volume
+            or (not item.is_relative_to(source / "builds") and item != source / "current")
+        )
+    )
     copy_tree(source, target, dirs_exist_ok=True, ignore=ignore, copy_function=copy_file)
     atomic_write(target / "store", str(plan.target_store) + "\n")
     if plan.cross_volume:
@@ -356,7 +367,12 @@ def _prepare(plan: MovePlan, path: Path, journal: Journal) -> None:
                     )
                     if staging.exists():
                         shutil.rmtree(staging)
-                    copy_tree(entry, staging)
+
+                    def copy_software(first: str, second: str) -> str:
+                        preparation_progress("moving-software")
+                        return shutil.copy2(first, second)
+
+                    copy_tree(entry, staging, copy_function=copy_software)
                     if any(
                         p.is_symlink()
                         and (category != "bases" or not p.is_relative_to(staging / "python"))

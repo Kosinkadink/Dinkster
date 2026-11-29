@@ -7,9 +7,15 @@ refusals keyed by engine, packs.<index>, editor. POST the operation with
 Refused starts return 409 with refusal/refusals in the same shape as the plan.
 Plans are process-local and bounded, not durable approvals.
 
+Move refusals use empty-destination, destination-exists, parent-missing,
+insufficient-space (with neededBytes), inside-installation, or other.
+Development field refusals use invalid-source; changed reviewed inputs use
+plan-changed. detail is for logs, never a sentence for the form to display.
+
 GET installations/git-refs?address=... returns branches, tags, defaultBranch,
-refusal. GET installations/space?destination=... returns destination and
-nullable freeBytes; neither route requires a registered installation.
+refusal (not-git-address, unreachable, or timeout). GET installations/space
+with destination=... returns destination and nullable freeBytes; neither route
+requires a registered installation.
 """
 
 from __future__ import annotations

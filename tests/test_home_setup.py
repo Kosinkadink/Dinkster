@@ -365,12 +365,28 @@ def test_home_git_refs_timeout_terminates_child(monkeypatch: pytest.MonkeyPatch)
     run_scenario(scenario())
 
 
-def test_home_git_refs_preserves_symbolic_default_branch(git_server) -> None:
+def test_home_git_refs_preserves_symbolic_default_branch(
+    git_server, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import pygit2
 
     repository = pygit2.Repository(git_server["root"] / "source.git")
     repository.references.create("refs/heads/aaa-same-commit", git_server["commits"]["main"])
     repository.free()
+    launch = asyncio.create_subprocess_exec
+
+    async def trusted(executable: str, *arguments: str, **kwargs: Any):
+        certificate = str(git_server["root"] / "certificate.pem")
+        if arguments[:2] == ("-I", "-c"):
+            arguments = (
+                "-I",
+                "-c",
+                f"import pygit2; pygit2.settings.ssl_cert_file={certificate!r}; " + arguments[2],
+                *arguments[3:],
+            )
+        return await launch(executable, *arguments, **kwargs)
+
+    monkeypatch.setattr(home_setup.asyncio, "create_subprocess_exec", trusted)
 
     async def scenario() -> None:
         async with TestClient(TestServer(create_home_app(Home(), frontend=None))) as client:
