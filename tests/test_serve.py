@@ -3953,9 +3953,10 @@ def test_sandboxed_serve_rotates_remote_bearer_without_exposing_private_credenti
                 token.write_text("refresh-pending")
                 running = asyncio.create_task(read())
                 try:
-                    run_token = account.run_token_directory / hashlib.sha256(
-                        f"bearer-{serial + 1}".encode()
-                    ).hexdigest()
+                    run_token = (
+                        account.run_token_directory
+                        / hashlib.sha256(f"bearer-{serial + 1}".encode()).hexdigest()
+                    )
                     async with asyncio.timeout(10):
                         while not (
                             run_token.exists() and run_token.read_text() == "refresh-pending"
