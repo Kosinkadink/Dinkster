@@ -22,6 +22,7 @@ from dinkster_store import StorePathError, relative_path
 from .environment_progress import preparation_progress
 
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+_CONTROL_CHARACTER = re.compile(r"[\x00-\x1f]")
 LEGACY_TOOLS_REFUSAL = "update-dinkster-supervisor-to-0.0.13.json"
 LEGACY_TOOLS_REFUSAL_BYTES = b'"Update dinkster-supervisor to 0.0.13 or newer."\n'
 
@@ -149,7 +150,7 @@ def relative_file(value: object) -> str:
     if (
         path.is_absolute()
         or any(part in {"", ".", ".."} for part in value.split("/"))
-        or any(ord(character) < 32 for character in value)
+        or _CONTROL_CHARACTER.search(value) is not None
     ):
         raise EnvironmentError("expected a portable relative file path")
     return value
