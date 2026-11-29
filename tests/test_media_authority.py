@@ -1418,11 +1418,17 @@ def test_digest_reads_require_a_grant_in_the_authorized_scope(tmp_path: Path) ->
                 assert await good.read() == data
                 metadata = await client.get(path + "/metadata", headers=headers)
                 assert metadata.status == 200
-                await metadata.read()
+                answer = (await metadata.json())["metadata"]
                 if kind == "media/image":
+                    assert answer["facts"] == {"width": 2, "height": 3, "frames": 1}
                     preview = await client.get(path + "/preview", headers=headers)
                     assert preview.status == 200
                     assert (await preview.read())[8:12] == b"WEBP"
+                elif kind == "asset/file":
+                    assert answer == {"format": "unknown"}
+                repeated = await client.get(path + "/metadata", headers=headers)
+                assert repeated.status == 200
+                assert (await repeated.json())["metadata"] == answer
 
                 for actor in ("b", "both"):
                     denied_headers = {"Authorization": f"Bearer {actor}"}

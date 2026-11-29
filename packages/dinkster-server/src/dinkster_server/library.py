@@ -111,10 +111,9 @@ from dinkster_assets import (
     new_hasher,
     open_verified,
     parse_latent_asset,
-    probe_handle,
-    valid_vae_hint,
 )
 from dinkster_assets.model import LocalAssetResolver
+from dinkster_assets.probe import probe_cached
 from dinkster_image_document import decode_document
 from dinkster_protocol import AssetFolderContext, SavedArtifact
 from dinkster_schema.reporting import ImageDocumentArtifact
@@ -217,10 +216,6 @@ class ServerLibrary:
     #: are leads, never authorities - fetched bytes verify against the
     #: digest or land nowhere.
     provenance: ProvenanceStore | None = None
-    #: Digest-keyed probe results (probe_file). Content is immutable by
-    #: construction, so entries never invalidate; unbounded in principle,
-    #: bounded in practice by the number of distinct assets ever probed.
-    probe_cache: dict[str, dict[str, object]] = field(default_factory=dict[str, dict[str, object]])
     #: Optional pack-declared asset catalog ([[pack.assets]]), maintained
     #: by the composed surface: pack artifact roots for verified packaged
     #: acquisition plus declared needs by digest and by requiring node
@@ -323,6 +318,13 @@ class ServerLibrary:
         if path is None and self.resolver is not None:
             path = self.resolver.resolve(digest)
         return path
+
+    def metadata(self, digest: str) -> dict[str, object] | None:
+        """Read retained source facts after the caller has authorized the digest."""
+        path = self.locate(digest)
+        if path is None:
+            return None
+        return probe_cached(path, digest, self.vault.root / "metadata")
 
     def asset_need(self, digest: str) -> AssetNeed | None:
         """Look up distribution metadata without making it an execution requirement."""
@@ -1788,62 +1790,26 @@ async def handle_asset_thumbnail(request: web.Request) -> web.Response:
 
 
 async def handle_asset_metadata(request: web.Request) -> web.Response:
-    """GET /api/assets/{digest}/metadata - digest-keyed facts about held
-    bytes (probe.py: safetensors headers today, more formats additively).
-
-    Immutable by construction - the digest names the bytes, the bytes
-    determine the answer - hence the forever-cache contract and the
-    process-lifetime probe cache. Not held here is a plain 404: metadata
-    describes local content, never remote promises (those are needs)."""
+    """Read authorized, verified source facts retained across engine restarts."""
     digest = request.match_info["digest"]
     if not is_digest(digest):
         return _json_error(400, "malformed digest (expected 'blake3:<64 hex>')")
     await require_asset_read(request, digest)
     library = request.app[LIBRARY_KEY]
-    path = await asyncio.to_thread(library.locate, digest)
-    if path is None:
+    try:
+        metadata = await asyncio.to_thread(library.metadata, digest)
+    except AssetIntegrityError:
+        return web.json_response(
+            {"error": f"asset content on disk no longer matches {digest}"},
+            status=409,
+            headers={"Cache-Control": "no-store"},
+        )
+    except AssetError as error:
+        return _json_error(500, str(error))
+    except OSError:
         return _json_error(404, "asset not held here")
-    metadata = library.probe_cache.get(digest)
     if metadata is None:
-
-        def probe_verified() -> dict[str, object]:
-            # Facts come from the PROVEN bytes: probing a reopened path
-            # could cache the wrong file's metadata under this digest
-            # forever (the response carries an immutable cache contract).
-            with open_verified(path, digest) as handle:
-                result = probe_handle(handle)
-                try:
-                    latent = parse_latent_asset(handle)
-                except AssetError:
-                    return result
-                result["latent"] = {
-                    "profile": latent.profile,
-                    "streams": [
-                        {
-                            "name": tensor.name,
-                            "dtype": tensor.dtype,
-                            "shape": list(tensor.shape),
-                            **({} if tensor.role is None else {"role": tensor.role}),
-                        }
-                        for tensor in latent.tensors
-                    ],
-                    "vaeHint": valid_vae_hint(latent),
-                }
-                return result
-
-        try:
-            metadata = await asyncio.to_thread(probe_verified)
-        except AssetIntegrityError:
-            return web.json_response(
-                {"error": f"asset content on disk no longer matches {digest}"},
-                status=409,
-                headers={"Cache-Control": "no-store"},
-            )
-        except AssetError as error:
-            return _json_error(500, str(error))
-        except OSError:
-            return _json_error(404, "asset not held here")  # moved since resolve
-        library.probe_cache[digest] = metadata
+        return _json_error(404, "asset not held here")
     etag = f'"{digest}"'
     if any(tag.value in (digest, "*") for tag in (request.if_none_match or ())):
         return web.Response(status=304, headers={"ETag": etag, "Vary": "Authorization"})

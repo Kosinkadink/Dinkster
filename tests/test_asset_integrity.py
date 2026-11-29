@@ -364,6 +364,9 @@ def test_api_asset_get_and_metadata_refuse_stale_vault_content(tmp_path: Path) -
             assert head.headers["Content-Length"] == str(len(data))
             assert await head.read() == b""
 
+            metadata = await client.get(f"/api/assets/{digest}/metadata")
+            assert metadata.status == 200
+            assert (await metadata.json())["metadata"] == {"format": "unknown"}
             stored = vault.resolve(digest)
             assert stored is not None
             stored.write_bytes(b"Q" * len(data))  # corrupt in place
@@ -376,6 +379,10 @@ def test_api_asset_get_and_metadata_refuse_stale_vault_content(tmp_path: Path) -
             stale_meta = await client.get(f"/api/assets/{digest}/metadata")
             assert stale_meta.status == 409
             assert stale_meta.headers["Cache-Control"] == "no-store"
+            conditional_meta = await client.get(
+                f"/api/assets/{digest}/metadata", headers={"If-None-Match": f'"{digest}"'}
+            )
+            assert conditional_meta.status == 409
         finally:
             await client.close()
 
