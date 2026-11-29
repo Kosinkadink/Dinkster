@@ -9,6 +9,7 @@ import json
 import re
 import shutil
 import socket
+import sqlite3
 import sys
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -23,6 +24,8 @@ from .environment_hardware import (
     detect_graphics_cards,
     hardware_selection,
 )
+from .environment_progress import PreparationCancelled
+from .environment_removal import removal_facts, remove_installation
 from .environment_state import (
     Generation,
     Journal,
@@ -285,6 +288,7 @@ class SetupJobs:
         updated: Callable[[Path], Awaitable[None]] | None = None,
         moving: Callable[[Path], Awaitable[None]] | None = None,
         moved: Callable[[Path, Path], Awaitable[None]] | None = None,
+        removed: Callable[[Path], Awaitable[None]] | None = None,
     ) -> None:
         self._completed = completed
         self._prepare = prepare
@@ -292,6 +296,7 @@ class SetupJobs:
         self._updated = updated
         self._moving = moving
         self._moved = moved
+        self._removed = removed
         self._plans: dict[str, dict[str, object]] = {}
         self._pack_identities: dict[str, str | None] = {}
         self._jobs: dict[str, dict[str, object]] = {}
@@ -414,7 +419,17 @@ class SetupJobs:
             ):
                 raise SetupRefused(refusal["code"], refusal["message"])
             previous_identity = self._pack_identities[plan_id]
-            if operation in {"move", "development"}:
+            if operation == "remove":
+                facts = await self.plan_removal(Path(cast("str", previous["root"])))
+                if facts["refusal"] is not None:
+                    reason = cast("dict[str, str]", facts["refusal"])
+                    raise SetupRefused(reason["code"], reason["message"], plan=facts)
+                if any(
+                    facts[key] != previous[key]
+                    for key in ("deletedManagedSoftware", "retainedSharedSoftware")
+                ):
+                    raise SetupRefused("plan-changed", "Review a new removal plan.")
+            elif operation in {"move", "development"}:
                 facts = await self.plan_sources(previous, operation=operation)
                 if facts.get("refusal") or facts.get("refusals"):
                     reason = (
@@ -461,11 +476,18 @@ class SetupJobs:
                 refusal = cast("dict[str, str]", refusal)
                 raise SetupRefused(refusal["code"], refusal["message"])
             if (
-                operation not in {"restore", "check", "cleanup", "move", "development"}
+                operation not in {"restore", "check", "cleanup", "move", "development", "remove"}
                 and facts["variant"] is None
             ):
                 raise SetupRefused("build-not-chosen", "Choose a build before starting setup.")
-            if operation not in {"restore", "check", "cleanup", "move", "development"} and (
+            if operation not in {
+                "restore",
+                "check",
+                "cleanup",
+                "move",
+                "development",
+                "remove",
+            } and (
                 previous_identity != self._pack_identities[cast("str", facts["id"])]
                 or any(
                     facts[key] != previous[key]
@@ -510,6 +532,22 @@ class SetupJobs:
                 self._run(job, facts, self._progress, previous_identity)
             )
             return job
+
+    async def plan_removal(self, root: Path) -> dict[str, object]:
+        if not root.is_absolute() or self._installations is None:
+            raise SetupRefused("unknown-installation", "Choose a registered installation.")
+        if root not in await asyncio.to_thread(self._installations):
+            raise SetupRefused("unknown-installation", "Choose a registered installation.")
+        facts = await asyncio.to_thread(removal_facts, root)
+        plan_id = uuid4().hex
+        facts["id"] = plan_id
+        self._plans[plan_id] = facts
+        self._pack_identities[plan_id] = None
+        while len(self._plans) > 16:
+            oldest = next(iter(self._plans))
+            del self._plans[oldest]
+            del self._pack_identities[oldest]
+        return facts
 
     async def plan_sources(self, body: dict[str, object], *, operation: str) -> dict[str, object]:
         root_value = body.get("root")
@@ -618,7 +656,11 @@ class SetupJobs:
                 await self._prepare()
             # Only setup allocates a listener; maintenance preserves assignments.
             context = installation_context(root)
-            if operation == "move":
+            if operation == "remove":
+                if self._moving is not None:
+                    await self._moving(root)
+                arguments = []
+            elif operation == "move":
                 if self._moving is not None:
                     await self._moving(root)
                 arguments = ["move", cast("str", plan["destination"])]
@@ -668,13 +710,19 @@ class SetupJobs:
                         for argument in ("--gpu", gpu)
                     ),
                 ]
-            result = await environment_command(
-                root,
-                *arguments,
-                "--progress",
-                str(progress),
-                *(("--yes",) if operation != "check" else ()),
-            )
+            if operation == "remove":
+                try:
+                    result = await asyncio.to_thread(remove_installation, root, plan, progress)
+                except PreparationCancelled:
+                    result = {"status": "cancelled"}
+            else:
+                result = await environment_command(
+                    root,
+                    *arguments,
+                    "--progress",
+                    str(progress),
+                    *(("--yes",) if operation != "check" else ()),
+                )
             if result["status"] == "cancelled":
                 identity = (
                     await asyncio.to_thread(cancelled_setup_identity, root)
@@ -694,14 +742,18 @@ class SetupJobs:
                 outcome = {
                     "state": "completed",
                     "installation": {"root": str(root), "engine": "main"},
-                    **({"result": result} if operation in {"check", "cleanup"} else {}),
+                    **({"result": result} if operation in {"check", "cleanup", "remove"} else {}),
                 }
+                if operation == "remove":
+                    outcome["installation"] = None
+                    if self._removed is not None:
+                        await self._removed(root)
                 if operation == "move" and isinstance(result.get("warning"), dict):
                     outcome["error"] = {
                         **cast("dict[str, object]", result["warning"]),
                         "message": "The move completed, but source cleanup needs attention.",
                     }
-        except (OSError, ValueError, LookupError, RuntimeError) as exc:
+        except (OSError, ValueError, LookupError, RuntimeError, sqlite3.Error) as exc:
             outcome = {
                 "state": "failed",
                 "error": {
@@ -852,6 +904,7 @@ async def handle_start(request: web.Request) -> web.Response:
             "/supervisor/installations/restore": "restore",
             "/supervisor/installations/check": "check",
             "/supervisor/installations/cleanup": "cleanup",
+            "/supervisor/installations/remove": "remove",
         }.get(request.path, "setup")
         job = await request.app[SETUP_KEY].start(body["planId"], operation=operation)
         return web.json_response(job, status=202)
@@ -880,16 +933,23 @@ async def handle_sources_plan(request: web.Request) -> web.Response:
         if not isinstance(raw, dict):
             raise ValueError("Supply a source form.")
         body = cast("dict[str, object]", raw)
-        operation = "move" if request.path.endswith("/move/plan") else "development"
+        operation = request.path.split("/")[-2]
         allowed = (
             {"root", "destination"}
             if operation == "move"
+            else {"root"}
+            if operation == "remove"
             else {"root", "engine", "packs", "editor"}
         )
         if set(body) - allowed:
             raise ValueError("Unknown form field.")
         jobs = request.app[SETUP_KEY]
-        plan = await jobs.plan_sources(body, operation=operation)
+        if operation == "remove":
+            if not isinstance(body.get("root"), str):
+                raise ValueError("Supply an installation root.")
+            plan = await jobs.plan_removal(Path(cast("str", body["root"])))
+        else:
+            plan = await jobs.plan_sources(body, operation=operation)
         active = jobs.active_job
         return web.json_response(
             {

@@ -150,6 +150,20 @@ def _dispatch(root: Path, operation: str, arguments: list[object]) -> object:
         from .environment_space import space_report
 
         return space_report(root)
+    if operation in {"removal-facts", "remove-installation"}:
+        from .environment_progress import PreparationCancelled
+        from .environment_removal import RemovalRefused, removal_facts, remove_installation
+
+        if operation == "removal-facts":
+            return removal_facts(root)
+        reviewed = cast("dict[str, object]", arguments[0])
+        reviewed["root"] = str(root)
+        try:
+            return remove_installation(root, reviewed, Path(cast("str", arguments[1])))
+        except PreparationCancelled:
+            return {"status": "cancelled"}
+        except RemovalRefused as error:
+            return {"status": "error", "errorCode": error.code, "message": str(error)}
     if operation == "setup-facts":
         channel, variant, cancelled = arguments
         return home_setup.setup_facts(
