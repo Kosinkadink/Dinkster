@@ -45,7 +45,8 @@ def test_home_move_checks_rechecks_cancels_and_moves_real_installation(
     fixture = build(tmp_path / "fixture", "fixture-cpu", free_port())
     monkeypatch.setattr(home_setup, "RELEASE_MIRROR", fixture["mirror"])
     monkeypatch.setenv("DINKSTER_LIBRARY_ROOT", str(tmp_path / "library"))
-    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "user-data"))
+    for variable in ("XDG_DATA_HOME", "LOCALAPPDATA"):
+        monkeypatch.setenv(variable, str(tmp_path / "user-data"))
     root = tmp_path / "installation"
     destination = tmp_path / "moved"
     launch = asyncio.create_subprocess_exec
@@ -327,7 +328,8 @@ def test_home_development_build_records_history_and_restores_previous_snapshot(
 
     variant = {"win32": "win-cpu", "darwin": "mac-arm64"}.get(sys.platform, "linux-cpu")
     monkeypatch.setenv("DINKSTER_LIBRARY_ROOT", str(tmp_path / "library"))
-    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "user-data"))
+    for variable in ("XDG_DATA_HOME", "LOCALAPPDATA"):
+        monkeypatch.setenv(variable, str(tmp_path / "user-data"))
     root = tmp_path / "installation"
     source = development_checkout
     editor = tmp_path / "editor"
@@ -654,7 +656,7 @@ def test_home_git_refs_preserves_symbolic_default_branch(
 
     async def trusted(executable: str, *arguments: str, **kwargs: Any):
         certificate = str(git_server["root"] / "certificate.pem")
-        if arguments[:2] == ("-I", "-c"):
+        if sys.platform != "win32" and arguments[:2] == ("-I", "-c"):
             arguments = (
                 "-I",
                 "-c",
