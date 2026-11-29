@@ -66,7 +66,7 @@ from .environment_hardware import detect_graphics_cards, hardware_selection
 from .environment_history import activation_entries, attempts, history, import_generation
 from .environment_library import library_api_impact, library_list, library_plan, project_environment
 from .environment_listener import PublicListener, read_response_compression, read_runtime_offline
-from .environment_move import execute_move, moved_to, plan_move, recover_moves
+from .environment_move import MoveRefused, execute_move, moved_to, plan_move, recover_moves
 from .environment_nodes import read_node_exclusions
 from .environment_pack_install import apply_pack_install, inspect_pack_install, plan_pack_install
 from .environment_packs import read_pack_selection
@@ -98,6 +98,7 @@ from .environment_state import (
     read_current,
     read_document,
     shared_library,
+    update_selection_identity,
     write_document,
     writer_lock,
     writer_operation,
@@ -499,6 +500,9 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
         _recover_pending(root)
     settings = _settings(root)
     current = read_current(root)
+    selection_approval = getattr(args, "selection_approval", None)
+    if selection_approval is not None and update_selection_identity(root) != selection_approval:
+        raise EnvironmentError("update selection changed; review a new plan")
     if args.operation == "setup" and current is not None:
         raise EnvironmentError("environment already has an active snapshot")
     if args.operation == "setup" and settings is None and not args.plan:
@@ -678,7 +682,12 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
             local["inference"] = inference
             local["packageIndex"] = package_index
         if developing:
-            from .environment_development import development_selection, frontend_development_url
+            from .environment_development import (
+                development_selection,
+                frontend_development_url,
+                source_files,
+                source_identity,
+            )
 
             development = development_selection(
                 args.source,
@@ -696,6 +705,7 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
                 if not (frontend / "index.html").is_file():
                     raise EnvironmentError("development frontend bundle requires index.html")
                 development["frontendRoot"] = str(frontend)
+                development["frontendDigest"] = source_identity(source_files(frontend))
             if args.frontend_dev is not None:
                 development["frontendDev"] = frontend_development_url(
                     args.frontend_dev, allow_remote=args.allow_frontend_dev_remote
@@ -1064,8 +1074,10 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
         workflow_catalog_digest, workflow_target = digest, engine
 
     def revalidate() -> None:
-        if args.operation == "setup":
-            preparation_progress("checking-setup")
+        if args.operation in {"setup", "update", "develop"}:
+            preparation_progress(f"checking-{args.operation}")
+        if selection_approval is not None and update_selection_identity(root) != selection_approval:
+            raise EnvironmentError("update selection changed; review a new plan")
         changed_inputs = [
             path
             for path, identity in supplied_inputs.items()
@@ -1412,7 +1424,7 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
                     for path in (object_path(store / "bases", base_id) / "python").rglob("*")
                     if path.is_file()
                 )
-                if args.operation == "setup":
+                if args.operation in {"setup", "update", "develop"}:
                     preparation_progress("building-installation")
                 build_generation(
                     root=root,
@@ -1476,7 +1488,7 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
                     if any(cast("dict[str, object]", applied["plan"]).values()):
                         raise EnvironmentError("workflow execution left unsatisfied requirements")
                     workflow_applied = True
-                if args.operation == "setup":
+                if args.operation in {"setup", "update", "develop"}:
                     preparation_progress("starting-engine")
                 activate(root, journal, revalidate=revalidate)
             except Exception as exc:
@@ -1700,10 +1712,13 @@ def _cleanup(args: argparse.Namespace, result: dict[str, object]) -> int:
     if args.keep_previous is not None and not 1 <= args.keep_previous <= 100:
         raise EnvironmentError("previous snapshot count must be an integer from 1 to 100")
     changing_policy = args.automatic is not None or args.keep_previous is not None
+    if changing_policy and args.progress is not None:
+        raise EnvironmentError("cleanup progress cannot change retention policy")
     if not changing_policy and args.yes:
         attempt = retry_generation_collection(root)
         result.update(cleanupAttempt=attempt, status=attempt["status"], current=read_current(root))
         result["cleanup"] = collection_preview(root)
+        preparation_progress("cleaned-old-versions", 1, 1)
         return 0
     preview = collection_preview(root)
     plan = [
@@ -2140,8 +2155,14 @@ def _move(args: argparse.Namespace, result: dict[str, object]) -> int:
     if not _confirmed(args, plan):
         return 0
     _recover_pending(root)
-    execute_move(selected)
-    result.update(status="applied", engines=list(engine_status(selected.target)))
+    try:
+        execute_move(selected)
+        result["engines"] = list(engine_status(selected.target))
+    except (OSError, ValueError) as error:
+        if moved_to(root) != selected.target:
+            raise
+        result["warning"] = {"code": "move-cleanup-failed", "detail": str(error)}
+    result["status"] = "applied"
     return 0
 
 
@@ -2567,6 +2588,7 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
     doctor_mode.add_argument(
         "--sandbox", action="store_true", help="query the selected engine's pack sandbox readiness"
     )
+    doctor_mode.add_argument("--progress", type=Path, help="atomically publish check observations")
     setup = commands.add_parser("setup", help="build and activate a first offline snapshot")
     setup.add_argument("--offline", action="store_true", help="use cached published inputs only")
     setup.add_argument(
@@ -2583,9 +2605,6 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
         "--source", type=Path, default=Path.cwd(), help="Dinkster checkout with uv.lock"
     )
     setup.add_argument("--python", type=Path, help="explicit host interpreter override")
-    setup.add_argument(
-        "--progress", type=Path, help="observe progress; sibling .cancel requests cancellation"
-    )
     setup.add_argument(
         "--adopt-from", type=Path, help="standalone pack-only root to leave untouched"
     )
@@ -2629,10 +2648,19 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
         help="explicitly allow a non-loopback frontend dev server",
     )
     develop.add_argument("--approve", help="require the source digest from a previous plan")
+    develop.add_argument(
+        "--progress", type=Path, help="observe progress; sibling .cancel requests cancellation"
+    )
     develop.add_argument("--python", type=Path, help="explicit host interpreter override")
     develop.set_defaults(from_scratch=True, engine_release=None, base_id=None)
     update = commands.add_parser("update", help="build and activate a channel's next snapshot")
+    update.add_argument(
+        "--selection-approval", help="require the reviewed current selection digest"
+    )
     for command in (setup, update):
+        command.add_argument(
+            "--progress", type=Path, help="observe progress; sibling .cancel requests cancellation"
+        )
         command.add_argument("--engine-source", help="explicit public Git engine URL and ref")
         command.add_argument("--source-approval", help="require the managed source plan digest")
         command.add_argument("--git-mirror", help="explicit GitHub mirror base URL")
@@ -2747,6 +2775,10 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
     )
     restore = commands.add_parser("restore", help="rebuild a recorded software snapshot")
     restore.add_argument("entry", type=int)
+    for command in (rollback, restore):
+        command.add_argument(
+            "--progress", type=Path, help="observe progress; sibling .cancel requests cancellation"
+        )
     fork = commands.add_parser("fork", help="rebuild a snapshot in a new stopped environment")
     fork.add_argument("entry", type=int)
     fork.add_argument("destination", type=Path)
@@ -2769,11 +2801,19 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
         type=int,
         help="keep 1-100 previous snapshots besides current (default 1)",
     )
+    cleanup.add_argument(
+        "--progress",
+        type=Path,
+        help="observe progress; sibling .cancel cancels before deletion commits",
+    )
     move = commands.add_parser(
         "move", help="relocate an environment and validate retained snapshots"
     )
     move.add_argument("destination", type=Path)
     move.add_argument("--data", type=Path)
+    move.add_argument(
+        "--progress", type=Path, help="observe progress; sibling .cancel requests cancellation"
+    )
     for command in (start, stop):
         command.add_argument("--engine", default="main")
     for command in (
@@ -2891,8 +2931,20 @@ def _run(args: argparse.Namespace) -> int:
             from .environment_runtime import run_generation
 
             return run_generation(args.root, args.command)
-        if args.operation in {"packs-plan", "setup"} or (
-            args.operation == "security" and args.security_action in {"fix-one", "fix-all"}
+        if (
+            args.operation
+            in {
+                "packs-plan",
+                "setup",
+                "update",
+                "develop",
+                "move",
+                "restore",
+                "restore-previous",
+                "rollback",
+            }
+            or (args.operation in {"doctor", "cleanup"} and args.progress is not None)
+            or (args.operation == "security" and args.security_action in {"fix-one", "fix-all"})
         ):
             sequence = 0
             last_write = 0.0
@@ -2902,10 +2954,18 @@ def _run(args: argparse.Namespace) -> int:
                 nonlocal sequence, last_write, last_stage
                 sequence += 1
                 if args.progress is not None:
-                    if args.progress.with_name(args.progress.name + ".cancel").exists():
-                        if args.operation == "setup":
-                            raise PreparationCancelled("setup cancelled")
-                        raise EnvironmentError("pack preparation cancelled")
+                    # Committed cleanup cannot restore disposable trees once deletion starts.
+                    cancellable = args.operation != "cleanup" or stage not in {
+                        "deleting-old-versions",
+                        "cleaned-old-versions",
+                    }
+                    if (
+                        cancellable
+                        and args.progress.with_name(args.progress.name + ".cancel").exists()
+                    ):
+                        if args.operation in {"packs-plan", "security"}:
+                            raise EnvironmentError("pack preparation cancelled")
+                        raise PreparationCancelled(f"{args.operation} cancelled")
                     now = monotonic()
                     if stage == last_stage and now - last_write < 0.25 and completed != total:
                         return
@@ -2921,14 +2981,37 @@ def _run(args: argparse.Namespace) -> int:
                     last_write, last_stage = now, stage
 
             with observe_preparation(progress):
-                if args.operation == "setup":
+                if args.operation in {"setup", "update"}:
                     from .environment_sources import acquired_source_engine
 
-                    preparation_progress("planning-setup")
+                    preparation_progress(f"planning-{args.operation}")
                     with acquired_source_engine(args) as selected:
                         code = _install(selected, result)
+                elif args.operation in {"restore", "restore-previous", "rollback"}:
+                    preparation_progress(f"planning-{args.operation}")
+                    code = (
+                        _restore(args, result, args.entry)
+                        if args.operation == "restore"
+                        else _rollback(args, result)
+                    )
                 elif args.operation == "security":
                     code = _security(args, result)
+                elif args.operation == "doctor":
+                    preparation_progress("planning-doctor")
+                    code = _query(args, result)
+                    preparation_progress("checked-software", 1, 1)
+                elif args.operation == "cleanup":
+                    preparation_progress("planning-cleanup")
+                    code = _cleanup(args, result)
+                elif args.operation == "move":
+                    preparation_progress("planning-move")
+                    code = _move(args, result)
+                elif args.operation == "develop":
+                    from .environment_development import acquired_development_sources
+
+                    preparation_progress("planning-develop")
+                    with acquired_development_sources(args) as selected:
+                        code = _install(selected, result)
                 else:
                     result.update(
                         plan_pack_install(
@@ -2960,19 +3043,7 @@ def _run(args: argparse.Namespace) -> int:
             code = 0
         elif args.operation == "doctor" and args.repair:
             code = _repair(args, result)
-        elif args.operation == "develop":
-            from .environment_development import acquired_development_sources
-
-            with acquired_development_sources(args) as selected:
-                code = _install(selected, result)
-        elif args.operation in {"setup", "update"}:
-            from .environment_sources import acquired_source_engine
-
-            with acquired_source_engine(args) as selected:
-                code = _install(selected, result)
-        elif args.operation in {"restore-previous", "rollback"}:
-            code = _rollback(args, result)
-        elif args.operation in {"restore", "fork"}:
+        elif args.operation == "fork":
             code = _restore(args, result, args.entry)
         elif args.operation == "import":
             code = _import(args, result)
@@ -3017,6 +3088,8 @@ def _run(args: argparse.Namespace) -> int:
             status="cancelled" if isinstance(exc, PreparationCancelled) else "error",
             error=str(exc),
         )
+        if isinstance(exc, MoveRefused):
+            result["errorCode"] = exc.code
     if args.operation == "security" and args.security_action in {"fix-one", "fix-all"}:
         try:
             result["current"] = read_current(args.root)

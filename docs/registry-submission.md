@@ -52,7 +52,7 @@ packages = ["src/maple_text"]
 "dinkster-pack.toml" = "maple_text/dinkster-pack.toml"
 
 [dependency-groups]
-dev = ["dinkster-api==0.0.2", "pytest>=8,<10"]
+dev = ["dinkster-api==0.0.19.dev1309", "pytest>=8,<10"]
 TOML
 cat > dinkster-pack.toml <<'TOML'
 [pack]
