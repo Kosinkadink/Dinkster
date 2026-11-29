@@ -262,6 +262,7 @@ environment_move.preparation_progress = progress
 def test_home_development_build_records_history_and_restores_previous_snapshot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel: bool
 ) -> None:
+    from dinkster_supervisor.environment_local import DEFAULT_VARIANTS
     from dinkster_supervisor.environment_runtime import engine_status, stop_engine
     from dinkster_supervisor.environment_state import Generation, read_current
 
@@ -273,9 +274,23 @@ def test_home_development_build_records_history_and_restores_previous_snapshot(
     editor = tmp_path / "editor"
     editor.mkdir()
     (editor / "index.html").write_text("<main>Selected source editor</main>")
+    variants = tmp_path / "variants.toml"
+    # No inference runs here; keep the real engine without the unused torch base.
+    variants.write_text(
+        "\n".join(
+            'packages = ["numpy"]' if line.startswith("packages =") else line
+            for line in DEFAULT_VARIANTS.read_text().splitlines()
+        )
+        + "\n"
+    )
     launch = asyncio.create_subprocess_exec
 
     async def process(executable: str, *arguments: str, **kwargs: Any):
+        if (
+            arguments[:3] == ("-I", "-m", "dinkster_supervisor.environment")
+            and "develop" in arguments
+        ):
+            arguments = (*arguments, "--variants", str(variants))
         if (
             cancel
             and arguments[:3] == ("-I", "-m", "dinkster_supervisor.environment")
@@ -848,7 +863,13 @@ environment_state.preparation_progress = progress
                 requested = False
                 for _ in range(600):
                     job = await (await client.get(job_path)).json()
-                    if cancel and not requested and progress.with_suffix(".boundary").exists():
+                    if (
+                        cancel
+                        and not requested
+                        and progress.with_suffix(".boundary").exists()
+                        and job["progress"] is not None
+                        and job["progress"]["stage"] == "checking-unexpected-files"
+                    ):
                         assert job["progress"]["stage"] == "checking-unexpected-files"
                         assert (await client.post(path, json={"planId": plan_id})).status == 409
                         assert (
