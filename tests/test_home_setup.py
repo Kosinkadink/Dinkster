@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
+import subprocess
 import sys
 import threading
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -12,13 +14,13 @@ from typing import Any
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from dinkster_supervisor import home_setup
-from dinkster_supervisor.environment_state import write_document
+from dinkster_supervisor.environment_state import content_digest, write_document
 from dinkster_supervisor.home import Home, create_home_app
 from test_environment_collection import cleanup_project as cleanup_project
 from test_environment_runtime import free_port
 
 from tests.async_scenarios import run_scenario
-from tests.fixtures.environments.build import KEYS, build
+from tests.fixtures.environments.build import KEYS, build, wheel
 
 
 @pytest.mark.usefixtures("signed_channels")
@@ -258,9 +260,66 @@ environment_move.preparation_progress = progress
         stop_engine(destination if (destination / "current").exists() else root, "main")
 
 
+@pytest.fixture
+def development_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    from dinkster_workers.boundary import PROTOCOL_VERSION
+
+    source, index = tmp_path / "source", tmp_path / "index"
+    source.mkdir()
+    index.mkdir()
+    wheel(index, "fixture_base", "1.0", 37)
+    engine = wheel(index, "fixture_engine", "1.0", 41, engine=True)
+    with zipfile.ZipFile(engine) as archive:
+        for name in archive.namelist():
+            if name.startswith("dinkster/"):
+                archive.extract(name, source)
+
+    def project(path: Path, name: str, extra: str = "") -> None:
+        package = path / name.replace("-", "_")
+        package.mkdir(parents=True, exist_ok=True)
+        (package / "__init__.py").write_text("")
+        (path / "pyproject.toml").write_text(
+            f'[project]\nname="{name}"\nversion="1.0"\nrequires-python=">=3.12"\n'
+            + extra
+            + '\n[build-system]\nrequires=["hatchling"]\nbuild-backend="hatchling.build"\n'
+        )
+
+    project(
+        source,
+        "dinkster",
+        '[dependency-groups]\nengine-base=["fixture-base==1.0"]\n'
+        '[tool.uv.workspace]\nmembers=["packages/*"]\n'
+        '[tool.dinkster]\nengine-capabilities=["bound-endpoint/1","build-metadata/1"]\n'
+        '[tool.hatch.build.targets.wheel.force-include]\n"runtime.pth"="runtime.pth"\n',
+    )
+    # Reuse installed worker dependencies without copying their payloads into every snapshot.
+    (source / "runtime.pth").write_text(
+        "\n".join(str(Path(path).resolve()) for path in sys.path if path) + "\n"
+    )
+    for name in ("dinkster-api", "dinkster-engine", "dinkster-supervisor", "dinkster-workers"):
+        project(source / "packages" / name, name)
+    boundary = source / "packages/dinkster-workers/src/dinkster_workers/boundary.py"
+    boundary.parent.mkdir(parents=True)
+    boundary.write_text(f"PROTOCOL_VERSION = {PROTOCOL_VERSION}\n")
+    monkeypatch.setenv("UV_NO_INDEX", "1")
+    monkeypatch.setenv("UV_FIND_LINKS", str(index))
+    monkeypatch.setenv("UV_OFFLINE", "1")
+    monkeypatch.setenv("UV_PYTHON", sys.executable)
+    subprocess.run(["uv", "lock", "--offline"], cwd=source, check=True, capture_output=True)
+    lock = source / "uv.lock"
+    text = lock.read_text()
+    for path in index.glob("*.whl"):
+        text = text.replace(
+            f'path = "{path.as_posix()}"',
+            f'path = "{path.as_posix()}", hash = "{content_digest(path)}"',
+        )
+    lock.write_text(text)
+    return source
+
+
 @pytest.mark.parametrize("cancel", [False, True])
 def test_home_development_build_records_history_and_restores_previous_snapshot(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, development_checkout: Path, cancel: bool
 ) -> None:
     from dinkster_supervisor.environment_local import DEFAULT_VARIANTS
     from dinkster_supervisor.environment_runtime import engine_status, stop_engine
@@ -270,15 +329,15 @@ def test_home_development_build_records_history_and_restores_previous_snapshot(
     monkeypatch.setenv("DINKSTER_LIBRARY_ROOT", str(tmp_path / "library"))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "user-data"))
     root = tmp_path / "installation"
-    source = Path(__file__).resolve().parents[1]
+    source = development_checkout
     editor = tmp_path / "editor"
     editor.mkdir()
     (editor / "index.html").write_text("<main>Selected source editor</main>")
     variants = tmp_path / "variants.toml"
-    # No inference runs here; keep the real engine without the unused torch base.
+    # Exercise the shared build and activation without unrelated engine dependencies.
     variants.write_text(
         "\n".join(
-            'packages = ["numpy"]' if line.startswith("packages =") else line
+            'packages = ["fixture-base"]' if line.startswith("packages =") else line
             for line in DEFAULT_VARIANTS.read_text().splitlines()
         )
         + "\n"
@@ -290,7 +349,7 @@ def test_home_development_build_records_history_and_restores_previous_snapshot(
             arguments[:3] == ("-I", "-m", "dinkster_supervisor.environment")
             and "develop" in arguments
         ):
-            arguments = (*arguments, "--variants", str(variants))
+            arguments = (*arguments, "--variants", str(variants), "--python", sys.executable)
         if (
             cancel
             and arguments[:3] == ("-I", "-m", "dinkster_supervisor.environment")
@@ -342,6 +401,12 @@ environment.main()
             )
         )["current"] == 1
         history_before = {p.name: p.read_bytes() for p in (root / "history").iterdir()}
+        serve = source / "dinkster/serve.py"
+        serve.write_text(
+            serve.read_text().replace(
+                'body = {"ok": True}', 'body = {"ok": True, "source": "selected checkout"}'
+            )
+        )
         home = Home()
         async with TestClient(TestServer(create_home_app(home, frontend=None))) as client:
             path = "/supervisor/installations/development"
@@ -389,6 +454,14 @@ environment.main()
                 assert not progress.with_name(progress.name + ".cancel").exists()
                 return
             assert job["state"] == "completed", json.dumps(job)
+            engine_url = str(
+                next(row for row in engine_status(root) if row["name"] == "main")["url"]
+            )
+            response = await client.session.get(engine_url + "/")
+            assert response.status == 200
+            assert await response.text() == "<main>Selected source editor</main>"
+            response = await client.session.get(engine_url + "/api/health")
+            assert (await response.json())["source"] == "selected checkout"
             history = await (
                 await client.get("/supervisor/installations/history", params={"root": str(root)})
             ).json()
@@ -419,6 +492,14 @@ environment.main()
                 (root / "builds" / current / "development-sources.json").read_text()
             )
             assert "frontendRoot" not in restored
+            engine_url = str(
+                next(row for row in engine_status(root) if row["name"] == "main")["url"]
+            )
+            response = await client.session.get(engine_url + "/api/generation")
+            assert (await response.json())["generation"] == str(root / "builds" / current)
+            response = await client.session.get(engine_url + "/api/health")
+            assert "source" not in await response.json()
+            assert (await client.session.get(engine_url + "/")).status == 404
 
     try:
         run_scenario(scenario())
