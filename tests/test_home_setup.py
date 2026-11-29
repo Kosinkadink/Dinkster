@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
+import subprocess
 import sys
 import threading
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -12,13 +14,669 @@ from typing import Any
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from dinkster_supervisor import home_setup
-from dinkster_supervisor.environment_state import write_document
+from dinkster_supervisor.environment_state import content_digest, write_document
 from dinkster_supervisor.home import Home, create_home_app
 from test_environment_collection import cleanup_project as cleanup_project
 from test_environment_runtime import free_port
 
 from tests.async_scenarios import run_scenario
-from tests.fixtures.environments.build import KEYS, build
+from tests.fixtures.environments.build import KEYS, build, wheel
+
+
+@pytest.mark.usefixtures("signed_channels")
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "none",
+        "refresh",
+        "precommit",
+        "source-cleanup",
+        "source-cleanup-before",
+        "source-cleanup-partial",
+    ],
+)
+def test_home_move_checks_rechecks_cancels_and_moves_real_installation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    from dinkster_supervisor import environment_move
+    from dinkster_supervisor.environment_runtime import engine_status, stop_engine
+    from dinkster_supervisor.environment_state import Generation, read_current
+
+    fixture = build(tmp_path / "fixture", "fixture-cpu", free_port())
+    monkeypatch.setattr(home_setup, "RELEASE_MIRROR", fixture["mirror"])
+    monkeypatch.setenv("DINKSTER_LIBRARY_ROOT", str(tmp_path / "library"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "user-data"))
+    root = tmp_path / "installation"
+    destination = tmp_path / "moved"
+    launch = asyncio.create_subprocess_exec
+    cancel = True
+
+    async def process(executable: str, *arguments: str, **kwargs: Any):
+        if arguments[:3] == ("-I", "-m", "dinkster_supervisor.environment"):
+            script = (
+                "from dinkster_supervisor import environment, environment_channel_signatures; "
+                f"environment_channel_signatures.CHANNEL_KEYS = {KEYS!r}\n"
+            )
+            if failure.startswith("source-cleanup"):
+                script += f"cleanup_failure = {failure!r}\n"
+                script += """
+from pathlib import Path
+from dinkster_supervisor import environment_move
+clean_source = environment_move._clean_source
+def cleanup(path, journal):
+    if cleanup_failure == 'source-cleanup':
+        clean_source(path, journal)
+    elif cleanup_failure == 'source-cleanup-partial':
+        (Path(journal.relocation['sourceRoot']) / 'current').unlink()
+    raise OSError('Source cleanup unavailable')
+environment_move._clean_source = cleanup
+"""
+            if failure == "precommit":
+                script += """
+from dinkster_supervisor import environment_move
+prepare = environment_move._prepare
+def prepare_move(plan, path, journal):
+    prepare(plan, path, journal)
+    raise OSError('Move preparation unavailable')
+environment_move._prepare = prepare_move
+"""
+            if cancel and "move" in arguments and "--yes" in arguments:
+                script += """
+import sys, time
+from pathlib import Path
+from dinkster_supervisor import environment_move
+observe = environment_move.preparation_progress
+def progress(stage, completed=0, total=0):
+    if stage == 'moving' and completed == 1:
+        marker = Path(sys.argv[sys.argv.index('--progress') + 1])
+        marker.with_suffix('.boundary').touch()
+        deadline = time.monotonic() + 30
+        while not marker.with_name(marker.name + '.cancel').exists():
+            if time.monotonic() > deadline:
+                raise ValueError('test did not cancel move')
+            time.sleep(0.01)
+    observe(stage, completed, total)
+environment_move.preparation_progress = progress
+"""
+            arguments = ("-I", "-c", script + "environment.main()", *arguments[3:])
+        return await launch(executable, *arguments, **kwargs)
+
+    monkeypatch.setattr(home_setup.asyncio, "create_subprocess_exec", process)
+    moved = Home._moved
+
+    async def refresh(home: Home, source: Path, target: Path) -> None:
+        await moved(home, source, target)
+        if failure == "refresh" and source != target:
+            raise OSError("Home refresh unavailable")
+
+    monkeypatch.setattr(Home, "_moved", refresh)
+
+    async def scenario() -> None:
+        nonlocal cancel
+        installed = await home_setup.environment_command(
+            root,
+            "setup",
+            "--variant",
+            "fixture-cpu",
+            "--data",
+            str(tmp_path / "store"),
+            "--port",
+            str(free_port()),
+            "--yes",
+        )
+        assert installed["current"] == 1
+        home = Home(default_root=root, watch_interval=0.01)
+        path = "/supervisor/installations/move"
+        async with TestClient(TestServer(create_home_app(home, frontend=None))) as client:
+            assert (await (await client.get("/supervisor/setup/active")).json()) == {
+                "activeJob": None
+            }
+            await home.open(root, "main")
+            for _ in range(600):
+                if home.link.state == "ready":
+                    break
+                await asyncio.sleep(0.05)
+            assert home.link.state == "ready", home.link.detail
+            protected = {p: p.read_bytes() for p in (root / "builds").rglob("*") if p.is_file()}
+            for target, code in (
+                ("", "empty-destination"),
+                (str(tmp_path), "destination-exists"),
+                (str(root / "child"), "inside-installation"),
+                (str(tmp_path / "missing/child"), "parent-missing"),
+                ("relative", "other"),
+            ):
+                response = await client.post(
+                    path + "/plan", json={"root": str(root), "destination": target}
+                )
+                assert response.status == 200, await response.text()
+                plan = (await response.json())["plan"]
+                assert plan["refusal"]["code"] == code
+                response = await client.post(path, json={"planId": plan["id"]})
+                assert response.status == 409
+                refused = await response.json()
+                assert refused["error"] == refused["refusal"]["code"] == code
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    environment_move.shutil, "disk_usage", lambda _: SimpleNamespace(free=0)
+                )
+                plan = (
+                    await (
+                        await client.post(
+                            path + "/plan",
+                            json={"root": str(root), "destination": str(destination)},
+                        )
+                    ).json()
+                )["plan"]
+                assert (
+                    plan["refusal"]["code"] == "insufficient-space"
+                    and plan["refusal"]["neededBytes"] > 0
+                )
+                response = await client.post(path, json={"planId": plan["id"]})
+                assert response.status == 409
+                repeated = (await response.json())["refusal"]
+                assert repeated["code"] == "insufficient-space" and repeated["neededBytes"] > 0
+            assert {p: p.read_bytes() for p in protected} == protected
+            appeared = tmp_path / "appeared"
+            plan = (
+                await (
+                    await client.post(
+                        path + "/plan", json={"root": str(root), "destination": str(appeared)}
+                    )
+                ).json()
+            )["plan"]
+            assert plan["refusal"] is None
+            appeared.mkdir()
+            response = await client.post(path, json={"planId": plan["id"]})
+            assert (
+                response.status == 409
+                and (await response.json())["refusal"]["code"] == "destination-exists"
+            )
+            for expected in ("cancelled", "failed" if failure == "precommit" else "completed"):
+                plan = (
+                    await (
+                        await client.post(
+                            path + "/plan",
+                            json={"root": str(root), "destination": str(destination)},
+                        )
+                    ).json()
+                )["plan"]
+                assert plan["refusal"] is None, plan
+                response = await client.post(path, json={"planId": plan["id"]})
+                assert response.status == 202, await response.text()
+                job = await response.json()
+                job_path = "/supervisor/installations/jobs/" + job["id"]
+                progress = home_setup.dinkster_home() / "setup-jobs" / (job["id"] + ".json")
+                requested = False
+                for _ in range(600):
+                    job = await (await client.get(job_path)).json()
+                    if (
+                        expected == "cancelled"
+                        and not requested
+                        and progress.with_suffix(".boundary").exists()
+                    ):
+                        active = await (await client.get("/supervisor/setup/active")).json()
+                        assert active["activeJob"]["id"] == job["id"]
+                        assert active["activeJob"]["root"] == str(root)
+                        assert (await client.delete(job_path)).status == 202
+                        requested = True
+                    if job["state"] not in {"running", "cancelling"}:
+                        break
+                    await asyncio.sleep(0.05)
+                assert job["state"] == expected, job
+                selected = destination if expected == "completed" else root
+                assert read_current(selected) == 1
+                assert (
+                    Generation.read(selected / "builds/1/build.json").drift(selected / "builds/1")
+                    == ()
+                )
+                assert any(row["state"] == "ready" for row in engine_status(selected))
+                assert home.target is not None and home.target.root == selected
+                assert all(target.root == selected for target in home.opened)
+                if expected != "completed":
+                    assert not destination.exists()
+                    assert job["installation"] is None
+                    assert requested if cancel else job["error"]["code"] == "move-failed"
+                else:
+                    assert job["installation"]["root"] == str(destination)
+                    assert job["root"] == str(root)
+                    assert environment_move.moved_to(root) == destination
+                    assert read_current(root) == (1 if failure == "source-cleanup-before" else None)
+                    with pytest.raises(ValueError, match="moved to"):
+                        await home_setup.environment_command(root, "status")
+                    if failure != "none":
+                        assert job["error"]["code"] == "move-cleanup-failed"
+                        assert job["error"]["detail"] == (
+                            "Home refresh unavailable"
+                            if failure == "refresh"
+                            else "Source cleanup unavailable"
+                        )
+                    else:
+                        assert job["error"] is None
+                cancel = False
+
+    try:
+        run_scenario(scenario())
+    finally:
+        stop_engine(destination if (destination / "current").exists() else root, "main")
+
+
+@pytest.fixture
+def development_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    from dinkster_workers.boundary import PROTOCOL_VERSION
+
+    source, index = tmp_path / "source", tmp_path / "index"
+    source.mkdir()
+    index.mkdir()
+    wheel(index, "fixture_base", "1.0", 37)
+    engine = wheel(index, "fixture_engine", "1.0", 41, engine=True)
+    with zipfile.ZipFile(engine) as archive:
+        for name in archive.namelist():
+            if name.startswith("dinkster/"):
+                archive.extract(name, source)
+
+    def project(path: Path, name: str, extra: str = "") -> None:
+        package = path / name.replace("-", "_")
+        package.mkdir(parents=True, exist_ok=True)
+        (package / "__init__.py").write_text("")
+        (path / "pyproject.toml").write_text(
+            f'[project]\nname="{name}"\nversion="1.0"\nrequires-python=">=3.12"\n'
+            + extra
+            + '\n[build-system]\nrequires=["hatchling"]\nbuild-backend="hatchling.build"\n'
+        )
+
+    project(
+        source,
+        "dinkster",
+        '[dependency-groups]\nengine-base=["fixture-base==1.0"]\n'
+        '[tool.uv.workspace]\nmembers=["packages/*"]\n'
+        '[tool.dinkster]\nengine-capabilities=["bound-endpoint/1","build-metadata/1"]\n'
+        '[tool.hatch.build.targets.wheel.force-include]\n"runtime.pth"="runtime.pth"\n',
+    )
+    # Reuse installed worker dependencies without copying their payloads into every snapshot.
+    (source / "runtime.pth").write_text(
+        "\n".join(str(Path(path).resolve()) for path in sys.path if path) + "\n"
+    )
+    for name in ("dinkster-api", "dinkster-engine", "dinkster-supervisor", "dinkster-workers"):
+        project(source / "packages" / name, name)
+    boundary = source / "packages/dinkster-workers/src/dinkster_workers/boundary.py"
+    boundary.parent.mkdir(parents=True)
+    boundary.write_text(f"PROTOCOL_VERSION = {PROTOCOL_VERSION}\n")
+    monkeypatch.setenv("UV_NO_INDEX", "1")
+    monkeypatch.setenv("UV_FIND_LINKS", str(index))
+    monkeypatch.setenv("UV_OFFLINE", "1")
+    monkeypatch.setenv("UV_PYTHON", sys.executable)
+    subprocess.run(["uv", "lock", "--offline"], cwd=source, check=True, capture_output=True)
+    lock = source / "uv.lock"
+    text = lock.read_text()
+    for path in index.glob("*.whl"):
+        text = text.replace(
+            f'path = "{path.as_posix()}"',
+            f'path = "{path.as_posix()}", hash = "{content_digest(path)}"',
+        )
+    lock.write_text(text)
+    return source
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_home_development_build_records_history_and_restores_previous_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, development_checkout: Path, cancel: bool
+) -> None:
+    from dinkster_supervisor.environment_local import DEFAULT_VARIANTS
+    from dinkster_supervisor.environment_runtime import engine_status, stop_engine
+    from dinkster_supervisor.environment_state import Generation, read_current
+
+    variant = {"win32": "win-cpu", "darwin": "mac-arm64"}.get(sys.platform, "linux-cpu")
+    monkeypatch.setenv("DINKSTER_LIBRARY_ROOT", str(tmp_path / "library"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "user-data"))
+    root = tmp_path / "installation"
+    source = development_checkout
+    editor = tmp_path / "editor"
+    editor.mkdir()
+    (editor / "index.html").write_text("<main>Selected source editor</main>")
+    variants = tmp_path / "variants.toml"
+    # Exercise the shared build and activation without unrelated engine dependencies.
+    variants.write_text(
+        "\n".join(
+            'packages = ["fixture-base"]' if line.startswith("packages =") else line
+            for line in DEFAULT_VARIANTS.read_text().splitlines()
+        )
+        + "\n"
+    )
+    launch = asyncio.create_subprocess_exec
+
+    async def process(executable: str, *arguments: str, **kwargs: Any):
+        if (
+            arguments[:3] == ("-I", "-m", "dinkster_supervisor.environment")
+            and "develop" in arguments
+        ):
+            arguments = (*arguments, "--variants", str(variants), "--python", sys.executable)
+        if (
+            cancel
+            and arguments[:3] == ("-I", "-m", "dinkster_supervisor.environment")
+            and "develop" in arguments
+            and "--yes" in arguments
+            and "--progress" in arguments
+        ):
+            arguments = (
+                "-I",
+                "-c",
+                """
+import sys, time
+from pathlib import Path
+from dinkster_supervisor import environment
+observe = environment.preparation_progress
+def progress(stage, completed=0, total=0):
+    if stage == 'starting-engine':
+        marker = Path(sys.argv[sys.argv.index('--progress') + 1])
+        marker.with_suffix('.boundary').touch()
+        deadline = time.monotonic() + 30
+        while not marker.with_name(marker.name + '.cancel').exists():
+            if time.monotonic() > deadline:
+                raise ValueError('test did not cancel development build')
+            time.sleep(0.01)
+    observe(stage, completed, total)
+environment.preparation_progress = progress
+environment.main()
+""",
+                *arguments[3:],
+            )
+        return await launch(executable, *arguments, **kwargs)
+
+    monkeypatch.setattr(home_setup.asyncio, "create_subprocess_exec", process)
+
+    async def scenario() -> None:
+        assert (
+            await home_setup.environment_command(
+                root,
+                "develop",
+                "--source",
+                str(source),
+                "--variant",
+                variant,
+                "--data",
+                str(tmp_path / "store"),
+                "--port",
+                str(free_port()),
+                "--yes",
+            )
+        )["current"] == 1
+        history_before = {p.name: p.read_bytes() for p in (root / "history").iterdir()}
+        serve = source / "dinkster/serve.py"
+        serve.write_text(
+            serve.read_text().replace(
+                'body = {"ok": True}', 'body = {"ok": True, "source": "selected checkout"}'
+            )
+        )
+        home = Home()
+        async with TestClient(TestServer(create_home_app(home, frontend=None))) as client:
+            path = "/supervisor/installations/development"
+            response = await client.post(
+                path + "/plan",
+                json={
+                    "root": str(root),
+                    "engine": {"kind": "folder", "location": str(source)},
+                    "editor": {"kind": "folder", "location": str(editor)},
+                },
+            )
+            assert response.status == 200, await response.text()
+            plan = (await response.json())["plan"]
+            assert not plan["refusals"] and plan["refusal"] is None, plan
+            (editor / "index.html").write_text("<main>Changed after review</main>")
+            response = await client.post(path, json={"planId": plan["id"]})
+            assert (
+                response.status == 409
+                and (await response.json())["refusal"]["code"] == "plan-changed"
+            )
+            (editor / "index.html").write_text("<main>Selected source editor</main>")
+            response = await client.post(path, json={"planId": plan["id"]})
+            assert response.status == 202, await response.text()
+            job = await response.json()
+            progress = home_setup.dinkster_home() / "setup-jobs" / (job["id"] + ".json")
+            requested = False
+            for _ in range(2400):
+                job = await (await client.get("/supervisor/installations/jobs/" + job["id"])).json()
+                if cancel and not requested and progress.with_suffix(".boundary").exists():
+                    response = await client.delete("/supervisor/installations/jobs/" + job["id"])
+                    assert response.status == 202
+                    requested = True
+                if job["state"] not in {"running", "cancelling"}:
+                    break
+                await asyncio.sleep(0.05)
+            if cancel:
+                assert requested and job["state"] == "cancelled", job
+                assert job["installation"] is None and read_current(root) == 1
+                assert Generation.read(root / "builds/1/build.json").drift(root / "builds/1") == ()
+                assert any(row["state"] == "ready" for row in engine_status(root))
+                assert {
+                    p.name: p.read_bytes() for p in (root / "history").iterdir()
+                } == history_before
+                assert not progress.exists()
+                assert not progress.with_name(progress.name + ".cancel").exists()
+                return
+            assert job["state"] == "completed", json.dumps(job)
+            engine_url = str(
+                next(row for row in engine_status(root) if row["name"] == "main")["url"]
+            )
+            response = await client.session.get(engine_url + "/")
+            assert response.status == 200
+            assert await response.text() == "<main>Selected source editor</main>"
+            response = await client.session.get(engine_url + "/api/health")
+            assert (await response.json())["source"] == "selected checkout"
+            history = await (
+                await client.get("/supervisor/installations/history", params={"root": str(root)})
+            ).json()
+            entries = history["history"]
+            assert entries[-1]["buildKind"] == "development", entries[-1]
+            metadata = entries[-1]["snapshot"]["metadata"]
+            assert json.loads(metadata["development-sources.json"])["frontendRoot"] == str(editor)
+            assert (root / "builds/1/build.json").is_file()
+            response = await client.get(
+                "/supervisor/installations/restore", params={"root": str(root), "entry": "1"}
+            )
+            restore = (await response.json())["plan"]
+            response = await client.post(
+                "/supervisor/installations/restore",
+                json={"planId": restore["alternatives"][0]["planId"]},
+            )
+            assert response.status == 202, await response.text()
+            job = await response.json()
+            for _ in range(600):
+                job = await (await client.get("/supervisor/installations/jobs/" + job["id"])).json()
+                if job["state"] not in {"running", "cancelling"}:
+                    break
+                await asyncio.sleep(0.05)
+            assert job["state"] == "completed", job
+            current = (root / "current").read_text().strip()
+            assert current == "3"
+            restored = json.loads(
+                (root / "builds" / current / "development-sources.json").read_text()
+            )
+            assert "frontendRoot" not in restored
+            engine_url = str(
+                next(row for row in engine_status(root) if row["name"] == "main")["url"]
+            )
+            response = await client.session.get(engine_url + "/api/generation")
+            assert (await response.json())["generation"] == str(root / "builds" / current)
+            response = await client.session.get(engine_url + "/api/health")
+            assert "source" not in await response.json()
+            assert (await client.session.get(engine_url + "/")).status == 404
+
+    try:
+        run_scenario(scenario())
+    finally:
+        stop_engine(root, "main")
+
+
+def test_home_source_field_refusals_and_destination_space(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, git_server
+) -> None:
+    from dinkster_supervisor import home_sources
+
+    async def scenario() -> None:
+        home = Home(installations=lambda: frozenset({tmp_path}))
+        async with TestClient(TestServer(create_home_app(home, frontend=None))) as client:
+            response = await client.post(
+                "/supervisor/installations/development/plan",
+                json={
+                    "root": str(tmp_path),
+                    "engine": {"kind": "folder", "location": ""},
+                    "packs": [{"kind": "folder", "location": str(tmp_path / "missing")}],
+                    "editor": {"kind": "dev", "location": "https://example.com"},
+                },
+            )
+            assert response.status == 200, await response.text()
+            plan = (await response.json())["plan"]
+            assert {field: row["code"] for field, row in plan["refusals"].items()} == {
+                "engine.location": "empty-source",
+                "packs.0.location": "invalid-source",
+                "editor.location": "remote-dev-server",
+            }
+            response = await client.post(
+                "/supervisor/installations/development", json={"planId": plan["id"]}
+            )
+            assert (
+                response.status == 409 and (await response.json())["refusals"] == plan["refusals"]
+            )
+            for engine, packs, editor, expected in (
+                (
+                    {"kind": "git", "location": "https://example.com/repo.git", "version": ""},
+                    [{"kind": "git", "location": "https://example.com/pack.git", "live": True}],
+                    {"kind": "dev", "location": "not an origin"},
+                    {"engine.version", "packs.0.live", "editor.location"},
+                ),
+                (None, [None], {"kind": "unknown"}, {"engine", "packs.0", "editor"}),
+                (
+                    {"kind": "git", "location": git_server["url"], "version": "absent"},
+                    [],
+                    {"kind": "released"},
+                    {"engine.version"},
+                ),
+                (
+                    {"kind": "git", "location": git_server["url"], "version": "bad\nref"},
+                    [],
+                    {"kind": "released"},
+                    {"engine.version"},
+                ),
+                (
+                    {"kind": "git", "location": git_server["url"], "version": "0" * 40},
+                    [],
+                    {"kind": "released"},
+                    {"engine.version"},
+                ),
+                (
+                    {"kind": "git", "location": git_server["url"], "version": "main"},
+                    [],
+                    {"kind": "released"},
+                    {"engine.location"},
+                ),
+                (
+                    {
+                        "kind": "git",
+                        "location": git_server["url"] + "#subdirectory=missing",
+                        "version": "main",
+                    },
+                    [],
+                    {"kind": "released"},
+                    {"engine.location"},
+                ),
+            ):
+                response = await client.post(
+                    "/supervisor/installations/development/plan",
+                    json={
+                        "root": str(tmp_path),
+                        "engine": engine,
+                        "packs": packs,
+                        "editor": editor,
+                    },
+                )
+                assert response.status == 200, await response.text()
+                refusals = (await response.json())["plan"]["refusals"]
+                assert set(refusals) == expected
+                assert all(row["code"] == "invalid-source" for row in refusals.values())
+            monkeypatch.setattr(
+                home_sources.shutil,
+                "disk_usage",
+                lambda folder: SimpleNamespace(free=12345 if folder == tmp_path else 0),
+            )
+            path = "/supervisor/installations/space"
+            response = await client.get(
+                path, params={"destination": str(tmp_path / "not/yet/created")}
+            )
+            assert (await response.json())["freeBytes"] == 12345
+
+            def unknown(_: Path) -> None:
+                raise OSError("unknown disk")
+
+            monkeypatch.setattr(home_sources.shutil, "disk_usage", unknown)
+            response = await client.get(path, params={"destination": str(tmp_path)})
+            assert (await response.json())["freeBytes"] is None
+
+    run_scenario(scenario())
+
+
+def test_home_git_refs_timeout_terminates_child(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dinkster_supervisor import home_sources
+
+    launch = asyncio.create_subprocess_exec
+    children: list[asyncio.subprocess.Process] = []
+
+    async def stalled(*_args: object, **kwargs: Any):
+        process = await launch(sys.executable, "-I", "-c", "import time; time.sleep(60)", **kwargs)
+        children.append(process)
+        return process
+
+    monkeypatch.setattr(home_sources.asyncio, "create_subprocess_exec", stalled)
+    monkeypatch.setattr(home_sources, "GIT_REFS_TIMEOUT", 0.1)
+
+    async def scenario() -> None:
+        async with TestClient(TestServer(create_home_app(Home(), frontend=None))) as client:
+            path = "/supervisor/installations/git-refs"
+            response = await client.get(path, params={"address": "not git"})
+            assert (await response.json())["refusal"][
+                "code"
+            ] == "not-git-address" and children == []
+            response = await client.get(path, params={"address": "https://example.com/repo.git"})
+            assert (await response.json())["refusal"] == {"code": "timeout"}
+            assert len(children) == 1 and children[0].returncode is not None
+
+    run_scenario(scenario())
+
+
+def test_home_git_refs_preserves_symbolic_default_branch(
+    git_server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import pygit2
+
+    repository = pygit2.Repository(git_server["root"] / "source.git")
+    repository.references.create("refs/heads/aaa-same-commit", git_server["commits"]["main"])
+    repository.free()
+    launch = asyncio.create_subprocess_exec
+
+    async def trusted(executable: str, *arguments: str, **kwargs: Any):
+        certificate = str(git_server["root"] / "certificate.pem")
+        if arguments[:2] == ("-I", "-c"):
+            arguments = (
+                "-I",
+                "-c",
+                f"import pygit2; pygit2.settings.ssl_cert_file={certificate!r}; " + arguments[2],
+                *arguments[3:],
+            )
+        return await launch(executable, *arguments, **kwargs)
+
+    monkeypatch.setattr(home_setup.asyncio, "create_subprocess_exec", trusted)
+
+    async def scenario() -> None:
+        async with TestClient(TestServer(create_home_app(Home(), frontend=None))) as client:
+            response = await client.get(
+                "/supervisor/installations/git-refs", params={"address": git_server["url"]}
+            )
+            observed = await response.json()
+            assert observed["refusal"] is None, observed
+            assert observed["defaultBranch"] == "main"
+            assert "aaa-same-commit" in observed["branches"] and "main" in observed["branches"]
+            assert "release" in observed["tags"]
+
+    run_scenario(scenario())
 
 
 @pytest.mark.parametrize(
@@ -286,7 +944,13 @@ environment_state.preparation_progress = progress
                 requested = False
                 for _ in range(600):
                     job = await (await client.get(job_path)).json()
-                    if cancel and not requested and progress.with_suffix(".boundary").exists():
+                    if (
+                        cancel
+                        and not requested
+                        and progress.with_suffix(".boundary").exists()
+                        and job["progress"] is not None
+                        and job["progress"]["stage"] == "checking-unexpected-files"
+                    ):
                         assert job["progress"]["stage"] == "checking-unexpected-files"
                         assert (await client.post(path, json={"planId": plan_id})).status == 409
                         assert (

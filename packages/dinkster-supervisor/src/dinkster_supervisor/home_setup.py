@@ -35,14 +35,16 @@ from .environment_state import (
     update_selection_identity,
 )
 from .home_context import installation_context, resolve_installation_root
+from .home_sources import development_arguments, move_facts, refusal
 
 RELEASE_MIRROR = "https://releases.dinkster.org"
 
 
 class SetupRefused(ValueError):
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, *, plan: dict[str, object] | None = None) -> None:
         super().__init__(message)
         self.code = code
+        self.plan = plan
 
 
 def library_refusal(root: Path | None = None) -> dict[str, str] | None:
@@ -281,11 +283,15 @@ class SetupJobs:
         prepare: Callable[[], Awaitable[None]] | None = None,
         installations: Callable[[], frozenset[Path]] | None = None,
         updated: Callable[[Path], Awaitable[None]] | None = None,
+        moving: Callable[[Path], Awaitable[None]] | None = None,
+        moved: Callable[[Path, Path], Awaitable[None]] | None = None,
     ) -> None:
         self._completed = completed
         self._prepare = prepare
         self._installations = installations
         self._updated = updated
+        self._moving = moving
+        self._moved = moved
         self._plans: dict[str, dict[str, object]] = {}
         self._pack_identities: dict[str, str | None] = {}
         self._jobs: dict[str, dict[str, object]] = {}
@@ -408,7 +414,19 @@ class SetupJobs:
             ):
                 raise SetupRefused(refusal["code"], refusal["message"])
             previous_identity = self._pack_identities[plan_id]
-            if operation in {"check", "cleanup"}:
+            if operation in {"move", "development"}:
+                facts = await self.plan_sources(previous, operation=operation)
+                if facts.get("refusal") or facts.get("refusals"):
+                    reason = (
+                        cast("dict[str, str]", facts["refusal"])["code"]
+                        if operation == "move"
+                        else "plan-refused"
+                    )
+                    raise SetupRefused(reason, "Review the refused fields.", plan=facts)
+                if operation == "development" and facts.get("approval") != previous.get("approval"):
+                    facts["refusal"] = {"code": "plan-changed"}
+                    raise SetupRefused("plan-changed", "Review changed source inputs.", plan=facts)
+            elif operation in {"check", "cleanup"}:
                 facts = await self.plan_maintenance(
                     Path(cast("str", previous["root"])), operation=operation
                 )
@@ -442,9 +460,12 @@ class SetupJobs:
             if isinstance(refusal, dict):
                 refusal = cast("dict[str, str]", refusal)
                 raise SetupRefused(refusal["code"], refusal["message"])
-            if operation not in {"restore", "check", "cleanup"} and facts["variant"] is None:
+            if (
+                operation not in {"restore", "check", "cleanup", "move", "development"}
+                and facts["variant"] is None
+            ):
                 raise SetupRefused("build-not-chosen", "Choose a build before starting setup.")
-            if operation not in {"restore", "check", "cleanup"} and (
+            if operation not in {"restore", "check", "cleanup", "move", "development"} and (
                 previous_identity != self._pack_identities[cast("str", facts["id"])]
                 or any(
                     facts[key] != previous[key]
@@ -489,6 +510,50 @@ class SetupJobs:
                 self._run(job, facts, self._progress, previous_identity)
             )
             return job
+
+    async def plan_sources(self, body: dict[str, object], *, operation: str) -> dict[str, object]:
+        root_value = body.get("root")
+        if (
+            not isinstance(root_value, str)
+            or not Path(root_value).is_absolute()
+            or self._installations is None
+        ):
+            raise SetupRefused("unknown-installation", "Choose a registered installation.")
+        root = await asyncio.to_thread(resolve_installation_root, Path(root_value))
+        if root not in await asyncio.to_thread(self._installations):
+            raise SetupRefused("unknown-installation", "Choose a registered installation.")
+        if operation == "move":
+            destination = body.get("destination")
+            if not isinstance(destination, str):
+                raise ValueError("Supply a destination string.")
+            facts = await asyncio.to_thread(move_facts, root, destination)
+        else:
+            arguments, refusals = await asyncio.to_thread(development_arguments, body)
+            facts = {
+                "operation": operation,
+                "root": str(root),
+                "engine": body.get("engine"),
+                "packs": body.get("packs", []),
+                "editor": body.get("editor", {"kind": "released"}),
+                "refusals": refusals,
+                "refusal": None,
+                "arguments": arguments,
+            }
+            if not refusals:
+                try:
+                    result = await environment_command(root, *arguments, "--plan")
+                    facts["approval"] = result["sourceApproval"]
+                except (OSError, ValueError) as error:
+                    facts["refusal"] = refusal(error)
+        plan_id = uuid4().hex
+        facts["id"] = plan_id
+        self._plans[plan_id] = facts
+        self._pack_identities[plan_id] = None
+        while len(self._plans) > 16:
+            oldest = next(iter(self._plans))
+            del self._plans[oldest]
+            del self._pack_identities[oldest]
+        return facts
 
     async def plan_maintenance(self, root: Path, *, operation: str) -> dict[str, object]:
         if not root.is_absolute() or self._installations is None:
@@ -553,7 +618,17 @@ class SetupJobs:
                 await self._prepare()
             # Only setup allocates a listener; maintenance preserves assignments.
             context = installation_context(root)
-            if operation == "check":
+            if operation == "move":
+                if self._moving is not None:
+                    await self._moving(root)
+                arguments = ["move", cast("str", plan["destination"])]
+            elif operation == "development":
+                arguments = [
+                    *cast("list[str]", plan["arguments"]),
+                    "--approve",
+                    cast("str", plan["approval"]),
+                ]
+            elif operation == "check":
                 arguments = ["doctor"]
             elif operation == "cleanup":
                 arguments = ["cleanup"]
@@ -614,15 +689,29 @@ class SetupJobs:
             else:
                 if operation == "setup":
                     await self._completed(root)
+                if operation == "move":
+                    root = Path(cast("str", plan["destination"]))
                 outcome = {
                     "state": "completed",
                     "installation": {"root": str(root), "engine": "main"},
                     **({"result": result} if operation in {"check", "cleanup"} else {}),
                 }
+                if operation == "move" and isinstance(result.get("warning"), dict):
+                    outcome["error"] = {
+                        **cast("dict[str, object]", result["warning"]),
+                        "message": "The move completed, but source cleanup needs attention.",
+                    }
         except (OSError, ValueError, LookupError, RuntimeError) as exc:
             outcome = {
                 "state": "failed",
-                "error": {"code": getattr(exc, "code", f"{operation}-failed"), "message": str(exc)},
+                "error": {
+                    "code": getattr(exc, "code", f"{operation}-failed"),
+                    **(
+                        {"message": "The installation operation failed.", "detail": str(exc)}
+                        if operation in {"move", "development"}
+                        else {"message": str(exc)}
+                    ),
+                },
             }
         finally:
             try:
@@ -633,13 +722,32 @@ class SetupJobs:
                     else:
                         progress.unlink(missing_ok=True)
                         progress.with_name(progress.name + ".cancel").unlink(missing_ok=True)
-                if job["operation"] in {"update", "restore"} and self._updated is not None:
+                if operation == "move" and self._moved is not None:
+                    await self._moved(Path(cast("str", job["root"])), root)
+                if (
+                    job["operation"] in {"update", "restore", "development"}
+                    and self._updated is not None
+                ):
                     await self._updated(root)
             except (OSError, ValueError, RuntimeError) as exc:
-                outcome = {
-                    "state": "failed",
-                    "error": {"code": f"{operation}-cleanup-failed", "message": str(exc)},
+                committed = operation in {"move", "development"} and outcome["state"] == "completed"
+                outcome["error"] = {
+                    "code": f"{operation}-cleanup-failed",
+                    **(
+                        {
+                            "message": (
+                                "The installation operation completed, but Home could not refresh."
+                                if committed
+                                else "The installation operation failed."
+                            ),
+                            "detail": str(exc),
+                        }
+                        if operation in {"move", "development"}
+                        else {"message": str(exc)}
+                    ),
                 }
+                if not committed:
+                    outcome = {"state": "failed", "error": outcome["error"]}
             finally:
                 job.update(outcome)
                 self._running_plan = None
@@ -695,6 +803,14 @@ class SetupJobs:
 SETUP_KEY = web.AppKey("home_setup", SetupJobs)
 
 
+async def handle_active(request: web.Request) -> web.Response:
+    jobs = request.app[SETUP_KEY]
+    active = jobs.active_job
+    return web.json_response(
+        {"activeJob": None if active is None else await jobs.get(cast("str", active["id"]))}
+    )
+
+
 async def handle_plan(request: web.Request) -> web.Response:
     try:
         if set(request.query) - {"root", "channel", "variant"}:
@@ -730,6 +846,8 @@ async def handle_start(request: web.Request) -> web.Response:
         if set(body) != {"planId"} or not isinstance(body["planId"], str):
             raise ValueError("Supply only a reviewed planId.")
         operation = {
+            "/supervisor/installations/move": "move",
+            "/supervisor/installations/development": "development",
             "/supervisor/installations/update": "update",
             "/supervisor/installations/restore": "restore",
             "/supervisor/installations/check": "check",
@@ -742,9 +860,47 @@ async def handle_start(request: web.Request) -> web.Response:
             {"error": "unknown-plan", "message": "Review a new installation plan."}, status=404
         )
     except SetupRefused as exc:
+        if exc.plan is not None:
+            return web.json_response(
+                {
+                    "error": exc.code,
+                    "refusal": exc.plan.get("refusal"),
+                    "refusals": exc.plan.get("refusals", {}),
+                },
+                status=409,
+            )
         return web.json_response({"error": exc.code, "message": str(exc)}, status=409)
     except (OSError, ValueError) as exc:
         return web.json_response({"error": "invalid-setup", "message": str(exc)}, status=400)
+
+
+async def handle_sources_plan(request: web.Request) -> web.Response:
+    try:
+        raw: object = await request.json()
+        if not isinstance(raw, dict):
+            raise ValueError("Supply a source form.")
+        body = cast("dict[str, object]", raw)
+        operation = "move" if request.path.endswith("/move/plan") else "development"
+        allowed = (
+            {"root", "destination"}
+            if operation == "move"
+            else {"root", "engine", "packs", "editor"}
+        )
+        if set(body) - allowed:
+            raise ValueError("Unknown form field.")
+        jobs = request.app[SETUP_KEY]
+        plan = await jobs.plan_sources(body, operation=operation)
+        active = jobs.active_job
+        return web.json_response(
+            {
+                "plan": plan,
+                "activeJob": None if active is None else await jobs.get(cast("str", active["id"])),
+            }
+        )
+    except (OSError, ValueError) as error:
+        return web.json_response(
+            {"error": getattr(error, "code", "invalid-form"), "detail": str(error)}, status=400
+        )
 
 
 async def handle_job(request: web.Request) -> web.Response:

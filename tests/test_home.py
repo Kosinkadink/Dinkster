@@ -1760,6 +1760,7 @@ def test_installation_history_reads_recorded_entries_without_retained_builds(
                 "0.4.2",
             ]
             assert [entry["reason"] for entry in body["history"]] == ["setup", "update"]
+            assert all("buildKind" not in entry for entry in body["history"])
             known_empty = await (await client.get(endpoint, params={"root": str(empty)})).json()
             assert known_empty == {"root": str(empty.resolve()), "current": None, "history": []}
             (empty / "history").write_text("not a directory")
