@@ -3609,13 +3609,7 @@ async def handle_submit(request: web.Request) -> web.Response:
             raise _bad_request(str(exc)) from exc
         graph = lowered.graph
         targets = list(lowered.targets)
-        graph, automatic, corrected = await resolve_run_values(
-            graph,
-            targets,
-            execution.schemas,
-            call_lookup=request.app.get(LOOKUP_DISPATCH_KEY),
-        )
-        # Binding FILE_3D validates source bytes, so admission must precede it.
+        # Facts and FILE_3D binding read source bytes, so admission must precede both.
         try:
             referenced = graph_asset_names(graph, execution.schemas, allow_local=allow_local)
         except AssetError as error:
@@ -3623,6 +3617,28 @@ async def handle_submit(request: web.Request) -> web.Response:
         early_plan = await preflight_assets(referenced, graph)
         if early_plan:
             return web.json_response({"error": "assets-missing", "assets": early_plan}, status=409)
+        file_facts: dict[str, Mapping[str, object]] = {}
+        if library is not None:
+            for digest, name in referenced.items():
+                await require_asset_read(request, digest, scope=scope)
+                try:
+                    metadata = await asyncio.to_thread(library.metadata, digest)
+                except (AssetError, OSError) as error:
+                    _log.warning("Cannot read file facts for %s: %s", name, error)
+                    continue
+                if metadata is not None:
+                    facts = metadata.get("facts")
+                    if isinstance(facts, Mapping):
+                        file_facts[digest] = cast("Mapping[str, object]", facts)
+                    if reason := metadata.get("factsError"):
+                        _log.warning("File facts for %s: %s", name, reason)
+        graph, automatic, corrected = await resolve_run_values(
+            graph,
+            targets,
+            execution.schemas,
+            call_lookup=request.app.get(LOOKUP_DISPATCH_KEY),
+            file_facts=file_facts,
+        )
         with use_asset_folders(asset_folders):
             try:
                 graph, missing_names = await asyncio.to_thread(

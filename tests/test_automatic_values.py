@@ -7,16 +7,17 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Mapping, Sequence
+from io import BytesIO
 from pathlib import Path
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from dinkster_assets import AssetVault, LibraryStore
 from dinkster_assets.model import AssetRef
-from dinkster_assets.value import ASSET_TYPE
+from dinkster_assets.value import ASSET_TYPE, register_asset_type
 from dinkster_caches import MemoryLRUCache
 from dinkster_engine import Engine
-from dinkster_engine.automatic import resolve_automatic
+from dinkster_engine.automatic import resolve_automatic, resolve_run_values
 from dinkster_graph import Graph, GraphNode, Link, graph_to_wire
 from dinkster_schema import (
     Input,
@@ -33,6 +34,7 @@ from dinkster_server import STATE_KEY, ServerLibrary, create_app
 from dinkster_server.history import HistoryStore, record_from_job
 from dinkster_values import TypeRegistry, register_core_types
 from dinkster_workers import InProcessWorker
+from PIL import Image
 
 import dinkster.compose
 from dinkster.compose import PackSpec, ServingComposer
@@ -157,13 +159,32 @@ class Unreadable(Node):
         return cls.outputs(fps_out=fps)
 
 
-NODES = [FrameRate, Number, LookedUp, FromFile, Unreadable]
+class ImageWidth(Node):
+    @classmethod
+    def define_schema(cls) -> NodeSchema:
+        return NodeSchema(
+            node_type="test.image_width",
+            output_node=True,
+            body=(
+                Input("file", TypeExpr.concrete(ASSET_TYPE), widget=AssetWidget()),
+                Input("width", INT, default=-1, automatic=Formula("width(file)")),
+                Output("width_out", INT),
+            ),
+        )
+
+    @classmethod
+    def execute(cls, *, file: AssetRef, width: int) -> Mapping[str, object]:
+        return cls.outputs(width_out=width)
+
+
+NODES = [FrameRate, Number, LookedUp, FromFile, Unreadable, ImageWidth]
 SCHEMAS = build_schemas(NODES)
 
 
 def make_engine(on_event: object = None) -> Engine:
     registry = TypeRegistry()
     register_core_types(registry)
+    register_asset_type(registry)
     return Engine(
         schemas=SCHEMAS,
         registry=registry,
@@ -791,8 +812,8 @@ def test_automatic_formulas_and_lookups_use_the_picked_files_facts() -> None:
         assert isinstance(value, (int, float))
         return source_rate(value)
 
-    resolved, records = asyncio.run(
-        resolve_automatic(
+    resolved, records, _ = asyncio.run(
+        resolve_run_values(
             graph,
             list(graph.nodes),
             {schema.node_type: schema},
@@ -817,3 +838,42 @@ def test_automatic_formulas_and_lookups_use_the_picked_files_facts() -> None:
         node = resolved.nodes[node_id]
         assert isinstance(node, GraphNode)
         assert tuple(node.inputs[field] for field in fields) == values
+
+
+def test_queue_uses_the_same_source_facts_as_asset_metadata(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        library = ServerLibrary(
+            vault=AssetVault(tmp_path / "vault"), store=LibraryStore(tmp_path / "library.sqlite")
+        )
+        async with TestClient(
+            TestServer(create_app(make_engine, SCHEMAS, library=library))
+        ) as client:
+            image = BytesIO()
+            Image.new("RGB", (13, 7), "red").save(image, format="PNG")
+            data = image.getvalue()
+            uploaded = await client.post("/api/assets", data=data)
+            assert uploaded.status == 201
+            digest = (await uploaded.json())["digest"]
+            reference = {
+                "digest": digest,
+                "name": "wrong.txt",
+                "size": len(data),
+                "mediaType": "image/png",
+            }
+            metadata = await client.get(f"/api/assets/{digest}/metadata")
+            assert metadata.status == 200
+            assert (await metadata.json())["metadata"]["facts"] == {
+                "width": 13,
+                "height": 7,
+                "frames": 1,
+            }
+            graph = Graph({"n": GraphNode("test.image_width", {"file": reference})})
+            submitted = await client.post("/api/jobs", json=_submit(graph, "facts"))
+            assert submitted.status == 202, await submitted.text()
+            job = await _finished(client, "facts")
+            assert job["state"] == "completed", job
+            assert job["automaticValues"] == [
+                {"nodeId": "n", "inputId": "width", "value": 13, "source": "worked-out"}
+            ]
+
+    run_scenario(scenario())
