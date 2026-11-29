@@ -38,7 +38,7 @@ from .environment_development import (
     source_files,
 )
 from .environment_move import MoveRefused, plan_move
-from .git_sources import fetched_git_source, parse_git_source
+from .git_sources import GitSourceError, fetched_git_source, parse_git_source
 
 GIT_REFS_TIMEOUT = 15.0
 
@@ -89,6 +89,7 @@ def development_arguments(body: dict[str, object]) -> tuple[list[str], dict[str,
 
     def source(value: object, field: str, kind: str) -> None:
         code = "invalid-source"
+        parent = field
         try:
             if not isinstance(value, dict):
                 raise ValueError("supply a source")
@@ -103,7 +104,6 @@ def development_arguments(body: dict[str, object]) -> tuple[list[str], dict[str,
                 selected_kind == "dev" and kind == "editor"
             ):
                 raise ValueError("choose a folder or Git source")
-            parent = field
             field = parent + ".location"
             if not isinstance(location, str) or not location.strip():
                 code = "empty-source"
@@ -150,6 +150,8 @@ def development_arguments(body: dict[str, object]) -> tuple[list[str], dict[str,
                 elif kind == "pack":
                     arguments.extend(("--live-pack", location))
         except (OSError, ValueError) as error:
+            if isinstance(error, GitSourceError):
+                field = parent + "." + error.field
             refusals[field] = {
                 "code": "other" if isinstance(error, OSError) else code,
                 "detail": str(error),

@@ -696,6 +696,11 @@ class SetupJobs:
                     "installation": {"root": str(root), "engine": "main"},
                     **({"result": result} if operation in {"check", "cleanup"} else {}),
                 }
+                if operation == "move" and isinstance(result.get("warning"), dict):
+                    outcome["error"] = {
+                        **cast("dict[str, object]", result["warning"]),
+                        "message": "The move completed, but source cleanup needs attention.",
+                    }
         except (OSError, ValueError, LookupError, RuntimeError) as exc:
             outcome = {
                 "state": "failed",

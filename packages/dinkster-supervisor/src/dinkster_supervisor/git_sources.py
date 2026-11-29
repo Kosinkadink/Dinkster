@@ -19,6 +19,14 @@ from .environment_state import EnvironmentError
 _CONFIG_LOCK = threading.RLock()
 
 
+class GitSourceError(EnvironmentError):
+    """Identify the selected ref separately from address, transport, and tree errors."""
+
+    def __init__(self, detail: str, *, field: str = "location") -> None:
+        super().__init__(detail)
+        self.field = field
+
+
 def parse_git_source(value: str) -> tuple[str, str | None, str]:
     """HTTPS URL fragments select a ref and a repository-relative subdirectory."""
     parsed = urlsplit(value)
@@ -30,17 +38,15 @@ def parse_git_source(value: str) -> tuple[str, str | None, str]:
         or parsed.query
         or "%" in parsed.netloc
     ):
-        raise EnvironmentError(
-            "git sources require a public HTTPS URL without credentials or query"
-        )
+        raise GitSourceError("git sources require a public HTTPS URL without credentials or query")
     try:
         options = parse_qs(parsed.fragment, strict_parsing=True, keep_blank_values=True)
     except ValueError:
-        raise EnvironmentError("git source fragment must use ref=REF&subdirectory=PATH") from None
+        raise GitSourceError("git source fragment must use ref=REF&subdirectory=PATH") from None
     if any(
         key not in {"ref", "subdirectory"} or len(values) != 1 for key, values in options.items()
     ):
-        raise EnvironmentError("git source fragment accepts one ref and one subdirectory")
+        raise GitSourceError("git source fragment accepts one ref and one subdirectory")
     ref = options.get("ref", [None])[0]
     subdirectory = options.get("subdirectory", ["."])[0]
     path = PurePosixPath(subdirectory)
@@ -52,9 +58,11 @@ def parse_git_source(value: str) -> tuple[str, str | None, str]:
         or ":" in subdirectory
         or ".git" in path.parts
     ):
-        raise EnvironmentError("git source subdirectory must stay within the repository")
+        raise GitSourceError("git source subdirectory must stay within the repository")
     if ref is not None and (not ref or any(ord(char) < 32 for char in ref)):
-        raise EnvironmentError("git source ref must not be empty or contain control characters")
+        raise GitSourceError(
+            "git source ref must not be empty or contain control characters", field="version"
+        )
     return urlunsplit(parsed._replace(fragment="")), ref, path.as_posix()
 
 
@@ -194,10 +202,18 @@ def fetched_git_source(
                     selected_ref = ref.lower()
                 else:
                     selected_ref = next(
-                        name
-                        for name in (f"refs/heads/{ref}", f"refs/tags/{ref}", ref)
-                        if name in advertised
+                        (
+                            name
+                            for name in (f"refs/heads/{ref}", f"refs/tags/{ref}", ref)
+                            if name in advertised
+                        ),
+                        None,
                     )
+                    if selected_ref is None:
+                        raise GitSourceError(
+                            "cannot fetch public git source: selected ref is absent",
+                            field="version",
+                        )
                 refspecs = (
                     [f"+{selected_ref}:refs/dinkster/selected"]
                     if selected_ref in advertised
@@ -207,18 +223,27 @@ def fetched_git_source(
                     refspecs.append("+refs/tags/*:refs/tags/*")
                 remote.fetch(refspecs, callbacks=callbacks, proxy=proxy or True)
                 target = advertised.get(selected_ref, selected_ref)
-                if target not in repository:
-                    remote.fetch(
-                        [f"+{selected_ref}:refs/dinkster/selected"],
-                        callbacks=callbacks,
-                        proxy=proxy or True,
-                    )
-                commit = repository[target].peel(pygit2.Commit)
+                try:
+                    if target not in repository:
+                        remote.fetch(
+                            [f"+{selected_ref}:refs/dinkster/selected"],
+                            callbacks=callbacks,
+                            proxy=proxy or True,
+                        )
+                    commit = repository[target].peel(pygit2.Commit)
+                except (pygit2.GitError, KeyError, ValueError):
+                    raise GitSourceError(
+                        "cannot fetch public git source: selected commit is unavailable",
+                        field="version",
+                    ) from None
                 tree = commit.tree
                 if subdirectory != ".":
-                    tree = tree[subdirectory]
+                    try:
+                        tree = tree[subdirectory]
+                    except KeyError:
+                        raise GitSourceError("git source subdirectory is missing") from None
                 if not isinstance(tree, pygit2.Tree):
-                    raise EnvironmentError("git source subdirectory is not a folder")
+                    raise GitSourceError("git source subdirectory is not a folder")
                 _check_tree(tree)
                 if os.name == "nt":
                     repository.config["core.symlinks"] = False
@@ -229,7 +254,7 @@ def fetched_git_source(
                     repository.free()
                 if isinstance(error, EnvironmentError):
                     raise
-                raise EnvironmentError(
+                raise GitSourceError(
                     "cannot fetch public git source or resolve its ref/subdirectory; "
                     "check the public HTTPS URL and ref (credentials are not supported)"
                 ) from None

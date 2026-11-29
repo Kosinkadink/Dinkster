@@ -22,9 +22,19 @@ from tests.fixtures.environments.build import KEYS, build
 
 
 @pytest.mark.usefixtures("signed_channels")
-@pytest.mark.parametrize("refresh_error", [False, True])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "none",
+        "refresh",
+        "precommit",
+        "source-cleanup",
+        "source-cleanup-before",
+        "source-cleanup-partial",
+    ],
+)
 def test_home_move_checks_rechecks_cancels_and_moves_real_installation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refresh_error: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
     from dinkster_supervisor import environment_move
     from dinkster_supervisor.environment_runtime import engine_status, stop_engine
@@ -45,6 +55,29 @@ def test_home_move_checks_rechecks_cancels_and_moves_real_installation(
                 "from dinkster_supervisor import environment, environment_channel_signatures; "
                 f"environment_channel_signatures.CHANNEL_KEYS = {KEYS!r}\n"
             )
+            if failure.startswith("source-cleanup"):
+                script += f"cleanup_failure = {failure!r}\n"
+                script += """
+from pathlib import Path
+from dinkster_supervisor import environment_move
+clean_source = environment_move._clean_source
+def cleanup(path, journal):
+    if cleanup_failure == 'source-cleanup':
+        clean_source(path, journal)
+    elif cleanup_failure == 'source-cleanup-partial':
+        (Path(journal.relocation['sourceRoot']) / 'current').unlink()
+    raise OSError('Source cleanup unavailable')
+environment_move._clean_source = cleanup
+"""
+            if failure == "precommit":
+                script += """
+from dinkster_supervisor import environment_move
+prepare = environment_move._prepare
+def prepare_move(plan, path, journal):
+    prepare(plan, path, journal)
+    raise OSError('Move preparation unavailable')
+environment_move._prepare = prepare_move
+"""
             if cancel and "move" in arguments and "--yes" in arguments:
                 script += """
 import sys, time
@@ -71,7 +104,7 @@ environment_move.preparation_progress = progress
 
     async def refresh(home: Home, source: Path, target: Path) -> None:
         await moved(home, source, target)
-        if refresh_error and source != target:
+        if failure == "refresh" and source != target:
             raise OSError("Home refresh unavailable")
 
     monkeypatch.setattr(Home, "_moved", refresh)
@@ -156,7 +189,7 @@ environment_move.preparation_progress = progress
                 response.status == 409
                 and (await response.json())["refusal"]["code"] == "destination-exists"
             )
-            for expected in ("cancelled", "completed"):
+            for expected in ("cancelled", "failed" if failure == "precommit" else "completed"):
                 plan = (
                     await (
                         await client.post(
@@ -188,7 +221,7 @@ environment_move.preparation_progress = progress
                         break
                     await asyncio.sleep(0.05)
                 assert job["state"] == expected, job
-                selected = root if cancel else destination
+                selected = destination if expected == "completed" else root
                 assert read_current(selected) == 1
                 assert (
                     Generation.read(selected / "builds/1/build.json").drift(selected / "builds/1")
@@ -197,14 +230,24 @@ environment_move.preparation_progress = progress
                 assert any(row["state"] == "ready" for row in engine_status(selected))
                 assert home.target is not None and home.target.root == selected
                 assert all(target.root == selected for target in home.opened)
-                if cancel:
-                    assert requested and not destination.exists()
+                if expected != "completed":
+                    assert not destination.exists()
+                    assert job["installation"] is None
+                    assert requested if cancel else job["error"]["code"] == "move-failed"
                 else:
                     assert job["installation"]["root"] == str(destination)
-                    assert job["root"] == str(root) and read_current(root) is None
-                    if refresh_error:
+                    assert job["root"] == str(root)
+                    assert environment_move.moved_to(root) == destination
+                    assert read_current(root) == (1 if failure == "source-cleanup-before" else None)
+                    with pytest.raises(ValueError, match="moved to"):
+                        await home_setup.environment_command(root, "status")
+                    if failure != "none":
                         assert job["error"]["code"] == "move-cleanup-failed"
-                        assert job["error"]["detail"] == "Home refresh unavailable"
+                        assert job["error"]["detail"] == (
+                            "Home refresh unavailable"
+                            if failure == "refresh"
+                            else "Source cleanup unavailable"
+                        )
                     else:
                         assert job["error"] is None
                 cancel = False
@@ -283,6 +326,7 @@ environment.main()
                 "--yes",
             )
         )["current"] == 1
+        history_before = {p.name: p.read_bytes() for p in (root / "history").iterdir()}
         home = Home()
         async with TestClient(TestServer(create_home_app(home, frontend=None))) as client:
             path = "/supervisor/installations/development"
@@ -323,6 +367,9 @@ environment.main()
                 assert job["installation"] is None and read_current(root) == 1
                 assert Generation.read(root / "builds/1/build.json").drift(root / "builds/1") == ()
                 assert any(row["state"] == "ready" for row in engine_status(root))
+                assert {
+                    p.name: p.read_bytes() for p in (root / "history").iterdir()
+                } == history_before
                 assert not progress.exists()
                 assert not progress.with_name(progress.name + ".cancel").exists()
                 return
@@ -365,7 +412,7 @@ environment.main()
 
 
 def test_home_source_field_refusals_and_destination_space(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, git_server
 ) -> None:
     from dinkster_supervisor import home_sources
 
@@ -402,6 +449,40 @@ def test_home_source_field_refusals_and_destination_space(
                     {"engine.version", "packs.0.live", "editor.location"},
                 ),
                 (None, [None], {"kind": "unknown"}, {"engine", "packs.0", "editor"}),
+                (
+                    {"kind": "git", "location": git_server["url"], "version": "absent"},
+                    [],
+                    {"kind": "released"},
+                    {"engine.version"},
+                ),
+                (
+                    {"kind": "git", "location": git_server["url"], "version": "bad\nref"},
+                    [],
+                    {"kind": "released"},
+                    {"engine.version"},
+                ),
+                (
+                    {"kind": "git", "location": git_server["url"], "version": "0" * 40},
+                    [],
+                    {"kind": "released"},
+                    {"engine.version"},
+                ),
+                (
+                    {"kind": "git", "location": git_server["url"], "version": "main"},
+                    [],
+                    {"kind": "released"},
+                    {"engine.location"},
+                ),
+                (
+                    {
+                        "kind": "git",
+                        "location": git_server["url"] + "#subdirectory=missing",
+                        "version": "main",
+                    },
+                    [],
+                    {"kind": "released"},
+                    {"engine.location"},
+                ),
             ):
                 response = await client.post(
                     "/supervisor/installations/development/plan",

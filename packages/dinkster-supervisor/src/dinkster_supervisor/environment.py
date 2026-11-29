@@ -2155,8 +2155,14 @@ def _move(args: argparse.Namespace, result: dict[str, object]) -> int:
     if not _confirmed(args, plan):
         return 0
     _recover_pending(root)
-    execute_move(selected)
-    result.update(status="applied", engines=list(engine_status(selected.target)))
+    try:
+        execute_move(selected)
+        result["engines"] = list(engine_status(selected.target))
+    except (OSError, ValueError) as error:
+        if moved_to(root) != selected.target:
+            raise
+        result["warning"] = {"code": "move-cleanup-failed", "detail": str(error)}
+    result["status"] = "applied"
     return 0
 
 
