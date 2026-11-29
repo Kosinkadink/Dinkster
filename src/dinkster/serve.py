@@ -65,6 +65,7 @@ from dinkster_assets import (
     PublicAcquisitionReceiptStore,
     ResolverIndexError,
     ResolverSubscriptionStore,
+    is_digest,
     load_mounts,
     load_output_mount,
     require_region,
@@ -126,7 +127,7 @@ from dinkster_server import (
 )
 from dinkster_server.cleanup import CleanupPolicy, EngineReferences
 from dinkster_server.image_document import InvalidDocument, validate_document
-from dinkster_server.library import run_owned_thread
+from dinkster_server.library import ASSET_GRANTS_KEY, run_owned_thread
 from dinkster_server.workflow_facts import is_node_number, number_write_refusal
 from dinkster_values import MEBIBYTE
 from dinkster_workers import (
@@ -227,6 +228,73 @@ def _add_collaboration_routes(app: web.Application, database: Path | None) -> bo
                 return None
             return number_write_refusal(before, after, app[STATE_KEY].schemas, held)
 
+    def admit_document(request: web.Request, scope: str, kind: str, document: object) -> None:
+        if not isinstance(document, dict):
+            return
+        document = cast("dict[str, object]", document)
+        # Direct media descriptors; nested fields such as a Board asset's origin are metadata.
+        pending: list[object] = []
+        # Input values, searched at any depth for asset literals.
+        values: list[object] = []
+        if kind == "board":
+            items = cast("dict[str, dict[str, object]]", document["items"])
+            pending.extend(item["asset"] for item in items.values() if "asset" in item)
+            for item in items.values():
+                card_values = item.get("values")
+                if isinstance(card_values, dict):
+                    values.extend(cast("dict[str, object]", card_values).values())
+        elif kind == "image":
+            resources = cast("dict[str, dict[str, object]]", document["resources"])
+            pending.extend(resource for resource in resources.values() if "inline" not in resource)
+        elif kind == "workflow":
+            graphs = document.get("graphs")
+            if isinstance(graphs, dict):
+                # The same semantic values derive_workflow_requirements collects:
+                # node values and shared value sources, never view or extension data.
+                for graph in cast("dict[str, object]", graphs).values():
+                    if not isinstance(graph, dict):
+                        continue
+                    graph = cast("dict[str, object]", graph)
+                    nodes = graph.get("nodes")
+                    if isinstance(nodes, dict):
+                        for node in cast("dict[str, object]", nodes).values():
+                            if isinstance(node, dict):
+                                node_values = cast("dict[str, object]", node).get("values")
+                                if isinstance(node_values, dict):
+                                    values.extend(cast("dict[str, object]", node_values).values())
+                    sources = graph.get("valueSources")
+                    if isinstance(sources, dict):
+                        for source in cast("dict[str, object]", sources).values():
+                            if isinstance(source, dict) and "value" in source:
+                                values.append(cast("dict[str, object]", source)["value"])
+        digests: set[str] = set()
+        for value in pending:
+            if isinstance(value, dict):
+                digest = cast("dict[str, object]", value).get("digest")
+                if isinstance(digest, str) and is_digest(digest):
+                    digests.add(digest)
+        while values:
+            value = values.pop()
+            if isinstance(value, dict):
+                fields = cast("dict[str, object]", value)
+                digest = fields.get("digest")
+                if isinstance(digest, str) and is_digest(digest):
+                    digests.add(digest)
+                values.extend(fields.values())
+            elif isinstance(value, list):
+                values.extend(cast("list[object]", value))
+        if not digests:
+            return
+        resolve_scope(principal_for(request), "assets:read", scope)
+        store = app.get(ASSET_GRANTS_KEY)
+        # Admission and session mutation are synchronous, with no await between them.
+        if store is None or any(not store.has_asset_grant(scope, digest) for digest in digests):
+            raise web.HTTPNotFound(
+                text='{"error": "asset not held here"}',
+                content_type="application/json",
+                headers={"Cache-Control": "no-store"},
+            )
+
     collab.install_session_extension(
         app,
         database=database,
@@ -234,6 +302,7 @@ def _add_collaboration_routes(app: web.Application, database: Path | None) -> bo
         principal_for=principal_for,
         resolve_scope=resolve_scope,
         write_check=NumberLimits(),
+        document_admission=admit_document,
     )
     return True
 
