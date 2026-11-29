@@ -56,6 +56,7 @@ __all__ = [
     "asset_preflight",
     "bind_model_names",
     "graph_asset_names",
+    "graph_model_assets",
     "graph_node_types",
     "graph_provider_selections",
     "parse_asset_consent",
@@ -100,6 +101,13 @@ def bind_model_names(
             ) or file3d_union
             if file3d and spec.id not in inputs and spec.required and spec.default is None:
                 continue
+            if (
+                isinstance(widget, AssetWidget)
+                and widget.kind.startswith("model/")
+                and spec.id not in inputs
+                and spec.default is not None
+            ):
+                inputs[spec.id] = spec.default
             raw = inputs.get(spec.id, spec.default)
             value = raw.value if isinstance(raw, TypedLiteral) else raw
             if file3d and (value is None or isinstance(value, str) and value in {"", "none"}):
@@ -289,6 +297,30 @@ def _scan_graph(
             )
 
 
+def graph_model_assets(
+    graph: Graph, schemas: Mapping[str, NodeSchema]
+) -> dict[str, tuple[str, str]]:
+    """Map model input and default digests to display names and asset kinds."""
+    found: dict[str, tuple[str, str]] = {}
+    for node in graph.nodes.values():
+        if isinstance(node, RegionNode):
+            found.update(graph_model_assets(node.body, schemas))
+            continue
+        schema = schemas.get(node.node_type)
+        if schema is None:
+            continue
+        for spec in schema.inputs:
+            widget = spec.widget
+            if isinstance(widget, WidgetRepresentations):
+                widget = widget.representations[0].widget
+            if not isinstance(widget, AssetWidget) or not widget.kind.startswith("model/"):
+                continue
+            names: dict[str, str] = {}
+            _scan_inputs({spec.id: node.inputs.get(spec.id, spec.default)}, names, True)
+            found.update((digest, (name, widget.kind)) for digest, name in names.items())
+    return found
+
+
 def graph_node_types(graph: Graph) -> set[str]:
     """Every node type a graph instantiates, at every nesting level.
 
@@ -410,13 +442,15 @@ def asset_preflight(
     scope: str = "local",
     project: str = "default",
     acquired_kinds: set[str] | None = None,
+    model_kinds: Mapping[str, str] | None = None,
 ) -> list[dict[str, object]]:
     """Require scoped authority and live bytes for every referenced identity.
 
     Returns the acquisition plan for identities that are still missing
     after consented acquisitions - empty means the job may run. Only a
-    granted parent exposes its dependencies. Runs in a
-    worker thread: consented acquisitions may download for a while.
+    granted parent exposes its dependencies. Runs in a worker thread:
+    consented media and intrinsic pack assets may download for a while.
+    Selectable model inputs and defaults use the standalone plan/start routes.
 
     Pack declarations ([[pack.assets]]) join here: when the composed
     surface's catalog knows a referenced digest, its declared sources -
@@ -497,14 +531,14 @@ def asset_preflight(
         need = AssetNeed(
             name=name,
             digest=digest,
-            kind=declared.kind if declared is not None else "",
+            kind=(model_kinds or {}).get(digest, declared.kind if declared is not None else ""),
             size=declared.size if declared is not None else -1,
             media_type=declared.media_type if declared is not None else "",
             metadata=declared.metadata if declared is not None else {},
             component_manifest=declared.component_manifest if declared is not None else None,
             sources=tuple(sources),
         )
-        if digest in consented:
+        if digest in consented and digest not in (model_kinds or {}):
             try:
                 result = acquire_library_asset(library, need, scope=scope, project=project)
             except (AssetPublicationError, OSError, sqlite3.Error):
@@ -520,9 +554,9 @@ def asset_preflight(
                     acquired_kinds.add(need.kind)
                 include_dependencies(digest)
                 continue
-            plan.append(_plan_entry(library, digest, name, need, "failed", detail, project, scope))
+            plan.append(_plan_entry(library, digest, name, need, "failed", detail, scope))
             continue
-        plan.append(_plan_entry(library, digest, name, need, "missing", "", project, scope))
+        plan.append(_plan_entry(library, digest, name, need, "missing", "", scope))
     return sorted(plan, key=lambda entry: str(entry["digest"]))
 
 
@@ -533,7 +567,6 @@ def _plan_entry(
     need: AssetNeed,
     status: str,
     detail: str,
-    project: str,
     scope: str,
 ) -> dict[str, object]:
     urls = [source.url for source in need.sources if isinstance(source, RemoteSource)]
@@ -553,18 +586,6 @@ def _plan_entry(
     }
     if need.kind:
         entry["kind"] = need.kind
-    if (
-        need.kind.startswith("model/")
-        and urls
-        and not packaged
-        and library.model_destination is not None
-    ):
-        destination = library.model_destination(need, project)
-        if destination is not None:
-            entry["destination"] = destination
-        else:
-            entry["fetchable"] = False
-            entry["detail"] = "Select a writable model folder first"
     if need.size >= 0:
         entry["size"] = need.size
     if need.metadata:

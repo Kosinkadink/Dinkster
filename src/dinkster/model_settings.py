@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import cast
 
 from dinkster_assets import AssetError, MountDef, MountsError
+from dinkster_assets.kind import is_asset_kind
 from dinkster_assets.mounts import ModelFileSelection
 from dinkster_library import LibraryClient, LibraryError
 
@@ -29,6 +30,25 @@ MODEL_FOLDERS = {
     "model/upscaler": "upscale_models",
     "model/embedding": "embeddings",
     "model/clip-vision": "clip_vision",
+    "model/audio-encoder": "audio_encoders",
+    "model/background-removal": "background_removal",
+    "model/config": "configs",
+    "model/detection": "detection",
+    "model/diffusers": "diffusers",
+    "model/frame-interpolation": "frame_interpolation",
+    "model/geometry-estimation": "geometry_estimation",
+    "model/gligen": "gligen",
+    "model/latent-upscaler": "latent_upscale_models",
+    "model/optical-flow": "optical_flow",
+    "model/patch": "model_patches",
+    "model/style": "style_models",
+    "model/hypernetwork": "hypernetworks",
+    "model/photomaker": "photomaker",
+}
+
+MODEL_FOLDER_ALIASES = {
+    "clip": "model/text-encoder",
+    "unet": "model/diffusion",
 }
 
 FOLDER_MODES = frozenset({"always-on", "default-on", "opt-in"})
@@ -103,7 +123,7 @@ class ModelLocation:
     visibility: str = "default-on"
     kind: str = ""
 
-    def mounts(self, priority: int) -> tuple[MountDef, ...]:
+    def mounts(self, priority: int, *, include_absent: bool = False) -> tuple[MountDef, ...]:
         if self.kind:
             return (
                 MountDef(
@@ -114,7 +134,23 @@ class ModelLocation:
                     kind=self.kind,
                 ),
             )
-        return (
+        folders = dict(MODEL_FOLDERS)
+        # Unrecognized folders use the open kind vocabulary: custom_model -> model/custom-model.
+        present: set[str] | None = None
+        try:
+            children = sorted(self.path.iterdir())
+        except OSError:
+            # Failed root reads still declare grants so scanning exposes the failure.
+            children = []
+        else:
+            if self.mode == "read" and not include_absent:
+                present = {child.name for child in children}
+        known = {*folders.values(), *MODEL_FOLDER_ALIASES}
+        for child in children:
+            kind = f"model/{child.name.replace('_', '-')}"
+            if child.is_dir() and child.name not in known and is_asset_kind(kind):
+                folders.setdefault(kind, child.name)
+        mounts = (
             *(
                 MountDef(
                     f"{self.id}-{kind.split('/')[1]}",
@@ -123,16 +159,20 @@ class ModelLocation:
                     priority=priority,
                     kind=kind,
                 )
-                for kind, folder in MODEL_FOLDERS.items()
+                for kind, folder in folders.items()
             ),
-            MountDef(
-                f"{self.id}-clip",
-                self.path / "clip",
-                self.mode,
-                priority=priority + 1,
-                kind="model/text-encoder",
+            *(
+                MountDef(
+                    f"{self.id}-{folder}",
+                    self.path / folder,
+                    self.mode,
+                    priority=priority + 1,
+                    kind=kind,
+                )
+                for folder, kind in MODEL_FOLDER_ALIASES.items()
             ),
         )
+        return tuple(mount for mount in mounts if present is None or mount.path.name in present)
 
 
 @dataclass(frozen=True)
@@ -141,6 +181,7 @@ class ModelSettings:
     download_location: str | None
     library: LibraryClient | None = field(default=None, compare=False, repr=False)
     _shared_revision: int | None = field(default=None, compare=False, repr=False)
+    read_folders_while_running: bool = field(default=False, compare=False)
 
     @staticmethod
     def _shared(library: LibraryClient, **changes: object) -> dict[str, object]:
@@ -173,6 +214,7 @@ class ModelSettings:
                 result = cls(
                     (ModelLocation("models", Path.home() / "Dinkster" / "Models", "readwrite"),),
                     "models",
+                    read_folders_while_running=values.get("readFoldersWhileRunning", False) is True,
                 )
             else:
                 try:
@@ -208,6 +250,7 @@ class ModelSettings:
                             "version": 1,
                             "locations": projected,
                             "downloadLocation": values.get("downloadLocation"),
+                            "readFoldersWhileRunning": values.get("readFoldersWhileRunning", False),
                         }
                     )
                 except (TypeError, ValueError) as exc:
@@ -252,7 +295,7 @@ class ModelSettings:
     @classmethod
     def from_wire(cls, raw: object) -> ModelSettings:
         try:
-            if not isinstance(raw, dict) or set(raw) != {
+            if not isinstance(raw, dict) or set(raw) - {"readFoldersWhileRunning"} != {
                 "version",
                 "downloadLocation",
                 "locations",
@@ -269,6 +312,9 @@ class ModelSettings:
             download_location = data["downloadLocation"]
             if download_location is not None and not isinstance(download_location, str):
                 raise ValueError("expected a default download location id or null")
+            read_while_running = data.get("readFoldersWhileRunning", False)
+            if not isinstance(read_while_running, bool):
+                raise ValueError("readFoldersWhileRunning must be a boolean")
             locations: list[ModelLocation] = []
             for item in cast("list[object]", rows):
                 if not isinstance(item, dict) or set(item) - {
@@ -295,8 +341,9 @@ class ModelSettings:
                     raise ValueError(
                         "model folder visibility must be always-on, default-on or opt-in"
                     )
-                if kind and kind not in MODEL_FOLDERS:
-                    raise ValueError("model location kind must be a supported model kind")
+                kind = cast("str", kind)
+                if kind and (not kind.startswith("model/") or not is_asset_kind(kind)):
+                    raise ValueError("model location kind must be a valid model kind")
                 locations.append(
                     ModelLocation(
                         cast("str", location),
@@ -306,8 +353,10 @@ class ModelSettings:
                         cast("str", kind),
                     )
                 )
-            result = cls(tuple(locations), download_location)
-            mounts = result.mounts()
+            result = cls(
+                tuple(locations), download_location, read_folders_while_running=read_while_running
+            )
+            mounts = result.mounts(include_absent=True)
             if len({mount.id for mount in mounts}) != len(mounts):
                 raise ValueError("duplicate model location ids")
             if len({location.id for location in locations}) != len(locations):
@@ -325,6 +374,7 @@ class ModelSettings:
         return {
             "version": 1,
             "downloadLocation": self.download_location,
+            **({"readFoldersWhileRunning": True} if self.read_folders_while_running else {}),
             "locations": [
                 {
                     "id": location.id,
@@ -364,6 +414,7 @@ class ModelSettings:
                     "locations": locations,
                     "order": list(locations),
                     "downloadLocation": self.download_location,
+                    "readFoldersWhileRunning": self.read_folders_while_running,
                 },
                 remove=removed,
             )
@@ -464,12 +515,13 @@ class ModelSettings:
             finally:
                 Path(temporary).unlink(missing_ok=True)
 
-    def mounts(self) -> tuple[MountDef, ...]:
+    def mounts(self, *, include_absent: bool = False) -> tuple[MountDef, ...]:
         return tuple(
             mount
             for index, location in enumerate(self.locations)
             for mount in location.mounts(
-                0 if location.id == self.download_location else 2 * (index + 1)
+                0 if location.id == self.download_location else 2 * (index + 1),
+                include_absent=include_absent,
             )
         )
 

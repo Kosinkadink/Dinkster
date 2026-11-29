@@ -253,7 +253,7 @@ from dinkster_engine import (
     ProviderResolutionError,
     RunResult,
 )
-from dinkster_engine.automatic import resolve_automatic
+from dinkster_engine.automatic import resolve_run_values
 from dinkster_graph import (
     Graph,
     GraphNode,
@@ -299,8 +299,11 @@ from dinkster_schema import (
     SCHEMA_WIRE_VERSION,
     NodeSchema,
     ReplacementProblem,
+    TypeAcceptanceProvider,
+    TypeExpr,
     combo_choices_json_bytes,
     core_logger,
+    plan_type_equivalence,
     problem_to_wire,
     schema_signature,
     schema_to_wire,
@@ -308,6 +311,8 @@ from dinkster_schema import (
     validate_remote_choice_authority,
     validate_replacement_references,
 )
+from dinkster_schema.body import numeric_limit_diagnostics
+from dinkster_schema.model import schema_type_atoms
 from dinkster_schema.reporting import EncodedPreviewArtifact, ImageDocumentArtifact
 from dinkster_values import (
     ENGINE_EVENT_FRAME_LIMIT_BYTES,
@@ -373,6 +378,7 @@ from .preflight import (
     asset_preflight,
     bind_model_names,
     graph_asset_names,
+    graph_model_assets,
     graph_node_types,
     graph_provider_selections,
     parse_asset_consent,
@@ -653,12 +659,16 @@ def job_to_wire(
         wire["workflowName"] = job.workflow_name
     if job.automatic:
         wire["automaticValues"] = [record.to_wire() for record in job.automatic]
+    if job.corrected:
+        wire["correctedValues"] = [record.to_wire() for record in job.corrected]
     if job.error is not None:
         wire["error"] = job.error
     if job.result_offers:
         wire["resultOffers"] = {node: dict(offers) for node, offers in job.result_offers.items()}
     if job.artifact_offers:
         wire["artifactOffers"] = list(job.artifact_offers)
+    if job.artifacts_published:
+        wire["artifacts"] = [_artifact_wire(artifact) for artifact in job.artifacts]
     if job.result is not None:
         wire["outputs"] = {
             node_id: {out: value_descriptor(v, registry) for out, v in outs.items()}
@@ -948,6 +958,10 @@ class PackInfo:
     'local:<path>') - where the bytes came from, never identity."""
     publisher: str = ""
     """Canonical publisher id ('local' for unpublished installs)."""
+    type_storage: tuple[tuple[str, str], ...] = ()
+    """Borrowed type ids and the packs selected to store their values in this worker."""
+    type_storage_choices: tuple[str, ...] = ()
+    """Types with competing installed storage providers and no installed owner."""
     blueprints: tuple[PackBlueprintAsset, ...] = ()
     """Starter workflow documents the pack ships; descriptors ride the
     packs table inline, bodies ride the lazy per-pack endpoint. Never
@@ -974,6 +988,8 @@ class PackInfo:
     """Validated static frontend files, served lazily outside the packs table."""
     settings_schema: PackSettingsSchema | None = None
     """Declared user settings schema; values live in the host library."""
+    network_origins: tuple[str, ...] = ()
+    """Exact HTTPS origins requested by the installed pack, not host-added grants."""
     inference_unavailable: PackInferenceUnavailable | None = None
     """Set when this pack's ``[pack.extension]`` inference surface degraded
     because no native sampling worker is live. Its other surfaces are served
@@ -1000,6 +1016,10 @@ class PackInfo:
             wire["source"] = self.source
         if self.publisher:
             wire["publisher"] = self.publisher
+        if self.type_storage:
+            wire["typeStorage"] = dict(self.type_storage)
+        if self.type_storage_choices:
+            wire["typeStorageChoices"] = list(self.type_storage_choices)
         if self.icon is not None:
             # Descriptor only - bytes ride /api/packs/{packId}/icon, never
             # inline (the table would re-download on every schema refresh).
@@ -1030,6 +1050,8 @@ class PackInfo:
                 }
         if self.settings_schema is not None:
             wire["settings"] = True
+        if self.network_origins:
+            wire["networkOrigins"] = list(self.network_origins)
         if self.inference_unavailable is not None:
             # One inline record per degraded pack: it is a handful of strings,
             # so it needs no lazy endpoint, and it must ride the table the
@@ -1476,7 +1498,7 @@ class ServerState:
 
         Validates the delta against the same rules construction applies -
         node-type collisions refused, pack-table entries may repeat only
-        when identical (two compat workers both contributing "comfy"),
+        when their identity agrees (type storage may change as packs load),
         every attribution names a known type and a known table entry -
         then merges state, re-derives the cross-pack replacement
         diagnostics over the COMPLETE mapping, bumps the surface epoch,
@@ -1493,7 +1515,9 @@ class ServerState:
         merged_packs = dict(self.packs)
         for pack_id, info in packs.items():
             existing = merged_packs.get(pack_id)
-            if existing is not None and existing != info:
+            if existing is not None and replace(
+                existing, type_storage=(), type_storage_choices=()
+            ) != replace(info, type_storage=(), type_storage_choices=()):
                 raise ValueError(f"announce redeclares pack {pack_id!r} with different info")
             merged_packs[pack_id] = info
         for node_type, pack_id in node_packs.items():
@@ -1809,7 +1833,9 @@ class ServerState:
         }
         for pack_id, info in packs.items():
             existing = merged_packs.get(pack_id)
-            if existing is not None and existing != info:
+            if existing is not None and replace(
+                existing, type_storage=(), type_storage_choices=()
+            ) != replace(info, type_storage=(), type_storage_choices=()):
                 raise ValueError(f"replace redeclares pack {pack_id!r} with different info")
             merged_packs[pack_id] = info
         for node_type in node_packs:
@@ -2634,8 +2660,49 @@ def nodes_wire(state: ServerState, enabled: set[str] | None = None) -> dict[str,
             if enabled is None or pack_id in enabled
         },
         "nodes": nodes,
-        "typeOwners": state.engine.registry.type_owners(),
     }
+    authority = (
+        execution.known_types if execution.known_types is not None else state.engine.registry
+    )
+    atoms = set(state.engine.registry.type_owners()) | set(state.engine.registry.type_ids())
+    for schema in state.schemas.values():
+        atoms.update(schema_type_atoms(schema))
+    for info in state.packs.values():
+        atoms.update(type_id for type_id, _provider in info.type_storage)
+    if isinstance(authority, TypeAcceptanceProvider):
+        atoms.update(authority.type_ids())
+    # Storage providers never own borrowed types. Claims remain authoritative
+    # even before their codecs load; execution parts share a public pack name.
+    wire["typeOwners"] = {
+        atom: owner.partition("~")[0] if (owner := state.engine.registry.owner_of(atom)) else None
+        for atom in sorted(atoms)
+    }
+    if isinstance(authority, TypeAcceptanceProvider):
+        # Equivalence is pairwise at the runtime atom, not recursively lifted
+        # through lists or other wrappers. Exact structural acceptance still
+        # comes from each port's TypeExpr; asset plans use the provider facts.
+        type_ids = sorted(authority.type_ids())
+        accepted = {type_id: [type_id] for type_id in type_ids}
+        # Composed catalogs can have several incoming counterparts even though
+        # each source has only one. Validation follows the source's lookup.
+        for source in type_ids:
+            counterpart = authority.equivalent_type(source)
+            if (
+                counterpart is not None
+                and counterpart in accepted
+                and plan_type_equivalence(source, TypeExpr.concrete(counterpart), authority)
+                is not None
+            ):
+                accepted[counterpart].append(source)
+        cast("dict[str, object]", wire["dinkster"])["typeAcceptance"] = {
+            "atoms": {type_id: sorted(sources) for type_id, sources in accepted.items()},
+            "assetDecoders": sorted(authority.asset_decoder_targets()),
+            "batchMerges": sorted(
+                type_id
+                for type_id in authority.type_ids()
+                if authority.batch_merge_for(type_id) is not None
+            ),
+        }
     if state.services is not None:
         cast("dict[str, object]", wire["dinkster"])["services"] = state.services
     if state.development_description is not None:
@@ -2701,6 +2768,11 @@ async def handle_diagnostics(request: web.Request) -> web.Response:
         {
             "replacementProblems": [
                 problem_to_wire(problem) for problem in state.replacement_problems
+            ],
+            "numericLimitProblems": [
+                problem
+                for schema in state.schemas.values()
+                for problem in numeric_limit_diagnostics(schema)
             ],
             "compatSkips": [
                 {
@@ -3400,7 +3472,14 @@ async def handle_submit(request: web.Request) -> web.Response:
         raise _bad_request(parsed)
     consented, hinted_sources = parsed
 
-    async def preflight_assets(referenced: Mapping[str, str]) -> list[dict[str, object]]:
+    async def preflight_assets(
+        referenced: Mapping[str, str], graph: Graph
+    ) -> list[dict[str, object]]:
+        # Selectable model inputs and defaults are never downloaded during submission.
+        models = (
+            graph_model_assets(graph, execution.schemas) if execution.schemas is not None else {}
+        )
+        referenced = {**{digest: name for digest, (name, _kind) in models.items()}, **referenced}
         if not referenced:
             return []
         resolve_scope(principal, "assets:read", scope)
@@ -3421,6 +3500,7 @@ async def handle_submit(request: web.Request) -> web.Response:
             scope=scope,
             project=project,
             acquired_kinds=acquired_kinds,
+            model_kinds={digest: kind for digest, (_name, kind) in models.items()},
         )
         announce_asset_kinds(request.app, acquired_kinds)
         return plan
@@ -3529,15 +3609,18 @@ async def handle_submit(request: web.Request) -> web.Response:
             raise _bad_request(str(exc)) from exc
         graph = lowered.graph
         targets = list(lowered.targets)
-        graph, automatic = await resolve_automatic(
-            graph, targets, execution.schemas, call_lookup=request.app.get(LOOKUP_DISPATCH_KEY)
+        graph, automatic, corrected = await resolve_run_values(
+            graph,
+            targets,
+            execution.schemas,
+            call_lookup=request.app.get(LOOKUP_DISPATCH_KEY),
         )
         # Binding FILE_3D validates source bytes, so admission must precede it.
         try:
             referenced = graph_asset_names(graph, execution.schemas, allow_local=allow_local)
         except AssetError as error:
             raise _bad_request(str(error)) from error
-        early_plan = await preflight_assets(referenced)
+        early_plan = await preflight_assets(referenced, graph)
         if early_plan:
             return web.json_response({"error": "assets-missing", "assets": early_plan}, status=409)
         with use_asset_folders(asset_folders):
@@ -3687,7 +3770,7 @@ async def handle_submit(request: web.Request) -> web.Response:
                     if digest in remote_provider_digests and digest not in remote_missing:
                         continue
                     referenced.setdefault(digest, need.name)
-        local_plan = await preflight_assets(referenced)
+        local_plan = await preflight_assets(referenced, preflight_graph)
         if (
             execution.preflight_provider_assets is not None
             and remote_provider_plan
@@ -3731,6 +3814,7 @@ async def handle_submit(request: web.Request) -> web.Response:
                 single_job_multi_gpu=single_job_multi_gpu,
                 cache_enabled=cache_enabled,
                 automatic=automatic,
+                corrected=corrected,
             )
         except JobGraphAdmissionError as exc:
             return web.json_response(
@@ -4923,27 +5007,28 @@ def create_app(
         except AssetError:
             return False
 
-    async def complete_result(job: Job, result: RunResult) -> RunResult:
-        for node_id, outputs in result.outputs.items():
-            if node_id not in job.result_offers:
-                await publish_outputs(job.run_id, node_id, outputs)
+    async def publish_artifacts(job: Job) -> None:
         assert library is not None
         store = library.store
-        if result.artifacts:
-            record_outputs = library.record_saved_outputs
-            result = await run_media_publication(library, lambda: record_outputs(job, result))
+        # Retention may create files before a later catalog write fails; never retry it here.
+        job.artifacts_publication_started = True
+        if job.artifacts:
+            record_artifacts = library.record_saved_artifacts
+            artifacts = await run_media_publication(
+                library, lambda: record_artifacts(job, job.artifacts)
+            )
             announce_asset_kinds(
                 app,
                 {
                     kind
-                    for artifact in result.artifacts
+                    for artifact in artifacts
                     for kind in recorded_asset_kinds("asset/file", artifact.media_type)
                 },
             )
 
             def persist_artifacts() -> list[dict[str, object]]:
                 offers: list[dict[str, object]] = []
-                for index, artifact in enumerate(result.artifacts):
+                for index, artifact in enumerate(artifacts):
                     roots = [artifact.digest]
                     if artifact.preview is not None:
                         roots.append(artifact.preview.digest)
@@ -4962,7 +5047,16 @@ def create_app(
                 return offers
 
             job.artifact_offers = await run_owned_thread(persist_artifacts)
-        return result
+            job.artifacts = artifacts
+        job.artifacts_published = True
+
+    async def complete_result(job: Job, result: RunResult) -> RunResult:
+        for node_id, outputs in result.outputs.items():
+            if node_id not in job.result_offers:
+                await publish_outputs(job.run_id, node_id, outputs)
+        job.artifacts = result.artifacts
+        await publish_artifacts(job)
+        return replace(result, artifacts=job.artifacts)
 
     async def settle_job(job: Job, terminal_state: JobState) -> None:
         from dinkster_library import LibraryError
@@ -5012,10 +5106,12 @@ def create_app(
                     "principalId": job.principal_id,
                     "principalKind": job.principal_kind,
                 },
-                artifacts_complete=job.result is not None,
+                artifacts_complete=job.artifacts_published,
             )
 
         try:
+            if not job.artifacts_publication_started:
+                await publish_artifacts(job)
             if library.scratch_root is not None:
                 scratch = library.scratch_root
                 vault = library.vault
