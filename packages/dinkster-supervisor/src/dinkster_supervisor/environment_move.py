@@ -18,6 +18,7 @@ from dinkster_store import object_path
 from .environment_collection import recover_store_collection
 from .environment_constraints import requirement_hashes
 from .environment_generations import build_generation, link_file, pack_operation, verify_base_inputs
+from .environment_progress import preparation_progress
 from .environment_runtime import engine_assignments, require_idle, start_engine, stop_engine
 from .environment_state import (
     EnvironmentError,
@@ -108,15 +109,52 @@ class MovePlan:
         return volume(self.source) != volume(self.target)
 
 
+class MoveRefused(EnvironmentError):
+    def __init__(self, code: str, detail: str, *, needed_bytes: int | None = None) -> None:
+        super().__init__(detail)
+        self.code = code
+        self.needed_bytes = needed_bytes
+
+
+def _required_cache(source: Path, store: Path) -> dict[str, set[str]]:
+    required: dict[str, set[str]] = {"bases": set(), "engines": set(), "wheels": set()}
+    for tree in (source / "builds").iterdir():
+        record = Generation.read(tree / "build.json")
+        required["bases"].add(record.base[7:])
+        required["engines"].add(record.engine_release[7:])
+        required["wheels"].update(requirement_hashes((tree / "constraints.txt").read_text()))
+        if (tree / "packs").exists():
+            references = pack_operation(
+                "references",
+                generation=tree,
+                store=store,
+                variant=record.variant,
+                worker_protocol=record.worker_protocol,
+                own_environment_size=0,
+                in_process_packs=record.in_process_packs,
+            )
+            hashes = references.get("wheelHashes")
+            if not isinstance(hashes, list):
+                raise EnvironmentError("pack references require wheelHashes")
+            required["wheels"].update(
+                digest("sha256:" + str(sha))[7:] for sha in cast("list[object]", hashes)
+            )
+    return required
+
+
 def plan_move(source: Path, target: Path, data: Path | None) -> MovePlan:
     if not target.is_absolute() or target.is_symlink():
         raise EnvironmentError("move destination must be absolute and unlinked")
     target = target.resolve()
     source = source.resolve()
-    if target.exists() or target.is_relative_to(source) or source.is_relative_to(target):
+    if target.is_relative_to(source):
+        raise MoveRefused("inside-installation", "destination is inside the installation")
+    if target.exists():
+        raise MoveRefused("destination-exists", "destination already exists")
+    if source.is_relative_to(target):
         raise EnvironmentError("move requires a new destination outside the environment")
     if not target.parent.is_dir():
-        raise EnvironmentError("move destination parent must exist")
+        raise MoveRefused("parent-missing", "move destination parent must exist")
     current = read_current(source)
     if current is None:
         raise EnvironmentError("environment has no active snapshot")
@@ -140,6 +178,20 @@ def plan_move(source: Path, target: Path, data: Path | None) -> MovePlan:
         ):
             raise EnvironmentError("stop engines in inactive snapshots before move")
     require_idle(source)
+    needed = sum(p.stat().st_size for p in source.rglob("*") if p.is_file())
+    if destination_store != store:
+        for category, identities in _required_cache(source, store).items():
+            for identity in identities:
+                entry = object_path(store / category, "sha256:" + identity)
+                if (
+                    entry.exists()
+                    and not object_path(destination_store / category, "sha256:" + identity).exists()
+                ):
+                    needed += sum(p.stat().st_size for p in entry.rglob("*") if p.is_file())
+    if shutil.disk_usage(target.parent).free < needed:
+        raise MoveRefused(
+            "insufficient-space", "destination has insufficient space", needed_bytes=needed
+        )
     return MovePlan(source, target, store, destination_store, current, _files(source))
 
 
@@ -260,38 +312,26 @@ def _prepare(plan: MovePlan, path: Path, journal: Journal) -> None:
         return {path.name} if parent == source / "journal" else set()
 
     def copy_file(first: str, second: str) -> str:
+        nonlocal completed
+        preparation_progress("moving", completed, total)
         relative = Path(first).relative_to(source)
         if not plan.cross_volume and relative.parts[0] == "builds" and "python" in relative.parts:
-            return link_file(first, second)
-        return shutil.copy2(first, second)
+            result = link_file(first, second)
+        else:
+            result = shutil.copy2(first, second)
+        completed += 1
+        preparation_progress("moving", completed, total)
+        return result
 
+    completed = 0
+    total = len(plan.files)
     copy_tree(source, target, dirs_exist_ok=True, ignore=ignore, copy_function=copy_file)
     atomic_write(target / "store", str(plan.target_store) + "\n")
     if plan.cross_volume:
-        required: dict[str, set[str]] = {"bases": set(), "engines": set(), "wheels": set()}
-        for tree in (source / "builds").iterdir():
-            record = Generation.read(tree / "build.json")
-            required["bases"].add(record.base[7:])
-            required["engines"].add(record.engine_release[7:])
-            required["wheels"].update(requirement_hashes((tree / "constraints.txt").read_text()))
-            if (tree / "packs").exists():
-                references = pack_operation(
-                    "references",
-                    generation=tree,
-                    store=plan.source_store,
-                    variant=record.variant,
-                    worker_protocol=record.worker_protocol,
-                    own_environment_size=0,
-                    in_process_packs=record.in_process_packs,
-                )
-                hashes = references.get("wheelHashes")
-                if not isinstance(hashes, list):
-                    raise EnvironmentError("pack references require wheelHashes")
-                required["wheels"].update(
-                    digest("sha256:" + str(sha))[7:] for sha in cast("list[object]", hashes)
-                )
+        required = _required_cache(source, plan.source_store)
         for category, identities in required.items():
             for identity in sorted(identities):
+                preparation_progress("moving-software")
                 source_root = plan.source_store / category
                 entry = object_path(source_root, "sha256:" + identity)
                 if not entry.exists() and category in {"wheels", "engines"}:
@@ -326,6 +366,7 @@ def _prepare(plan: MovePlan, path: Path, journal: Journal) -> None:
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     durable_rename(staging, destination)
     for tree in sorted((source / "builds").iterdir()):
+        preparation_progress("checking-moved-snapshots")
         generation = Generation.read(tree / "build.json")
         destination = target / "builds" / tree.name
         if plan.cross_volume:
@@ -542,6 +583,7 @@ def execute_move(plan: MovePlan) -> None:
         path = source / "journal" / f"{time.time_ns()}.json"
         journal.write(path)
         try:
+            preparation_progress("stopping-engines")
             for binding in bindings:
                 stop_engine(source, cast("str", binding["name"]), generation=plan.current)
             journal = replace(
@@ -552,6 +594,7 @@ def execute_move(plan: MovePlan) -> None:
             )
             journal.write(path)
             _prepare(plan, path, journal)
+            preparation_progress("starting-moved-engines")
             register_project(target, plan.target_store)
             journal = replace(journal, stage="starting")
             journal.write(path)
@@ -567,6 +610,7 @@ def execute_move(plan: MovePlan) -> None:
                 != cast("dict[str, object]", journal.relocation)["sourceFiles"]
             ):
                 raise EnvironmentError("source changed while preparing move")
+            preparation_progress("committing-move", 1, 1)
             journal = replace(journal, stage="complete")
             journal.write(path)
         except Exception as exc:

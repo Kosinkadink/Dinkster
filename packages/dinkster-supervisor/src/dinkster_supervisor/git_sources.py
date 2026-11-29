@@ -144,8 +144,8 @@ def _fetch_url(url: str, mirror: str | None) -> str:
     return mirror.rstrip("/") + "/Kosinkadink/" + repository + ".git"
 
 
-def git_refs(value: str, *, mirror: str | None = None) -> dict[str, str]:
-    """List advertised refs through git, without checking out or executing source code."""
+def git_refs(value: str, *, mirror: str | None = None, symbolic: bool = False) -> dict[str, str]:
+    """List refs without executing code; symbolic=True preserves symbolic HEAD's target."""
     url, _ref, _subdirectory = parse_git_source(value)
     with TemporaryDirectory(prefix="dinkster-git-refs-") as directory, _isolated_config() as proxy:
         repository = pygit2.init_repository(directory, bare=True)
@@ -154,7 +154,7 @@ def git_refs(value: str, *, mirror: str | None = None) -> dict[str, str]:
             repository.config["http.followRedirects"] = "false"
             callbacks = pygit2.RemoteCallbacks(certificate_check=lambda _cert, valid, _host: valid)
             return {
-                row.name: str(row.oid)
+                row.name: row.symref_target if symbolic and row.symref_target else str(row.oid)
                 for row in remote.list_heads(callbacks=callbacks, proxy=proxy or True)
                 if row.name is not None
             }

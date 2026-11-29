@@ -66,7 +66,7 @@ from .environment_hardware import detect_graphics_cards, hardware_selection
 from .environment_history import activation_entries, attempts, history, import_generation
 from .environment_library import library_api_impact, library_list, library_plan, project_environment
 from .environment_listener import PublicListener, read_response_compression, read_runtime_offline
-from .environment_move import execute_move, moved_to, plan_move, recover_moves
+from .environment_move import MoveRefused, execute_move, moved_to, plan_move, recover_moves
 from .environment_nodes import read_node_exclusions
 from .environment_pack_install import apply_pack_install, inspect_pack_install, plan_pack_install
 from .environment_packs import read_pack_selection
@@ -682,7 +682,12 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
             local["inference"] = inference
             local["packageIndex"] = package_index
         if developing:
-            from .environment_development import development_selection, frontend_development_url
+            from .environment_development import (
+                development_selection,
+                frontend_development_url,
+                source_files,
+                source_identity,
+            )
 
             development = development_selection(
                 args.source,
@@ -700,6 +705,7 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
                 if not (frontend / "index.html").is_file():
                     raise EnvironmentError("development frontend bundle requires index.html")
                 development["frontendRoot"] = str(frontend)
+                development["frontendDigest"] = source_identity(source_files(frontend))
             if args.frontend_dev is not None:
                 development["frontendDev"] = frontend_development_url(
                     args.frontend_dev, allow_remote=args.allow_frontend_dev_remote
@@ -1068,7 +1074,7 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
         workflow_catalog_digest, workflow_target = digest, engine
 
     def revalidate() -> None:
-        if args.operation in {"setup", "update"}:
+        if args.operation in {"setup", "update", "develop"}:
             preparation_progress(f"checking-{args.operation}")
         if selection_approval is not None and update_selection_identity(root) != selection_approval:
             raise EnvironmentError("update selection changed; review a new plan")
@@ -1418,7 +1424,7 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
                     for path in (object_path(store / "bases", base_id) / "python").rglob("*")
                     if path.is_file()
                 )
-                if args.operation in {"setup", "update"}:
+                if args.operation in {"setup", "update", "develop"}:
                     preparation_progress("building-installation")
                 build_generation(
                     root=root,
@@ -1482,7 +1488,7 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
                     if any(cast("dict[str, object]", applied["plan"]).values()):
                         raise EnvironmentError("workflow execution left unsatisfied requirements")
                     workflow_applied = True
-                if args.operation in {"setup", "update"}:
+                if args.operation in {"setup", "update", "develop"}:
                     preparation_progress("starting-engine")
                 activate(root, journal, revalidate=revalidate)
             except Exception as exc:
@@ -2636,6 +2642,9 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
         help="explicitly allow a non-loopback frontend dev server",
     )
     develop.add_argument("--approve", help="require the source digest from a previous plan")
+    develop.add_argument(
+        "--progress", type=Path, help="observe progress; sibling .cancel requests cancellation"
+    )
     develop.add_argument("--python", type=Path, help="explicit host interpreter override")
     develop.set_defaults(from_scratch=True, engine_release=None, base_id=None)
     update = commands.add_parser("update", help="build and activate a channel's next snapshot")
@@ -2796,6 +2805,9 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
     )
     move.add_argument("destination", type=Path)
     move.add_argument("--data", type=Path)
+    move.add_argument(
+        "--progress", type=Path, help="observe progress; sibling .cancel requests cancellation"
+    )
     for command in (start, stop):
         command.add_argument("--engine", default="main")
     for command in (
@@ -2919,6 +2931,8 @@ def _run(args: argparse.Namespace) -> int:
                 "packs-plan",
                 "setup",
                 "update",
+                "develop",
+                "move",
                 "restore",
                 "restore-previous",
                 "rollback",
@@ -2983,6 +2997,15 @@ def _run(args: argparse.Namespace) -> int:
                 elif args.operation == "cleanup":
                     preparation_progress("planning-cleanup")
                     code = _cleanup(args, result)
+                elif args.operation == "move":
+                    preparation_progress("planning-move")
+                    code = _move(args, result)
+                elif args.operation == "develop":
+                    from .environment_development import acquired_development_sources
+
+                    preparation_progress("planning-develop")
+                    with acquired_development_sources(args) as selected:
+                        code = _install(selected, result)
                 else:
                     result.update(
                         plan_pack_install(
@@ -3014,11 +3037,6 @@ def _run(args: argparse.Namespace) -> int:
             code = 0
         elif args.operation == "doctor" and args.repair:
             code = _repair(args, result)
-        elif args.operation == "develop":
-            from .environment_development import acquired_development_sources
-
-            with acquired_development_sources(args) as selected:
-                code = _install(selected, result)
         elif args.operation == "fork":
             code = _restore(args, result, args.entry)
         elif args.operation == "import":
@@ -3064,6 +3082,8 @@ def _run(args: argparse.Namespace) -> int:
             status="cancelled" if isinstance(exc, PreparationCancelled) else "error",
             error=str(exc),
         )
+        if isinstance(exc, MoveRefused):
+            result["errorCode"] = exc.code
     if args.operation == "security" and args.security_action in {"fix-one", "fix-all"}:
         try:
             result["current"] = read_current(args.root)

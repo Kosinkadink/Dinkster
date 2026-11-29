@@ -63,6 +63,7 @@ unknown requests. Origins include execution parts, not operator grants.
 ``GET /supervisor/installations/history`` takes an absolute registered ``root``
 and returns ``root``, ``current`` and the recorded ``history``, including entries
 whose build trees were collected. Unreadable history answers 503, not an empty list.
+Each history entry's ``development`` flag identifies builds from selected sources.
 ``GET /supervisor/installations/facts`` returns the registered root's selected
 ``current`` generation, recorded ``build`` identity with its friendly ``label``,
 observed ``engines`` and ``host`` (``kind: local`` or configured ``kind: wsl``
@@ -156,7 +157,16 @@ from .home_frontend import (
     is_engine_path,
     proxy_dev,
 )
-from .home_setup import SETUP_KEY, SetupJobs, SetupRefused, handle_job, handle_plan, handle_start
+from .home_setup import (
+    SETUP_KEY,
+    SetupJobs,
+    SetupRefused,
+    handle_job,
+    handle_plan,
+    handle_sources_plan,
+    handle_start,
+)
+from .home_sources import destination_space, handle_git_refs
 from .supervisor import (
     CORS_KEY,
     HTTP_TASKS_KEY,
@@ -553,7 +563,36 @@ class Home:
             prepare=self._prepare_setup,
             installations=self._installations,
             updated=self._updated,
+            moving=self._moving,
+            moved=self._moved,
         )
+
+    async def _moving(self, root: Path) -> None:
+        async with self._changing:
+            if self.target is not None and self.target.root == root:
+                await self._cancel()
+                self._set(state="stopped", base_url="")
+
+    async def _moved(self, source: Path, destination: Path) -> None:
+        from .environment_runtime import engine_status
+
+        async with self._changing:
+            if self._default_root == source:
+                self._default_root = destination
+            self.opened = [
+                OpenTarget(destination, target.engine) if target.root == source else target
+                for target in self.opened
+            ]
+            if self.target is not None and self.target.root == source:
+                self.target = OpenTarget(destination, self.target.engine)
+                engines = await asyncio.to_thread(engine_status, destination)
+                if any(
+                    row["name"] == self.target.engine and row["state"] == "ready" for row in engines
+                ):
+                    await self._replace_locked(self.target)
+                else:
+                    await self._cancel()
+                    self._set(state="stopped", base_url="")
 
     async def _updated(self, root: Path) -> None:
         from .environment_runtime import engine_status
@@ -1249,6 +1288,12 @@ async def _handle_installation_facts(request: web.Request) -> web.Response:
 async def _handle_installation_space(request: web.Request) -> web.Response:
     from .environment_space import space_report
 
+    if "destination" in request.query:
+        if set(request.query) != {"destination"}:
+            return web.json_response({"error": "invalid-fields"}, status=400)
+        return web.json_response(
+            await asyncio.to_thread(destination_space, request.query["destination"])
+        )
     root, _ = await _installation_fields(request, {"root"})
 
     def observe() -> object:
@@ -1346,6 +1391,16 @@ async def _handle_installation_history(request: web.Request) -> web.Response:
         if not await asyncio.to_thread(root.is_dir):
             raise FileNotFoundError("the installation folder is missing")
         entries = await asyncio.to_thread(history, root)
+        entries = [
+            {
+                **entry,
+                "development": "development-sources.json"
+                in cast(
+                    "dict[str, object]", cast("dict[str, object]", entry["snapshot"])["metadata"]
+                ),
+            }
+            for entry in entries
+        ]
         current = await asyncio.to_thread(read_current, root)
     except (OSError, ValueError) as error:
         return web.json_response(
@@ -1690,6 +1745,11 @@ def create_home_app(
     app.router.add_get("/supervisor/installations", _handle_installations)
     app.router.add_get("/supervisor/installations/facts", _handle_installation_facts)
     app.router.add_get("/supervisor/installations/space", _handle_installation_space)
+    app.router.add_get("/supervisor/installations/git-refs", handle_git_refs)
+    app.router.add_post("/supervisor/installations/move/plan", handle_sources_plan)
+    app.router.add_post("/supervisor/installations/move", handle_start)
+    app.router.add_post("/supervisor/installations/development/plan", handle_sources_plan)
+    app.router.add_post("/supervisor/installations/development", handle_start)
     app.router.add_get("/supervisor/installations/usage", _handle_installation_usage)
     app.router.add_post("/supervisor/installations/folder", _handle_installation_folder)
     app.router.add_get("/supervisor/installations/history", _handle_installation_history)
