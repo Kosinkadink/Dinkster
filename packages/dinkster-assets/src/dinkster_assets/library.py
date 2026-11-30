@@ -236,17 +236,20 @@ class LocalAssetLibrary:
         snapshot must point its IndexedAssetResolver at."""
         return self._index_path
 
-    def folder_size(self, *, deadline: float) -> int | None:
+    def folder_size(self, *, deadline: float) -> tuple[int, dict[tuple[int, int], int]] | None:
         """Observe logical file bytes without reading contents. Run off-loop.
 
         Hidden/ignored files, partial downloads, the index and child symlinks
-        are excluded. Each regular pathname counts once, including hardlinks.
+        are excluded. Each file identity counts once. Multiply-linked files
+        also return their sizes so callers can combine overlapping observations.
         A failed or budget-limited traversal never reports a partial total.
         """
         try:
             root = self._root.resolve(strict=True)
             original = root.stat()
             visited = 0
+            seen: set[tuple[int, int]] = set()
+            hardlinks: dict[tuple[int, int], int] = {}
             descriptor_reads = os.scandir in os.supports_fd and os.open in os.supports_dir_fd
             flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 
@@ -298,6 +301,14 @@ class LocalAssetLibrary:
                                 return None
                             total += size
                         elif stat.S_ISREG(metadata.st_mode):
+                            identity = metadata.st_dev, metadata.st_ino
+                            if not metadata.st_ino:
+                                return None
+                            if identity in seen:
+                                continue
+                            seen.add(identity)
+                            if metadata.st_nlink > 1:
+                                hardlinks[identity] = metadata.st_size
                             total += metadata.st_size
                 if directory.resolve(strict=True) != directory or not os.path.samestat(
                     before, directory.stat(follow_symlinks=False)
@@ -314,7 +325,7 @@ class LocalAssetLibrary:
             current = self._root.stat()
             if (current.st_dev, current.st_ino) != (original.st_dev, original.st_ino):
                 return None
-            return total
+            return (total, hardlinks) if total is not None else None
         except (OSError, RuntimeError):
             return None
 
