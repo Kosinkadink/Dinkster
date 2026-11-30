@@ -66,7 +66,11 @@ from dinkster_protocol import (
     ReplicaId,
     WorkGroupDefinition,
 )
-from dinkster_protocol.pack_functions import PackFunctionAnswer, PackFunctionRequest
+from dinkster_protocol.pack_functions import (
+    PackFunctionAnswer,
+    PackFunctionRequest,
+    secret_arguments,
+)
 from dinkster_protocol.pack_surfaces import PackRoute
 from dinkster_schema import NodeSchema
 from dinkster_schema.body import LookupMark
@@ -424,7 +428,11 @@ class RemoteWorker:
     async def call_pack_function(
         self, request: PackFunctionRequest, on_progress: Callable[[float, str], None]
     ) -> PackFunctionAnswer:
-        approved = await self._secret_approval(request.resolve_secret)
+        approved = (
+            await self._secret_approval(request.resolve_secret)
+            if secret_arguments(self._session.schemas.get(request.node_type), request)
+            else None
+        )
         return await self._session.call_pack_function(
             replace(
                 request, resolve_secret=self._trusted_resolver(request.resolve_secret, approved)
