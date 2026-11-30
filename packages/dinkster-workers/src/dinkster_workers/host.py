@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import contextlib
 import importlib
 import importlib.util
@@ -1109,8 +1110,12 @@ async def serve_connection(
     process_resource_tasks: set[asyncio.Task[None]] | None = None,
     process_acknowledged_invocations: set[asyncio.Task[None]] | None = None,
     process_maintenance_operations: set[tuple[object, str]] | None = None,
+    machine_proof: Callable[[bytes], Awaitable[Mapping[str, str] | None]] | None = None,
 ) -> None:
     """Serve one boundary conversation on an already-established stream.
+
+    ``machine_proof`` answers the engine's nonce with this machine's account
+    proof (``assertion`` and ``signature``), or None while it has none.
 
     This is the whole worker-side protocol: hello, invocations, leases, the
     memory relay, and the ram-release gate. ``serve`` (the launched child)
@@ -1403,6 +1408,8 @@ async def serve_connection(
         # vault-less daemon still answers assetQuery honestly and refuses
         # stageAssets with a per-digest reason.
         hello["assetStaging"] = True
+    if machine_proof is not None:
+        hello["machineProof"] = True
     if declared_assets:
         # The pack's [[pack.assets]] declarations ride the handshake so the
         # engine - which never sees the daemon's manifest - can compute
@@ -2235,6 +2242,28 @@ async def serve_connection(
                 )
             except Exception as exc:
                 reply["error"] = f"{type(exc).__name__}: {exc}"
+        await send(reply)
+
+    async def run_machine_proof(header: dict[str, Any]) -> None:
+        assert machine_proof is not None
+        reply: dict[str, object] = {
+            "type": "machineProofResult",
+            "requestId": str(header.get("requestId", "")),
+        }
+        nonce = header.get("nonce")
+        proof = None
+        try:
+            raw = (
+                base64.urlsafe_b64decode(nonce + "=" * (-len(nonce) % 4))
+                if type(nonce) is str
+                else b""
+            )
+            if len(raw) == 32:
+                proof = await machine_proof(raw)
+        except Exception:  # noqa: BLE001 - an unavailable proof leaves the peer unproven
+            log.warning("machine proof unavailable", exc_info=True)
+        if proof is not None:
+            reply.update(assertion=proof["assertion"], signature=proof["signature"])
         await send(reply)
 
     async def run_stage_assets(header: dict[str, Any], abort: threading.Event) -> None:
@@ -3257,6 +3286,12 @@ async def serve_connection(
                 query_task = asyncio.create_task(run_asset_query(header))
                 shed_tasks.add(query_task)
                 query_task.add_done_callback(shed_tasks.discard)
+            elif kind == "machineProof":
+                if machine_proof is None:
+                    raise BoundaryError("machineProof received without an announced machine proof")
+                proof_task = asyncio.create_task(run_machine_proof(header))
+                shed_tasks.add(proof_task)
+                proof_task.add_done_callback(shed_tasks.discard)
             elif kind == "fetchChoices":
                 if not lazy_choices:
                     raise BoundaryError("fetchChoices received without announced lazy choices")

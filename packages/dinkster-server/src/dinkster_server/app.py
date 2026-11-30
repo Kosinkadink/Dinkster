@@ -282,6 +282,7 @@ from dinkster_protocol import (
     CachedResult,
     CompatGateDiagnostic,
     ExportSnapshot,
+    MachineIdentity,
     PackSettingsSchema,
     PreviewPolicy,
     SavedArtifact,
@@ -330,6 +331,7 @@ from dinkster_values.asset_folders import use_asset_folders
 from ._federated_asset_catalog import add_federated_asset_routes
 from .asset_stream import open_verified_sized, stream_verified
 from .auth import (
+    BROWSER_ORIGINS_KEY,
     Authenticator,
     Principal,
     PrincipalPermissionStore,
@@ -370,6 +372,7 @@ from .lookups import (
     lookups_changed,
     recorded_asset_kinds,
 )
+from .machines import MachineTrustStore, add_machine_routes
 from .pack_functions import PackFunctionDispatch, install_pack_functions
 from .pack_settings import PackSettingsStore
 from .pack_surfaces import FrontendModuleRead, PackRouteDispatch, install_pack_surfaces
@@ -385,7 +388,13 @@ from .preflight import (
 )
 from .queue import TERMINAL_STATES, Job, JobGraphAdmissionError, JobQueue, JobState
 from .redaction import PathRedactor
-from .secrets import SECRETS_KEY, SecretStore, SecretStoreError, add_secret_routes
+from .secrets import (
+    SECRETS_KEY,
+    SecretStore,
+    SecretStoreError,
+    SecretWorker,
+    add_secret_routes,
+)
 from .settings import SETTINGS_CATEGORIES, RuntimeSettings, add_settings_routes
 from .training_sessions import TrainingSessionStore, add_training_routes
 
@@ -1069,6 +1078,15 @@ class WorkerInfo:
     status: str
     node_types: tuple[str, ...]
     device_qualifiers: tuple[str, ...] = ()
+    machine_id: str | None = None
+    """Host-authenticated identity, not a worker-supplied display name."""
+    last_machine_id: str | None = None
+    """The identity its last authenticated connection presented, kept while it
+    is offline so that a mark on it can still be seen and cleared."""
+    approve: Callable[[], Awaitable[MachineIdentity | None]] | None = field(
+        default=None, compare=False, repr=False
+    )
+    """Ask the machine for a fresh account proof and the issuer whether it is active."""
 
     def to_wire(self) -> dict[str, object]:
         return {
@@ -1375,6 +1393,7 @@ class ServerState:
                     name="local",
                     status="connected",
                     node_types=tuple(sorted(self.schemas)),
+                    machine_id="local",
                 ),
             )
         workers = tuple(self._workers())
@@ -2302,6 +2321,7 @@ def install_browser_request_security(
             raise ValueError("allowed hosts must be hostnames or IP address literals")
         allowed_hosts.add(hostname)
     allowed_origins = frozenset(allow_origins)
+    app[BROWSER_ORIGINS_KEY] = allowed_origins - {"*"}
 
     @web.middleware
     async def validate_browser_boundary(
@@ -3703,8 +3723,7 @@ async def handle_submit(request: web.Request) -> web.Response:
             preflight_graph = execution_graph
         assert execution.schemas is not None
         try:
-            secret_problems = await asyncio.to_thread(
-                request.app[SECRETS_KEY].preflight,
+            secret_problems = await request.app[SECRETS_KEY].admission_preflight(
                 principal,
                 preflight_graph,
                 execution.schemas,
@@ -3833,14 +3852,9 @@ async def handle_submit(request: web.Request) -> web.Response:
             return web.json_response(
                 {"error": "assets-missing", "assets": missing_assets}, status=409
             )
-        secret_store = request.app[SECRETS_KEY]
-
-        def resolve_secret(name: str) -> str | None:
-            return secret_store.resolve_for_execution(principal, name)
-
         execution = replace(
             execution,
-            resolve_secret=resolve_secret,
+            resolve_secret=request.app[SECRETS_KEY].execution_resolver(principal),
             secret_deployment_allowed=principal.is_operator or principal.allows("secrets:use"),
         )
         try:
@@ -4929,8 +4943,9 @@ def create_app(
     settings: RuntimeSettings | None = None,
     pack_settings_root: Path | LibraryClient | None = None,
     secrets_root: Path | None = None,
+    machine_trust_path: Path | None = None,
     secret_execution_available: bool = True,
-    secret_worker_capability: Callable[[str, str | None], bool | None] | None = None,
+    secret_workers: Callable[[str, str | None], Sequence[SecretWorker]] | None = None,
     memory_headroom_changed: Callable[[int], None] | None = None,
     residency_memory_budgets: Callable[[], Mapping[str, Mapping[str, int]]] | None = None,
     applied_aimdo_policies: Callable[[], Mapping[str, str]] | None = None,
@@ -5451,14 +5466,17 @@ def create_app(
     app.router.add_post("/api/queue/resume", handle_queue_resume)
     app.router.add_post("/api/queue/clear", handle_queue_clear)
     app.router.add_get("/api/events", handle_events)
+    machine_trust = MachineTrustStore(machine_trust_path)
     add_secret_routes(
         app,
         SecretStore(
             secrets_root,
             execution_available=secret_execution_available,
-            worker_capability=secret_worker_capability,
+            workers=secret_workers,
+            machine_trust=machine_trust,
         ),
     )
+    add_machine_routes(app, machine_trust, state.workers)
     add_settings_routes(app, state.settings)
     app.router.add_get("/memory/status", handle_memory_status)
     app.router.add_post("/memory/reset-peak", handle_memory_reset_peak)

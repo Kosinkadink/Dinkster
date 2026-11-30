@@ -170,6 +170,7 @@ from .generation_api import GenerationModel, GenerationService, add_generation_r
 from .generation_packs import load_generation_packs
 from .guess_api import add_guess_routes
 from .installer import Installer
+from .machine_identity import IdentityMachineIssuer
 from .model_downloads import QUICKSTART_CHECKPOINT, ModelDownloads, shared_model_mounts
 from .model_downloads_api import add_model_download_routes
 from .mounts_api import MountService, add_mount_routes
@@ -1078,6 +1079,11 @@ def main(argv: list[str] | None = None) -> None:
         help="custom account identity service URL",
     )
     parser.add_argument(
+        "--account-machine-client-id",
+        default=os.environ.get("DINKSTER_ACCOUNT_MACHINE_CLIENT_ID"),
+        help="admin-registered native client that may trust this machine with account secrets",
+    )
+    parser.add_argument(
         "--remote-catalog-base",
         default=os.environ.get(_REMOTE_CATALOG_BASE_ENV),
         metavar="URL",
@@ -1659,6 +1665,7 @@ def _serve(
             identity_base=args.account_identity_base,
             catalog_base=args.remote_catalog_base,
             gateway_base=args.remote_gateway_base,
+            machine_client_id=args.account_machine_client_id,
         )
     except ValueError as exc:
         parser.error(str(exc))
@@ -1792,6 +1799,7 @@ def _serve(
         "DINKSTER_SERVICES",
         "DINKSTER_ACCOUNT_ROOT",
         "DINKSTER_ACCOUNT_IDENTITY_BASE",
+        "DINKSTER_ACCOUNT_MACHINE_CLIENT_ID",
         _REMOTE_CATALOG_BASE_ENV,
         _REMOTE_GATEWAY_BASE_ENV,
         _REMOTE_AUTH_TOKEN_FILE_ENV,
@@ -2554,6 +2562,9 @@ def _serve(
             remote_value_store=(
                 BudgetedDiskCAS(engine_root / "value-store") if engine_root is not None else None
             ),
+            machine_issuer=(
+                IdentityMachineIssuer(services.identity_base) if services.identity_base else None
+            ),
             on_schema_reload=request_schema_reload,
             cache_mode=cache_mode,
             cache_memory_entries=args.execution_cache_memory_entries,
@@ -2810,7 +2821,11 @@ def _serve(
                 compat_skips=composition.compat_skips,
                 settings=runtime_settings,
                 secret_execution_available=secret_base_available,
-                secret_worker_capability=composer.secret_worker_capability,
+                secret_workers=composer.secret_workers,
+                machine_trust_path=Path(
+                    os.environ.get("DINKSTER_HOME", Path.home() / ".dinkster")
+                ).expanduser()
+                / "machine-trust.sqlite3",
                 secrets_root=Path(
                     os.environ.get("DINKSTER_HOME", Path.home() / ".dinkster")
                 ).expanduser()

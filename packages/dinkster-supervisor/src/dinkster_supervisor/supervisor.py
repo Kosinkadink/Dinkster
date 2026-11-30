@@ -370,6 +370,18 @@ def progress_from_health(body: object) -> dict[str, object] | None:
     return wire
 
 
+def _loopback_origin(host: str, listeners: Sequence[socket.socket], port: int) -> str | None:
+    """This plain loopback listener's exact browser origin, or None for any other listener."""
+    try:
+        loopback = host == "localhost" or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return None
+    if not loopback:
+        return None
+    bound = listeners[0].getsockname()[1] if listeners else port
+    return f"http://{f'[{host}]' if ':' in host else host}:{bound}" if bound else None
+
+
 def _free_port(host: str) -> int:
     """Legacy admission for engines without bound-endpoint/1.
 
@@ -1046,6 +1058,10 @@ def main() -> None:
                         origins.append(f"{scheme}://{host}")
                 for origin in origins:
                     engine.command.extend(["--allow-origin", origin])
+            elif (origin := _loopback_origin(args.host, listeners, args.port)) is not None:
+                # The browser's origin is this listener's, which the engine
+                # behind this proxy never sees as its own Host.
+                engine.command.extend(["--allow-origin", origin])
             await runner.setup()
             if listeners:
                 for bound in listeners:

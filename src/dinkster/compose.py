@@ -200,6 +200,7 @@ from dinkster_server import (
     ChoiceOwnerGone,
     LazyChoiceFetcher,
     PackInfo,
+    SecretWorker,
     WorkerInfo,
 )
 from dinkster_values import (
@@ -271,6 +272,7 @@ from dinkster_workers.host import (
 from dinkster_workers.host import load_pack as load_host_pack
 from dinkster_workers.manifest import add_pack_root_to_import_path, validate_registration_claims
 from dinkster_workers.preview_artifacts import PreviewArtifactPublisher
+from dinkster_workers.remote import MachineIssuer
 from dinkster_workers.reservations import plan_reservations
 from dinkster_workers.resident_pool import default_pool
 from dinkster_workers.saved_artifacts import SavedArtifactAuthority
@@ -2269,6 +2271,7 @@ class ServingComposer:
         remote_asset_endpoint: str | None = None,
         remote_asset_token: str | None = None,
         remote_value_store: ValueStore | None = None,
+        machine_issuer: MachineIssuer | None = None,
         on_schema_reload: Callable[[str], None] | None = None,
         cache_mode: ExecutionCacheMode = "memory",
         cache_memory_entries: int = 1024,
@@ -2382,6 +2385,9 @@ class ServingComposer:
         # boundary values land here once, so re-runs and reconnects send
         # digest references instead of bytes. One store, every remote.
         self._remote_value_store = remote_value_store
+        # The identity issuer that judges remote machines' account proofs;
+        # without one no remote machine is trusted automatically.
+        self._machine_issuer = machine_issuer
         self._on_schema_reload = on_schema_reload
         if cache_mode not in ("memory", "layered"):
             raise ValueError(f"invalid execution cache mode {cache_mode!r}")
@@ -4488,6 +4494,7 @@ class ServingComposer:
                 name="local",
                 status="connected",
                 node_types=tuple(sorted(local_types)),
+                machine_id="local",
             )
         ]
         for spec in configured:
@@ -4508,6 +4515,9 @@ class ServingComposer:
                         else tuple(sorted(spec.nodes or ()))
                     ),
                     device_qualifiers=(f"@{spec.name}",),
+                    machine_id=record.worker.machine_id if record is not None else None,
+                    last_machine_id=record.worker.last_machine_id if record is not None else None,
+                    approve=record.worker.approve_machine if record is not None else None,
                 )
             )
         return tuple(result)
@@ -4821,19 +4831,24 @@ class ServingComposer:
             worker = record.worker
         return await worker.call_pack_function(request, on_progress)
 
-    def secret_worker_capability(
+    def secret_workers(
         self, node_type: str, preferred_worker: str | None = None
-    ) -> bool | None:
-        """Only refuse early when every eligible execution arm is known incapable."""
+    ) -> tuple[SecretWorker, ...]:
+        """Every execution arm that could run ``node_type``, with the machine it runs on."""
         arms = _provider_arms(self._topology.get(node_type, ()), preferred_worker, self._remotes)
-        capabilities = [
-            getattr(arm.execution_worker, "secret_execution_available", None) for arm in arms
-        ]
-        if any(capability is True for capability in capabilities):
-            return True
-        if capabilities and all(capability is False for capability in capabilities):
-            return False
-        return None
+        return tuple(
+            SecretWorker(
+                "local" if arm.remote is None else arm.remote,
+                "local"
+                if arm.remote is None
+                else getattr(arm.execution_worker, "machine_id", None),
+                getattr(arm.execution_worker, "secret_execution_available", None),
+                None
+                if arm.remote is None
+                else getattr(arm.execution_worker, "approve_machine", None),
+            )
+            for arm in arms
+        )
 
     def _lookup_worker(self, node_type: str) -> Any:
         owner = self._owners.get(node_type)
@@ -6250,6 +6265,7 @@ class ServingComposer:
             value_store=self._remote_value_store,
             tls_ca_file=spec.tls_ca_file,
             engine_instance_id=self._engine_instance_id,
+            machine_issuer=self._machine_issuer,
         )
         composition._isolated.append(worker)
         snapshot: ExtensionSnapshot | None = None
@@ -6735,6 +6751,7 @@ class ServingComposer:
             tls_ca_file=spec.tls_ca_file,
             engine_instance_id=self._engine_instance_id,
             resume_from=record.worker,
+            machine_issuer=self._machine_issuer,
         )
         snapshot: ExtensionSnapshot | None = None
         topology: Topology | None = None

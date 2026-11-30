@@ -389,6 +389,47 @@ def use_export_snapshot(snapshot: ExportSnapshot | None) -> Generator[None]:
 
 
 @dataclass(frozen=True)
+class MachineIdentity:
+    """A remote machine's account proof, verified against the identity issuer.
+
+    ``machine_id`` is the TLS identity the proof was made over and ``subject``
+    the account at ``issuer``. A value is approval only when the issuer has
+    just answered that ``assertion`` is active; it never outlives the
+    invocation that asked. ``enrollment_id`` is the issuer's enrollment the
+    assertion names, which the account can revoke there.
+    """
+
+    machine_id: str
+    issuer: str
+    subject: str
+    machine_class: str
+    assertion: str = field(repr=False)
+    enrollment_id: str | None = None
+
+
+@dataclass(frozen=True)
+class AccountSecretResolver:
+    """An account's credential resolver and the machine trust of each value's owner.
+
+    Calling it resolves for this engine. A connection to another machine reads
+    ``resolve_owned``, which returns the value with its owner ("account",
+    "deployment", or None when nothing is stored), and discloses it only when
+    ``machine_trusted`` accepts that owner, the machine's authenticated identity
+    and the account proof the issuer approved for this invocation if any. A
+    deployment value thus follows the deployment's trust, never the requester's.
+    A plain callable resolver is never disclosed to another machine.
+    """
+
+    resolve_owned: Callable[[str], tuple[str | None, str | None]] = field(repr=False)
+    machine_trusted: Callable[[str | None, str | None, MachineIdentity | None], bool] = field(
+        repr=False
+    )
+
+    def __call__(self, name: str) -> str | None:
+        return self.resolve_owned(name)[0]
+
+
+@dataclass(frozen=True)
 class Invocation:
     """One node execution request.
 
@@ -832,6 +873,8 @@ from .result_algebra import (  # noqa: E402 - NodeError is the algebra's leaf er
 )
 
 __all__ = [
+    "AccountSecretResolver",
+    "MachineIdentity",
     "AssetFolderContext",
     "ExportSnapshot",
     "current_export_snapshot",
