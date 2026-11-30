@@ -112,17 +112,6 @@ def test_download_through_kind_symlink_uses_destination_disk(
                         "consent": True,
                     },
                 )
-                if oversized:
-                    assert response.status == 409
-                    refusal = await response.json()
-                    assert refusal["error"] == "model-download-space"
-                    assert str(models / "diffusion_models") in refusal["message"]
-                    assert refusal["requiredBytes"] == size
-                    assert refusal["freeBytes"] == shutil.disk_usage(destination).free
-                    assert transferred == []
-                    assert not list(destination.glob(".dinkster-save-*"))
-                    assert not (destination / name).exists()
-                    return
                 assert response.status == 202
                 job = await response.json()
                 async with asyncio.timeout(10):
@@ -131,6 +120,18 @@ def test_download_through_kind_symlink_uses_destination_disk(
                         job = await (
                             await client.get(f"/api/models/downloads/{job['jobId']}")
                         ).json()
+                if oversized:
+                    assert job["status"] == "failed"
+                    assert job["received"] == 0
+                    assert job["error"] == (
+                        f"Not enough room in {models / 'diffusion_models'}: "
+                        f"download needs {size:,} bytes, "
+                        f"{shutil.disk_usage(destination).free:,} bytes free."
+                    )
+                    assert transferred == []
+                    assert not list(destination.glob(".dinkster-save-*"))
+                    assert not (destination / name).exists()
+                    return
                 assert job["status"] == "completed", job
                 assert (destination / name).read_bytes() == payload
                 assert (models / "diffusion_models" / name).samefile(destination / name)
@@ -1443,6 +1444,11 @@ def test_consented_model_job_streams_verifies_and_preserves_existing_bytes(
                 existing.parent.mkdir()
                 existing.write_bytes(payload)
                 (old.parent / "same-size-corrupt.safetensors").write_bytes(b"x" * len(payload))
+                if outcome in {"reuse", "reuse-outside"}:
+                    monkeypatch.setattr(
+                        "dinkster.model_downloads.filesystem_space",
+                        lambda _: {"status": "available", "filesystem": "full", "freeBytes": 0},
+                    )
                 if outcome == "digest-reuse-hidden":
                     ref = table.bind_name(existing.name, "model/diffusion")
                     assert ref is not None

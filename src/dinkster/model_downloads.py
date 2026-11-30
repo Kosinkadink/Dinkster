@@ -62,23 +62,6 @@ class ModelDownloadSpaceError(AssetError):
         super().__init__(
             f"Not enough room in {folder}: download needs {required:,} bytes, {free:,} bytes free."
         )
-        self.required = required
-        self.free = free
-
-    def to_wire(self) -> dict[str, object]:
-        return {
-            "error": "model-download-space",
-            "message": str(self),
-            "requiredBytes": self.required,
-            "freeBytes": self.free,
-        }
-
-
-def require_download_space(folder: Path, size: int) -> None:
-    space = filesystem_space(folder)
-    free = space.get("freeBytes")
-    if space["status"] == "available" and isinstance(free, int) and size > free:
-        raise ModelDownloadSpaceError(folder, size, free)
 
 
 class ModelDownloads:
@@ -307,7 +290,10 @@ class ModelDownloads:
         if ref is not None:
             return ref
         require_target()
-        require_download_space(target.path, selected.size)
+        space = filesystem_space(target.path)
+        free = space.get("freeBytes")
+        if space["status"] == "available" and isinstance(free, int) and selected.size > free:
+            raise ModelDownloadSpaceError(target.path, selected.size, free)
         with use_asset_folders(self.mounts.project_context(project)):
             ref = selected.download(
                 writer,
