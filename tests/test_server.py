@@ -3810,7 +3810,10 @@ def test_values_endpoint_av_renditions_share_discovery_and_response_mime(
                             },
                         ]
                     )
-                assert discovery["renditions"] == expected_renditions
+                if output_id == "audio":
+                    assert discovery["renditions"] == expected_renditions
+                else:
+                    assert expected_renditions[0] in discovery["renditions"]
 
                 response = await client.get(url + "&rendition=default")
                 assert response.status == 200
@@ -3825,6 +3828,16 @@ def test_values_endpoint_av_renditions_share_discovery_and_response_mime(
                     assert struct.unpack("<3h", body[44:]) == (-32768, 0, 32767)
                 else:
                     assert body == expected_body
+                    frame_info = next(
+                        item for item in discovery["renditions"] if item["kind"] == "frame"
+                    )
+                    response = await client.get(
+                        url + f"&rendition={frame_info['cacheKey']}&frame=1"
+                    )
+                    assert response.status == 200
+                    assert response.headers["X-Dinkster-Frame-Index"] == "1"
+                    assert float(response.headers["X-Dinkster-Frame-Time"]) > 0
+                    assert (await response.read()).startswith(b"\x89PNG\r\n\x1a\n")
 
             audio_url = values_url("av", output_id="audio")
             response = await client.get(

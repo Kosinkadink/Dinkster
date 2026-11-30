@@ -73,6 +73,63 @@ def _packets(data: bytes) -> list[bytes]:
     return packets
 
 
+def test_frame_rendition_selects_real_vfr_pictures_and_presentation_times() -> None:
+    from PIL import Image
+
+    encoded = io.BytesIO()
+    ticks = (0, 80, 310, 360, 920)
+    colors = ((230, 20, 40), (20, 210, 60), (30, 50, 240), (220, 190, 10), (160, 30, 180))
+    with av.open(encoded, "w", format="matroska") as opened:
+        output = cast(Any, opened)
+        stream = output.add_stream("ffv1", rate=25)
+        stream.width, stream.height, stream.pix_fmt = 1056, 32, "bgr0"
+        stream.time_base = stream.codec_context.time_base = Fraction(1, 1000)
+        stream.codec_context.thread_count = 1
+        for tick, color in zip(ticks, colors, strict=True):
+            frame = av.VideoFrame.from_ndarray(
+                np.full((32, 1056, 3), color, np.uint8), format="rgb24"
+            )
+            frame.pts, frame.time_base = tick, Fraction(1, 1000)
+            for packet in stream.encode(frame):
+                output.mux(packet)
+        for packet in stream.encode():
+            output.mux(packet)
+
+    registry = TypeRegistry()
+    register_video_value_type(registry, VIDEO_TYPE)
+    value = registry.wrap(VIDEO_TYPE, video_from_source(encoded.getvalue()))
+    spec = next(item for item in registry.renditions_of(VIDEO_TYPE) if item.kind == "frame")
+    # These fall on both sides of irregular frame boundaries; average FPS is not an oracle.
+    for selector, expected in (
+        ("0s", 0),
+        ("0.079s", 0),
+        ("0.08s", 1),
+        ("0.30s", 1),
+        ("0.31s", 2),
+        ("0.7s", 3),
+        ("4", 4),
+        ("5", 4),
+        ("5s", 4),
+    ):
+        rendition = registry.render(
+            value, "frame", spec.normalize_parameters({"frame": selector}, value.meta.entries)
+        )
+        assert rendition.frame_index == expected
+        assert rendition.frame_time == ticks[expected] / 1000
+        with Image.open(io.BytesIO(rendition.data)) as image:
+            assert image.size == (1024, 31)
+            assert image.getpixel((512, 15)) == colors[expected]
+
+    edited = registry.wrap(
+        VIDEO_TYPE,
+        edit_video(value.payload.load(), {"trim": {"start_time": 0.08, "duration": 0.5}}),
+    )
+    selected = registry.render(edited, "frame", {"frame": "1"})
+    assert (selected.frame_index, selected.frame_time) == (1, 0.23)
+    with Image.open(io.BytesIO(selected.data)) as image:
+        assert image.getpixel((512, 15)) == colors[2]
+
+
 def _x264_options(data: bytes) -> bytes:
     payload = b"".join(_packets(data))
     start = payload.index(b"x264 -")
