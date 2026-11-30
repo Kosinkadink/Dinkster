@@ -978,8 +978,9 @@ def test_home_source_field_refusals_and_destination_space(
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize("cancel_request", [False, True])
 def test_home_shutdown_reaps_pending_setup_plans(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel_request: bool
 ) -> None:
     launch = asyncio.create_subprocess_exec
     children: list[asyncio.subprocess.Process] = []
@@ -1015,10 +1016,14 @@ def test_home_shutdown_reaps_pending_setup_plans(
         home = Home()
         async with TestClient(TestServer(create_home_app(home, frontend=None))) as client:
             request = asyncio.ensure_future(
-                client.get("/supervisor/setup", params={"root": str(tmp_path / "new")})
+                home.setup.plan(tmp_path / "new", "nightly", None)
+                if cancel_request
+                else client.get("/supervisor/setup", params={"root": str(tmp_path / "new")})
             )
             try:
                 await ready.wait()
+                if cancel_request:
+                    request.cancel()
                 response = await client.post("/supervisor/shutdown")
                 assert response.status == 200
                 assert (await response.json())["status"] == "stopped"
