@@ -183,9 +183,11 @@ from dinkster_library.previews import (
     file_thumbnail,
     thumbnail_etag,
 )
+from filelock import FileLock
 from yarl import URL
 
-from .environment_state import dinkster_home, shared_library
+from .environment_listener import listener_origins
+from .environment_state import dinkster_home, shared_library, write_document
 from .home_context import configured_wsl, installation_context, resolve_installation_root
 from .home_folders import handle_create_folder, handle_folders, handle_places
 from .home_frontend import (
@@ -2295,7 +2297,26 @@ def main(argv: Sequence[str] | None = None) -> None:
             runners.append(runner)
         main_runner, installation_runner = runners
         record = dinkster_home() / "home.json"
+        upload_guard = FileLock(dinkster_home() / ".upload-proof.lock", timeout=0)
         connect = "127.0.0.1" if args.host in {"", "0.0.0.0", "::"} else args.host
+
+        async def record_listeners() -> None:
+            origins = tuple(
+                origin
+                for runner in runners
+                for address in runner.addresses
+                for origin in listener_origins((args.host,), address[1])
+            )
+            write_document(
+                record,
+                {
+                    "url": f"http://{connect}:{main_runner.addresses[0][1]}",
+                    "pid": os.getpid(),
+                    "uploadOrigins": list(origins),
+                    "uploadInstallation": str(home.target.root.resolve()) if home.target else None,
+                },
+            )
+
         try:
             await web.TCPSite(main_runner, args.host, args.port).start()
             log.info("serving on http://%s:%d", args.host, args.port)
@@ -2323,17 +2344,16 @@ def main(argv: Sequence[str] | None = None) -> None:
                     f"need their own frontend cannot open: {reasons}"
                 )
                 log.warning("%s", frontends.installation_warning)
-            record.parent.mkdir(parents=True, exist_ok=True)
-            record.write_text(
-                json.dumps({"url": f"http://{connect}:{args.port}", "pid": os.getpid()}),
-                encoding="utf-8",
-            )
+            home.on_change(record_listeners)
+            upload_guard.acquire()
+            await record_listeners()
             await stopped.wait()
         finally:
             # Unfindable first, so nothing finds a process that is going away.
             with contextlib.suppress(OSError, ValueError):
                 if json.loads(record.read_text(encoding="utf-8")).get("pid") == os.getpid():
                     record.unlink()
+            upload_guard.release()
             for runner in runners:
                 await runner.cleanup()
 

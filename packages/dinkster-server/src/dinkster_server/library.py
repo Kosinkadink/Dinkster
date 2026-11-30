@@ -2247,7 +2247,10 @@ async def handle_cleanup_clear(request: web.Request) -> web.Response:
 
 
 def add_library_routes(
-    app: web.Application, library: ServerLibrary, *, trusted_origins: Sequence[str] = ()
+    app: web.Application,
+    library: ServerLibrary,
+    *,
+    trusted_origins: Callable[[], Sequence[str]] = lambda: (),
 ) -> None:
     from .cleanup import (
         POLICY_KEY,

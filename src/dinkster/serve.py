@@ -1419,6 +1419,14 @@ def main(argv: list[str] | None = None) -> None:
         "(default: off; <library-root>/auth.toml is the conventional location)",
     )
     parser.add_argument(
+        "--trusted-upload-origin",
+        action="append",
+        default=[],
+        metavar="ORIGIN",
+        help="exact trusted frontend origin eligible for same-computer upload proof; "
+        "independent of API CORS grants (repeatable)",
+    )
+    parser.add_argument(
         "--identity-jwks-url",
         default=os.environ.get(_IDENTITY_JWKS_URL_ENV, ""),
         metavar="URL",
@@ -1519,6 +1527,17 @@ def main(argv: list[str] | None = None) -> None:
         "and Python thread stacks",
     )
     args = parser.parse_args(argv)
+    try:
+        inherited_upload_origins = json.loads(
+            os.environ.get("DINKSTER_TRUSTED_UPLOAD_ORIGINS", "[]")
+        )
+        if not isinstance(inherited_upload_origins, list) or not all(
+            isinstance(origin, str) for origin in inherited_upload_origins
+        ):
+            raise ValueError("expected an origin list")
+    except ValueError as error:
+        parser.error(f"invalid trusted upload origin configuration: {error}")
+    args.trusted_upload_origin.extend(inherited_upload_origins)
     from contextlib import ExitStack
 
     from dinkster_store.library_compatibility import LibraryCompatibilityError, check_library
@@ -2698,6 +2717,7 @@ def _serve(
             assert engine_identity is not None and engine_lifetime is not None
             return replace(
                 library,
+                upload_limits=upload_limits,
                 cleanup_policy=CleanupPolicy(library_helper),
                 engine_references=EngineReferences(
                     library_helper,
@@ -2794,6 +2814,13 @@ def _serve(
                 execution_arms=composition.execution_arms,
                 allow_hosts=[args.host, *args.allow_host],
                 allow_origins=args.allow_origin,
+                trusted_upload_origins=lambda: (
+                    *args.trusted_upload_origin,
+                    *listener_origins((args.host,), args.port),
+                    *home_upload_origins(
+                        args.generation.parent.parent if args.generation is not None else None
+                    ),
+                ),
                 response_compression=response_compression,
                 runtime_offline=runtime_offline,
                 authenticator=authenticator,
@@ -3407,18 +3434,15 @@ def _serve(
         print(f"dinkster server on http://{args.host}:{args.port} (diagnostic core{pack_note})")
         return app
 
-    listener = (
-        socket.create_server(
-            (args.host, args.port),
-            family=socket.AF_INET6 if ":" in args.host else socket.AF_INET,
-        )
-        if args.bound_endpoint is not None
-        else None
+    from dinkster_supervisor.environment_listener import home_upload_origins, listener_origins
+
+    listener = socket.create_server(
+        (args.host, args.port),
+        family=socket.AF_INET6 if ":" in args.host else socket.AF_INET,
     )
     try:
-        if listener is not None:
-            assert args.bound_endpoint is not None
-            args.port = listener.getsockname()[1]
+        args.port = listener.getsockname()[1]
+        if args.bound_endpoint is not None:
             pending = args.bound_endpoint.with_suffix(".tmp")
             pending.write_text(
                 json.dumps(
@@ -3434,8 +3458,6 @@ def _serve(
         # logging includes it verbatim in the request target.
         web.run_app(
             build_app(),
-            host=args.host if listener is None else None,
-            port=args.port if listener is None else None,
             sock=listener,
             print=None,
             access_log=None,
@@ -3446,8 +3468,7 @@ def _serve(
         if args.bound_endpoint is None or not args.bound_endpoint.with_suffix(".stop").exists():
             raise
     finally:
-        if listener is not None:
-            listener.close()
+        listener.close()
         if external_token_directory is not None:
             external_token_directory.cleanup()
 

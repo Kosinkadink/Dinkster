@@ -58,6 +58,7 @@ from dinkster_schema import (
     build_schemas,
 )
 from dinkster_server import ServerLibrary, create_app
+from dinkster_server.auth import Principal, StaticBearerAuthenticator
 from dinkster_server.library import LIBRARY_KEY
 from dinkster_values import TypeRegistry, register_core_types
 from dinkster_workers import InProcessWorker
@@ -173,16 +174,44 @@ async def make_client(tmp_path: Path, **library_overrides: object) -> TestClient
     return client
 
 
-@pytest.mark.parametrize("saved_cap", (None, 64))
+@pytest.mark.parametrize("saved_cap", (None, 64, 16 * 1024**2))
 def test_same_computer_upload_proof_preserves_remote_and_saved_caps(
     tmp_path: Path, saved_cap: int | None
 ) -> None:
     async def scenario() -> None:
-        client = await make_client(
-            tmp_path, upload_limits={} if saved_cap is None else {"generic": saved_cap}
+        library = ServerLibrary(
+            AssetVault(tmp_path / "vault"),
+            LibraryStore(tmp_path / "library.sqlite"),
+            upload_limits={} if saved_cap is None else {"generic": saved_cap},
         )
-        origin = str(client.make_url("")).rstrip("/")
-        session = {"X-Dinkster-Upload-Session": "a" * 64}
+        origin = "https://editor.example"
+        auth = StaticBearerAuthenticator(
+            {
+                "upload-owner": Principal(
+                    "owner", {"local": frozenset({"assets:write", "assets:read"})}
+                ),
+                "other-session": Principal(
+                    "owner",
+                    {"local": frozenset({"assets:write", "assets:read"})},
+                ),
+                "read-only": Principal("reader", {"local": frozenset({"assets:read"})}),
+            }
+        )
+        app = create_app(
+            make_engine,
+            SCHEMAS,
+            library=library,
+            trusted_upload_origins=lambda: (origin,),
+            allow_origins=("https://cors-only.example",),
+            authenticator=auth,
+        )
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        session = {
+            "X-Dinkster-Upload-Session": "a" * 64,
+            "X-Dinkster-Upload-Origin": origin,
+            "Authorization": "Bearer upload-owner",
+        }
         body = b"x" * (16 * 1024**2 + 1)
         try:
             # Loopback peer, Origin and forwarding claims are not proof.
@@ -201,6 +230,18 @@ def test_same_computer_upload_proof_preserves_remote_and_saved_caps(
             assert challenge_response.status == 200, await challenge_response.text()
             challenge = await challenge_response.json()
             async with ClientSession() as direct:
+                for origins in (
+                    [],
+                    [("Origin", "null")],
+                    [("Origin", "https://cors-only.example")],
+                    [("Origin", origin), ("Origin", origin)],
+                ):
+                    denied = await direct.post(
+                        f"http://127.0.0.1:{challenge['port']}/prove",
+                        headers=origins,
+                        json={"challenge": challenge["challenge"]},
+                    )
+                    assert denied.status == 403
                 response = await direct.post(
                     f"http://127.0.0.1:{challenge['port']}/prove",
                     headers={"Origin": origin},
@@ -226,16 +267,28 @@ def test_same_computer_upload_proof_preserves_remote_and_saved_caps(
             assert response.status == (201 if saved_cap is None else 413)
             if saved_cap is None:
                 digest = (await response.json())["digest"]
-                assert await (await client.get(f"/api/assets/{digest}")).read() == body
-            for headers in ({}, {**local, "X-Dinkster-Upload-Session": "b" * 64}):
+                assert (
+                    await (await client.get(f"/api/assets/{digest}", headers=session)).read()
+                    == body
+                )
+            for headers in (
+                session,
+                {**local, "X-Dinkster-Upload-Session": "b" * 64},
+                {**local, "Authorization": "Bearer other-session"},
+            ):
                 assert (await client.post("/api/assets", data=body, headers=headers)).status == 413
+            for credential, status in (("Bearer read-only", 403), ("Bearer invalid", 401)):
+                denied = await client.post(
+                    "/api/assets", data=body, headers={**local, "Authorization": credential}
+                )
+                assert denied.status == status
             evil = await client.post(
                 "/api/assets/local-upload-challenge",
                 headers=session,
                 json={"origin": "https://untrusted.example"},
             )
             assert evil.status == 400
-            assert (await client.post("/prove", json=redemption)).status == 404
+            assert (await client.post("/prove", headers=session, json=redemption)).status == 404
         finally:
             await client.close()
 

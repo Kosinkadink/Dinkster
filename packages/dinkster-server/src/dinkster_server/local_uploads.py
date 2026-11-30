@@ -2,20 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import secrets
 import time
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import cast
 from urllib.parse import urlsplit
 
 from aiohttp import web
+from yarl import URL
 
 from .auth import principal_for
 
 SESSION_HEADER = "X-Dinkster-Upload-Session"
 PROOF_HEADER = "X-Dinkster-Local-Upload"
+ORIGIN_HEADER = "X-Dinkster-Upload-Origin"
 _TTL = 60
 _LEASE_TTL = 300
 _MAX_PENDING = 256
@@ -24,8 +27,9 @@ _MAX_LEASES = 256
 
 async def _body(request: web.Request) -> dict[str, object]:
     try:
-        value: object = await request.clone(client_max_size=4096).json()
-    except ValueError as error:
+        async with asyncio.timeout(3):
+            value: object = await request.clone(client_max_size=4096).json()
+    except (ValueError, TimeoutError) as error:
         raise web.HTTPBadRequest() from error
     if not isinstance(value, dict):
         raise web.HTTPBadRequest()
@@ -41,9 +45,9 @@ class _Challenge:
 
 
 class LocalUploads:
-    def __init__(self, trusted_origins: Sequence[str]) -> None:
+    def __init__(self, trusted_origins: Callable[[], Sequence[str]]) -> None:
         self.port: int | None = None
-        self.trusted_origins = frozenset(origin for origin in trusted_origins if origin != "*")
+        self.trusted_origins = trusted_origins
         self.pending: dict[str, _Challenge] = {}
         self.leases: dict[str, tuple[tuple[str, ...], float]] = {}
 
@@ -53,6 +57,11 @@ class LocalUploads:
         self.leases = {key: value for key, value in self.leases.items() if value[1] > now}
 
     def _binding(self, request: web.Request) -> tuple[str, ...] | None:
+        if (
+            len(request.headers.getall(SESSION_HEADER, [])) != 1
+            or len(request.headers.getall(ORIGIN_HEADER, [])) != 1
+        ):
+            return None
         session = request.headers.get(SESSION_HEADER, "")
         if len(session) != 64 or any(c not in "0123456789abcdef" for c in session):
             return None
@@ -66,35 +75,32 @@ class LocalUploads:
             principal.browser_session_id or "",
             hashlib.sha256(credential.encode()).hexdigest(),
             session,
+            request.headers.get(ORIGIN_HEADER, ""),
         )
 
     def permits(self, request: web.Request) -> bool:
         self._prune()
         lease = self.leases.get(request.headers.get(PROOF_HEADER, ""))
-        return lease is not None and lease[0] == self._binding(request)
+        return (
+            lease is not None
+            and lease[0] == self._binding(request)
+            and lease[0][-1] in self.trusted_origins()
+        )
 
     async def challenge(self, request: web.Request) -> web.Response:
         self._prune()
         binding = self._binding(request)
         if self.port is None or binding is None:
             raise web.HTTPForbidden()
-        if len(self.pending) >= _MAX_PENDING:
-            raise web.HTTPTooManyRequests()
         body = await _body(request)
         origin = body.get("origin")
         if not isinstance(origin, str) or len(origin) > 2048:
             raise web.HTTPBadRequest()
-        parsed = urlsplit(origin)
-        transport = request.transport
-        address = transport.get_extra_info("sockname") if transport is not None else None
-        direct_origin = None
-        if address is not None:
-            host = request.url.host
-            if host is not None:
-                host = f"[{host}]" if ":" in host else host
-                direct_origin = f"{request.scheme}://{host}:{address[1]}"
-                if address[1] == (443 if request.secure else 80):
-                    direct_origin = f"{request.scheme}://{host}"
+        try:
+            parsed = urlsplit(origin)
+            canonical = str(URL(origin).origin())
+        except ValueError as error:
+            raise web.HTTPBadRequest() from error
         if (
             parsed.scheme not in {"http", "https"}
             or not parsed.netloc
@@ -102,10 +108,18 @@ class LocalUploads:
             or parsed.path
             or parsed.query
             or parsed.fragment
-            or request.headers.get("Origin", origin) != origin
-            or (origin not in self.trusted_origins and origin != direct_origin)
+            or origin != canonical
+            or origin not in self.trusted_origins()
+            or binding[-1] != origin
         ):
             raise web.HTTPBadRequest()
+        self._prune()
+        if (
+            len(self.pending) >= _MAX_PENDING
+            or sum(challenge.binding[:4] == binding[:4] for challenge in self.pending.values())
+            >= 16
+        ):
+            raise web.HTTPTooManyRequests()
         token = secrets.token_urlsafe(32)
         self.pending[token] = _Challenge(binding, origin, time.monotonic() + _TTL)
         return web.json_response(
@@ -116,13 +130,19 @@ class LocalUploads:
         self._prune()
         transport = request.transport
         peer = transport.get_extra_info("peername") if transport is not None else None
+        local = transport.get_extra_info("sockname") if transport is not None else None
         if (
             request.headers.getall("Host", []) != [f"127.0.0.1:{self.port}"]
             or not peer
             or peer[0] != "127.0.0.1"
+            or not local
+            or local[:2] != ("127.0.0.1", self.port)
         ):
             raise web.HTTPForbidden()
-        origin = request.headers.get("Origin", "")
+        origins = request.headers.getall("Origin", [])
+        origin = origins[0] if len(origins) == 1 else ""
+        if origin not in self.trusted_origins():
+            raise web.HTTPForbidden()
         cors = {
             "Access-Control-Allow-Origin": origin,
             "Access-Control-Allow-Methods": "POST",
@@ -132,10 +152,17 @@ class LocalUploads:
             "Vary": "Origin",
         }
         if request.method == "OPTIONS":
+            if request.headers.get("Access-Control-Request-Method") != "POST" or {
+                value.strip().lower()
+                for value in request.headers.get("Access-Control-Request-Headers", "").split(",")
+                if value.strip()
+            } - {"content-type"}:
+                raise web.HTTPForbidden()
             return web.Response(status=204, headers=cors)
         if request.content_type != "application/json":
             raise web.HTTPUnsupportedMediaType()
         body = await _body(request)
+        self._prune()
         token = body.get("challenge")
         challenge = self.pending.get(token) if isinstance(token, str) else None
         if challenge is None or challenge.origin != origin or challenge.proof is not None:
@@ -146,6 +173,7 @@ class LocalUploads:
     async def redeem(self, request: web.Request) -> web.Response:
         self._prune()
         body = await _body(request)
+        self._prune()
         token = body.get("challenge")
         proof = body.get("proof")
         challenge = self.pending.get(token) if isinstance(token, str) else None
@@ -156,12 +184,15 @@ class LocalUploads:
             or challenge.proof is None
             or not isinstance(proof, str)
             or not secrets.compare_digest(challenge.proof, proof)
-            or request.headers.get("Origin", challenge.origin) != challenge.origin
+            or challenge.origin not in self.trusted_origins()
         ):
             raise web.HTTPForbidden()
         if len(self.leases) >= _MAX_LEASES:
             raise web.HTTPTooManyRequests()
         del self.pending[token]
+        self.leases = {
+            token: lease for token, lease in self.leases.items() if lease[0] != challenge.binding
+        }
         capability = secrets.token_urlsafe(32)
         self.leases[capability] = (challenge.binding, time.monotonic() + _LEASE_TTL)
         return web.json_response(
@@ -170,7 +201,19 @@ class LocalUploads:
         )
 
     async def listener(self, _app: web.Application) -> AsyncIterator[None]:
-        private = web.Application(client_max_size=4096)
+        slots = asyncio.Semaphore(16)
+
+        @web.middleware
+        async def bounded(
+            request: web.Request,
+            handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
+        ) -> web.StreamResponse:
+            if slots.locked():
+                raise web.HTTPTooManyRequests()
+            async with slots:
+                return await handler(request)
+
+        private = web.Application(client_max_size=4096, middlewares=[bounded])
         private.router.add_post("/prove", self.prove)
         private.router.add_options("/prove", self.prove)
         runner = web.AppRunner(private, access_log=None)
@@ -190,7 +233,9 @@ class LocalUploads:
 LOCAL_UPLOADS_KEY: web.AppKey[LocalUploads] = web.AppKey("local_uploads")
 
 
-def install_local_uploads(app: web.Application, trusted_origins: Sequence[str]) -> None:
+def install_local_uploads(
+    app: web.Application, trusted_origins: Callable[[], Sequence[str]]
+) -> None:
     uploads = LocalUploads(trusted_origins)
     app[LOCAL_UPLOADS_KEY] = uploads
     app.cleanup_ctx.append(uploads.listener)
