@@ -214,6 +214,7 @@ def test_remote_graph_matches_local_fingerprints_and_never_shm(
             registry = core_registry()
             worker = remote_worker(host, port, registry, on_diagnostic=diagnostics.append)
             await worker.start()
+            assert worker.machine_id is None
             try:
                 engine = make_engine(registry, worker)
                 small = await engine.run(image_graph(), ["s", "b"])
@@ -663,13 +664,19 @@ def test_tls_round_trip_executes(tmp_path: Path) -> None:
         try:
             registry = core_registry()
             worker = remote_worker(host, port, registry, tls_ca_file=TLS_CERT)
+            assert worker.machine_id is None
             await worker.start()
             try:
+                # Fingerprint independently recorded with openssl x509 -sha256.
+                assert worker.machine_id == (
+                    "tls-sha256:1c87c4e3861e3eb02f4717cd71810fdc00836a8b31377c2f44e5e1aefafb94c3"
+                )
                 engine = make_engine(registry, worker)
                 result = await engine.run(image_graph(), ["s", "b"])
                 assert result.outputs["s"], "TLS round trip must produce outputs"
             finally:
                 await worker.close()
+            assert worker.machine_id is None
         finally:
             await stop_service(proc)
 

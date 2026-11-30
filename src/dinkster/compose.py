@@ -4488,6 +4488,7 @@ class ServingComposer:
                 name="local",
                 status="connected",
                 node_types=tuple(sorted(local_types)),
+                machine_id="local",
             )
         ]
         for spec in configured:
@@ -4508,6 +4509,7 @@ class ServingComposer:
                         else tuple(sorted(spec.nodes or ()))
                     ),
                     device_qualifiers=(f"@{spec.name}",),
+                    machine_id=record.worker.machine_id if record is not None else None,
                 )
             )
         return tuple(result)

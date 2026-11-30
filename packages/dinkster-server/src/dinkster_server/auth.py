@@ -1012,6 +1012,8 @@ def required_capability(method: str, path: str) -> str | object | None:
         return _AUTHENTICATED
     if path == "/api/secrets" or path.startswith("/api/secrets/"):
         return _AUTHENTICATED
+    if path == "/api/machines" or path.startswith("/api/machines/"):
+        return _AUTHENTICATED
     if path == "/api/jobs":
         return "jobs:submit" if method == "POST" else "jobs:read"
     if path.startswith("/api/jobs/"):

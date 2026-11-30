@@ -37,6 +37,7 @@ network or an authenticated tunnel (see service.py's docstring).
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import math
 import os
 import secrets
@@ -169,6 +170,12 @@ class RemoteWorker:
         else:
             self._codec, self._session = self._session_factory()
         self._started = False
+        self._machine_id: str | None = None
+
+    @property
+    def machine_id(self) -> str | None:
+        """The live TLS peer's certificate fingerprint; plaintext has no proof."""
+        return self._machine_id if self.alive else None
 
     @property
     def session_identity(self) -> object:
@@ -377,6 +384,11 @@ class RemoteWorker:
                 f"remote worker '{self._name}' could not connect to "
                 f"{self._host}:{self._port}: {exc}{hint}"
             ) from exc
+        tls_peer: ssl.SSLObject | None = writer.get_extra_info("ssl_object")
+        certificate = tls_peer.getpeercert(binary_form=True) if tls_peer is not None else None
+        self._machine_id = (
+            "tls-sha256:" + hashlib.sha256(certificate).hexdigest() if certificate else None
+        )
         try:
             try:
                 writer.write(self._token)

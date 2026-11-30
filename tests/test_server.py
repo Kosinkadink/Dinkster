@@ -65,6 +65,7 @@ from dinkster_server import (
     PackFrontendAsset,
     PackInfo,
     Principal,
+    WorkerInfo,
     create_app,
     principal_for,
     resolve_scope,
@@ -305,6 +306,96 @@ class MappingAuthenticator:
 
     async def authenticate(self, token: str) -> Principal | None:
         return self.principals.get(token)
+
+
+def test_machine_trust_is_account_owned_persistent_and_bound_to_peer_identity(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        peers = [
+            WorkerInfo("local", "connected", (), machine_id="local"),
+            WorkerInfo("render", "connected", (), machine_id="tls-sha256:original"),
+            WorkerInfo("unverified", "connected", ()),
+        ]
+        auth = MappingAuthenticator(
+            {
+                "alice": Principal("alice", {}),
+                "bob": Principal("bob", {}),
+                "agent": Principal("agent", {}, kind="agent"),
+                "delegated": Principal("alice", {}, delegation_id="delegation"),
+            }
+        )
+
+        def app() -> web.Application:
+            return create_app(
+                make_engine,
+                SCHEMAS,
+                authenticator=auth,
+                workers=lambda: tuple(peers),
+                machine_trust_path=tmp_path / "machine-trust.sqlite3",
+            )
+
+        async def list_trust(client: TestClient, token: str) -> list[bool]:
+            response = await client.get(
+                "/api/machines", headers={"Authorization": "Bearer " + token}
+            )
+            assert response.status == 200
+            assert response.headers["Cache-Control"] == "no-store"
+            return [item["trusted"] for item in (await response.json())["machines"]]
+
+        async with TestClient(TestServer(app())) as client:
+            assert (await client.get("/api/machines")).status == 401
+            assert await list_trust(client, "alice") == [True, False, False]
+            for token in ("agent", "delegated"):
+                response = await client.put(
+                    "/api/machines/render/trust",
+                    json={"machineId": "tls-sha256:original", "trusted": True},
+                    headers={"Authorization": "Bearer " + token},
+                )
+                assert response.status == 403
+            response = await client.put(
+                "/api/machines/render/trust",
+                json={"machineId": "tls-sha256:original", "trusted": True},
+                headers={"Authorization": "Bearer alice"},
+            )
+            assert response.status == 200
+            assert (await response.json())["trusted"] is True
+            assert await list_trust(client, "alice") == [True, True, False]
+            assert await list_trust(client, "bob") == [True, False, False]
+            for name, machine_id in (("local", "local"), ("unverified", "claimed")):
+                response = await client.put(
+                    f"/api/machines/{name}/trust",
+                    json={"machineId": machine_id, "trusted": True},
+                    headers={"Authorization": "Bearer alice"},
+                )
+                assert response.status == 409
+
+        async with TestClient(TestServer(app())) as client:
+            assert await list_trust(client, "alice") == [True, True, False]
+            peers[1] = replace(peers[1], name="renamed")
+            assert await list_trust(client, "alice") == [True, True, False]
+            peers[1] = replace(peers[1], machine_id="tls-sha256:replacement")
+            assert await list_trust(client, "alice") == [True, False, False]
+            response = await client.put(
+                "/api/machines/renamed/trust",
+                json={"machineId": "tls-sha256:original", "trusted": True},
+                headers={"Authorization": "Bearer alice"},
+            )
+            assert response.status == 409
+            peers[1] = replace(peers[1], machine_id="tls-sha256:original")
+            response = await client.put(
+                "/api/machines/renamed/trust",
+                json={"machineId": "tls-sha256:original", "trusted": False},
+                headers={"Authorization": "Bearer alice"},
+            )
+            assert response.status == 200
+            assert (await response.json())["trusted"] is False
+            assert await list_trust(client, "alice") == [True, False, False]
+
+        async with TestClient(TestServer(app())) as client:
+            assert await list_trust(client, "alice") == [True, False, False]
+
+    run_scenario(scenario())
 
 
 def test_numeric_limit_diagnostics_name_cycles_without_rejecting_the_catalog() -> None:

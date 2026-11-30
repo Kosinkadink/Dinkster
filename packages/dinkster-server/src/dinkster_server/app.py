@@ -370,6 +370,7 @@ from .lookups import (
     lookups_changed,
     recorded_asset_kinds,
 )
+from .machines import MachineTrustStore, add_machine_routes
 from .pack_functions import PackFunctionDispatch, install_pack_functions
 from .pack_settings import PackSettingsStore
 from .pack_surfaces import FrontendModuleRead, PackRouteDispatch, install_pack_surfaces
@@ -1069,6 +1070,8 @@ class WorkerInfo:
     status: str
     node_types: tuple[str, ...]
     device_qualifiers: tuple[str, ...] = ()
+    machine_id: str | None = None
+    """Host-authenticated identity, not a worker-supplied display name."""
 
     def to_wire(self) -> dict[str, object]:
         return {
@@ -1375,6 +1378,7 @@ class ServerState:
                     name="local",
                     status="connected",
                     node_types=tuple(sorted(self.schemas)),
+                    machine_id="local",
                 ),
             )
         workers = tuple(self._workers())
@@ -4929,6 +4933,7 @@ def create_app(
     settings: RuntimeSettings | None = None,
     pack_settings_root: Path | LibraryClient | None = None,
     secrets_root: Path | None = None,
+    machine_trust_path: Path | None = None,
     secret_execution_available: bool = True,
     secret_worker_capability: Callable[[str, str | None], bool | None] | None = None,
     memory_headroom_changed: Callable[[int], None] | None = None,
@@ -5459,6 +5464,7 @@ def create_app(
             worker_capability=secret_worker_capability,
         ),
     )
+    add_machine_routes(app, MachineTrustStore(machine_trust_path), state.workers)
     add_settings_routes(app, state.settings)
     app.router.add_get("/memory/status", handle_memory_status)
     app.router.add_post("/memory/reset-peak", handle_memory_reset_peak)

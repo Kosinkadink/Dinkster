@@ -2793,6 +2793,10 @@ def _serve(
                 settings=runtime_settings,
                 secret_execution_available=secret_base_available,
                 secret_worker_capability=composer.secret_worker_capability,
+                machine_trust_path=Path(
+                    os.environ.get("DINKSTER_HOME", Path.home() / ".dinkster")
+                ).expanduser()
+                / "machine-trust.sqlite3",
                 secrets_root=Path(
                     os.environ.get("DINKSTER_HOME", Path.home() / ".dinkster")
                 ).expanduser()
