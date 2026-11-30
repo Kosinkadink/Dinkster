@@ -99,17 +99,20 @@ def store_installations(store: Path) -> dict[str, list[str]]:
     if document.get("format") != "dinkster.installations/1" or not isinstance(entries, dict):
         raise EnvironmentError("invalid store installations")
     members: set[str] = set()
-    for pointer, roots in entries.items():
+    for pointer, roots in cast("dict[str, object]", entries).items():
         if (
-            not isinstance(pointer, str)
-            or not Path(pointer).is_absolute()
+            not Path(pointer).is_absolute()
             or not isinstance(roots, list)
-            or any(not isinstance(root, str) or not Path(root).is_absolute() for root in roots)
+            or any(
+                not isinstance(root, str) or not Path(root).is_absolute()
+                for root in cast("list[object]", roots)
+            )
         ):
             raise EnvironmentError("installation pointers and environments must be absolute")
-        if members.intersection(roots):
+        names = cast("list[str]", roots)
+        if members.intersection(names):
             raise EnvironmentError("environment belongs to more than one installation")
-        members.update(roots)
+        members.update(names)
     return cast("dict[str, list[str]]", entries)
 
 
