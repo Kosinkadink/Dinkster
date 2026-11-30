@@ -2672,6 +2672,150 @@ def test_read_only_model_root_exposes_present_kinds_and_keeps_real_failures(
     run_scenario(scenario())
 
 
+def test_model_child_discovery_is_authorized_bounded_and_revision_checked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import itertools
+    from threading import Event
+    from types import SimpleNamespace
+
+    from aiohttp.test_utils import TestClient, TestServer
+    from dinkster_assets import MountTable
+    from dinkster_server import create_app
+    from dinkster_server.auth import Principal, StaticBearerAuthenticator
+
+    from dinkster.model_settings import ModelLocation
+    from dinkster.mounts_api import MountService, add_mount_routes
+    from tests.async_scenarios import run_scenario
+    from tests.test_mounts import SCHEMAS, make_engine
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("DINKSTER_HOME", str(home))
+    root = tmp_path / "models"
+    root.mkdir()
+    for name in ("checkpoints", "clip", "upscale_models", "not_a_known_kind"):
+        (root / name).mkdir()
+    (root / "not_a_known_kind" / "nested").mkdir()
+    (root / "plain.bin").write_bytes(b"not a directory")
+    outside = tmp_path / "private"
+    outside.mkdir()
+    (outside / "secret-name").mkdir()
+    symlink_or_skip(root / "linked", outside, target_is_directory=True)
+    saved = home / "model-settings.json"
+    settings = {
+        "version": 1,
+        "downloadLocation": None,
+        "locations": [
+            {"id": "studio", "path": str(root), "mode": "read", "visibility": "opt-in"},
+        ],
+    }
+    saved.write_text(json.dumps(settings))
+    service = MountService(MountTable(), tmp_path / "mounts.toml", shared_models=True)
+    grants = frozenset({"assets:read", "settings:read", "settings:write"})
+    auth = StaticBearerAuthenticator(
+        {
+            "operator": Principal("owner", {"local": grants}),
+            "viewer": Principal("viewer", {"local": frozenset({"assets:read", "settings:read"})}),
+        }
+    )
+
+    async def scenario() -> None:
+        app = create_app(make_engine, SCHEMAS, authenticator=auth)
+        add_mount_routes(app, service)
+        client = TestClient(TestServer(app), headers={"Authorization": "Bearer operator"})
+        await client.start_server()
+        release = Event()
+        try:
+            response = await client.get("/api/models/settings")
+            assert response.status == 200, await response.text()
+            state = await response.json()
+            path = f"/api/models/locations/studio/children?revision={state['revision']}"
+            response = await client.get(path)
+            assert response.status == 200
+            assert response.headers["Cache-Control"] == "no-store"
+            observed = await response.json()
+            assert observed["children"]["status"] == "available"
+            entries = {row["name"]: row for row in observed["children"]["entries"]}
+            for name, kinds, status in (
+                ("checkpoints", ["model/checkpoint"], "available"),
+                ("clip", ["model/text-encoder"], "available"),
+                ("linked", [], "symlink"),
+                ("not_a_known_kind", [], "available"),
+                ("upscale_models", ["model/upscale", "model/upscaler"], "available"),
+            ):
+                assert entries[name] == {"name": name, "kinds": kinds, "state": status}
+            assert "plain.bin" not in entries and "nested" not in entries
+            assert "secret-name" not in json.dumps(observed)
+            assert saved.read_text() == json.dumps(settings)
+            denied = await client.get(path, headers={"Authorization": "Bearer viewer"})
+            assert denied.status == 403
+            assert (await denied.json())["error"] == "operator-required"
+            assert str(root) not in await denied.text()
+            for suffix in ("&path=/private", "&project=one&project=two", "&revision=other"):
+                assert (await client.get(path + suffix)).status == 400
+            assert (await client.get("/api/models/locations/studio/children")).status == 400
+            assert (await client.get(path.replace("studio", "missing"))).status == 404
+            assert (await client.get(path.replace(state["revision"], "stale"))).status == 409
+
+            scandir = os.scandir
+
+            def deny(path: int | str | os.PathLike[str]):
+                if path == root:
+                    raise PermissionError("denied")
+                return scandir(path)
+
+            with monkeypatch.context() as patch:
+                patch.setattr("dinkster.model_settings.os.scandir", deny)
+                data = await (await client.get(path)).json()
+                assert data["children"] == {"status": "unavailable", "reason": "permission-denied"}
+            clock = itertools.count(step=0.6)
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    "dinkster.model_settings.time", SimpleNamespace(monotonic=lambda: next(clock))
+                )
+                data = await (await client.get(path)).json()
+                assert data["children"]["status"] == "truncated"
+                assert len(data["children"]["entries"]) < 5
+
+            started = Event()
+            original = ModelLocation.children
+
+            def blocked(location: ModelLocation) -> dict[str, object]:
+                started.set()
+                if not release.wait(10):
+                    raise RuntimeError("discovery barrier not released")
+                return original(location)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(ModelLocation, "children", blocked)
+                pending = asyncio.create_task(client.get(path))
+                assert await asyncio.to_thread(started.wait, 10)
+                try:
+                    assert (await client.get("/api/health")).status == 200
+                    saved.write_text(json.dumps({**settings, "locations": []}))
+                    assert (await client.get("/api/models/settings")).status == 200
+                finally:
+                    release.set()
+                assert (await pending).status == 409
+            saved.write_text(json.dumps(settings))
+            assert (await client.get("/api/models/settings")).status == 200
+            for index in range(4097):
+                (root / f"file-{index}").touch()
+            data = await (await client.get(path)).json()
+            assert data["children"]["status"] == "truncated"
+            root.rename(tmp_path / "removed")
+            data = await (await client.get(path)).json()
+            assert data["children"] == {"status": "unavailable", "reason": "missing"}
+        finally:
+            release.set()
+            await service.close()
+            await client.close()
+
+    run_scenario(scenario())
+
+
 def test_model_settings_report_each_location_space_without_changing_settings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

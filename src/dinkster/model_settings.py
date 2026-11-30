@@ -9,6 +9,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import cast
@@ -123,6 +124,46 @@ class ModelLocation:
     mode: str
     visibility: str = "default-on"
     kind: str = ""
+
+    def children(self) -> dict[str, object]:
+        """Observe one level only; child links remain untraversed boundaries."""
+        rows: list[dict[str, object]] = []
+        deadline = time.monotonic() + 1.0
+        status = "available"
+        try:
+            before = self.path.stat()
+            with os.scandir(self.path) as entries:
+                for index, entry in enumerate(entries):
+                    if index >= 4096 or time.monotonic() >= deadline:
+                        status = "truncated"
+                        break
+                    try:
+                        metadata = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        state = "unavailable"
+                    else:
+                        if stat.S_ISLNK(metadata.st_mode):
+                            state = "symlink"
+                        elif stat.S_ISDIR(metadata.st_mode):
+                            state = "available"
+                        else:
+                            continue
+                    kinds = [kind for kind, folder in MODEL_FOLDERS.items() if folder == entry.name]
+                    if entry.name in MODEL_FOLDER_ALIASES:
+                        kinds.append(MODEL_FOLDER_ALIASES[entry.name])
+                    rows.append({"name": entry.name, "kinds": kinds, "state": state})
+            if time.monotonic() >= deadline:
+                status = "truncated"
+            after = self.path.stat()
+            if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
+                return {"status": "unavailable", "reason": "changed"}
+        except FileNotFoundError:
+            return {"status": "unavailable", "reason": "missing"}
+        except PermissionError:
+            return {"status": "unavailable", "reason": "permission-denied"}
+        except OSError:
+            return {"status": "unavailable", "reason": "read-failed"}
+        return {"status": status, "entries": sorted(rows, key=lambda row: str(row["name"]))}
 
     def mounts(self, priority: int, *, include_absent: bool = False) -> tuple[MountDef, ...]:
         if self.kind:

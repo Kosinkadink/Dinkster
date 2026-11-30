@@ -1,4 +1,17 @@
-"""Operator model locations and project switches over shared filesystem grants."""
+"""Operator model locations and project switches over shared filesystem grants.
+
+GET /api/models/locations/{location}/children?revision=...&project=default
+reads the configured settings snapshot, never a caller-supplied path. The
+revision is the one advertised by GET /api/models/settings; refresh settings
+before discovery. children is {status: "available" | "truncated", entries:
+[{name, kinds, state}]} or {status: "unavailable", reason}. kinds contains
+recognized canonical/alias kinds, otherwise an empty list. Entry state is
+available, unavailable or symlink; links are listed without reading targets.
+Only immediate directories, unreadable entries and link boundaries appear.
+Enumeration runs off-loop and stops after 4096 entries or one second; an OS
+call can outlast that cooperative budget. Truncated results are incomplete.
+No byte total is inferred from discovery; GET /api/mounts owns folderSize.
+"""
 
 from __future__ import annotations
 
@@ -12,6 +25,7 @@ from dinkster_assets import AssetError, AssetRef, LocalAssetRef, MountsError
 from dinkster_assets.model import model_visibility_ids
 from dinkster_library import LibraryError
 from dinkster_server.auth import principal_for
+from dinkster_server.library import run_owned_thread
 from dinkster_server.projects import validate_project
 from dinkster_values.asset_folders import use_asset_folders
 
@@ -97,6 +111,37 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
             return response(project)
         except MountsError as exc:
             return error_response(exc)
+
+    async def handle_children(request: web.Request) -> web.Response:
+        require_operator(request)
+        if (
+            set(request.query) - {"project", "revision"}
+            or "revision" not in request.query
+            or any(len(request.query.getall(key)) != 1 for key in request.query)
+        ):
+            return web.json_response(
+                {"error": "expected project and settings revision"}, status=400
+            )
+        project = request.query.get("project", "default")
+        await validate_project(request, project)
+        settings = service.model_settings(settings=True)
+        if settings is None or settings.revision != request.query["revision"]:
+            return web.json_response({"error": "model settings changed; refresh"}, status=409)
+        location = next(
+            (row for row in settings.locations if row.id == request.match_info["location"]), None
+        )
+        if location is None:
+            return web.json_response({"error": "unknown model location"}, status=404)
+        children = await run_owned_thread(location.children)
+        require_operator(request)
+        await validate_project(request, project)
+        current = service.model_settings(settings=True)
+        if current is None or current.revision != settings.revision:
+            return web.json_response({"error": "model settings changed; refresh"}, status=409)
+        return web.json_response(
+            {"location": location.id, "revision": settings.revision, "children": children},
+            headers={"Cache-Control": "no-store"},
+        )
 
     async def handle_put(request: web.Request) -> web.Response:
         require_operator(request, write=True)
@@ -279,4 +324,5 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
     app.router.add_delete("/api/models/hidden/{project}", handle_hidden)
     app.router.add_get("/api/models/settings", handle_get)
     app.router.add_put("/api/models/settings", handle_put)
+    app.router.add_get("/api/models/locations/{location}/children", handle_children)
     app.router.add_put("/api/models/locations/{location}/projects/{project}", handle_project)
