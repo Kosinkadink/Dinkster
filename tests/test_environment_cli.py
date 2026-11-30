@@ -2742,6 +2742,7 @@ def test_catalog_recommends_only_the_matching_graphics_build(
                 )
                 if native
                 else f"{vendor}-smi",
+                **({"minimumDriver": "31.2"} if vendor == "intel" else {}),
             }
         ]
     del cards[0]["detectionError"], cards[0]["detectionTool"]
