@@ -358,6 +358,7 @@ from .library import (
     LIBRARY_KEY,
     ServerLibrary,
     add_library_routes,
+    effective_upload_limits,
     recover_asset_observations,
     require_asset_read,
     run_media_publication,
@@ -2370,7 +2371,7 @@ def install_runtime_network_policy(app: web.Application, *, offline: bool) -> No
             websocket_origin = f"{'wss' if request.secure else 'ws'}://{request.host}"
             response.headers["Content-Security-Policy"] = (
                 "default-src 'self' data: blob:; "
-                f"connect-src 'self' {websocket_origin}; "
+                f"connect-src 'self' {websocket_origin} http://127.0.0.1:*/prove; "
                 "script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; "
                 "style-src 'self' 'unsafe-inline'; "
                 "worker-src 'self' blob:; frame-src 'self'; "
@@ -2573,10 +2574,15 @@ async def handle_nodes(request: web.Request) -> web.Response:
     wire = nodes_wire(state, enabled)
     library = request.app.get(LIBRARY_KEY)
     if library is not None:
-        cast("dict[str, object]", wire["dinkster"])["uploadLimits"] = (
+        limits = effective_upload_limits(request)
+        header = cast("dict[str, object]", wire["dinkster"])
+        header["uploadLimits"] = dict(limits) if limits is not None else None
+        header["uploadLimitsPartial"] = limits is library.local_upload_limits
+        header["uploadLimitsDefault"] = (
             dict(library.upload_limits) if library.upload_limits is not None else None
         )
-    return web.json_response(wire)
+        header["localUploadProof"] = True
+    return web.json_response(wire, headers={"Cache-Control": "no-store"})
 
 
 def nodes_wire(state: ServerState, enabled: set[str] | None = None) -> dict[str, object]:
@@ -4926,6 +4932,7 @@ def create_app(
     execution_arms: Mapping[str, Sequence[ExecutionArm]] | None = None,
     allow_hosts: Sequence[str] = (),
     allow_origins: Sequence[str] = (),
+    trusted_upload_origins: Callable[[], Sequence[str]] = lambda: (),
     response_compression: bool = False,
     runtime_offline: bool = False,
     authenticator: Authenticator | None = None,
@@ -5496,7 +5503,7 @@ def create_app(
         app.router.add_get("/assets/{digest}", handle_asset_bytes)
     app.router.add_get("/api/assets/selections", handle_asset_selections)
     if library is not None:
-        add_library_routes(app, library)
+        add_library_routes(app, library, trusted_origins=trusted_upload_origins)
     elif export_grants is not None:
         app[ASSET_GRANTS_KEY] = export_grants
     if history is not None:

@@ -256,8 +256,9 @@
   enabled. The off-by-default "No upload size limit" setting is enabled with
   `uploads --no-upload-size-limit`, while standalone engines use
   `--no-upload-size-limit`. An absent or null override policy does not disable
-  limits. Operator-authorized native file copies have no size cap, without
-  exempting ordinary HTTP uploads. Overrides may lower but never raise
+  limits for remote browsers. Operator-authorized native file copies and browsers
+  proving private loopback access omit default caps but keep saved caps. Proof
+  grants no authentication, filesystem or content-kind permissions. Overrides may lower but never raise
   enabled ceilings. Declared and chunked lengths enforce the effective caps, oversized
   requests return 413 without publishing partial assets, and restart retains
   the policy. `GET /api/assets/upload-limits` and `/api/nodes`'s

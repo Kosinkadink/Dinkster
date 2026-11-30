@@ -25,6 +25,7 @@ from io import BytesIO
 from pathlib import Path
 
 import pytest
+from aiohttp import ClientSession
 from aiohttp.test_utils import TestClient, TestServer
 from dinkster_assets import (
     AssetError,
@@ -57,6 +58,7 @@ from dinkster_schema import (
     build_schemas,
 )
 from dinkster_server import ServerLibrary, create_app
+from dinkster_server.auth import Principal, StaticBearerAuthenticator
 from dinkster_server.library import LIBRARY_KEY
 from dinkster_values import TypeRegistry, register_core_types
 from dinkster_workers import InProcessWorker
@@ -170,6 +172,129 @@ async def make_client(tmp_path: Path, **library_overrides: object) -> TestClient
     client = TestClient(TestServer(app))
     await client.start_server()
     return client
+
+
+@pytest.mark.parametrize("saved_cap", (None, 64, 16 * 1024**2, 32 * 1024**2))
+def test_same_computer_upload_proof_preserves_remote_and_saved_caps(
+    tmp_path: Path, saved_cap: int | None
+) -> None:
+    async def scenario() -> None:
+        library = ServerLibrary(
+            AssetVault(tmp_path / "vault"),
+            LibraryStore(tmp_path / "library.sqlite"),
+            upload_limits={} if saved_cap is None else {"generic": saved_cap},
+        )
+        origin = "https://editor.example"
+        auth = StaticBearerAuthenticator(
+            {
+                "upload-owner": Principal(
+                    "owner", {"local": frozenset({"assets:write", "assets:read"})}
+                ),
+                "other-session": Principal(
+                    "owner",
+                    {"local": frozenset({"assets:write", "assets:read"})},
+                ),
+                "read-only": Principal("reader", {"local": frozenset({"assets:read"})}),
+            }
+        )
+        app = create_app(
+            make_engine,
+            SCHEMAS,
+            library=library,
+            trusted_upload_origins=lambda: (origin,),
+            allow_origins=("https://cors-only.example",),
+            authenticator=auth,
+        )
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        session = {
+            "X-Dinkster-Upload-Session": "a" * 64,
+            "X-Dinkster-Upload-Origin": origin,
+            "Authorization": "Bearer upload-owner",
+        }
+        body = b"x" * (16 * 1024**2 + 1)
+        try:
+            # Loopback peer, Origin and forwarding claims are not proof.
+            claimed = {
+                **session,
+                "Origin": origin,
+                "Sec-Fetch-Site": "same-origin",
+                "X-Forwarded-For": "127.0.0.1",
+                "Forwarded": "for=127.0.0.1",
+                "X-Dinkster-Local-Upload": "local",
+            }
+            assert (await client.post("/api/assets", data=body, headers=claimed)).status == 413
+            challenge_response = await client.post(
+                "/api/assets/local-upload-challenge", headers=session, json={"origin": origin}
+            )
+            assert challenge_response.status == 200, await challenge_response.text()
+            challenge = await challenge_response.json()
+            async with ClientSession() as direct:
+                for origins in (
+                    [],
+                    [("Origin", "null")],
+                    [("Origin", "https://cors-only.example")],
+                    [("Origin", origin), ("Origin", origin)],
+                ):
+                    denied = await direct.post(
+                        f"http://127.0.0.1:{challenge['port']}/prove",
+                        headers=origins,
+                        json={"challenge": challenge["challenge"]},
+                    )
+                    assert denied.status == 403
+                response = await direct.post(
+                    f"http://127.0.0.1:{challenge['port']}/prove",
+                    headers={"Origin": origin},
+                    json={"challenge": challenge["challenge"]},
+                )
+                assert response.status == 200, await response.text()
+                proof = await response.json()
+            redemption = {"challenge": challenge["challenge"], "proof": proof["proof"]}
+            response = await client.post(
+                "/api/assets/local-upload-redeem", headers=session, json=redemption
+            )
+            assert response.status == 200, await response.text()
+            lease = await response.json()
+            local = {**session, "X-Dinkster-Local-Upload": lease["capability"]}
+            assert (
+                await client.post(
+                    "/api/assets/local-upload-redeem", headers=session, json=redemption
+                )
+            ).status == 403
+            policy = await (await client.get("/api/assets/upload-limits", headers=local)).json()
+            assert policy == (
+                {} if saved_cap is None else {"generic": min(saved_cap, 16 * 1024**2)}
+            )
+            response = await client.post("/api/assets", data=body, headers=local)
+            assert response.status == (201 if saved_cap is None else 413)
+            if saved_cap is None:
+                digest = (await response.json())["digest"]
+                assert (
+                    await (await client.get(f"/api/assets/{digest}", headers=session)).read()
+                    == body
+                )
+            for headers in (
+                session,
+                {**local, "X-Dinkster-Upload-Session": "b" * 64},
+                {**local, "Authorization": "Bearer other-session"},
+            ):
+                assert (await client.post("/api/assets", data=body, headers=headers)).status == 413
+            for credential, status in (("Bearer read-only", 403), ("Bearer invalid", 401)):
+                denied = await client.post(
+                    "/api/assets", data=body, headers={**local, "Authorization": credential}
+                )
+                assert denied.status == status
+            evil = await client.post(
+                "/api/assets/local-upload-challenge",
+                headers=session,
+                json={"origin": "https://untrusted.example"},
+            )
+            assert evil.status == 400
+            assert (await client.post("/prove", headers=session, json=redemption)).status == 404
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
 
 
 def test_http_library_records_use_borrowed_helper_without_legacy_catalog(

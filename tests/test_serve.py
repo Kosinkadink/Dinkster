@@ -609,6 +609,66 @@ def serve_with_library_command(port: int, library_root: Path, *extra: str) -> li
     ]
 
 
+@pytest.mark.parametrize("frontend", ["absent", "bundle", "dev", "explicit"])
+def test_upload_proof_requires_a_served_or_explicitly_trusted_frontend(
+    tmp_path: Path, published_library: Path, frontend: str
+) -> None:
+    port = free_port()
+    origin = f"http://127.0.0.1:{port}"
+    outward_origin = "https://supervisor.example"
+    bundle = tmp_path / "frontend"
+    bundle.mkdir()
+    (bundle / "index.html").write_text("<!doctype html><title>Editor</title>")
+    extra = {
+        "absent": [],
+        "bundle": ["--frontend-root", str(bundle)],
+        "dev": ["--frontend-dev", origin],
+        "explicit": ["--trusted-upload-origin", origin],
+    }[frontend]
+    # Installed/sibling bundles must not mask the deliberately API-only cases.
+    command = [
+        sys.executable,
+        "-c",
+        "from dinkster import serve; serve.discover_frontend_bundle = lambda: None; serve.main()",
+        *serve_with_library_command(port, published_library, "--no-default-packs", *extra)[3:],
+    ]
+    process, log = start_logged_serve(
+        command,
+        tmp_path,
+        env={
+            **os.environ,
+            "DINKSTER_FRONTEND_LISTENER_ORIGINS": json.dumps([outward_origin]),
+        },
+    )
+    error: BaseException | None = None
+    try:
+        wait_for_composition(process, port)
+
+        async def scenario() -> None:
+            async with aiohttp.ClientSession() as session:
+                for candidate, permitted in (
+                    (origin, frontend != "absent"),
+                    (outward_origin, frontend in {"bundle", "dev"}),
+                    ("https://unrelated.example", False),
+                ):
+                    response = await session.post(
+                        origin + "/api/assets/local-upload-challenge",
+                        headers={
+                            "X-Dinkster-Upload-Session": "a" * 64,
+                            "X-Dinkster-Upload-Origin": candidate,
+                        },
+                        json={"origin": candidate},
+                    )
+                    assert response.status == (200 if permitted else 400), await response.text()
+
+        run_scenario(scenario())
+    except BaseException as caught:
+        error = caught
+        raise
+    finally:
+        stop_logged_serve(process, log, error)
+
+
 def test_video_preview_pack_route_event_and_module_end_to_end(tmp_path: Path) -> None:
     import hashlib
 

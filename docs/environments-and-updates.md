@@ -82,7 +82,7 @@ invocation replaces the complete override policy; omitted kinds use their
 defaults. `uploads --yes` restores the default ceilings with no overrides.
 `uploads --no-upload-size-limit --yes` enables the "No upload size limit"
 setting, retaining saved lower limits. That setting is off by default;
-an absent or null `uploadLimits` does not disable limits. Existing saved
+an absent or null `uploadLimits` keeps the defaults for remote browsers. Existing saved
 override maps stay enabled with their values unless the setting is explicitly
 enabled. Settings apply on the next managed start and survive restart, update
 and recovery launches. Standalone engines disable ceilings only with
@@ -98,13 +98,21 @@ checks still apply, including when size limits are off. Latent uploads reserve
 disk headroom as they stream; image-document decoding retains its separate
 working-set budgets.
 
-An operator-authorized native file import copies an already opened local file
-without an upload size cap. This exception does not depend on a network address
-and does not exempt ordinary HTTP uploads from the engine's policy.
+An operator-authorized native file import and a browser that proves access to
+the engine's private loopback listener omit default upload caps, but still obey
+saved per-kind caps. The browser sends the original File as a streaming body;
+codec, authentication, session, kind and destination checks are unchanged.
+When proof is unavailable, normal caps apply. Forwarding the private proof
+listener (for example through SSH or TCP), or providing an arbitrary loopback
+relay on the engine host, makes its far end count as local. Operators who do
+that can save per-kind caps to limit every browser. Trusted frontend origins
+come only from owned listeners or `dinkster-serve --trusted-upload-origin`,
+not from API CORS grants or request headers.
 
 `GET /api/assets/upload-limits` returns null when size limits are off, or
 effective byte caps as an object with keys `generic`, `media/image`, `media/audio`, `media/video` and
-`media/model3d`, plus `data/latent`. The same policy is reported as
+`media/model3d`, plus `data/latent`. With same-computer proof, absent kinds have
+no size cap and present kinds are saved caps. The same policy is reported as
 `dinkster.uploadLimits` in `/api/nodes`. Clients should read the running engine's
 policy rather than infer limits from an address or label. The limits endpoint
 is no-store. Both declared and unknown/chunked lengths enforce enabled caps;
