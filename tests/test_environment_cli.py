@@ -2693,7 +2693,11 @@ def test_catalog_recommends_only_the_matching_graphics_build(
     brand = {"nvidia": "NVIDIA", "amd": "AMD", "intel": "Intel"}[vendor]
     assert result["variant"] == "fixture-" + vendor
     assert result["buildLabel"] == f"{brand} graphics"
-    assert result["buildReason"] == f"Needs {brand} driver 31.2 or newer."
+    assert result["buildReason"] == (
+        "Needs a newer Intel driver."
+        if vendor == "intel" and system == "linux"
+        else f"Needs {brand} driver 31.2 or newer."
+    )
     assert result["graphicsVendor"] == vendor
     assert result["gpus"] == [card_id(cards[0])]
     assert result["detectedCards"][0]["memoryMiB"] == (
@@ -2741,7 +2745,7 @@ def test_catalog_recommends_only_the_matching_graphics_build(
             "name": f"{vendor} card",
             "vendor": vendor,
             "reason": "driver-too-old",
-            "minimumDriver": "31.2",
+            **({"minimumDriver": "31.2"} if (vendor, system) != ("intel", "linux") else {}),
             "driver": "31.1",
         }
     ]
@@ -2776,7 +2780,7 @@ def test_catalog_recommends_only_the_matching_graphics_build(
                 )
                 if native
                 else f"{vendor}-smi",
-                **({"minimumDriver": "31.2"} if vendor == "intel" else {}),
+                **({"minimumDriver": "31.2"} if vendor == "intel" and system != "linux" else {}),
             }
         ]
     del cards[0]["detectionError"], cards[0]["detectionTool"]
@@ -2810,7 +2814,9 @@ def test_catalog_recommends_only_the_matching_graphics_build(
     assert result["variant"] == "fixture-" + vendor and result["gpus"] == [card_id(cards[0])]
     assert result["unusableCards"][0]["id"] == card_id(cards[1])
     assert result["unusableCards"][0]["reason"] == "driver-too-old"
-    assert result["unusableCards"][0]["minimumDriver"] == "31.2"
+    assert result["unusableCards"][0].get("minimumDriver") == (
+        None if (vendor, system) == ("intel", "linux") else "31.2"
+    )
     args.gpu = [card_id(cards[1])]
     result = catalog()
     assert result["variant"] == "fixture-older" and result["gpus"] == [card_id(cards[1])]
@@ -2865,14 +2871,14 @@ def test_catalog_recommends_only_the_matching_graphics_build(
 
 @pytest.mark.parametrize(
     ("compared_floor", "display_floor"),
-    [("1.18.40196", "26.40.40196"), ("1.18.40197", "1.18.40197")],
+    [("1.18.40196", "26.40.40196"), ("1.18.40197", None)],
 )
 def test_catalog_offers_linux_intel_without_vendor_tools(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     compared_floor: str,
-    display_floor: str,
+    display_floor: str | None,
 ) -> None:
     import copy
     import subprocess
@@ -2952,7 +2958,13 @@ def test_catalog_offers_linux_intel_without_vendor_tools(
         result = catalog()
         assert result["variant"] == "linux-intel", result
         assert result["buildLabel"] == "Intel graphics"
-        assert result["buildReason"] == f"Needs Intel driver {display_floor} or newer."
+        reason = (
+            f"Needs Intel driver {display_floor} or newer."
+            if display_floor
+            else "Needs a newer Intel driver."
+        )
+        assert result["buildReason"] == reason
+        assert result["choices"][0]["reason"] == reason
         assert result["detectedCards"][0]["pciAddress"] == "0000:63:00.0"
         assert result["detectedCards"][0]["driver"] == compared_floor
         assert result["gpus"] == ["0"]
@@ -2962,18 +2974,18 @@ def test_catalog_offers_linux_intel_without_vendor_tools(
     result = catalog()
     assert [choice["variant"] for choice in result["choices"]] == ["fixture-cpu"]
     assert result["unusableCards"][0]["reason"] == "driver-too-old"
-    assert result["unusableCards"][0]["minimumDriver"] == display_floor
+    assert result["unusableCards"][0].get("minimumDriver") == display_floor
     runtime = "unknown"
     result = catalog()
     assert result["variant"] is None
     assert [choice["variant"] for choice in result["choices"]] == ["fixture-cpu"]
     assert result["unusableCards"][0]["reason"] == "driver-too-old"
-    assert result["unusableCards"][0]["minimumDriver"] == display_floor
+    assert result["unusableCards"][0].get("minimumDriver") == display_floor
     assert result["unusableCards"][0]["driver"] is None
     runtime = "failed"
     result = catalog()
     assert result["unusableCards"][0]["reason"] == "detection-tool-failed"
-    assert result["unusableCards"][0]["minimumDriver"] == display_floor
+    assert result["unusableCards"][0].get("minimumDriver") == display_floor
     assert result["unusableCards"][0]["tool"] == "libze_intel_gpu"
     (device / "vendor").write_text("0x9999")
     assert catalog()["unusableCards"] == []

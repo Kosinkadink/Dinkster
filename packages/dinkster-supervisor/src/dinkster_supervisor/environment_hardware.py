@@ -418,13 +418,15 @@ def graphics_vendor(base: dict[str, object]) -> str | None:
     )
 
 
-def minimum_driver_display(base: dict[str, object]) -> str:
+def minimum_driver_display(base: dict[str, object]) -> str | None:
     vendor = cast("str", graphics_vendor(base))
     minimum = cast("dict[str, str]", base[vendor])["minimumDriver"]
+    if vendor != "intel" or cast("dict[str, str]", base["platform"])["os"] != "linux":
+        return minimum
     # Intel's package release and Level Zero library use different version schemes.
     return {
         ("linux-intel", "1.18.40196"): "26.40.40196",
-    }.get((str(base.get("variant", "")), minimum), minimum)
+    }.get((str(base.get("variant", "")), minimum))
 
 
 def supported_cards(base: dict[str, object], cards: list[GraphicsCard]) -> list[GraphicsCard]:
@@ -568,7 +570,9 @@ def unusable_cards(
                 bases,
                 key=lambda base: version(cast("dict[str, str]", base[vendor])["minimumDriver"]),
             )
-            facts["minimumDriver"] = minimum_driver_display(minimum_base)
+            facts.pop("minimumDriver", None)
+            if minimum := minimum_driver_display(minimum_base):
+                facts["minimumDriver"] = minimum
         result.append(facts)
     return result
 
@@ -579,8 +583,11 @@ def build_reason(base: dict[str, object]) -> str:
         if cast("dict[str, str]", base["platform"])["os"] == "macos":
             return "Uses the graphics built into this Mac."
         return "Does not use the graphics card and is much slower."
-    minimum = ".".join(str(part) for part in version(minimum_driver_display(base)))
     brand = {"nvidia": "NVIDIA", "amd": "AMD", "intel": "Intel"}[vendor]
+    display = minimum_driver_display(base)
+    if display is None:
+        return f"Needs a newer {brand} driver."
+    minimum = ".".join(str(part) for part in version(display))
     return f"Needs {brand} driver {minimum} or newer."
 
 
