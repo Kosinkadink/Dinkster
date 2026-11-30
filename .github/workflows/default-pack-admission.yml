@@ -33,7 +33,7 @@ permissions:
   contents: read
 
 env:
-  DECLARATION_PACKS_REF: c0755f8e33a0669574b3be726f9afd3cf26d449b
+  DECLARATION_PACKS_REF: 10a9d61a2e2e74ee2e8fb03da31873ea31a42c5d
 
 concurrency:
   group: default-pack-admission-${{ github.ref }}
