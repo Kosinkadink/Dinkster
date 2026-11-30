@@ -356,6 +356,7 @@ from .library import (
     LIBRARY_KEY,
     ServerLibrary,
     add_library_routes,
+    effective_upload_limits,
     recover_asset_observations,
     require_asset_read,
     run_media_publication,
@@ -2553,10 +2554,12 @@ async def handle_nodes(request: web.Request) -> web.Response:
     wire = nodes_wire(state, enabled)
     library = request.app.get(LIBRARY_KEY)
     if library is not None:
-        cast("dict[str, object]", wire["dinkster"])["uploadLimits"] = (
-            dict(library.upload_limits) if library.upload_limits is not None else None
-        )
-    return web.json_response(wire)
+        limits = effective_upload_limits(request)
+        header = cast("dict[str, object]", wire["dinkster"])
+        header["uploadLimits"] = dict(limits) if limits is not None else None
+        header["uploadLimitsPartial"] = limits is library.local_upload_limits
+        header["localUploadProof"] = True
+    return web.json_response(wire, headers={"Cache-Control": "no-store"})
 
 
 def nodes_wire(state: ServerState, enabled: set[str] | None = None) -> dict[str, object]:
@@ -5478,7 +5481,7 @@ def create_app(
         app.router.add_get("/assets/{digest}", handle_asset_bytes)
     app.router.add_get("/api/assets/selections", handle_asset_selections)
     if library is not None:
-        add_library_routes(app, library)
+        add_library_routes(app, library, trusted_origins=allow_origins)
     elif export_grants is not None:
         app[ASSET_GRANTS_KEY] = export_grants
     if history is not None:

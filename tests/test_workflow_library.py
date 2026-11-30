@@ -25,6 +25,7 @@ from io import BytesIO
 from pathlib import Path
 
 import pytest
+from aiohttp import ClientSession
 from aiohttp.test_utils import TestClient, TestServer
 from dinkster_assets import (
     AssetError,
@@ -170,6 +171,75 @@ async def make_client(tmp_path: Path, **library_overrides: object) -> TestClient
     client = TestClient(TestServer(app))
     await client.start_server()
     return client
+
+
+@pytest.mark.parametrize("saved_cap", (None, 64))
+def test_same_computer_upload_proof_preserves_remote_and_saved_caps(
+    tmp_path: Path, saved_cap: int | None
+) -> None:
+    async def scenario() -> None:
+        client = await make_client(
+            tmp_path, upload_limits={} if saved_cap is None else {"generic": saved_cap}
+        )
+        origin = str(client.make_url("")).rstrip("/")
+        session = {"X-Dinkster-Upload-Session": "a" * 64}
+        body = b"x" * (16 * 1024**2 + 1)
+        try:
+            # Loopback peer, Origin and forwarding claims are not proof.
+            claimed = {
+                **session,
+                "Origin": origin,
+                "Sec-Fetch-Site": "same-origin",
+                "X-Forwarded-For": "127.0.0.1",
+                "Forwarded": "for=127.0.0.1",
+                "X-Dinkster-Local-Upload": "local",
+            }
+            assert (await client.post("/api/assets", data=body, headers=claimed)).status == 413
+            challenge_response = await client.post(
+                "/api/assets/local-upload-challenge", headers=session, json={"origin": origin}
+            )
+            assert challenge_response.status == 200, await challenge_response.text()
+            challenge = await challenge_response.json()
+            async with ClientSession() as direct:
+                response = await direct.post(
+                    f"http://127.0.0.1:{challenge['port']}/prove",
+                    headers={"Origin": origin},
+                    json={"challenge": challenge["challenge"]},
+                )
+                assert response.status == 200, await response.text()
+                proof = await response.json()
+            redemption = {"challenge": challenge["challenge"], "proof": proof["proof"]}
+            response = await client.post(
+                "/api/assets/local-upload-redeem", headers=session, json=redemption
+            )
+            assert response.status == 200, await response.text()
+            lease = await response.json()
+            local = {**session, "X-Dinkster-Local-Upload": lease["capability"]}
+            assert (
+                await client.post(
+                    "/api/assets/local-upload-redeem", headers=session, json=redemption
+                )
+            ).status == 403
+            policy = await (await client.get("/api/assets/upload-limits", headers=local)).json()
+            assert policy == ({} if saved_cap is None else {"generic": saved_cap})
+            response = await client.post("/api/assets", data=body, headers=local)
+            assert response.status == (201 if saved_cap is None else 413)
+            if saved_cap is None:
+                digest = (await response.json())["digest"]
+                assert await (await client.get(f"/api/assets/{digest}")).read() == body
+            for headers in ({}, {**local, "X-Dinkster-Upload-Session": "b" * 64}):
+                assert (await client.post("/api/assets", data=body, headers=headers)).status == 413
+            evil = await client.post(
+                "/api/assets/local-upload-challenge",
+                headers=session,
+                json={"origin": "https://untrusted.example"},
+            )
+            assert evil.status == 400
+            assert (await client.post("/prove", json=redemption)).status == 404
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
 
 
 def test_http_library_records_use_borrowed_helper_without_legacy_catalog(

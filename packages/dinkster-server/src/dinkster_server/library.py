@@ -129,6 +129,7 @@ from dinkster_values import (
 
 from .asset_stream import open_sized, open_verified_sized, stream_verified
 from .auth import LOCAL_PRINCIPAL, principal_for, resolve_scope
+from .local_uploads import LOCAL_UPLOADS_KEY, install_local_uploads
 from .lookups import announce_asset_kinds, recorded_asset_kinds
 from .paging import decode_cursor, encode_cursor
 
@@ -200,6 +201,7 @@ class ServerLibrary:
     media_upload_limits: Mapping[str, int] = _MEDIA_UPLOAD_LIMITS
     #: None disables size limits; a map enables ceilings with per-kind lowering.
     upload_limits: Mapping[str, int] | None = field(default_factory=dict[str, int], kw_only=True)
+    local_upload_limits: Mapping[str, int] | None = field(init=False)
     #: Optional read fallback for digest GETs (e.g. filesystem mounts).
     #: Hits stream rather than buffer: a mount can hold model-sized files.
     resolver: AssetResolver | None = None
@@ -264,12 +266,20 @@ class ServerLibrary:
 
     def __post_init__(self) -> None:
         limits = self.upload_limits
+        object.__setattr__(self, "local_upload_limits", None)
         if limits is None:
             return
         if set(limits) - {"generic", LATENT_ASSET_KIND, *_MEDIA_KINDS} or any(
             type(limit) is not int or limit <= 0 for limit in limits.values()
         ):
             raise ValueError("upload limits require known kinds and positive integer byte counts")
+        saved = dict(limits)
+        if self.upload_limit != 16 * MEBIBYTE:
+            saved["generic"] = min(self.upload_limit, saved.get("generic", self.upload_limit))
+        for kind, limit in self.media_upload_limits.items():
+            if limit != _MEDIA_UPLOAD_LIMITS[kind]:
+                saved[kind] = min(limit, saved.get(kind, limit))
+        object.__setattr__(self, "local_upload_limits", MappingProxyType(saved))
         object.__setattr__(
             self, "upload_limit", min(self.upload_limit, limits.get("generic", self.upload_limit))
         )
@@ -585,11 +595,21 @@ def _string_labels(value: object) -> list[str] | None:
 
 
 async def handle_upload_limits(request: web.Request) -> web.Response:
-    library = request.app[LIBRARY_KEY]
+    limits = effective_upload_limits(request)
     return web.json_response(
-        dict(library.upload_limits) if library.upload_limits is not None else None,
+        dict(limits) if limits is not None else None,
         headers={"Cache-Control": "no-store"},
     )
+
+
+def effective_upload_limits(
+    request: web.Request, *, native: bool = False
+) -> Mapping[str, int] | None:
+    library = request.app[LIBRARY_KEY]
+    proof = request.app.get(LOCAL_UPLOADS_KEY)
+    if native or (proof is not None and proof.permits(request)):
+        return library.local_upload_limits
+    return library.upload_limits
 
 
 async def handle_upload(request: web.Request) -> web.Response:
@@ -609,7 +629,8 @@ async def handle_upload(request: web.Request) -> web.Response:
         return _json_error(400, "upload accepts at most one scope")
     scope = resolve_scope(principal_for(request), "assets:write", request.query.get("scope"))
     library = request.app[LIBRARY_KEY]
-    limit = library.upload_limits["generic"] if library.upload_limits is not None else None
+    limits = effective_upload_limits(request)
+    limit = limits.get("generic") if limits is not None else None
     if limit is not None and request.content_length is not None and request.content_length > limit:
         return _json_error(413, f"upload exceeds {limit} bytes")
     temporary = tempfile.NamedTemporaryFile(
@@ -753,11 +774,8 @@ async def _ingest_latent_upload(
     if declared is not None and not is_digest(declared):
         return _media_error(400, "invalid_digest", "X-Dinkster-Digest is not canonical")
     library = request.app[LIBRARY_KEY]
-    limit = (
-        library.upload_limits[LATENT_ASSET_KIND]
-        if source is None and library.upload_limits is not None
-        else None
-    )
+    limits = effective_upload_limits(request, native=source is not None)
+    limit = limits.get(LATENT_ASSET_KIND) if limits is not None else None
     content_length = (
         os.fstat(source.fileno()).st_size if source is not None else request.content_length
     )
@@ -1072,11 +1090,8 @@ async def _ingest_file_upload(
     # The claimed kind is binding: classification later rejects any body
     # whose actual kind differs (kind_mismatch), so an oversized image
     # cannot ride in under a roomier video claim.
-    limit = (
-        library.upload_limits[claimed_kind or "generic"]
-        if source is None and library.upload_limits is not None
-        else None
-    )
+    limits = effective_upload_limits(request, native=source is not None)
+    limit = limits.get(claimed_kind or "generic") if limits is not None else None
     content_length = (
         os.fstat(source.fileno()).st_size if source is not None else request.content_length
     )
@@ -2231,7 +2246,9 @@ async def handle_cleanup_clear(request: web.Request) -> web.Response:
     )
 
 
-def add_library_routes(app: web.Application, library: ServerLibrary) -> None:
+def add_library_routes(
+    app: web.Application, library: ServerLibrary, *, trusted_origins: Sequence[str] = ()
+) -> None:
     from .cleanup import (
         POLICY_KEY,
         POLICY_WAKE_KEY,
@@ -2266,6 +2283,7 @@ def add_library_routes(app: web.Application, library: ServerLibrary) -> None:
     app[ASSET_GRANTS_KEY] = library.store
     app[POLICY_KEY] = {}
     app[POLICY_WAKE_KEY] = asyncio.Event()
+    install_local_uploads(app, trusted_origins)
     app.cleanup_ctx.append(cleanup_policy)
     app.router.add_post("/api/assets", handle_upload)
     app.router.add_post("/api/assets/transfers", handle_transfer_upload)
