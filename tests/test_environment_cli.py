@@ -2706,7 +2706,8 @@ def test_catalog_recommends_only_the_matching_graphics_build(
             assert result["detectedCards"][0]["driver"] == "31.2.0"
             assert result["detectedCards"][0]["memoryMiB"] == 12288
             assert result["unusableCards"] == []
-        for product_name in (None, ""):
+        for missing_name in (None, ""):
+            product_name = missing_name
             result = catalog()
             assert result["variant"] == "fixture-amd"
             assert result["buildLabel"] == "AMD graphics"
