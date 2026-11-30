@@ -265,8 +265,19 @@ class MountService:
             }:
                 self._model_settings = settings
                 return ()
+            live_settings = self._live_model_settings if self.restart_for_changes else settings
+            assert live_settings is not None
+            # Finish fallible directory reads before changing either grant table.
+            declared = settings.mounts(include_absent=True)
+            shared_defaults = tuple(mount.id for mount in live_settings.mounts(include_absent=True))
+            groups = tuple(
+                tuple(
+                    mount.id for mount in replace(location, kind="").mounts(0, include_absent=True)
+                )
+                for location in live_settings.locations
+            )
             candidate = self.copy_settings()
-            for mount in settings.mounts(include_absent=True):
+            for mount in declared:
                 mount_id = mount.id
                 if (
                     candidate.get(mount_id) is not None
@@ -300,21 +311,17 @@ class MountService:
                 changed = tuple(added)
                 self._live_model_settings = settings
                 self.refresh_resolution_store()
-            live_settings = self._live_model_settings
-            assert live_settings is not None
             self.projects.initialize(
                 self.mount_ids(),
-                shared_defaults=tuple(
-                    mount.id for mount in live_settings.mounts(include_absent=True)
-                ),
+                shared_defaults=shared_defaults,
                 groups=tuple(
                     tuple(
-                        mount.id
-                        for mount in replace(location, kind="").mounts(0, include_absent=True)
-                        if self.table.get(mount.id) is None
-                        or self.table.source(mount.id) == "shared-models"
+                        mount_id
+                        for mount_id in group
+                        if self.table.get(mount_id) is None
+                        or self.table.source(mount_id) == "shared-models"
                     )
-                    for location in live_settings.locations
+                    for group in groups
                 ),
             )
             self.refresh_grants()

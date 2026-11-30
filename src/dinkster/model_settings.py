@@ -292,8 +292,14 @@ class ModelLocation:
         folders = dict(MODEL_FOLDERS)
         # Unrecognized folders use the open kind vocabulary: custom_model -> model/custom-model.
         present: set[str] | None = None
+        deadline = time.monotonic() + 1.0
+        children: list[Path] = []
         try:
-            children = sorted(self.path.iterdir())
+            with os.scandir(self.path) as entries:
+                for index, entry in enumerate(entries):
+                    if index >= 4096 or time.monotonic() >= deadline:
+                        raise MountsError("model folder read limit exceeded; retry")
+                    children.append(self.path / entry.name)
         except OSError:
             # Failed root reads still declare grants so scanning exposes the failure.
             children = []
@@ -301,7 +307,9 @@ class ModelLocation:
             if not include_absent:
                 present = set()
         known = {*folders.values(), *MODEL_FOLDER_ALIASES}
-        for child in children:
+        for child in sorted(children):
+            if time.monotonic() >= deadline:
+                raise MountsError("model folder read limit exceeded; retry")
             try:
                 if not stat.S_ISDIR(child.stat().st_mode):
                     continue
@@ -313,6 +321,8 @@ class ModelLocation:
             kind = f"model/{child.name.replace('_', '-')}"
             if child.name not in known and is_asset_kind(kind):
                 folders.setdefault(kind, child.name)
+        if time.monotonic() >= deadline:
+            raise MountsError("model folder read limit exceeded; retry")
         mounts = (
             *(
                 MountDef(

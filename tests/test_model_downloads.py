@@ -2933,10 +2933,72 @@ def test_model_child_discovery_is_authorized_bounded_and_revision_checked(
             write_settings(settings)
             state = await (await client.get("/api/models/settings")).json()
             path = f"/api/models/locations/studio/children?revision={state['revision']}"
+            service.table.scan("studio-not-a-known-kind")
+            granted = {mount_id: service.table.get(mount_id) for mount_id in service.mount_ids()}
+            clock = itertools.count(step=0.6)
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    "dinkster.model_settings.time", SimpleNamespace(monotonic=lambda: next(clock))
+                )
+                response = await client.get("/api/models/settings")
+                assert response.status == 400
+                assert "model folder read limit exceeded" in (await response.json())["error"]
+            response = await client.get("/api/models/settings")
+            assert response.status == 200
             for index in range(4097):
                 (root / f"file-{index}").touch()
             data = await (await client.get(path)).json()
             assert data["children"]["status"] == "truncated"
+            response = await client.get("/api/models/settings")
+            assert response.status == 400
+            assert "model folder read limit exceeded" in (await response.json())["error"]
+            assert {
+                mount_id: service.table.get(mount_id) for mount_id in service.mount_ids()
+            } == granted
+            existing = service.table.bind_name("model.bin", "model/not-a-known-kind")
+            assert existing is not None
+            with existing.open() as contents:
+                assert contents.read() == b"existing model remains in place"
+            for index in range(4097):
+                (root / f"file-{index}").unlink()
+            assert ModelSettings.load(helper).to_wire() == state["settings"]
+            restarting = MountService(
+                service.table,
+                tmp_path / "restart-mounts.toml",
+                shared_models=True,
+                restart_for_changes=True,
+                library=helper,
+            )
+            changed = {
+                **settings,
+                "locations": [
+                    {
+                        **settings["locations"][0],
+                        "path": str(original_file.parent),
+                        "kind": "model/lora",
+                    }
+                ],
+            }
+            write_settings(changed)
+            for index in range(4097):
+                (root / f"file-{index}").touch()
+            try:
+                from dinkster_assets import MountsError
+
+                with pytest.raises(MountsError, match="model folder read limit exceeded"):
+                    restarting.refresh_models()
+                for table in (restarting.table, restarting.settings_table):
+                    assert {
+                        str(row["id"]): table.get(str(row["id"])) for row in table.descriptors()
+                    } == granted
+                assert ModelSettings.load(helper).to_wire() == changed
+            finally:
+                await restarting.close()
+                for index in range(4097):
+                    (root / f"file-{index}").unlink()
+                write_settings(settings)
+            state = await (await client.get("/api/models/settings")).json()
+            path = f"/api/models/locations/studio/children?revision={state['revision']}"
             root.rename(tmp_path / "removed")
             data = await (await client.get(path)).json()
             assert data["children"] == {"status": "unavailable", "reason": "missing"}
