@@ -1119,20 +1119,23 @@ class StringWidget:
     the backend receives and executes only the resulting literal string."""
 
     multiline: bool | None = True
-    placeholder: str | None = None
+    placeholder: str | Formula | None = None
     dynamic_prompts: bool | None = None
     completions: TextCompletions | Formula | Lookup | None = None
     """Literal ``TextCompletions``, or a ``Formula`` or ``Lookup`` whose
     list the editor filters while the user types."""
 
     def __post_init__(self) -> None:
+        from .body import Formula, Lookup
+
         if self.multiline is not None and type(self.multiline) is not bool:
             raise ValueError("string widget multiline must be a bool")
-        if self.placeholder is not None and type(self.placeholder) is not str:
-            raise ValueError("string widget placeholder must be a string")
+        if self.placeholder is not None and not isinstance(
+            cast("object", self.placeholder), (str, Formula)
+        ):
+            raise ValueError("string widget placeholder must be text or a Formula")
         if self.dynamic_prompts is not None and type(self.dynamic_prompts) is not bool:
             raise ValueError("string widget dynamic_prompts must be a bool")
-        from .body import Formula, Lookup
 
         if self.completions is not None and not isinstance(
             cast("object", self.completions), (TextCompletions, Formula, Lookup)
@@ -1948,6 +1951,8 @@ class Output:
         if self.mirror is not None:
             if not isinstance(cast("object", self.mirror), Formula):
                 raise ValueError(f"output {self.id}: mirror must be a Formula")
+            if self.mirror.fallback is not None:
+                raise ValueError("formula fallback is only allowed on text presentation properties")
             if self.known_value is not None or self.represents is not None:
                 raise ValueError(f"output {self.id}: mirror cannot overlap another estimate")
         if self.list_count is not None:

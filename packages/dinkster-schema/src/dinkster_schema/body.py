@@ -180,10 +180,13 @@ class Formula:
     schema is checked as a whole."""
 
     text: str
+    fallback: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(cast("object", self.text), str) or not self.text.strip():
             raise ValueError("a formula is non-empty text")
+        if self.fallback is not None and not isinstance(cast("object", self.fallback), str):
+            raise ValueError("a formula fallback must be text")
 
 
 type TextOrFormula = str | Formula
@@ -871,7 +874,7 @@ class Button:
     """Runs its steps when pressed. In ``NodeSchema.menu`` it is an item of the node's menu."""
 
     id: str
-    label: str
+    label: TextOrFormula
     steps: tuple[Step, ...]
     enabled: FlagOrFormula = True
     disabled_reason: TextOrFormula = ""
@@ -881,7 +884,8 @@ class Button:
 
     def __post_init__(self) -> None:
         check_layout_id(self.id, "button id")
-        if not isinstance(cast("object", self.label), str) or not self.label:
+        check_text_or_formula(self.label, f"button {self.id} label")
+        if self.label == "":
             raise ValueError(f"button {self.id}: a button needs a label, even with an icon")
         if not self.steps:
             raise ValueError(f"button {self.id}: a button needs at least one step")
@@ -1757,9 +1761,11 @@ ON_EDIT_STEPS: Final = (Set, Reset, Swap, SetEach)
 """The steps a field's change may apply: those that set fields and nothing else."""
 
 
-def _formulas_in(value: object) -> Iterator[Formula | Lookup | _Steps]:
+def _formulas_in(value: object, *, text: bool = False) -> Iterator[Formula | Lookup | _Steps]:
     """Formulas, lookups and step lists in a row's own fields, not in the rows it holds."""
     if isinstance(value, (Formula, Lookup)):
+        if isinstance(value, Formula) and value.fallback is not None and not text:
+            raise ValueError("a formula fallback is allowed only on a text presentation property")
         yield value
     elif isinstance(value, (tuple, list)):
         for item in cast("tuple[object, ...]", value):
@@ -1788,7 +1794,11 @@ def _own_fields(
                 owner=cast("str", getattr(row, "id", "")),
             )
         else:
-            yield from _formulas_in(inner)
+            yield from _formulas_in(
+                inner,
+                text=item.name
+                in {"label", "tooltip", "text", "placeholder", "member_label", "disabled_reason"},
+            )
 
 
 def _refuse_outside_run(formula: Formula, scope: FormulaScope, where: str) -> None:
@@ -2011,7 +2021,7 @@ class _FormulaCheck:
                 row.member if row.member is not None else (cast("BodyRow", row.value),)
             )
             member_scope = self.scope(member_rows, scope, in_member=True)
-            self.check(_formulas_in(row.member_label), member_scope)
+            self.check(_formulas_in(row.member_label, text=True), member_scope)
             if isinstance(row.keys, Numbered) and isinstance(row.member_label, Formula):
                 if _calls_key(parse_formula(row.member_label.text, member_scope)):
                     raise ValueError(
@@ -2064,6 +2074,10 @@ class _FormulaCheck:
         name = function_name(function)
         for argument in args:
             if isinstance(argument, Formula):
+                if argument.fallback is not None:
+                    raise ValueError(
+                        "a formula fallback is allowed only on a text presentation property"
+                    )
                 _refuse_counted(parse_formula(argument.text, scope), scope)
             elif argument in scope.counted:
                 raise ValueError(
@@ -2492,6 +2506,8 @@ def check_body(
         check_id(name, "derived formula name")
         if not isinstance(cast("object", formula), Formula):
             raise ValueError(f"derived {name}: is a Formula")
+        if formula.fallback is not None:
+            raise ValueError("a formula fallback is allowed only on a text presentation property")
         derived_text[name] = formula.text
     for name in tables:
         check_id(name, "table name")
@@ -2507,7 +2523,8 @@ def check_body(
         raise ValueError("menu: two buttons share an id")
     check = _FormulaCheck(tables, derived_text, mirror_names)
     scope = check.scope(body, None, in_member=False)
-    check.check(_formulas_in((validate, title_suffix)), scope)
+    check.check(_formulas_in(validate), scope)
+    check.check(_formulas_in(title_suffix, text=True), scope)
     for rule in validate:
         _refuse_outside_run(rule.check, scope, "validate rule")
     for button in menu:
