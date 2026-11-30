@@ -224,6 +224,68 @@ def test_input_and_output_labels_and_visible_take_formulas_outside_the_signature
         Output("y", int_type, label=cast("Any", 3))
 
 
+def test_text_formula_fallbacks_round_trip_without_changing_execution_identity() -> None:
+    from dataclasses import replace
+
+    from dinkster_schema.body import Button, Formula, Note, Reset
+    from dinkster_schema.elaborate import elaborate
+    from dinkster_schema.model import Input, NodeSchema, NumberWidget, StringWidget, TypeExpr
+    from dinkster_schema.wire import schema_from_wire, schema_signature, schema_to_wire
+
+    string = TypeExpr.concrete("STRING")
+    hint = Formula("'Describe the ' + subject", fallback="Describe the picture")
+    subject = Input("subject", string, default="cat")
+    prompt = Input("prompt", string, default="", label=hint, widget=StringWidget(placeholder=hint))
+    schema = NodeSchema(
+        "test.hint",
+        body=(subject, prompt, Note("summary", hint), Button("clear", hint, (Reset("prompt"),))),
+        title_suffix=hint,
+    )
+    wire = schema_to_wire(schema)
+    expected = {"formula": "'Describe the ' + subject", "fallback": "Describe the picture"}
+    rows = cast("list[dict[str, Any]]", wire["body"])
+    assert rows[1]["widget"]["placeholder"] == expected
+    assert (
+        rows[1]["label"] == rows[2]["text"] == rows[3]["label"] == wire["titleSuffix"] == expected
+    )
+    assert schema_from_wire(wire) == schema
+    plain = replace(schema, body=(subject, Input("prompt", string, default="")), title_suffix="")
+    assert schema_signature(schema) == schema_signature(plain)
+    assert schema_signature(elaborate(schema, {"subject": "cat"}, {}, {})) == schema_signature(
+        elaborate(plain, {"subject": "cat"}, {}, {})
+    )
+
+    for fallback in (None, ""):
+        changed = replace(prompt, widget=StringWidget(placeholder=Formula(hint.text, fallback)))
+        changed_schema = replace(schema, body=(subject, changed))
+        encoded = schema_to_wire(changed_schema)
+        descriptor = cast("list[dict[str, Any]]", encoded["body"])[1]["widget"]["placeholder"]
+        assert descriptor == {"formula": hint.text, **({"fallback": ""} if fallback == "" else {})}
+        assert schema_from_wire(encoded) == changed_schema
+
+    for widget in (
+        NumberWidget(min=Formula("1", fallback="one")),
+        NumberWidget(step=2, offset=Formula("1", fallback="one")),
+        StringWidget(completions=Formula("['cat']", fallback="cat")),
+    ):
+        socket = string if isinstance(widget, StringWidget) else TypeExpr.concrete("INT")
+        with pytest.raises(ValueError, match="fallback.*text presentation"):
+            NodeSchema("test.bad_hint", body=(Input("value", socket, widget=widget),))
+    with pytest.raises(ValueError, match="fallback.*text presentation"):
+        replace(schema, body=(subject, replace(prompt, visible=Formula("True", fallback="yes"))))
+    with pytest.raises(ValueError, match="fallback must be text"):
+        Formula("subject", fallback=cast("Any", 42))
+    for malformed in (None, 7, {"formula": "subject", "fallback": "hint", "extra": True}):
+        bad = schema_to_wire(schema)
+        cast("list[dict[str, Any]]", bad["body"])[1]["widget"]["placeholder"] = (
+            malformed
+            if isinstance(malformed, dict)
+            else {"formula": "subject", "fallback": malformed}
+        )
+        with pytest.raises(ValueError):
+            schema_from_wire(bad)
+
+
 def test_read_only_and_disabled_inputs_are_layout_and_may_read_editor_only_state() -> None:
     from dinkster_schema.body import Formula, State
     from dinkster_schema.model import Input, NodeSchema, TypeExpr

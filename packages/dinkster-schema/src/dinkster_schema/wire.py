@@ -222,7 +222,7 @@ def _widget_descriptor_to_wire(
         if widget.multiline is not None:
             string_wire["multiline"] = widget.multiline
         if widget.placeholder is not None:
-            string_wire["placeholder"] = widget.placeholder
+            string_wire["placeholder"] = _formula_to_wire(widget.placeholder)
         if widget.dynamic_prompts is not None:
             string_wire["dynamicPrompts"] = widget.dynamic_prompts
         if isinstance(widget.completions, (body.Formula, body.Lookup)):
@@ -614,8 +614,8 @@ def _widget_descriptor_from_wire(
         if "multiline" in widget_data and type(multiline) is not bool:
             raise ValueError("STRING widget multiline must be a boolean")
         placeholder = widget_data.get("placeholder")
-        if "placeholder" in widget_data and type(placeholder) is not str:
-            raise ValueError("STRING widget placeholder must be a string")
+        if "placeholder" in widget_data:
+            placeholder = _text_or_formula_from_wire(placeholder, "STRING widget placeholder")
         dynamic_prompts = widget_data.get("dynamicPrompts")
         if "dynamicPrompts" in widget_data and type(dynamic_prompts) is not bool:
             raise ValueError("STRING widget dynamicPrompts must be a boolean")
@@ -671,7 +671,7 @@ def _widget_descriptor_from_wire(
             completions = TextCompletions(items=tuple(items))
         return StringWidget(
             multiline=cast("bool | None", multiline),
-            placeholder=cast("str | None", placeholder),
+            placeholder=cast("str | body.Formula | None", placeholder),
             dynamic_prompts=cast("bool | None", dynamic_prompts),
             completions=completions,
         )
@@ -1938,7 +1938,10 @@ def _camel(name: str) -> str:
 def _formula_to_wire(value: object) -> object:
     """Text or a flag as itself, a formula or a lookup as an object."""
     if isinstance(value, body.Formula):
-        return {"formula": value.text}
+        return {
+            "formula": value.text,
+            **({"fallback": value.fallback} if value.fallback is not None else {}),
+        }
     if isinstance(value, body.Lookup):
         return _lookup_to_wire(value)
     return value
@@ -1947,8 +1950,11 @@ def _formula_to_wire(value: object) -> object:
 def _formula_from_wire(value: object, field: str) -> object:
     if isinstance(value, dict):
         data = cast("dict[str, Any]", value)
-        if set(data) == {"formula"}:
-            return body.Formula(_expect_str(data["formula"], f"{field}.formula"))
+        if "formula" in data and set(data) <= {"formula", "fallback"}:
+            return body.Formula(
+                _expect_str(data["formula"], f"{field}.formula"),
+                _expect_str(data["fallback"], f"{field}.fallback") if "fallback" in data else None,
+            )
         if "lookup" in data:
             return _lookup_from_wire(data, field)
         raise ValueError(f"{field} must be a value, a formula or a lookup")
@@ -2449,7 +2455,7 @@ def body_row_from_wire(data: dict[str, Any], wire_version: int) -> body.BodyRow 
         common = _common_from_wire(rest, "button")
         return body.Button(
             _expect_str(rest.get("id"), "button.id"),
-            _expect_str(common.pop("label", None), "button.label"),
+            cast("body.TextOrFormula", common.pop("label", "")),
             _steps_from_wire(rest.get("steps"), "button.steps", wire_version),
             enabled=cast("Any", _formula_from_wire(rest.get("enabled", True), "button.enabled")),
             disabled_reason=cast(
