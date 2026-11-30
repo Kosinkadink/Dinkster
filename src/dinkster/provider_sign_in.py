@@ -164,7 +164,9 @@ def add_provider_sign_in_routes(
                 flow.state = secrets.token_urlsafe(32)
                 flow.verifier = secrets.token_urlsafe(48)
                 return_url = browser_return_url(
-                    request.headers.get("Origin"), f"{request.scheme}://{request.host}"
+                    request.headers.get("Origin"),
+                    f"{request.scheme}://{request.host}",
+                    same_origin=request.headers.get("Sec-Fetch-Site") == "same-origin",
                 )
                 allowed_page, page_headers = sign_in_page(
                     "Sign-in complete",

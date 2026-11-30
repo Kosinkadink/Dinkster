@@ -14,8 +14,8 @@ from urllib.parse import urlsplit
 from .frontend import discover_frontend_bundle
 
 
-def browser_return_url(origin: str | None, request_origin: str) -> str | None:
-    if origin is None or origin != request_origin:
+def browser_return_url(origin: str | None, request_origin: str, *, same_origin: bool) -> str | None:
+    if origin is None or (origin != request_origin and not same_origin):
         return None
     try:
         parsed = urlsplit(origin)

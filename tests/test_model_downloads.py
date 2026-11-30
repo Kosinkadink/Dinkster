@@ -3804,7 +3804,7 @@ def test_provider_oauth_pkce_device_and_cancellation_are_owner_bound(
                 path + "?scope=local",
                 json={"method": "pkce"},
                 headers={
-                    "Origin": str(client.make_url("/")).rstrip("/"),
+                    "Origin": "http://localhost:47659",
                     "Sec-Fetch-Site": "same-origin",
                 },
             )
@@ -3833,7 +3833,7 @@ def test_provider_oauth_pkce_device_and_cancellation_are_owner_bound(
                 page = await callback.text()
                 assert callback.content_type == "text/html"
                 assert "You can return to Dinkster to continue your download." in page
-                assert f'href="{client.make_url("/")}"' in page
+                assert 'href="http://localhost:47659/"' in page
                 assert "synthetic-code" not in page
                 replay = await browser.get(
                     query["redirect_uri"][0],
