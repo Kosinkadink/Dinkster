@@ -22,7 +22,7 @@ class RowNames(Node):
         number = TypeExpr.concrete("FLOAT")
         widget = NumberWidget(step=0.1)
         return NodeSchema(
-            node_type="example.rows.names",
+            node_type="example-row-names.names",
             display_name="Fixture row names",
             category="examples",
             body=(

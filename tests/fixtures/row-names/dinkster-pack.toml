@@ -3,7 +3,7 @@ name = "example-row-names"
 version = "0.0.1"
 engine = ">=0.0.3,<0.1"
 publisher = "fixture-author"
-namespaces = ["example.rows"]
+namespaces = ["example-row-names"]
 requires = []
 
 [pack.sandbox]
