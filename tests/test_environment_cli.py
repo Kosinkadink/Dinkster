@@ -8,6 +8,7 @@ import io
 import json
 import marshal
 import os
+import re
 import shlex
 import shutil
 import struct
@@ -2612,7 +2613,12 @@ def test_catalog_recommends_only_the_matching_graphics_build(
                         {
                             "gpu": int(card["id"]),
                             "asic": {"market_name": card["name"]},
-                            "driver": {"version": card["driver"]},
+                            "driver": {
+                                "version": f"Linuxversion{card['driver']}-generic"
+                                if system == "linux"
+                                and re.fullmatch(r"\d+(?:\.\d+)*", str(card["driver"]))
+                                else card["driver"]
+                            },
                             "bus": {"bdf": card_address(card)},
                             "vram": {"size": {"value": 8192, "unit": "MB"}},
                         }
@@ -2673,7 +2679,10 @@ def test_catalog_recommends_only_the_matching_graphics_build(
     brand = {"nvidia": "NVIDIA", "amd": "AMD", "intel": "Intel"}[vendor]
     assert result["variant"] == "fixture-" + vendor
     assert result["buildLabel"] == f"{brand} graphics"
-    assert result["buildReason"] == f"Needs {brand} driver 31.2 or newer."
+    requirement = (
+        "Linux kernel" if native and system == "linux" and vendor == "amd" else f"{brand} driver"
+    )
+    assert result["buildReason"] == f"Needs {requirement} 31.2 or newer."
     assert result["graphicsVendor"] == vendor
     assert result["gpus"] == [card_id(cards[0])]
     assert result["detectedCards"][0]["memoryMiB"] == (
@@ -2702,14 +2711,33 @@ def test_catalog_recommends_only_the_matching_graphics_build(
             assert result["gpus"] == ["GPU-6c366b7d79f7989f"]
             assert result["detectedCards"][0]["name"] == "Radeon test board"
             assert result["detectedCards"][0]["driver"] == "31.2.0"
+            assert result["detectedCards"][0]["driverSource"] == "kernel"
+            assert result["choices"][0]["reason"] == "Needs Linux kernel 31.2 or newer."
             assert result["detectedCards"][0]["memoryMiB"] == 12288
             assert result["unusableCards"] == []
         monkeypatch.setattr(environment_hardware.platform, "release", lambda: "31.1.9-42-generic")
         result = catalog()
         assert [choice["variant"] for choice in result["choices"]] == ["fixture-cpu"]
         assert result["unusableCards"][0]["reason"] == "driver-too-old"
-        sysfs_amd = False
+        assert result["unusableCards"][0]["driverSource"] == "kernel"
         del cards[0]["detectionError"]
+        cards[0]["driver"] = "999.0"
+        # Vendor-tool enrichment cannot replace the running kernel's value/source.
+        result = catalog()
+        assert result["detectedCards"][0]["driver"] == "31.1.9"
+        assert result["unusableCards"][0]["minimumDriver"] == "31.2"
+        module = tmp_path / "amdgpu/module"
+        module.mkdir()
+        for release in ["1.0", "999.0"]:
+            (module / "version").write_text(release)
+            result = catalog()
+            assert [choice["variant"] for choice in result["choices"]] == ["fixture-cpu"]
+            assert result["detectedCards"][0]["driver"] == release
+            assert result["detectedCards"][0]["driverSource"] == "module"
+            assert result["unusableCards"][0]["reason"] == "driver-too-old"
+            assert "minimumDriver" not in result["unusableCards"][0]
+        (module / "version").unlink()
+        sysfs_amd = False
     cards[0]["driver"] = "31.1"
     result = catalog()
     assert result["variant"] is None and result["refusal"] is None
@@ -2723,6 +2751,11 @@ def test_catalog_recommends_only_the_matching_graphics_build(
             "reason": "driver-too-old",
             "minimumDriver": "31.2",
             "driver": "31.1",
+            **(
+                {"driverSource": "kernel"}
+                if native and system == "linux" and vendor == "amd"
+                else {}
+            ),
         }
     ]
     failures = [(reason, reason) for reason in ["detection-tool-missing", "detection-tool-failed"]]

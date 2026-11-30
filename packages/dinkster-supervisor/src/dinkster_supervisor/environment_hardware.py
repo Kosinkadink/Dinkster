@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, NotRequired, TypedDict, cast
+from typing import Any, Literal, NotRequired, TypedDict, cast
 
 
 class GraphicsCard(TypedDict):
@@ -25,6 +25,7 @@ class GraphicsCard(TypedDict):
     detectionError: NotRequired[str]
     detectionTool: NotRequired[str]
     pciAddress: NotRequired[str]
+    driverSource: NotRequired[Literal["kernel", "module"]]
 
 
 def hardware_command(arguments: list[str]) -> str:
@@ -75,6 +76,9 @@ def card_inventory() -> list[GraphicsCard] | None:
                             if (device / "driver").resolve(strict=True).name != "amdgpu":
                                 continue
                             module_version = device / "driver/module/version"
+                            card["driverSource"] = (
+                                "module" if module_version.is_file() else "kernel"
+                            )
                             release = (
                                 module_version.read_text().strip()
                                 if module_version.is_file()
@@ -89,7 +93,6 @@ def card_inventory() -> list[GraphicsCard] | None:
                                 or int(identifier, 16) == 0
                             ):
                                 continue
-                            # Inbox amdgpu follows the kernel, as reported by AMD SMI.
                             card.update(
                                 id=f"GPU-{identifier}", name="AMD graphics", driver=kernel[1]
                             )
@@ -262,9 +265,11 @@ def vendor_cards(vendor: str, tool: str) -> list[GraphicsCard]:
                 continue
             if not isinstance(name, str) or not isinstance(driver, str):
                 continue
+            source: Literal["kernel", "module"] | None = None
             if vendor == "amd" and sys.platform == "linux":
                 # AMD SMI reports the kernel build string for inbox amdgpu drivers.
                 kernel = re.match(r"Linuxversion(\d+(?:\.\d+)+)(?=[-+(])", driver)
+                source = "kernel" if kernel is not None else "module"
                 if kernel is not None:
                     driver = kernel[1]
             cards.append(
@@ -278,6 +283,8 @@ def vendor_cards(vendor: str, tool: str) -> list[GraphicsCard]:
                     "pciAddress": address,
                 }
             )
+            if source is not None:
+                cards[-1]["driverSource"] = source
     return [
         card
         for card in cards
@@ -338,6 +345,9 @@ def detect_graphics_cards() -> list[GraphicsCard] | None:
             if match is not None:
                 if vendor == "amd" and sys.platform == "linux" and card["id"].startswith("GPU-"):
                     match["id"] = card["id"]
+                if vendor == "amd" and "driverSource" in card:
+                    match["driverSource"] = card["driverSource"]
+                    match["driver"] = card["driver"]
                 remaining.remove(match)
             else:
                 unmatched.append(card)
@@ -382,6 +392,7 @@ def supported_cards(base: dict[str, object], cards: list[GraphicsCard]) -> list[
         for card in cards
         if card.get("vendor", "nvidia") == vendor
         and not card.get("detectionError")
+        and not (vendor == "amd" and card.get("driverSource") == "module")
         and (driver := card["driver"]) is not None
         and version(driver) >= version(cast("str", limits["minimumDriver"]))
         and (
@@ -461,6 +472,8 @@ def unusable_cards(
             "name": card["name"] or None,
             "vendor": vendor,
         }
+        if "driverSource" in card:
+            facts["driverSource"] = card["driverSource"]
         if not bases:
             facts["reason"] = "no-published-build"
         elif error := card.get("detectionError"):
@@ -476,6 +489,8 @@ def unusable_cards(
                 reason="detection-tool-failed",
                 tool={"nvidia": "nvidia-smi", "amd": "amd-smi", "intel": "xpu-smi"}[vendor],
             )
+        elif vendor == "amd" and card.get("driverSource") == "module":
+            facts.update(reason="driver-too-old", driver=card["driver"])
         else:
             limits = [cast("dict[str, str | None]", base[vendor]) for base in bases]
             if vendor == "nvidia":
@@ -506,7 +521,7 @@ def unusable_cards(
     return result
 
 
-def build_reason(base: dict[str, object]) -> str:
+def build_reason(base: dict[str, object], cards: list[GraphicsCard]) -> str:
     vendor = graphics_vendor(base)
     if vendor is None:
         if cast("dict[str, str]", base["platform"])["os"] == "macos":
@@ -515,6 +530,14 @@ def build_reason(base: dict[str, object]) -> str:
     limits = cast("dict[str, str | None]", base[vendor])
     minimum = ".".join(str(part) for part in version(cast("str", limits["minimumDriver"])))
     brand = {"nvidia": "NVIDIA", "amd": "AMD", "intel": "Intel"}[vendor]
+    if vendor == "amd" and cast("dict[str, str]", base["platform"])["os"] == "linux":
+        source = next(
+            (card.get("driverSource") for card in cards if card.get("vendor") == vendor), None
+        )
+        if source == "kernel":
+            return f"Needs Linux kernel {minimum} or newer."
+        if source == "module":
+            return "Needs a newer AMD driver."
     return f"Needs {brand} driver {minimum} or newer."
 
 
@@ -603,7 +626,9 @@ def hardware_selection(
                 "variant": name,
                 "vendor": graphics_vendor(manifests[name]),
                 "label": manifests[name].get("displayName", build_label(name)),
-                "reason": build_reason(manifests[name]),
+                "reason": build_reason(
+                    manifests[name], [card for card in cards if card["id"] in assignments[name]]
+                ),
                 "gpus": assignments[name],
             }
             for name in builds
@@ -613,7 +638,11 @@ def hardware_selection(
         "buildLabel": manifests[variant].get("displayName", build_label(variant))
         if variant is not None
         else None,
-        "buildReason": build_reason(manifests[variant]) if variant is not None else None,
+        "buildReason": build_reason(
+            manifests[variant], [card for card in cards if card["id"] in assignments[variant]]
+        )
+        if variant is not None
+        else None,
         "gpus": assignments[variant] if variant is not None else [],
         "refusal": None
         if builds
