@@ -1314,6 +1314,57 @@ def test_stopping_home_cannot_leave_an_owned_start_running(
     run_scenario(scenario())
 
 
+def test_installation_rename_updates_home_labels_and_refuses_invalid_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "home"))
+    root, other = tmp_path / "installation", tmp_path / "other"
+    root.mkdir()
+    other.mkdir()
+
+    async def scenario() -> None:
+        engine = TestServer(make_engine("main"))
+        await engine.start_server()
+
+        async def start(target: OpenTarget, found: Callable[[str], None]) -> str:
+            return str(engine.make_url("")).rstrip("/")
+
+        home = Home(
+            installations=lambda: frozenset((root, other)), start=start, stop=lambda _: None
+        )
+        async with engine, TestClient(TestServer(create_home_app(home, frontend=None))) as client:
+            assert (await client.post("/supervisor/engine", json={"root": str(root)})).status == 200
+            await wait_for(client, lambda status: status["state"] == "ready")
+            for target in (root, other):
+                response = await client.put(
+                    "/supervisor/installations/name",
+                    json={"root": str(target), "name": "  Short film  "},
+                )
+                assert response.status == 200, await response.text()
+                assert (await response.json())["name"] == "Short film"
+            for name in ("", "  ", "bad\nname", "bad\x7fname", None, 5):
+                refused = await client.put(
+                    "/supervisor/installations/name", json={"root": str(root), "name": name}
+                )
+                assert refused.status == 400, await refused.text()
+                assert (await refused.json())["error"] == "invalid-name"
+            unknown = await client.put(
+                "/supervisor/installations/name",
+                json={"root": str(tmp_path / "unknown"), "name": "No"},
+            )
+            assert unknown.status == 404
+            rows = (await (await client.get("/supervisor/installations")).json())["installations"]
+            assert {row["root"]: row["name"] for row in rows} == {
+                str(root): "Short film",
+                str(other): "Short film",
+            }
+            status = await (await client.get("/supervisor/status")).json()
+            assert status["open"]["name"] == "Short film"
+            assert status["state"] == "ready"
+
+    run_scenario(scenario())
+
+
 @pytest.mark.parametrize("rolled_back", [False, True])
 def test_retained_release_is_not_an_installation_after_update_or_existing_rollback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rolled_back: bool
