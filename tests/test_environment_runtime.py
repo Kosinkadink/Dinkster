@@ -46,6 +46,7 @@ parser.add_argument('--engine-state-root')
 parser.add_argument('--prepare-stale-catalogs', action='store_true')
 parser.add_argument('--allow-mount-changes', action='store_true')
 parser.add_argument('--sandbox-packs', action='store_true')
+parser.add_argument('--sandbox-grant-gpu', action='append', default=[])
 parser.add_argument('--sandbox-network-policy')
 parser.add_argument('--allow-origin', action='append')
 args = parser.parse_args()
@@ -67,6 +68,8 @@ class Handler(BaseHTTPRequestHandler):
             body = {'root': args.engine_state_root}
         elif self.path == '/api/sandbox':
             body = {'sandboxPacks': args.sandbox_packs}
+        elif self.path == '/api/gpu-grants':
+            body = args.sandbox_grant_gpu
         elif self.path == '/api/generation':
             body = {'generation': args.generation}
         else:
@@ -2106,7 +2109,39 @@ def test_doctor_sandbox_uses_selected_generation_readiness(
 def test_sandbox_selection_reaches_engine_and_cannot_reuse_an_unsandboxed_engine(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from dinkster_registry import LockedPack, Lockfile
+
     make_generation(tmp_path)
+    generation = tmp_path / "builds/1"
+    names = ("generation", "offline", "part-generation")
+    (generation / "dinkster.lock").write_text(
+        Lockfile.of(
+            [LockedPack(name, "1.2", "blake3:" + "a" * 64, "", (name,)) for name in names]
+        ).record_json()
+    )
+    for name in names:
+        source = generation / "pack-sources" / name
+        source.mkdir(parents=True)
+        (source / "dinkster-pack.toml").write_text(
+            f'[pack]\nname="{name}"\nnamespaces=["{name}"]\n'
+            '[pack.entry]\nnodes="nodes:NODES"\n'
+            f"[pack.sandbox]\ngpu={str(name == 'generation').lower()}\n"
+            + (
+                '[[pack.parts]]\nname="extra"\n[pack.parts.entry]\nnodes="nodes:NODES"\n'
+                "[pack.parts.sandbox]\ngpu=true\n"
+                if name == "part-generation"
+                else ""
+            )
+        )
+    (tmp_path / "dinkster/__init__.py").write_text(
+        "from pkgutil import extend_path\n__path__ = extend_path(__path__, __name__)\n"
+        "__version__ = '0.0.20'\n"
+    )
+    (tmp_path / "dinkster/manager.py").write_text(
+        "import json, sys\nfrom pathlib import Path\n"
+        "from dinkster.generation_packs import generation_pack_metadata\n"
+        "print(json.dumps({'packs': generation_pack_metadata(Path(sys.argv[-1]))}))\n"
+    )
     monkeypatch.setattr(
         "dinkster_supervisor.environment_runtime.sandbox_readiness",
         lambda *_: {"available": True, "detail": "available"},
@@ -2117,6 +2152,10 @@ def test_sandbox_selection_reaches_engine_and_cannot_reuse_an_unsandboxed_engine
             start_engine(tmp_path, 1, "main", port, sandbox_packs=sandboxed)
             with urlopen(f"http://127.0.0.1:{port}/api/sandbox") as response:  # noqa: S310
                 assert json.loads(response.read()) == {"sandboxPacks": sandboxed}
+            with urlopen(f"http://127.0.0.1:{port}/api/gpu-grants") as response:  # noqa: S310
+                assert json.loads(response.read()) == (
+                    ["generation", "part-generation"] if sandboxed else []
+                )
             with pytest.raises(EnvironmentError, match="sandbox selection changed"):
                 start_engine(tmp_path, 1, "main", port, sandbox_packs=not sandboxed)
             binding = engine_assignments(tmp_path, 1)[0]
