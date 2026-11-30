@@ -978,6 +978,68 @@ def test_home_source_field_refusals_and_destination_space(
     run_scenario(scenario())
 
 
+def test_home_shutdown_reaps_pending_setup_plans(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launch = asyncio.create_subprocess_exec
+    children: list[asyncio.subprocess.Process] = []
+    ready = asyncio.Event()
+
+    async def stalled(*_args: object, **kwargs: Any) -> asyncio.subprocess.Process:
+        child = await launch(
+            sys.executable,
+            "-I",
+            "-c",
+            "import threading; print('ready', flush=True); threading.Event().wait()",
+            **kwargs,
+        )
+        assert child.stdout is not None
+        assert await child.stdout.readline() == b"ready\n"
+        children.append(child)
+        ready.set()
+        return child
+
+    monkeypatch.setattr(home_setup.asyncio, "create_subprocess_exec", stalled)
+    monkeypatch.setattr(
+        home_setup,
+        "setup_facts",
+        lambda *_args: {
+            "engineRelease": "engine",
+            "baseId": "base",
+            "variant": "linux-cpu",
+            "refusal": None,
+        },
+    )
+
+    async def scenario() -> None:
+        home = Home()
+        async with TestClient(TestServer(create_home_app(home, frontend=None))) as client:
+            request = asyncio.ensure_future(
+                client.get("/supervisor/setup", params={"root": str(tmp_path / "new")})
+            )
+            try:
+                await ready.wait()
+                response = await client.post("/supervisor/shutdown")
+                assert response.status == 200
+                assert (await response.json())["status"] == "stopped"
+                assert len(children) == 1 and children[0].returncode is not None
+                response = await client.get(
+                    "/supervisor/setup", params={"root": str(tmp_path / "later")}
+                )
+                assert response.status == 400
+                assert (await response.json())["error"] == "home-stopping"
+                assert len(children) == 1
+            finally:
+                for child in children:
+                    if child.returncode is None:
+                        child.kill()
+                    await child.wait()
+                request.cancel()
+                await asyncio.gather(request, return_exceptions=True)
+
+    run_scenario(scenario())
+
+
 def test_home_git_refs_timeout_terminates_child(monkeypatch: pytest.MonkeyPatch) -> None:
     from dinkster_supervisor import home_sources
 

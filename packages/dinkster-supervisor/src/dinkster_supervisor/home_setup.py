@@ -76,14 +76,28 @@ async def environment_command(root: Path, *arguments: str) -> dict[str, object]:
     ]
     if context is not None:
         command = context.environment_command("--root", str(root), *arguments)
-    process = await asyncio.create_subprocess_exec(
-        *command,
-        *(("--mirror", RELEASE_MIRROR) if arguments[0] in {"setup", "update"} else ()),
-        "--json",
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
+    launching = asyncio.create_task(
+        asyncio.create_subprocess_exec(
+            *command,
+            *(("--mirror", RELEASE_MIRROR) if arguments[0] in {"setup", "update"} else ()),
+            "--json",
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+        )
     )
-    output, _ = await process.communicate()
+    planning = "--plan" in arguments
+    try:
+        # Recover the child even when shutdown interrupts a read-only launch.
+        process = await asyncio.shield(launching) if planning else await launching
+        output, _ = await process.communicate()
+    except asyncio.CancelledError:
+        if planning:
+            process = await launching
+            if process.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    process.kill()
+            await process.communicate()
+        raise
     result = cast("dict[str, object]", json.loads(output))
     if (
         process.returncode
@@ -303,10 +317,25 @@ class SetupJobs:
         self._running_plan: dict[str, object] | None = None
         self._cancelled_roots: dict[Path, str] = {}
         self._task: asyncio.Task[None] | None = None
+        self._planning: set[asyncio.Task[dict[str, object]]] = set()
         self._progress: Path | None = None
         self._lock = asyncio.Lock()
         self._progress_lock = asyncio.Lock()
         self._closed = False
+
+    async def _plan_command(self, root: Path, *arguments: str) -> dict[str, object]:
+        if self._closed:
+            raise SetupRefused("home-stopping", "Home is stopping. No new plan was started.")
+        task = asyncio.create_task(environment_command(root, *arguments, "--plan"))
+        self._planning.add(task)
+        try:
+            return await task
+        except asyncio.CancelledError:
+            if self._closed:
+                raise SetupRefused("home-stopping", "Home stopped planning.") from None
+            raise
+        finally:
+            self._planning.discard(task)
 
     @property
     def busy(self) -> bool:
@@ -339,7 +368,7 @@ class SetupJobs:
         pack_identity = None
         if facts["engineRelease"] is not None:
             try:
-                result = await environment_command(
+                result = await self._plan_command(
                     root,
                     "setup",
                     "--channel",
@@ -351,7 +380,6 @@ class SetupJobs:
                     "--base-id",
                     cast("str", facts["baseId"]),
                     "--estimate-packs",
-                    "--plan",
                 )
             except (OSError, ValueError):
                 if facts["refusal"] is None:
@@ -579,7 +607,7 @@ class SetupJobs:
             }
             if not refusals:
                 try:
-                    result = await environment_command(root, *arguments, "--plan")
+                    result = await self._plan_command(root, *arguments)
                     facts["approval"] = result["sourceApproval"]
                 except (OSError, ValueError) as error:
                     facts["refusal"] = refusal(error)
@@ -846,6 +874,10 @@ class SetupJobs:
     async def close(self) -> None:
         async with self._lock:
             self._closed = True
+            planning = tuple(self._planning)
+            for task in planning:
+                task.cancel()
+            await asyncio.gather(*planning, return_exceptions=True)
             if self._task is not None and not self._task.done():
                 assert self.active_job is not None
                 await self.cancel(cast("str", self.active_job["id"]))
