@@ -333,7 +333,7 @@ class SetupJobs:
             and str(resolved) == self._running_plan["root"]
             and channel == self._running_plan["channel"]
             and variant in (None, self._running_plan["variant"])
-            and name == self._running_plan.get("name")
+            and name in (None, self._running_plan.get("name"))
         ):
             return self._running_plan
         identity = self._cancelled_roots.get(resolved)

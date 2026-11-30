@@ -762,6 +762,8 @@ environment.main()
                 str(tmp_path / "store"),
                 "--port",
                 str(free_port()),
+                "--name",
+                "Feature branch",
                 "--yes",
             )
         )["current"] == 1
@@ -781,6 +783,7 @@ environment.main()
                     "root": str(root),
                     "engine": {"kind": "folder", "location": str(source)},
                     "editor": {"kind": "folder", "location": str(editor)},
+                    "name": "Source build",
                 },
             )
             assert response.status == 200, await response.text()
@@ -819,6 +822,10 @@ environment.main()
                 assert not progress.with_name(progress.name + ".cancel").exists()
                 return
             assert job["state"] == "completed", json.dumps(job)
+            installations = await (await client.get("/supervisor/installations")).json()
+            assert [(row["root"], row.get("name")) for row in installations["installations"]] == [
+                (str(root), "Source build")
+            ]
             engine_url = str(
                 next(row for row in engine_status(root) if row["name"] == "main")["url"]
             )
@@ -853,6 +860,10 @@ environment.main()
             assert job["state"] == "completed", job
             current = (root / "current").read_text().strip()
             assert current == "3"
+            installations = await (await client.get("/supervisor/installations")).json()
+            assert [(row["root"], row.get("name")) for row in installations["installations"]] == [
+                (str(root), "Source build")
+            ]
             restored = json.loads(
                 (root / "builds" / current / "development-sources.json").read_text()
             )
@@ -1947,7 +1958,9 @@ environment.preparation_progress = progress
         async with TestClient(TestServer(app)) as client:
             created = await client.post("/api/projects", json={"id": "film", "name": "Film"})
             assert created.status == 200
-            response = await client.get("/supervisor/setup", params={"root": str(root)})
+            response = await client.get(
+                "/supervisor/setup", params={"root": str(root), "name": "Feature branch"}
+            )
             assert response.status == 200, await response.text()
             plan = (await response.json())["plan"]
             assert plan["refusal"] is None and plan["variant"] == "fixture-cpu"
@@ -2108,6 +2121,12 @@ environment.preparation_progress = progress
                 assert all(path.read_bytes() == content for path, content in journals.items())
             assert job["state"] == "completed", job.get("error")
             assert job["installation"] == {"root": str(root), "engine": "main"}
+            installations = await (await client.get("/supervisor/installations")).json()
+            assert [(row["root"], row.get("name")) for row in installations["installations"]] == [
+                (str(root), "Feature branch")
+            ]
+            status = await (await client.get("/supervisor/status")).json()
+            assert status["open"]["name"] == "Feature branch"
             assert root in known_installations()
             assert (root / "current").read_text().strip() == "1"
             assert home.target is not None and home.target.root == root
