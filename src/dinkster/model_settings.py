@@ -151,11 +151,11 @@ def _windows_children(path: Path) -> dict[str, object]:
                 return {"status": "truncated", "entries": []}
             handle = kernel.CreateFileW(str(part), 0x81, 3, None, 3, 0x02200000, None)
             if handle == ctypes.c_void_p(-1).value:
-                raise getattr(ctypes, "WinError")()  # noqa: B009
+                raise getattr(ctypes, "WinError")(getattr(ctypes, "get_last_error")())  # noqa: B009
             handles.append(handle)
             attributes = ctypes.create_string_buffer(8)
             if not kernel.GetFileInformationByHandleEx(handle, 9, attributes, len(attributes)):
-                raise getattr(ctypes, "WinError")()  # noqa: B009
+                raise getattr(ctypes, "WinError")(getattr(ctypes, "get_last_error")())  # noqa: B009
             flags = struct.unpack_from("=I", attributes.raw)[0]
             if flags & 0x400 or not flags & 0x10:
                 return {"status": "unavailable", "reason": "changed"}
