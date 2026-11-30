@@ -127,18 +127,19 @@ class ModelLocation:
 
     def children(self) -> dict[str, object]:
         """Observe one level only; child links remain untraversed boundaries."""
+        if os.name != "posix":
+            return {"status": "unavailable", "reason": "unsupported"}
         rows: list[dict[str, object]] = []
         deadline = time.monotonic() + 1.0
         status = "available"
         descriptor: int | None = None
         try:
             before = self.path.stat()
-            if os.name == "posix":
-                descriptor = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY)
-                opened = os.fstat(descriptor)
-                if (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino):
-                    return {"status": "unavailable", "reason": "changed"}
-            with os.scandir(descriptor if descriptor is not None else self.path) as entries:
+            descriptor = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY)
+            opened = os.fstat(descriptor)
+            if (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino):
+                return {"status": "unavailable", "reason": "changed"}
+            with os.scandir(descriptor) as entries:
                 for index, entry in enumerate(entries):
                     if index >= 4096 or time.monotonic() >= deadline:
                         status = "truncated"
