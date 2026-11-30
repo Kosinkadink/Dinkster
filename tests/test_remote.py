@@ -774,6 +774,125 @@ def test_tls_worker_receives_a_secret_only_while_its_account_trusts_that_machine
     run_scenario(scenario())
 
 
+def test_a_resumed_connection_gets_no_secret_for_an_invocation_admitted_before_it(
+    tmp_path: Path,
+) -> None:
+    """The daemon's secret request for an invocation admitted on the old stream
+    arrives only after the connection is cut and resumed; the resumed stream
+    carries no secret authority of its own, so the value is never sent."""
+
+    async def scenario() -> None:
+        proc, host, port = await start_service(secret_manifest(tmp_path), tmp_path, *TLS_ARGS)
+        held: list[tuple[dict[str, Any], list[bytes]]] = []
+        answers: list[tuple[dict[str, Any], list[bytes]]] = []
+        request_held = asyncio.Event()
+        streams: list[tuple[asyncio.StreamWriter, asyncio.StreamWriter, asyncio.Lock]] = []
+        upstream_tls = ssl.create_default_context(cafile=str(TLS_CERT))
+        downstream_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        downstream_tls.load_cert_chain(TLS_CERT, TLS_KEY)
+
+        async def relay(
+            engine_reader: asyncio.StreamReader, engine_writer: asyncio.StreamWriter
+        ) -> None:
+            first = not streams
+            service_reader, service_writer = await asyncio.open_connection(
+                host, port, ssl=upstream_tls
+            )
+            to_engine_lock = asyncio.Lock()
+            streams.append((engine_writer, service_writer, to_engine_lock))
+
+            async def to_service() -> None:
+                service_writer.write(await engine_reader.readexactly(len(TOKEN)))
+                while (frame := await read_frame(engine_reader)) is not None:
+                    if frame[0].get("type") == "secretResult":
+                        answers.append(frame)
+                    await write_frame(service_writer, *frame)
+
+            async def to_engine() -> None:
+                while (frame := await read_frame(service_reader)) is not None:
+                    if first and frame[0].get("type") == "resolveSecret":
+                        # Delivered only once the connection has been resumed.
+                        held.append(frame)
+                        request_held.set()
+                        continue
+                    async with to_engine_lock:
+                        await write_frame(engine_writer, *frame)
+
+            try:
+                await asyncio.wait(
+                    (asyncio.create_task(to_service()), asyncio.create_task(to_engine())),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            except (ConnectionError, asyncio.IncompleteReadError, ssl.SSLError):
+                pass
+            finally:
+                service_writer.close()
+                engine_writer.close()
+
+        trusted: set[str | None] = set()
+        resolver = AccountSecretResolver(
+            lambda name: ("synthetic-credential", "account"),
+            lambda owner, machine, approved: machine in trusted,
+        )
+        server = await asyncio.start_server(relay, "127.0.0.1", 0, ssl=downstream_tls)
+        relay_port = server.sockets[0].getsockname()[1]
+        registry = core_registry()
+        worker = remote_worker(
+            "127.0.0.1",
+            relay_port,
+            registry,
+            tls_ca_file=TLS_CERT,
+            engine_instance_id="resumed-secret-engine",
+        )
+        resumed: RemoteWorker | None = None
+        try:
+            await worker.start()
+            trusted.add(worker.machine_id)
+            engine = make_engine(registry, worker)
+            run = asyncio.create_task(
+                engine.run(
+                    Graph(nodes={"n": GraphNode("secretpack.length", {"key": "image-host"})}),
+                    ["n"],
+                    execution=ExecutionRuntime(
+                        worker, resolve_secret=resolver, secret_account_id="alice"
+                    ),
+                    cache_enabled=False,
+                )
+            )
+            await asyncio.wait_for(request_held.wait(), 10)
+            engine_writer, service_writer, _ = streams[0]
+            engine_writer.transport.abort()
+            service_writer.transport.abort()
+            assert await eventually(lambda: not worker.alive, timeout=10.0)
+            resumed = remote_worker(
+                "127.0.0.1",
+                relay_port,
+                registry,
+                tls_ca_file=TLS_CERT,
+                engine_instance_id="resumed-secret-engine",
+                resume_from=worker,
+            )
+            await resumed.start()
+            # The same daemon and certificate: only the stream changed.
+            assert worker.machine_id in trusted
+            engine_writer, _, lock = streams[-1]
+            async with lock:
+                await write_frame(engine_writer, *held[0])
+            with pytest.raises(ExecutionError, match="Secret execution failed"):
+                await asyncio.wait_for(run, 30)
+            ((answer, payloads),) = answers
+            assert answer["requestId"] == held[0][0]["requestId"]
+            assert (answer["available"], payloads) == (False, [])
+        finally:
+            if resumed is not None:
+                await resumed.close()
+            await worker.close()
+            server.close()
+            await stop_service(proc)
+
+    run_scenario(scenario())
+
+
 ACCESS_TOKEN = "synthetic-access-token"
 
 
