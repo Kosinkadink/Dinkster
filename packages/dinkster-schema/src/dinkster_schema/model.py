@@ -192,7 +192,7 @@ class TypeExpr:
             "record_field",
         ):
             raise ValueError(f"unknown TypeExpr kind: {self.kind!r}")
-        if not isinstance(self.display_name, str):
+        if not isinstance(cast(object, self.display_name), str):
             raise ValueError("record display_name must be a string")
         if self.display_name and self.kind != "record":
             raise ValueError(f"{self.kind} TypeExpr carries no record display name")
