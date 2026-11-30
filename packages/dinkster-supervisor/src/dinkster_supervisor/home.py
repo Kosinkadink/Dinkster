@@ -98,7 +98,17 @@ No recorded identity means ``projects: null``; unreadable usage answers 503.
 ``granted`` booleans. These describe next-start sandbox policy, not live devices.
 ``GET/PUT /supervisor/installations/sandbox`` reads/sets ``{root, sandboxPacks}``;
 new installations default off. ``GET`` on its ``/readiness`` subpath reports
-the selected engine's sandbox prerequisites. ``GET/POST/DELETE`` on
+the selected engine's sandbox prerequisites as ``format``, ``available`` and
+``detail``, plus ``platform`` (``windows``, ``linux``, ``macos``, ``linux-wsl``
+or ``unknown``), ``mechanism`` (``windows-process-container``, ``bubblewrap``,
+``seatbelt`` or ``unknown``) and ``status`` (``ok``, ``unknown`` or ``failed``).
+``ok`` means the check completed, not that the sandbox is available or enabled.
+The worker interpreter supplies the platform, including the Linux guest in WSL;
+neither the browser nor the Home host determines it. An older engine without
+these fields or no installed engine reports unknown; an unreadable, malformed
+or failed check reports failed with unknown platform/mechanism and unavailable.
+Existing availability/detail fields retain their meaning on older engines.
+``GET/POST/DELETE`` on
 ``/supervisor/installations/packs/internet`` reads/adds/removes a pack's
 effective addresses, including manifest requests. Reads take registered ``root``,
 ``pack`` and optional ``engine``; writes take those fields plus ``address``.
@@ -1740,6 +1750,9 @@ async def _handle_installation_sandbox(request: web.Request) -> web.Response:
                     "format": "dinkster.sandbox-readiness/1",
                     "available": False,
                     "detail": "Install an engine before enabling pack sandboxing.",
+                    "platform": "unknown",
+                    "mechanism": "unknown",
+                    "status": "unknown",
                 }
             )
             answer.update(report)

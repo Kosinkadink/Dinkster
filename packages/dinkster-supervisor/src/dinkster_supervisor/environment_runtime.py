@@ -128,46 +128,67 @@ def run_generation(root: Path, command: list[str]) -> int:
 
 def sandbox_readiness(root: Path, generation: int) -> dict[str, object]:
     """Ask the selected engine's worker launcher, not the tools host, about isolation."""
-    if (context := installation_context(root)) is not None:
-        return cast("dict[str, object]", context.call(root, "readiness", generation))
-    with generation_runtime_lock(root):
-        target = root / "builds" / str(generation)
-        Generation.read(target / "build.json")
-        try:
-            completed = subprocess.run(
-                [
-                    str(interpreter(target)),
-                    "-I",
-                    "-m",
-                    "dinkster_workers.doctor",
-                    "--sandbox-readiness",
-                    "--json",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=True,
-            )
-            value: object = json.loads(completed.stdout)
-            if not isinstance(value, dict):
-                raise ValueError("invalid sandbox readiness report")
-            report = cast("dict[str, object]", value)
-            detail = report.get("detail")
-            if (
-                report.get("format") != "dinkster.sandbox-readiness/1"
-                or type(report.get("available")) is not bool
-                or not isinstance(detail, str)
-                or not detail.strip()
-            ):
-                raise ValueError("invalid sandbox readiness report")
-            return report
-        except (OSError, ValueError, subprocess.SubprocessError):
-            return {
-                "format": "dinkster.sandbox-readiness/1",
-                "available": False,
-                "detail": "The selected engine could not report pack sandbox readiness. "
-                "Update or repair the engine, then check again.",
-            }
+    try:
+        if (context := installation_context(root)) is not None:
+            value: object = context.call(root, "readiness", generation)
+        else:
+            with generation_runtime_lock(root):
+                target = root / "builds" / str(generation)
+                Generation.read(target / "build.json")
+                completed = subprocess.run(
+                    [
+                        str(interpreter(target)),
+                        "-I",
+                        "-m",
+                        "dinkster_workers.doctor",
+                        "--sandbox-readiness",
+                        "--json",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=True,
+                )
+                value = json.loads(completed.stdout)
+        if not isinstance(value, dict):
+            raise ValueError("invalid sandbox readiness report")
+        report = cast("dict[str, object]", value)
+        detail = report.get("detail")
+        if (
+            report.get("format") != "dinkster.sandbox-readiness/1"
+            or type(report.get("available")) is not bool
+            or not isinstance(detail, str)
+            or not detail.strip()
+        ):
+            raise ValueError("invalid sandbox readiness report")
+        if not {"platform", "mechanism", "status"} & report.keys():
+            return {**report, "platform": "unknown", "mechanism": "unknown", "status": "unknown"}
+        mechanism = {
+            "linux": "bubblewrap",
+            "linux-wsl": "bubblewrap",
+            "windows": "windows-process-container",
+            "macos": "seatbelt",
+            "unknown": "unknown",
+        }.get(str(report.get("platform")))
+        if (
+            mechanism is None
+            or report.get("mechanism") != mechanism
+            or report.get("status") not in ("ok", "unknown", "failed")
+            or (report.get("status") == "ok") != (report.get("platform") != "unknown")
+            or (report.get("status") != "ok" and report["available"] is not False)
+        ):
+            raise ValueError("invalid sandbox platform report")
+        return report
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {
+            "format": "dinkster.sandbox-readiness/1",
+            "available": False,
+            "detail": "The selected engine could not report pack sandbox readiness. "
+            "Update or repair the engine, then check again.",
+            "platform": "unknown",
+            "mechanism": "unknown",
+            "status": "failed",
+        }
 
 
 def check_library_compatibility(root: Path, generation: int) -> None:
