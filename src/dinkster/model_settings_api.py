@@ -2,14 +2,18 @@
 
 GET /api/models/locations/{location}/children?revision=...&project=default
 reads the configured settings snapshot, never a caller-supplied path. The
-revision is the one advertised by GET /api/models/settings; refresh settings
-before discovery. children is {status: "available" | "truncated", entries:
+revision is the one advertised by GET /api/models/settings. Saved authority
+is checked before and after discovery; changes require refreshing settings.
+Legacy file rewrites conservatively require refresh even if only formatting
+changed. children is {status: "available" | "truncated", entries:
 [{name, kinds, state}]} or {status: "unavailable", reason}. kinds contains
 recognized canonical/alias kinds, otherwise an empty list. Entry state is
 available, unavailable or symlink; links are listed without reading targets.
 Only immediate directories, unreadable entries and link boundaries appear.
 Enumeration runs off-loop and stops after 4096 entries or one second; an OS
 call can outlast that cooperative budget. Truncated results are incomplete.
+POSIX reads pin the opened root descriptor; other platforms compare the
+root's identity before and after the path-based read.
 No byte total is inferred from discovery; GET /api/mounts owns folderSize.
 """
 
@@ -132,7 +136,14 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
         )
         if location is None:
             return web.json_response({"error": "unknown model location"}, status=404)
-        children = await run_owned_thread(location.children)
+        try:
+            if not await run_owned_thread(settings.is_current):
+                return web.json_response({"error": "model settings changed; refresh"}, status=409)
+            children = await run_owned_thread(location.children)
+            if not await run_owned_thread(settings.is_current):
+                return web.json_response({"error": "model settings changed; refresh"}, status=409)
+        except MountsError as exc:
+            return error_response(exc)
         require_operator(request)
         await validate_project(request, project)
         current = service.model_settings(settings=True)

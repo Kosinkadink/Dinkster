@@ -263,6 +263,7 @@ class MountService:
                 for row in self.settings_table.descriptors()
                 if row["source"] == "shared-models"
             }:
+                self._model_settings = settings
                 return ()
             candidate = self.copy_settings()
             for mount in settings.mounts(include_absent=True):

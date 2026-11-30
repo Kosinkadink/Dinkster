@@ -130,9 +130,15 @@ class ModelLocation:
         rows: list[dict[str, object]] = []
         deadline = time.monotonic() + 1.0
         status = "available"
+        descriptor: int | None = None
         try:
             before = self.path.stat()
-            with os.scandir(self.path) as entries:
+            if os.name == "posix":
+                descriptor = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY)
+                opened = os.fstat(descriptor)
+                if (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino):
+                    return {"status": "unavailable", "reason": "changed"}
+            with os.scandir(descriptor if descriptor is not None else self.path) as entries:
                 for index, entry in enumerate(entries):
                     if index >= 4096 or time.monotonic() >= deadline:
                         status = "truncated"
@@ -163,6 +169,9 @@ class ModelLocation:
             return {"status": "unavailable", "reason": "permission-denied"}
         except OSError:
             return {"status": "unavailable", "reason": "read-failed"}
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
         return {"status": status, "entries": sorted(rows, key=lambda row: str(row["name"]))}
 
     def mounts(self, priority: int, *, include_absent: bool = False) -> tuple[MountDef, ...]:
@@ -232,6 +241,7 @@ class ModelSettings:
     library: LibraryClient | None = field(default=None, compare=False, repr=False)
     _shared_revision: int | None = field(default=None, compare=False, repr=False)
     read_folders_while_running: bool = field(default=False, compare=False)
+    _legacy_document: str | None = field(default=None, compare=False, repr=False)
 
     @staticmethod
     def _shared(library: LibraryClient, **changes: object) -> dict[str, object]:
@@ -338,7 +348,8 @@ class ModelSettings:
             finally:
                 Path(temporary).unlink(missing_ok=True)
         try:
-            return cls.from_wire(json.loads(settings.read_text("utf-8")))
+            document = settings.read_text("utf-8")
+            return replace(cls.from_wire(json.loads(document)), _legacy_document=document)
         except (OSError, ValueError) as exc:
             raise MountsError(f"cannot load shared model settings: {exc}") from exc
 
@@ -442,6 +453,23 @@ class ModelSettings:
         if self._shared_revision is not None:
             return f"shared:{self._shared_revision}"
         return hashlib.sha256(json.dumps(self.to_wire(), sort_keys=True).encode()).hexdigest()
+
+    def is_current(self) -> bool:
+        """Check saved authority without expanding grants or enumerating model roots."""
+        if self.library is not None:
+            return self._shared(self.library)["revision"] == self._shared_revision
+        settings = self.path()
+        try:
+            if any(
+                settings.with_name(name).exists()
+                for name in ("model-settings.sqlite", "model-settings-migration.json")
+            ):
+                return False
+            return self._legacy_document is not None and (
+                settings.read_text("utf-8") == self._legacy_document
+            )
+        except (OSError, UnicodeError):
+            return False
 
     def save(self, expected_revision: str) -> None:
         if self.library is not None:

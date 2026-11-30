@@ -2672,20 +2672,23 @@ def test_read_only_model_root_exposes_present_kinds_and_keeps_real_failures(
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize("helper_storage", [False, True])
 def test_model_child_discovery_is_authorized_bounded_and_revision_checked(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, helper_storage: bool
 ) -> None:
     import asyncio
     import itertools
+    from dataclasses import replace
     from threading import Event
     from types import SimpleNamespace
 
     from aiohttp.test_utils import TestClient, TestServer
     from dinkster_assets import MountTable
+    from dinkster_library import LibraryClient
     from dinkster_server import create_app
     from dinkster_server.auth import Principal, StaticBearerAuthenticator
 
-    from dinkster.model_settings import ModelLocation
+    from dinkster.model_settings import ModelLocation, ModelSettings
     from dinkster.mounts_api import MountService, add_mount_routes
     from tests.async_scenarios import run_scenario
     from tests.test_mounts import SCHEMAS, make_engine
@@ -2711,8 +2714,19 @@ def test_model_child_discovery_is_authorized_bounded_and_revision_checked(
             {"id": "studio", "path": str(root), "mode": "read", "visibility": "opt-in"},
         ],
     }
-    saved.write_text(json.dumps(settings))
-    service = MountService(MountTable(), tmp_path / "mounts.toml", shared_models=True)
+    helper = LibraryClient(tmp_path / "library") if helper_storage else None
+
+    def write_settings(value: dict[str, object]) -> None:
+        if helper is None:
+            saved.write_text(json.dumps(value))
+        else:
+            current = ModelSettings.load(helper)
+            replace(ModelSettings.from_wire(value), library=helper).save(current.revision)
+
+    write_settings(settings)
+    service = MountService(
+        MountTable(), tmp_path / "mounts.toml", shared_models=True, library=helper
+    )
     grants = frozenset({"assets:read", "settings:read", "settings:write"})
     auth = StaticBearerAuthenticator(
         {
@@ -2748,7 +2762,8 @@ def test_model_child_discovery_is_authorized_bounded_and_revision_checked(
                 assert entries[name] == {"name": name, "kinds": kinds, "state": status}
             assert "plain.bin" not in entries and "nested" not in entries
             assert "secret-name" not in json.dumps(observed)
-            assert saved.read_text() == json.dumps(settings)
+            if helper is None:
+                assert saved.read_text() == json.dumps(settings)
             denied = await client.get(path, headers={"Authorization": "Bearer viewer"})
             assert denied.status == 403
             assert (await denied.json())["error"] == "operator-required"
@@ -2759,10 +2774,44 @@ def test_model_child_discovery_is_authorized_bounded_and_revision_checked(
             assert (await client.get(path.replace("studio", "missing"))).status == 404
             assert (await client.get(path.replace(state["revision"], "stale"))).status == 409
 
+            write_settings({**settings, "locations": []})
+            assert (await client.get(path)).status == 409
+            write_settings(settings)
+            if helper is None:
+                saved.write_text(json.dumps(settings, indent=2))
+                assert (await client.get(path)).status == 409
+            state = await (await client.get("/api/models/settings")).json()
+            path = f"/api/models/locations/studio/children?revision={state['revision']}"
+            assert (await client.get(path)).status == 200
+
             scandir = os.scandir
 
+            @contextmanager
+            def swapped(path: int | str | os.PathLike[str]):
+                if path != root and not isinstance(path, int):
+                    with scandir(path) as rows:
+                        yield rows
+                    return
+                moved = tmp_path / "original-root"
+                root.rename(moved)
+                root.symlink_to(outside, target_is_directory=True)
+                try:
+                    with scandir(path) as rows:
+                        yield rows
+                finally:
+                    root.unlink()
+                    moved.rename(root)
+
+            if os.name == "posix":
+                with monkeypatch.context() as patch:
+                    patch.setattr("dinkster.model_settings.os.scandir", swapped)
+                    data = await (await client.get(path)).json()
+                    assert data["children"]["status"] == "available", data
+                    assert {row["name"] for row in data["children"]["entries"]} == set(entries)
+                    assert "secret-name" not in json.dumps(data)
+
             def deny(path: int | str | os.PathLike[str]):
-                if path == root:
+                if path == root or isinstance(path, int):
                     raise PermissionError("denied")
                 return scandir(path)
 
@@ -2794,13 +2843,13 @@ def test_model_child_discovery_is_authorized_bounded_and_revision_checked(
                 assert await asyncio.to_thread(started.wait, 10)
                 try:
                     assert (await client.get("/api/health")).status == 200
-                    saved.write_text(json.dumps({**settings, "locations": []}))
-                    assert (await client.get("/api/models/settings")).status == 200
+                    write_settings({**settings, "locations": []})
                 finally:
                     release.set()
                 assert (await pending).status == 409
-            saved.write_text(json.dumps(settings))
-            assert (await client.get("/api/models/settings")).status == 200
+            write_settings(settings)
+            state = await (await client.get("/api/models/settings")).json()
+            path = f"/api/models/locations/studio/children?revision={state['revision']}"
             for index in range(4097):
                 (root / f"file-{index}").touch()
             data = await (await client.get(path)).json()
@@ -2812,6 +2861,8 @@ def test_model_child_discovery_is_authorized_bounded_and_revision_checked(
             release.set()
             await service.close()
             await client.close()
+            if helper is not None:
+                helper.close()
 
     run_scenario(scenario())
 
