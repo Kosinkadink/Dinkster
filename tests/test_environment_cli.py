@@ -2340,9 +2340,16 @@ def test_catalog_uses_common_envelope_and_leaves_prospective_root_absent(
     assert not root.exists()
 
 
-@pytest.mark.parametrize("system", ["linux", "win32"])
-@pytest.mark.parametrize("vendor", ["nvidia", "amd", "intel"])
-@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize(
+    ("system", "vendor", "native"),
+    [
+        (system, vendor, native)
+        for system in ("linux", "win32")
+        for vendor in ("nvidia", "amd", "intel")
+        for native in (False, True)
+        if (system, vendor, native) != ("linux", "intel", True)
+    ],
+)
 def test_catalog_recommends_only_the_matching_graphics_build(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2406,6 +2413,8 @@ def test_catalog_recommends_only_the_matching_graphics_build(
         return f"0000:0{card['id']}:0{slot}.0"
 
     def card_id(card: dict) -> str:
+        if native and system == "linux" and card["vendor"] == "intel":
+            return "0"
         if native and system == "win32" and card["vendor"] == "amd":
             return {"7": "0", "8": "1"}[card["id"]]
         return card["id"]
@@ -2433,6 +2442,12 @@ def test_catalog_recommends_only_the_matching_graphics_build(
         )
 
         def command(arguments: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
+            if Path(arguments[0]).name == "ldconfig":
+                library = tmp_path / "libze_intel_gpu.so.31.2.0"
+                library.touch()
+                return subprocess.CompletedProcess(
+                    arguments, 0, f"libze_intel_gpu.so.1 (libc6,x86-64) => {library}\n"
+                )
             if system == "win32":
                 if arguments[0] == "powershell.exe":
                     raise FileNotFoundError("PowerShell is not on the restricted launcher PATH")
@@ -2535,6 +2550,11 @@ def test_catalog_recommends_only_the_matching_graphics_build(
                 device.mkdir()
                 (device / "vendor").write_text("0x" + vendor_ids[card["vendor"]])
                 (device / "class").write_text("0x030000")
+                if system == "linux" and card["vendor"] == "intel":
+                    driver = tmp_path / "xe"
+                    driver.mkdir(exist_ok=True)
+                    (device / "driver").symlink_to(driver, target_is_directory=True)
+                    (device / "drm/renderD128").mkdir(parents=True)
         assert environment.run(args) == 0
         return json.loads(capsys.readouterr().out)["hardware"]
 
@@ -2683,6 +2703,107 @@ def test_catalog_recommends_only_the_matching_graphics_build(
     paths[vendor].write_bytes(_json(document))
     assert environment.run(args) == 1
     assert "intact expected artifact manifest" in json.loads(capsys.readouterr().out)["error"]
+
+
+def test_catalog_offers_linux_intel_without_vendor_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import copy
+    import subprocess
+
+    from dinkster_supervisor import environment, environment_hardware
+
+    mirror, root = tmp_path / "mirror", tmp_path / "prospective"
+    base, _, channel = _mirror(mirror)
+    base = copy.deepcopy(base)
+    base.update(
+        variant="linux-intel",
+        displayName="Intel graphics",
+        intel={"minimumDriver": "1.18.40196"},
+    )
+    payload = {key: value for key, value in base.items() if key not in {"id", "signature"}}
+    payload["archive"] = {"format": "tar+zstd"}
+    identity = hashlib.sha256(_json(payload)).hexdigest()
+    base["id"] = "sha256:" + identity
+    manifest = mirror / f"base/linux-intel/{identity}/manifest.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_bytes(_json(base))
+    channel["base"]["linux-intel"] = {
+        "id": base["id"],
+        "locations": [{"type": "mirror", "path": manifest.relative_to(mirror).as_posix()}],
+    }
+    (mirror / "channels/nightly.json").write_bytes(_channel_json(channel, "nightly"))
+    pci = tmp_path / "pci"
+    device = pci / "0000:63:00.0"
+    device.mkdir(parents=True)
+    (device / "vendor").write_text("0x8086")
+    (device / "class").write_text("0x030000")
+    (device / "product_name").write_text("Intel Arc B570")
+    (device / "drm/renderD128").mkdir(parents=True)
+    monkeypatch.setattr(environment_hardware, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(environment_hardware.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(
+        environment_hardware,
+        "Path",
+        lambda path: pci if path == "/sys/bus/pci/devices" else Path(path),
+    )
+    runtime = "1.18.40196"
+
+    def command(arguments: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
+        if Path(arguments[0]).name != "ldconfig":
+            raise FileNotFoundError(arguments[0])
+        library = tmp_path / f"libze_intel_gpu.so.{runtime}"
+        library.touch()
+        return subprocess.CompletedProcess(
+            arguments, 0, f"libze_intel_gpu.so.1 (libc6,x86-64) => {library}\n"
+        )
+
+    monkeypatch.setattr(environment_hardware.subprocess, "run", command)
+    args = environment.argument_parser().parse_args(
+        [
+            "--root",
+            str(root),
+            "catalog",
+            "--channel",
+            "nightly",
+            "--mirror",
+            str(mirror),
+            "--hardware",
+            "--json",
+        ]
+    )
+
+    def catalog() -> dict:
+        assert environment.run(args) == 0
+        return json.loads(capsys.readouterr().out)["hardware"]
+
+    for driver in ("xe", "i915"):
+        bound = tmp_path / driver
+        bound.mkdir()
+        (device / "driver").symlink_to(bound, target_is_directory=True)
+        result = catalog()
+        assert result["variant"] == "linux-intel", result
+        assert result["buildLabel"] == "Intel graphics"
+        assert result["buildReason"] == "Needs Intel driver 1.18.40196 or newer."
+        assert result["detectedCards"][0]["pciAddress"] == "0000:63:00.0"
+        assert result["detectedCards"][0]["driver"] == "1.18.40196"
+        assert result["gpus"] == ["0"]
+        (device / "driver").unlink()
+    (device / "driver").symlink_to(bound, target_is_directory=True)
+    runtime = "1.18.40195"
+    result = catalog()
+    assert [choice["variant"] for choice in result["choices"]] == ["fixture-cpu"]
+    assert result["unusableCards"][0]["reason"] == "driver-too-old"
+    runtime = "unknown"
+    result = catalog()
+    assert result["variant"] is None
+    assert [choice["variant"] for choice in result["choices"]] == ["fixture-cpu"]
+    assert result["unusableCards"][0]["reason"] == "detection-tool-failed"
+    assert result["unusableCards"][0]["tool"] == "libze_intel_gpu"
+    (device / "vendor").write_text("0x9999")
+    assert catalog()["unusableCards"] == []
+    assert [choice["variant"] for choice in catalog()["choices"]] == ["fixture-cpu"]
+    assert not root.exists()
 
 
 def test_setup_plan_labels_cached_channel_without_mutating_project_or_store(

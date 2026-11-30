@@ -47,6 +47,25 @@ def pci_address(value: object) -> str:
     return f"{int(match[1], 16):04x}:{match[2]}:{match[3]}"
 
 
+def intel_runtime_version() -> str | None:
+    """Read Level Zero library metadata without loading a GPU runtime."""
+    try:
+        output = hardware_command([shutil.which("ldconfig") or "/sbin/ldconfig", "-p"])
+        for line in output.splitlines():
+            if (
+                line.strip().startswith("libze_intel_gpu.so.1 ")
+                and "x86-64" in line
+                and " => " in line
+            ):
+                library = Path(line.split(" => ", 1)[1].strip()).resolve(strict=True)
+                match = re.fullmatch(r"libze_intel_gpu\.so\.(\d+\.\d+\.\d+)", library.name)
+                if match:
+                    return match[1]
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
+
+
 def card_inventory() -> list[GraphicsCard] | None:
     vendors = {"10de": "nvidia", "1002": "amd", "8086": "intel"}
     cards: list[GraphicsCard] = []
@@ -69,6 +88,27 @@ def card_inventory() -> list[GraphicsCard] | None:
                             "memoryMiB": None,
                         }
                     )
+                    if vendor == "intel":
+                        card = cards[-1]
+                        card.update(
+                            id=str(sum(other.get("vendor") == "intel" for other in cards) - 1),
+                            name="Intel graphics",
+                            detectionTool="libze_intel_gpu",
+                        )
+                        try:
+                            if (device / "driver").resolve(strict=True).name not in {"xe", "i915"}:
+                                continue
+                            if not any((device / "drm").glob("renderD*")):
+                                continue
+                            card["driver"] = intel_runtime_version()
+                        except OSError:
+                            continue
+                        try:
+                            card["name"] = (device / "product_name").read_text().strip() or card[
+                                "name"
+                            ]
+                        except OSError:
+                            pass
             return cards
         output = hardware_command(
             [
@@ -262,6 +302,10 @@ def detect_graphics_cards() -> list[GraphicsCard] | None:
         # WSL may expose NVIDIA through its tool but not through PCI sysfs.
         if inventory is not None and not found and vendor != "nvidia":
             continue
+        if vendor == "intel" and sys.platform == "linux":
+            # Linux requirements use Level Zero's version, not xpu-smi's packed driver number.
+            cards.extend(found)
+            continue
         tool = filename
         if (
             vendor == "nvidia"
@@ -416,7 +460,10 @@ def unusable_cards(
         elif card["driver"] is None or (vendor == "nvidia" and card["computeCapability"] is None):
             facts.update(
                 reason="detection-tool-failed",
-                tool={"nvidia": "nvidia-smi", "amd": "amd-smi", "intel": "xpu-smi"}[vendor],
+                tool=card.get(
+                    "detectionTool",
+                    {"nvidia": "nvidia-smi", "amd": "amd-smi", "intel": "xpu-smi"}[vendor],
+                ),
             )
         else:
             limits = [cast("dict[str, str | None]", base[vendor]) for base in bases]
@@ -465,6 +512,7 @@ def build_label(variant: str) -> str:
         "win-nvidia": "NVIDIA graphics",
         "win-nvidia-cu126": "NVIDIA graphics, older drivers",
         "linux-nvidia": "NVIDIA graphics",
+        "linux-intel": "Intel graphics",
         "mac-arm64": "Mac with Apple Silicon",
         "win-cpu": "CPU only",
         "linux-cpu": "CPU only",
