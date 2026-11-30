@@ -1314,6 +1314,68 @@ def test_stopping_home_cannot_leave_an_owned_start_running(
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize("rolled_back", [False, True])
+def test_retained_release_is_not_an_installation_after_update_or_existing_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rolled_back: bool
+) -> None:
+    from test_environment_cli import _run
+
+    store = tmp_path / "store"
+    store.mkdir()
+    old, new, independent = (tmp_path / name for name in ("older", "newer", "independent"))
+    for root in (old, new, independent):
+        root.mkdir()
+        (root / "environment.json").write_text('{"format": "dinkster.project/1"}')
+        (root / "store").write_text(str(store))
+    projects = {"format": "dinkster.store/1", "projects": [str(old), str(new), str(independent)]}
+    (store / "projects.json").write_text(json.dumps(projects))
+    user_data = tmp_path / "user-data"
+    for variable in ("XDG_DATA_HOME", "LOCALAPPDATA"):
+        monkeypatch.setenv(variable, str(user_data))
+    registry = user_data / "dinkster/stores.json"
+    registry.parent.mkdir(parents=True)
+    registry.write_text(json.dumps({"format": "dinkster.stores/1", "volumes": {"1": str(store)}}))
+    pointer = tmp_path / "current"
+    active = old if rolled_back else new
+    symlink_or_skip(pointer, active, target_is_directory=True)
+    # The supported release-owner operation migrates unmarked stores using the
+    # current pointer, even when rollback selected the older build.
+    code, registered = _run(
+        active,
+        "installation",
+        "--current",
+        str(pointer),
+        "--retain",
+        str(old),
+        "--retain",
+        str(new),
+        "--yes",
+    )
+    assert code == 0, registered
+
+    async def scenario() -> None:
+        async with TestClient(TestServer(create_home_app(Home(), frontend=None))) as client:
+
+            async def listed() -> set[str]:
+                response = await client.get("/supervisor/installations")
+                assert response.status == 200, await response.text()
+                return {row["root"] for row in (await response.json())["installations"]}
+
+            assert await listed() == {str(active), str(independent)}
+            denied = await client.post(
+                "/supervisor/engine", json={"root": str(new if rolled_back else old)}
+            )
+            assert denied.status == 404
+            replacement = tmp_path / "current.new"
+            symlink_or_skip(replacement, new if rolled_back else old, target_is_directory=True)
+            replacement.replace(pointer)
+            assert await listed() == {str(new if rolled_back else old), str(independent)}
+            assert json.loads((store / "projects.json").read_text()) == projects
+            assert (old / "environment.json").is_file() and (new / "environment.json").is_file()
+
+    run_scenario(scenario())
+
+
 @pytest.mark.parametrize("assigned", [False, True])
 def test_open_starts_a_managed_snapshot_registered_in_the_store(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, assigned: bool

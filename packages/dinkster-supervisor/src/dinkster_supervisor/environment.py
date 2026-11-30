@@ -105,6 +105,7 @@ from .environment_state import (
     writer_operation,
 )
 from .environment_stores import (
+    register_installation,
     register_project,
     registry_path,
     select_store,
@@ -1311,7 +1312,7 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
                 else begin_activation(root, target, "update", project_settings=project_settings)
             )
             try:
-                register_project(root, store)
+                register_project(root, store, installation=getattr(args, "installation", None))
                 if settings is None:
                     write_document(
                         root / "environment.json",
@@ -2454,6 +2455,11 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
         "--root", type=Path, required=True, help="absolute prospective environment root"
     )
     commands = parser.add_subparsers(dest="operation", required=True)
+    installation = commands.add_parser(
+        "installation", help="associate retained environments with a stable current pointer"
+    )
+    installation.add_argument("--current", type=Path, required=True)
+    installation.add_argument("--retain", type=Path, action="append", default=[])
     security = commands.add_parser(
         "security", help="inspect notices, change answers/policy or import signed evidence"
     )
@@ -2630,6 +2636,9 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
         "develop", help="capture and build explicit local or public git sources"
     )
     develop.add_argument("--source", required=True, help="engine folder or HTTPS git URL")
+    develop.add_argument(
+        "--installation", type=Path, help="stable current-environment pointer for this release"
+    )
     develop.add_argument("--pack-source", action="append", default=[])
     develop.add_argument("--git-mirror", help="explicit GitHub mirror base URL")
     develop.add_argument(
@@ -2844,6 +2853,7 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
     for command in (
         tools,
         doctor,
+        installation,
         setup,
         update,
         develop,
@@ -2871,6 +2881,7 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
     for command in (
         tools,
         catalog,
+        installation,
         status,
         space,
         library_impact,
@@ -3049,6 +3060,19 @@ def _run(args: argparse.Namespace) -> int:
                         )
                     )
                     code = 0
+        elif args.operation == "installation":
+            root = args.root.resolve()
+            store = Path((root / "store").read_text(encoding="utf-8").strip())
+            if not store.is_absolute():
+                raise EnvironmentError("environment store must be absolute")
+            result.update(
+                plan=[f"associate retained environments with {args.current}"], status="planned"
+            )
+            if args.yes:
+                with writer_lock(store):
+                    register_installation(store, args.current, [root, *args.retain])
+                result["status"] = "applied"
+            code = 0
         elif args.operation == "security":
             code = _security(args, result)
         elif args.operation == "packs-apply":
