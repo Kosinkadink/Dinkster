@@ -174,7 +174,7 @@ async def make_client(tmp_path: Path, **library_overrides: object) -> TestClient
     return client
 
 
-@pytest.mark.parametrize("saved_cap", (None, 64, 16 * 1024**2))
+@pytest.mark.parametrize("saved_cap", (None, 64, 16 * 1024**2, 32 * 1024**2))
 def test_same_computer_upload_proof_preserves_remote_and_saved_caps(
     tmp_path: Path, saved_cap: int | None
 ) -> None:
@@ -262,7 +262,9 @@ def test_same_computer_upload_proof_preserves_remote_and_saved_caps(
                 )
             ).status == 403
             policy = await (await client.get("/api/assets/upload-limits", headers=local)).json()
-            assert policy == ({} if saved_cap is None else {"generic": saved_cap})
+            assert policy == (
+                {} if saved_cap is None else {"generic": min(saved_cap, 16 * 1024**2)}
+            )
             response = await client.post("/api/assets", data=body, headers=local)
             assert response.status == (201 if saved_cap is None else 413)
             if saved_cap is None:

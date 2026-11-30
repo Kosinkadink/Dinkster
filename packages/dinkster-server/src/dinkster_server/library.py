@@ -279,7 +279,6 @@ class ServerLibrary:
         for kind, limit in self.media_upload_limits.items():
             if limit != _MEDIA_UPLOAD_LIMITS[kind]:
                 saved[kind] = min(limit, saved.get(kind, limit))
-        object.__setattr__(self, "local_upload_limits", MappingProxyType(saved))
         object.__setattr__(
             self, "upload_limit", min(self.upload_limit, limits.get("generic", self.upload_limit))
         )
@@ -293,19 +292,19 @@ class ServerLibrary:
                 }
             ),
         )
+        effective = {
+            "generic": self.upload_limit,
+            **self.media_upload_limits,
+            LATENT_ASSET_KIND: min(
+                LATENT_UPLOAD_LIMIT_BYTES,
+                limits.get(LATENT_ASSET_KIND, LATENT_UPLOAD_LIMIT_BYTES),
+            ),
+        }
+        object.__setattr__(self, "upload_limits", MappingProxyType(effective))
         object.__setattr__(
             self,
-            "upload_limits",
-            MappingProxyType(
-                {
-                    "generic": self.upload_limit,
-                    **self.media_upload_limits,
-                    LATENT_ASSET_KIND: min(
-                        LATENT_UPLOAD_LIMIT_BYTES,
-                        limits.get(LATENT_ASSET_KIND, LATENT_UPLOAD_LIMIT_BYTES),
-                    ),
-                }
-            ),
+            "local_upload_limits",
+            MappingProxyType({kind: min(limit, effective[kind]) for kind, limit in saved.items()}),
         )
 
     @property
