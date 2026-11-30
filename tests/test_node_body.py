@@ -1185,3 +1185,40 @@ def test_the_wire_refuses_the_layout_flags_sections_and_rows_replaced(
     cast("list[dict[str, object]]", wire["body"])[row][field] = value
     with pytest.raises(ValueError, match=f"unknown fields: \\['{field}'\\]"):
         schema_from_wire(wire)
+
+
+def test_mirror_only_derived_values_cannot_drive_execution_or_invalidate_caches() -> None:
+    from dataclasses import replace
+
+    from dinkster_schema import Formula, Input, MirrorBinding, NodeSchema, Output, Rule, TypeExpr
+    from dinkster_schema.wire import schema_from_wire, schema_signature, schema_to_wire
+
+    integer = TypeExpr.concrete("INT")
+    source = Input("source", integer)
+    output = Output("result", integer, mirror=Formula("computed"))
+    preview = NodeSchema(
+        "test.computed",
+        body=(source, output),
+        derived={"computed": Formula("payload + 1")},
+        mirror_bindings={"payload": MirrorBinding("source")},
+    )
+    plain = NodeSchema("test.computed", body=(source, replace(output, mirror=None)))
+    decoded = schema_from_wire(schema_to_wire(preview))
+    assert schema_signature(decoded) == schema_signature(plain)
+    for outputs in ((output,), (replace(output, mirror=Formula("source + 2")),)):
+        flat = NodeSchema(
+            "test.computed",
+            inputs=(source,),
+            outputs=outputs,
+            effective=True,
+            mirror_bindings=preview.mirror_bindings,
+        )
+        assert schema_signature(flat) == schema_signature(
+            replace(flat, outputs=(replace(output, mirror=None),), mirror_bindings={})
+        )
+    with pytest.raises(ValueError, match="unknown name 'payload'"):
+        replace(preview, validate=(Rule(Formula("computed > 0"), "positive"),))
+    with pytest.raises(ValueError, match="collides"):
+        replace(preview, mirror_bindings={"source": MirrorBinding("source")})
+    with pytest.raises(ValueError, match="no declared input"):
+        replace(preview, mirror_bindings={"payload": MirrorBinding("missing")})

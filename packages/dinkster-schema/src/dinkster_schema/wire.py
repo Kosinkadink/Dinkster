@@ -33,6 +33,7 @@ from .model import (
     CurveWidget,
     Deprecation,
     Input,
+    MirrorBinding,
     MirrorSpec,
     MirrorTolerance,
     MountWidget,
@@ -977,6 +978,8 @@ def _output_entry_to_wire(out: Output, wire_version: int) -> dict[str, object]:
         if out.known_value.limits:
             known_value["limits"] = dict(out.known_value.limits)
         out_entry["knownValue"] = known_value
+    if out.mirror is not None:
+        out_entry["mirror"] = _formula_to_wire(out.mirror)
     if out.list_count is not None:
         if isinstance(out.list_count, OutputListCount):
             count: dict[str, object] = {"input": out.list_count.input}
@@ -1078,6 +1081,11 @@ def schema_to_wire(
         wire["inputValues"] = True
     if schema.input_types:
         wire["inputTypes"] = True
+    if schema.mirror_bindings:
+        wire["mirrorBindings"] = {
+            alias: {"input": binding.input, "shape": binding.shape, "members": binding.members}
+            for alias, binding in schema.mirror_bindings.items()
+        }
     if schema.mirror is not None:
         mirror: dict[str, object] = {
             "kind": schema.mirror.kind,
@@ -1151,7 +1159,9 @@ def schema_signature(schema: NodeSchema) -> str:
             schema,
             inputs=tuple(strip_editor_widget(input_spec) for input_spec in schema.inputs),
             replacements=(),
-            outputs=tuple(replace(output, known_value=None) for output in schema.outputs),
+            outputs=tuple(
+                replace(output, known_value=None, mirror=None) for output in schema.outputs
+            ),
         )
     )
     wire = schema_to_wire(signature_schema)
@@ -1166,6 +1176,7 @@ def schema_signature(schema: NodeSchema) -> str:
     wire.pop("emitsPreviews", None)
     wire.pop("mayExpandGraph", None)
     wire.pop("mirror", None)
+    wire.pop("mirrorBindings", None)
     wire.pop("displayName", None)
     wire.pop("editorRole", None)
     wire.pop("category", None)
@@ -1212,6 +1223,7 @@ def schema_signature(schema: NodeSchema) -> str:
         entry.pop("preview", None)
         entry.pop("represents", None)
         entry.pop("knownValue", None)
+        entry.pop("mirror", None)
         entry.pop("listCount", None)
         entry.pop("listCountOf", None)
 
@@ -1583,6 +1595,7 @@ _OUTPUT_FIELDS = _MEDIA_POLICY_FIELDS | {
     "preview",
     "represents",
     "knownValue",
+    "mirror",
     "listCount",
 }
 
@@ -1717,6 +1730,9 @@ def _output_entry_from_wire(entry: dict[str, Any], wire_version: int) -> Output:
         preview=preview,
         represents=represents,
         known_value=known_value,
+        mirror=None
+        if "mirror" not in entry
+        else cast("body.Formula", _formula_from_wire(entry["mirror"], "output.mirror")),
         list_count=list_count,
         label=_text_or_formula_from_wire(entry.get("label", ""), "output.label"),
         visible=True
@@ -1829,11 +1845,26 @@ def schema_from_wire(wire: dict[str, Any]) -> NodeSchema:
         input_values=_expect_bool(wire.get("inputValues", False), "inputValues"),
         input_types=_expect_bool(wire.get("inputTypes", False), "inputTypes"),
         mirror=_mirror_from_wire(wire.get("mirror"), wire_version),
+        mirror_bindings=_mirror_bindings_from_wire(wire.get("mirrorBindings", {})),
         selector=selector,
         chunk_safe=chunk_safe,
         chunk_safe_applies=chunk_safe_applies,
         effective=_expect_bool(wire.get("effective", False), "effective"),
     )
+
+
+def _mirror_bindings_from_wire(wire: object) -> dict[str, MirrorBinding]:
+    bindings = _expect_object(wire, "mirrorBindings")
+    result: dict[str, MirrorBinding] = {}
+    for alias, raw in bindings.items():
+        data = _expect_object(raw, f"mirrorBindings.{alias}")
+        _reject_unknown_fields(data, frozenset({"input", "shape", "members"}), "mirror binding")
+        result[alias] = MirrorBinding(
+            input=_expect_str(data.get("input"), "mirror binding input"),
+            shape=cast("Any", _expect_str(data.get("shape", "scalar"), "mirror binding shape")),
+            members=_expect_bool(data.get("members", False), "mirror binding members"),
+        )
+    return result
 
 
 def _mirror_from_wire(wire: Any, wire_version: int) -> MirrorSpec | None:
