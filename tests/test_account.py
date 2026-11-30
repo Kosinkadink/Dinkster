@@ -139,6 +139,12 @@ def identity():
                     },
                     201,
                 )
+            elif self.path == "/revoke":
+                if observed.get("revoke_down"):
+                    self.connection.close()
+                    return
+                observed.setdefault("revocations", []).append(parse_qs(raw.decode()))
+                self.reply({})
             elif self.path == "/oauth/machine-requests/cancel":
                 observed.setdefault("machine_cancels", []).append(parse_qs(raw.decode()))
                 self.send_response(204)
@@ -414,6 +420,35 @@ def test_run_credentials_stay_project_bound_and_cannot_survive_new_consent(ident
     with pytest.raises(AccountError, match="already selected"):
         session.prepare_run("signed-out-run", film)
     session.finish_run("signed-out-run")
+
+
+def _signed_in(identity: dict, tmp_path: Path) -> AccountSession:
+    services = resolve_services(identity_base=identity["base"], catalog_base=identity["base"])
+    session = AccountSession(services, home=tmp_path)
+    opener, callbacks = browser(identity)
+    session.login(open_browser=opener, timeout=5)
+    for thread in callbacks:
+        thread.join(timeout=5)
+    return session
+
+
+def test_sign_out_revokes_the_session_at_identity(identity, tmp_path):
+    session = _signed_in(identity, tmp_path)
+    session.logout()
+    assert identity["revocations"] == [
+        {
+            "token": ["refresh-first"],
+            "token_type_hint": ["refresh_token"],
+            "client_id": ["public-install-client"],
+        }
+    ]
+    assert not session.state_path.exists()
+    # Unreachable identity never keeps this install signed in.
+    session = _signed_in(identity, tmp_path)
+    identity["revoke_down"] = True
+    session.logout()
+    assert not session.state_path.exists()
+    assert len(identity["revocations"]) == 1
 
 
 def test_server_run_credentials_use_library_links_and_settle_all_terminal_states(

@@ -15,6 +15,7 @@ import threading
 import time
 import webbrowser
 from collections.abc import Callable, Mapping
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import cast
@@ -178,7 +179,7 @@ class AccountSession:
             # The body or redirect location may contain credentials. Never log either.
             exc.close()
             raise AccountError(f"Identity refused the account request (HTTP {exc.code})") from None
-        except (OSError, URLError, ValueError) as exc:
+        except (OSError, URLError, ValueError, HTTPException) as exc:
             if isinstance(exc, AccountError):
                 raise
             raise AccountError("Identity account request failed; no exchange was retried") from None
@@ -796,7 +797,25 @@ class AccountSession:
         self._runs = dict.fromkeys(self._runs)
 
     def logout(self) -> None:
+        """Revoke the refresh family at identity when it answers, then forget it here.
+
+        Identity also revokes every machine enrollment bound to that family,
+        so the install's machines stop being trusted for this account.
+        """
         with hold_lock(self.lock_path, timeout=20):
+            try:
+                state = self._read()
+                self._request(
+                    "/revoke",
+                    form={
+                        "token": _text(state, "refresh_token"),
+                        "token_type_hint": "refresh_token",
+                        "client_id": _text(state, "client_id"),
+                    },
+                    timeout=5,
+                )
+            except AccountError:
+                pass
             self.token_path.unlink(missing_ok=True)
             self._clear_run_tokens()
             self.state_path.unlink(missing_ok=True)
