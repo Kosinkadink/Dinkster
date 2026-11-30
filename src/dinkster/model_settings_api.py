@@ -58,12 +58,9 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
                 text='{"error":"model-settings-disabled"}', content_type="application/json"
             )
 
-    def response(project: str) -> web.Response:
+    def settings_document(project: str) -> dict[str, object]:
         ProjectFolders.validate_project(project)
         service.refresh_models()
-        for mount_id in service.table.pending():
-            if service.table.source(mount_id) == "shared-models":
-                service.scan_soon(app, mount_id)
         settings = ModelSettings.load(service.library)
         document = settings.to_wire()
         live_settings = service.model_settings()
@@ -95,16 +92,23 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
                     next(entries, None)
             except OSError as exc:
                 row["readError"] = str(exc)
+        return {
+            "settings": settings.to_wire(),
+            "locations": document["locations"],
+            "revision": settings.revision,
+            "project": project,
+            "changesAllowed": service.allow_changes,
+            "hiddenModels": service.projects.hidden_model_preferences(project),
+            **service.pending_changes(),
+        }
+
+    async def response(project: str) -> web.Response:
+        result = await run_owned_thread(lambda: settings_document(project))
+        for mount_id in service.table.pending():
+            if service.table.source(mount_id) == "shared-models":
+                service.scan_soon(app, mount_id)
         return web.json_response(
-            {
-                "settings": settings.to_wire(),
-                "locations": document["locations"],
-                "revision": settings.revision,
-                "project": project,
-                "changesAllowed": service.allow_changes,
-                "hiddenModels": service.projects.hidden_model_preferences(project),
-                **service.pending_changes(),
-            },
+            result,
             headers={"Cache-Control": "no-store"},
         )
 
@@ -113,7 +117,7 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
         project = request.query.get("project", "default")
         await validate_project(request, project)
         try:
-            return response(project)
+            return await response(project)
         except MountsError as exc:
             return error_response(exc)
 
@@ -193,7 +197,7 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
                         "select replacement output folders before changing this location"
                     )
             await asyncio.to_thread(settings.save, body["revision"])
-            result = response(project)
+            result = await response(project)
             service.publish(app, mount_ids=service.mount_ids())
             return result
         except ModelSettingsConflict as exc:
@@ -253,7 +257,7 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
                 ),
             )
             service.publish(app, mount_ids=service.mount_ids())
-            return response(project)
+            return await response(project)
         except ModelSettingsConflict as exc:
             return web.json_response({"error": str(exc)}, status=409)
         except (MountsError, ValueError) as exc:
@@ -331,7 +335,7 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
                     )
             service.projects.set_model_hidden(project, selected, request.method == "PUT")
             service.publish(app, kinds=(selected.kind,))
-            return response(project)
+            return await response(project)
         except (AssetError, MountsError, ValueError) as exc:
             return error_response(exc)
         except OSError:

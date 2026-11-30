@@ -2746,6 +2746,29 @@ def test_model_child_discovery_is_authorized_bounded_and_revision_checked(
         await client.start_server()
         release = Event()
         try:
+            from dinkster.model_settings import filesystem_space
+
+            started = Event()
+
+            def blocked_space(folder: Path) -> dict[str, object]:
+                started.set()
+                if not release.wait(10):
+                    raise RuntimeError("settings observation barrier not released")
+                return filesystem_space(folder)
+
+            with monkeypatch.context() as patch:
+                patch.setattr("dinkster.model_settings_api.filesystem_space", blocked_space)
+                pending = asyncio.create_task(client.get("/api/models/settings"))
+                assert await asyncio.to_thread(started.wait, 10)
+                try:
+                    health = await asyncio.wait_for(client.get("/api/health"), 10)
+                    assert health.status == 200
+                finally:
+                    release.set()
+                response = await pending
+                assert response.status == 200, await response.text()
+                assert (await response.json())["settings"]["locations"] == settings["locations"]
+            release.clear()
             response = await client.get("/api/models/settings")
             assert response.status == 200, await response.text()
             state = await response.json()
