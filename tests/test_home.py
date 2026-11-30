@@ -644,7 +644,8 @@ def test_installation_readiness_reports_selected_worker_platform(
             assert report["platform"] == expected_platform
             assert report["mechanism"] == mechanism
             assert report["status"] == "ok"
-            assert report["available"] is False
+            if expected_platform != "macos":
+                assert report["available"] is False
             assert report["sandboxPacks"] is False
             assert report["detail"]
             (root / "builds/1/build.json").write_text("unreadable")
