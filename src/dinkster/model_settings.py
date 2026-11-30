@@ -7,11 +7,13 @@ import json
 import os
 import shutil
 import stat
+import struct
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 from dinkster_assets import AssetError, MountDef, MountsError
 from dinkster_assets.kind import is_asset_kind
@@ -116,6 +118,106 @@ class ModelSettingsConflict(MountsError):
     """A different project changed shared settings after this edit was opened."""
 
 
+def _windows_children(path: Path) -> dict[str, object]:
+    import ctypes
+    from ctypes import wintypes
+
+    kernel: Any = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)  # noqa: B009
+    kernel.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.GetFileInformationByHandleEx.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+    ]
+    handles: list[Any] = []
+    rows: list[dict[str, object]] = []
+    deadline = time.monotonic() + 1.0
+    count = 0
+    try:
+        # Deny renames and reject reparses from the volume down before enumerating.
+        for part in (*reversed(path.parents), path):
+            if time.monotonic() >= deadline:
+                return {"status": "truncated", "entries": []}
+            handle = kernel.CreateFileW(str(part), 0x81, 3, None, 3, 0x02200000, None)
+            if handle == ctypes.c_void_p(-1).value:
+                raise getattr(ctypes, "WinError")(getattr(ctypes, "get_last_error")())  # noqa: B009
+            handles.append(handle)
+            attributes = ctypes.create_string_buffer(8)
+            if not kernel.GetFileInformationByHandleEx(handle, 9, attributes, len(attributes)):
+                raise getattr(ctypes, "WinError")(getattr(ctypes, "get_last_error")())  # noqa: B009
+            flags = struct.unpack_from("=I", attributes.raw)[0]
+            if flags & 0x400 or not flags & 0x10:
+                return {"status": "unavailable", "reason": "changed"}
+        restart = True
+        while time.monotonic() < deadline:
+            buffer = ctypes.create_string_buffer(65536)
+            if not kernel.GetFileInformationByHandleEx(
+                handles[-1], 15 if restart else 14, buffer, len(buffer)
+            ):
+                error = getattr(ctypes, "get_last_error")()  # noqa: B009
+                if error == 18:  # ERROR_NO_MORE_FILES
+                    return {
+                        "status": "available",
+                        "entries": sorted(rows, key=lambda row: str(row["name"])),
+                    }
+                raise getattr(ctypes, "WinError")(error)  # noqa: B009
+            restart = False
+            data = buffer.raw
+            offset = 0
+            while True:
+                if count >= 4096 or time.monotonic() >= deadline:
+                    return {
+                        "status": "truncated",
+                        "entries": sorted(rows, key=lambda row: str(row["name"])),
+                    }
+                following = struct.unpack_from("=I", data, offset)[0]
+                flags, length = struct.unpack_from("=II", data, offset + 56)
+                if length % 2 or offset + 68 + length > len(data):
+                    raise OSError("invalid Windows directory entry")
+                name = data[offset + 68 : offset + 68 + length].decode("utf-16-le", "surrogatepass")
+                count += 1
+                if name not in {".", ".."}:
+                    if not name or "/" in name or "\\" in name or "\x00" in name:
+                        raise OSError("invalid Windows directory entry name")
+                    if flags & 0x400 or flags & 0x10:
+                        kinds = [kind for kind, folder in MODEL_FOLDERS.items() if folder == name]
+                        if name in MODEL_FOLDER_ALIASES:
+                            kinds.append(MODEL_FOLDER_ALIASES[name])
+                        rows.append(
+                            {
+                                "name": name,
+                                "kinds": kinds,
+                                "state": "symlink" if flags & 0x400 else "available",
+                            }
+                        )
+                if not following:
+                    break
+                if following % 8 or following < 68 + length or offset + following + 68 > len(data):
+                    raise OSError("invalid Windows directory entry offset")
+                offset += following
+        return {"status": "truncated", "entries": sorted(rows, key=lambda row: str(row["name"]))}
+    except OSError as error:
+        code = getattr(error, "winerror", None)
+        reason = (
+            "missing" if code in {2, 3} else "permission-denied" if code == 5 else "read-failed"
+        )
+        return {"status": "unavailable", "reason": reason}
+    finally:
+        for handle in reversed(handles):
+            kernel.CloseHandle(handle)
+
+
 @dataclass(frozen=True)
 class ModelLocation:
     id: str
@@ -123,6 +225,58 @@ class ModelLocation:
     mode: str
     visibility: str = "default-on"
     kind: str = ""
+
+    def children(self) -> dict[str, object]:
+        """Observe one level only; child links remain untraversed boundaries."""
+        if sys.platform == "win32":
+            return _windows_children(self.path)
+        if os.name != "posix":
+            return {"status": "unavailable", "reason": "unsupported"}
+        rows: list[dict[str, object]] = []
+        deadline = time.monotonic() + 1.0
+        status = "available"
+        descriptor: int | None = None
+        try:
+            before = self.path.stat()
+            descriptor = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY)
+            opened = os.fstat(descriptor)
+            if (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino):
+                return {"status": "unavailable", "reason": "changed"}
+            with os.scandir(descriptor) as entries:
+                for index, entry in enumerate(entries):
+                    if index >= 4096 or time.monotonic() >= deadline:
+                        status = "truncated"
+                        break
+                    try:
+                        metadata = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        state = "unavailable"
+                    else:
+                        if stat.S_ISLNK(metadata.st_mode):
+                            state = "symlink"
+                        elif stat.S_ISDIR(metadata.st_mode):
+                            state = "available"
+                        else:
+                            continue
+                    kinds = [kind for kind, folder in MODEL_FOLDERS.items() if folder == entry.name]
+                    if entry.name in MODEL_FOLDER_ALIASES:
+                        kinds.append(MODEL_FOLDER_ALIASES[entry.name])
+                    rows.append({"name": entry.name, "kinds": kinds, "state": state})
+            if time.monotonic() >= deadline:
+                status = "truncated"
+            after = self.path.stat()
+            if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
+                return {"status": "unavailable", "reason": "changed"}
+        except FileNotFoundError:
+            return {"status": "unavailable", "reason": "missing"}
+        except PermissionError:
+            return {"status": "unavailable", "reason": "permission-denied"}
+        except OSError:
+            return {"status": "unavailable", "reason": "read-failed"}
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+        return {"status": status, "entries": sorted(rows, key=lambda row: str(row["name"]))}
 
     def mounts(self, priority: int, *, include_absent: bool = False) -> tuple[MountDef, ...]:
         if self.kind:
@@ -138,8 +292,14 @@ class ModelLocation:
         folders = dict(MODEL_FOLDERS)
         # Unrecognized folders use the open kind vocabulary: custom_model -> model/custom-model.
         present: set[str] | None = None
+        deadline = time.monotonic() + 1.0
+        children: list[Path] = []
         try:
-            children = sorted(self.path.iterdir())
+            with os.scandir(self.path) as entries:
+                for index, entry in enumerate(entries):
+                    if index >= 4096 or time.monotonic() >= deadline:
+                        raise MountsError("model folder read limit exceeded; retry")
+                    children.append(self.path / entry.name)
         except OSError:
             # Failed root reads still declare grants so scanning exposes the failure.
             children = []
@@ -147,7 +307,9 @@ class ModelLocation:
             if not include_absent:
                 present = set()
         known = {*folders.values(), *MODEL_FOLDER_ALIASES}
-        for child in children:
+        for child in sorted(children):
+            if time.monotonic() >= deadline:
+                raise MountsError("model folder read limit exceeded; retry")
             try:
                 if not stat.S_ISDIR(child.stat().st_mode):
                     continue
@@ -159,6 +321,8 @@ class ModelLocation:
             kind = f"model/{child.name.replace('_', '-')}"
             if child.name not in known and is_asset_kind(kind):
                 folders.setdefault(kind, child.name)
+        if time.monotonic() >= deadline:
+            raise MountsError("model folder read limit exceeded; retry")
         mounts = (
             *(
                 MountDef(
@@ -191,6 +355,7 @@ class ModelSettings:
     library: LibraryClient | None = field(default=None, compare=False, repr=False)
     _shared_revision: int | None = field(default=None, compare=False, repr=False)
     read_folders_while_running: bool = field(default=False, compare=False)
+    _legacy_document: str | None = field(default=None, compare=False, repr=False)
 
     @staticmethod
     def _shared(library: LibraryClient, **changes: object) -> dict[str, object]:
@@ -297,7 +462,8 @@ class ModelSettings:
             finally:
                 Path(temporary).unlink(missing_ok=True)
         try:
-            return cls.from_wire(json.loads(settings.read_text("utf-8")))
+            document = settings.read_text("utf-8")
+            return replace(cls.from_wire(json.loads(document)), _legacy_document=document)
         except (OSError, ValueError) as exc:
             raise MountsError(f"cannot load shared model settings: {exc}") from exc
 
@@ -401,6 +567,23 @@ class ModelSettings:
         if self._shared_revision is not None:
             return f"shared:{self._shared_revision}"
         return hashlib.sha256(json.dumps(self.to_wire(), sort_keys=True).encode()).hexdigest()
+
+    def is_current(self) -> bool:
+        """Check saved authority without expanding grants or enumerating model roots."""
+        if self.library is not None:
+            return self._shared(self.library)["revision"] == self._shared_revision
+        settings = self.path()
+        try:
+            if any(
+                settings.with_name(name).exists()
+                for name in ("model-settings.sqlite", "model-settings-migration.json")
+            ):
+                return False
+            return self._legacy_document is not None and (
+                settings.read_text("utf-8") == self._legacy_document
+            )
+        except (OSError, UnicodeError):
+            return False
 
     def save(self, expected_revision: str) -> None:
         if self.library is not None:

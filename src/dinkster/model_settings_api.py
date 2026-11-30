@@ -1,4 +1,23 @@
-"""Operator model locations and project switches over shared filesystem grants."""
+"""Operator model locations and project switches over shared filesystem grants.
+
+GET /api/models/locations/{location}/children?revision=...&project=default
+reads the configured settings snapshot, never a caller-supplied path. The
+revision is the one advertised by GET /api/models/settings. Saved authority
+is checked before and after discovery; changes require refreshing settings.
+Legacy file rewrites conservatively require refresh even if only formatting
+changed. children is {status: "available" | "truncated", entries:
+[{name, kinds, state}]} or {status: "unavailable", reason}. kinds contains
+recognized canonical/alias kinds, otherwise an empty list. Entry state is
+available, unavailable or symlink; links are listed without reading targets.
+knownKinds lists the built-in model kinds accepted for child assignment.
+Only immediate directories, unreadable entries and link boundaries appear.
+Enumeration runs off-loop and stops after 4096 entries or one second; an OS
+call can outlast that cooperative budget. Truncated results are incomplete.
+POSIX reads pin the opened root descriptor. Windows pins all ancestors against
+renames, refuses reparse ancestors and enumerates the root handle. Other
+platforms return unavailable with reason unsupported, never a path-based fallback.
+No byte total is inferred from discovery; GET /api/mounts owns folderSize.
+"""
 
 from __future__ import annotations
 
@@ -12,10 +31,11 @@ from dinkster_assets import AssetError, AssetRef, LocalAssetRef, MountsError
 from dinkster_assets.model import model_visibility_ids
 from dinkster_library import LibraryError
 from dinkster_server.auth import principal_for
+from dinkster_server.library import run_owned_thread
 from dinkster_server.projects import validate_project
 from dinkster_values.asset_folders import use_asset_folders
 
-from .model_settings import ModelSettings, ModelSettingsConflict, filesystem_space
+from .model_settings import MODEL_FOLDERS, ModelSettings, ModelSettingsConflict, filesystem_space
 from .project_folders import HiddenModelPreference, ProjectFolders
 from .storelock import StoreLockTimeout
 
@@ -39,12 +59,9 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
                 text='{"error":"model-settings-disabled"}', content_type="application/json"
             )
 
-    def response(project: str) -> web.Response:
+    def settings_document(project: str) -> dict[str, object]:
         ProjectFolders.validate_project(project)
         service.refresh_models()
-        for mount_id in service.table.pending():
-            if service.table.source(mount_id) == "shared-models":
-                service.scan_soon(app, mount_id)
         settings = ModelSettings.load(service.library)
         document = settings.to_wire()
         live_settings = service.model_settings()
@@ -76,16 +93,23 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
                     next(entries, None)
             except OSError as exc:
                 row["readError"] = str(exc)
+        return {
+            "settings": settings.to_wire(),
+            "locations": document["locations"],
+            "revision": settings.revision,
+            "project": project,
+            "changesAllowed": service.allow_changes,
+            "hiddenModels": service.projects.hidden_model_preferences(project),
+            **service.pending_changes(),
+        }
+
+    async def response(project: str) -> web.Response:
+        result = await run_owned_thread(lambda: settings_document(project))
+        for mount_id in service.table.pending():
+            if service.table.source(mount_id) == "shared-models":
+                service.scan_soon(app, mount_id)
         return web.json_response(
-            {
-                "settings": settings.to_wire(),
-                "locations": document["locations"],
-                "revision": settings.revision,
-                "project": project,
-                "changesAllowed": service.allow_changes,
-                "hiddenModels": service.projects.hidden_model_preferences(project),
-                **service.pending_changes(),
-            },
+            result,
             headers={"Cache-Control": "no-store"},
         )
 
@@ -94,9 +118,52 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
         project = request.query.get("project", "default")
         await validate_project(request, project)
         try:
-            return response(project)
+            return await response(project)
         except MountsError as exc:
             return error_response(exc)
+
+    async def handle_children(request: web.Request) -> web.Response:
+        require_operator(request)
+        if (
+            set(request.query) - {"project", "revision"}
+            or "revision" not in request.query
+            or any(len(request.query.getall(key)) != 1 for key in request.query)
+        ):
+            return web.json_response(
+                {"error": "expected project and settings revision"}, status=400
+            )
+        project = request.query.get("project", "default")
+        await validate_project(request, project)
+        settings = service.model_settings(settings=True)
+        if settings is None or settings.revision != request.query["revision"]:
+            return web.json_response({"error": "model settings changed; refresh"}, status=409)
+        location = next(
+            (row for row in settings.locations if row.id == request.match_info["location"]), None
+        )
+        if location is None:
+            return web.json_response({"error": "unknown model location"}, status=404)
+        try:
+            if not await run_owned_thread(settings.is_current):
+                return web.json_response({"error": "model settings changed; refresh"}, status=409)
+            children = await run_owned_thread(location.children)
+            if not await run_owned_thread(settings.is_current):
+                return web.json_response({"error": "model settings changed; refresh"}, status=409)
+        except MountsError as exc:
+            return error_response(exc)
+        require_operator(request)
+        await validate_project(request, project)
+        current = service.model_settings(settings=True)
+        if current is None or current.revision != settings.revision:
+            return web.json_response({"error": "model settings changed; refresh"}, status=409)
+        return web.json_response(
+            {
+                "location": location.id,
+                "revision": settings.revision,
+                "children": children,
+                "knownKinds": sorted(MODEL_FOLDERS),
+            },
+            headers={"Cache-Control": "no-store"},
+        )
 
     async def handle_put(request: web.Request) -> web.Response:
         require_operator(request, write=True)
@@ -131,7 +198,7 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
                         "select replacement output folders before changing this location"
                     )
             await asyncio.to_thread(settings.save, body["revision"])
-            result = response(project)
+            result = await response(project)
             service.publish(app, mount_ids=service.mount_ids())
             return result
         except ModelSettingsConflict as exc:
@@ -191,7 +258,7 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
                 ),
             )
             service.publish(app, mount_ids=service.mount_ids())
-            return response(project)
+            return await response(project)
         except ModelSettingsConflict as exc:
             return web.json_response({"error": str(exc)}, status=409)
         except (MountsError, ValueError) as exc:
@@ -269,7 +336,7 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
                     )
             service.projects.set_model_hidden(project, selected, request.method == "PUT")
             service.publish(app, kinds=(selected.kind,))
-            return response(project)
+            return await response(project)
         except (AssetError, MountsError, ValueError) as exc:
             return error_response(exc)
         except OSError:
@@ -279,4 +346,5 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
     app.router.add_delete("/api/models/hidden/{project}", handle_hidden)
     app.router.add_get("/api/models/settings", handle_get)
     app.router.add_put("/api/models/settings", handle_put)
+    app.router.add_get("/api/models/locations/{location}/children", handle_children)
     app.router.add_put("/api/models/locations/{location}/projects/{project}", handle_project)
