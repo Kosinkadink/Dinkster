@@ -9,6 +9,7 @@ import json
 import math
 import os
 import secrets
+import socket
 import sys
 import tempfile
 import threading
@@ -598,6 +599,7 @@ class AccountSession:
                             **parameters,
                             "public_key": _base64url(machine_key.public_key().public_bytes_raw()),
                             "local_port": str(server.server_port),
+                            "machine_name": socket.gethostname(),
                         },
                     )
                     lifetime = created.get("expires_in")

@@ -1102,6 +1102,7 @@ def test_machine_sign_in_confirms_on_this_computer_with_the_install_key(identity
         assert f"{start.scheme}://{start.netloc}{start.path}" == f"http://127.0.0.1:{port}/start"
         assert len(parse_qs(start.query)["token"][0]) >= 32
         assert form["local_port"] == [str(port)]
+        assert form["machine_name"] == [socket.gethostname()]
         assert form["client_id"] == [MACHINE_CLIENT]
         assert "machines:manage" in form["scope"][0].split()
         assert form["code_challenge_method"] == ["S256"]
@@ -1397,6 +1398,11 @@ async def _browser_account_native_flow(identity, tmp_path):
             "canStartSignIn": True,
             "signInUnavailableReason": None,
             "signedIn": not legacy,
+            **(
+                {"machinesUrl": identity["base"] + "/account/security#signed-in-computers"}
+                if not legacy
+                else {}
+            ),
             "profile": None
             if identity.get("scope")
             else {"displayName": "Test Person", "email": "person@example.test"},
