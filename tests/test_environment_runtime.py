@@ -266,6 +266,10 @@ def test_managed_settings_permission_persists_with_installation(
                 with pytest.raises(HTTPError) as refused:
                     urlopen(request, timeout=10)
                 assert refused.value.code == 403
+            project.write_text(json.dumps({"allowSettingsChanges": not grant}))
+            with pytest.raises(EnvironmentError, match="settings permission changed"):
+                start_engine(tmp_path, 1, "main", port)
+            project.write_text(json.dumps(settings))
             stop_engine(tmp_path, "main")
         assert json.loads(project.read_text()) == settings
     finally:
