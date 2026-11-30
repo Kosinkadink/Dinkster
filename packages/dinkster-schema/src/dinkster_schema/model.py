@@ -175,6 +175,7 @@ class TypeExpr:
     input_id: str = ""
     index: int | str | None = None
     fields: tuple[RecordField, ...] = ()
+    display_name: str = field(default="", compare=False)
 
     def __post_init__(self) -> None:
         if self.kind not in (
@@ -191,6 +192,10 @@ class TypeExpr:
             "record_field",
         ):
             raise ValueError(f"unknown TypeExpr kind: {self.kind!r}")
+        if not isinstance(self.display_name, str):
+            raise ValueError("record display_name must be a string")
+        if self.display_name and self.kind != "record":
+            raise ValueError(f"{self.kind} TypeExpr carries no record display name")
         if self.kind == "record":
             if len(self.types) != 1 or validate_name(self.types[0]) is not None:
                 raise ValueError("record TypeExpr requires one namespaced record identity")
@@ -304,17 +309,21 @@ class TypeExpr:
         return TypeExpr(kind="tuple", elements=elements)
 
     @staticmethod
-    def record_of(type_id: str, *fields: RecordField) -> TypeExpr:
-        return TypeExpr(kind="record", types=(type_id,), fields=fields)
+    def record_of(type_id: str, *fields: RecordField, display_name: str = "") -> TypeExpr:
+        return TypeExpr(kind="record", types=(type_id,), fields=fields, display_name=display_name)
+
+    @property
+    def record_label(self) -> str:
+        return f"{self.display_name} record" if self.display_name else "record"
 
     def record_connection_problem(self, source: TypeExpr) -> str | None:
         """Check declared record fields without consulting or loading a value."""
         if source.kind == "record" and self.kind not in ("record", "wildcard", "variable", "union"):
-            return f"Expected {self.runtime_type_id() or self.kind}, got record {source.types[0]}."
+            return f"Expected {self.runtime_type_id() or self.kind}, got a {source.record_label}."
         if self.kind == "record":
             if source.kind != "record":
                 return (
-                    f"Expected record {self.types[0]}, "
+                    f"Expected a {self.record_label}, "
                     f"got {source.runtime_type_id() or source.kind}."
                 )
 

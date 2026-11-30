@@ -75,6 +75,38 @@ def _connection(source: TypeExpr, destination: TypeExpr):
     return validate(graph, {producer.node_type: producer, consumer.node_type: consumer}, ["read"])
 
 
+@pytest.mark.parametrize("display_name", ["", "Generation settings"])
+def test_record_display_name_survives_catalog_without_changing_connections(
+    display_name: str,
+) -> None:
+    from dinkster.record_nodes import record_helpers
+
+    record = TypeExpr.record_of(
+        "source.settings", RecordField("count", "seed", INTEGER), display_name=display_name
+    )
+    schema = schema_from_wire(
+        schema_to_wire(NodeSchema("source.make", body=(Output("record", record),)))
+    )
+    decoded = schema.outputs[0].type
+    assert decoded.display_name == display_name
+    assert decoded.runtime_type_id() == "source.settings"
+    renamed = replace(decoded, display_name="Other settings")
+    assert _connection(decoded, renamed) == []
+    assert _connection(renamed, decoded) == []
+    label = f"{display_name} record" if display_name else "record"
+    assert _connection(decoded, INTEGER)[0].message == f"Expected INT, got a {label}."
+    unnamed = NodeSchema("target.read", body=(Input("record", replace(decoded, display_name="")),))
+    helpers = record_helpers((unnamed, schema))
+    for suffix, verb in (("make", "Make"), ("read", "Read"), ("change", "Change")):
+        helper = schema_from_wire(
+            schema_to_wire(helpers[f"source.settings.{suffix}"].define_schema())
+        )
+        assert helper.display_name == f"{verb} {label}"
+        assert any(
+            row.type.display_name == display_name for row in (*helper.inputs, *helper.outputs)
+        )
+
+
 def test_record_connection_matches_names_across_packs_and_keeps_extra_fields() -> None:
     source = TypeExpr.record_of(
         "source.settings",
@@ -188,7 +220,7 @@ def test_record_input_never_guesses_fields_from_an_undeclared_type(source: TypeE
     problems = _connection(source, destination)
     assert len(problems) == 1
     assert problems[0].severity == "error"
-    assert "Expected record" in problems[0].message
+    assert "Expected a record" in problems[0].message
 
 
 @pytest.mark.parametrize("container", ["record", "list", "tuple"])

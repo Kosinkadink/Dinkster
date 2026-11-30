@@ -62,7 +62,8 @@ def record_helpers(schemas: Iterable[NodeSchema]) -> dict[str, type[Node]]:
         )
         if complete is None:
             raise ValueError(f"Record {identity!r} has conflicting declarations")
-        records[identity] = complete
+        display_name = next((item.display_name for item in candidates if item.display_name), "")
+        records[identity] = replace(complete, display_name=display_name)
     return {
         **{f"{identity}.make": _maker(expression) for identity, expression in records.items()},
         **{f"{identity}.read": _reader(expression) for identity, expression in records.items()},
@@ -80,7 +81,7 @@ def _maker(expression: TypeExpr) -> type[Node]:
         def define_schema(cls) -> NodeSchema:
             return NodeSchema(
                 node_type=f"{expression.types[0]}.make",
-                display_name=f"Make {expression.types[0]}",
+                display_name=f"Make {expression.record_label}",
                 category="Records",
                 body=(
                     *(
@@ -149,7 +150,7 @@ def _reader(expression: TypeExpr) -> type[Node]:
         def define_schema(cls) -> NodeSchema:
             return NodeSchema(
                 node_type=f"{expression.types[0]}.read",
-                display_name=f"Read {expression.types[0]}",
+                display_name=f"Read {expression.record_label}",
                 category="Records",
                 editor_role="record-read",
                 body=(
@@ -207,7 +208,7 @@ def _changer(expression: TypeExpr) -> type[Node]:
         def define_schema(cls) -> NodeSchema:
             return NodeSchema(
                 node_type=f"{expression.types[0]}.change",
-                display_name=f"Change {expression.types[0]}",
+                display_name=f"Change {expression.record_label}",
                 category="Records",
                 editor_role="record-change",
                 body=(
