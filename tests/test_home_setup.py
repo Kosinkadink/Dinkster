@@ -53,7 +53,7 @@ def test_home_removal_guards_and_preserves_user_files(
     import sqlite3
 
     from dinkster_supervisor import environment_removal
-    from dinkster_supervisor.environment_stores import registry_path, volume
+    from dinkster_supervisor.environment_stores import installation_name, registry_path, volume
 
     def directory_link(link: Path, target: Path) -> None:
         if os.name == "nt":
@@ -104,8 +104,9 @@ def test_home_removal_guards_and_preserves_user_files(
         shutil.copytree(root, peer)
         write_document(
             peer / "environment.json",
-            {"name": "Other installation", "libraryRoot": str(peer / "library")},
+            {"libraryRoot": str(peer / "library")},
         )
+        installation_name(peer, name="Other installation")
         write_document(
             store / "projects.json",
             {"format": "dinkster.store/1", "projects": [str(root), str(peer)]},
@@ -761,6 +762,8 @@ environment.main()
                 str(tmp_path / "store"),
                 "--port",
                 str(free_port()),
+                "--name",
+                "Feature branch",
                 "--yes",
             )
         )["current"] == 1
@@ -780,6 +783,7 @@ environment.main()
                     "root": str(root),
                     "engine": {"kind": "folder", "location": str(source)},
                     "editor": {"kind": "folder", "location": str(editor)},
+                    "name": "Source build",
                 },
             )
             assert response.status == 200, await response.text()
@@ -818,6 +822,10 @@ environment.main()
                 assert not progress.with_name(progress.name + ".cancel").exists()
                 return
             assert job["state"] == "completed", json.dumps(job)
+            installations = await (await client.get("/supervisor/installations")).json()
+            assert [(row["root"], row.get("name")) for row in installations["installations"]] == [
+                (str(root), "Source build")
+            ]
             engine_url = str(
                 next(row for row in engine_status(root) if row["name"] == "main")["url"]
             )
@@ -852,6 +860,10 @@ environment.main()
             assert job["state"] == "completed", job
             current = (root / "current").read_text().strip()
             assert current == "3"
+            installations = await (await client.get("/supervisor/installations")).json()
+            assert [(row["root"], row.get("name")) for row in installations["installations"]] == [
+                (str(root), "Source build")
+            ]
             restored = json.loads(
                 (root / "builds" / current / "development-sources.json").read_text()
             )
@@ -1050,7 +1062,11 @@ def test_retained_setup_job_discovery_does_not_wait_for_planning(
         entered, release = asyncio.Event(), asyncio.Event()
 
         async def blocked_plan(
-            self: home_setup.SetupJobs, root: Path, channel: str, variant: str | None
+            self: home_setup.SetupJobs,
+            root: Path,
+            channel: str,
+            variant: str | None,
+            name: str | None = None,
         ) -> dict[str, object]:
             entered.set()
             await release.wait()
@@ -1942,7 +1958,9 @@ environment.preparation_progress = progress
         async with TestClient(TestServer(app)) as client:
             created = await client.post("/api/projects", json={"id": "film", "name": "Film"})
             assert created.status == 200
-            response = await client.get("/supervisor/setup", params={"root": str(root)})
+            response = await client.get(
+                "/supervisor/setup", params={"root": str(root), "name": "Feature branch"}
+            )
             assert response.status == 200, await response.text()
             plan = (await response.json())["plan"]
             assert plan["refusal"] is None and plan["variant"] == "fixture-cpu"
@@ -2103,6 +2121,12 @@ environment.preparation_progress = progress
                 assert all(path.read_bytes() == content for path, content in journals.items())
             assert job["state"] == "completed", job.get("error")
             assert job["installation"] == {"root": str(root), "engine": "main"}
+            installations = await (await client.get("/supervisor/installations")).json()
+            assert [(row["root"], row.get("name")) for row in installations["installations"]] == [
+                (str(root), "Feature branch")
+            ]
+            status = await (await client.get("/supervisor/status")).json()
+            assert status["open"]["name"] == "Feature branch"
             assert root in known_installations()
             assert (root / "current").read_text().strip() == "1"
             assert home.target is not None and home.target.root == root
