@@ -1314,6 +1314,57 @@ def test_stopping_home_cannot_leave_an_owned_start_running(
     run_scenario(scenario())
 
 
+def test_installation_rename_updates_home_labels_and_refuses_invalid_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "home"))
+    root, other = tmp_path / "installation", tmp_path / "other"
+    root.mkdir()
+    other.mkdir()
+
+    async def scenario() -> None:
+        engine = TestServer(make_engine("main"))
+        await engine.start_server()
+
+        async def start(target: OpenTarget, found: Callable[[str], None]) -> str:
+            return str(engine.make_url("")).rstrip("/")
+
+        home = Home(
+            installations=lambda: frozenset((root, other)), start=start, stop=lambda _: None
+        )
+        async with engine, TestClient(TestServer(create_home_app(home, frontend=None))) as client:
+            assert (await client.post("/supervisor/engine", json={"root": str(root)})).status == 200
+            await wait_for(client, lambda status: status["state"] == "ready")
+            for target in (root, other):
+                response = await client.put(
+                    "/supervisor/installations/name",
+                    json={"root": str(target), "name": "  Short film  "},
+                )
+                assert response.status == 200, await response.text()
+                assert (await response.json())["name"] == "Short film"
+            for name in ("", "  ", "bad\nname", "bad\x7fname", None, 5):
+                refused = await client.put(
+                    "/supervisor/installations/name", json={"root": str(root), "name": name}
+                )
+                assert refused.status == 400, await refused.text()
+                assert (await refused.json())["error"] == "invalid-name"
+            unknown = await client.put(
+                "/supervisor/installations/name",
+                json={"root": str(tmp_path / "unknown"), "name": "No"},
+            )
+            assert unknown.status == 404
+            rows = (await (await client.get("/supervisor/installations")).json())["installations"]
+            assert {row["root"]: row["name"] for row in rows} == {
+                str(root): "Short film",
+                str(other): "Short film",
+            }
+            status = await (await client.get("/supervisor/status")).json()
+            assert status["open"]["name"] == "Short film"
+            assert status["state"] == "ready"
+
+    run_scenario(scenario())
+
+
 @pytest.mark.parametrize("rolled_back", [False, True])
 def test_retained_release_is_not_an_installation_after_update_or_existing_rollback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rolled_back: bool
@@ -3087,7 +3138,7 @@ def test_installation_facts_read_selected_records_without_starting_or_migrating(
     run_scenario(scenario())
 
 
-def test_installation_usage_counts_only_live_projects_in_its_recorded_library(
+def test_project_installation_choice_and_usage_share_saved_and_unbound_projects(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from dinkster_library import LibraryClient
@@ -3128,7 +3179,7 @@ def test_installation_usage_counts_only_live_projects_in_its_recorded_library(
 
     async def scenario() -> None:
         home = Home(installations=lambda: frozenset(roots))
-        client = TestClient(TestServer(create_home_app(home, frontend=None, library=libraries[1])))
+        client = TestClient(TestServer(create_home_app(home, frontend=None, library=libraries[0])))
         await client.start_server()
         try:
             endpoint = "/supervisor/installations/usage"
@@ -3140,9 +3191,30 @@ def test_installation_usage_counts_only_live_projects_in_its_recorded_library(
                 ([("root", str(roots[0])), ("root", str(roots[1]))], 400),
             ):
                 assert (await client.get(endpoint, params=query)).status == expected
-            for root, expected in zip(roots[:4], (1001, 2, 0, None), strict=True):
+            for root, expected in zip(roots[:4], (1003, 4, 0, None), strict=True):
                 response = await client.get(endpoint, params={"root": str(root)})
                 assert response.status == 200
+                assert await response.json() == {"root": str(root), "projects": expected}
+            choice = "/supervisor/projects/unassigned-decoy/installation"
+            assert (await (await client.get(choice)).json())["root"] == str(roots[0])
+            changed = await client.put(choice, json={"root": str(roots[2]), "revision": 1})
+            assert changed.status == 200
+            saved = await changed.json()
+            assert saved["project"]["environment"] == {
+                "id": "c" * 32,
+                "lastSnapshot": None,
+                "lastRunAt": None,
+            }
+            assert saved["root"] == str(roots[2])
+            assert (await (await client.get(choice)).json())["root"] == str(roots[2])
+            assert (
+                await client.put(choice, json={"root": str(roots[0]), "revision": 1})
+            ).status == 409
+            assert (
+                await client.put(choice, json={"root": str(roots[1]), "revision": 2})
+            ).status == 400
+            for root, expected in ((roots[0], 1002), (roots[2], 1)):
+                response = await client.get(endpoint, params={"root": str(root)})
                 assert await response.json() == {"root": str(root), "projects": expected}
             assert not (roots[3] / "environment-id").exists()
             missing = await client.get(endpoint, params={"root": str(roots[4])})

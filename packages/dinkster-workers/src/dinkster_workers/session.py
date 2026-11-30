@@ -533,6 +533,9 @@ class BoundarySession:
         # after a timeout finds nothing and is discarded.
         self._choices_pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._choices_request_index = 0
+        self._machine_proof = False
+        self._proof_pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._proof_request_index = 0
         self._stage_event_sinks: dict[str, Callable[[dict[str, Any]], None]] = {}
         self._asset_staging = False
         self._declared_assets: tuple[DeclaredAsset, ...] = ()
@@ -542,6 +545,10 @@ class BoundarySession:
         # already landed) are dropped - they are chatter by contract.
         self._event_sinks: dict[str, OnInvocationEvent] = {}
         self._network_invocations: dict[str, Invocation] = {}
+        # Invocations admitted before the current stream; a resumed stream
+        # carries no secret authority of its own, so these get no values.
+        self._secrets_closed: frozenset[str] = frozenset()
+        self._machine_id: str | None = None
         self._lazy_secret_invocations: dict[str, LazyStatusInvocation] = {}
         self._run_controls: dict[str, Invocation] = {}
         self._run_control_requests: set[tuple[str, str]] = set()
@@ -878,11 +885,13 @@ class BoundarySession:
         resuming: bool = False,
         owner_epoch: int = 0,
         resume_grace: float = 0.0,
+        machine_id: str | None = None,
     ) -> dict[str, Any]:
         """Adopt an authenticated stream pair: read the peer's hello, wire
         the relay, start the read loop. Returns the raw hello header so a
         caller can validate negotiated fields (protocol, transports); on
-        any failure the caller still owns close()."""
+        any failure the caller still owns close(). ``machine_id`` is this
+        stream's authenticated peer identity, if any."""
         previous_instance = self._instance_token
         if self._resume_timeout_task is not None:
             timeout_task = self._resume_timeout_task
@@ -894,6 +903,15 @@ class BoundarySession:
             raise RuntimeError(f"{self._role} '{self._pack}' has no invocation state to resume")
         self._owner_epoch = owner_epoch
         self._resume_grace = resume_grace
+        self._machine_id = machine_id
+        if resuming:
+            self._secrets_closed = frozenset(
+                (
+                    *self._network_invocations,
+                    *self._lazy_secret_invocations,
+                    *self._function_secret_requests,
+                )
+            )
         self._closing = False
         self._rebinding = resuming
         self._worker_protocol = None
@@ -972,6 +990,7 @@ class BoundarySession:
         self._convert_legacy_checkpoint = header.get("convertLegacyCheckpoint") is True
         self._schema_reload = header.get("schemaReload") is True
         self._asset_staging = header.get("assetStaging") is True
+        self._machine_proof = header.get("machineProof") is True
         declared_raw = header.get("declaredAssets")
         if declared_raw is not None:
             try:
@@ -1544,6 +1563,34 @@ class BoundarySession:
             return await future
         finally:
             self._staging_pending.pop(request_id, None)
+
+    @property
+    def machine_id(self) -> str | None:
+        """The live stream's authenticated peer identity; None without TLS or while detached."""
+        return self._machine_id if self._alive else None
+
+    @property
+    def machine_proof(self) -> bool:
+        """Whether the peer answers ``machineProof`` requests (an older peer never does)."""
+        return self._machine_proof
+
+    async def request_machine_proof(self, nonce: str) -> dict[str, Any]:
+        """Ask the peer to sign ``nonce`` with its account machine key.
+
+        Returns the raw ``machineProofResult`` header, which carries
+        ``assertion`` and ``signature`` only when the peer can prove an account.
+        """
+        if not self._alive or not self._machine_proof:
+            raise WorkerDied()
+        request_id = f"proof-{self._proof_request_index}"
+        self._proof_request_index += 1
+        future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self._proof_pending[request_id] = future
+        try:
+            await self.send({"type": "machineProof", "requestId": request_id, "nonce": nonce}, [])
+            return await future
+        finally:
+            self._proof_pending.pop(request_id, None)
 
     async def fetch_choices(self, choice_id: str) -> tuple[str, ...]:
         """Ask the peer to run the lazy choice provider for ``choice_id``
@@ -2221,6 +2268,10 @@ class BoundarySession:
             if not future.done():
                 future.set_exception(WorkerDied())
         self._choices_pending.clear()
+        for future in self._proof_pending.values():
+            if not future.done():
+                future.set_exception(WorkerDied())
+        self._proof_pending.clear()
         self._stage_event_sinks.clear()
         self._event_sinks.clear()
         self._run_controls.clear()
@@ -2474,6 +2525,9 @@ class BoundarySession:
         }
         value: str | None = None
         invocation: Invocation | LazyStatusInvocation | None = None
+        if invocation_id in self._secrets_closed:
+            await self.send(reply, [])
+            return
         pending = self._pending.get(str(invocation_id))
         if pending is not None and not pending.done():
             invocation = self._network_invocations.get(str(invocation_id))
@@ -2727,6 +2781,10 @@ class BoundarySession:
                     future = self._choices_pending.pop(str(header.get("requestId")), None)
                     if future is not None and not future.done():
                         future.set_result(header)
+                elif kind == "machineProofResult":
+                    future = self._proof_pending.pop(str(header.get("requestId")), None)
+                    if future is not None and not future.done():
+                        future.set_result(header)
                 elif kind == "stageEvent":
                     stage_sink = self._stage_event_sinks.get(str(header.get("requestId")))
                     if stage_sink is not None:
@@ -2870,6 +2928,7 @@ class BoundarySession:
             self._rendition_pending,
             self._staging_pending,
             self._choices_pending,
+            self._proof_pending,
         ):
             for future in pending.values():
                 if not future.done():

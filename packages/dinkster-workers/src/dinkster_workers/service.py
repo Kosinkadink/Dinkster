@@ -65,8 +65,9 @@ import ssl
 import sys
 import time
 from collections.abc import Mapping
+from functools import partial
 from pathlib import Path
-from typing import cast
+from typing import Protocol, cast
 
 from dinkster_assets import AssetVault, resolver_from_env, use_declared_asset_pack
 from dinkster_assets.declared import ROOT_ENV, VAULT_ENV
@@ -106,6 +107,19 @@ binding port 0."""
 
 class ServiceError(Exception):
     """The service could not be configured or started."""
+
+
+class MachineProver(Protocol):
+    """This machine's account proof for engines that ask (see remote.py)."""
+
+    async def maintain(self) -> None:
+        """Keep a current issuer assertion until cancelled."""
+        ...
+
+    async def prove(self, engine_instance_id: str, nonce: bytes) -> Mapping[str, str] | None:
+        """``assertion`` and a ``signature`` over remote.machine_hello_message, or
+        None while this install is not signed in with machine permission."""
+        ...
 
 
 def _resolve_token(token_file: str | None) -> bytes:
@@ -148,6 +162,7 @@ async def run_service(
     value_store_bytes: int = DEFAULT_VALUE_STORE_BYTES,
     lease_ttl: float = DEFAULT_LEASE_TTL_S,
     resume_grace: float = DEFAULT_RESUME_GRACE_S,
+    machine_prover: MachineProver | None = None,
 ) -> None:
     if lease_ttl != 0 and not (math.isfinite(lease_ttl) and lease_ttl >= _MIN_LEASE_TTL_S):
         # The engine heartbeats at clamp(ttl/3, 1s, 15s): a positive TTL
@@ -238,6 +253,11 @@ async def run_service(
                     process_resource_tasks=process_resource_tasks,
                     process_acknowledged_invocations=process_acknowledged_invocations,
                     process_maintenance_operations=process_maintenance_operations,
+                    machine_proof=(
+                        partial(machine_prover.prove, conversation.engine_instance_id)
+                        if machine_prover is not None
+                        else None
+                    ),
                 )
         finally:
             await conversation.close()
@@ -449,14 +469,18 @@ async def run_service(
             with contextlib.suppress(NotImplementedError):
                 loop.add_signal_handler(sig, stop.set)
     watchdog_task = asyncio.create_task(watchdog()) if lease_ttl > 0 else None
+    proof_task = (
+        asyncio.create_task(machine_prover.maintain()) if machine_prover is not None else None
+    )
     try:
         async with server:
             await stop.wait()
     finally:
-        if watchdog_task is not None:
-            watchdog_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await watchdog_task
+        for task in (watchdog_task, proof_task):
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
         if active is not None:
             await active.close()
         if conversation_tasks:
@@ -494,6 +518,15 @@ def main() -> None:
     parser.add_argument(
         "--tls-key",
         help="PEM private key for --tls-cert",
+    )
+    parser.add_argument(
+        "--account-root",
+        help="managed install root of a Dinkster install signed in on this machine "
+        "with machine permission (dinkster account login with a machine client). "
+        "While it stays signed in, engines verify with the identity service that "
+        "this service runs on a machine of that account and may send that "
+        "account's secrets without marking it. Requires --tls-cert; services "
+        "come from $DINKSTER_SERVICES and $DINKSTER_ACCOUNT_IDENTITY_BASE",
     )
     parser.add_argument(
         "--asset-vault",
@@ -560,6 +593,20 @@ def main() -> None:
     if bool(args.tls_cert) != bool(args.tls_key):
         parser.error("--tls-cert and --tls-key must be given together")
     tls = _build_server_tls(args.tls_cert, args.tls_key) if args.tls_cert else None
+    machine_prover = None
+    if args.account_root:
+        if tls is None:
+            parser.error("--account-root requires --tls-cert and --tls-key")
+        # The account install belongs to the full Dinkster application, which
+        # a bare pack service does not need unless it proves an account.
+        from dinkster.machine_identity import AccountMachineProver
+
+        try:
+            machine_prover = AccountMachineProver.from_environment(
+                Path(args.account_root), Path(args.tls_cert)
+            )
+        except (OSError, ValueError) as exc:
+            raise ServiceError(f"cannot use --account-root {args.account_root}: {exc}") from exc
     # The flags land in the SAME environment variables a launched isolated
     # worker inherits (declared.py's store chain), so a daemon-hosted pack
     # resolves declared assets identically to local execution. An operator
@@ -586,6 +633,7 @@ def main() -> None:
             value_store_bytes=args.value_store_budget,
             lease_ttl=args.lease_ttl,
             resume_grace=args.resume_grace,
+            machine_prover=machine_prover,
         )
     )
 

@@ -122,6 +122,8 @@ class Principal:
     verified_jwt: bool = False
     authorization_error: str | None = None
     browser_session_id: str | None = None
+    issuer: str | None = None
+    """The identity issuer that verified ``principal_id``; None when an operator named it."""
 
     def __post_init__(self) -> None:
         if not self.principal_id:
@@ -168,6 +170,9 @@ class BrowserAuthenticator(Protocol):
 
 
 BROWSER_AUTH_KEY: web.AppKey[BrowserAuthenticator] = web.AppKey("browser_auth")
+# Exact browser origins the operator allows, never "*". Behind a proxy such as
+# the supervisor, the browser's origin is not this server's own Host.
+BROWSER_ORIGINS_KEY: web.AppKey[frozenset[str]] = web.AppKey("browser_origins")
 
 
 class StaticBearerAuthenticator:
@@ -217,6 +222,7 @@ class TokenAuthenticator:
     def __init__(
         self, jwks_url: str, issuer: str, audience: str, owner_scope: str | None = None
     ) -> None:
+        self._issuer = issuer
         self._verifier = TokenVerifier(
             jwks_url=jwks_url,
             issuer=issuer,
@@ -242,6 +248,7 @@ class TokenAuthenticator:
             kind=verified.kind,
             expires_at=float(claims["exp"]),
             verified_jwt=True,
+            issuer=self._issuer,
         )
 
 
@@ -1026,6 +1033,8 @@ def required_capability(method: str, path: str) -> str | object | None:
     if path == "/api/principals" or path.startswith("/api/principals/"):
         return _AUTHENTICATED
     if path == "/api/secrets" or path.startswith("/api/secrets/"):
+        return _AUTHENTICATED
+    if path == "/api/machines" or path.startswith("/api/machines/"):
         return _AUTHENTICATED
     if path == "/api/jobs":
         return "jobs:submit" if method == "POST" else "jobs:read"
