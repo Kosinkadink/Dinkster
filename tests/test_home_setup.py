@@ -1051,7 +1051,11 @@ def test_retained_setup_job_discovery_does_not_wait_for_planning(
         entered, release = asyncio.Event(), asyncio.Event()
 
         async def blocked_plan(
-            self: home_setup.SetupJobs, root: Path, channel: str, variant: str | None
+            self: home_setup.SetupJobs,
+            root: Path,
+            channel: str,
+            variant: str | None,
+            name: str | None = None,
         ) -> dict[str, object]:
             entered.set()
             await release.wait()
