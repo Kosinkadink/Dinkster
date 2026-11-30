@@ -1088,21 +1088,7 @@ def test_finished_history_is_shared_immutable_paged_and_does_not_resurrect(tmp_p
         )
         assert page["digests"] == ["blake3:" + "ef" * 32]
         assert page["cursor"] is None
-        second.call("projects.register", id="unrelated", startWith={"kind": "empty"})
-        for start in (
-            {"kind": "project", "project": "film"},
-            {"kind": "workflow", "name": "Scene", "content": "{}"},
-        ):
-            with pytest.raises(LibraryError) as blocked:
-                first.call(
-                    "projects.register",
-                    id="with-contents",
-                    filesFolder=str(tmp_path / "with-contents"),
-                    startWith=start,
-                )
-            assert blocked.value.code == "busy"
-        assert first.call("projects.get", id="with-contents") == {"project": None}
-        assert not (tmp_path / "with-contents").exists()
+        second.call("projects.register", id="unrelated")
         with closing(sqlite3.connect(tmp_path / "records.sqlite", timeout=0)) as database:
             database.execute("BEGIN IMMEDIATE")
             database.rollback()
@@ -4800,98 +4786,6 @@ def test_asset_browse_groups_aliases_and_binds_scope_project_and_filters(tmp_pat
     assert not (tmp_path / "empty-assets" / "library.sqlite").exists()
 
 
-def test_project_registration_allocates_known_folders_and_retains_them(
-    tmp_path: Path,
-) -> None:
-    from dinkster_assets import MountConfiguration, MountDef, MountTable
-
-    from dinkster.mounts_api import MountService
-
-    old_output = tmp_path / "old-output"
-    old_output.mkdir()
-    with LibraryClient(tmp_path / "library") as helper:
-        MountConfiguration.load(helper).save(
-            (
-                MountDef("output", old_output, "readwrite"),
-                MountDef("film-output", tmp_path / "unrelated"),
-                MountDef("film-input", tmp_path / "unrelated-input"),
-                MountDef("existing-input", tmp_path / "input-conflict" / "input"),
-            ),
-            output_mount="output",
-        )
-        helper.call("folders.grants.patch", revision=1, patch={"future": "keep grants"})
-        legacy = helper.call("projects.register", id="legacy")
-        created: dict[str, dict[str, object]] = {}
-        for identifier in ("film", "portraits"):
-            parent = tmp_path / identifier
-            document = cast(
-                "dict[str, object]",
-                helper.call("projects.register", id=identifier, filesFolder=str(parent))["project"],
-            )
-            created[identifier] = document
-            assert document["filesFolder"] == str(parent)
-            assert document["folder"] == str(parent / "output")
-            assert (parent / "output").is_dir()
-            assert (parent / "input").is_dir()
-        service = MountService(MountTable(), library=helper)
-        for identifier, mount_id in (("film", "film-output-2"), ("portraits", "portraits-output")):
-            context = service.project_context(identifier)
-            assert context.output_mount == mount_id
-            assert service.table.get(mount_id) == MountDef(
-                mount_id, tmp_path / identifier / "output", "readwrite"
-            )
-            assert mount_id not in service.project_context("legacy").mounts
-            input_id = "film-input-2" if identifier == "film" else "portraits-input"
-            assert service.projects.input(identifier, None) == input_id
-            assert service.table.get(input_id) == MountDef(
-                input_id, tmp_path / identifier / "input", "readwrite"
-            )
-            assert input_id in context.mounts
-            assert input_id not in service.project_context("legacy").mounts
-        grants = cast("dict[str, object]", helper.call("folders.get")["grants"])
-        assert cast("dict[str, object]", grants["values"])["future"] == "keep grants"
-        baseline, cursor = helper.call("folders.get"), helper.call("changes.head")["cursor"]
-        assert helper.call(
-            "projects.register", id="film", filesFolder=str(tmp_path / "ignored")
-        ) == {"project": created["film"]}
-        assert (
-            helper.call("projects.register", id="legacy", filesFolder=str(tmp_path / "unused"))
-            == legacy
-        )
-        assert not (tmp_path / "ignored").exists()
-        assert not (tmp_path / "unused").exists()
-        assert helper.call("folders.get") == baseline
-        assert helper.call("changes", cursor=cursor)["items"] == []
-        blocked = tmp_path / "blocked"
-        blocked.write_bytes(b"not a directory")
-        for path in (
-            "relative",
-            42,
-            str(tmp_path / "film"),
-            str(tmp_path / "input-conflict"),
-            str(blocked),
-        ):
-            with pytest.raises(LibraryError) as invalid:
-                helper.call("projects.register", id="refused", filesFolder=path)
-            assert invalid.value.code == "invalid"
-            assert helper.call("projects.get", id="refused") == {"project": None}
-            assert helper.call("folders.get") == baseline
-            assert helper.call("changes", cursor=cursor)["items"] == []
-        payload = tmp_path / "film" / "output" / "retained.bin"
-        payload.write_bytes(b"keep after deletion")
-        input_payload = tmp_path / "film" / "input" / "retained.bin"
-        input_payload.write_bytes(b"keep source after deletion")
-        helper.call("projects.delete", id="film", revision=1)
-        helper.call("projects.restore", id="film", revision=2)
-        assert payload.read_bytes() == b"keep after deletion"
-        assert input_payload.read_bytes() == b"keep source after deletion"
-        assert helper.call("folders.get") == baseline
-        assert helper.call("projects.get", id="legacy") == legacy
-    with LibraryClient(tmp_path / "library") as reopened:
-        assert reopened.call("projects.get", id="portraits") == {"project": created["portraits"]}
-        assert reopened.call("folders.get") == baseline
-
-
 def test_project_registration_and_revision_conflicts(tmp_path: Path) -> None:
     with LibraryClient(tmp_path) as first, LibraryClient(tmp_path) as second:
         with ThreadPoolExecutor(2) as pool:
@@ -4968,7 +4862,7 @@ def test_project_identity_fields_filters_and_remembered_deletion(tmp_path: Path)
         assert patched["uid"] == registered["uid"]
         assert patched["created"] == registered["created"]
         assert patched["revision"] == 2
-        assert patched["packs"] == {"extra": ["grain", "color"], "allInstalled": True}
+        assert patched["packs"] == {"extra": ["grain", "color"]}
         assert patched["accountProject"] == {"issuer": "https://example.test", "id": "shared-film"}
         assert first.call("projects.list", environment="editing")["items"] == [patched]
         assert first.call("projects.list", environment="other")["items"] == []
@@ -5248,137 +5142,6 @@ def test_helper_scans_share_account_hashes_and_publish_unchanged_worker_rows(
         (root / "first.bin").unlink()
         assert _finished_scan(first, root=str(root), output=str(outputs[0]))["hashed"] == 1
         assert json.loads(outputs[0].read_text("utf-8"))["first.bin"]["missing"] is True
-
-
-@pytest.mark.parametrize("override", (False, True))
-def test_folder_reading_waits_for_all_local_runs_but_download_hashing_does_not(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override: bool
-) -> None:
-    from dataclasses import replace
-
-    from dinkster_assets import digest_bytes
-    from dinkster_library.reading import executing_workflow
-
-    from dinkster.model_settings import ModelSettings
-
-    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "account"))
-    root = tmp_path / "models"
-    root.mkdir()
-    content = b"background file that must wait for execution"
-    (root / "model.bin").write_bytes(content)
-    download = tmp_path / "download.bin"
-    download.write_bytes(b"download verification is independent")
-    output = tmp_path / "index.json"
-
-    def until(client: LibraryClient, identifier: object, expected: str) -> dict[str, object]:
-        deadline = time.monotonic() + 15
-        progress: dict[str, object] = {}
-        while time.monotonic() < deadline:
-            progress = client.call("index.progress", id=identifier)
-            if progress["state"] == expected:
-                return progress
-            assert progress["state"] != "failed", progress
-            time.sleep(0.02)
-        pytest.fail(f"scan did not reach {expected}: {progress}")
-
-    with (
-        LibraryClient(tmp_path / "library") as client,
-        LibraryClient(tmp_path / "other-library") as peer,
-    ):
-        ModelSettings((), None, library=client).save(ModelSettings.load(client).revision)
-        with executing_workflow():
-            with executing_workflow():
-                result = client.call("index.scan", root=str(root), output=str(output))
-                waiting = until(client, result["id"], "waiting")
-                assert waiting["filesDone"] == waiting["hashed"] == 0
-                assert not output.exists()
-                with pytest.raises(LibraryError) as busy:
-                    client.call("index.scan", root=str(root), output=str(output))
-                assert busy.value.code == "busy"
-                assert client.call("index.hash", path=str(download))["digest"] == digest_bytes(
-                    download.read_bytes()
-                )
-                assert client.call("projects.register", id="while-waiting")["project"] is not None
-            assert client.call("index.progress", id=result["id"])["state"] == "waiting"
-            # Use a different root so this observes execution, not the first scan's root lock.
-            other_root = tmp_path / "other-models"
-            other_root.mkdir()
-            (other_root / "second.bin").write_bytes(b"different model")
-            independent = peer.call(
-                "index.scan", root=str(other_root), output=str(tmp_path / "independent.json")
-            )
-            assert until(peer, independent["id"], "waiting")["filesDone"] == 0
-            if override:
-                settings = ModelSettings.load(client)
-                replace(settings, read_folders_while_running=True).save(settings.revision)
-                assert ModelSettings.load(client).read_folders_while_running
-                complete = until(client, result["id"], "complete")
-        complete = until(client, result["id"], "complete")
-        until(peer, independent["id"], "complete")
-        assert complete["filesDone"] == complete["hashed"] == 1
-        assert json.loads(output.read_text())["model.bin"]["digest"] == digest_bytes(content)
-
-
-def test_scan_pauses_between_files_when_execution_starts_mid_scan(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from dinkster_assets import digest_bytes
-    from dinkster_library.reading import executing_workflow
-    from filelock import FileLock
-
-    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "account"))
-    root = tmp_path / "models"
-    root.mkdir()
-    contents = {"a.bin": b"already admitted file", "b.bin": b"next file waits"}
-    for name, data in contents.items():
-        (root / name).write_bytes(data)
-    first_open, second_open = tmp_path / "first-open", tmp_path / "second-open"
-    gate = tmp_path / "read-gate.lock"
-    output = tmp_path / "index.json"
-    command = f"""
-import os, runpy, sys
-from pathlib import Path
-from filelock import FileLock
-
-def observe(event, arguments):
-    if event != "open" or not isinstance(arguments[0], (str, os.PathLike)):
-        return
-    path = Path(arguments[0])
-    if path == Path({str(root / "a.bin")!r}):
-        Path({str(first_open)!r}).touch()
-        with FileLock({str(gate)!r}, timeout=15):
-            pass
-    elif path == Path({str(root / "b.bin")!r}):
-        Path({str(second_open)!r}).touch()
-
-sys.addaudithook(observe)
-runpy.run_module("dinkster_library", run_name="__main__")
-"""
-    with LibraryClient(tmp_path / "library", command=[sys.executable, "-c", command]) as helper:
-        with FileLock(gate) as held:
-            result = helper.call("index.scan", root=str(root), output=str(output))
-            deadline = time.monotonic() + 15
-            while not first_open.exists() and time.monotonic() < deadline:
-                time.sleep(0.01)
-            assert first_open.exists()
-            with executing_workflow():
-                held.release()
-                while result["state"] != "waiting" and time.monotonic() < deadline:
-                    result = helper.call("index.progress", id=result["id"])
-                    assert result["state"] not in ("complete", "failed"), result
-                    time.sleep(0.01)
-                assert result["state"] == "waiting", result
-                assert result["filesDone"] == result["hashed"] == 1
-                assert not second_open.exists()
-        deadline = time.monotonic() + 15
-        while result["state"] != "complete" and time.monotonic() < deadline:
-            result = helper.call("index.progress", id=result["id"])
-            time.sleep(0.01)
-        assert result["state"] == "complete", result
-        assert result["hashed"] == 2
-        assert {name: row["digest"] for name, row in json.loads(output.read_text()).items()} == {
-            name: digest_bytes(data) for name, data in contents.items()
-        }
 
 
 def test_helper_scan_wait_keeps_requests_live_and_resumes_committed_files(

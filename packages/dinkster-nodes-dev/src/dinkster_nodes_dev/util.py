@@ -9,10 +9,10 @@ from collections.abc import Mapping
 from dinkster_api.v1 import (
     CORE_FLOAT,
     CORE_STRING,
-    Input,
+    InputSpec,
     Node,
     NodeSchema,
-    Output,
+    OutputSpec,
     TypeExpr,
 )
 
@@ -32,11 +32,11 @@ class Delay(Node):
             node_type="dev.util.delay",
             display_name="Delay",
             category="dev/util",
-            body=(
-                Input("value", STRING),
-                Input("seconds", FLOAT, default=0.1),
-                Output("value", STRING),
+            inputs=(
+                InputSpec("value", STRING),
+                InputSpec("seconds", FLOAT, default=0.1),
             ),
+            outputs=(OutputSpec("value", STRING),),
             # A delay waits, it doesn't compute: exempt from the default
             # compute lane, like partner/API nodes awaiting a network call.
             io_bound=True,

@@ -30,7 +30,6 @@ from __future__ import annotations
 import ast
 import json
 import os
-import platform
 import re
 import subprocess
 import sys
@@ -1075,16 +1074,6 @@ def _probe_findings(report: dict[str, Any], manifest: PackManifest) -> list[Find
                 "message above is the contract being violated",
             )
         )
-    for problem in report["numeric_limit_problems"]:
-        findings.append(
-            Finding(
-                severity="warning",
-                code="schema.circular-numeric-limit",
-                message=problem["message"],
-                fix="make the limit independent of the value it limits, including "
-                "through automatic fields and derived formulas",
-            )
-        )
     for problem in report["replacement_errors"]:
         findings.append(
             Finding(
@@ -1221,8 +1210,8 @@ def _probe_findings(report: dict[str, Any], manifest: PackManifest) -> list[Find
                 code="types.unregistered",
                 message=f"schemas reference type '{atom}' but neither core "
                 f"nor this pack's types entry registers it",
-                fix="register it in entry.types, or list another pack's type in "
-                "[pack] uses-types - unregistered types fail at wrap time",
+                fix="register it in entry.types, or depend on the pack that "
+                "does - unregistered types fail at wrap time",
             )
         )
     return findings
@@ -1500,28 +1489,18 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
-        system = platform.system()
-        worker_platform = {"Windows": "windows", "Linux": "linux", "Darwin": "macos"}.get(
-            system, "unknown"
-        )
-        if worker_platform == "linux" and "microsoft" in platform.release().lower():
-            worker_platform = "linux-wsl"
-        mechanism = "unknown"
-        if worker_platform == "windows":
+        if sys.platform == "win32":
             from .windows_sandbox import check_windows_sandbox
 
-            mechanism = "windows-process-container"
             windows = check_windows_sandbox()
             available, detail = windows.available, windows.detail
-        elif worker_platform == "macos":
+        elif sys.platform == "darwin":
             from .seatbelt import detect_seatbelt
 
-            mechanism = "seatbelt"
             seatbelt = detect_seatbelt()
             available = seatbelt.available and seatbelt.sandbox_exec is not None
             detail = "Pack sandboxing is available" if available else seatbelt.detail
-        elif worker_platform in {"linux", "linux-wsl"}:
-            mechanism = "bubblewrap"
+        else:
             capability = detect_bubblewrap()
             available = (
                 capability.available and capability.bwrap is not None and capability.user_namespaces
@@ -1531,15 +1510,10 @@ def main(argv: list[str] | None = None) -> int:
                 detail = "pack sandbox requires bubblewrap user and PID namespaces; " + detail
             if available:
                 detail = "Pack sandboxing is available"
-        else:
-            available, detail = False, "The worker platform is not supported."
         report = {
             "format": "dinkster.sandbox-readiness/1",
             "available": available,
             "detail": detail,
-            "platform": worker_platform,
-            "mechanism": mechanism,
-            "status": "unknown" if worker_platform == "unknown" else "ok",
         }
         print(json.dumps(report) if as_json else report["detail"])
         return 0

@@ -1,14 +1,13 @@
 """Structural validation and type diagnostics.
 
-Structural errors, primitive literal payload mismatches, the scoped COMBO
-boundary, and one node's type variable fed two different types reject a graph.
-Other link type mismatches are advisory warnings.
+Structural errors, primitive literal payload mismatches, and the scoped COMBO
+boundary reject a graph. Other link type mismatches are advisory warnings.
 """
 
 from __future__ import annotations
 
 from collections.abc import Container, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from typing import Literal, cast
 
 from dinkster_schema import (
@@ -20,18 +19,14 @@ from dinkster_schema import (
     TypeEquivalenceProvider,
     TypeExpr,
     TypeSolveError,
-    TypeVariableConflict,
     WidgetRepresentations,
     bind_type_variables,
     combo_type_mismatch_is_error,
     elaborate,
-    failed_rules,
     plan_asset_coercion,
     plan_type_equivalence,
     resolved_type_expr,
 )
-from dinkster_schema.model import SECRET_NAME_PATTERN
-from dinkster_schema.records import contains_records, record_selection
 from dinkster_values import (
     ASSET_TYPE,
     CORE_BOOLEAN,
@@ -47,14 +42,11 @@ from .model import (
     PORTS_NODE_ID,
     REGION_INDEX_PORT_ID,
     REGION_INDEX_PORT_TYPE,
-    AbsentInput,
     Graph,
     GraphNode,
     Link,
     RegionNode,
     TypedLiteral,
-    is_link,
-    literal_value,
 )
 from .plan import find_cycle, output_node_targets
 
@@ -234,22 +226,7 @@ def elaborate_graph(
                 node.inputs,
                 node.output_members,
                 node.slot_variants,
-                linked=is_link,
-                literal=literal_value,
             )
-            selections: set[tuple[str, str]] = set()
-            for spec in (*base_schema.inputs, *base_schema.outputs):
-                if spec.type.kind == "record_field":
-                    selections.add((spec.type.input_id, str(spec.type.index)))
-            for record_id, field_id in sorted(selections):
-                source = next(spec for spec in base_schema.inputs if spec.id == record_id)
-                selector = next(spec for spec in base_schema.inputs if spec.id == field_id)
-                value = literal_value(node.inputs.get(field_id, selector.default))
-                problem = record_selection(source.type, value)[2]
-                if problem is not None:
-                    diags.append(
-                        Diagnostic("warning", "record-field-removed", problem, node_id, field_id)
-                    )
         except ElaborationError as exc:
             diags.append(Diagnostic("error", "elaboration-failed", str(exc), node_id))
     return effective, diags
@@ -361,14 +338,12 @@ def _resolve_linked_output_types(
     *,
     include_typed_literals: bool = False,
 ) -> dict[str, dict[str, TypeExpr]]:
-    """Resolve generic node outputs from linked concrete input declarations,
-    reporting nodes whose known input types bind one variable two ways."""
+    """Resolve generic node outputs from linked concrete input declarations."""
     resolved: dict[str, dict[str, TypeExpr]] = {}
     invalid_outputs: dict[str, Diagnostic] = {}
-    conflicts: dict[str, Diagnostic] = {}
 
     def contains_variable(expr: TypeExpr) -> bool:
-        if expr.kind == "variable" or (expr.kind == "record" and expr.template_id):
+        if expr.kind == "variable":
             return True
         return (expr.element is not None and contains_variable(expr.element)) or any(
             contains_variable(position) for position in expr.elements
@@ -395,42 +370,29 @@ def _resolve_linked_output_types(
             schema = effective.get(node_id)
             if schema is None:
                 continue
-            input_types: dict[str, str | TypeExpr] = {}
+            input_types: dict[str, str] = {}
             all_generic_inputs_resolved = True
             for input_id, value in node.inputs.items():
                 input_spec = schema.input(input_id)
                 if input_spec is None or not contains_variable(input_spec.type):
                     continue
-                if isinstance(value, TypedLiteral):
+                if include_typed_literals and isinstance(value, TypedLiteral):
                     input_types[input_id] = value.type_id
-                    all_generic_inputs_resolved &= include_typed_literals
                     continue
-                if isinstance(value, AbsentInput):
-                    continue
-                linked_type = source_type(value) if isinstance(value, Link) else None
-                runtime_type = None if linked_type is None else linked_type.runtime_type_id()
-                if runtime_type is None or linked_type is None:
+                if not isinstance(value, Link):
                     all_generic_inputs_resolved = False
-                    continue
-                input_types[input_id] = linked_type
-            # The worker binds the same way and would fail this node only
-            # after everything upstream ran, so a conflict among the types
-            # already known rejects the graph.
-            conflicts.pop(node_id, None)
+                    break
+                linked_type = source_type(value)
+                runtime_type = None if linked_type is None else linked_type.runtime_type_id()
+                if runtime_type is None:
+                    all_generic_inputs_resolved = False
+                    break
+                input_types[input_id] = runtime_type
+            if not all_generic_inputs_resolved:
+                continue
             try:
                 bindings = bind_type_variables(schema.inputs, input_types)
-            except TypeVariableConflict as exc:
-                conflicts[node_id] = Diagnostic(
-                    "error",
-                    "type-variable-conflict",
-                    _conflict_message(schema, input_types, exc.variable),
-                    node_id,
-                    exc.input_id,
-                )
-                continue
             except TypeSolveError:
-                continue
-            if not all_generic_inputs_resolved:
                 continue
             try:
                 outputs = {
@@ -450,27 +412,8 @@ def _resolve_linked_output_types(
         if not changed:
             break
     if diagnostics is not None:
-        diagnostics.extend(conflicts.values())
         diagnostics.extend(invalid_outputs.values())
     return resolved
-
-
-def _conflict_message(
-    schema: NodeSchema, input_types: Mapping[str, str | TypeExpr], variable: str
-) -> str:
-    """Each input that binds ``variable``, by its own label, with the type it brings."""
-    brought: list[str] = []
-    for spec in schema.inputs:
-        if spec.id not in input_types:
-            continue
-        try:
-            expression = bind_type_variables((spec,), {spec.id: input_types[spec.id]}).get(variable)
-        except TypeSolveError:
-            continue
-        if expression is not None:
-            label = spec.label if isinstance(spec.label, str) and spec.label else spec.id
-            brought.append(f"{label.rsplit('.', 1)[-1]} is {expression.runtime_type_id()}")
-    return "These inputs must be the same type: " + ", ".join(brought) + "."
 
 
 def graph_output_types(
@@ -521,9 +464,6 @@ class _Level:
     ports: Mapping[str, TypeExpr] | None
     prefix: str
     known_types: Container[str] | None
-    output_types: Mapping[str, Mapping[str, TypeExpr]] = field(
-        default_factory=dict[str, Mapping[str, TypeExpr]]
-    )
 
 
 def _check_input_value(
@@ -542,21 +482,6 @@ def _check_input_value(
     producer resolution, maybe-absent, cardinality (authoritative), advisory
     type compatibility, and literal shape rules."""
     where = level.prefix + node_id
-    if isinstance(value, AbsentInput):
-        # The run applies the input's absent policy; only 'fail' is known
-        # to fail it already.
-        if absent_policy == "fail":
-            diags.append(
-                Diagnostic(
-                    "error",
-                    "absent-input",
-                    f"input '{input_id}' declares on_absent='fail' but its wire gives nothing"
-                    + (f" ({value.reason})" if value.reason else ""),
-                    where,
-                    input_id,
-                )
-            )
-        return
     if isinstance(value, Link):
         out_type: TypeExpr | None
         out_optional = False
@@ -612,19 +537,33 @@ def _check_input_value(
                     return  # producer unknown/failed; already reported there
                 out = producer_effective.output(value.output_id)
                 if out is None:
+                    base_producer = level.schemas[producer.node_type]
+                    owner = next(
+                        (
+                            fam
+                            for fam in base_producer.output_families
+                            if fam.member_suffix(value.output_id) is not None
+                        ),
+                        None,
+                    )
+                    hint = (
+                        f" (family '{owner.id}' currently has members "
+                        f"{list(producer.output_members.get(owner.id, ()))})"
+                        if owner is not None
+                        else ""
+                    )
                     diags.append(
                         Diagnostic(
                             "error",
                             "dangling-output",
                             f"input '{input_id}' links to missing output "
-                            f"'{value.output_id}' of {producer.node_type}",
+                            f"'{value.output_id}' of {producer.node_type}{hint}",
                             where,
                             input_id,
                         )
                     )
                     return
-                solved = level.output_types.get(value.node_id, {}).get(value.output_id, out.type)
-                out_type = solved if contains_records(solved) else out.type
+                out_type = out.type
                 out_optional = out.optional
                 producer_desc = producer.node_type
         if expected is None:
@@ -649,11 +588,6 @@ def _check_input_value(
             return  # unresolvable producer type; its own error is reported
         if accepts_list and out_type.kind == "list" and expected.kind != "list":
             expected = TypeExpr.list_of(expected)
-        if problem := expected.record_connection_problem(out_type):
-            diags.append(Diagnostic("error", "record-field-mismatch", problem, where, input_id))
-            return
-        if expected.kind == "record" and out_type.kind == "record":
-            return
         # When the producer's runtime type is asset-shaped and the destination's
         # declared type matches a registered coercion plan (decode / lift /
         # merge), the engine coerces at input resolution - so both the
@@ -1049,10 +983,9 @@ def validate(
 
 def _validate_level(level: _Level, diags: list[Diagnostic]) -> None:
     output_diagnostics: list[Diagnostic] = []
-    output_types = _resolve_linked_output_types(
+    _resolve_linked_output_types(
         level.graph, level.ports or {}, level.effective, level.regions, output_diagnostics
     )
-    level = replace(level, output_types=output_types)
     diags.extend(_prefixed(diag, level.prefix) for diag in output_diagnostics)
     if PORTS_NODE_ID in level.graph.nodes:
         diags.append(
@@ -1296,14 +1229,6 @@ def _validate_region(
         elif out.mode == "state":
             port_type = region.ports.get(out_id)
             src_runtime = src_type.runtime_type_id()
-            if port_type is not None:
-                if problem := port_type.record_connection_problem(src_type):
-                    diags.append(
-                        Diagnostic("error", "record-field-mismatch", problem, where, out_id)
-                    )
-                    continue
-                if port_type.kind == src_type.kind == "record":
-                    continue
             if (
                 port_type is not None
                 and src_runtime is not None
@@ -1401,9 +1326,63 @@ def _validate_graph_node(
     if base_schema is None:
         return  # elaborate_graph reported unknown-node-type
 
+    for fam in base_schema.input_families:
+        suffixes = {
+            suffix.split(".", 1)[0]
+            for key in node.inputs
+            if (suffix := fam.member_suffix(key)) is not None
+        }
+        suffixes.update(
+            suffix.split(".", 1)[0]
+            for key in node.slot_variants
+            if (suffix := fam.member_suffix(key)) is not None
+        )
+        count = len(suffixes)
+        if not fam.optional_after_minimum and count < fam.min_members:
+            diags.append(
+                Diagnostic(
+                    "error",
+                    "family-too-few",
+                    f"family '{fam.id}' has {count} members, needs >= {fam.min_members}",
+                    where,
+                )
+            )
+        if fam.max_members is not None and count > fam.max_members:
+            diags.append(
+                Diagnostic(
+                    "error",
+                    "family-too-many",
+                    f"family '{fam.id}' has {count} members, allows <= {fam.max_members}",
+                    where,
+                )
+            )
+
     schema = level.effective.get(node_id)
     if schema is None:
         return  # elaboration failed; elaborate_graph reported it
+
+    for out_fam in base_schema.output_families:
+        count = len(node.output_members.get(out_fam.id, ()))
+        if count < out_fam.min_members:
+            diags.append(
+                Diagnostic(
+                    "error",
+                    "family-too-few",
+                    f"output family '{out_fam.id}' has {count} members, "
+                    f"needs >= {out_fam.min_members}",
+                    where,
+                )
+            )
+        if out_fam.max_members is not None and count > out_fam.max_members:
+            diags.append(
+                Diagnostic(
+                    "error",
+                    "family-too-many",
+                    f"output family '{out_fam.id}' has {count} members, "
+                    f"allows <= {out_fam.max_members}",
+                    where,
+                )
+            )
 
     for input_id, value in node.inputs.items():
         spec = schema.input(input_id)
@@ -1417,18 +1396,6 @@ def _validate_graph_node(
                     input_id,
                 )
             )
-            continue
-        if spec.secret:
-            if not isinstance(value, str) or SECRET_NAME_PATTERN.fullmatch(value) is None:
-                diags.append(
-                    Diagnostic(
-                        "error",
-                        "invalid-secret-name",
-                        "A secret input accepts only a credential name, never a wire or value",
-                        where,
-                        input_id,
-                    )
-                )
             continue
         _check_input_value(
             level,
@@ -1460,37 +1427,16 @@ def _validate_graph_node(
         )
 
     for spec in schema.inputs:
-        label = spec.label if isinstance(spec.label, str) else ""
         if spec.required and spec.default is None and spec.id not in node.inputs:
             diags.append(
                 Diagnostic(
                     "error",
                     "missing-input",
-                    f"Missing required input: {label}."
-                    if label
-                    else f"{node.node_type} requires input '{spec.id}'",
+                    f"{node.node_type} requires input '{spec.id}'",
                     where,
                     spec.id,
                 )
             )
-
-    # A failed rule with a fix is the editor's to fix; the run goes on.
-    for rule in failed_rules(
-        base_schema,
-        node.inputs,
-        node.output_members,
-        node.slot_variants,
-        linked=is_link,
-        literal=literal_value,
-    ):
-        diags.append(
-            Diagnostic(
-                "warning" if rule.fix else "error",
-                "rule-failed",
-                f"{node.node_type}: {rule.message}",
-                where,
-            )
-        )
 
 
 def has_errors(diags: Sequence[Diagnostic]) -> bool:

@@ -11,13 +11,13 @@ from pathlib import Path
 
 from dinkster_protocol import CompatGateDiagnostic
 from dinkster_schema import (
-    Choice,
     ComboWidget,
-    Input,
+    DynamicComboOption,
+    DynamicComboSpec,
+    InputSpec,
     Node,
     NodeSchema,
-    Option,
-    Output,
+    OutputSpec,
     TypeExpr,
 )
 from dinkster_values import TypeRegistry
@@ -35,14 +35,14 @@ class Pick(Node):
         return NodeSchema(
             node_type="cp.pick",
             display_name="Choice Pick",
-            body=(
-                Input(
+            inputs=(
+                InputSpec(
                     "value",
                     TypeExpr.concrete("COMBO"),
                     widget=ComboWidget(remote_route="/api/choices/cp.samplers"),
                 ),
-                Output("out", STRING),
             ),
+            outputs=(OutputSpec("out", STRING),),
         )
 
     @classmethod
@@ -59,7 +59,8 @@ class Pick2(Node):
         return NodeSchema(
             node_type="cp2.pick",
             display_name="Choice Pick 2",
-            body=(Input("value", STRING), Output("out", STRING)),
+            inputs=(InputSpec("value", STRING),),
+            outputs=(OutputSpec("out", STRING),),
         )
 
     @classmethod
@@ -75,8 +76,8 @@ class ReservedPick(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="cp.reserved-pick",
-            body=(
-                Input(
+            inputs=(
+                InputSpec(
                     "value",
                     TypeExpr.concrete("COMBO"),
                     widget=ComboWidget(remote_route="/api/choices/comfy.samplers"),
@@ -93,8 +94,8 @@ class MissingRemoteChoice(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="cp.missing-remote",
-            body=(
-                Input(
+            inputs=(
+                InputSpec(
                     "value",
                     TypeExpr.concrete("COMBO"),
                     widget=ComboWidget(remote_route="/api/choices/cp.missing"),
@@ -111,14 +112,14 @@ class NestedMissingRemoteChoice(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="cp.nested-missing-remote",
-            body=(
-                Choice(
+            combos=(
+                DynamicComboSpec(
                     "mode",
                     options=(
-                        Option(
+                        DynamicComboOption(
                             "active",
-                            rows=(
-                                Input(
+                            inputs=(
+                                InputSpec(
                                     "value",
                                     TypeExpr.concrete("COMBO"),
                                     widget=ComboWidget(
@@ -157,14 +158,14 @@ class LazyPick(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="cp.lazy-pick",
-            body=(
-                Input(
+            inputs=(
+                InputSpec(
                     "value",
                     TypeExpr.concrete("COMBO"),
                     widget=ComboWidget(remote_route="/api/choices/cp.devices", refresh_button=True),
                 ),
-                Output("out", STRING),
             ),
+            outputs=(OutputSpec("out", STRING),),
         )
 
     @classmethod

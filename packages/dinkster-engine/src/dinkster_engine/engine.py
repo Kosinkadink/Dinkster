@@ -37,7 +37,6 @@ from dinkster_graph import (
     PORTS_NODE_ID,
     REGION_INDEX_PORT_ID,
     REGION_INDEX_PORT_TYPE,
-    AbsentInput,
     Diagnostic,
     Graph,
     GraphNode,
@@ -47,7 +46,6 @@ from dinkster_graph import (
     dependency_map,
     elaborate_graph,
     graph_from_wire,
-    graph_output_types,
     has_errors,
     migrate_node_replacements,
     region_interface,
@@ -94,40 +92,26 @@ from dinkster_protocol import (
 )
 from dinkster_protocol.run_control import InvocationLease
 from dinkster_schema import (
-    ColorWidget,
-    CurveWidget,
-    Input,
+    InputSpec,
     NodeSchema,
     RunExecutionContext,
     TypeExpr,
-    WidgetRepresentations,
     combo_type_mismatch_is_error,
     plan_asset_coercion,
     plan_type_equivalence,
     schema_signature,
 )
-from dinkster_schema.body import input_group_view
 from dinkster_schema.media import media_diagnostics
-from dinkster_schema.records import (
-    contains_records,
-    project_record_value,
-    record_field_bindings,
-    record_value_problem,
-    refresh_record_names,
-    wrap_declared_value,
-)
-from dinkster_schema.reporting import LOG_EVENT, EncodedPreviewArtifact, ImageDocumentArtifact
+from dinkster_schema.reporting import EncodedPreviewArtifact, ImageDocumentArtifact
 from dinkster_values import (
     ABSENT_ORIGIN_META_KEY,
     ABSENT_REASON_META_KEY,
     ABSENT_STANDS_FOR_META_KEY,
     ASSET_BASE_TYPE,
-    HISTOGRAM_TYPE,
     LENGTH_META_KEY,
     RESOURCES_META_KEY,
     ResourcePins,
     TypeRegistry,
-    UnresolvablePayload,
     Value,
     ValueMeta,
     default_encode,
@@ -142,7 +126,6 @@ from dinkster_values import (
     value_resource_ids,
     value_resource_refs,
 )
-from dinkster_values.colors import fit_color
 
 from .compile import (
     CompiledGraph,
@@ -300,14 +283,6 @@ class ExecutionRuntime:
     owner_alive: Callable[[str], bool] | None = None
     cache_hit_valid: Callable[[Mapping[str, Value]], bool] | None = None
     """Host-side validator for external references in a cached result."""
-    secret_account_id: str | None = None
-    """Host-authenticated account partition for secret-node results, never a credential."""
-    secret_deployment_allowed: bool = False
-    """Deployment authority at admission, so limited callers cannot reuse its results."""
-    resolve_secret: Callable[[str], str | None] | None = field(
-        default=None, compare=False, repr=False
-    )
-    """Account-scoped authority pinned at admission, separate from graph and cache data."""
     extension_snapshot: ExtensionSnapshot = ExtensionSnapshot()
     sampler_registry_snapshot: SamplerRegistrySnapshot = SamplerRegistrySnapshot()
     graph_compiler_registry: GraphCompilerRegistrySnapshot = GraphCompilerRegistrySnapshot()
@@ -322,8 +297,6 @@ class ExecutionRuntime:
     """Run-local worker attribution for placed nodes without a dispatch selection."""
     publish_outputs: Callable[[str, str, Mapping[str, Value]], Awaitable[None]] | None = None
     """Persist host ownership before exposing this runtime node's output descriptors."""
-    on_artifacts: Callable[[tuple[SavedArtifact, ...]], None] | None = None
-    """Receive validated files when the run exits, including failure or cancellation."""
     publish_preview_artifacts: (
         Callable[[str, Sequence[EncodedPreviewArtifact]], Awaitable[tuple[SavedArtifact, ...]]]
         | None
@@ -480,20 +453,6 @@ class _ProducedReferences:
                 self._uses[dependency] -= 1
                 if self._uses[dependency] == 0 and dependency not in self._targets:
                     retired.append(dependency)
-
-
-def _selected_branch(schema: NodeSchema, inputs: Mapping[str, Value], node: GraphNode) -> str:
-    """The member input a selector node's pick names; ``ValueError`` explains a bad pick."""
-    selector = schema.selector
-    assert selector is not None
-    pick = inputs.get(selector.input)
-    names = inputs.get(selector.names) if selector.names is not None else None
-    return selector.pick(
-        selector.members(schema.inputs),
-        None if pick is None else pick.resolve(),
-        linked=isinstance(node.inputs.get(selector.input), Link),
-        names=None if names is None else cast("list[str]", names.resolve()),
-    )
 
 
 class Engine:
@@ -747,10 +706,6 @@ class Engine:
                     linked_types[name] = (
                         source_type.runtime_type_id() if source_type is not None else None
                     ) or "unknown"
-                elif isinstance(value, AbsentInput):
-                    # The run applies its absent policy; admission sees it as
-                    # not connected.
-                    continue
                 else:
                     literal_inputs[name] = value.value if isinstance(value, TypedLiteral) else value
             result = await cast("AdmissionWorker", worker).validate_admission(
@@ -819,65 +774,6 @@ class Engine:
                         ]
                     },
                 )
-            )
-
-    def _emit_curve_histograms(
-        self,
-        run_id: str,
-        node_id: str,
-        schema: NodeSchema,
-        inputs: Mapping[str, Value],
-        selection: ExecutionSelection | None,
-    ) -> None:
-        """Send each curve the histogram arriving at the input its widget names.
-
-        The histogram stands beside its curve, so its flattened id is the
-        curve's own prefix with the declared name. Sent for a node that ran
-        and for one taken from the cache, so the editor shows the bars of the
-        run it reads either way."""
-        for spec in schema.inputs:
-            shown = spec.widget
-            widgets = (
-                tuple(item.widget for item in shown.representations)
-                if isinstance(shown, WidgetRepresentations)
-                else (shown,)
-            )
-            names = {w.histogram for w in widgets if isinstance(w, CurveWidget) and w.histogram}
-            if not names:
-                continue
-            (name,) = names
-            prefix, _dot, _name = spec.id.rpartition(".")
-            value = inputs.get(f"{prefix}.{name}" if prefix else name)
-            if value is None or value.type_id != HISTOGRAM_TYPE:
-                continue
-            try:
-                bins = value.resolve()
-            except UnresolvablePayload:
-                continue
-            self._emit_node_event(
-                run_id,
-                node_id,
-                InvocationEvent(
-                    "dinkster.curve.histogram",
-                    {"curve": spec.id, "histogram": list(cast("list[int]", bins))},
-                ),
-                selection,
-            )
-
-    def _emit_cached_warnings(
-        self,
-        run_id: str,
-        node_id: str,
-        entry: CachedResult,
-        selection: ExecutionSelection | None,
-    ) -> None:
-        """Send again, as if the node had run, the warnings it gave when it made ``entry``."""
-        for warning in entry.warnings:
-            self._emit_node_event(
-                run_id,
-                node_id,
-                InvocationEvent(LOG_EVENT, {**warning, "ts": time.time()}),
-                selection,
             )
 
     def _emit_node_event(
@@ -1219,45 +1115,10 @@ class Engine:
         selection: ExecutionSelection | None = None,
         connected_undemanded_inputs: tuple[str, ...] | None = None,
         cache_scope: str | None = None,
-        input_types: Mapping[str, TypeExpr] | None = None,
     ) -> str:
         runtime = self._runtime()
         # Unpublished direct results must not satisfy a server's publication contract.
         parts: list[bytes] = [signature.encode("utf-8")]
-        if any(spec.secret for spec in schema.inputs):
-            # Coalescing uses the same key as caching, so neither can cross
-            # accounts. Without a host binding, never reuse a secret result.
-            parts.extend(
-                (
-                    b"secret-account",
-                    runtime.secret_account_id.encode("utf-8")
-                    if runtime.secret_account_id is not None
-                    else uuid.uuid4().bytes,
-                    b"deployment-allowed" if runtime.secret_deployment_allowed else b"account-only",
-                )
-            )
-        if schema.input_types:
-            declarations = input_types or {}
-            parts.append(
-                schema_signature(
-                    replace(
-                        schema,
-                        inputs=tuple(
-                            replace(spec, type=declarations.get(spec.id, spec.type))
-                            for spec in schema.inputs
-                        ),
-                    )
-                ).encode("utf-8")
-            )
-            parts.append(
-                default_encode(
-                    {
-                        spec.id: record_field_bindings(spec.type, declarations[spec.id])
-                        for spec in schema.inputs
-                        if spec.id in declarations
-                    }
-                )
-            )
         if runtime.require_image_document_publication:
             parts.append(b"required-image-documents")
         if runtime.publish_image_documents is not None:
@@ -1307,14 +1168,6 @@ class Engine:
             # stamps) differently, so it must never share a cache entry.
             parts.append(value.type_id.encode("utf-8"))
             parts.append(value.fingerprint.encode("utf-8"))
-            spec = schema.input(input_id)
-            if spec is not None and contains_records(spec.type) and not is_absent(value):
-                parts.extend(
-                    (
-                        b"record-field-binding",
-                        project_record_value(spec.type, value).fingerprint.encode("utf-8"),
-                    )
-                )
             if schema.input_values:
                 # Envelope observers can distinguish metadata even when payload
                 # fingerprints match, including facts on nested list children.
@@ -1327,7 +1180,9 @@ class Engine:
             parts.append(uuid.uuid4().bytes)
         return stable_hash(parts)
 
-    def _admit_input_value(self, node_id: str, node_type: str, spec: Input, value: Value) -> Value:
+    def _admit_input_value(
+        self, node_id: str, node_type: str, spec: InputSpec, value: Value
+    ) -> Value:
         """Apply an input's registered type bridge or asset coercion identity.
 
         Equivalent atoms are restamped before both cache identity and worker
@@ -1340,8 +1195,6 @@ class Engine:
         with its own providers at kwargs time. A plan whose providers this
         registry lacks fails before invocation, mirroring the worker's own
         refusal."""
-        if (problem := record_value_problem(spec.type, value)) is not None:
-            raise ExecutionError(NodeError(node_id, node_type, f"input '{spec.id}': {problem}"))
         if is_absent(value) or spec.type.accepts_concrete(value.type_id):
             return value
         equivalent = plan_type_equivalence(value.type_id, spec.type, self._registry)
@@ -1423,15 +1276,6 @@ class Engine:
                     spec,
                     self._registry.wrap(raw.type_id, raw.value),
                 )
-            elif isinstance(raw, AbsentInput):
-                # The input's own absent policy applies to it before the node
-                # runs, as to an absent value arriving on a wire.
-                resolved[spec.id] = make_absent_value(
-                    origin=f"{node_id}/{spec.id}",
-                    reason=raw.reason,
-                    stands_for=spec.type.runtime_type_id(),
-                )
-                continue
             else:
                 # Literals are wrapped by the engine using the declared
                 # runtime-resolvable input type - concrete or list-of-concrete
@@ -1441,23 +1285,8 @@ class Engine:
                     raise ValueError(
                         f"{node_id}: literal on non-runtime-resolvable input {spec.id}"
                     )
-                resolved[spec.id] = wrap_declared_value(spec.type, raw, self._registry)
-            resolved[spec.id] = self._fit_color(spec, resolved[spec.id])
+                resolved[spec.id] = self._registry.wrap(runtime, raw)
         return resolved
-
-    def _fit_color(self, spec: Input, value: Value) -> Value:
-        """Give a color field the form it declares, before the value joins the cache key.
-
-        A field with opacity receives ``#rrggbbaa`` and one without ``#rrggbb``,
-        whether the value was stored, a default or wired in; text that is not
-        a color passes unchanged. The workflow's stored text is never touched."""
-        if not isinstance(spec.widget, ColorWidget) or is_absent(value):
-            return value
-        text = value.resolve()
-        if not isinstance(text, str):
-            return value
-        fitted = fit_color(text, alpha=spec.widget.alpha)
-        return value if fitted == text else self._registry.wrap(value.type_id, fitted)
 
     def _apply_absent_policies(
         self,
@@ -1502,9 +1331,7 @@ class Engine:
                         raise ValueError(
                             f"{node_id}: default on non-runtime-resolvable input {spec.id}"
                         )
-                    inputs[spec.id] = self._fit_color(
-                        spec, wrap_declared_value(spec.type, spec.default, self._registry)
-                    )
+                    inputs[spec.id] = self._registry.wrap(runtime, spec.default)
                 else:
                     del inputs[spec.id]
             elif policy == "skip" and skip is None:
@@ -1527,7 +1354,6 @@ class Engine:
             if expression.element is not None:
                 pending.append(expression.element)
             pending.extend(expression.elements)
-            pending.extend(field.type for field in expression.fields)
         for value in values:
             candidates = iter_value_tree(value) if isinstance(value, Value) else (value,)
             for candidate in candidates:
@@ -1595,11 +1421,7 @@ class Engine:
         return [spec.id for spec in schema.inputs if spec.id in names]
 
     @staticmethod
-    def _cache_entry_valid(
-        schema: NodeSchema,
-        hit: Mapping[str, Value],
-        output_types: Mapping[str, TypeExpr] | None = None,
-    ) -> bool:
+    def _cache_entry_valid(schema: NodeSchema, hit: Mapping[str, Value]) -> bool:
         """Cache hits honor the same output contract as worker results: exact
         elaborated output ids, and concrete declared types match the stored
         Value's type_id. An invalid entry (corrupt/foreign cache) is treated
@@ -1613,12 +1435,7 @@ class Engine:
         for out in schema.outputs:
             if out.id not in hit:
                 continue
-            declaration = (output_types or {}).get(out.id, out.type)
-            if record_value_problem(declaration, hit[out.id]) is not None:
-                return False
-            if contains_records(declaration):
-                continue
-            expected = declaration.runtime_type_id()
+            expected = out.type.runtime_type_id()
             if expected is not None and hit[out.id].type_id != expected:
                 # Blocking can make even a required output absent. The worker
                 # validates the node-side marker before caching the envelope.
@@ -1627,36 +1444,21 @@ class Engine:
                 return False
         return True
 
-    def _cache_hit_valid(
-        self,
-        schema: NodeSchema,
-        hit: Mapping[str, Value],
-        output_types: Mapping[str, TypeExpr] | None = None,
-    ) -> bool:
-        if not self._cache_entry_valid(schema, hit, output_types):
+    def _cache_hit_valid(self, schema: NodeSchema, hit: Mapping[str, Value]) -> bool:
+        if not self._cache_entry_valid(schema, hit):
             return False
         validator = self._runtime().cache_hit_valid
         return validator is None or validator(hit)
 
     def _cached_output_origins(
-        self,
-        label: str,
-        schema: NodeSchema,
-        outputs: Mapping[str, Value],
-        pack: str | None,
-        output_types: Mapping[str, TypeExpr] | None = None,
+        self, label: str, schema: NodeSchema, outputs: Mapping[str, Value]
     ) -> CachedResult:
         # Content-identical producers share cache entries, not diagnostic
         # identities. Selectors forward an input's provenance unchanged.
         if schema.selector is not None:
             return CachedResult(outputs)
         rebound = dict(outputs)
-        for output in schema.outputs:
-            declaration = (output_types or {}).get(output.id, output.type)
-            if output.id in rebound and contains_records(declaration):
-                rebound[output.id] = refresh_record_names(declaration, rebound[output.id])
-        for output_id in outputs:
-            value = rebound[output_id]
+        for output_id, value in outputs.items():
             if is_absent(value) and not value.meta.get("absent.forwarded", False):
                 current = make_absent_value(
                     origin=f"{label}/{output_id}",
@@ -1665,10 +1467,6 @@ class Engine:
                 )
                 rebound[output_id] = replace(
                     current, meta=ValueMeta({**value.meta.entries, **current.meta.entries})
-                )
-            elif pack is not None and not is_absent(value):
-                rebound[output_id] = replace(
-                    value, meta=ValueMeta({**value.meta.entries, "producer.pack": pack})
                 )
         return CachedResult(
             rebound,
@@ -1687,7 +1485,6 @@ class Engine:
             )
             if isinstance(outputs, CachedResult)
             else (),
-            outputs.warnings if isinstance(outputs, CachedResult) else (),
         )
 
     def _pin_outputs(self, outputs: Mapping[str, Value], pinned: list[str]) -> bool:
@@ -1781,8 +1578,6 @@ class Engine:
         resolve_expansion: Callable[[str, CachedResult], Awaitable[Mapping[str, Value]]]
         | None = None,
         control_context: Callable[[str, Mapping[str, Value]], RunExecutionContext] | None = None,
-        output_declarations: Mapping[str, Mapping[str, TypeExpr]] | None = None,
-        region_ports: Mapping[str, TypeExpr] | None = None,
     ) -> None:
         """Produce one node's outputs: coalesce, hit cache, or invoke.
 
@@ -1804,22 +1599,6 @@ class Engine:
         assert isinstance(node, GraphNode), f"region {node_id!r} dispatched to _run_node"
         label = prefix + node_id
         schema = effective[node_id]
-        output_types = {
-            name: declaration
-            for name, declaration in (output_declarations or {}).get(node_id, {}).items()
-            if contains_records(declaration)
-        }
-        input_types: dict[str, TypeExpr] = {}
-        for name, linked in node.inputs.items():
-            if not isinstance(linked, Link):
-                continue
-            declaration = (
-                (region_ports or {}).get(linked.output_id)
-                if linked.node_id == PORTS_NODE_ID
-                else (output_declarations or {}).get(linked.node_id, {}).get(linked.output_id)
-            )
-            if declaration is not None and contains_records(declaration):
-                input_types[name] = declaration
         lazy_inputs = tuple(spec for spec in schema.inputs if spec.lazy)
         lazy_links: dict[str, Link] = {
             spec.id: cast("Link", node.inputs[spec.id])
@@ -1841,9 +1620,12 @@ class Engine:
             for spec in lazy_inputs:
                 if spec.id in static_inputs:
                     continue
-                # A group of values is the body's form of a one-input family.
-                group = input_group_view(base_schema.body, spec.id.split(".", 1)[0])
-                if group is None or group.records or group.rows is None:
+                family = base_schema.family_of_input(spec.id)
+                if (
+                    family is None
+                    or len(family.template) != 1
+                    or not isinstance(family.template[0], InputSpec)
+                ):
                     refuse_lazy("lazy-dynamic-unsupported")
             round_number = 0
             while True:
@@ -1853,13 +1635,18 @@ class Engine:
                 if skip is not None:
                     break
                 if schema.selector is not None:
-                    try:
-                        branch = _selected_branch(schema, inputs, node)
-                    except ValueError as error:
+                    selector = schema.selector
+                    selected = inputs[selector.input].resolve()
+                    if type(selected) is not bool:
                         result = LazyStatusResult(
-                            error=NodeError(label, node.node_type, str(error))
+                            error=NodeError(
+                                label,
+                                node.node_type,
+                                "selector input did not resolve to a boolean",
+                            )
                         )
                     else:
+                        branch = selector.branches["true" if selected else "false"]
                         result = LazyStatusResult(
                             requested_inputs=(branch,)
                             if branch in lazy_links and branch not in inputs
@@ -1887,7 +1674,6 @@ class Engine:
                                     name for name in lazy_links if name not in demanded
                                 ),
                                 effective_schema=schema,
-                                resolve_secret=self._runtime().resolve_secret,
                                 asset_folders=self._runtime().asset_folders,
                                 extension_snapshot_digest=(
                                     self._runtime().extension_snapshot_digest
@@ -2015,7 +1801,6 @@ class Engine:
             selection,
             connected_undemanded_inputs,
             cache_scope,
-            input_types,
         )
         previous_components = (
             self._remember_key_components(
@@ -2052,14 +1837,8 @@ class Engine:
                 if inflight.cancelled():
                     continue  # owner's run died; try to take ownership
                 raise
-            outputs = self._cached_output_origins(
-                label,
-                schema,
-                outputs,
-                selection.pack if selection is not None else None,
-                output_types,
-            )
-            if not self._cache_hit_valid(schema, outputs, output_types):
+            outputs = self._cached_output_origins(label, schema, outputs)
+            if not self._cache_hit_valid(schema, outputs):
                 break
             # Dead-owner check FIRST: a known-unresolvable result must not
             # take pins it would only hold until run cleanup.
@@ -2080,8 +1859,6 @@ class Engine:
             if publisher := self._runtime().publish_outputs:
                 await publisher(run_id, label, produced[node_id])
             self._emit_media_diagnostics(run_id, label, schema, inputs, produced[node_id])
-            self._emit_curve_histograms(run_id, label, schema, inputs, selection)
-            self._emit_cached_warnings(run_id, label, outputs, selection)
             self._emit(
                 EngineEvent(
                     "node_cached",
@@ -2111,7 +1888,7 @@ class Engine:
                     if isinstance(reported_layer, str):
                         cache_layer = reported_layer
             entry_problem: str | None = None
-            if hit is not None and not self._cache_hit_valid(schema, hit, output_types):
+            if hit is not None and not self._cache_hit_valid(schema, hit):
                 entry_problem = "invalid-entry"
                 hit = None
             # A hit referencing a dead worker lifetime can never resolve
@@ -2129,13 +1906,7 @@ class Engine:
                 entry_problem = "stale-resource"
                 hit = None
             if hit is not None:
-                hit = self._cached_output_origins(
-                    label,
-                    schema,
-                    hit,
-                    selection.pack if selection is not None else None,
-                    output_types,
-                )
+                hit = self._cached_output_origins(label, schema, hit)
                 self._run_artifacts[run_id].extend(hit.artifacts)
                 produced[node_id] = (
                     await resolve_expansion(node_id, hit)
@@ -2147,8 +1918,6 @@ class Engine:
                     await publisher(run_id, label, produced[node_id])
                 future.set_result(hit)
                 self._emit_media_diagnostics(run_id, label, schema, inputs, produced[node_id])
-                self._emit_curve_histograms(run_id, label, schema, inputs, selection)
-                self._emit_cached_warnings(run_id, label, hit, selection)
                 cache_detail: dict[str, object] = {}
                 if cache_layer is not None:
                     cache_detail["cacheLayer"] = cache_layer
@@ -2190,7 +1959,6 @@ class Engine:
                 )
             )
             started = time.perf_counter()
-            warnings: list[dict[str, object]] = []
             started_at_ns = time.time_ns()
             preview_policy = self._run_preview_policy.get(run_id)
             invocation = Invocation(
@@ -2199,18 +1967,12 @@ class Engine:
                 node_type=node.node_type,
                 inputs=inputs,
                 effective_schema=schema,
-                resolve_secret=self._runtime().resolve_secret,
-                input_types={
-                    name: declaration
-                    for name, declaration in input_types.items()
-                    if name in inputs and declaration.runtime_type_id() == inputs[name].type_id
-                },
                 job_ref=run_id,
                 attempt_id=self._run_attempts[run_id],
                 connected_undemanded_inputs=connected_undemanded_inputs or (),
-                # A body's groups are found by path; the run passes every stored one.
                 output_members=tuple(
-                    (path, tuple(keys)) for path, keys in node.output_members.items()
+                    (fam.id, tuple(node.output_members.get(fam.id, ())))
+                    for fam in self._schemas_for(run_id)[node.node_type].output_families
                 ),
                 executor=selection.target if selection is not None else None,
                 expected_execution_identity=(
@@ -2249,27 +2011,20 @@ class Engine:
                 ),
             )
             if schema.selector is not None:
-                try:
-                    branch = _selected_branch(schema, inputs, node)
-                except ValueError as error:
-                    result = InvocationResult(error=NodeError(label, node.node_type, str(error)))
-                else:
-                    output = schema.outputs[0]
-                    value = inputs.get(branch)
-                    if value is None:
-                        value = make_absent_value(
-                            origin=f"{label}/{output.id}",
-                            reason="",
-                            stands_for=output.type.runtime_type_id(),
-                        )
-                    result = InvocationResult(outputs={output.id: value})
+                selector = schema.selector
+                selected = inputs[selector.input].resolve()
+                assert type(selected) is bool
+                branch = selector.branches["true" if selected else "false"]
+                output = schema.outputs[0]
+                value = inputs.get(branch)
+                if value is None:
+                    value = make_absent_value(
+                        origin=f"{label}/{output.id}",
+                        reason="",
+                        stands_for=output.type.runtime_type_id(),
+                    )
+                result = InvocationResult(outputs={output.id: value})
             else:
-
-                def on_event(event: InvocationEvent) -> None:
-                    if event.name == LOG_EVENT and event.data.get("level") == "warning":
-                        warnings.append({k: v for k, v in event.data.items() if k != "ts"})
-                    self._emit_node_event(run_id, label, event, selection)
-
                 async with InvocationLease(
                     lambda: self._admission(schema, inputs, selection)
                 ) as lease:
@@ -2277,7 +2032,10 @@ class Engine:
                         invocation = replace(
                             invocation, run_control=lease.bind(control_context(node_id, inputs))
                         )
-                    result = await self._runtime().worker.invoke(invocation, on_event=on_event)
+                    result = await self._runtime().worker.invoke(
+                        invocation,
+                        on_event=lambda ev: self._emit_node_event(run_id, label, ev, selection),
+                    )
             duration_ms = (time.perf_counter() - started) * 1000.0
 
             if result.error is not None:
@@ -2439,21 +2197,10 @@ class Engine:
                 self._run_artifacts[run_id].extend(saved_artifacts)
             self._run_artifacts[run_id].extend(result.artifacts)
             entry = CachedResult(
-                {
-                    name: replace(
-                        value,
-                        meta=ValueMeta({**value.meta.entries, "producer.pack": selection.pack}),
-                    )
-                    if selection is not None and selection.pack is not None and not is_absent(value)
-                    else value
-                    for name, value in result.outputs.items()
-                },
-                result.expansion,
-                (*document_artifacts, *saved_artifacts),
-                tuple(warnings),
+                result.outputs, result.expansion, (*document_artifacts, *saved_artifacts)
             )
             if entry.expansion is not None:
-                if not self._cache_entry_valid(schema, entry, output_types):
+                if not self._cache_entry_valid(schema, entry):
                     raise ExecutionError(
                         NodeError(
                             label, node.node_type, "expansion violates the declared output contract"
@@ -2465,7 +2212,7 @@ class Engine:
                     )
                 produced[node_id] = await resolve_expansion(node_id, entry)
             else:
-                produced[node_id] = entry
+                produced[node_id] = result.outputs
             executed.append(label)
             if publisher := self._runtime().publish_outputs:
                 await publisher(run_id, label, produced[node_id])
@@ -2473,7 +2220,6 @@ class Engine:
                 await self._cache.put(key, entry)
             future.set_result(entry)
             self._emit_media_diagnostics(run_id, label, schema, inputs, produced[node_id])
-            self._emit_curve_histograms(run_id, label, schema, inputs, selection)
             self._emit(
                 EngineEvent(
                     "node_finished",
@@ -2558,18 +2304,6 @@ class Engine:
         has_expansion = any(
             schema.may_expand_graph or schema.execution_context for schema in effective.values()
         )
-        declaration_graph = graph
-        output_declarations = (
-            graph_output_types(graph, self._schemas_for(run_id), region_ports)
-            if any(
-                contains_records(output.type)
-                for schema in effective.values()
-                for output in schema.outputs
-            )
-            or any(contains_records(port) for port in (region_ports or {}).values())
-            or any(isinstance(item, RegionNode) for item in graph.nodes.values())
-            else {}
-        )
         if not has_connected_lazy and not has_expansion:
             try:
                 await self._execute_static_dag(
@@ -2590,8 +2324,6 @@ class Engine:
                     cache_enabled,
                     cache_scope,
                     run_cache_enabled,
-                    output_declarations,
-                    region_ports,
                 )
             except BaseException:
                 produced.clear()
@@ -2831,7 +2563,6 @@ class Engine:
             }
 
         async def run_one(node_id: str) -> None:
-            nonlocal declaration_graph, output_declarations
             node = graph.nodes[node_id]
 
             async def ensure_input(dependency: str) -> None:
@@ -2882,11 +2613,6 @@ class Engine:
                     run_cache_enabled and node_id not in rerun_nodes,
                 )
             else:
-                if declaration_graph is not graph:
-                    output_declarations = graph_output_types(
-                        graph, self._schemas_for(run_id), region_ports
-                    )
-                    declaration_graph = graph
                 invoking.add(node_id)
                 await self._run_node(
                     run_id,
@@ -2906,8 +2632,6 @@ class Engine:
                     expansion_scopes.get(node_id, cache_scope),
                     resolve_expansion,
                     control_context,
-                    output_declarations,
-                    region_ports,
                 )
             # A future fragment may refer to any completed node, including a
             # non-idempotent one. Such values must survive until the run ends.
@@ -2952,8 +2676,6 @@ class Engine:
         cache_enabled: bool,
         cache_scope: str | None,
         run_cache_enabled: bool,
-        output_declarations: Mapping[str, Mapping[str, TypeExpr]],
-        region_ports: Mapping[str, TypeExpr] | None,
     ) -> None:
         """Original ready-set scheduler for graphs without deferred edges."""
         dependents: dict[str, list[str]] = {node_id: [] for node_id in deps}
@@ -2994,8 +2716,6 @@ class Engine:
                     prefix,
                     cache_enabled=cache_enabled,
                     cache_scope=cache_scope,
-                    output_declarations=output_declarations,
-                    region_ports=region_ports,
                 )
             references.finished(node_id)
             for dependent in dependents[node_id]:
@@ -3049,10 +2769,6 @@ class Engine:
         await self._prepare_host_types(region.ports.values(), region.inputs.values())
         inputs: dict[str, Value] = {}
         for input_id, raw in region.inputs.items():
-            port_type = region.ports[input_id]
-            expected = (
-                TypeExpr.list_of(port_type) if input_id in region.element_ports else port_type
-            )
             if isinstance(raw, Link):
                 inputs[input_id] = produced[raw.node_id][raw.output_id]
             elif isinstance(raw, TypedLiteral):
@@ -3060,21 +2776,15 @@ class Engine:
                 # own runtime type, covering ports whose declared type does
                 # not resolve to one.
                 inputs[input_id] = self._registry.wrap(raw.type_id, raw.value)
-            elif isinstance(raw, AbsentInput):
-                inputs[input_id] = make_absent_value(
-                    origin=f"{node_id}/{input_id}",
-                    reason=raw.reason,
-                    stands_for=region.ports[input_id].runtime_type_id(),
-                )
             else:
+                port_type = region.ports[input_id]
+                expected = (
+                    TypeExpr.list_of(port_type) if input_id in region.element_ports else port_type
+                )
                 runtime = expected.runtime_type_id()
                 if runtime is None:  # pragma: no cover - validation rejects this
                     raise ValueError(f"{label}: literal on non-runtime-resolvable port {input_id}")
-                inputs[input_id] = wrap_declared_value(expected, raw, self._registry)
-            try:
-                inputs[input_id] = project_record_value(expected, inputs[input_id])
-            except TypeError as exc:
-                raise region_error(f"input '{input_id}': {exc}") from exc
+                inputs[input_id] = self._registry.wrap(runtime, raw)
 
         interface = region_interface(region, self._schemas_for(run_id))
 
@@ -3256,12 +2966,7 @@ class Engine:
         def advance_state(body_produced: Mapping[str, Mapping[str, Value]]) -> None:
             for out_id, out in region.outputs.items():
                 if out.mode == "state":
-                    try:
-                        state[out_id] = project_record_value(
-                            region.ports[out_id], source_value(body_produced, out.source)
-                        )
-                    except TypeError as exc:
-                        raise region_error(f"state port '{out_id}': {exc}") from exc
+                    state[out_id] = source_value(body_produced, out.source)
 
         iterations_done = 0
         if region.kind == "map":
@@ -3673,19 +3378,6 @@ class Engine:
             )
             if has_errors(diagnostics):
                 raise GraphValidationError(diagnostics)
-            for diagnostic in diagnostics:
-                if diagnostic.code == "rule-failed":
-                    self._emit(
-                        EngineEvent(
-                            "node_event",
-                            run_id,
-                            diagnostic.node_id,
-                            {
-                                "name": "log",
-                                "data": {"level": "warning", "message": diagnostic.message},
-                            },
-                        )
-                    )
             await self._validate_admission(graph, effective)
             signatures = {node_id: schema_signature(s) for node_id, s in effective.items()}
 
@@ -3771,7 +3463,7 @@ class Engine:
             self._run_preview_policy.pop(run_id, None)
             self._run_attention_config.pop(run_id, None)
             self._run_single_job_multi_gpu.pop(run_id, None)
-            artifacts = tuple(self._run_artifacts.pop(run_id, ()))
+            self._run_artifacts.pop(run_id, None)
             self._run_prepared_types.pop(run_id, None)
             self._run_prepare_locks.pop(run_id, None)
             self._run_blocked_origins.pop(run_id, None)
@@ -3779,12 +3471,8 @@ class Engine:
             self._run_expansion_origins.pop(run_id, None)
             _execution_runtime.reset(runtime_token)
             try:
-                try:
-                    if runtime.on_artifacts is not None:
-                        runtime.on_artifacts(artifacts)
-                finally:
-                    if runtime.run_finished is not None:
-                        runtime.run_finished(run_id)
+                if runtime.run_finished is not None:
+                    runtime.run_finished(run_id)
             finally:
                 run_context.close()
 

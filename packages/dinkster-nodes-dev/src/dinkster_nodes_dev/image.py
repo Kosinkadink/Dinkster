@@ -22,11 +22,11 @@ from dinkster_api.v1 import (
     SAVE_TARGET_TYPE,
     AssetError,
     AssetWriter,
-    Input,
+    InputSpec,
     MountSnapshotWriter,
     Node,
     NodeSchema,
-    Output,
+    OutputSpec,
     SaveTargetWidget,
     TypeExpr,
     TypeRegistry,
@@ -81,11 +81,8 @@ class GradientImage(Node):
             node_type="dev.image.gradient",
             display_name="Gradient Image",
             category="dev/image",
-            body=(
-                Input("width", INT, default=256),
-                Input("height", INT, default=256),
-                Output("image", IMAGE),
-            ),
+            inputs=(InputSpec("width", INT, default=256), InputSpec("height", INT, default=256)),
+            outputs=(OutputSpec("image", IMAGE),),
         )
 
     @classmethod
@@ -101,7 +98,8 @@ class InvertImage(Node):
             node_type="dev.image.invert",
             display_name="Invert Image",
             category="dev/image",
-            body=(Input("image", IMAGE), Output("image", IMAGE)),
+            inputs=(InputSpec("image", IMAGE),),
+            outputs=(OutputSpec("image", IMAGE),),
         )
 
     @classmethod
@@ -116,12 +114,12 @@ class BlendImages(Node):
             node_type="dev.image.blend",
             display_name="Blend Images",
             category="dev/image",
-            body=(
-                Input("a", IMAGE),
-                Input("b", IMAGE),
-                Input("ratio", FLOAT, default=0.5),
-                Output("image", IMAGE),
+            inputs=(
+                InputSpec("a", IMAGE),
+                InputSpec("b", IMAGE),
+                InputSpec("ratio", FLOAT, default=0.5),
             ),
+            outputs=(OutputSpec("image", IMAGE),),
         )
 
     @classmethod
@@ -136,11 +134,11 @@ class ImageStats(Node):
             node_type="dev.image.stats",
             display_name="Image Stats",
             category="dev/image",
-            body=(
-                Input("image", IMAGE),
-                Output("mean", FLOAT),
-                Output("minimum", FLOAT),
-                Output("maximum", FLOAT),
+            inputs=(InputSpec("image", IMAGE),),
+            outputs=(
+                OutputSpec("mean", FLOAT),
+                OutputSpec("minimum", FLOAT),
+                OutputSpec("maximum", FLOAT),
             ),
         )
 
@@ -165,7 +163,8 @@ class ImageBatchToList(Node):
             node_type="dev.image.batch_to_list",
             display_name="Image Batch to List",
             category="dev/image",
-            body=(Input("batch", IMAGE), Output("images", TypeExpr.list_of(IMAGE))),
+            inputs=(InputSpec("batch", IMAGE),),
+            outputs=(OutputSpec("images", TypeExpr.list_of(IMAGE)),),
         )
 
     @classmethod
@@ -186,7 +185,8 @@ class ImageListToBatch(Node):
             node_type="dev.image.list_to_batch",
             display_name="Image List to Batch",
             category="dev/image",
-            body=(Input("images", TypeExpr.list_of(IMAGE)), Output("batch", IMAGE)),
+            inputs=(InputSpec("images", TypeExpr.list_of(IMAGE)),),
+            outputs=(OutputSpec("batch", IMAGE),),
         )
 
     @classmethod
@@ -232,12 +232,11 @@ class SaveImagePGM(Node):
             node_type="dev.image.save_pgm",
             display_name="Save Image (PGM)",
             category="dev/image",
-            body=(
-                Input("image", IMAGE),
-                Input("target", SAVE_TARGET, widget=SaveTargetWidget(".pgm")),
-                Output("path", STRING),
-                Output("digest", STRING),
+            inputs=(
+                InputSpec("image", IMAGE),
+                InputSpec("target", SAVE_TARGET, widget=SaveTargetWidget(".pgm")),
             ),
+            outputs=(OutputSpec("path", STRING), OutputSpec("digest", STRING)),
             idempotent=False,
         )
 

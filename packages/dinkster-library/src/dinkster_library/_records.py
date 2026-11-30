@@ -32,24 +32,6 @@ def project_id(value: object) -> str:
     return value
 
 
-def make_directory(path: Path, created: list[Path]) -> None:
-    missing: list[Path] = []
-    current = path
-    while not current.exists():
-        missing.append(current)
-        current = current.parent
-    for directory in reversed(missing):
-        try:
-            directory.mkdir()
-        except FileExistsError:
-            if not directory.is_dir():
-                raise
-        else:
-            created.append(directory)
-    if not path.is_dir():
-        raise NotADirectoryError(str(path))
-
-
 class Records:
     def __init__(self, root: Path) -> None:
         root.mkdir(parents=True, exist_ok=True)
@@ -303,7 +285,7 @@ class Records:
                         "ON finished_history(scope,finished DESC,run_id DESC)"
                     )
                     if self.get_project("default") is None:
-                        self.register_project("default", "Default")
+                        self._register("default", "Default")
         except BaseException:
             self.close()
             raise
@@ -391,7 +373,7 @@ class Records:
         document["lastOpenedAt"] = row[1]
         return document
 
-    def save_project(self, document: dict[str, object]) -> dict[str, object]:
+    def _save(self, document: dict[str, object]) -> dict[str, object]:
         stored = {
             key: value for key, value in document.items() if key not in ("folder", "lastOpenedAt")
         }
@@ -408,88 +390,11 @@ class Records:
         )
         return document
 
-    def register_project(
-        self,
-        identifier: str,
-        name: object,
-        *,
-        files_folder: object = None,
-        created_folders: list[Path] | None = None,
-    ) -> dict[str, object]:
+    def _register(self, identifier: str, name: object) -> dict[str, object]:
         if not isinstance(name, str) or not name.strip():
             raise LibraryError("invalid", "project name must be nonempty")
-        parent: Path | None = None
-        if files_folder is not None:
-            from ._settings import preference
-
-            if not isinstance(files_folder, str) or not Path(files_folder).is_absolute():
-                raise LibraryError("invalid", "filesFolder must be an absolute folder path")
-            try:
-                parent = Path(files_folder).resolve()
-                grants = cast(
-                    "dict[str, object]", preference(self, "folders.grants.get", {})["folders"]
-                )
-                projects = cast(
-                    "dict[str, object]", preference(self, "folders.projects.get", {})["folders"]
-                )
-                grant_values = cast("dict[str, object]", grants["values"])
-                mounts = cast("dict[str, dict[str, object]]", grant_values.get("mounts", {}))
-                additions: dict[str, object] = {}
-                selections: dict[str, str] = {}
-                for kind in ("output", "input"):
-                    folder = parent / kind
-                    if any(
-                        Path(cast(str, mount["path"])).resolve() == folder.resolve()
-                        for mount in mounts.values()
-                    ):
-                        raise LibraryError(
-                            "invalid", f"project {kind} folder is already a known folder"
-                        )
-                    mount_id = f"{identifier}-{kind}"
-                    suffix = 2
-                    while mount_id in mounts:
-                        mount_id = f"{identifier}-{kind}-{suffix}"
-                        suffix += 1
-                    additions[mount_id] = {"path": str(folder), "mode": "readwrite"}
-                    selections[f"{kind}s"] = mount_id
-                for kind in ("output", "input"):
-                    make_directory(
-                        parent / kind, created_folders if created_folders is not None else []
-                    )
-            except (OSError, ValueError) as exc:
-                raise LibraryError("invalid", f"cannot create project folders: {exc}") from exc
-            values = cast("dict[str, object]", projects["values"])
-            defaults: dict[str, object] = {
-                "version": 1,
-                "shared": list(mounts),
-                "projects": {},
-                "excluded": {},
-                "outputs": {},
-                "inputs": {},
-            }
-            membership = cast("dict[str, list[str]]", values.get("projects", {}))
-            preference(
-                self,
-                "folders.grants.patch",
-                {
-                    "revision": grants["revision"],
-                    "patch": {"mounts": additions},
-                },
-            )
-            preference(
-                self,
-                "folders.projects.patch",
-                {
-                    "revision": projects["revision"],
-                    "patch": {
-                        **{key: value for key, value in defaults.items() if key not in values},
-                        "projects": {identifier: [*membership.get(identifier, []), *additions]},
-                        **{key: {identifier: mount_id} for key, mount_id in selections.items()},
-                    },
-                },
-            )
         now = datetime.now(UTC).isoformat()
-        return self.save_project(
+        return self._save(
             {
                 "id": identifier,
                 "uid": str(uuid.uuid4()),
@@ -497,11 +402,10 @@ class Records:
                 "created": now,
                 "modified": now,
                 "revision": 1,
-                "packs": {"extra": [], "allInstalled": True},
+                "packs": {"extra": []},
                 "environment": None,
                 "accountProject": None,
                 "deleted": False,
-                **({"filesFolder": str(parent)} if parent is not None else {}),
             }
         )
 
@@ -604,10 +508,10 @@ class Records:
                 with self._references.writing():
                     return history(self, operation, arguments)
             return history(self, operation, arguments)
-        if operation in ("grants.get", "grants.has", "grants.put"):
+        if operation in ("grants.get", "grants.put"):
             from .media import grants
 
-            if operation != "grants.put":
+            if operation == "grants.get":
                 return grants(self, operation, arguments)
             with self._references.writing():
                 return grants(self, operation, arguments)
@@ -642,8 +546,7 @@ class Records:
 
             if operation == "records.get":
                 return saved(self, operation, arguments)
-            with self._references.writing(), self.db:
-                self.db.execute("BEGIN IMMEDIATE")
+            with self._references.writing():
                 return saved(self, operation, arguments)
         if operation == "compatibility.affected":
             from ._compatibility import affected
@@ -688,13 +591,6 @@ class Records:
             return {"items": page, "cursor": page[-1]["id"] if len(documents) > limit else None}
         if operation == "projects.get":
             return {"project": self.get_project(project_id(arguments.get("id")))}
-        if operation == "projects.register":
-            from ._creation import create_project
-
-            if arguments.get("startWith", {"kind": "empty"}) == {"kind": "empty"}:
-                return create_project(self, arguments)
-            with self._references.writing():
-                return create_project(self, arguments)
         if operation == "projects.opened":
             identifier = project_id(arguments.get("id"))
             with self.db:
@@ -738,6 +634,7 @@ class Records:
                 "cursor": rows[-1][0] if rows else after,
             }
         if operation not in (
+            "projects.register",
             "projects.patch",
             "projects.delete",
             "projects.restore",
@@ -747,6 +644,12 @@ class Records:
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             document = self.get_project(identifier)
+            if operation == "projects.register":
+                return {
+                    "project": document
+                    if document is not None
+                    else self._register(identifier, arguments.get("name", identifier))
+                }
             if document is None:
                 raise LibraryError("missing", "project does not exist")
             revision = arguments.get("revision")
@@ -774,27 +677,15 @@ class Records:
                     packs = object_value(patch["packs"], "packs patch")
                     extra = packs.get("extra")
                     if (
-                        set(packs) - {"extra", "allInstalled"}
+                        set(packs) != {"extra"}
                         or not isinstance(extra, list)
-                        or type(packs.get("allInstalled", False)) is not bool
                         or any(
                             not isinstance(pack, str) or not pack
                             for pack in cast("list[object]", extra)
                         )
                     ):
-                        raise LibraryError(
-                            "invalid",
-                            "packs patch requires an extra list and optional allInstalled boolean",
-                        )
-                    previous_packs = object_value(document["packs"], "packs")
-                    patch["packs"] = {
-                        **previous_packs,
-                        **packs,
-                        "allInstalled": packs.get(
-                            "allInstalled",
-                            previous_packs.get("allInstalled", not previous_packs["extra"]),
-                        ),
-                    }
+                        raise LibraryError("invalid", "packs patch must contain an extra list")
+                    patch["packs"] = {**object_value(document["packs"], "packs"), **packs}
                 for field, required in (
                     ("environment", {"id", "lastSnapshot", "lastRunAt"}),
                     ("accountProject", {"issuer", "id"}),
@@ -832,4 +723,4 @@ class Records:
             document.update(patch)
             document["revision"] = revision + 1
             document["modified"] = datetime.now(UTC).isoformat()
-            return {"project": self.save_project(document)}
+            return {"project": self._save(document)}

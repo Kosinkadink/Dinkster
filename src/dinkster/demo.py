@@ -28,10 +28,10 @@ from dinkster_graph import Graph, GraphNode, Link
 from dinkster_nodes_dev import PACK_NODES, register_dev_types
 from dinkster_protocol import SavedArtifact
 from dinkster_schema import (
-    Input,
+    InputSpec,
     Node,
     NodeSchema,
-    Output,
+    OutputSpec,
     TypeExpr,
     build_node_types,
     build_schemas,
@@ -55,11 +55,11 @@ class GpuDelay(Node):
             node_type="demo.gpu_delay",
             display_name="GPU Delay",
             category="demo",
-            body=(
-                Input("value", TypeExpr.concrete(CORE_STRING)),
-                Input("seconds", TypeExpr.concrete(CORE_FLOAT), default=0.1),
-                Output("value", TypeExpr.concrete(CORE_STRING)),
+            inputs=(
+                InputSpec("value", TypeExpr.concrete(CORE_STRING)),
+                InputSpec("seconds", TypeExpr.concrete(CORE_FLOAT), default=0.1),
             ),
+            outputs=(OutputSpec("value", TypeExpr.concrete(CORE_STRING)),),
             occupies=("gpu",),
         )
 

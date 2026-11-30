@@ -14,10 +14,10 @@ from dinkster_caches import MemoryLRUCache
 from dinkster_engine import Engine
 from dinkster_graph import Graph, GraphNode, Link
 from dinkster_schema import (
-    Input,
+    InputSpec,
     Node,
     NodeSchema,
-    Output,
+    OutputSpec,
     TypeExpr,
     build_node_types,
     build_schemas,
@@ -58,7 +58,9 @@ async def measure(frames: int, height: int, width: int) -> dict[str, int]:
     class Source(Node):
         @classmethod
         def define_schema(cls) -> NodeSchema:
-            return NodeSchema(node_type="measure.source", body=(Output("images", image_type),))
+            return NodeSchema(
+                node_type="measure.source", outputs=(OutputSpec("images", image_type),)
+            )
 
         @classmethod
         def execute(cls) -> Mapping[str, object]:
@@ -70,10 +72,8 @@ async def measure(frames: int, height: int, width: int) -> dict[str, int]:
         def define_schema(cls) -> NodeSchema:
             return NodeSchema(
                 node_type="measure.view",
-                body=(
-                    Input("images", image_type, accepts_storage=True),
-                    Output("images", image_type),
-                ),
+                inputs=(InputSpec("images", image_type, accepts_storage=True),),
+                outputs=(OutputSpec("images", image_type),),
             )
 
         @classmethod
@@ -90,10 +90,8 @@ async def measure(frames: int, height: int, width: int) -> dict[str, int]:
         def define_schema(cls) -> NodeSchema:
             return NodeSchema(
                 node_type="measure.inspect",
-                body=(
-                    Input("images", image_type, accepts_storage=True),
-                    Output("sum", integer_type),
-                ),
+                inputs=(InputSpec("images", image_type, accepts_storage=True),),
+                outputs=(OutputSpec("sum", integer_type),),
             )
 
         @classmethod

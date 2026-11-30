@@ -28,7 +28,7 @@ from .environment_state import (
     write_document,
     writer_lock,
 )
-from .environment_stores import registered_stores, registry_path, store_projects, unregister_project
+from .environment_stores import registered_stores, registry_path, store_projects
 from .home_context import installation_context
 
 
@@ -556,5 +556,11 @@ def remove_installation(
                 for path in sorted(root.iterdir())
             ],
         }
-        unregister_project(root, store)
+        write_document(
+            store / "projects.json",
+            {
+                "format": "dinkster.store/1",
+                "projects": [name for name in store_projects(store) if name != str(root)],
+            },
+        )
         return result

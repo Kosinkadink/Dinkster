@@ -131,18 +131,19 @@ def preferences(
         records.db.execute("BEGIN IMMEDIATE" if writing else "BEGIN")
         if paired:
             return {
-                name: preference(
+                name: _preference(
                     records,
                     f"folders.{name}.{'patch' if writing else 'get'}",
                     object_value(arguments[name], f"{name} changes") if writing else {},
                 )["folders"]
                 for name in ("grants", "projects")
             }
-        return preference(records, operation, arguments)
+        return _preference(records, operation, arguments)
 
 
-def preference(records: Records, operation: str, arguments: dict[str, object]) -> dict[str, object]:
-    """Read or patch one settings record within the caller's transaction."""
+def _preference(
+    records: Records, operation: str, arguments: dict[str, object]
+) -> dict[str, object]:
     prefix = operation.rsplit(".", 1)[0]
     if prefix not in (
         "settings",

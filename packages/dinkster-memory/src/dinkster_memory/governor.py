@@ -245,10 +245,6 @@ class MemoryGovernor:
             raise ValueError(f"budget for {device!r} must be >= 0")
         self._budgets[device] = nbytes
 
-    def clear_budget(self, device: str) -> None:
-        """Restore uncapped admission without discarding reservations or telemetry."""
-        self._budgets.pop(device, None)
-
     def register_shedder(self, shedder: Shedder, *, priority: int = 0, name: str = "") -> None:
         """Lower priority sheds first: caches before idle resource pools.
 

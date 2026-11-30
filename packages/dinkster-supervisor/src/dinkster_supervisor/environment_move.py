@@ -43,7 +43,6 @@ from .environment_stores import (
     select_store,
     setup_registration,
     store_projects,
-    unregister_project,
     volume,
 )
 
@@ -230,7 +229,8 @@ def _clean_source(path: Path, journal: Journal) -> None:
         raise EnvironmentError("source engine restarted; refusing source cleanup")
     journal.write(target / "journal" / path.name)
     store = Path(cast("str", relocation["sourceStore"]))
-    unregister_project(source, store)
+    projects = [name for name in store_projects(store) if name != str(source)]
+    write_document(store / "projects.json", {"format": "dinkster.store/1", "projects": projects})
     for entry in source.iterdir():
         if entry.name not in {"journal", ".lock"}:
             if entry.is_dir() and not entry.is_symlink():

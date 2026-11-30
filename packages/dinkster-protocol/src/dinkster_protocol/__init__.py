@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Literal, Protocol, cast
 
-from dinkster_schema import NodeSchema, RunExecutionContext, TypeExpr
+from dinkster_schema import NodeSchema, RunExecutionContext
 from dinkster_schema.reporting import EncodedPreviewArtifact, ImageDocumentArtifact
 from dinkster_values import Value
 from dinkster_values.asset_folders import AssetFolderContext
@@ -398,11 +398,11 @@ class Invocation:
     static ones. It is derivable from the same pure elaboration over the same
     stored ids, so carrying it is a convenience, not a second source of truth.
 
-    output_members is the stored membership of the body's groups of outputs:
-    ordered (group path, (member key, ...)) pairs taken from the document. The
-    worker flattens the body with it and cross-checks the result against
-    effective_schema - it never re-derives membership by parsing output ids,
-    which would make a version-skewed worker silently trusted.
+    output_members is the canonical family provenance for dynamic outputs:
+    ordered (family_id, (suffix, ...)) pairs taken from the document. The
+    worker builds the node-facing OutputInterface from it and cross-checks it
+    against effective_schema - it never re-derives membership by parsing
+    output ids, which would make a version-skewed worker silently trusted.
     """
 
     invocation_id: str
@@ -410,10 +410,6 @@ class Invocation:
     node_type: str
     inputs: Mapping[str, Value]
     effective_schema: NodeSchema
-    input_types: Mapping[str, TypeExpr] = field(default_factory=dict[str, TypeExpr], kw_only=True)
-    """Linked record declarations for generic output solving. Runtime input
-    envelopes still determine the bound type; declarations retain absent
-    optional fields and empty container structure without loading values."""
     output_members: tuple[tuple[str, tuple[str, ...]], ...] = ()
     connected_undemanded_inputs: tuple[str, ...] = ()
     executor: str | None = None
@@ -471,16 +467,8 @@ class Invocation:
     """Stable server-job identity used to fence resumable boundary work."""
     run_control: RunExecutionContext | None = field(default=None, compare=False, repr=False)
     """Host-local run binding. Worker connections relay calls, never this object."""
-    resolve_secret: Callable[[str], str | None] | None = field(
-        default=None, compare=False, repr=False
-    )
-    """Host-authenticated resolver; never encoded as an input or execution identity."""
 
     def __post_init__(self) -> None:
-        for input_id, declaration in self.input_types.items():
-            value = self.inputs.get(input_id)
-            if value is None or declaration.runtime_type_id() != value.type_id:
-                raise ValueError(f"Invocation.input_types disagrees with input '{input_id}'")
         if self.job_ref is not None and (type(self.job_ref) is not str or not self.job_ref):
             raise ValueError("Invocation.job_ref must be a non-empty string when present")
         if type(self.attempt_id) is not int or self.attempt_id < 1:
@@ -544,7 +532,6 @@ class ErrorHint:
     code: str
     message: str
     suggestion: str | None = None
-    input_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -667,10 +654,6 @@ class LazyStatusInvocation:
     attention_route_token: AttentionRouteToken | None = None
     extension_snapshot_digest: str | None = None
     asset_folders: AssetFolderContext | None = None
-    resolve_secret: Callable[[str], str | None] | None = field(
-        default=None, compare=False, repr=False
-    )
-    """Host-authenticated resolver, subject to the same worker trust check as execution."""
 
     def __post_init__(self) -> None:
         if self.extension_snapshot_digest is not None and not is_extension_snapshot_digest(
@@ -759,9 +742,6 @@ class LazyStatusWorker(Protocol):
 class CachedResult(Mapping[str, Value]):
     """One immutable cached invocation, including its replayable graph fragment.
 
-    ``warnings`` holds the data of each warning the node reported while it
-    made the result, in order and without its timestamp: a warning describes
-    the result, so a run that takes it from the cache shows it again.
     Mapping operations enumerate present values only. Expansion bindings
     share those envelopes, so retention, cost and invalidation see each
     value once rather than treating the graph as a second payload owner.
@@ -770,7 +750,6 @@ class CachedResult(Mapping[str, Value]):
     outputs: Mapping[str, Value]
     expansion: ExpandedReturn | None = None
     artifacts: tuple[SavedArtifact, ...] = ()
-    warnings: tuple[Mapping[str, object], ...] = ()
 
     def __post_init__(self) -> None:
         expansion = self.expansion
@@ -778,12 +757,6 @@ class CachedResult(Mapping[str, Value]):
             expansion = self.outputs.expansion
         if not self.artifacts and isinstance(self.outputs, CachedResult):
             object.__setattr__(self, "artifacts", self.outputs.artifacts)
-        warnings = self.warnings
-        if not warnings and isinstance(self.outputs, CachedResult):
-            warnings = self.outputs.warnings
-        object.__setattr__(
-            self, "warnings", tuple(MappingProxyType(dict(item)) for item in warnings)
-        )
         result = InvocationResult(self.outputs, expansion=expansion)
         assert result.outputs is not None
         object.__setattr__(self, "outputs", MappingProxyType(dict(result.outputs)))

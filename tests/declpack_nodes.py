@@ -11,10 +11,10 @@ from collections.abc import Mapping
 from dinkster_api.v1 import (
     CORE_INT,
     CORE_STRING,
-    Input,
+    InputSpec,
     Node,
     NodeSchema,
-    Output,
+    OutputSpec,
     TypeExpr,
     declared_asset,
 )
@@ -30,7 +30,8 @@ class ReadDeclared(Node):
             node_type="decl.read",
             display_name="Read Declared Asset",
             category="test",
-            body=(Input("asset_id", STRING), Output("text", STRING), Output("size", INT)),
+            inputs=(InputSpec("asset_id", STRING),),
+            outputs=(OutputSpec("text", STRING), OutputSpec("size", INT)),
         )
 
     @classmethod

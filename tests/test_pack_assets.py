@@ -38,10 +38,10 @@ from dinkster_caches import MemoryLRUCache
 from dinkster_engine import Engine, EventListener
 from dinkster_graph import Graph, GraphNode, Link, RegionNode, TypedLiteral, graph_to_wire
 from dinkster_schema import (
-    Input,
+    InputSpec,
     Node,
     NodeSchema,
-    Output,
+    OutputSpec,
     TypeExpr,
     build_node_types,
     build_schemas,
@@ -332,7 +332,8 @@ class Lineart(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.lineart",
-            body=(Input("x", INT), Output("y", INT)),
+            inputs=(InputSpec("x", INT),),
+            outputs=(OutputSpec("y", INT),),
         )
 
     @classmethod
@@ -345,7 +346,8 @@ class Plain(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.plain",
-            body=(Input("x", INT), Output("y", INT)),
+            inputs=(InputSpec("x", INT),),
+            outputs=(OutputSpec("y", INT),),
         )
 
     @classmethod
@@ -358,7 +360,11 @@ class ProviderVision(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.provider_vision",
-            body=(Input("x", INT), Input("provider", TypeExpr.concrete("COMBO")), Output("y", INT)),
+            inputs=(
+                InputSpec("x", INT),
+                InputSpec("provider", TypeExpr.concrete("COMBO")),
+            ),
+            outputs=(OutputSpec("y", INT),),
         )
 
     @classmethod

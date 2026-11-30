@@ -1,17 +1,16 @@
 {
   "schemas": [
     {
-      "schemaVersion": 2,
+      "schemaVersion": 1,
       "nodeType": "fixture.legacy",
       "version": 1,
       "displayName": "",
       "category": "",
       "description": "",
       "idempotent": true,
-      "interface": [],
-      "body": [
+      "interface": [
         {
-          "kind": "input",
+          "role": "input",
           "id": "image",
           "type": {
             "kind": "concrete",
@@ -22,7 +21,7 @@
           "required": true
         },
         {
-          "kind": "input",
+          "role": "input",
           "id": "strength",
           "type": {
             "kind": "concrete",
@@ -33,7 +32,7 @@
           "required": false
         },
         {
-          "kind": "input",
+          "role": "input",
           "id": "mode",
           "type": {
             "kind": "concrete",
@@ -44,7 +43,7 @@
           "required": false
         },
         {
-          "kind": "input",
+          "role": "input",
           "id": "label",
           "type": {
             "kind": "concrete",
@@ -55,7 +54,7 @@
           "required": false
         },
         {
-          "kind": "input",
+          "role": "input",
           "id": "enabled",
           "type": {
             "kind": "concrete",
@@ -66,7 +65,7 @@
           "required": false
         },
         {
-          "kind": "input",
+          "role": "input",
           "id": "frames",
           "type": {
             "kind": "list",
@@ -80,7 +79,7 @@
           "required": false
         },
         {
-          "kind": "output",
+          "role": "output",
           "id": "result",
           "type": {
             "kind": "concrete",
@@ -90,7 +89,7 @@
           }
         },
         {
-          "kind": "output",
+          "role": "output",
           "id": "mask",
           "type": {
             "kind": "concrete",
@@ -102,17 +101,16 @@
       ]
     },
     {
-      "schemaVersion": 2,
+      "schemaVersion": 1,
       "nodeType": "fixture.modern",
       "version": 1,
       "displayName": "",
       "category": "",
       "description": "",
       "idempotent": true,
-      "interface": [],
-      "body": [
+      "interface": [
         {
-          "kind": "input",
+          "role": "input",
           "id": "picture",
           "type": {
             "kind": "concrete",
@@ -123,7 +121,7 @@
           "required": true
         },
         {
-          "kind": "input",
+          "role": "input",
           "id": "intensity",
           "type": {
             "kind": "concrete",
@@ -138,7 +136,7 @@
           }
         },
         {
-          "kind": "input",
+          "role": "input",
           "id": "quality",
           "type": {
             "kind": "concrete",
@@ -149,7 +147,7 @@
           "required": false
         },
         {
-          "kind": "input",
+          "role": "input",
           "id": "caption",
           "type": {
             "kind": "concrete",
@@ -160,7 +158,7 @@
           "required": false
         },
         {
-          "kind": "input",
+          "role": "input",
           "id": "frames",
           "type": {
             "kind": "list",
@@ -174,7 +172,7 @@
           "required": false
         },
         {
-          "kind": "output",
+          "role": "output",
           "id": "output",
           "type": {
             "kind": "concrete",
@@ -184,7 +182,7 @@
           }
         },
         {
-          "kind": "output",
+          "role": "output",
           "id": "alpha",
           "type": {
             "kind": "concrete",
@@ -308,17 +306,16 @@
       ]
     },
     {
-      "schemaVersion": 2,
+      "schemaVersion": 1,
       "nodeType": "fixture.alternate",
       "version": 1,
       "displayName": "",
       "category": "",
       "description": "",
       "idempotent": true,
-      "interface": [],
-      "body": [
+      "interface": [
         {
-          "kind": "input",
+          "role": "input",
           "id": "source",
           "type": {
             "kind": "concrete",
@@ -329,7 +326,7 @@
           "required": true
         },
         {
-          "kind": "input",
+          "role": "input",
           "id": "amount",
           "type": {
             "kind": "concrete",
@@ -340,7 +337,7 @@
           "required": false
         },
         {
-          "kind": "output",
+          "role": "output",
           "id": "out",
           "type": {
             "kind": "concrete",

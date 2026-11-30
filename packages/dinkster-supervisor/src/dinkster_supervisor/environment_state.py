@@ -22,7 +22,6 @@ from dinkster_store import StorePathError, relative_path
 from .environment_progress import preparation_progress
 
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
-_CONTROL_CHARACTER = re.compile(r"[\x00-\x1f]")
 LEGACY_TOOLS_REFUSAL = "update-dinkster-supervisor-to-0.0.13.json"
 LEGACY_TOOLS_REFUSAL_BYTES = b'"Update dinkster-supervisor to 0.0.13 or newer."\n'
 
@@ -43,14 +42,6 @@ def journal_paths(root: Path) -> Iterator[Path]:
 
 class EnvironmentError(ValueError):
     """An environment cannot be safely read or changed."""
-
-
-class SandboxUnavailable(EnvironmentError):
-    """Saved pack sandboxing cannot start with the selected engine's prerequisites."""
-
-    def __init__(self, detail: str) -> None:
-        self.detail = detail
-        super().__init__(f"pack sandbox unavailable: {detail}")
 
 
 writer_operation: ContextVar[str] = ContextVar("writer_operation", default="environment")
@@ -158,7 +149,7 @@ def relative_file(value: object) -> str:
     if (
         path.is_absolute()
         or any(part in {"", ".", ".."} for part in value.split("/"))
-        or _CONTROL_CHARACTER.search(value) is not None
+        or any(ord(character) < 32 for character in value)
     ):
         raise EnvironmentError("expected a portable relative file path")
     return value

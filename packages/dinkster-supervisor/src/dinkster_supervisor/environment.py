@@ -88,7 +88,6 @@ from .environment_state import (
     EnvironmentError,
     Generation,
     Journal,
-    SandboxUnavailable,
     atomic_write,
     content_digest,
     generation_number,
@@ -105,7 +104,6 @@ from .environment_state import (
     writer_operation,
 )
 from .environment_stores import (
-    register_installation,
     register_project,
     registry_path,
     select_store,
@@ -149,10 +147,7 @@ def _settings(root: Path) -> dict[str, object] | None:
     PublicListener.read(document.get("publicListener", {}))
     read_response_compression(document.get("responseCompression", False))
     read_runtime_offline(document.get("runtimeOffline", False))
-    read_upload_limits(
-        document.get("uploadLimits"),
-        no_upload_size_limit=document.get("noUploadSizeLimit", False),
-    )
+    read_upload_limits(document.get("uploadLimits", {}))
     read_pack_selection(document.get("packSelection", {}))
     read_node_exclusions(document.get("excludedNodeTypes", []))
     read_scratch_storage(document.get("scratchStorage", {}))
@@ -1312,7 +1307,7 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
                 else begin_activation(root, target, "update", project_settings=project_settings)
             )
             try:
-                register_project(root, store, installation=getattr(args, "installation", None))
+                register_project(root, store)
                 if settings is None:
                     write_document(
                         root / "environment.json",
@@ -1395,11 +1390,10 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
                     constraints = published_constraints
                     engine_version = cast("str", catalog.engine["version"])
                     engine_release = catalog.channel.engine_release
-                    worker_protocol = cast("int", catalog.engine["workerProtocol"])
+                    worker_protocol = cast("int", base["workerProtocol"])
                     if source_inputs is not None:
                         engine_version = source_inputs["engine_version"]
                         engine_release = source_inputs["engine_release"]
-                        worker_protocol = source_inputs["worker_protocol"]
                 retained_sources = {}
                 if local is None and previous_root is not None and catalog_lock is not None:
                     provenance = previous_root / "artifact-sources.json"
@@ -1893,10 +1887,8 @@ def _configure_uploads(args: argparse.Namespace, result: dict[str, object]) -> i
     settings = _settings(root)
     if settings is None:
         raise EnvironmentError("environment has no configuration; run setup first")
-    overrides = (
-        settings.get("uploadLimits")
-        if args.no_upload_size_limit
-        else {
+    selected = read_upload_limits(
+        {
             kind: limit
             for kind, limit in (
                 ("generic", args.generic),
@@ -1908,14 +1900,6 @@ def _configure_uploads(args: argparse.Namespace, result: dict[str, object]) -> i
             if limit is not None
         }
     )
-    selected = read_upload_limits(overrides, no_upload_size_limit=args.no_upload_size_limit)
-    if args.no_upload_size_limit and any(
-        limit is not None
-        for limit in (args.generic, args.image, args.audio, args.video, args.model3d)
-    ):
-        raise EnvironmentError(
-            "uploadLimits: --no-upload-size-limit cannot be combined with per-kind limits"
-        )
     plan = [f"save upload byte limits {selected}; all engines must be stopped"]
     result.update(plan=plan, uploadLimits=selected, status="planned")
     if not _confirmed(args, plan):
@@ -1925,10 +1909,7 @@ def _configure_uploads(args: argparse.Namespace, result: dict[str, object]) -> i
             raise EnvironmentError("environment changed after planning; request a new plan")
         if any(row["state"] != "stopped" for row in engine_status(root)):
             raise EnvironmentError("stop all environment engines before changing upload limits")
-        write_document(
-            root / "environment.json",
-            settings | {"uploadLimits": overrides, "noUploadSizeLimit": args.no_upload_size_limit},
-        )
+        write_document(root / "environment.json", settings | {"uploadLimits": selected})
     result["status"] = "applied"
     return 0
 
@@ -2455,11 +2436,6 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
         "--root", type=Path, required=True, help="absolute prospective environment root"
     )
     commands = parser.add_subparsers(dest="operation", required=True)
-    installation = commands.add_parser(
-        "installation", help="associate retained environments with a stable current pointer"
-    )
-    installation.add_argument("--current", type=Path, required=True)
-    installation.add_argument("--retain", type=Path, action="append", default=[])
     security = commands.add_parser(
         "security", help="inspect notices, change answers/policy or import signed evidence"
     )
@@ -2636,9 +2612,6 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
         "develop", help="capture and build explicit local or public git sources"
     )
     develop.add_argument("--source", required=True, help="engine folder or HTTPS git URL")
-    develop.add_argument(
-        "--installation", type=Path, help="stable current-environment pointer for this release"
-    )
     develop.add_argument("--pack-source", action="append", default=[])
     develop.add_argument("--git-mirror", help="explicit GitHub mirror base URL")
     develop.add_argument(
@@ -2740,13 +2713,6 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
     compression = commands.add_parser("compression", help="save HTTP response compression policy")
     compression.add_argument("mode", choices=("on", "off"))
     uploads = commands.add_parser("uploads", help="replace the saved upload byte limits")
-    uploads.add_argument(
-        "--no-upload-size-limit",
-        "--off",
-        dest="no_upload_size_limit",
-        action="store_true",
-        help="No upload size limit (off by default); retains saved lower limits",
-    )
     for kind in ("generic", "image", "audio", "video", "model3d"):
         uploads.add_argument(f"--{kind}", type=int, metavar="BYTES")
     packs = commands.add_parser("packs", help="replace the optional saved launch pack selection")
@@ -2853,7 +2819,6 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
     for command in (
         tools,
         doctor,
-        installation,
         setup,
         update,
         develop,
@@ -2881,7 +2846,6 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
     for command in (
         tools,
         catalog,
-        installation,
         status,
         space,
         library_impact,
@@ -3060,19 +3024,6 @@ def _run(args: argparse.Namespace) -> int:
                         )
                     )
                     code = 0
-        elif args.operation == "installation":
-            root = args.root.resolve()
-            store = Path((root / "store").read_text(encoding="utf-8").strip())
-            if not store.is_absolute():
-                raise EnvironmentError("environment store must be absolute")
-            result.update(
-                plan=[f"associate retained environments with {args.current}"], status="planned"
-            )
-            if args.yes:
-                with writer_lock(store):
-                    register_installation(store, args.current, [root, *args.retain])
-                result["status"] = "applied"
-            code = 0
         elif args.operation == "security":
             code = _security(args, result)
         elif args.operation == "packs-apply":
@@ -3139,8 +3090,6 @@ def _run(args: argparse.Namespace) -> int:
         )
         if isinstance(exc, MoveRefused):
             result["errorCode"] = exc.code
-        if isinstance(exc, SandboxUnavailable):
-            result["reason"] = {"code": "sandbox-unavailable", "detail": exc.detail}
     if args.operation == "security" and args.security_action in {"fix-one", "fix-all"}:
         try:
             result["current"] = read_current(args.root)

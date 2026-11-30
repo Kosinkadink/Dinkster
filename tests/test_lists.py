@@ -12,10 +12,11 @@ from dinkster_caches import MemoryLRUCache, encode_entry
 from dinkster_engine import Engine
 from dinkster_graph import Graph, GraphNode, Link, RegionNode, RegionOutput, validate
 from dinkster_schema import (
-    Input,
+    InputFamilySpec,
+    InputSpec,
     Node,
     NodeSchema,
-    Output,
+    OutputSpec,
     TypeExpr,
     build_node_types,
     build_schemas,
@@ -105,7 +106,8 @@ class IntPrimitive(Node):
         integer = TypeExpr.concrete("INT")
         return NodeSchema(
             "dinkster.int",
-            body=(Input("value", integer), Output("value", integer)),
+            inputs=(InputSpec("value", integer),),
+            outputs=(OutputSpec("value", integer),),
         )
 
     @classmethod
@@ -119,7 +121,8 @@ class StringPrimitive(Node):
         string = TypeExpr.concrete("STRING")
         return NodeSchema(
             "dinkster.string",
-            body=(Input("value", string), Output("value", string)),
+            inputs=(InputSpec("value", string),),
+            outputs=(OutputSpec("value", string),),
         )
 
     @classmethod
@@ -132,16 +135,15 @@ class MakeTuple(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             "std.tuple.make",
-            body=(
-                Input("first", TypeExpr.variable("A")),
-                Input("second", TypeExpr.variable("B")),
-                Output("tuple", TypeExpr.tuple_of(TypeExpr.variable("A"), TypeExpr.variable("B"))),
+            input_families=(
+                InputFamilySpec("items", TypeExpr.variable("T"), independent_types=True),
             ),
+            outputs=(OutputSpec("tuple", TypeExpr.tuple_from_family("items")),),
         )
 
     @classmethod
-    def execute(cls, *, first: object, second: object) -> Mapping[str, object]:
-        return cls.outputs(tuple=(first, second))
+    def execute(cls, *, items: Mapping[str, object]) -> Mapping[str, object]:
+        return cls.outputs(tuple=tuple(items.values()))
 
 
 class GetTupleItem(Node):
@@ -149,11 +151,11 @@ class GetTupleItem(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             "std.tuple.get",
-            body=(
-                Input("tuple", TypeExpr.variable("Tuple")),
-                Input("index", TypeExpr.concrete("INT"), default=0),
-                Output("item", TypeExpr.tuple_element("tuple", "index")),
+            inputs=(
+                InputSpec("tuple", TypeExpr.variable("Tuple")),
+                InputSpec("index", TypeExpr.concrete("INT"), default=0),
             ),
+            outputs=(OutputSpec("item", TypeExpr.tuple_element("tuple", "index")),),
         )
 
     @classmethod
@@ -167,7 +169,8 @@ class AddInts(Node):
         integer = TypeExpr.concrete("INT")
         return NodeSchema(
             "std.math.add_ints",
-            body=(Input("a", integer), Input("b", integer), Output("sum", integer)),
+            inputs=(InputSpec("a", integer), InputSpec("b", integer)),
+            outputs=(OutputSpec("sum", integer),),
         )
 
     @classmethod
@@ -183,10 +186,8 @@ class MakeRange(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.make_range",
-            body=(
-                Input("count", TypeExpr.concrete("INT")),
-                Output("values", TypeExpr.list_of(TypeExpr.concrete("INT"))),
-            ),
+            inputs=(InputSpec("count", TypeExpr.concrete("INT")),),
+            outputs=(OutputSpec("values", TypeExpr.list_of(TypeExpr.concrete("INT"))),),
         )
 
     @classmethod
@@ -201,10 +202,8 @@ class SumList(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.sum_list",
-            body=(
-                Input("values", TypeExpr.list_of(TypeExpr.concrete("INT"))),
-                Output("total", TypeExpr.concrete("INT")),
-            ),
+            inputs=(InputSpec("values", TypeExpr.list_of(TypeExpr.concrete("INT"))),),
+            outputs=(OutputSpec("total", TypeExpr.concrete("INT")),),
         )
 
     @classmethod
@@ -218,7 +217,8 @@ class BadListOutput(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.bad_list_output",
-            body=(Output("values", TypeExpr.list_of(TypeExpr.concrete("INT"))),),
+            inputs=(),
+            outputs=(OutputSpec("values", TypeExpr.list_of(TypeExpr.concrete("INT"))),),
         )
 
     @classmethod
@@ -234,11 +234,11 @@ class CollectIndependentValues(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.collect-independent",
-            body=(
-                Input("left", TypeExpr.wildcard()),
-                Input("right", TypeExpr.wildcard()),
-                Output("values", TypeExpr.list_of(TypeExpr.wildcard())),
+            inputs=(
+                InputSpec("left", TypeExpr.wildcard()),
+                InputSpec("right", TypeExpr.wildcard()),
             ),
+            outputs=(OutputSpec("values", TypeExpr.list_of(TypeExpr.wildcard())),),
             input_values=True,
         )
 
@@ -254,10 +254,8 @@ class PickIndependentValue(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.pick-independent",
-            body=(
-                Input("values", TypeExpr.list_of(TypeExpr.wildcard())),
-                Output("item", TypeExpr.wildcard()),
-            ),
+            inputs=(InputSpec("values", TypeExpr.list_of(TypeExpr.wildcard())),),
+            outputs=(OutputSpec("item", TypeExpr.wildcard()),),
             input_values=True,
         )
 
@@ -395,8 +393,8 @@ def test_engine_runs_independently_typed_tuple_nodes_and_caches() -> None:
                 "pair": GraphNode(
                     "std.tuple.make",
                     {
-                        "first": Link("integer", "value"),
-                        "second": Link("text", "value"),
+                        "items.first": Link("integer", "value"),
+                        "items.second": Link("text", "value"),
                     },
                 ),
                 "first": GraphNode("std.tuple.get", {"tuple": Link("pair", "tuple"), "index": 0}),
@@ -436,7 +434,7 @@ def test_engine_runs_independently_typed_tuple_nodes_and_caches() -> None:
                     ),
                     "next": GraphNode(
                         "std.tuple.make",
-                        {"first": Link("sum", "sum"), "second": Link("label", "item")},
+                        {"items.count": Link("sum", "sum"), "items.label": Link("label", "item")},
                     ),
                 }
             ),
@@ -503,37 +501,36 @@ def test_engine_runs_independently_typed_tuple_nodes_and_caches() -> None:
 
 
 @pytest.mark.parametrize(("index", "expected", "type_id"), [(0, 7, "INT"), (1, "label", "STRING")])
-def test_worker_projects_tuple_selectors_in_output_groups(
+def test_worker_projects_tuple_selectors_in_output_families(
     index: int, expected: object, type_id: str
 ) -> None:
     from dinkster_protocol import Invocation
-    from dinkster_schema import Group, Named, elaborate
-    from dinkster_schema.nest import Item, Members
+    from dinkster_schema import OutputFamilySpec, OutputInterface, elaborate
 
     class Pick(Node):
         @classmethod
         def define_schema(cls) -> NodeSchema:
             return NodeSchema(
                 "test.family-pick",
-                body=(
-                    Input(
+                inputs=(
+                    InputSpec(
                         "values",
                         TypeExpr.tuple_of(TypeExpr.concrete("INT"), TypeExpr.concrete("STRING")),
                     ),
-                    Input("index", TypeExpr.concrete("INT")),
-                    Group(
-                        "picked",
-                        value=Output("pick", TypeExpr.tuple_element("values", "index")),
-                        keys=Named(("left", "right")),
-                    ),
+                    InputSpec("index", TypeExpr.concrete("INT")),
+                ),
+                output_families=(
+                    OutputFamilySpec("picked", TypeExpr.tuple_element("values", "index")),
                 ),
             )
 
         @classmethod
         def execute(
-            cls, *, values: tuple[int, str], index: int, picked: Members[Item]
+            cls, *, values: tuple[int, str], index: int, output_spec: OutputInterface
         ) -> Mapping[str, object]:
-            return {"picked": {member.key: values[index] for member in picked}}
+            return cls.outputs(
+                picked={name: values[index] for name in output_spec.family("picked")}
+            )
 
     async def scenario() -> None:
         registry = make_registry()
@@ -617,8 +614,8 @@ def test_tuple_nodes_preserve_position_types_through_production_hosts(
                     "pair": GraphNode(
                         "std.tuple.make",
                         {
-                            "first": Link("text", "value"),
-                            "second": Link("integer", "value"),
+                            "items.label": Link("text", "value"),
+                            "items.count": Link("integer", "value"),
                         },
                     ),
                     "selected": GraphNode(
@@ -652,10 +649,8 @@ class TakesScalar(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.takes_scalar",
-            body=(
-                Input("value", TypeExpr.concrete("INT")),
-                Output("out", TypeExpr.concrete("INT")),
-            ),
+            inputs=(InputSpec("value", TypeExpr.concrete("INT")),),
+            outputs=(OutputSpec("out", TypeExpr.concrete("INT")),),
         )
 
 

@@ -1,17 +1,16 @@
 {
   "schemas": [
     {
-      "schemaVersion": 2,
+      "schemaVersion": 1,
       "nodeType": "fixture.dynamic-legacy",
       "version": 1,
       "displayName": "",
       "category": "",
       "description": "",
       "idempotent": true,
-      "interface": [],
-      "body": [
+      "interface": [
         {
-          "kind": "input",
+          "role": "input",
           "id": "color_value",
           "type": {
             "kind": "concrete",
@@ -22,7 +21,7 @@
           "required": true
         },
         {
-          "kind": "input",
+          "role": "input",
           "id": "tolerance",
           "type": {
             "kind": "concrete",
@@ -33,7 +32,7 @@
           "required": true
         },
         {
-          "kind": "input",
+          "role": "input",
           "id": "metric",
           "type": {
             "kind": "concrete",
@@ -46,24 +45,23 @@
       ]
     },
     {
-      "schemaVersion": 2,
+      "schemaVersion": 1,
       "nodeType": "fixture.dynamic-target",
       "version": 1,
       "displayName": "",
       "category": "",
       "description": "",
       "idempotent": true,
-      "interface": [],
-      "body": [
+      "interface": [
         {
-          "kind": "choice",
+          "role": "dynamicCombo",
           "id": "policy",
           "options": [
             {
               "key": "channel",
-              "rows": [
+              "inputs": [
                 {
-                  "kind": "input",
+                  "role": "input",
                   "id": "channel",
                   "type": {
                     "kind": "concrete",
@@ -77,22 +75,168 @@
             },
             {
               "key": "exact_color",
-              "rows": [
+              "inputs": [
                 {
-                  "kind": "use",
-                  "id": "color_source"
+                  "role": "dynamicCombo",
+                  "id": "color_source",
+                  "options": [
+                    {
+                      "key": "hex",
+                      "inputs": [
+                        {
+                          "role": "input",
+                          "id": "color",
+                          "type": {
+                            "kind": "concrete",
+                            "types": [
+                              "STRING"
+                            ]
+                          },
+                          "required": true
+                        }
+                      ]
+                    },
+                    {
+                      "key": "integer",
+                      "inputs": [
+                        {
+                          "role": "input",
+                          "id": "color_value",
+                          "type": {
+                            "kind": "concrete",
+                            "types": [
+                              "INT"
+                            ]
+                          },
+                          "required": true
+                        }
+                      ]
+                    },
+                    {
+                      "key": "channels",
+                      "inputs": [
+                        {
+                          "role": "input",
+                          "id": "red",
+                          "type": {
+                            "kind": "concrete",
+                            "types": [
+                              "INT"
+                            ]
+                          },
+                          "required": true
+                        },
+                        {
+                          "role": "input",
+                          "id": "green",
+                          "type": {
+                            "kind": "concrete",
+                            "types": [
+                              "INT"
+                            ]
+                          },
+                          "required": true
+                        },
+                        {
+                          "role": "input",
+                          "id": "blue",
+                          "type": {
+                            "kind": "concrete",
+                            "types": [
+                              "INT"
+                            ]
+                          },
+                          "required": true
+                        }
+                      ]
+                    }
+                  ],
+                  "required": true
                 }
               ]
             },
             {
               "key": "tolerance_color",
-              "rows": [
+              "inputs": [
                 {
-                  "kind": "use",
-                  "id": "color_source"
+                  "role": "dynamicCombo",
+                  "id": "color_source",
+                  "options": [
+                    {
+                      "key": "hex",
+                      "inputs": [
+                        {
+                          "role": "input",
+                          "id": "color",
+                          "type": {
+                            "kind": "concrete",
+                            "types": [
+                              "STRING"
+                            ]
+                          },
+                          "required": true
+                        }
+                      ]
+                    },
+                    {
+                      "key": "integer",
+                      "inputs": [
+                        {
+                          "role": "input",
+                          "id": "color_value",
+                          "type": {
+                            "kind": "concrete",
+                            "types": [
+                              "INT"
+                            ]
+                          },
+                          "required": true
+                        }
+                      ]
+                    },
+                    {
+                      "key": "channels",
+                      "inputs": [
+                        {
+                          "role": "input",
+                          "id": "red",
+                          "type": {
+                            "kind": "concrete",
+                            "types": [
+                              "INT"
+                            ]
+                          },
+                          "required": true
+                        },
+                        {
+                          "role": "input",
+                          "id": "green",
+                          "type": {
+                            "kind": "concrete",
+                            "types": [
+                              "INT"
+                            ]
+                          },
+                          "required": true
+                        },
+                        {
+                          "role": "input",
+                          "id": "blue",
+                          "type": {
+                            "kind": "concrete",
+                            "types": [
+                              "INT"
+                            ]
+                          },
+                          "required": true
+                        }
+                      ]
+                    }
+                  ],
+                  "required": true
                 },
                 {
-                  "kind": "input",
+                  "role": "input",
                   "id": "tolerance",
                   "type": {
                     "kind": "concrete",
@@ -103,7 +247,7 @@
                   "required": true
                 },
                 {
-                  "kind": "input",
+                  "role": "input",
                   "id": "metric",
                   "type": {
                     "kind": "concrete",
@@ -116,84 +260,7 @@
               ]
             }
           ],
-          "shared": [
-            {
-              "kind": "choice",
-              "id": "color_source",
-              "options": [
-                {
-                  "key": "hex",
-                  "rows": [
-                    {
-                      "kind": "input",
-                      "id": "color",
-                      "type": {
-                        "kind": "concrete",
-                        "types": [
-                          "STRING"
-                        ]
-                      },
-                      "required": true
-                    }
-                  ]
-                },
-                {
-                  "key": "integer",
-                  "rows": [
-                    {
-                      "kind": "input",
-                      "id": "color_value",
-                      "type": {
-                        "kind": "concrete",
-                        "types": [
-                          "INT"
-                        ]
-                      },
-                      "required": true
-                    }
-                  ]
-                },
-                {
-                  "key": "channels",
-                  "rows": [
-                    {
-                      "kind": "input",
-                      "id": "red",
-                      "type": {
-                        "kind": "concrete",
-                        "types": [
-                          "INT"
-                        ]
-                      },
-                      "required": true
-                    },
-                    {
-                      "kind": "input",
-                      "id": "green",
-                      "type": {
-                        "kind": "concrete",
-                        "types": [
-                          "INT"
-                        ]
-                      },
-                      "required": true
-                    },
-                    {
-                      "kind": "input",
-                      "id": "blue",
-                      "type": {
-                        "kind": "concrete",
-                        "types": [
-                          "INT"
-                        ]
-                      },
-                      "required": true
-                    }
-                  ]
-                }
-              ]
-            }
-          ]
+          "required": true
         }
       ],
       "replacements": [

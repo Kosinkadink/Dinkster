@@ -8,12 +8,12 @@ from typing import cast
 
 from dinkster_api.v1 import (
     VIDEO_TYPE,
-    Input,
+    InputSpec,
     JsonField,
     JsonObjectSchema,
     Node,
     NodeSchema,
-    Output,
+    OutputSpec,
     PackEvent,
     TypeExpr,
     TypeRegistry,
@@ -48,7 +48,8 @@ class InitializePreview(Node):
         return NodeSchema(
             node_type="video-preview.initialize",
             display_name="Initialize Video Preview",
-            body=(Input("video", video), Output("video", video)),
+            inputs=(InputSpec("video", video),),
+            outputs=(OutputSpec("video", video),),
         )
 
     @classmethod

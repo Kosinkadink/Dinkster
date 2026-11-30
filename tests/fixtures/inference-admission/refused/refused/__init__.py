@@ -1,6 +1,6 @@
 import os
 
-from dinkster_api.v1 import Input, Node, NodeSchema, Output, TypeExpr
+from dinkster_api.v1 import InputSpec, Node, NodeSchema, OutputSpec, TypeExpr
 
 
 class Touch(Node):
@@ -8,10 +8,8 @@ class Touch(Node):
     def define_schema(cls):
         return NodeSchema(
             node_type="refused.loaded_model",
-            body=(
-                Input("model", TypeExpr.concrete("MODEL")),
-                Output("value", TypeExpr.concrete("INT")),
-            ),
+            inputs=(InputSpec("model", TypeExpr.concrete("MODEL")),),
+            outputs=(OutputSpec("value", TypeExpr.concrete("INT")),),
         )
 
     @classmethod
@@ -24,9 +22,10 @@ class Plain(Node):
     def define_schema(cls):
         return NodeSchema(
             node_type="refused.plain",
-            body=(
-                Output("value", TypeExpr.concrete("INT")),
-                Output("pid", TypeExpr.concrete("INT")),
+            inputs=(),
+            outputs=(
+                OutputSpec("value", TypeExpr.concrete("INT")),
+                OutputSpec("pid", TypeExpr.concrete("INT")),
             ),
         )
 

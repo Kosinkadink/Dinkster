@@ -30,26 +30,19 @@ non-empty scope, single-user mode is the reserved scope "local"):
                                           and never __proto__, joint
                                           pin - see _ACTOR_ID_RE),
                                           baseRevision,
-                                          patch, numericCorrections?) -> ordered envelope
+                                          patch) -> ordered envelope
                                           with server revision +
                                           timestamp; "replayed": true
                                           on idempotent resubmission;
                                           409 stale-base {revision} on
                                           a lost race (client rebases);
-                                          409 op-content-mismatch if a
-                                          retained opId changes correction
-                                          provenance; 400 numeric-corrections-invalid
-                                          for malformed provenance or an
-                                          owner without a changed number;
                                           an actorId is bound to the
                                           authenticated principal that
                                           first binds it, and another
                                           principal receives 409
                                           actor-principal-mismatch;
                                           409 snapshot-required at the
-                                          retention cap; 422 with the
-                                          host's refusal when its write
-                                          check refuses the op; 406 on an
+                                          retention cap; 406 on an
                                           unsupported protocolVersion;
                                           429 rate-limited with
                                           retryAfterMs above 60 ops/sec,
@@ -115,10 +108,8 @@ from .sessions import (
     ActorLimitError,
     ActorPrincipalMismatchError,
     DocumentSession,
-    InvalidNumericCorrectionsError,
     InvalidSnapshotError,
     NoSessionOwnerError,
-    OpContentMismatchError,
     ResyncRequiredError,
     SessionOp,
     SessionRoleError,
@@ -126,8 +117,6 @@ from .sessions import (
     SnapshotRequiredError,
     StaleBaseError,
     UnknownSessionError,
-    WriteCheck,
-    WriteRefusedError,
     validate_patch,
 )
 from .store import SessionStore
@@ -164,17 +153,6 @@ _PRINCIPAL_FOR_KEY: web.AppKey[Callable[[web.Request], ScopePrincipal]] = web.Ap
 _RESOLVE_SCOPE_KEY: web.AppKey[Callable[[Any, str, object | None], str]] = web.AppKey(
     "dinkster_collab_resolve_scope"
 )
-_DOCUMENT_ADMISSION_KEY: web.AppKey[Callable[[web.Request, str, str, object], None]] = web.AppKey(
-    "dinkster_collab_document_admission"
-)
-
-
-def _admission_check(request: web.Request) -> Callable[[str, str, object], None] | None:
-    check = request.app.get(_DOCUMENT_ADMISSION_KEY)
-    if check is None:
-        return None
-    return lambda scope, kind, document: check(request, scope, kind, document)
-
 
 _ACTOR_ID_RE = re.compile(r"[A-Za-z0-9_-]+")  # used with fullmatch
 """actorId is ``[A-Za-z0-9_-]+`` and never ``__proto__``.
@@ -341,9 +319,8 @@ def _session_wire(session: DocumentSession, request: web.Request) -> dict[str, o
 def _op_wire(session_id: str, op: SessionOp) -> dict[str, object]:
     """The pinned envelope, exactly: protocolVersion, sessionId, opId,
     actorId, baseRevision, server-assigned revision, forward patch,
-    server timestamp and optional numeric correction provenance.
-    Inverse patches never appear - they are client-local."""
-    wire: dict[str, object] = {
+    server timestamp. Inverse patches never appear - they are client-local."""
+    return {
         "protocolVersion": PROTOCOL_VERSION,
         "sessionId": session_id,
         "opId": op.op_id,
@@ -353,9 +330,6 @@ def _op_wire(session_id: str, op: SessionOp) -> dict[str, object]:
         "patch": [dict(entry) for entry in op.patch],
         "timestamp": op.timestamp,
     }
-    if op.numeric_corrections:
-        wire["numericCorrections"] = list(op.numeric_corrections)
-    return wire
 
 
 def _get_session(
@@ -477,7 +451,6 @@ async def handle_create_session(request: web.Request) -> web.Response:
             document_kind=document_kind,
             snapshot=body["snapshot"],
             principal_id=_principal(request).principal_id,
-            admission_check=_admission_check(request),
             title=body.get("title"),
         )
     except ValueError as exc:
@@ -627,19 +600,11 @@ async def handle_append_op(request: web.Request) -> web.Response:
             patch=cast(list[dict[str, Any]], patch),
             principal_id=_principal(request).principal_id,
             actor_kind=kind,
-            admission_check=_admission_check(request),
-            numeric_corrections=body.get("numericCorrections", ()),
         )
     except ActorPrincipalMismatchError:
         return _error(409, {"error": "actor-principal-mismatch"})
-    except OpContentMismatchError:
-        return _error(409, {"error": "op-content-mismatch"})
-    except InvalidNumericCorrectionsError as exc:
-        return _error(400, {"error": "numeric-corrections-invalid", "message": str(exc)})
     except StaleBaseError as exc:
         return _error(409, {"error": "stale-base", "revision": exc.revision})
-    except WriteRefusedError as exc:
-        return _error(422, dict(exc.refusal))
     except InvalidSnapshotError as exc:
         return _error(400, {"error": "document-invalid", "message": str(exc)})
     except SnapshotRequiredError as exc:
@@ -713,7 +678,6 @@ async def handle_put_snapshot(request: web.Request) -> web.Response:
             revision=revision,
             document=body["document"],
             principal_id=_principal(request).principal_id,
-            admission_check=_admission_check(request),
         )
     except InvalidSnapshotError as exc:
         return _error(400, {"error": "document-invalid", "message": str(exc)})
@@ -941,7 +905,6 @@ def add_session_routes(
     *,
     principal_for: Callable[[web.Request], ScopePrincipal] | None = None,
     resolve_scope: Callable[[Any, str, object | None], str] | None = None,
-    document_admission: Callable[[web.Request, str, str, object], None] | None = None,
     op_rate: float = 60.0,
     op_burst: int = 240,
     presence_rate: float = 100.0,
@@ -954,8 +917,6 @@ def add_session_routes(
     app[SESSIONS_KEY] = service
     app[_PRINCIPAL_FOR_KEY] = principal_for or _local_principal_for
     app[_RESOLVE_SCOPE_KEY] = resolve_scope or _local_scope
-    if document_admission is not None:
-        app[_DOCUMENT_ADMISSION_KEY] = document_admission
     app[_SUBSCRIBERS_KEY] = {}
     app[_OPS_LIMITER_KEY] = _TokenBucketLimiter(op_rate, op_burst, monotonic_clock)
     app[_PRESENCE_LIMITER_KEY] = _TokenBucketLimiter(presence_rate, presence_burst, monotonic_clock)
@@ -981,21 +942,16 @@ def install_session_extension(
     snapshot_validator: Callable[[str, str, object], str | None],
     principal_for: Callable[[web.Request], ScopePrincipal],
     resolve_scope: Callable[[Any, str, object | None], str],
-    write_check: WriteCheck | None = None,
-    document_admission: Callable[[web.Request, str, str, object], None] | None = None,
 ) -> None:
     """Install collaboration state, routes, and persistence cleanup on a host app."""
     store = SessionStore(database) if database is not None else None
     try:
-        service = SessionService(
-            store=store, snapshot_validator=snapshot_validator, write_check=write_check
-        )
+        service = SessionService(store=store, snapshot_validator=snapshot_validator)
         add_session_routes(
             app,
             service,
             principal_for=principal_for,
             resolve_scope=resolve_scope,
-            document_admission=document_admission,
         )
     except BaseException:
         if store is not None:

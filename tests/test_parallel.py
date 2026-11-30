@@ -18,10 +18,10 @@ from dinkster_engine import (
 from dinkster_graph import Graph, GraphNode, Link
 from dinkster_protocol import LazyStatusInvocation, LazyStatusResult
 from dinkster_schema import (
-    Input,
+    InputSpec,
     Node,
     NodeSchema,
-    Output,
+    OutputSpec,
     TypeExpr,
     build_node_types,
     build_schemas,
@@ -40,12 +40,8 @@ class Join(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.join",
-            body=(
-                Input("a", STRING),
-                Input("b", STRING),
-                Input("separator", STRING),
-                Output("text", STRING),
-            ),
+            inputs=(InputSpec("a", STRING), InputSpec("b", STRING), InputSpec("separator", STRING)),
+            outputs=(OutputSpec("text", STRING),),
         )
 
     @classmethod
@@ -64,7 +60,8 @@ class Sleeper(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.sleeper",
-            body=(Input("tag", STRING), Output("out", STRING)),
+            inputs=(InputSpec("tag", STRING),),
+            outputs=(OutputSpec("out", STRING),),
             io_bound=True,  # a wait, not compute: overlaps freely by default
         )
 
@@ -89,7 +86,8 @@ class SlowFail(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.slow_fail",
-            body=(Input("tag", STRING), Output("out", STRING)),
+            inputs=(InputSpec("tag", STRING),),
+            outputs=(OutputSpec("out", STRING),),
         )
 
     @classmethod
@@ -107,7 +105,8 @@ class Effect(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.effect",
-            body=(Input("tag", STRING), Output("out", STRING)),
+            inputs=(InputSpec("tag", STRING),),
+            outputs=(OutputSpec("out", STRING),),
             idempotent=False,
         )
 
@@ -123,11 +122,11 @@ class LazySleeper(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.lazy-sleeper",
-            body=(
-                Input("tag", STRING),
-                Input("trigger", STRING, required=False, lazy=True),
-                Output("out", STRING),
+            inputs=(
+                InputSpec("tag", STRING),
+                InputSpec("trigger", STRING, required=False, lazy=True),
             ),
+            outputs=(OutputSpec("out", STRING),),
             io_bound=True,
         )
 

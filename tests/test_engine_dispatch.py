@@ -22,10 +22,10 @@ from dinkster_protocol import (
     derive_attention_route_token,
 )
 from dinkster_schema import (
-    Input,
+    InputSpec,
     Node,
     NodeSchema,
-    Output,
+    OutputSpec,
     TypeExpr,
     build_schemas,
 )
@@ -52,7 +52,8 @@ class Produce(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.produce",
-            body=(Input("tag", STRING), Output("out", STRING)),
+            inputs=(InputSpec("tag", STRING),),
+            outputs=(OutputSpec("out", STRING),),
         )
 
 
@@ -64,7 +65,8 @@ class Load(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.load",
-            body=(Input("tag", STRING), Output("out", HANDLE_LIST)),
+            inputs=(InputSpec("tag", STRING),),
+            outputs=(OutputSpec("out", HANDLE_LIST),),
         )
 
 

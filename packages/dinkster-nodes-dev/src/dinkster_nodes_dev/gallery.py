@@ -40,11 +40,11 @@ from dinkster_api.v1 import (
     AssetWidget,
     BooleanWidget,
     ComboWidget,
-    Input,
+    InputSpec,
     Node,
     NodeSchema,
     NumberWidget,
-    Output,
+    OutputSpec,
     SaveTargetWidget,
     StringWidget,
     TypeExpr,
@@ -136,40 +136,39 @@ class GalleryWidgets(Node):
                 "executes as an echo of its primitive inputs."
             ),
             search_terms=("gallery", "widget zoo", "kitchen sink"),
-            body=(
-                Input(
+            inputs=(
+                InputSpec(
                     "count",
                     INT,
                     default=50,
-                    label="item count",
+                    display_name="Item Count",
                     widget=NumberWidget(min=1, max=100, step=1),
-                    tooltip="bounded int + a per-input display name",
+                    doc="bounded int + a per-input display name",
                 ),
-                Input(
+                InputSpec(
                     "seed",
                     INT,
                     default=0,
-                    widget=NumberWidget(min=0),
-                    after_run="randomize",
-                    tooltip="seed-style int with an after-run controller",
+                    widget=NumberWidget(min=0, control_after_generate="randomize"),
+                    doc="seed-style int with a control-after-generate controller",
                 ),
-                Input(
+                InputSpec(
                     "strength",
                     FLOAT,
                     default=0.5,
                     widget=NumberWidget(min=0.0, max=1.0, step=0.05),
-                    tooltip="bounded float with a fractional step",
+                    doc="bounded float with a fractional step",
                 ),
-                Input("bare_number", INT, default=7, tooltip="plain int, no widget: unbounded"),
-                Input("line", STRING, default="a single-line string"),
-                Input(
+                InputSpec("bare_number", INT, default=7, doc="plain int, no widget: unbounded"),
+                InputSpec("line", STRING, default="a single-line string"),
+                InputSpec(
                     "prose",
                     STRING,
                     default="first line\nsecond line\nthird line",
                     widget=StringWidget(multiline=True),
-                    tooltip="multiline string editor",
+                    doc="multiline string editor",
                 ),
-                Input(
+                InputSpec(
                     "combo_static",
                     COMBO,
                     default="alpha",
@@ -182,7 +181,7 @@ class GalleryWidgets(Node):
                         )
                     ),
                 ),
-                Input(
+                InputSpec(
                     "combo_remote",
                     COMBO,
                     default=SAMPLERS[0],
@@ -191,9 +190,9 @@ class GalleryWidgets(Node):
                         remote_route=f"/api/choices/{SAMPLERS_CHOICE_ID}",
                         refresh_button=True,
                     ),
-                    tooltip="static snapshot + authoritative remote route",
+                    doc="static snapshot + authoritative remote route",
                 ),
-                Input(
+                InputSpec(
                     "combo_remote_empty",
                     COMBO,
                     default="",
@@ -201,18 +200,20 @@ class GalleryWidgets(Node):
                         remote_route=f"/api/choices/{EMPTY_CHOICE_ID}",
                         refresh_button=True,
                     ),
-                    tooltip="no static options; the route answers [] - legal transient",
+                    doc="no static options; the route answers [] - legal transient",
                 ),
-                Input("flag", BOOLEAN, default=False, tooltip="bare toggle, no widget"),
-                Input(
+                InputSpec("flag", BOOLEAN, default=False, doc="bare toggle, no widget"),
+                InputSpec(
                     "flag_labeled",
                     BOOLEAN,
                     default=True,
                     widget=BooleanWidget(label_on="enable", label_off="disable"),
                 ),
-                Output("count", INT),
-                Output("text", STRING),
-                Output("flag", BOOLEAN),
+            ),
+            outputs=(
+                OutputSpec("count", INT),
+                OutputSpec("text", STRING),
+                OutputSpec("flag", BOOLEAN),
             ),
         )
 
@@ -248,21 +249,21 @@ class GalleryAssets(Node):
             node_type="dev.gallery.assets",
             display_name="Gallery: Assets",
             category="dev/gallery",
-            body=(
-                Input(
+            inputs=(
+                InputSpec(
                     "picture",
                     ASSET,
                     required=False,
                     widget=AssetWidget(accept=("image/png", "image/jpeg"), kind="media/image"),
                 ),
-                Input(
+                InputSpec(
                     "destination",
                     SAVE_TARGET,
                     required=False,
                     widget=SaveTargetWidget(suffix=".png"),
                 ),
-                Output("summary", STRING),
             ),
+            outputs=(OutputSpec("summary", STRING),),
         )
 
     @classmethod
@@ -281,17 +282,17 @@ class GallerySource(Node):
             node_type="dev.gallery.source",
             display_name="Gallery: Source",
             category="dev/gallery",
-            body=(
-                Input("size", INT, default=4),
-                Output("image", IMAGE),
-                Output("mask", MASK),
-                Output("maybe_image", IMAGE, optional=True, tooltip="always ABSENT here"),
-                Output("image_list", TypeExpr.list_of(IMAGE)),
-                Output("mask_list", TypeExpr.list_of(MASK)),
-                Output(
+            inputs=(InputSpec("size", INT, default=4),),
+            outputs=(
+                OutputSpec("image", IMAGE),
+                OutputSpec("mask", MASK),
+                OutputSpec("maybe_image", IMAGE, optional=True, doc="always ABSENT here"),
+                OutputSpec("image_list", TypeExpr.list_of(IMAGE)),
+                OutputSpec("mask_list", TypeExpr.list_of(MASK)),
+                OutputSpec(
                     "image_grid",
                     TypeExpr.list_of(TypeExpr.list_of(IMAGE)),
-                    tooltip="nested list<list<dev.image>>",
+                    doc="nested list<list<dev.image>>",
                 ),
             ),
         )
@@ -321,15 +322,15 @@ class GallerySockets(Node):
             node_type="dev.gallery.sockets",
             display_name="Gallery: Sockets",
             category="dev/gallery",
-            body=(
-                Input("req_image", IMAGE),
-                Input("opt_image", IMAGE, required=False),
-                Input("union2", TypeExpr.union(DEV_IMAGE, GALLERY_MASK)),
-                Input(
+            inputs=(
+                InputSpec("req_image", IMAGE),
+                InputSpec("opt_image", IMAGE, required=False),
+                InputSpec("union2", TypeExpr.union(DEV_IMAGE, GALLERY_MASK)),
+                InputSpec(
                     "union3",
                     TypeExpr.union(DEV_IMAGE, GALLERY_MASK, GALLERY_LATENT),
                 ),
-                Input(
+                InputSpec(
                     "union4",
                     TypeExpr.union(
                         DEV_IMAGE,
@@ -338,17 +339,17 @@ class GallerySockets(Node):
                         GALLERY_AUDIO,
                         CORE_STRING,
                     ),
-                    tooltip="5 members - past the frontend's 3-slice pie truncation",
+                    doc="5 members - past the frontend's 3-slice pie truncation",
                 ),
-                Input(
+                InputSpec(
                     "opt_union3",
                     TypeExpr.union(DEV_IMAGE, GALLERY_MASK, GALLERY_LATENT),
                     required=False,
                 ),
-                Input("any_in", TypeExpr.wildcard()),
-                Input("opt_any", TypeExpr.wildcard(), required=False),
-                Output("image", IMAGE),
+                InputSpec("any_in", TypeExpr.wildcard()),
+                InputSpec("opt_any", TypeExpr.wildcard(), required=False),
             ),
+            outputs=(OutputSpec("image", IMAGE),),
         )
 
     @classmethod
@@ -379,21 +380,21 @@ class GalleryLists(Node):
             node_type="dev.gallery.lists",
             display_name="Gallery: Lists",
             category="dev/gallery",
-            body=(
-                Input("list_req", TypeExpr.list_of(IMAGE)),
-                Input("list_opt", TypeExpr.list_of(IMAGE), required=False),
-                Input(
+            inputs=(
+                InputSpec("list_req", TypeExpr.list_of(IMAGE)),
+                InputSpec("list_opt", TypeExpr.list_of(IMAGE), required=False),
+                InputSpec(
                     "list_of_union",
                     TypeExpr.list_of(TypeExpr.union(DEV_IMAGE, GALLERY_MASK)),
-                    tooltip="list<dev.image|dev.gallery.mask> - union-of-lists is not expressible",
+                    doc="list<dev.image|dev.gallery.mask> - union-of-lists is not expressible",
                 ),
-                Input(
+                InputSpec(
                     "list_nested",
                     TypeExpr.list_of(TypeExpr.list_of(IMAGE)),
                     required=False,
                 ),
-                Output("list_out", TypeExpr.list_of(IMAGE)),
             ),
+            outputs=(OutputSpec("list_out", TypeExpr.list_of(IMAGE)),),
         )
 
     @classmethod
@@ -419,10 +420,8 @@ class GalleryMatch(Node):
             node_type="dev.gallery.match",
             display_name="Gallery: Match",
             category="dev/gallery",
-            body=(
-                Input("var_in", TypeExpr.variable("T")),
-                Output("var_out", TypeExpr.variable("T")),
-            ),
+            inputs=(InputSpec("var_in", TypeExpr.variable("T")),),
+            outputs=(OutputSpec("var_out", TypeExpr.variable("T")),),
         )
 
     @classmethod
@@ -447,11 +446,11 @@ class GalleryExoticOut(Node):
                 "execution (no concrete runtime type) - running this node "
                 "is a contract error by design."
             ),
-            body=(
-                Input("trigger", STRING, default=""),
-                Output("union_out", TypeExpr.union(DEV_IMAGE, GALLERY_MASK)),
-                Output("any_out", TypeExpr.wildcard()),
-                Output("maybe_any", TypeExpr.wildcard(), optional=True),
+            inputs=(InputSpec("trigger", STRING, default=""),),
+            outputs=(
+                OutputSpec("union_out", TypeExpr.union(DEV_IMAGE, GALLERY_MASK)),
+                OutputSpec("any_out", TypeExpr.wildcard()),
+                OutputSpec("maybe_any", TypeExpr.wildcard(), optional=True),
             ),
         )
 

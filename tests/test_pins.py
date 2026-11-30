@@ -19,10 +19,10 @@ from dinkster_graph import Graph, GraphNode, Link
 from dinkster_memory import PressureSignal
 from dinkster_memory.resident import ResidentPool
 from dinkster_schema import (
-    Input,
+    InputSpec,
     Node,
     NodeSchema,
-    Output,
+    OutputSpec,
     TypeExpr,
     build_node_types,
     build_schemas,
@@ -78,7 +78,8 @@ class PinLoad(Node):
             node_type="pins.load",
             display_name="Load",
             category="test",
-            body=(Input("name", STRING, default="m"), Output("model", MODEL)),
+            inputs=(InputSpec("name", STRING, default="m"),),
+            outputs=(OutputSpec("model", MODEL),),
         )
 
     @classmethod
@@ -93,7 +94,8 @@ class PinUse(Node):
             node_type="pins.use",
             display_name="Use",
             category="test",
-            body=(Input("model", MODEL), Output("name", STRING)),
+            inputs=(InputSpec("model", MODEL),),
+            outputs=(OutputSpec("name", STRING),),
         )
 
     @classmethod
@@ -108,7 +110,8 @@ class PinView(Node):
             node_type="pins.view",
             display_name="View",
             category="test",
-            body=(Input("primary", MODEL), Input("additional", MODEL), Output("model", MODEL)),
+            inputs=(InputSpec("primary", MODEL), InputSpec("additional", MODEL)),
+            outputs=(OutputSpec("model", MODEL),),
         )
 
     @classmethod

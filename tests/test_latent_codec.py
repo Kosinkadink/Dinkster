@@ -12,10 +12,10 @@ from dinkster_api.v1 import (
     LATENT_TYPE,
     LAYERS_TYPE,
     VOXEL_TYPE,
-    Input,
+    InputSpec,
     Node,
     NodeSchema,
-    Output,
+    OutputSpec,
     TypeExpr,
     materialize_latent,
 )
@@ -38,7 +38,7 @@ class EmptyLatentSource(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="empty-latent-fixture.source",
-            body=(Output("latent", TypeExpr.concrete(LATENT_TYPE)),),
+            outputs=(OutputSpec("latent", TypeExpr.concrete(LATENT_TYPE)),),
         )
 
     @classmethod
@@ -51,10 +51,8 @@ class EmptyLatentInspect(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="empty-latent-fixture.inspect",
-            body=(
-                Input("latent", TypeExpr.concrete(LATENT_TYPE)),
-                Output("summary", TypeExpr.concrete(CORE_STRING)),
-            ),
+            inputs=(InputSpec("latent", TypeExpr.concrete(LATENT_TYPE)),),
+            outputs=(OutputSpec("summary", TypeExpr.concrete(CORE_STRING)),),
         )
 
     @classmethod
@@ -191,8 +189,8 @@ class VoxelSource(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="voxel-fixture.source",
-            body=(
-                *tuple(Output(name, TypeExpr.concrete(VOXEL_TYPE)) for name in ("dense", "sparse")),
+            outputs=tuple(
+                OutputSpec(name, TypeExpr.concrete(VOXEL_TYPE)) for name in ("dense", "sparse")
             ),
         )
 
@@ -218,10 +216,10 @@ class VoxelInspect(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="voxel-fixture.inspect",
-            body=(
-                *tuple(Input(name, TypeExpr.concrete(VOXEL_TYPE)) for name in ("dense", "sparse")),
-                Output("summary", TypeExpr.concrete(CORE_STRING)),
+            inputs=tuple(
+                InputSpec(name, TypeExpr.concrete(VOXEL_TYPE)) for name in ("dense", "sparse")
             ),
+            outputs=(OutputSpec("summary", TypeExpr.concrete(CORE_STRING)),),
         )
 
     @classmethod
@@ -446,7 +444,7 @@ class LayerDocumentSource(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="layer-fixture.source",
-            body=(Output("layers", TypeExpr.concrete(LAYERS_TYPE)),),
+            outputs=(OutputSpec("layers", TypeExpr.concrete(LAYERS_TYPE)),),
         )
 
     @classmethod
@@ -467,10 +465,8 @@ class LayerDocumentInspect(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="layer-fixture.inspect",
-            body=(
-                Input("layers", TypeExpr.concrete(LAYERS_TYPE)),
-                Output("summary", TypeExpr.concrete(CORE_STRING)),
-            ),
+            inputs=(InputSpec("layers", TypeExpr.concrete(LAYERS_TYPE)),),
+            outputs=(OutputSpec("summary", TypeExpr.concrete(CORE_STRING)),),
         )
 
     @classmethod

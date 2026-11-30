@@ -21,9 +21,9 @@ from dinkster_protocol import (
     OnInvocationEvent,
 )
 from dinkster_schema import (
-    Input,
+    InputSpec,
     NodeSchema,
-    Output,
+    OutputSpec,
     TypeExpr,
 )
 from dinkster_values import (
@@ -51,11 +51,12 @@ STRING = TypeExpr.concrete("STRING")
 
 SCHEMA = NodeSchema(
     node_type="test.produce",
-    body=(Input("tag", STRING), Output("out", STRING)),
+    inputs=(InputSpec("tag", STRING),),
+    outputs=(OutputSpec("out", STRING),),
 )
 LAZY_SCHEMA = replace(
     SCHEMA,
-    body=(Input("tag", STRING, lazy=True), *SCHEMA.outputs),
+    inputs=(InputSpec("tag", STRING, lazy=True),),
 )
 
 _REGISTRY = TypeRegistry()

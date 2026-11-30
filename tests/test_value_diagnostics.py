@@ -26,7 +26,8 @@ class DiagnosticString(api.Node):
     def define_schema(cls):
         return api.NodeSchema(
             node_type="diagnostic.string",
-            body=(api.Input("value", STRING), api.Output("value", STRING)),
+            inputs=(api.InputSpec("value", STRING),),
+            outputs=(api.OutputSpec("value", STRING),),
         )
 
     @classmethod
@@ -196,12 +197,8 @@ class PreservingFallback(api.Node):
     def define_schema(cls):
         return api.NodeSchema(
             node_type="diagnostic.fallback",
-            body=(
-                api.Input("image", IMAGE),
-                api.Input("mask", MASK),
-                api.Output("video", IMAGE),
-                api.Output("receipt", STRING),
-            ),
+            inputs=(api.InputSpec("image", IMAGE), api.InputSpec("mask", MASK)),
+            outputs=(api.OutputSpec("video", IMAGE), api.OutputSpec("receipt", STRING)),
         )
 
     @classmethod
@@ -219,11 +216,11 @@ class DroppingFallback(PreservingFallback):
     def define_schema(cls):
         return api.NodeSchema(
             node_type="diagnostic.drop",
-            body=(
-                api.Input("image", IMAGE),
-                api.Input("mask", MASK, mask_polarity="coverage"),
-                api.Output("image", IMAGE),
+            inputs=(
+                api.InputSpec("image", IMAGE),
+                api.InputSpec("mask", MASK, mask_polarity="coverage"),
             ),
+            outputs=(api.OutputSpec("image", IMAGE),),
         )
 
     @classmethod

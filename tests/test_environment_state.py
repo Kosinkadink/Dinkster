@@ -638,36 +638,14 @@ def test_doctor_detects_edits_missing_and_added_files_without_reporting_pack_fil
     )
 
 
-def test_generation_preserves_portable_paths_and_refuses_unsafe_file_hashes(tmp_path: Path):
+@pytest.mark.parametrize("name", ["../escape", "/absolute", "a/../b", "C:/escape", "a\\b"])
+def test_generation_refuses_file_hashes_outside_its_tree(tmp_path: Path, name: str):
     path = _generation(tmp_path, 1)
     metadata = json.loads(path.read_text())
-    original = dict(metadata["files"])
-    portable = [
-        "plain.txt",
-        "python/lib/site-packages/a_b/submodule.py",
-        " leading/space name.py",
-        "unicode/\u00e9.py",
-        "names/.../file.",
-        "controls/boundary\x20.py",
-        "controls/delete\x7f.py",
-        "unicode/next-line\u0085.py",
-    ]
-    expected = {**original, **dict.fromkeys(portable, "sha256:" + "c" * 64)}
-    metadata["files"] = expected
+    metadata["files"][name] = "sha256:" + "c" * 64
     path.write_text(json.dumps(metadata))
-    assert dict(Generation.read(path).files) == expected
-    unsafe = ["", "../escape", "/absolute", "a/../b", "C:/escape", "a\\b", "a//b", "a/./b", "a/"]
-    unsafe.extend(
-        template.format(chr(control))
-        for control in range(32)
-        for template in ("{}start.py", "middle{}name.py", "end.py{}")
-    )
-    for name in unsafe:
-        metadata["files"] = {**original, name: "sha256:" + "c" * 64}
-        path.write_text(json.dumps(metadata))
-        with pytest.raises(EnvironmentError) as caught:
-            Generation.read(path)
-        assert str(caught.value) == "expected a portable relative file path"
+    with pytest.raises(EnvironmentError, match="relative file path"):
+        Generation.read(path)
 
 
 @pytest.mark.parametrize(

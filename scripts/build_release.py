@@ -136,9 +136,7 @@ def development_version(root: Path, project: str | None = None) -> str:
 
 
 @contextmanager
-def versioned_sources(
-    root: Path, version: str, *, supervisor_version: str | None = None
-) -> Iterator[Path]:
+def versioned_sources(root: Path, version: str) -> Iterator[Path]:
     """Build exact workspace dependencies without changing the checkout or lock."""
     from packaging.version import Version
 
@@ -156,9 +154,7 @@ def versioned_sources(
             for name, path in projects.items()
         }
         if Version(version).is_devrelease:
-            versions["dinkster-supervisor"] = supervisor_version or development_version(
-                root, "dinkster-supervisor"
-            )
+            versions["dinkster-supervisor"] = development_version(root, "dinkster-supervisor")
         for name, path in projects.items():
             text = path.read_text(encoding="utf-8")
             text += (
@@ -527,19 +523,11 @@ def read_base_manifest(path: Path) -> dict:
 
 
 def build_supervisor_wheel(
-    root: Path,
-    output: Path,
-    tag: str | None = None,
-    uv: str = "uv",
-    *,
-    preview_tag: str | None = None,
+    root: Path, output: Path, tag: str | None = None, uv: str = "uv"
 ) -> Path:
     """Use identical supervisor bytes in engine and independent tools publications."""
-    if tag and preview_tag:
-        raise ValueError("stable and preview tags are mutually exclusive")
-    supervisor_version = tools_preview_version(root, preview_tag) if preview_tag else None
     version = release_version(root, tag) if tag else development_version(root)
-    with versioned_sources(root, version, supervisor_version=supervisor_version) as staged:
+    with versioned_sources(root, version) as staged:
         subprocess.run(
             [uv, "build", "--package", "dinkster-supervisor", "--wheel", "--out-dir", str(output)],
             cwd=staged,
@@ -558,16 +546,6 @@ def build_supervisor_wheel(
         encoding="ascii",
     )
     return wheel
-
-
-def tools_preview_version(root: Path, tag: str) -> str:
-    """Keep feature tools distinct from main even when commit counts coincide."""
-    version = (
-        development_version(root, "dinkster-supervisor") + "+node.declaration." + git_head(root)
-    )
-    if tag != f"tools-node-declaration-preview-{version}":
-        raise ValueError(f"preview tag must be tools-node-declaration-preview-{version}")
-    return version
 
 
 def build(
@@ -633,10 +611,6 @@ def build(
         "commit": git_head(root),
         "version": version,
         "workerProtocol": int(protocol[1]),
-        "baseWorkerProtocols": tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
-        .get("tool", {})
-        .get("dinkster", {})
-        .get("base-worker-protocols", [int(protocol[1])]),
         "libraryApi": tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
         .get("tool", {})
         .get("dinkster", {})
@@ -818,7 +792,6 @@ if __name__ == "__main__":
     parser.add_argument("--check", action="store_true", help="Check finalized contents and size")
     parser.add_argument("--bind-pypi", action="store_true", help="Verify and bind published wheels")
     parser.add_argument("--supervisor-only", action="store_true")
-    parser.add_argument("--tools-preview-tag")
     parser.add_argument("--max-bytes", type=int, default=100_000_000)
     parser.add_argument(
         "--extend", action="store_true", help="Verify and extend an existing release"
@@ -832,11 +805,7 @@ if __name__ == "__main__":
         check_release(args.output.resolve(), args.max_bytes)
     elif args.supervisor_only:
         build_supervisor_wheel(
-            Path(__file__).resolve().parents[1],
-            args.output.resolve(),
-            args.tag,
-            args.uv,
-            preview_tag=args.tools_preview_tag,
+            Path(__file__).resolve().parents[1], args.output.resolve(), args.tag, args.uv
         )
     elif args.bind_pypi:
         bind_pypi_wheels(args.output.resolve())

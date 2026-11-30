@@ -1,6 +1,6 @@
 import os
 
-from dinkster_api.v1 import Node, NodeSchema, Output, TypeExpr
+from dinkster_api.v1 import Node, NodeSchema, OutputSpec, TypeExpr
 
 
 class Plain(Node):
@@ -8,9 +8,10 @@ class Plain(Node):
     def define_schema(cls):
         return NodeSchema(
             node_type="multipart-model.plain",
-            body=(
-                Output("value", TypeExpr.concrete("INT")),
-                Output("pid", TypeExpr.concrete("INT")),
+            inputs=(),
+            outputs=(
+                OutputSpec("value", TypeExpr.concrete("INT")),
+                OutputSpec("pid", TypeExpr.concrete("INT")),
             ),
         )
 

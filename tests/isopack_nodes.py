@@ -21,10 +21,10 @@ from dinkster_protocol import (
     WorkGroupReleased,
 )
 from dinkster_schema import (
-    Input,
+    InputSpec,
     Node,
     NodeSchema,
-    Output,
+    OutputSpec,
     TypeExpr,
     pack_logger,
     report_event,
@@ -101,11 +101,11 @@ class Sleepy(Node):
             node_type="iso.sleepy",
             display_name="Sleepy",
             category="test",
-            body=(
-                Input("value", STRING),
-                Input("seconds", FLOAT, default=0.05),
-                Output("value", STRING),
+            inputs=(
+                InputSpec("value", STRING),
+                InputSpec("seconds", FLOAT, default=0.05),
             ),
+            outputs=(OutputSpec("value", STRING),),
             io_bound=True,
         )
 
@@ -128,11 +128,11 @@ class Chatty(Node):
             node_type="iso.chatty",
             display_name="Chatty",
             category="test",
-            body=(
-                Input("value", STRING),
-                Input("seconds", FLOAT, default=0.0),
-                Output("value", STRING),
+            inputs=(
+                InputSpec("value", STRING),
+                InputSpec("seconds", FLOAT, default=0.0),
             ),
+            outputs=(OutputSpec("value", STRING),),
             io_bound=True,
         )
 
@@ -158,7 +158,8 @@ class Talky(Node):
             node_type="iso.talky",
             display_name="Talky",
             category="test",
-            body=(Input("value", STRING), Output("value", STRING)),
+            inputs=(InputSpec("value", STRING),),
+            outputs=(OutputSpec("value", STRING),),
         )
 
     @classmethod
@@ -177,7 +178,8 @@ class Boom(Node):
             node_type="iso.boom",
             display_name="Boom",
             category="test",
-            body=(Input("tag", STRING), Output("value", STRING)),
+            inputs=(InputSpec("tag", STRING),),
+            outputs=(OutputSpec("value", STRING),),
         )
 
     @classmethod
@@ -195,11 +197,11 @@ class LazyProbe(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="iso.lazy_probe",
-            body=(
-                Input("mode", STRING),
-                Input("value", STRING, lazy=True),
-                Output("value", STRING),
+            inputs=(
+                InputSpec("mode", STRING),
+                InputSpec("value", STRING, lazy=True),
             ),
+            outputs=(OutputSpec("value", STRING),),
         )
 
     @classmethod
@@ -267,7 +269,8 @@ class Exiter(Node):
             node_type="iso.exit",
             display_name="Exiter",
             category="test",
-            body=(Input("code", INT, default=3), Output("value", STRING)),
+            inputs=(InputSpec("code", INT, default=3),),
+            outputs=(OutputSpec("value", STRING),),
         )
 
     @classmethod
@@ -284,8 +287,8 @@ class BlobOut(Node):
             node_type="iso.blob_out",
             display_name="Blob Out",
             category="test",
-            body=(
-                Input(
+            inputs=(
+                InputSpec(
                     "size",
                     INT,
                     default=8,
@@ -294,8 +297,8 @@ class BlobOut(Node):
                         {"min": 1, "max": 12, "unit": "bytes"},
                     ),
                 ),
-                Output("blob", BLOB),
             ),
+            outputs=(OutputSpec("blob", BLOB),),
         )
 
     @classmethod
@@ -312,7 +315,8 @@ class BlobLen(Node):
             node_type="iso.blob_len",
             display_name="Blob Len",
             category="test",
-            body=(Input("blob", BLOB), Output("length", INT)),
+            inputs=(InputSpec("blob", BLOB),),
+            outputs=(OutputSpec("length", INT),),
         )
 
     @classmethod
@@ -333,12 +337,12 @@ class Hog(Node):
             node_type="iso.hog",
             display_name="Hog",
             category="test",
-            body=(
-                Input("nbytes", INT),
-                Input("seconds", FLOAT, default=0.0),
-                Input("residency", STRING, default="ram"),
-                Output("nbytes", INT),
+            inputs=(
+                InputSpec("nbytes", INT),
+                InputSpec("seconds", FLOAT, default=0.0),
+                InputSpec("residency", STRING, default="ram"),
             ),
+            outputs=(OutputSpec("nbytes", INT),),
             io_bound=True,
         )
 
@@ -358,7 +362,8 @@ class GpuBlobOut(Node):
             node_type="iso.gpu_blob_out",
             display_name="GPU Blob Out",
             category="test",
-            body=(Output("blob", GPU_BLOB),),
+            inputs=(),
+            outputs=(OutputSpec("blob", GPU_BLOB),),
         )
 
     @classmethod
@@ -371,7 +376,8 @@ class GpuBlobIdentity(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="iso.gpu_blob_identity",
-            body=(Input("blob", GPU_BLOB), Output("value", STRING)),
+            inputs=(InputSpec("blob", GPU_BLOB),),
+            outputs=(OutputSpec("value", STRING),),
         )
 
     @classmethod
@@ -387,7 +393,7 @@ class ExecutionContextProbe(Node):
             node_type="iso.execution_context",
             display_name="Execution Context",
             category="test",
-            body=(Output("snapshot", STRING),),
+            outputs=(OutputSpec("snapshot", STRING),),
             output_node=True,
         )
 
@@ -418,7 +424,7 @@ class IdentityEcho(Node):
             node_type="iso.identity_echo",
             display_name="Identity Echo",
             category="test",
-            body=(Output("identity", STRING),),
+            outputs=(OutputSpec("identity", STRING),),
         )
 
     @classmethod

@@ -24,7 +24,6 @@ from dinkster_values import (
     COST_META_KEY,
     RESOURCES_META_KEY,
     ListPayload,
-    RecordPayload,
     TuplePayload,
     Value,
     ValueMeta,
@@ -121,7 +120,7 @@ class DeviceMap:
             if all(m is c for m, c in zip(mapped, children, strict=True)):
                 return value
             payload = value.payload
-            assert isinstance(payload, ListPayload | TuplePayload | RecordPayload)
+            assert isinstance(payload, ListPayload | TuplePayload)
             return Value(
                 type_id=value.type_id,
                 fingerprint=value.fingerprint,

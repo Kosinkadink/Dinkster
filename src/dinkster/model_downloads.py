@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 from dataclasses import replace
+from http.client import HTTPException
 from pathlib import Path
 
 from dinkster_assets import (
@@ -16,9 +17,10 @@ from dinkster_assets import (
     RemoteSource,
     SaveTarget,
 )
+from dinkster_assets.acquire import AcquisitionResult
 from dinkster_assets.civitai import CivitaiFile
 from dinkster_assets.fetch import FetchAborted
-from dinkster_assets.huggingface import HuggingFaceFile
+from dinkster_assets.huggingface import HuggingFaceFile, select_huggingface_file
 from dinkster_assets.model import model_is_hidden, model_ref_is_hidden
 from dinkster_assets.mounts import ModelFileSelection
 from dinkster_assets.provenance import ProvenanceRecord, ProvenanceStore
@@ -30,7 +32,7 @@ from dinkster_values.asset_folders import (
     use_asset_folders,
 )
 
-from .model_settings import ModelSettings, filesystem_space
+from .model_settings import ModelSettings
 from .mounts_api import MountService
 from .provider_credentials import ProviderCredentials
 
@@ -57,27 +59,16 @@ def shared_model_mounts(library: LibraryClient | None = None) -> tuple[MountDef,
     return ModelSettings.load(library).prepare()
 
 
-class ModelDownloadSpaceError(AssetError):
-    def __init__(self, folder: Path, required: int, free: int) -> None:
-        super().__init__(
-            f"Not enough room in {folder}: download needs {required:,} bytes, {free:,} bytes free."
-        )
-
-
 class ModelDownloads:
     def __init__(self, mounts: MountService, provenance: ProvenanceStore) -> None:
         self.mounts = mounts
         self.provenance = provenance
         self.credentials = ProviderCredentials()
 
-    def disabled_locations(
-        self, digest: str, project: str, *, kind: str | None = None
-    ) -> tuple[str, ...]:
+    def disabled_locations(self, digest: str, project: str) -> tuple[str, ...]:
         enabled = self.mounts.project_context(project).mounts
         matches: set[str] = set()
         for mount in self.mounts.table.ready_snapshot():
-            if kind is not None and mount.asset_kind != kind:
-                continue
             for ref in mount.refs:
                 if ref.digest != digest:
                     continue
@@ -135,27 +126,12 @@ class ModelDownloads:
         with use_asset_folders(context):
             return model_is_hidden(digest=digest)
 
-    def target(self, kind: str, project: str, *, location: str | None = None) -> MountDef | None:
+    def target(self, kind: str, project: str) -> MountDef | None:
         table = self.mounts.table
-        enabled = self.mounts.project_context(project).mounts
-        selected: set[str] | None = None
-        if location is not None:
-            settings = self.mounts.model_settings()
-            selected = (
-                {
-                    mount.id
-                    for row in settings.locations
-                    if row.id == location
-                    for mount in row.mounts(0)
-                }
-                if settings is not None
-                else set()
-            )
         candidates = [
             mount
-            for mount_id in enabled
-            if (selected is None or mount_id in selected)
-            and table.kind(mount_id) == kind
+            for mount_id in self.mounts.project_context(project).mounts
+            if table.kind(mount_id) == kind
             and (mount := table.get(mount_id)) is not None
             and mount.mode == "readwrite"
         ]
@@ -164,6 +140,10 @@ class ModelDownloads:
             key=lambda mount: (table.source(mount.id) != "shared-models", mount.priority),
             default=None,
         )
+
+    def destination(self, need: AssetNeed, project: str) -> str | None:
+        target = self.target(need.kind, project)
+        return str(target.path) if target is not None else None
 
     def download_selected(
         self,
@@ -209,10 +189,8 @@ class ModelDownloads:
             require_credentials()
             context = self.mounts.project_context(project)
             with use_asset_folders(context):
-                if (
-                    self.hidden_digest(digest, project)
-                    if digest is not None
-                    else self.hidden_name(Path(selected.file).name, target.kind)
+                if self.hidden_name(Path(selected.file).name, target.kind) or (
+                    digest is not None and self.hidden_digest(digest, project)
                 ):
                     raise AssetError("Model hidden for this project; unhide it in model settings")
             if (
@@ -224,11 +202,6 @@ class ModelDownloads:
 
         def publish(ref: AssetRef) -> None:
             require_target()
-            relative = ref.virtual_path.split("/", 2)[2]
-            path = (search_root if ref.virtual_path.startswith("model-files/") else root) / relative
-            with use_asset_folders(self.mounts.project_context(project)):
-                if model_is_hidden(path, ref.digest):
-                    raise AssetError("Model hidden for this project; unhide it in model settings")
             try:
                 before_publish(ref, selected.url)
                 self.provenance.add(
@@ -261,9 +234,7 @@ class ModelDownloads:
         if settings is not None:
             for location in settings.locations:
                 if any(mount.id == target.id for mount in location.mounts(0)):
-                    location_root = location.path.resolve()
-                    if search_root.is_relative_to(location_root):
-                        search_root = location_root
+                    search_root = location.path.resolve()
                     break
 
         def admit_file(selection: ModelFileSelection) -> None:
@@ -275,32 +246,54 @@ class ModelDownloads:
             require_target()
 
         destination = SaveTarget(target.id, Path(selected.file).name)
-        with use_asset_folders(self.mounts.project_context(project)):
-            ref = writer.reuse_model(
-                destination,
-                sha256=selected.sha256,
-                size=selected.size,
-                digest=digest,
-                before_publish=publish,
-                progress=checked_progress,
-                search_root=search_root,
-                kind=target.kind,
-                admit_file=admit_file,
-            )
+        ref = writer.reuse_model(
+            destination,
+            sha256=selected.sha256,
+            size=selected.size,
+            digest=digest,
+            before_publish=publish,
+            progress=checked_progress,
+            search_root=search_root,
+            kind=target.kind,
+            admit_file=admit_file,
+        )
         if ref is not None:
             return ref
         require_target()
-        space = filesystem_space(target.path)
-        free = space.get("freeBytes")
-        if space["status"] == "available" and isinstance(free, int) and selected.size > free:
-            raise ModelDownloadSpaceError(target.path, selected.size, free)
-        with use_asset_folders(self.mounts.project_context(project)):
-            ref = selected.download(
-                writer,
-                destination,
-                digest=digest,
-                before_publish=publish,
-                progress=checked_progress,
-                token=token,
-            )
+        ref = selected.download(
+            writer,
+            destination,
+            digest=digest,
+            before_publish=publish,
+            progress=checked_progress,
+            token=token,
+        )
         return ref
+
+    def acquire(
+        self,
+        need: AssetNeed,
+        project: str,
+        before_publish: Callable[[AssetRef, str], None],
+    ) -> AcquisitionResult:
+        table = self.mounts.table
+        target = self.target(need.kind, project)
+        if target is None:
+            return AcquisitionResult(need, "failed", detail="Select a writable model folder first")
+        for source in need.sources:
+            if not isinstance(source, RemoteSource):
+                continue
+            try:
+                selection = select_huggingface_file(source.url, token=self.credentials.token())
+                ref = self.download_selected(
+                    selection, target, project, before_publish, digest=need.digest
+                )
+            except (AssetError, OSError, HTTPException):
+                continue
+            table.refresh_publication(target.id)
+            return AcquisitionResult(need, "acquired", path=table.resolve(ref.digest))
+        return AcquisitionResult(
+            need,
+            "failed",
+            detail="No public Hugging Face source verified; existing model files were preserved",
+        )

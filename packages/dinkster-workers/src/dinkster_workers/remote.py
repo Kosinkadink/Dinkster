@@ -61,10 +61,8 @@ from dinkster_protocol import (
     ReplicaId,
     WorkGroupDefinition,
 )
-from dinkster_protocol.pack_functions import PackFunctionAnswer, PackFunctionRequest
 from dinkster_protocol.pack_surfaces import PackRoute
 from dinkster_schema import NodeSchema
-from dinkster_schema.body import LookupMark
 from dinkster_values import (
     ASSET_BASE_TYPE,
     Rendition,
@@ -188,10 +186,6 @@ class RemoteWorker:
         return self._session.alive
 
     @property
-    def secret_execution_available(self) -> bool | None:
-        return self._session.secret_execution_available
-
-    @property
     def schemas(self) -> Mapping[str, NodeSchema]:
         """The remote pack's node schemas, announced by the service's hello.
         Feed these to the Engine - this machine never imports the pack."""
@@ -247,18 +241,6 @@ class RemoteWorker:
     ) -> dict[str, object]:
         return await self._session.call_pack_route(route, data)
 
-    async def call_pack_function(
-        self, request: PackFunctionRequest, on_progress: Callable[[float, str], None]
-    ) -> PackFunctionAnswer:
-        return await self._session.call_pack_function(request, on_progress)
-
-    async def call_lookup(self, function: str, args: Sequence[object]) -> object:
-        return await self._session.call_lookup(function, args)
-
-    @property
-    def lookup_marks(self) -> Mapping[str, LookupMark]:
-        return self._session.lookup_marks
-
     @property
     def compat_skips(self) -> Mapping[str, CompatGateDiagnostic]:
         """Classified compat translation skips announced by the service."""
@@ -268,10 +250,6 @@ class RemoteWorker:
     def body_arms(self) -> Mapping[str, tuple[str, ...]] | None:
         """The service's registered same-session body capabilities."""
         return self._session.body_arms
-
-    @property
-    def record_namespaces(self) -> tuple[str, ...] | None:
-        return self._session.record_namespaces
 
     @property
     def vision_providers(self) -> tuple[VisionProvider, ...] | None:

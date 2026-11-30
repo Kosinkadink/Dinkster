@@ -12,10 +12,10 @@ import pytest
 from dinkster_api.v1 import audio_input, image_input
 from dinkster_protocol import Invocation
 from dinkster_schema import (
-    Input,
+    InputSpec,
     Node,
     NodeSchema,
-    Output,
+    OutputSpec,
     TypeExpr,
 )
 from dinkster_values import TypeRegistry, register_core_types
@@ -52,15 +52,13 @@ def register_types(registry: TypeRegistry) -> None:
     )
 
 
-DTYPE = Output("dtype", TypeExpr.concrete("STRING"))
-
-
 class FloatInput(Node):
     @classmethod
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.float-input",
-            body=(Input("image", IMAGE), DTYPE),
+            inputs=(InputSpec("image", IMAGE),),
+            outputs=(OutputSpec("dtype", TypeExpr.concrete("STRING")),),
         )
 
     @classmethod
@@ -78,7 +76,7 @@ class StorageInput(FloatInput):
         return replace(
             FloatInput.schema(),
             node_type="test.storage-input",
-            body=(Input("image", IMAGE, accepts_storage=True), DTYPE),
+            inputs=(InputSpec("image", IMAGE, accepts_storage=True),),
         )
 
 
@@ -88,7 +86,7 @@ class FloatListInput(FloatInput):
         return replace(
             FloatInput.schema(),
             node_type="test.float-list-input",
-            body=(Input("image", TypeExpr.list_of(IMAGE)), DTYPE),
+            inputs=(InputSpec("image", TypeExpr.list_of(IMAGE)),),
         )
 
 
@@ -98,7 +96,7 @@ class StorageListInput(FloatInput):
         return replace(
             FloatListInput.schema(),
             node_type="test.storage-list-input",
-            body=(Input("image", TypeExpr.list_of(IMAGE), accepts_storage=True), DTYPE),
+            inputs=(InputSpec("image", TypeExpr.list_of(IMAGE), accepts_storage=True),),
         )
 
 
@@ -108,7 +106,7 @@ class FloatAudioInput(FloatInput):
         return replace(
             FloatInput.schema(),
             node_type="test.float-audio-input",
-            body=(Input("image", TypeExpr.concrete("test.audio")), DTYPE),
+            inputs=(InputSpec("image", TypeExpr.concrete("test.audio")),),
         )
 
 
@@ -118,7 +116,7 @@ class StorageAudioInput(FloatInput):
         return replace(
             FloatAudioInput.schema(),
             node_type="test.storage-audio-input",
-            body=(Input("image", TypeExpr.concrete("test.audio"), accepts_storage=True), DTYPE),
+            inputs=(InputSpec("image", TypeExpr.concrete("test.audio"), accepts_storage=True),),
         )
 
 

@@ -1887,13 +1887,12 @@ def test_source_engine_ref_update_and_exact_commit_rollback(
         (source / "pyproject.toml").write_text(
             '[project]\nname="dinkster"\nversion="1.1"\nrequires-python=">=3.12"\n'
             'dependencies=["fixture-base==1.0","fixture-new==1.0"]\n[dependency-groups]\n'
-            'engine-base=["fixture-base==1.0"]\n[tool.dinkster]\n'
-            "base-worker-protocols=[11,12]\n[build-system]\n"
+            'engine-base=["fixture-base==1.0"]\n[build-system]\n'
             'requires=["hatchling"]\nbuild-backend="hatchling.build"\n'
         )
         boundary = source / "packages/dinkster-workers/src/dinkster_workers/boundary.py"
         boundary.parent.mkdir(parents=True)
-        boundary.write_text("PROTOCOL_VERSION = 12\n")
+        boundary.write_text("PROTOCOL_VERSION = 11\n")
         index = tmp_path / "index"
         index.mkdir()
         base = read_document(Path(fixture["baseManifest"]))
@@ -4671,13 +4670,13 @@ def test_development_setup_shares_the_generations_selected_library(
     library, _ = _wheel(tmp_path, "selected_helper", "1.0", 73)
     pack = write_publishable_pack(tmp_path / "pack")
     (pack / "src/demo/__init__.py").write_text(
-        "from dinkster_api.v1 import CORE_INT, Node, NodeSchema, Output, TypeExpr\n"
+        "from dinkster_api.v1 import CORE_INT, Node, NodeSchema, OutputSpec, TypeExpr\n"
         "from selected_helper import VALUE\n"
         "class Helper(Node):\n"
         "    @classmethod\n"
         "    def define_schema(cls):\n"
         "        return NodeSchema(node_type='demo.helper', display_name='Helper', "
-        "body=(Output('value', TypeExpr.concrete(CORE_INT)),))\n"
+        "outputs=(OutputSpec('value', TypeExpr.concrete(CORE_INT)),))\n"
         "    @classmethod\n"
         "    def execute(cls):\n"
         "        return cls.outputs(value=VALUE)\n"

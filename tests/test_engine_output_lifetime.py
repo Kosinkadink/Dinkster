@@ -24,7 +24,7 @@ from dinkster_protocol import (
     LocalOutputRef,
     NodeError,
 )
-from dinkster_schema import Input, NodeSchema, Output, TypeExpr
+from dinkster_schema import InputSpec, NodeSchema, OutputSpec, TypeExpr
 from dinkster_values import (
     RESOURCE_ID_META_KEY,
     ResourcePins,
@@ -40,22 +40,24 @@ INT = TypeExpr.concrete("INT")
 SCHEMAS = {
     "step": NodeSchema(
         node_type="step",
-        body=(Input("a", INT, default=0), Input("b", INT, default=0), Output("out", INT)),
+        inputs=(InputSpec("a", INT, default=0), InputSpec("b", INT, default=0)),
+        outputs=(OutputSpec("out", INT),),
         io_bound=True,
     ),
     "lazy": NodeSchema(
         node_type="lazy",
-        body=(
-            Input("a", INT),
-            Input("b", INT, lazy=True),
-            Input("demand", TypeExpr.concrete("BOOLEAN")),
-            Output("out", INT),
+        inputs=(
+            InputSpec("a", INT),
+            InputSpec("b", INT, lazy=True),
+            InputSpec("demand", TypeExpr.concrete("BOOLEAN")),
         ),
+        outputs=(OutputSpec("out", INT),),
         io_bound=True,
     ),
     "condition": NodeSchema(
         node_type="condition",
-        body=(Input("a", INT), Output("out", TypeExpr.concrete("BOOLEAN"))),
+        inputs=(InputSpec("a", INT),),
+        outputs=(OutputSpec("out", TypeExpr.concrete("BOOLEAN")),),
     ),
 }
 

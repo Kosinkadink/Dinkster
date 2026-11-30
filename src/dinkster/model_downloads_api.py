@@ -7,26 +7,23 @@ import json
 import secrets
 import threading
 import time
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from http.client import HTTPException
 from pathlib import Path
 from typing import cast
 from urllib.parse import unquote, urlsplit
 
 from aiohttp import web
-from dinkster_assets import AssetError, AssetRef, MountDef, open_verified
+from dinkster_assets import AssetError, AssetRef, MountDef
 from dinkster_assets.civitai import CivitaiFile, select_civitai_file
 from dinkster_assets.fetch import FetchAborted, ModelAccessDenied, open_model_response
 from dinkster_assets.huggingface import HuggingFaceFile, select_huggingface_file
-from dinkster_assets.kind import is_asset_kind
-from dinkster_assets.model import hidden_model_identities, hidden_model_ref_identities
 from dinkster_assets.mounts import MountsError
 from dinkster_server.auth import principal_for, resolve_scope
-from dinkster_server.lookups import announce_asset_kinds
 from dinkster_values.asset_folders import use_asset_folders
 
-from .model_downloads import ModelDownloads, ModelDownloadSpaceError
-from .model_settings import filesystem_space
+from .model_downloads import ModelDownloads
+from .model_settings import MODEL_FOLDERS
 from .project_folders import ProjectFolders
 from .provider_credentials import ProviderCredentialsError, ProviderCredentialsExpired
 from .provider_sign_in import add_provider_sign_in_routes
@@ -43,16 +40,12 @@ class _Plan:
     selected: HuggingFaceFile | CivitaiFile
     root: Path
     credential_revision: str | None = field(repr=False)
-    digest: str | None
-    destination_space: dict[str, object]
-    location: str | None
     expires: float = field(default_factory=lambda: time.monotonic() + 900)
 
     def wire(self) -> dict[str, object]:
         selected = self.selected
         return {
             "name": Path(selected.file).name,
-            **({"digest": self.digest} if self.digest is not None else {}),
             "kind": self.kind,
             "project": self.project,
             "provider": "civitai" if isinstance(selected, CivitaiFile) else "huggingface",
@@ -234,67 +227,15 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
             )
         return principal.principal_id, resolve_scope(principal, capability, scope)
 
-    def local_status(
-        name: str, kind: str, project: str, asset: AssetRef | None = None
-    ) -> dict[str, object] | None:
-        """Read project-granted local identity or name bindings without a source lookup."""
+    def local_status(name: str, kind: str, project: str) -> dict[str, object] | None:
+        """Whether a model name binds here, reading only local folders; None when absent."""
         mounts = downloads.mounts
-        context = mounts.project_context(project)
-        with use_asset_folders(context):
-            if asset is not None:
-                if identities := hidden_model_identities(digest=asset.digest):
-                    return {
-                        "status": "model-hidden",
-                        "hiddenIdentities": list(identities),
-                        "detail": "Model hidden for this project; unhide it in model settings",
-                    }
-                refs = [
-                    ref
-                    for mount in mounts.table.ready_snapshot()
-                    if mount.mount_id in context.mounts and mount.asset_kind == kind
-                    for ref in mount.refs
-                    if ref.digest == asset.digest
-                ]
-                refs.extend(mounts.table.model_file_refs(kind))
-                hidden: set[str] = set()
-                for ref in refs:
-                    if ref.digest != asset.digest:
-                        continue
-                    try:
-                        path = mounts.table.resolve_location(ref.virtual_path, asset.digest)
-                        if path is None:
-                            continue
-                        if identities := hidden_model_identities(path, asset.digest):
-                            hidden.update(identities)
-                            continue
-                        with open_verified(path, asset.digest):
-                            return {"status": "local", "name": name, "kind": kind}
-                    except (AssetError, OSError):
-                        pass
-                if hidden:
-                    return {
-                        "status": "model-hidden",
-                        "hiddenIdentities": sorted(hidden),
-                        "detail": "Model hidden for this project; unhide it in model settings",
-                    }
-                disabled = downloads.disabled_locations(asset.digest, project, kind=kind)
-                if disabled:
-                    return {
-                        "status": "folder-disabled",
-                        "disabledLocations": list(disabled),
-                        "detail": "Folder not enabled for this project",
-                    }
-                return None
+        with use_asset_folders(mounts.project_context(project)):
             if mounts.table.bind_name(name, kind) is not None:
                 return {"status": "local", "name": name, "kind": kind}
-            if mounts.table.name_is_ambiguous(name, kind):
-                return {"status": "duplicate"}
-            with use_asset_folders(replace(context, hidden_models=())):
-                ref = mounts.table.bind_name(name, kind)
-            if ref is not None and (identities := hidden_model_ref_identities(ref)):
+            if downloads.hidden_name(name, kind):
                 return {
                     "status": "model-hidden",
-                    "hiddenIdentities": list(identities),
                     "detail": "Model hidden for this project; unhide it in model settings",
                 }
             disabled = downloads.disabled_name_locations(name, kind)
@@ -307,22 +248,15 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
         return None
 
     def plan(
-        name: str,
-        kind: str,
-        project: str,
-        owner: str,
-        scope: str,
-        source: str | None,
-        asset: AssetRef | None,
-        location: str | None,
+        name: str, kind: str, project: str, owner: str, scope: str, source: str | None
     ) -> _Plan | dict[str, object]:
-        found = local_status(name, kind, project, asset)
+        found = local_status(name, kind, project)
         if found is not None:
             return found
         candidates = (source,) if source is not None else sources.for_name(name, kind)
         if len(candidates) != 1:
             return {"status": "picker-required", "sources": list(candidates)}
-        target = downloads.target(kind, project, location=location)
+        target = downloads.target(kind, project)
         if target is None:
             return {"status": "destination-required"}
         credential_revision = None
@@ -333,7 +267,6 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
         else:
             token, credential_revision = downloads.credentials.snapshot()
             selected = select_huggingface_file(candidates[0], token=token)
-        root = target.path.resolve()
         return _Plan(
             owner,
             scope,
@@ -341,11 +274,8 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
             kind,
             target,
             selected,
-            root,
+            target.path.resolve(),
             credential_revision,
-            asset.digest if asset is not None else None,
-            filesystem_space(root),
-            location,
         )
 
     def plannable(name: str) -> bool:
@@ -386,8 +316,7 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
                     or not name
                     or len(name) > 4096
                     or not isinstance(kind, str)
-                    or not kind.startswith("model/")
-                    or not is_asset_kind(kind)
+                    or kind not in MODEL_FOLDERS
                 ):
                     raise ValueError("expected a model name and supported kind")
                 wanted.append((name, kind))
@@ -401,11 +330,14 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
             for name, kind in wanted:
                 found = local_status(name, kind, project)
                 if found is not None:
-                    found.pop("hiddenIdentities", None)
                     result.append({**found, "name": name, "kind": kind})
                     continue
+                with use_asset_folders(downloads.mounts.project_context(project)):
+                    duplicate = downloads.mounts.table.name_is_ambiguous(name, kind)
                 result.append(
-                    {
+                    {"name": name, "kind": kind, "status": "duplicate"}
+                    if duplicate
+                    else {
                         "name": name,
                         "kind": kind,
                         "status": "missing",
@@ -434,37 +366,20 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
             if not isinstance(raw, dict):
                 raise ValueError("expected name, kind, project and scope")
             body = cast("dict[str, object]", raw)
-            required = {"name", "kind", "project", "scope"}
-            if not required <= set(body) or set(body) - required - {"source", "asset", "location"}:
-                raise ValueError(
-                    "expected name, kind, project, scope and optional source, asset or location"
-                )
+            if set(body) not in (
+                {"name", "kind", "project", "scope"},
+                {"name", "kind", "project", "scope", "source"},
+            ):
+                raise ValueError("expected name, kind, project, scope and optional source")
             name, kind, project = body["name"], body["kind"], body["project"]
             if (
                 not isinstance(name, str)
                 or not plannable(name)
                 or not isinstance(kind, str)
-                or not kind.startswith("model/")
-                or not is_asset_kind(kind)
+                or kind not in MODEL_FOLDERS
                 or not isinstance(project, str)
             ):
                 raise ValueError("expected a bare model name, supported kind and project")
-            location = body.get("location")
-            if "location" in body and (
-                not isinstance(location, str) or not location or len(location) > 255
-            ):
-                raise ValueError("expected a model location identifier")
-            asset = None
-            if "asset" in body:
-                wire = body["asset"]
-                if not isinstance(wire, dict):
-                    raise ValueError("expected an exact asset reference")
-                try:
-                    asset = AssetRef.from_wire(cast("dict[str, object]", wire))
-                except AssetError as exc:
-                    raise ValueError("expected an exact asset reference") from exc
-                if asset.name != name:
-                    raise ValueError("asset name must match the model name")
             source = body.get("source")
             if "source" in body:
                 if not isinstance(source, str) or not source or len(source) > 8192:
@@ -493,15 +408,7 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
             try:
                 task = asyncio.create_task(
                     asyncio.to_thread(
-                        plan,
-                        name,
-                        kind,
-                        project,
-                        owner,
-                        scope,
-                        cast("str | None", source),
-                        asset,
-                        cast("str | None", location),
+                        plan, name, kind, project, owner, scope, cast("str | None", source)
                     )
                 )
                 try:
@@ -547,12 +454,7 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
                 return web.json_response({"error": "model-planning-busy"}, status=429)
             plan_id = secrets.token_urlsafe(24)
             plans[plan_id] = result
-            document = {
-                **result.wire(),
-                "status": "consent-required",
-                "planId": plan_id,
-                "destinationSpace": result.destination_space,
-            }
+            document = {**result.wire(), "status": "consent-required", "planId": plan_id}
         else:
             document = result
         return web.json_response(document, headers={"Cache-Control": "no-store"})
@@ -566,7 +468,6 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
                 job.plan.target,
                 job.plan.project,
                 job.publish,
-                digest=job.plan.digest,
                 progress=job.progress,
                 expected_root=job.plan.root,
                 expected_credential_revision=job.plan.credential_revision,
@@ -591,8 +492,6 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
             except (AssetError, OSError):
                 with job.lock:
                     job.result["indexingPending"] = True
-            else:
-                announce_asset_kinds(app, (job.plan.target.kind,))
             with job.lock:
                 job.status = "completed"
         except FetchAborted:
@@ -611,10 +510,6 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
             with job.lock:
                 job.status = "failed"
                 job.result = access_requirement(exc)
-        except ModelDownloadSpaceError as exc:
-            with job.lock:
-                job.status = "failed"
-                job.result = {"error": str(exc)}
         except Exception:
             with job.lock:
                 job.status = "failed"
@@ -639,11 +534,7 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
         if selected is None or (selected.owner, selected.scope) != (owner, scope):
             return web.json_response({"error": "download-plan-unavailable"}, status=404)
         with use_asset_folders(downloads.mounts.project_context(selected.project)):
-            if (
-                downloads.hidden_digest(selected.digest, selected.project)
-                if selected.digest is not None
-                else downloads.hidden_name(Path(selected.selected.file).name, selected.kind)
-            ):
+            if downloads.hidden_name(Path(selected.selected.file).name, selected.kind):
                 return web.json_response({"error": "model-hidden"}, status=409)
         try:
             credential_revision = None
@@ -669,8 +560,7 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
             if job.plan_id == body["planId"]:
                 return web.json_response(job.wire(job_id), status=200)
         if (
-            downloads.target(selected.kind, selected.project, location=selected.location)
-            != selected.target
+            downloads.target(selected.kind, selected.project) != selected.target
             or selected.target.path.resolve() != selected.root
         ):
             return web.json_response({"error": "download-destination-changed"}, status=409)

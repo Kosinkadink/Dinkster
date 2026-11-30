@@ -19,10 +19,10 @@ from dinkster_api.v1 import (
     FILE_3D_TYPE,
     LOAD_3D_TYPE,
     AssetWidget,
-    Input,
+    InputSpec,
     Node,
     NodeSchema,
-    Output,
+    OutputSpec,
     SourceFilenameSpec,
     TypeExpr,
 )
@@ -57,8 +57,8 @@ pytestmark = pytest.mark.usefixtures("saved_artifact_context")
 
 FILE_SOURCE_SCHEMA = NodeSchema(
     "fixture.file3d-source",
-    body=(
-        Input(
+    inputs=(
+        InputSpec(
             "model_file",
             TypeExpr.concrete(ASSET_TYPE),
             default="none",
@@ -202,7 +202,7 @@ def test_file3d_submission_rejects_missing_companions_as_client_error(
     input_name = "model" if preview_union else "model_file"
     if preview_union:
         schema = NodeSchema(
-            "preview-file", body=(Input("model", TypeExpr.union(CORE_STRING, FILE_3D_TYPE)),)
+            "preview-file", inputs=(InputSpec("model", TypeExpr.union(CORE_STRING, FILE_3D_TYPE)),)
         )
     schemas = {schema.node_type: schema}
     library = ServerLibrary(
@@ -530,10 +530,8 @@ class File3DProducer(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="file3d-source.make",
-            body=(
-                Input("empty", TypeExpr.concrete("BOOLEAN"), default=False),
-                Output("file", TypeExpr.concrete(FILE_3D_GLTF_TYPE)),
-            ),
+            inputs=(InputSpec("empty", TypeExpr.concrete("BOOLEAN"), default=False),),
+            outputs=(OutputSpec("file", TypeExpr.concrete(FILE_3D_GLTF_TYPE)),),
         )
 
     @classmethod
@@ -559,10 +557,8 @@ class File3DConsumer(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="file3d-consumer.read",
-            body=(
-                Input("file", TypeExpr.concrete(FILE_3D_GLTF_TYPE)),
-                Output("file", TypeExpr.concrete(FILE_3D_GLTF_TYPE)),
-            ),
+            inputs=(InputSpec("file", TypeExpr.concrete(FILE_3D_GLTF_TYPE)),),
+            outputs=(OutputSpec("file", TypeExpr.concrete(FILE_3D_GLTF_TYPE)),),
         )
 
     @classmethod
@@ -644,10 +640,7 @@ def test_file3d_sources_and_sidecars_survive_workers_and_persistent_cache(
             if empty:
                 assert value.type_id == FILE_3D_GLTF_TYPE
                 assert value.resolve() is None
-                assert value.meta.entries == {
-                    "asset_refs": [],
-                    "producer.pack": "file3d-consumer",
-                }
+                assert value.meta.entries == {"asset_refs": []}
                 continue
             restored = cast(dict[str, object], value.resolve())
             source = cast(AssetRef, restored["source"])
@@ -673,7 +666,7 @@ class ViewportCaptureProducer(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="viewport-source.make",
-            body=(Output("viewport", TypeExpr.concrete(LOAD_3D_TYPE)),),
+            outputs=(OutputSpec("viewport", TypeExpr.concrete(LOAD_3D_TYPE)),),
         )
 
     @classmethod
@@ -698,10 +691,8 @@ class ViewportCaptureConsumer(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="viewport-consumer.read",
-            body=(
-                Input("viewport", TypeExpr.concrete(LOAD_3D_TYPE)),
-                Output("viewport", TypeExpr.concrete(LOAD_3D_TYPE)),
-            ),
+            inputs=(InputSpec("viewport", TypeExpr.concrete(LOAD_3D_TYPE)),),
+            outputs=(OutputSpec("viewport", TypeExpr.concrete(LOAD_3D_TYPE)),),
         )
 
     @classmethod

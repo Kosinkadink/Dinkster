@@ -7,16 +7,15 @@ from collections.abc import Mapping
 from typing import Any, cast
 
 import pytest
-from dinkster_assets.privacy import protect_secret_outputs
 from dinkster_caches import MemoryLRUCache
 from dinkster_engine import Engine
 from dinkster_graph import Graph, GraphNode, Link, RegionNode, RegionOutput
 from dinkster_memory import GovernorReservationService, MemoryGovernor, ReservationRequest
 from dinkster_schema import (
-    Input,
+    InputSpec,
     Node,
     NodeSchema,
-    Output,
+    OutputSpec,
     RunExecutionContext,
     TypeExpr,
     build_node_types,
@@ -36,7 +35,9 @@ class Waiter(Node):
 
     @classmethod
     def define_schema(cls) -> NodeSchema:
-        return NodeSchema("control.wait", body=(Output("value", INT),), execution_context=True)
+        return NodeSchema(
+            "control.wait", outputs=(OutputSpec("value", INT),), execution_context=True
+        )
 
     @classmethod
     async def execute(cls, execution_context: RunExecutionContext) -> Mapping[str, Value]:
@@ -51,7 +52,8 @@ class Publisher(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             "control.publish",
-            body=(Input("value", INT),),
+            inputs=(InputSpec("value", INT),),
+            outputs=(),
             execution_context=True,
         )
 
@@ -72,7 +74,9 @@ class Publisher(Node):
 class Passthrough(Node):
     @classmethod
     def define_schema(cls) -> NodeSchema:
-        return NodeSchema("control.pass", body=(Input("value", INT), Output("value", INT)))
+        return NodeSchema(
+            "control.pass", inputs=(InputSpec("value", INT),), outputs=(OutputSpec("value", INT),)
+        )
 
     @classmethod
     def execute(cls, value: int) -> dict[str, object]:
@@ -84,7 +88,7 @@ class Controller(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             "control.edit",
-            body=(Output("value", INT),),
+            outputs=(OutputSpec("value", INT),),
             execution_context=True,
             may_expand_graph=True,
         )
@@ -158,76 +162,13 @@ def test_run_value_wait_releases_execution_and_memory_admission(governed: bool) 
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize("operation", ["publish", "override", "inhibit"])
-def test_secret_run_control_cannot_publish_or_edit_credential_text(operation: str) -> None:
-    secret = "credential-control-019"
-
-    class PrivateController(Node):
-        @classmethod
-        def define_schema(cls) -> NodeSchema:
-            return NodeSchema(
-                "control.private",
-                body=(Output("value", INT),),
-                execution_context=True,
-                may_expand_graph=True,
-            )
-
-        @classmethod
-        async def execute(cls, execution_context: RunExecutionContext) -> dict[str, object]:
-            before = await execution_context.get_graph()
-            try:
-                if operation == "publish":
-                    await execution_context.publish_run_value(
-                        secret, {"value": registry.wrap("INT", 17)}
-                    )
-                elif operation == "override":
-                    await execution_context.override_node("victim", {"value": secret})
-                else:
-                    await execution_context.inhibit([secret])
-            except Exception as error:
-                assert str(error) == "Secret-bearing content cannot be saved"
-            else:
-                pytest.fail("Credential-bearing control request was accepted")
-            assert await execution_context.get_graph() == before
-            await execution_context.override_node("victim", {"value": 23})
-            return {"value": 7}
-
-    registry = TypeRegistry()
-    register_core_types(registry)
-    nodes = [PrivateController, Passthrough]
-    engine = Engine(
-        schemas=build_schemas(nodes),
-        worker=InProcessWorker(build_node_types(nodes), registry),
-        cache=MemoryLRUCache(),
-        registry=registry,
-    )
-
-    async def scenario() -> None:
-        with protect_secret_outputs([secret]):
-            result = await engine.run(
-                Graph(
-                    {
-                        "controller": GraphNode("control.private"),
-                        "victim": GraphNode("control.pass", {"value": Link("controller", "value")}),
-                        secret: GraphNode("control.pass", {"value": Link("controller", "value")}),
-                    }
-                ),
-                ["victim", secret],
-            )
-        assert not result.diagnostics
-        assert result.outputs["victim"]["value"].resolve() == 23
-        assert result.outputs[secret]["value"].resolve() == 7
-
-    run_scenario(scenario())
-
-
 def test_inhibit_pending_region_produces_typed_absence() -> None:
     class RegionController(Node):
         @classmethod
         def define_schema(cls) -> NodeSchema:
             return NodeSchema(
                 "control.region",
-                body=(Output("value", INT),),
+                outputs=(OutputSpec("value", INT),),
                 execution_context=True,
                 may_expand_graph=True,
             )
@@ -314,7 +255,7 @@ def test_loop_pair_metadata_survives_end_rewrite_without_changing_the_document()
         def define_schema(cls) -> NodeSchema:
             return NodeSchema(
                 "dinkster.utilities.start_loop",
-                body=(Output("value", INT),),
+                outputs=(OutputSpec("value", INT),),
                 execution_context=True,
                 may_expand_graph=True,
             )
@@ -337,7 +278,8 @@ def test_loop_pair_metadata_survives_end_rewrite_without_changing_the_document()
         def define_schema(cls) -> NodeSchema:
             return NodeSchema(
                 "dinkster.utilities.end_loop",
-                body=(Input("value", INT, required=False), Output("value", INT)),
+                inputs=(InputSpec("value", INT, required=False),),
+                outputs=(OutputSpec("value", INT),),
             )
 
         @classmethod

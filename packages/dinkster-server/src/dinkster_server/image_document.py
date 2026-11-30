@@ -50,7 +50,6 @@ from .library import (
     DIGEST_HEADER,
     LIBRARY_KEY,
     ServerLibrary,
-    require_asset_read,
     run_media_publication,
     run_owned_thread,
 )
@@ -339,8 +338,7 @@ async def handle_image_document(request: web.Request) -> web.Response:
                 writer.write(data)
                 _, created = writer.commit_with_result()
             manifest_created = library.store.put_dependencies(digest, dependencies)
-            grant_created = library.store.grant_asset(scope, digest, data)
-            return created, manifest_created or grant_created
+            return created, manifest_created
 
         created, manifest_created = await run_media_publication(library, publish)
     except MissingDependency:
@@ -374,26 +372,20 @@ async def handle_dependencies(request: web.Request) -> web.Response:
     digest = request.match_info["digest"]
     if not is_digest(digest):
         return _error(400, "invalid_digest", "digest is not canonical")
-    await require_asset_read(request, digest)
-    library = request.app[LIBRARY_KEY]
-    if await asyncio.to_thread(library.locate, digest) is None:
-        return _error(404, "not_held", "image document is not held")
     try:
-        dependencies = await asyncio.to_thread(library.store.get_dependencies, digest)
+        dependencies = await asyncio.to_thread(
+            request.app[LIBRARY_KEY].store.get_dependencies, digest
+        )
     except (AssetError, ValueError, sqlite3.Error):
         return _error(503, "storage_unavailable", "dependency manifest storage is unavailable")
     if dependencies is None:
         return _error(404, "not_adopted", "asset has no adopted dependency manifest")
     etag = f'"{digest}"'
     if any(tag.value in (digest, "*") for tag in (request.if_none_match or ())):
-        return web.Response(status=304, headers={"ETag": etag, "Vary": "Authorization"})
+        return web.Response(status=304, headers={"ETag": etag})
     return web.json_response(
         {"digest": digest, "dependencies": dependencies},
-        headers={
-            "ETag": etag,
-            "Cache-Control": "private, max-age=31536000, immutable",
-            "Vary": "Authorization",
-        },
+        headers={"ETag": etag, "Cache-Control": "private, max-age=31536000, immutable"},
     )
 
 
@@ -501,10 +493,6 @@ async def handle_render(request: web.Request) -> web.Response:
     document_digest = request.match_info["digest"]
     if not is_digest(document_digest):
         return _error(400, "invalid_digest", "digest is not canonical")
-    await require_asset_read(request, document_digest, scope=scope)
-    library = request.app[LIBRARY_KEY]
-    if await asyncio.to_thread(library.locate, document_digest) is None:
-        return _error(404, "not_held", "image document is not held")
     try:
         body: object = await request.json()
     except (json.JSONDecodeError, UnicodeDecodeError):
@@ -522,6 +510,7 @@ async def handle_render(request: web.Request) -> web.Response:
         parse_selector(selector_text)
     except InvalidDocument as error:
         return _error(400, "invalid_selector", str(error))
+    library = request.app[LIBRARY_KEY]
     cache_key, contract = _render_cache_key(document_digest, selector_text)
     ownership = ExitStack()
     try:

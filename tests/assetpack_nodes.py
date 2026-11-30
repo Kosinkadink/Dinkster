@@ -14,10 +14,10 @@ from dinkster_api.v1 import (
     CORE_INT,
     CORE_STRING,
     AssetRef,
-    Input,
+    InputSpec,
     Node,
     NodeSchema,
-    Output,
+    OutputSpec,
     TypeExpr,
     TypeRegistry,
     register_asset_type,
@@ -41,7 +41,8 @@ class ReadAssetInput(Node):
             node_type="apack.read",
             display_name="Read Asset Input",
             category="test",
-            body=(Input("data", ASSET), Output("text", STRING), Output("size", INT)),
+            inputs=(InputSpec("data", ASSET),),
+            outputs=(OutputSpec("text", STRING), OutputSpec("size", INT)),
         )
 
     @classmethod

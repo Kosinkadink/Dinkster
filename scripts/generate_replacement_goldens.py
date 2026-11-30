@@ -20,24 +20,23 @@ import json
 from pathlib import Path
 
 from dinkster_schema import (
-    Choice,
     ColorWidget,
     ComboOption,
     ComboWidget,
     Deprecation,
-    Input,
+    DynamicComboOption,
+    DynamicComboSpec,
+    InputSpec,
     MappingSource,
     MultiComboWidget,
     NodeSchema,
     NumberWidget,
-    Option,
-    Output,
+    OutputSpec,
     ReplacementCase,
     ReplacementPredicate,
     ReplacementRule,
     StringWidget,
     TypeExpr,
-    Use,
     ValueTransform,
     WidgetRepresentation,
     WidgetRepresentations,
@@ -61,33 +60,31 @@ def _vocabulary_schemas() -> dict[str, NodeSchema]:
     """One rule exercising every union member of the closed vocabulary."""
     predecessor = NodeSchema(
         node_type="fixture.legacy",
-        body=(
-            Input("image", _STRING),
-            Input("strength", _FLOAT, required=False),
-            Input("mode", _STRING, required=False),
-            Input("label", _STRING, required=False),
-            Input("enabled", _BOOLEAN, required=False),
-            Input("frames", _IMAGE_LIST, required=False),
-            Output("result", _STRING),
-            Output("mask", _STRING),
+        inputs=(
+            InputSpec("image", _STRING),
+            InputSpec("strength", _FLOAT, required=False),
+            InputSpec("mode", _STRING, required=False),
+            InputSpec("label", _STRING, required=False),
+            InputSpec("enabled", _BOOLEAN, required=False),
+            InputSpec("frames", _IMAGE_LIST, required=False),
         ),
+        outputs=(OutputSpec("result", _STRING), OutputSpec("mask", _STRING)),
     )
     modern = NodeSchema(
         node_type="fixture.modern",
-        body=(
-            Input("picture", _STRING),
-            Input(
+        inputs=(
+            InputSpec("picture", _STRING),
+            InputSpec(
                 "intensity",
                 _FLOAT,
                 required=False,
                 widget=NumberWidget(display="slider"),
             ),
-            Input("quality", _STRING, required=False),
-            Input("caption", _STRING, required=False),
-            Input("frames", _IMAGE_LIST, required=False),
-            Output("output", _STRING),
-            Output("alpha", _STRING),
+            InputSpec("quality", _STRING, required=False),
+            InputSpec("caption", _STRING, required=False),
+            InputSpec("frames", _IMAGE_LIST, required=False),
         ),
+        outputs=(OutputSpec("output", _STRING), OutputSpec("alpha", _STRING)),
         replacements=(
             ReplacementRule(
                 from_type="fixture.legacy",
@@ -149,11 +146,11 @@ def _vocabulary_schemas() -> dict[str, NodeSchema]:
     )
     alternate = NodeSchema(
         node_type="fixture.alternate",
-        body=(
-            Input("source", _STRING),
-            Input("amount", _FLOAT, required=False),
-            Output("out", _STRING),
+        inputs=(
+            InputSpec("source", _STRING),
+            InputSpec("amount", _FLOAT, required=False),
         ),
+        outputs=(OutputSpec("out", _STRING),),
     )
     return {schema.node_type: schema for schema in (predecessor, modern, alternate)}
 
@@ -164,7 +161,8 @@ def _chain_schemas() -> dict[str, NodeSchema]:
     the requested deprecation + searchVisibility + replacements combo."""
     chain_a = NodeSchema(
         node_type="fixture.chain-a",
-        body=(Input("level", _INT), Input("mode", _STRING, required=False), Output("value", _INT)),
+        inputs=(InputSpec("level", _INT), InputSpec("mode", _STRING, required=False)),
+        outputs=(OutputSpec("value", _INT),),
         deprecation=Deprecation(
             message="chain-a is superseded; use chain-b",
             since="1.2.0",
@@ -174,11 +172,11 @@ def _chain_schemas() -> dict[str, NodeSchema]:
     )
     chain_b = NodeSchema(
         node_type="fixture.chain-b",
-        body=(
-            Input("amount", _INT),
-            Input("preset", _STRING, required=False),
-            Output("value", _INT),
+        inputs=(
+            InputSpec("amount", _INT),
+            InputSpec("preset", _STRING, required=False),
         ),
+        outputs=(OutputSpec("value", _INT),),
         deprecation=Deprecation(
             message="chain-b was an interim shape; use chain-c",
             since="2.0.0",
@@ -204,11 +202,11 @@ def _chain_schemas() -> dict[str, NodeSchema]:
     )
     chain_c = NodeSchema(
         node_type="fixture.chain-c",
-        body=(
-            Input("amount", _INT),
-            Input("profile", _STRING, required=False),
-            Output("value", _INT),
+        inputs=(
+            InputSpec("amount", _INT),
+            InputSpec("profile", _STRING, required=False),
         ),
+        outputs=(OutputSpec("value", _INT),),
         replacements=(
             ReplacementRule(
                 from_type="fixture.chain-b",
@@ -236,8 +234,8 @@ def _combo_schemas() -> dict[str, NodeSchema]:
     """The frontend announcement fixture for current widget facts."""
     combo = NodeSchema(
         node_type="fixture.combo-contract",
-        body=(
-            Input(
+        inputs=(
+            InputSpec(
                 "choice",
                 _COMBO,
                 default="alpha",
@@ -253,14 +251,14 @@ def _combo_schemas() -> dict[str, NodeSchema]:
                     ),
                     remote_route="/api/choices/fixture.combo",
                     refresh_button=True,
+                    control_after_generate="randomize",
                     control_after_refresh="last",
                     remote_timeout_ms=4096,
                     remote_max_retries=2,
                     remote_refresh_ms=0,
                 ),
-                after_run="randomize",
             ),
-            Input(
+            InputSpec(
                 "providers",
                 _COMBO_LIST,
                 required=False,
@@ -286,7 +284,7 @@ def _combo_schemas() -> dict[str, NodeSchema]:
                     chip=False,
                 ),
             ),
-            Input(
+            InputSpec(
                 "prompt",
                 _STRING,
                 widget=WidgetRepresentations(
@@ -314,50 +312,60 @@ def _combo_schemas() -> dict[str, NodeSchema]:
                     user_switchable=True,
                 ),
             ),
-            Input("scale", _FLOAT, widget=NumberWidget(round=0.001)),
-            Input("color", _STRING, widget=ColorWidget()),
-            Output("choice", _COMBO),
-            Output("providers", _COMBO_LIST),
+            InputSpec("scale", _FLOAT, widget=NumberWidget(round=0.001)),
+            InputSpec("color", _STRING, widget=ColorWidget()),
         ),
+        outputs=(OutputSpec("choice", _COMBO), OutputSpec("providers", _COMBO_LIST)),
     )
     return {combo.node_type: combo}
 
 
 def _dynamic_schemas() -> dict[str, NodeSchema]:
-    color_source = Choice(
-        "color_source",
-        options=(
-            Option("hex", rows=(Input("color", _STRING),)),
-            Option("integer", rows=(Input("color_value", _INT),)),
-            Option(
-                "channels",
-                rows=(Input("red", _INT), Input("green", _INT), Input("blue", _INT)),
+    def color_source() -> DynamicComboSpec:
+        return DynamicComboSpec(
+            "color_source",
+            options=(
+                DynamicComboOption("hex", inputs=(InputSpec("color", _STRING),)),
+                DynamicComboOption("integer", inputs=(InputSpec("color_value", _INT),)),
+                DynamicComboOption(
+                    "channels",
+                    inputs=(
+                        InputSpec("red", _INT),
+                        InputSpec("green", _INT),
+                        InputSpec("blue", _INT),
+                    ),
+                ),
             ),
-        ),
-    )
+        )
 
     predecessor = NodeSchema(
         node_type="fixture.dynamic-legacy",
-        body=(Input("color_value", _INT), Input("tolerance", _FLOAT), Input("metric", _STRING)),
+        inputs=(
+            InputSpec("color_value", _INT),
+            InputSpec("tolerance", _FLOAT),
+            InputSpec("metric", _STRING),
+        ),
     )
     target = NodeSchema(
         node_type="fixture.dynamic-target",
-        body=(
-            Choice(
+        combos=(
+            DynamicComboSpec(
                 "policy",
                 options=(
-                    Option("channel", rows=(Input("channel", _STRING),)),
-                    Option("exact_color", rows=(Use("color_source"),)),
-                    Option(
+                    DynamicComboOption("channel", inputs=(InputSpec("channel", _STRING),)),
+                    DynamicComboOption(
+                        "exact_color",
+                        inputs=(color_source(),),
+                    ),
+                    DynamicComboOption(
                         "tolerance_color",
-                        rows=(
-                            Use("color_source"),
-                            Input("tolerance", _FLOAT),
-                            Input("metric", _STRING),
+                        inputs=(
+                            color_source(),
+                            InputSpec("tolerance", _FLOAT),
+                            InputSpec("metric", _STRING),
                         ),
                     ),
                 ),
-                shared=(color_source,),
             ),
         ),
         replacements=(

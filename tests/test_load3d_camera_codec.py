@@ -13,10 +13,10 @@ from dinkster_api.v1 import (
     CORE_STRING,
     LOAD3D_CAMERA_TYPE,
     LOAD3D_MODEL_INFO_TYPE,
-    Input,
+    InputSpec,
     Node,
     NodeSchema,
-    Output,
+    OutputSpec,
     TypeExpr,
     TypeRegistry,
 )
@@ -93,10 +93,10 @@ class CameraSource(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="load3d-camera-fixture.source",
-            body=(
-                Input("empty", TypeExpr.concrete(CORE_BOOLEAN), default=False),
-                Output("camera", TypeExpr.concrete(LOAD3D_CAMERA_TYPE)),
-                Output("model_info", TypeExpr.concrete(LOAD3D_MODEL_INFO_TYPE)),
+            inputs=(InputSpec("empty", TypeExpr.concrete(CORE_BOOLEAN), default=False),),
+            outputs=(
+                OutputSpec("camera", TypeExpr.concrete(LOAD3D_CAMERA_TYPE)),
+                OutputSpec("model_info", TypeExpr.concrete(LOAD3D_MODEL_INFO_TYPE)),
             ),
         )
 
@@ -113,11 +113,11 @@ class CameraConsumer(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="load3d-camera-fixture.consumer",
-            body=(
-                Input("camera", TypeExpr.concrete(LOAD3D_CAMERA_TYPE)),
-                Input("model_info", TypeExpr.concrete(LOAD3D_MODEL_INFO_TYPE)),
-                Output("result", TypeExpr.concrete(CORE_STRING)),
+            inputs=(
+                InputSpec("camera", TypeExpr.concrete(LOAD3D_CAMERA_TYPE)),
+                InputSpec("model_info", TypeExpr.concrete(LOAD3D_MODEL_INFO_TYPE)),
             ),
+            outputs=(OutputSpec("result", TypeExpr.concrete(CORE_STRING)),),
         )
 
     @classmethod
@@ -132,11 +132,13 @@ class CameraTransportConsumer(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="load3d-camera-transport.consumer",
-            body=(
-                Input("camera", TypeExpr.concrete(LOAD3D_CAMERA_TYPE)),
-                Input("model_info", TypeExpr.concrete(LOAD3D_MODEL_INFO_TYPE)),
-                Output("camera", TypeExpr.concrete(LOAD3D_CAMERA_TYPE)),
-                Output("model_info", TypeExpr.concrete(LOAD3D_MODEL_INFO_TYPE)),
+            inputs=(
+                InputSpec("camera", TypeExpr.concrete(LOAD3D_CAMERA_TYPE)),
+                InputSpec("model_info", TypeExpr.concrete(LOAD3D_MODEL_INFO_TYPE)),
+            ),
+            outputs=(
+                OutputSpec("camera", TypeExpr.concrete(LOAD3D_CAMERA_TYPE)),
+                OutputSpec("model_info", TypeExpr.concrete(LOAD3D_MODEL_INFO_TYPE)),
             ),
         )
 

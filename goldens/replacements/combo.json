@@ -1,17 +1,16 @@
 {
   "schemas": [
     {
-      "schemaVersion": 2,
+      "schemaVersion": 1,
       "nodeType": "fixture.combo-contract",
       "version": 1,
       "displayName": "",
       "category": "",
       "description": "",
       "idempotent": true,
-      "interface": [],
-      "body": [
+      "interface": [
         {
-          "kind": "input",
+          "role": "input",
           "id": "choice",
           "type": {
             "kind": "concrete",
@@ -39,12 +38,12 @@
               "timeoutMs": 4096,
               "maxRetries": 2,
               "refreshMs": 0
-            }
-          },
-          "afterRun": "randomize"
+            },
+            "controlAfterGenerate": "randomize"
+          }
         },
         {
-          "kind": "input",
+          "role": "input",
           "id": "providers",
           "type": {
             "kind": "list",
@@ -86,7 +85,7 @@
           }
         },
         {
-          "kind": "input",
+          "role": "input",
           "id": "prompt",
           "type": {
             "kind": "concrete",
@@ -124,7 +123,7 @@
           }
         },
         {
-          "kind": "input",
+          "role": "input",
           "id": "scale",
           "type": {
             "kind": "concrete",
@@ -139,7 +138,7 @@
           }
         },
         {
-          "kind": "input",
+          "role": "input",
           "id": "color",
           "type": {
             "kind": "concrete",
@@ -153,7 +152,7 @@
           }
         },
         {
-          "kind": "output",
+          "role": "output",
           "id": "choice",
           "type": {
             "kind": "concrete",
@@ -163,7 +162,7 @@
           }
         },
         {
-          "kind": "output",
+          "role": "output",
           "id": "providers",
           "type": {
             "kind": "list",

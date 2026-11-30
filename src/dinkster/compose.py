@@ -60,7 +60,6 @@ from typing import Any, Literal, TypeVar, cast
 
 from dinkster_assets import (
     ASSET_TYPE,
-    MOUNT_TYPE,
     SAVE_TARGET_TYPE,
     AssetVault,
     DeclaredAsset,
@@ -68,7 +67,6 @@ from dinkster_assets import (
     register_asset_type,
     register_file3d_types,
     register_load3d_type,
-    register_mount_type,
     register_save_target_type,
     register_video_value_type,
     resolver_from_env,
@@ -150,14 +148,6 @@ from dinkster_protocol import (
     extension_behavior_hash,
 )
 from dinkster_protocol.frontend_modules import FrontendModule
-from dinkster_protocol.lookups import LOOKUP_TIME_LIMIT, LookupCallError
-from dinkster_protocol.pack_functions import (
-    FAILED_MESSAGE,
-    PackFunctionAnswer,
-    PackFunctionRefused,
-    PackFunctionRequest,
-    declared_call,
-)
 from dinkster_protocol.pack_surfaces import PACK_EVENTS_SURFACE, PACK_ROUTES_SURFACE, PackRoute
 from dinkster_registry import (
     ComposedPack,
@@ -190,7 +180,6 @@ from dinkster_schema import (
     schema_signature,
     validate_remote_choice_authority,
 )
-from dinkster_schema.body import LookupMark, replace_rows
 from dinkster_security.documents import Release as SecurityRelease
 from dinkster_security.documents import SecurityError
 from dinkster_security.host import SecurityHost
@@ -263,11 +252,6 @@ from dinkster_workers.catalog import (
     source_digest,
     worker_declarations_match_catalog,
 )
-from dinkster_workers.host import (
-    TYPE_PROVIDERS_ENV,
-    type_providers_from_env,
-    type_providers_to_env,
-)
 from dinkster_workers.host import load_pack as load_host_pack
 from dinkster_workers.manifest import add_pack_root_to_import_path, validate_registration_claims
 from dinkster_workers.preview_artifacts import PreviewArtifactPublisher
@@ -277,8 +261,6 @@ from dinkster_workers.saved_artifacts import SavedArtifactAuthority
 from dinkster_workers.session import WorkerDied
 from dinkster_workers.windows_sandbox import WindowsProcessLauncher
 from packaging.requirements import Requirement
-
-from dinkster.record_nodes import record_declarations, record_helpers
 
 from .composition_error import CompositionError
 from .extension_assets import read_module, resolve_frontend_modules
@@ -390,17 +372,6 @@ class _ReplicaWorkerPool:
         )
 
     @property
-    def secret_execution_available(self) -> bool | None:
-        capabilities = [
-            getattr(lane.worker, "secret_execution_available", None) for lane in self.lanes
-        ]
-        if any(capability is True for capability in capabilities):
-            return True
-        if all(capability is False for capability in capabilities):
-            return False
-        return None
-
-    @property
     def alive(self) -> bool:
         return all(lane.worker.alive for lane in self.lanes)
 
@@ -435,18 +406,6 @@ class _ReplicaWorkerPool:
         self, route: PackRoute, data: Mapping[str, object]
     ) -> dict[str, object]:
         return await self._first.call_pack_route(route, data)
-
-    async def call_pack_function(
-        self, request: PackFunctionRequest, on_progress: Callable[[float, str], None]
-    ) -> PackFunctionAnswer:
-        return await self._first.call_pack_function(request, on_progress)
-
-    async def call_lookup(self, function: str, args: Sequence[object]) -> object:
-        return await self._first.call_lookup(function, args)
-
-    @property
-    def lookup_marks(self) -> Mapping[str, LookupMark]:
-        return self._first.lookup_marks
 
     @property
     def compat_skips(self) -> Mapping[str, CompatGateDiagnostic]:
@@ -1486,31 +1445,15 @@ class Composition:
 def _merge_pack_entry(
     packs: dict[str, PackInfo], pack_id: str, info: PackInfo, source: str
 ) -> None:
-    """Merge execution parts' storage choices under one pack identity.
-
-    Other pack metadata must agree, including for shared compat entries.
-    """
+    """Table entries may repeat across specs only when identical (two compat
+    workers both contributing the shared "comfy" entry); a conflicting
+    redefinition is misconfiguration."""
     if pack_id == CORE_PACK_ID:
         raise CompositionError(f"{source}: pack id {CORE_PACK_ID!r} is reserved")
     existing = packs.get(pack_id)
-    if existing is not None:
-        storage = dict(existing.type_storage)
-        if replace(existing, type_storage=(), type_storage_choices=()) != replace(
-            info, type_storage=(), type_storage_choices=()
-        ) or any(
-            type_id in storage and storage[type_id] != provider
-            for type_id, provider in info.type_storage
-        ):
-            raise CompositionError(
-                f"{source}: pack id {pack_id!r} already declared with different info"
-            )
-        storage.update(info.type_storage)
-        info = replace(
-            info,
-            type_storage=tuple(sorted(storage.items())),
-            type_storage_choices=tuple(
-                sorted(set(existing.type_storage_choices) | set(info.type_storage_choices))
-            ),
+    if existing is not None and existing != info:
+        raise CompositionError(
+            f"{source}: pack id {pack_id!r} already declared with different info"
         )
     packs[pack_id] = info
 
@@ -1749,7 +1692,6 @@ class _PackRecord:
     extension_contributions: tuple[tuple[ExtensionScope, ContributionSurfaceDescriptor], ...] = ()
     tenant_registrations: _PackTenantRegistry | None = None
     owns_tenant_registrations: bool = True
-    record_makers: Mapping[str, type[Node]] = field(default_factory=dict)
 
 
 PackContractInput = tuple[PackManifest, PackSpec]
@@ -2023,7 +1965,6 @@ class _RemoteSurface:
     compat_skips: dict[str, dict[str, CompatGateDiagnostic]]
     vision_providers: tuple[VisionProvider, ...] | None
     generation_providers: tuple[GenerationProvider, ...] | None
-    record_makers: Mapping[str, type[Node]]
 
 
 @dataclass(frozen=True)
@@ -2048,7 +1989,6 @@ class _RemoteRecord:
     """The daemon's process-lifetime token at compose time. The session
     clears its own copy on death, so reattach compares against this record
     to tell a daemon restart from a transport-only reconnect."""
-    record_makers: Mapping[str, type[Node]] = field(default_factory=dict)
 
 
 class _PackTenantRegistry(ModelTenantRegistry):
@@ -2397,7 +2337,6 @@ class ServingComposer:
         self._cache_disk_budget = cache_disk_budget
         self._private_staging = _private_staging
         self._reusable_in_process = dict(_reusable_in_process or {})
-        self._planned_manifests: dict[str, PackManifest] = {}
         if composition_mode not in ("production", "development"):
             raise ValueError(f"invalid composition mode {composition_mode!r}")
         self._composition_mode: PackCompositionMode = composition_mode
@@ -2602,141 +2541,6 @@ class ServingComposer:
                 ) from exc
         return scratch
 
-    def _pack_infos(self, spec: PackSpec, manifest: PackManifest) -> dict[str, PackInfo]:
-        infos = (
-            dict(spec.packs)
-            if spec.packs is not None
-            else {
-                manifest.name: replace(
-                    pack_info_from_manifest(
-                        load_manifest(manifest.path) if manifest.part is not None else manifest
-                    ),
-                    source=f"local:{manifest.root.resolve()}",
-                )
-            }
-        )
-        if manifest.uses_types and manifest.name in infos:
-            providers = self._type_providers((manifest,))
-            infos[manifest.name] = replace(
-                infos[manifest.name],
-                type_storage=tuple(
-                    (type_id, providers.get(type_id, manifest).name)
-                    for type_id in sorted(manifest.uses_types)
-                ),
-            )
-        return infos
-
-    @staticmethod
-    def _pack_storage_infos(
-        records: Mapping[str, _PackRecord], registry: TypeRegistry
-    ) -> dict[str, PackInfo]:
-        """Project the shared host's storing, including its cold type registrations.
-
-        Isolated workers retain their launch-time providers. Host workers
-        share one registry, and execution prepares every matching cold host
-        type registration before resolving values.
-        """
-        host_records = tuple(record for record in records.values() if record.spec.in_process)
-        candidates: dict[str, set[str]] = {}
-        owners: dict[str, str] = {}
-        for record in host_records:
-            for info in record.delta.packs.values():
-                for type_id, provider in info.type_storage:
-                    choices = candidates.setdefault(type_id, set())
-                    if getattr(record.worker, "cold", False):
-                        choices.add(provider)
-                    elif storing := registry.storing_pack(type_id):
-                        choices.add(storing.partition("~")[0])
-            for type_id in record.worker.registered_types:
-                owners[type_id] = record.manifest.name
-        providers: dict[str, str] = {}
-        for type_id, choices in candidates.items():
-            storing = registry.storing_pack(type_id) if type_id in registry else None
-            if storing is not None and storing == registry.owner_of(type_id):
-                providers[type_id] = storing.partition("~")[0]
-            elif type_id in owners:
-                providers[type_id] = owners[type_id]
-            else:
-                if storing is not None:
-                    choices.add(storing.partition("~")[0])
-                providers[type_id] = min(choices, key=lambda name: (canonical_name(name), name))
-        infos: dict[str, PackInfo] = {}
-        for record in records.values():
-            for pack_id, info in record.delta.packs.items():
-                _merge_pack_entry(
-                    infos,
-                    pack_id,
-                    replace(
-                        info,
-                        type_storage=tuple(
-                            (type_id, providers[type_id]) for type_id, _ in info.type_storage
-                        ),
-                    )
-                    if record.spec.in_process
-                    else info,
-                    record.manifest.execution_id,
-                )
-        borrowers: dict[str, set[str]] = {}
-        claims = tuple(
-            claim for record in records.values() for claim in record.manifest.type_namespaces
-        )
-        for record in records.values():
-            for type_id in record.manifest.uses_types:
-                borrowers.setdefault(type_id, set()).add(record.manifest.name)
-        contested = {
-            type_id
-            for type_id, names in borrowers.items()
-            if len(names) > 1
-            and not any(type_id == claim or claim_covers(claim, type_id) for claim in claims)
-        }
-        return {
-            pack_id: replace(
-                info,
-                type_storage_choices=tuple(
-                    type_id for type_id, _ in info.type_storage if type_id in contested
-                ),
-            )
-            for pack_id, info in infos.items()
-        }
-
-    def _type_providers(self, manifests: Sequence[PackManifest]) -> dict[str, PackManifest]:
-        """Choose the pack that stores each type these packs use.
-
-        The owner stores its type whenever it is in the composition;
-        otherwise the using pack whose name sorts first does. Candidates
-        include packs planned for this composition but not added yet, so
-        the choice does not depend on the order packs are added in."""
-        pool = {
-            canonical_name(manifest.execution_id): manifest
-            for manifest in (
-                *self._planned_manifests.values(),
-                *(record.manifest for record in self._records.values()),
-                *manifests,
-            )
-        }
-        local = {canonical_name(manifest.execution_id) for manifest in manifests}
-        providers: dict[str, PackManifest] = {}
-        used = {type_id for manifest in manifests for type_id in manifest.uses_types}
-        for type_id in sorted(used):
-            owner = next(
-                (
-                    name
-                    for name, manifest in sorted(pool.items())
-                    if any(
-                        type_id == claim or claim_covers(claim, type_id)
-                        for claim in manifest.type_namespaces
-                    )
-                ),
-                None,
-            )
-            provider = owner or min(
-                (name for name, manifest in pool.items() if type_id in manifest.uses_types),
-                key=lambda name: (canonical_name(pool[name].name), name),
-            )
-            if provider not in local:
-                providers[type_id] = pool[provider]
-        return providers
-
     def _worker_environment(
         self,
         spec: PackSpec,
@@ -2744,10 +2548,6 @@ class ServingComposer:
     ) -> dict[str, str]:
         environment = {**self._worker_env, **spec.env}
         environment.pop(_ATTENTION_POLICY_ENV, None)
-        if providers := self._type_providers(manifests):
-            environment[TYPE_PROVIDERS_ENV] = type_providers_to_env(providers)
-        else:
-            environment.pop(TYPE_PROVIDERS_ENV, None)
         if scratch := self._scratch_directory(spec, manifests):
             environment[_PACK_SCRATCH_ENV] = str(scratch)
         else:
@@ -2855,8 +2655,7 @@ class ServingComposer:
             rw_binds.append(str(scratch))
             protected_rw_exceptions.append(str(scratch))
         pack_import_roots: list[str] = []
-        type_providers = type_providers_from_env(effective_env.get(TYPE_PROVIDERS_ENV))
-        for manifest in (*manifests, *type_providers.values()):
+        for manifest in manifests:
             pack_import_roots.append(str(manifest.root))
             add_pack_root_to_import_path(manifest, pack_import_roots)
         ro_binds.extend(pack_import_roots)
@@ -3422,26 +3221,6 @@ class ServingComposer:
         order, receipts = _resolve_pack_contracts(entries)
         return order, _composition_generation(entries, receipts, self._composition_mode)
 
-    def plan_pack_entries(self, entries: Sequence[PackSpec | Path | str]) -> None:
-        """Name every pack about to be added, before any is.
-
-        Choosing which pack stores a type that several packs use counts
-        planned packs, so a worker started early already uses the storing
-        of a pack added after it. A planned pack leaves the plan when its
-        add starts, whether or not it succeeds."""
-        planned: dict[str, PackManifest] = {}
-        composed = {canonical_name(name) for name in self._records}
-        for entry in entries:
-            spec = entry if isinstance(entry, PackSpec) else PackSpec(manifest=entry)
-            try:
-                manifest = load_manifest(resolve_manifest_path(spec.manifest), part=spec.part)
-            except Exception:  # noqa: BLE001 - its add reports the failure
-                continue
-            name = canonical_name(manifest.execution_id)
-            if name not in composed:
-                planned[name] = manifest
-        self._planned_manifests = planned
-
     def order_pack_entries(self, entries: Sequence[PackSpec | Path | str]) -> tuple[PackSpec, ...]:
         """Resolve a complete candidate set and order providers before consumers."""
         specs = tuple(
@@ -3460,7 +3239,6 @@ class ServingComposer:
                 )
             candidates[name] = (manifest, spec)
             new[name] = spec
-        self.plan_pack_entries(specs)
         order, _generation = self._resolve_contract_inputs(candidates)
         return tuple(new[name] for name in order if name in new)
 
@@ -3609,6 +3387,7 @@ class ServingComposer:
             if (schema := schemas.get(node_type)) is not None
             and (provider_input := schema.input("provider")) is not None
             and provider_input.hidden
+            and not provider_input.advanced
         )
 
     def _resolve_providers(
@@ -4146,7 +3925,7 @@ class ServingComposer:
         remote_names = frozenset(self._remotes)
         runtime_schemas = MappingProxyType(dict(self.composition.schemas))
         host_type_workers = tuple(
-            (record.worker, record.manifest.uses_types)
+            record.worker
             for record in self._records.values()
             if record.spec.in_process
             and record.manifest.types_entry is not None
@@ -4160,8 +3939,8 @@ class ServingComposer:
         )
 
         async def prepare_host_types(atoms: set[str]) -> None:
-            for host_worker, used_types in host_type_workers:
-                if atoms.intersection((*host_worker.catalog.types.atoms, *used_types)):
+            for host_worker in host_type_workers:
+                if atoms.intersection(host_worker.catalog.types.atoms):
                     await host_worker.ensure_started()
 
         def resolve_providers(graph: Graph) -> Graph:
@@ -4800,75 +4579,6 @@ class ServingComposer:
             self._check_worker_execution(record.worker)
             return await record.worker.call_pack_route(route, data)
 
-    async def call_pack_function(
-        self, request: PackFunctionRequest, on_progress: Callable[[float, str], None]
-    ) -> PackFunctionAnswer:
-        """Run a button's ``Call`` on the worker of the pack that owns its node type.
-
-        Only the lookup of the worker holds the composition lock: one slow
-        function must not hold up another call, a run or a reload."""
-        async with self._mutate:
-            pack = self._owners.get(request.node_type)
-            record = self._records.get(pack) if pack is not None else None
-            schema = record.worker.schemas.get(request.node_type) if record is not None else None
-            if record is None or declared_call(schema, request) is None:
-                raise PackFunctionRefused(
-                    "not-declared",
-                    FAILED_MESSAGE,
-                    f"{request.node_type} declares no Call of {request.function} with these writes",
-                )
-            self._check_worker_execution(record.worker)
-            worker = record.worker
-        return await worker.call_pack_function(request, on_progress)
-
-    def secret_worker_capability(
-        self, node_type: str, preferred_worker: str | None = None
-    ) -> bool | None:
-        """Only refuse early when every eligible execution arm is known incapable."""
-        arms = _provider_arms(self._topology.get(node_type, ()), preferred_worker, self._remotes)
-        capabilities = [
-            getattr(arm.execution_worker, "secret_execution_available", None) for arm in arms
-        ]
-        if any(capability is True for capability in capabilities):
-            return True
-        if capabilities and all(capability is False for capability in capabilities):
-            return False
-        return None
-
-    def _lookup_worker(self, node_type: str) -> Any:
-        owner = self._owners.get(node_type)
-        if owner is None:
-            return None
-        record = self._records.get(owner) or self._remotes.get(owner)
-        return None if record is None else record.worker
-
-    def lookup_marks(self, node_type: str) -> Mapping[str, LookupMark]:
-        """The marks of the lookups the pack that owns ``node_type`` declares."""
-        worker = self._lookup_worker(node_type)
-        return cast("Mapping[str, LookupMark]", getattr(worker, "lookup_marks", {}))
-
-    async def call_lookup(self, node_type: str, function: str, args: Sequence[object]) -> object:
-        """Call one declared lookup in the worker of the pack that owns ``node_type``.
-
-        The composition lock is held only to find the worker, so independent
-        calls never wait on each other or on a slow call. A sleeping worker is
-        started first; the time limit counts from when it can answer."""
-        async with self._mutate:
-            worker = self._lookup_worker(node_type)
-            if function not in getattr(worker, "lookup_marks", {}):
-                raise LookupCallError("lookup-unknown", f"{node_type} declares no {function}")
-            self._check_worker_execution(worker)
-        ensure_started = getattr(worker, "ensure_started", None)
-        if ensure_started is not None:
-            await ensure_started()
-        try:
-            async with asyncio.timeout(LOOKUP_TIME_LIMIT):
-                return await worker.call_lookup(function, args)
-        except TimeoutError:
-            raise LookupCallError("lookup-timeout") from None
-        except WorkerDied:
-            raise LookupCallError("lookup-failed", "the pack's worker stopped") from None
-
     async def read_frontend_module(self, pack: str, module: FrontendModule) -> bytes:
         async with self._mutate:
             record = self._records.get(pack)
@@ -5040,90 +4750,6 @@ class ServingComposer:
     def _require_available_inference(self, inputs: Mapping[str, Value]) -> None:
         del inputs
 
-    def _add_record_makers(
-        self,
-        schemas: dict[str, NodeSchema],
-        node_packs: dict[str, str],
-        manifest: PackManifest,
-        spec: PackSpec,
-        packs: Mapping[str, PackInfo],
-        replacing: Collection[str] = (),
-    ) -> dict[str, type[Node]]:
-        try:
-            makers = record_helpers(schemas.values())
-        except ValueError as exc:
-            raise CompositionError(f"{manifest.name}: {exc}") from exc
-        makers = {
-            node_type: node
-            for node_type, node in makers.items()
-            if any(
-                claim_covers(claim, node_type.rsplit(".", 1)[0])
-                for claim in (*manifest.namespaces, *manifest.type_namespaces)
-            )
-        }
-        for node_type in makers:
-            owner = self._owners.get(node_type)
-            if node_type in schemas or (owner is not None and owner not in replacing):
-                raise CompositionError(
-                    f"{manifest.name}: generated record node {node_type!r} collides"
-                )
-        generated = build_schemas(makers.values())
-        self._validate_record_migrations(manifest.name, schemas, generated)
-        attributed = {
-            node_type: spec.attribute(node_type) if spec.attribute else manifest.name
-            for node_type in generated
-        }
-        for node_type, pack_id in attributed.items():
-            if pack_id not in packs:
-                raise CompositionError(
-                    f"{manifest.name}: generated record node {node_type!r} attributes to "
-                    f"{pack_id!r}, which is not among this spec's pack entries"
-                )
-        schemas.update(generated)
-        node_packs.update(attributed)
-        return makers
-
-    def _validate_record_migrations(
-        self,
-        pack: str,
-        schemas: Mapping[str, NodeSchema],
-        generated: Mapping[str, NodeSchema],
-    ) -> None:
-        for node_type, schema in generated.items():
-            if not node_type.endswith(".make"):
-                continue
-            rules = [
-                rule
-                for carrier in schemas.values()
-                for rule in carrier.replacements
-                if rule.from_type == node_type and all(case.to == node_type for case in rule.cases)
-            ]
-            if any(not rule.from_signature or not rule.note.strip() for rule in rules):
-                raise CompositionError(
-                    f"{pack}: {node_type} migration requires from_signature "
-                    "and a note explaining how saved Make nodes are updated"
-                )
-            previous = self.composition.schemas.get(node_type)
-            if previous is None:
-                continue
-            added_required = [
-                spec.label or spec.id
-                for spec in schema.inputs
-                if spec.required
-                and spec.default is None
-                and ((old := previous.input(spec.id)) is None or not old.required)
-            ]
-            if added_required and not any(
-                rule.from_signature == schema_signature(previous) and not rule.from_version
-                for rule in rules
-            ):
-                raise CompositionError(
-                    f"{pack}: {node_type} adds required fields {added_required!r}; "
-                    "declare a same-type replacement with "
-                    f"from_signature={schema_signature(previous)!r} and a note explaining "
-                    "how saved Make nodes are updated"
-                )
-
     def _build_topology(
         self,
         records: Mapping[str, _PackRecord],
@@ -5226,33 +4852,12 @@ class ServingComposer:
                 ),
             )
             for node_type in record.delta.schemas:
-                if node_type in records_by_owned_type:
-                    other = records_by_owned_type[node_type].delta.pack
-                    raise CompositionError(
-                        f"node type {node_type!r} is declared by both "
-                        f"{other!r} and {record.delta.pack!r}"
-                    )
                 arms_by_type[node_type] = (
                     []
                     if node_type in record.schema_only
                     else [annotate_local(arm, record, node_type)]
                 )
                 records_by_owned_type[node_type] = record
-            if record.record_makers:
-                host = InProcessWorker(record.record_makers, self.composition._registry)
-                for node_type in record.record_makers:
-                    arms_by_type[node_type] = [
-                        ArmRecord(
-                            name=record.delta.pack,
-                            worker=ArmWorker(host, None),
-                            domain=self._core_domain,
-                            instance_token=lambda worker=host: worker.instance_token,
-                            default_cache_tag="record-maker:1",
-                            default_arm=record.delta.pack,
-                            owner_worker=host,
-                            implementation_pack=record.manifest.name,
-                        )
-                    ]
             body_records: list[tuple[tuple[str, ...], ArmRecord]] = []
             for local_arm, node_types in record.body_arms:
                 if isinstance(record.worker, _SingleJobWorkerPool):
@@ -5426,8 +5031,6 @@ class ServingComposer:
                 implementation_pack=remote.pack_name,
             )
             for node_type in remote.node_types:
-                if node_type in remote.record_makers:
-                    continue
                 appended = (
                     replace(remote_arm, execution_arm="native")
                     if compat_pack and node_type.startswith("dinkster.")
@@ -5465,21 +5068,6 @@ class ServingComposer:
                     arms_by_type[node_type] = [appended]
                 else:
                     arms.append(appended)
-            if remote.record_makers:
-                host = InProcessWorker(remote.record_makers, self.composition._registry)
-                for node_type in remote.record_makers:
-                    arms_by_type.setdefault(node_type, []).append(
-                        ArmRecord(
-                            name=remote.spec.name,
-                            worker=ArmWorker(host, None),
-                            domain=self._core_domain,
-                            instance_token=lambda worker=host: worker.instance_token,
-                            default_cache_tag="record-maker:1",
-                            default_arm=remote.spec.name,
-                            owner_worker=host,
-                            implementation_pack=remote.pack_name,
-                        )
-                    )
             for local_arm, node_types in remote.body_arms:
                 arm_name = f"{remote.spec.name}@{local_arm}"
                 selected = ArmRecord(
@@ -5630,9 +5218,7 @@ class ServingComposer:
                     continue
                 new_schema = schemas.get(node_type) if schemas is not None else None
                 if new_schema is None or schema_signature(new_schema) != schema_signature(
-                    remote.record_makers[node_type].define_schema()
-                    if node_type in remote.record_makers
-                    else remote.worker.schemas[node_type]
+                    remote.worker.schemas[node_type]
                 ):
                     blockers.setdefault(remote_name, []).append(node_type)
         return blockers
@@ -5656,8 +5242,8 @@ class ServingComposer:
         Validates against everything composed SO FAR - the same rules
         whether packs arrive all at once or one at a time - and returns
         the delta for a live server to announce. The delta's packs map may
-        repeat an existing entry when identical or when the shared host's
-        selected type storage changes."""
+        repeat an existing entry only when identical (two compat workers
+        both contributing the shared "comfy" entry)."""
         async with self._mutate:
             return await self._add_pack_locked(entry)
 
@@ -5667,8 +5253,6 @@ class ServingComposer:
         self.validate_specs((spec,))
         spec = self._policy_group_spec(spec)
         manifest = load_manifest(resolve_manifest_path(spec.manifest), part=spec.part)
-        # From here the pack is either composed or not installed at all.
-        self._planned_manifests.pop(canonical_name(manifest.execution_id), None)
         offline_partner = self._runtime_offline and manifest.node_source == "remote-gateway-catalog"
         if offline_partner:
             spec = replace(spec, require_catalog=True)
@@ -5799,7 +5383,18 @@ class ServingComposer:
         # nothing pinned them, and omission MEANS unpinned on the wire.
         # Specs that provide their own packs table (installer-managed,
         # compat workers) carry their own provenance untouched.
-        spec_packs = self._pack_infos(spec, manifest)
+        spec_packs = (
+            dict(spec.packs)
+            if spec.packs is not None
+            else {
+                manifest.name: replace(
+                    pack_info_from_manifest(
+                        load_manifest(manifest.path) if manifest.part is not None else manifest
+                    ),
+                    source=f"local:{manifest.root.resolve()}",
+                )
+            }
+        )
         # Validate against a STAGED copy; nothing below this line mutates
         # composed state until the commit point at the end. add_pack is
         # atomic: a pack that fails to start or validate leaves the
@@ -5826,7 +5421,6 @@ class ServingComposer:
                     yield
 
             loaded: list[Any] = []
-            type_providers = self._type_providers((manifest,))
 
             async def start_in_process() -> Any:
                 if offline_partner:
@@ -5842,7 +5436,6 @@ class ServingComposer:
                     import_from_pack_root=True,
                     registry=current_registry,
                     saved_preview_vault=self._saved_preview_vault,
-                    type_providers=type_providers,
                 )
                 loaded.append(loaded_worker)
                 self._validate_body_arms(manifest, loaded_worker)
@@ -5873,7 +5466,6 @@ class ServingComposer:
                         import_from_pack_root=True,
                         registry=staged_registry,
                         saved_preview_vault=self._saved_preview_vault,
-                        type_providers=type_providers,
                     )
             except BaseException:
                 if tenant_proxy is not None:
@@ -5955,9 +5547,6 @@ class ServingComposer:
                     )
                 delta_schemas[node_type] = schema
                 delta_node_packs[node_type] = pack_id
-            makers = self._add_record_makers(
-                delta_schemas, delta_node_packs, manifest, spec, spec_packs
-            )
             delta_choices: dict[str, tuple[str, ...]] = {}
             for choice_id, values in worker.combo_choices.items():
                 if not any(claim_covers(claim, choice_id) for claim in manifest.namespaces):
@@ -6063,7 +5652,6 @@ class ServingComposer:
                 else tenant_proxy
             ),
             owns_tenant_registrations=reused_in_process is None,
-            record_makers=makers,
         )
         staged_records = {**self._records, manifest.execution_id: record}
         snapshot: ExtensionSnapshot | None = None
@@ -6086,13 +5674,6 @@ class ServingComposer:
                 self._register_worker_renditions(staged_registry, manifest.execution_id, worker)
             if spec.host_types is not None:
                 spec.host_types(staged_registry)
-            host_packs = self._pack_storage_infos(staged_records, staged_registry)
-            changed_host_packs = {
-                pack_id: info
-                for pack_id, info in host_packs.items()
-                if staged_packs.get(pack_id) != info
-            }
-            staged_packs.update(changed_host_packs)
         except BaseException:
             if snapshot is not None and topology is not None:
                 await self._rollback_unpublished_generation(snapshot, topology)
@@ -6161,7 +5742,6 @@ class ServingComposer:
         changed_derived_choices = self._changed_derived_choices(old_derived_choices)
         delta = replace(
             delta,
-            packs={**delta.packs, **changed_host_packs},
             schemas={node_type: composition.schemas[node_type] for node_type in published_types},
             node_packs={
                 node_type: composition.node_packs[node_type] for node_type in published_types
@@ -6287,7 +5867,6 @@ class ServingComposer:
                 node_types=tuple(surface.composed),
                 pack_name=worker.pack,
                 body_arms=surface.body_arms,
-                record_makers=surface.record_makers,
                 vision_providers=surface.vision_providers,
                 generation_providers=surface.generation_providers,
                 instance_token=worker.instance_token,
@@ -6455,6 +6034,7 @@ class ServingComposer:
                 or bool(provider_input.widget.options)
                 or provider_input.widget.remote_route != expected_route
                 or not provider_input.hidden
+                or provider_input.advanced
             ):
                 raise CompositionError(
                     f"remote worker {spec.name!r}: {kind} provider declaration does not match "
@@ -6491,7 +6071,7 @@ class ServingComposer:
                 model_options = (
                     {
                         option.value if isinstance(option, ComboOption) else option
-                        for option in model_input.widget.static_options
+                        for option in model_input.widget.options
                     }
                     if isinstance(model_input.widget, ComboWidget)
                     else set()
@@ -6526,57 +6106,9 @@ class ServingComposer:
             if generation_providers is None
             else tuple(provider for provider in generation_providers if provider.node in composed)
         )
-        try:
-            selected = record_declarations(composed.values())
-            makers = {
-                node_type: node
-                for node_type, node in record_helpers(announced.values()).items()
-                if node_type.rsplit(".", 1)[0] in selected
-            }
-        except ValueError as exc:
-            raise CompositionError(f"remote worker {spec.name!r}: {exc}") from exc
-        if makers and worker.record_namespaces is None:
-            raise CompositionError(
-                f"remote worker {spec.name!r}: record declarations require recordNamespaces"
-            )
-        makers = {
-            node_type: node
-            for node_type, node in makers.items()
-            if any(
-                claim_covers(claim, node_type.rsplit(".", 1)[0])
-                for claim in worker.record_namespaces or ()
-            )
-        }
-        generated = build_schemas(makers.values())
-        self._validate_record_migrations(spec.name, announced, generated)
-        generated = {
-            node_type: replace(
-                schema,
-                replacements=tuple(
-                    rule
-                    for carrier in announced.values()
-                    for rule in carrier.replacements
-                    if rule.from_type == node_type
-                    and all(case.to == node_type for case in rule.cases)
-                ),
-            )
-            for node_type, schema in generated.items()
-        }
-        for node_type, schema in generated.items():
-            if node_type in announced:
-                raise CompositionError(
-                    f"remote worker {spec.name!r}: generated record node {node_type!r} collides"
-                )
-            owner = self._owners.get(node_type)
-            if owner is not None and owner != replacing:
-                if schema_signature(composition.schemas[node_type]) != schema_signature(schema):
-                    raise CompositionError(
-                        f"remote worker {spec.name!r}: generated record node {node_type!r} "
-                        f"does not match the schema signature served by {owner!r}"
-                    )
-        composed = {**composed, **generated}
-        # Authored node claims are enforced by the daemon. Generated helper
-        # claims arrive explicitly; reserved roots still require host trust.
+        # No namespace-claim check for remotes: the daemon side already
+        # enforced its own manifest claims, and engine-side claims do
+        # not cross the wire. Reserved roots still gate on host trust.
         delta_schemas: dict[str, NodeSchema] = {}
         delta_node_packs: dict[str, str] = {}
         for node_type, schema in composed.items():
@@ -6646,7 +6178,6 @@ class ServingComposer:
             compat_skips=delta_compat_skips,
             vision_providers=vision_providers,
             generation_providers=generation_providers,
-            record_makers=makers,
         )
 
     def _remote_owner_blockers(
@@ -6671,9 +6202,7 @@ class ServingComposer:
                 if remote_name == name or node_type not in remote.node_types:
                     continue
                 if new_schema is None or schema_signature(new_schema) != schema_signature(
-                    remote.record_makers[node_type].define_schema()
-                    if node_type in remote.record_makers
-                    else remote.worker.schemas[node_type]
+                    remote.worker.schemas[node_type]
                 ):
                     blockers.setdefault(remote_name, []).append(node_type)
         return blockers
@@ -6780,7 +6309,6 @@ class ServingComposer:
                 node_types=tuple(surface.composed),
                 pack_name=worker.pack,
                 body_arms=surface.body_arms,
-                record_makers=surface.record_makers,
                 vision_providers=surface.vision_providers,
                 generation_providers=surface.generation_providers,
                 instance_token=worker.instance_token,
@@ -6989,13 +6517,18 @@ class ServingComposer:
                         f"namespace {claim!r} claimed by {manifest.name!r} "
                         f"overlaps {held!r} claimed by {holder!r}"
                     )
-            promoted = (
-                isinstance(record.worker, LazyWorker)
-                and record.worker.declarations_changed
-                and spec == record.spec
-                and source_digest(manifest) == record.worker.catalog.source
+            spec_packs = (
+                dict(spec.packs)
+                if spec.packs is not None
+                else {
+                    manifest.name: replace(
+                        pack_info_from_manifest(
+                            load_manifest(manifest.path) if manifest.part is not None else manifest
+                        ),
+                        source=f"local:{manifest.root.resolve()}",
+                    )
+                }
             )
-            spec_packs = dict(record.delta.packs) if promoted else self._pack_infos(spec, manifest)
             # Stage the pack table as it would look after the swap: current
             # entries minus this pack's exclusive ids, then the new
             # declarations merged under the identical-or-new rule (a shared
@@ -7013,6 +6546,12 @@ class ServingComposer:
             }
             for pack_id, info in spec_packs.items():
                 _merge_pack_entry(staged_packs, pack_id, info, str(manifest.path))
+            promoted = (
+                isinstance(record.worker, LazyWorker)
+                and record.worker.declarations_changed
+                and spec == record.spec
+                and source_digest(manifest) == record.worker.catalog.source
+            )
             if promoted:
                 worker = await record.worker.ensure_started()
                 if not worker.alive:
@@ -7056,9 +6595,6 @@ class ServingComposer:
                         )
                     delta_schemas[node_type] = schema
                     delta_node_packs[node_type] = pack_id
-                makers = self._add_record_makers(
-                    delta_schemas, delta_node_packs, manifest, spec, spec_packs, (name,)
-                )
                 delta_choices: dict[str, tuple[str, ...]] = {}
                 for choice_id, values in worker.combo_choices.items():
                     if not any(claim_covers(claim, choice_id) for claim in manifest.namespaces):
@@ -7149,7 +6685,6 @@ class ServingComposer:
                 asset_roots=_pack_asset_roots(spec, manifest, spec_packs),
                 extension=manifest.extension if manifest.extension_declared else None,
                 extension_contributions=worker.extension_contributions,
-                record_makers=makers,
             )
             staged_records = dict(self._records)
             del staged_records[name]
@@ -7437,7 +6972,20 @@ class ServingComposer:
                             f"node type {node_type!r} is declared by both {prior!r} and {pack!r}"
                         )
                 member_spec = specs[pack]
-                spec_packs = self._pack_infos(member_spec, manifest)
+                spec_packs = (
+                    dict(member_spec.packs)
+                    if member_spec.packs is not None
+                    else {
+                        manifest.name: replace(
+                            pack_info_from_manifest(
+                                load_manifest(manifest.path)
+                                if manifest.part is not None
+                                else manifest
+                            ),
+                            source=f"local:{manifest.root.resolve()}",
+                        )
+                    }
+                )
                 for pack_id, info in spec_packs.items():
                     _merge_pack_entry(staged_pack_table, pack_id, info, str(manifest.path))
                 node_packs = {
@@ -7516,9 +7064,6 @@ class ServingComposer:
                             f"{prior!r} and {pack!r}"
                         )
                     compat_skips.setdefault(pack_id, {})[node_id] = diagnostic
-                makers = self._add_record_makers(
-                    announced, node_packs, manifest, member_spec, spec_packs, group_names
-                )
                 delta = replace(
                     old_record.delta,
                     schemas=announced,
@@ -7545,7 +7090,6 @@ class ServingComposer:
                     asset_roots=_pack_asset_roots(member_spec, manifest, spec_packs),
                     extension=manifest.extension if manifest.extension_declared else None,
                     extension_contributions=member.extension_contributions,
-                    record_makers=makers,
                 )
             staged_owners = {
                 node_type: pack
@@ -7653,8 +7197,7 @@ class ServingComposer:
         aggregate_skips: dict[str, dict[str, CompatGateDiagnostic]] = {}
         for pack in group_records:
             delta = staged_records[pack].delta
-            for pack_id, info in delta.packs.items():
-                _merge_pack_entry(aggregate_packs, pack_id, info, pack)
+            aggregate_packs.update(delta.packs)
             aggregate_choices.update(delta.choices)
             aggregate_lazy.update(delta.lazy_choices)
             for pack_id, skips in delta.compat_skips.items():
@@ -7783,7 +7326,6 @@ class ServingComposer:
             assert snapshot is not None
             old_derived_choices = self._current_derived_choices()
             old_choice_owners = dict(self._choice_owners)
-            old_packs = dict(composition.packs)
             staged_registry = composition._registry.copy()
             staged_registry.remove_pack_types(name)
             staged_registry.remove_relayed_renditions(name)
@@ -7808,11 +7350,7 @@ class ServingComposer:
             self._rebuild_registries()
             self._apply_derived_choices(derived_choices)
             changed_derived_choices = self._changed_derived_choices(old_derived_choices)
-            changed_packs = {
-                pack_id: info
-                for pack_id, info in composition.packs.items()
-                if old_packs.get(pack_id) != info
-            }
+            changed_packs: dict[str, PackInfo] = {}
             self._apply_inference_unavailable(inference_unavailable, changed_packs)
             self._publish_runtime(
                 topology,
@@ -7982,6 +7520,7 @@ class ServingComposer:
                     or bool(provider_input.widget.options)
                     or provider_input.widget.remote_route != expected_route
                     or not provider_input.hidden
+                    or provider_input.advanced
                 ):
                     raise CompositionError(
                         f"{provider_kind} provider {provider_id!r} choice {provider.choice!r} "
@@ -7994,7 +7533,7 @@ class ServingComposer:
                         model_options = (
                             {
                                 option.value if isinstance(option, ComboOption) else option
-                                for option in model_input.widget.static_options
+                                for option in model_input.widget.options
                             }
                             if isinstance(model_input.widget, ComboWidget)
                             else set()
@@ -8178,16 +7717,12 @@ class ServingComposer:
                     remote_route="",
                 ),
             )
-            self.composition.schemas[node_type] = (
-                replace(schema, body=replace_rows(schema.body, {"provider": displayed_input}))
-                if schema.body
-                else replace(
-                    schema,
-                    inputs=tuple(
-                        displayed_input if input_spec.id == "provider" else input_spec
-                        for input_spec in schema.inputs
-                    ),
-                )
+            self.composition.schemas[node_type] = replace(
+                schema,
+                inputs=tuple(
+                    displayed_input if input_spec.id == "provider" else input_spec
+                    for input_spec in schema.inputs
+                ),
             )
 
     def _rebuild_registries(self) -> None:
@@ -8215,14 +7750,8 @@ class ServingComposer:
         self._choice_owners.clear()
         self._choice_owners.update(dict.fromkeys(self._core_choices, CORE_PACK_ID))
         self._compat_skip_owners = {}
-        host_packs = self._pack_storage_infos(self._records, composition._registry)
         for name, record in self._records.items():
-            delta = record.delta
-            delta = replace(
-                delta,
-                packs={pack_id: host_packs[pack_id] for pack_id in delta.packs},
-            )
-            self._merge_delta_registrations(name, record.canonical, delta)
+            self._merge_delta_registrations(name, record.canonical, record.delta)
             for claim in record.claims:
                 self._claim_owners.setdefault(claim, name)
         for name, remote in self._remotes.items():
@@ -8235,8 +7764,7 @@ class ServingComposer:
         cleared registries (packs and remotes share this shape)."""
         composition = self.composition
         composition.schemas.update(delta.schemas)
-        for pack_id, info in delta.packs.items():
-            _merge_pack_entry(composition.packs, pack_id, info, name)
+        composition.packs.update(delta.packs)
         composition.node_packs.update(delta.node_packs)
         composition.choices.update(delta.choices)
         composition.lazy_choices.update(delta.lazy_choices)
@@ -8290,8 +7818,6 @@ class ServingComposer:
             register_asset_type(registry, resolver_from_env())
         if AUDIO_RECORD_TYPE in type_ids and AUDIO_RECORD_TYPE not in registry:
             register_asset_type(registry, resolver_from_env(), type_id=AUDIO_RECORD_TYPE)
-        if MOUNT_TYPE in type_ids and MOUNT_TYPE not in registry:
-            register_mount_type(registry)
         if SAVE_TARGET_TYPE in type_ids and SAVE_TARGET_TYPE not in registry:
             register_save_target_type(registry)
         if LOAD_3D_TYPE in type_ids and LOAD_3D_TYPE not in registry:

@@ -65,7 +65,6 @@ from dinkster_assets import (
     PublicAcquisitionReceiptStore,
     ResolverIndexError,
     ResolverSubscriptionStore,
-    is_digest,
     load_mounts,
     load_output_mount,
     require_region,
@@ -127,8 +126,7 @@ from dinkster_server import (
 )
 from dinkster_server.cleanup import CleanupPolicy, EngineReferences
 from dinkster_server.image_document import InvalidDocument, validate_document
-from dinkster_server.library import ASSET_GRANTS_KEY, run_owned_thread
-from dinkster_server.workflow_facts import is_node_number, number_write_refusal
+from dinkster_server.library import run_owned_thread
 from dinkster_values import MEBIBYTE
 from dinkster_workers import (
     ManifestError,
@@ -213,96 +211,12 @@ def _add_collaboration_routes(app: web.Application, database: Path | None) -> bo
             raise
         return False
 
-    class NumberLimits:
-        def remembers(self, document_kind: str, path: tuple[str | int, ...], value: object) -> bool:
-            return document_kind == "workflow" and is_node_number(path, value)
-
-        def refusal(
-            self,
-            document_kind: str,
-            before: object,
-            after: object,
-            held: Callable[[tuple[str | int, ...], object], bool],
-        ) -> dict[str, object] | None:
-            if document_kind != "workflow":
-                return None
-            return number_write_refusal(before, after, app[STATE_KEY].schemas, held)
-
-    def admit_document(request: web.Request, scope: str, kind: str, document: object) -> None:
-        if not isinstance(document, dict):
-            return
-        document = cast("dict[str, object]", document)
-        # Direct media descriptors; nested fields such as a Board asset's origin are metadata.
-        pending: list[object] = []
-        # Input values, searched at any depth for asset literals.
-        values: list[object] = []
-        if kind == "board":
-            items = cast("dict[str, dict[str, object]]", document["items"])
-            pending.extend(item["asset"] for item in items.values() if "asset" in item)
-            for item in items.values():
-                card_values = item.get("values")
-                if isinstance(card_values, dict):
-                    values.extend(cast("dict[str, object]", card_values).values())
-        elif kind == "image":
-            resources = cast("dict[str, dict[str, object]]", document["resources"])
-            pending.extend(resource for resource in resources.values() if "inline" not in resource)
-        elif kind == "workflow":
-            graphs = document.get("graphs")
-            if isinstance(graphs, dict):
-                # The same semantic values derive_workflow_requirements collects:
-                # node values and shared value sources, never view or extension data.
-                for graph in cast("dict[str, object]", graphs).values():
-                    if not isinstance(graph, dict):
-                        continue
-                    graph = cast("dict[str, object]", graph)
-                    nodes = graph.get("nodes")
-                    if isinstance(nodes, dict):
-                        for node in cast("dict[str, object]", nodes).values():
-                            if isinstance(node, dict):
-                                node_values = cast("dict[str, object]", node).get("values")
-                                if isinstance(node_values, dict):
-                                    values.extend(cast("dict[str, object]", node_values).values())
-                    sources = graph.get("valueSources")
-                    if isinstance(sources, dict):
-                        for source in cast("dict[str, object]", sources).values():
-                            if isinstance(source, dict) and "value" in source:
-                                values.append(cast("dict[str, object]", source)["value"])
-        digests: set[str] = set()
-        for value in pending:
-            if isinstance(value, dict):
-                digest = cast("dict[str, object]", value).get("digest")
-                if isinstance(digest, str) and is_digest(digest):
-                    digests.add(digest)
-        while values:
-            value = values.pop()
-            if isinstance(value, dict):
-                fields = cast("dict[str, object]", value)
-                digest = fields.get("digest")
-                if isinstance(digest, str) and is_digest(digest):
-                    digests.add(digest)
-                values.extend(fields.values())
-            elif isinstance(value, list):
-                values.extend(cast("list[object]", value))
-        if not digests:
-            return
-        resolve_scope(principal_for(request), "assets:read", scope)
-        store = app.get(ASSET_GRANTS_KEY)
-        # Admission and session mutation are synchronous, with no await between them.
-        if store is None or any(not store.has_asset_grant(scope, digest) for digest in digests):
-            raise web.HTTPNotFound(
-                text='{"error": "asset not held here"}',
-                content_type="application/json",
-                headers={"Cache-Control": "no-store"},
-            )
-
     collab.install_session_extension(
         app,
         database=database,
         snapshot_validator=_validate_collaboration_snapshot,
         principal_for=principal_for,
         resolve_scope=resolve_scope,
-        write_check=NumberLimits(),
-        document_admission=admit_document,
     )
     return True
 
@@ -589,7 +503,6 @@ _REMOTE_FAKE_OUTCOME_ENV = "DINKSTER_REMOTE_FAKE_OUTCOME"
 _IDENTITY_JWKS_URL_ENV = "DINKSTER_IDENTITY_JWKS_URL"
 _IDENTITY_ISSUER_ENV = "DINKSTER_IDENTITY_ISSUER"
 _IDENTITY_AUDIENCE_ENV = "DINKSTER_IDENTITY_AUDIENCE"
-_IDENTITY_OWNER_SCOPE_ENV = "DINKSTER_IDENTITY_OWNER_SCOPE"
 _FEDERATED_ASSET_PATHS = {
     "catalog": "/api/catalog",
     "candidates": "/api/catalog/candidates",
@@ -1379,12 +1292,6 @@ def main(argv: list[str] | None = None) -> None:
         help="drop execution logs of runs that finished more than DAYS ago (default: 30)",
     )
     parser.add_argument(
-        "--no-upload-size-limit",
-        action="store_true",
-        help="disable upload size limits on a standalone engine (off by default); "
-        "managed environments use dinkster-env uploads",
-    )
-    parser.add_argument(
         "--allow-mount-changes",
         action="store_true",
         help="enable POST/DELETE /api/mounts: grant and revoke filesystem "
@@ -1441,14 +1348,6 @@ def main(argv: list[str] | None = None) -> None:
         default=os.environ.get(_IDENTITY_AUDIENCE_ENV, ""),
         metavar="AUDIENCE",
         help="expected identity-service token audience (default: $DINKSTER_IDENTITY_AUDIENCE)",
-    )
-    parser.add_argument(
-        "--identity-owner-scope",
-        default=os.environ.get(_IDENTITY_OWNER_SCOPE_ENV, ""),
-        metavar="SCOPE",
-        help="identity scope this engine belongs to, such as project:<id>; only its "
-        "administrators change settings and deployment secrets "
-        "(default: $DINKSTER_IDENTITY_OWNER_SCOPE; unset means no identity account does)",
     )
     parser.add_argument(
         "--federated-assets-store",
@@ -1670,46 +1569,14 @@ def _serve(
         args.no_default_packs = True
     if args.selected_packs and args.generation is None:
         parser.error("--selected-packs requires --generation")
-    if args.no_upload_size_limit and args.generation is not None:
-        parser.error("managed upload limits are configured with dinkster-env uploads")
     pack_selection: Mapping[str, object] | None = None
-    upload_limits: dict[str, int] | None = None if args.no_upload_size_limit else {}
+    upload_limits: dict[str, int] = {}
     response_compression = False
     runtime_offline = False
     excluded_nodes: list[str] = []
     scratch_root: Path | None = None
     preview_root: Path | None = None
     previous_preview_roots: tuple[Path, ...] = ()
-    secret_base_available = True
-    if args.generation is not None:
-        secret_base_available = False
-        try:
-            record = json.loads((args.generation / "build.json").read_bytes())
-            if not isinstance(record, dict) or record.get("format") != "dinkster.generation/1":
-                raise ValueError("unsupported snapshot format")
-            base_path = args.generation / "base-manifest.json"
-            if base_path.exists() or base_path.is_symlink():
-                base_data = base_path.read_bytes()
-                files = record.get("files", {})
-                if (
-                    base_path.is_symlink()
-                    or not isinstance(files, dict)
-                    or "sha256:" + hashlib.sha256(base_data).hexdigest()
-                    != files.get("base-manifest.json")
-                ):
-                    raise ValueError("snapshot base manifest differs from its inventory")
-                base = json.loads(base_data)
-                if not isinstance(base, dict) or (
-                    base.get("format") != "dinkster.base/1"
-                    or base.get("variant") != record.get("variant")
-                    or base.get("id") != record.get("base")
-                    or type(base.get("workerProtocol")) is not int
-                    or base["workerProtocol"] < 1
-                ):
-                    raise ValueError("snapshot base identity or worker protocol is invalid")
-                secret_base_available = base["workerProtocol"] >= 15
-        except (OSError, ValueError) as exc:
-            parser.error(f"invalid snapshot secret policy: {exc}")
     if args.generation is not None:
         from dinkster_supervisor.environment_listener import (
             read_response_compression,
@@ -1736,10 +1603,7 @@ def _serve(
                     settings.get("responseCompression", False)
                 )
                 runtime_offline = read_runtime_offline(settings.get("runtimeOffline", False))
-                upload_limits = read_upload_limits(
-                    settings.get("uploadLimits"),
-                    no_upload_size_limit=settings.get("noUploadSizeLimit", False),
-                )
+                upload_limits = read_upload_limits(settings.get("uploadLimits", {}))
                 excluded_nodes = read_node_exclusions(settings.get("excludedNodeTypes", []))
                 scratch_directory = read_scratch_storage(settings.get("scratchStorage", {}))
                 if scratch_directory is not None:
@@ -1800,7 +1664,6 @@ def _serve(
         _IDENTITY_JWKS_URL_ENV,
         _IDENTITY_ISSUER_ENV,
         _IDENTITY_AUDIENCE_ENV,
-        _IDENTITY_OWNER_SCOPE_ENV,
     ):
         os.environ.pop(name, None)
     identity_values = (
@@ -1813,17 +1676,11 @@ def _serve(
             "identity token authentication requires --identity-jwks-url, "
             "--identity-issuer, and --identity-audience"
         )
-    if args.identity_owner_scope and not all(identity_values):
-        parser.error("--identity-owner-scope requires identity token authentication")
     try:
         static_authenticator = load_authenticator(Path(args.auth)) if args.auth else None
     except AuthError as exc:
         raise SystemExit(str(exc)) from exc
-    token_authenticator = (
-        TokenAuthenticator(*identity_values, owner_scope=args.identity_owner_scope or None)
-        if all(identity_values)
-        else None
-    )
+    token_authenticator = TokenAuthenticator(*identity_values) if all(identity_values) else None
     if static_authenticator is not None and token_authenticator is not None:
         authenticator = CompositeAuthenticator(static_authenticator, token_authenticator)
     else:
@@ -1915,7 +1772,6 @@ def _serve(
     # Each remote's budgets land on its qualified devices before persisted
     # and CLI entries apply, so those still win on collision.
     merge_remote_budgets(memory_budgets, remote_specs)
-    default_memory_budgets = dict(memory_budgets)
     memory_source: SettingsSource = "config" if memory_budgets else "default"
     persisted_budgets = persisted_settings.get("memory-budgets")
     if persisted_budgets is not None:
@@ -2061,7 +1917,6 @@ def _serve(
         persisted_values=None if library_helper is not None else persisted_settings,
         features=features,
         environment=environment if library_helper is not None else None,
-        defaults={"memory-budgets": default_memory_budgets},
     )
 
     if args.allow_mount_changes and not args.library_root:
@@ -2567,7 +2422,6 @@ def _serve(
             else _order_default_pack_specs(composer, specs, resolved_default_pack_count)
         )
         composer.validate_specs(specs)
-        composer.plan_pack_entries(specs)
         if args.prepare_stale_catalogs or (
             args.generation is None
             and Path(__file__).with_name("official_packs").joinpath("official-packs.lock").is_file()
@@ -2643,13 +2497,9 @@ def _serve(
                 local_resolver=(mount_service.table if mount_service is not None else None),
                 project_folders_for=(mount_service.project_context if mount_service else None),
                 upload_writer=AssetWriter(mount_service.table) if mount_service else None,
-                import_mount=(
-                    lambda project: (
-                        (mount_service.projects.input(project, import_mount) or import_mount)
-                        if mount_service
-                        else import_mount
-                    )
-                ),
+                import_mount=import_mount,
+                acquire_model=model_downloads.acquire if model_downloads else None,
+                model_destination=model_downloads.destination if model_downloads else None,
                 model_sources_for_name=TemplateModelSources().for_name,
                 disabled_model_name_locations=(
                     model_downloads.disabled_name_locations if model_downloads else None
@@ -2765,21 +2615,11 @@ def _serve(
                     resolution_store.replace_mount_snapshot(scopes, ())
                 else:
                     mount_service.attach_resolution_store(resolution_store, scopes)
-
-            async def prepare_project_run(project: str) -> None:
-                if mount_service is not None:
-                    output = mount_service.project_context(project).output_mount
-                    if output is not None and output in mount_service.table.pending():
-                        await mount_service.scan(app, output, pending_only=True)
-
             redactor = PathRedactor(redaction_roots)
             app = create_app(
                 make_engine,
                 composition.schemas,
                 pack_route_dispatch=composer.call_pack_route,
-                pack_function_dispatch=composer.call_pack_function,
-                lookup_dispatch=composer.call_lookup,
-                lookup_marks=composer.lookup_marks,
                 frontend_module_read=composer.read_frontend_module,
                 max_running_jobs=max_running_jobs,
                 governor=governor,
@@ -2809,12 +2649,6 @@ def _serve(
                 choice_owners=composition.choice_owners,
                 compat_skips=composition.compat_skips,
                 settings=runtime_settings,
-                secret_execution_available=secret_base_available,
-                secret_worker_capability=composer.secret_worker_capability,
-                secrets_root=Path(
-                    os.environ.get("DINKSTER_HOME", Path.home() / ".dinkster")
-                ).expanduser()
-                / "node-secrets",
                 pack_settings_root=(
                     library_helper
                     if library_helper is not None
@@ -2831,7 +2665,6 @@ def _serve(
                 workers=lambda: composer.workers(remote_specs),
                 place_execution=composer.place_execution,
                 full_free=composer.full_free,
-                prepare_project_run=prepare_project_run,
                 prepare_remote_run=prepare_remote_run if account is not None else None,
                 finish_remote_run=finish_remote_run if account is not None else None,
                 federated_asset_paths=(

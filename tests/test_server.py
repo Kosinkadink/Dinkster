@@ -25,7 +25,7 @@ from dinkster_engine import (
     EventListener,
     ExecutionRuntime,
 )
-from dinkster_graph import Graph, GraphNode, Link, RegionNode, RegionOutput, graph_to_wire, validate
+from dinkster_graph import Graph, GraphNode, Link, graph_to_wire, validate
 from dinkster_memory import (
     ConsumerItem,
     MemoryGovernor,
@@ -40,15 +40,11 @@ from dinkster_protocol import (
     PackSettingsSchema,
 )
 from dinkster_schema import (
-    Choice,
-    Formula,
-    Input,
+    InputSpec,
     MappingSource,
     Node,
     NodeSchema,
-    NumberWidget,
-    Option,
-    Output,
+    OutputSpec,
     ReplacementCase,
     ReplacementRule,
     TypeExpr,
@@ -77,6 +73,7 @@ from dinkster_values import (
     register_core_types,
     register_curve_type,
 )
+from dinkster_values.model import PyObjPayload, Value, ValueMeta
 from dinkster_workers import InProcessWorker
 from dinkster_workers.catalog import CatalogTypes
 from scaffold_nodes import (
@@ -97,7 +94,8 @@ class Echo(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.echo",
-            body=(Input("text", STRING), Output("out", STRING)),
+            inputs=(InputSpec("text", STRING),),
+            outputs=(OutputSpec("out", STRING),),
         )
 
     @classmethod
@@ -110,7 +108,8 @@ class Shout(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.shout",
-            body=(Input("text", STRING), Output("out", STRING)),
+            inputs=(InputSpec("text", STRING),),
+            outputs=(OutputSpec("out", STRING),),
         )
 
     @classmethod
@@ -128,7 +127,8 @@ class Sleeper(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.sleeper",
-            body=(Input("tag", STRING), Output("out", STRING)),
+            inputs=(InputSpec("tag", STRING),),
+            outputs=(OutputSpec("out", STRING),),
             idempotent=False,  # never coalesced/cached across tests
         )
 
@@ -144,7 +144,8 @@ class Boom(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.boom",
-            body=(Input("tag", STRING), Output("out", STRING)),
+            inputs=(InputSpec("tag", STRING),),
+            outputs=(OutputSpec("out", STRING),),
         )
 
     @classmethod
@@ -157,7 +158,8 @@ class ShapeBoom(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.shape_boom",
-            body=(Input("layout", STRING), Output("out", STRING)),
+            inputs=(InputSpec("layout", STRING),),
+            outputs=(OutputSpec("out", STRING),),
         )
 
     @classmethod
@@ -180,7 +182,8 @@ class Previewer(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.previewer",
-            body=(Input("text", STRING), Output("out", STRING)),
+            inputs=(InputSpec("text", STRING),),
+            outputs=(OutputSpec("out", STRING),),
             idempotent=False,  # never cached: events must fire every run
         )
 
@@ -198,7 +201,8 @@ class Splitter(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.splitter",
-            body=(Input("text", STRING), Output("words", TypeExpr.list_of(STRING))),
+            inputs=(InputSpec("text", STRING),),
+            outputs=(OutputSpec("words", TypeExpr.list_of(STRING)),),
         )
 
     @classmethod
@@ -305,41 +309,6 @@ class MappingAuthenticator:
 
     async def authenticate(self, token: str) -> Principal | None:
         return self.principals.get(token)
-
-
-def test_numeric_limit_diagnostics_name_cycles_without_rejecting_the_catalog() -> None:
-    async def scenario() -> None:
-        integer = TypeExpr.concrete("INT")
-        limited = NodeSchema(
-            node_type="test.limited",
-            body=(
-                Input("amount", integer, pin=False, widget=NumberWidget(max=Formula("cap"))),
-                Input("cap", integer, pin=False, default=0, automatic=Formula("amount - 1")),
-                Input("other", integer, pin=False, widget=NumberWidget(min=Formula("floor"))),
-                Input("floor", integer, pin=False),
-            ),
-        )
-        client = TestClient(
-            TestServer(create_app(make_engine, {**SCHEMAS, "test.limited": limited}))
-        )
-        await client.start_server()
-        try:
-            response = await client.get("/api/diagnostics")
-            assert response.status == 200
-            problems = (await response.json())["numericLimitProblems"]
-            assert len(problems) == 1
-            assert problems[0]["nodeType"] == "test.limited"
-            assert problems[0]["field"] == "amount"
-            assert problems[0]["limit"] == "max"
-            assert problems[0]["cycle"] == ["amount", "cap", "amount"]
-            assert "treated as unknown" in problems[0]["message"]
-            catalog = await client.get("/api/nodes")
-            assert catalog.status == 200
-            assert "test.limited" in (await catalog.json())["nodes"]
-        finally:
-            await client.close()
-
-    run_scenario(scenario())
 
 
 def test_authentication_failures_are_structured_and_never_echo_tokens() -> None:
@@ -851,7 +820,6 @@ def test_node_catalog_reports_run_validation_type_acceptance(cold: bool) -> None
         registry = TypeRegistry()
         register_core_types(registry)
         atoms = ("compat.value", "native.value", "other.value", "incoming.value")
-        registry.claim_types("native-pack~plain", ("native",))
         pairs = {"compat.value": "native.value", "native.value": "compat.value"}
         if cold:
             authority = CatalogTypeRegistry(
@@ -906,10 +874,7 @@ def test_node_catalog_reports_run_validation_type_acceptance(cold: bool) -> None
         async with TestClient(TestServer(create_app(factory, SCHEMAS))) as client:
             response = await client.get("/api/nodes")
             assert response.status == 200
-            catalog = await response.json()
-            assert catalog["typeOwners"]["native.value"] == "native-pack"
-            assert catalog["typeOwners"]["other.value"] is None
-            facts = catalog["dinkster"]["typeAcceptance"]
+            facts = (await response.json())["dinkster"]["typeAcceptance"]
             assert facts["atoms"]["native.value"] == (
                 ["compat.value", "incoming.value", "native.value"]
                 if cold
@@ -954,8 +919,8 @@ def test_node_catalog_reports_run_validation_type_acceptance(cold: bool) -> None
                 ),
             ):
                 schemas = {
-                    "source": NodeSchema("source", body=(Output("value", source),)),
-                    "sink": NodeSchema("sink", body=(Input("value", expected),)),
+                    "source": NodeSchema("source", outputs=(OutputSpec("value", source),)),
+                    "sink": NodeSchema("sink", inputs=(InputSpec("value", expected),)),
                 }
                 problems = validate(graph, schemas, ["sink"], known_types=authority)
                 assert (not problems) is accepted, (source, problems)
@@ -999,495 +964,6 @@ def test_host_node_unavailability_is_visible_and_refused_before_queueing() -> No
             assert rejected["message"] == reason
             assert rejected["problems"][0]["nodeId"] == "s"
             assert app[STATE_KEY].queue.get("c1", "j1") is None
-
-    run_scenario(scenario())
-
-
-@pytest.mark.parametrize(
-    ("execution_available", "worker_capability"),
-    [(False, True), (True, False), (True, None), (True, True)],
-)
-def test_queue_requires_the_submitters_secret_but_allows_optional_and_inactive_rows(
-    execution_available: bool,
-    worker_capability: bool | None,
-) -> None:
-    class SecretConsumer(Node):
-        @classmethod
-        def define_schema(cls) -> NodeSchema:
-            return NodeSchema(
-                node_type="test.secret_consumer",
-                body=(
-                    Choice(
-                        "mode",
-                        options=(
-                            Option(
-                                "required",
-                                rows=(
-                                    Input(
-                                        "key", STRING, default="service_key", secret=True, pin=False
-                                    ),
-                                ),
-                            ),
-                            Option(
-                                "optional",
-                                rows=(
-                                    Input(
-                                        "optional_key",
-                                        STRING,
-                                        default="service_key",
-                                        secret=True,
-                                        pin=False,
-                                        required=False,
-                                    ),
-                                ),
-                            ),
-                            Option("plain"),
-                        ),
-                        default="required",
-                    ),
-                    Output("out", STRING),
-                ),
-            )
-
-        @classmethod
-        def execute(cls, **kwargs: object) -> Mapping[str, object]:
-            return cls.outputs(out="done")
-
-    async def scenario() -> None:
-        registry = TypeRegistry()
-        register_core_types(registry)
-        schemas = build_schemas([SecretConsumer])
-
-        def engine(on_event: EventListener) -> Engine:
-            return Engine(
-                schemas=schemas,
-                registry=registry,
-                worker=InProcessWorker(build_node_types([SecretConsumer]), registry),
-                cache=MemoryLRUCache(),
-                on_event=on_event,
-            )
-
-        alice = Principal("alice", {"local": frozenset({"jobs:submit", "secrets:use"})})
-        bob = Principal("bob", {"local": frozenset({"jobs:submit"})})
-        admin = Principal("admin", {"local": frozenset({"settings:write"})})
-        app = create_app(
-            engine,
-            schemas,
-            authenticator=MappingAuthenticator({"alice": alice, "bob": bob, "admin": admin}),
-            secret_execution_available=execution_available,
-            secret_worker_capability=lambda node_type, preferred_worker: worker_capability,
-        )
-        app[STATE_KEY].queue.pause()
-        graph = Graph(
-            nodes={
-                "consumer": GraphNode("test.secret_consumer", slot_variants={"mode": "required"})
-            }
-        )
-        async with TestClient(TestServer(app)) as client:
-            sequence = 0
-
-            async def submit(who: str, document: Graph = graph) -> aiohttp.ClientResponse:
-                nonlocal sequence
-                sequence += 1
-                return await client.post(
-                    "/api/jobs",
-                    json=submit_body(document, list(document.nodes), jobId=str(sequence)),
-                    headers={"Authorization": "Bearer " + who},
-                )
-
-            if not execution_available or worker_capability is False:
-                plain = Graph(
-                    nodes={
-                        "consumer": GraphNode(
-                            "test.secret_consumer", slot_variants={"mode": "plain"}
-                        )
-                    }
-                )
-                assert (await submit("alice", plain)).status == 202
-                optional = Graph(
-                    nodes={
-                        "consumer": GraphNode(
-                            "test.secret_consumer", slot_variants={"mode": "optional"}
-                        )
-                    }
-                )
-                assert (await submit("alice", optional)).status == 202
-                saved = await client.put(
-                    "/api/secrets/service_key",
-                    json={"value": "synthetic-unavailable-base-key"},
-                    headers={"Authorization": "Bearer alice"},
-                )
-                assert saved.status == 200
-                for document in (graph, optional):
-                    refused = await submit("alice", document)
-                    assert refused.status == 409
-                    payload = await refused.json()
-                    assert payload["error"] == "secrets-not-ready"
-                    assert payload["problems"] == [
-                        {
-                            "code": "secret-channel-unavailable",
-                            "message": "This dependency base does not support secret execution"
-                            if not execution_available
-                            else "This worker does not support secret execution",
-                            "nodeId": "consumer",
-                            "inputId": "mode.key" if document is graph else "mode.optional_key",
-                        }
-                    ]
-                    assert app[STATE_KEY].queue.get("c1", str(sequence)) is None
-                presence = await client.get(
-                    "/api/secrets/service_key", headers={"Authorization": "Bearer alice"}
-                )
-                assert (await presence.json())["set"] is True
-                assert (await submit("alice", plain)).status == 202
-                return
-
-            missing = await submit("alice")
-            assert missing.status == 409
-            assert missing.headers["Cache-Control"] == "no-store"
-            absent = await missing.json()
-            assert absent == {
-                "error": "secrets-not-ready",
-                "problems": [
-                    {
-                        "code": "secret-not-set",
-                        "message": "A required secret is not set",
-                        "nodeId": "consumer",
-                        "inputId": "mode.key",
-                        "action": "Set secret",
-                        "name": "service_key",
-                    }
-                ],
-            }
-            assert app[STATE_KEY].queue.get("c1", "1") is None
-            for mode in ("optional", "plain"):
-                response = await submit(
-                    "alice",
-                    Graph(
-                        nodes={
-                            "consumer": GraphNode(
-                                "test.secret_consumer", slot_variants={"mode": mode}
-                            )
-                        }
-                    ),
-                )
-                assert response.status == 202, await response.text()
-            response = await client.put(
-                "/api/secrets/service_key",
-                json={"scope": "deployment", "value": "deployment-credential-not-public"},
-                headers={"Authorization": "Bearer admin"},
-            )
-            assert response.status == 200
-            denied = await submit("bob")
-            assert denied.status == 409
-            assert await denied.json() == absent
-            accepted = await submit("alice")
-            assert accepted.status == 202, await accepted.text()
-            duplicate_from_bob = await client.post(
-                "/api/jobs",
-                json=submit_body(graph, list(graph.nodes), jobId=str(sequence)),
-                headers={"Authorization": "Bearer bob"},
-            )
-            assert duplicate_from_bob.status == 409
-            assert (await duplicate_from_bob.json())["error"] == "job-key-in-use"
-            response = await client.put(
-                "/api/secrets/service_key",
-                json={"value": "bob-private-credential"},
-                headers={"Authorization": "Bearer bob"},
-            )
-            assert response.status == 200
-            accepted = await submit("bob")
-            assert accepted.status == 202, await accepted.text()
-            response = await client.delete(
-                "/api/secrets/service_key", headers={"Authorization": "Bearer bob"}
-            )
-            assert response.status == 200
-            nested = Graph(
-                nodes={
-                    "group": RegionNode(
-                        kind="map",
-                        body=graph,
-                        ports={"index": TypeExpr.concrete("INT")},
-                        inputs={"index": [1]},
-                        element_ports=("index",),
-                        outputs={"result": RegionOutput(Link("consumer", "out"))},
-                    )
-                }
-            )
-            missing = await submit("bob", nested)
-            assert missing.status == 409
-            assert (await missing.json())["problems"][0]["nodeId"] == "group/consumer"
-            invalid = await submit(
-                "alice",
-                Graph(
-                    nodes={
-                        "consumer": GraphNode(
-                            "test.secret_consumer",
-                            {"mode.key": Link("consumer", "out")},
-                            slot_variants={"mode": "required"},
-                        )
-                    }
-                ),
-            )
-            assert invalid.status == 409
-            assert (await invalid.json())["problems"][0]["code"] == "invalid-secret-name"
-
-    run_scenario(scenario())
-
-
-def test_secret_accounts_deployment_fallback_and_private_persistence(tmp_path: Path) -> None:
-    from dinkster_server.secrets import SECRETS_KEY
-
-    alice = Principal("alice", {"local": frozenset({"secrets:use"})})
-    bob = Principal("bob", {"local": frozenset()})
-    administrator = Principal("administrator", {"local": frozenset({"settings:write"})})
-    agent = Principal(
-        "alice", {"local": frozenset({"secrets:use", "settings:write"})}, kind="agent"
-    )
-    authenticator = MappingAuthenticator(
-        {"alice": alice, "bob": bob, "admin": administrator, "agent": agent}
-    )
-    root = tmp_path / "secrets"
-    deployment_value = "test-only-deployment-credential-271"
-    personal_value = "test-only-personal-credential-683"
-    bob_value = "test-only-bob-credential-919"
-    unset = {"name": "service_key", "set": False, "source": None, "fallback": False}
-
-    async def scenario() -> None:
-        app = create_app(make_engine, SCHEMAS, authenticator=authenticator, secrets_root=root)
-        async with TestClient(TestServer(app)) as client:
-
-            async def call(
-                method: str, who: str, path: str = "/api/secrets/service_key", **kwargs: Any
-            ) -> dict[str, Any]:
-                response = await client.request(
-                    method, path, headers={"Authorization": "Bearer " + who}, **kwargs
-                )
-                text = await response.text()
-                assert deployment_value not in text and personal_value not in text
-                assert bob_value not in text
-                assert response.headers.get("Cache-Control") == "no-store"
-                assert response.status == 200, text
-                body = await response.json()
-                assert body.pop("canManageDeployment") is (who == "admin")
-                return body
-
-            assert (await client.get("/api/secrets/service_key")).status == 401
-            for who in ("bob", "agent", "admin"):
-                assert await call("GET", who) == unset
-            await call("PUT", "admin", json={"scope": "deployment", "value": deployment_value})
-            # Existence is indistinguishable from absence without deployment permission.
-            assert await call("GET", "bob") == unset
-            assert await call("GET", "alice") == {
-                "name": "service_key",
-                "set": True,
-                "source": "deployment",
-                "fallback": False,
-            }
-            for who in ("alice", "bob", "agent"):
-                response = await client.put(
-                    "/api/secrets/service_key",
-                    json={"scope": "deployment", "value": "must-not-replace"},
-                    headers={"Authorization": "Bearer " + who},
-                )
-                assert response.status == 403
-            assert await call("PUT", "alice", json={"value": personal_value}) == {
-                "name": "service_key",
-                "set": True,
-                "source": "account",
-                "fallback": True,
-            }
-            await call("PUT", "bob", json={"value": bob_value})
-            await call("PUT", "alice", "/api/secrets/alice_only", json={"value": personal_value})
-            await call("PUT", "bob", "/api/secrets/bob_only", json={"value": bob_value})
-            await call(
-                "PUT",
-                "admin",
-                "/api/secrets/deployment_only",
-                json={"scope": "deployment", "value": deployment_value},
-            )
-            assert await call("GET", "alice", "/api/secrets") == {
-                "names": ["alice_only", "deployment_only", "service_key"]
-            }
-            assert await call("GET", "bob", "/api/secrets") == {
-                "names": ["bob_only", "service_key"]
-            }
-            assert await call("GET", "admin", "/api/secrets") == {
-                "names": ["deployment_only", "service_key"]
-            }
-            store = app[SECRETS_KEY]
-            assert store.resolve(alice, "service_key") == (personal_value, "account", True)
-            assert store.resolve(bob, "service_key") == (bob_value, "account", False)
-            for invalid in ({"value": ""}, {"value": 3}, {"value": "x", "scope": []}):
-                response = await client.put(
-                    "/api/secrets/service_key",
-                    json=invalid,
-                    headers={"Authorization": "Bearer alice"},
-                )
-                assert response.status == 400
-                assert store.resolve(alice, "service_key")[0] == personal_value
-            response = await client.put(
-                "/api/secrets/service_key",
-                json={"value": "must-not-replace"},
-                headers={"Authorization": "Bearer agent"},
-            )
-            assert response.status == 403
-
-        restarted = create_app(make_engine, SCHEMAS, authenticator=authenticator, secrets_root=root)
-        async with TestClient(TestServer(restarted)) as client:
-            store = restarted[SECRETS_KEY]
-            assert store.resolve(alice, "service_key") == (personal_value, "account", True)
-            assert store.resolve(bob, "service_key") == (bob_value, "account", False)
-            response = await client.delete(
-                "/api/secrets/service_key", headers={"Authorization": "Bearer alice"}
-            )
-            assert response.status == 200
-            assert await response.json() == {
-                "name": "service_key",
-                "set": True,
-                "source": "deployment",
-                "fallback": False,
-                "canManageDeployment": False,
-            }
-            assert store.resolve(alice, "service_key")[0] == deployment_value
-            assert store.resolve(bob, "service_key")[0] == bob_value
-            response = await client.delete(
-                "/api/secrets/service_key?scope=deployment",
-                headers={"Authorization": "Bearer admin"},
-            )
-            assert response.status == 200
-            assert store.resolve(alice, "service_key") == (None, None, False)
-            assert store.resolve(bob, "service_key")[0] == bob_value
-
-    run_scenario(scenario())
-    for path in root.iterdir():
-        if path.is_file():
-            data = path.read_bytes()
-            assert deployment_value.encode() not in data
-            assert personal_value.encode() not in data
-            assert bob_value.encode() not in data
-    if os.name != "nt":
-        assert root.stat().st_mode & 0o777 == 0o700
-        assert (root / "master.key").stat().st_mode & 0o777 == 0o600
-        assert (root / "credentials.sqlite3").stat().st_mode & 0o777 == 0o600
-
-
-def test_secret_results_are_reused_only_within_the_paying_account() -> None:
-    calls: list[str] = []
-    keys = {
-        "alice-first-key": "alice result",
-        "alice-rotated-key": "new alice result",
-        "bob-key": "bob result",
-        "deployment-key": "deployment result",
-    }
-
-    class PaidResult(Node):
-        @classmethod
-        def define_schema(cls) -> NodeSchema:
-            return NodeSchema(
-                node_type="test.paid_result",
-                body=(
-                    Input("key", STRING, required=False, secret=True, pin=False, default="service"),
-                    Output("out", STRING),
-                ),
-            )
-
-        @classmethod
-        def execute(cls, *, key: str | None = None) -> Mapping[str, object]:
-            result = keys[key] if key is not None else "anonymous result"
-            calls.append(result)
-            return cls.outputs(out=result)
-
-    async def scenario() -> None:
-        registry = TypeRegistry()
-        register_core_types(registry)
-        schemas = build_schemas([PaidResult, Echo])
-
-        def engine(on_event: EventListener) -> Engine:
-            return Engine(
-                schemas=schemas,
-                registry=registry,
-                worker=InProcessWorker(build_node_types([PaidResult, Echo]), registry),
-                cache=MemoryLRUCache(),
-                on_event=on_event,
-            )
-
-        authenticator = MappingAuthenticator(
-            {
-                name: Principal(name, {"local": frozenset({"jobs:submit", "jobs:read"})})
-                for name in ("alice", "bob")
-            }
-            | {
-                "authorized": Principal(
-                    "shared", {"local": frozenset({"jobs:submit", "jobs:read", "secrets:use"})}
-                ),
-                "limited": Principal("shared", {"local": frozenset({"jobs:submit", "jobs:read"})}),
-                "admin": Principal("admin", {"local": frozenset({"settings:write"})}),
-            }
-        )
-        app = create_app(engine, schemas, authenticator=authenticator)
-        graph = Graph(
-            nodes={
-                "paid": GraphNode("test.paid_result"),
-                "public": GraphNode("test.echo", {"text": "shared public result"}),
-            }
-        )
-        async with TestClient(TestServer(app)) as client:
-            sequence = 0
-
-            async def save(who: str, value: str) -> None:
-                response = await client.put(
-                    "/api/secrets/service",
-                    json={"value": value},
-                    headers={"Authorization": "Bearer " + who},
-                )
-                assert response.status == 200
-
-            async def run(who: str, cached: tuple[str, ...], expected: str) -> None:
-                nonlocal sequence
-                sequence += 1
-                job_id = str(sequence)
-                headers = {"Authorization": "Bearer " + who}
-                response = await client.post(
-                    "/api/jobs",
-                    json=submit_body(graph, ["paid", "public"], jobId=job_id),
-                    headers=headers,
-                )
-                assert response.status == 202, await response.text()
-                job = app[STATE_KEY].queue.get("c1", job_id)
-                assert job is not None
-                await wait_for_state(job, "completed", "failed")
-                response = await client.get(f"/api/jobs/c1/{job_id}", headers=headers)
-                status = await response.json()
-                assert status["state"] == "completed", status
-                assert job.result is not None
-                assert sorted(job.result.cached) == sorted(cached)
-                assert job.result.outputs["paid"]["out"].resolve() == expected
-                assert job.result.outputs["public"]["out"].resolve() == "shared public result"
-                assert not any(value in json.dumps(status) for value in keys)
-
-            await save("alice", "alice-first-key")
-            await save("bob", "bob-key")
-            await run("alice", (), "alice result")
-            await run("alice", ("paid", "public"), "alice result")
-            await save("alice", "alice-rotated-key")
-            await run("alice", ("paid", "public"), "alice result")
-            await run("bob", ("public",), "bob result")
-            await run("bob", ("paid", "public"), "bob result")
-            response = await client.put(
-                "/api/secrets/service",
-                json={"scope": "deployment", "value": "deployment-key"},
-                headers={"Authorization": "Bearer admin"},
-            )
-            assert response.status == 200
-            await run("authorized", ("public",), "deployment result")
-            response = await client.get(
-                "/api/secrets/service", headers={"Authorization": "Bearer limited"}
-            )
-            assert (await response.json())["set"] is False
-            await run("limited", ("public",), "anonymous result")
-            await run("limited", ("paid", "public"), "anonymous result")
-            await run("authorized", ("paid", "public"), "deployment result")
-            assert calls == ["alice result", "bob result", "deployment result", "anonymous result"]
 
     run_scenario(scenario())
 
@@ -1771,7 +1247,7 @@ def test_invalid_retired_node_value_is_an_admission_error_not_a_server_error() -
         **SCHEMAS,
         "new": NodeSchema(
             "new",
-            body=(Input("value", FLOAT),),
+            inputs=(InputSpec("value", FLOAT),),
             replacements=(
                 ReplacementRule(
                     "old",
@@ -1819,88 +1295,6 @@ def test_invalid_retired_node_value_is_an_admission_error_not_a_server_error() -
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize("terminal", ("completed", "failed", "cancelled"))
-def test_folder_scan_waits_only_during_http_job_execution(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, terminal: str
-) -> None:
-    from dinkster_library import LibraryClient
-
-    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "home"))
-    root = tmp_path / "models"
-    root.mkdir()
-    (root / "model.bin").write_bytes(b"model bytes")
-    output = tmp_path / "index.json"
-
-    async def scenario() -> None:
-        reset_sleeper()
-        preparing = asyncio.Event()
-        finish_preparing = asyncio.Event()
-
-        async def prepare(_project: str) -> None:
-            preparing.set()
-            await finish_preparing.wait()
-
-        async def scan_state(helper: LibraryClient, identifier: object, expected: str) -> None:
-            async with asyncio.timeout(10):
-                while True:
-                    result = await asyncio.to_thread(helper.call, "index.progress", id=identifier)
-                    if result["state"] == expected:
-                        return
-                    assert result["state"] != "failed", result
-                    await asyncio.sleep(0.01)
-
-        client = TestClient(
-            TestServer(create_app(make_engine, SCHEMAS, prepare_project_run=prepare))
-        )
-        await client.start_server()
-        with LibraryClient(tmp_path / "library") as helper:
-            try:
-                assert (await client.post("/api/queue/pause")).status == 200
-                nodes = {"n": GraphNode("test.sleeper", {"tag": "x"})}
-                target = "n"
-                if terminal == "failed":
-                    nodes["fail"] = GraphNode("test.boom", {"tag": Link("n", "out")})
-                    target = "fail"
-                response = await client.post("/api/jobs", json=submit_body(Graph(nodes), [target]))
-                assert response.status == 202
-                first = await asyncio.to_thread(
-                    helper.call, "index.scan", root=str(root), output=str(output)
-                )
-                await scan_state(helper, first["id"], "complete")
-                assert (await client.post("/api/queue/resume")).status == 200
-                async with asyncio.timeout(10):
-                    await preparing.wait()
-                prerequisite = await asyncio.to_thread(
-                    helper.call, "index.scan", root=str(root), output=str(output)
-                )
-                await scan_state(helper, prerequisite["id"], "complete")
-                finish_preparing.set()
-                async with asyncio.timeout(10):
-                    await Sleeper.entered.wait()
-                second = await asyncio.to_thread(
-                    helper.call, "index.scan", root=str(root), output=str(output)
-                )
-                await scan_state(helper, second["id"], "waiting")
-                if terminal == "cancelled":
-                    assert (await client.delete("/api/jobs/c1/j1")).status == 200
-                else:
-                    Sleeper.gate.set()
-                async with asyncio.timeout(10):
-                    while True:
-                        state = (await (await client.get("/api/jobs/c1/j1")).json())["state"]
-                        if state == terminal:
-                            break
-                        await asyncio.sleep(0.01)
-                await scan_state(helper, second["id"], "complete")
-                assert json.loads(output.read_text())["model.bin"]["size"] == len(b"model bytes")
-            finally:
-                finish_preparing.set()
-                Sleeper.gate.set()
-                await client.close()
-
-    run_scenario(scenario())
-
-
 def test_job_lifecycle_over_http() -> None:
     async def scenario() -> None:
         client = await make_client()
@@ -1941,100 +1335,6 @@ def test_job_lifecycle_over_http() -> None:
             assert resp.status == 202
             # A rerun is a new execution: same (clientId, jobId), new jobRef.
             assert (await resp.json())["jobRef"] != first_ref
-        finally:
-            await client.close()
-
-    run_scenario(scenario())
-
-
-def test_native_integer_results_remain_exact_over_http_and_events() -> None:
-    class Integers(Node):
-        @classmethod
-        def define_schema(cls) -> NodeSchema:
-            integer = TypeExpr.concrete("INT")
-            return NodeSchema(
-                node_type="test.integers",
-                body=(
-                    Input("digits", STRING),
-                    Output("integer", integer),
-                    Output("nested", TypeExpr.list_of(integer)),
-                    Output("text", STRING),
-                    Output("float", FLOAT),
-                    Output("boolean", TypeExpr.concrete("BOOLEAN")),
-                ),
-            )
-
-        @classmethod
-        async def execute(cls, *, digits: str) -> Mapping[str, object]:
-            number = int(digits)
-            return cls.outputs(
-                integer=number, nested=[number], text=digits, float=1.25, boolean=True
-            )
-
-    schemas = build_schemas([Integers])
-
-    def factory(on_event: EventListener) -> Engine:
-        registry = TypeRegistry()
-        register_core_types(registry)
-        return Engine(
-            schemas=schemas,
-            registry=registry,
-            worker=InProcessWorker(build_node_types([Integers]), registry),
-            cache=MemoryLRUCache(),
-            on_event=on_event,
-        )
-
-    async def scenario() -> None:
-        client = TestClient(TestServer(create_app(factory, schemas)))
-        await client.start_server()
-        try:
-            ws = await client.ws_connect("/api/events?clientId=c1")
-            for index, expected in enumerate(
-                (
-                    "18446744073709551615",
-                    "-987654321098765432109876543210987654321",
-                    "1234567890" * 30 + "123",
-                    "9007199254740992",
-                    "-9007199254740992",
-                    9007199254740991,
-                    -9007199254740991,
-                    37,
-                )
-            ):
-                digits = str(expected)
-                graph = Graph(nodes={"n": GraphNode("test.integers", {"digits": digits})})
-                for attempt in range(2):
-                    job_id = f"integer-{index}-{attempt}"
-                    status = await finish_job(client, graph, ["n"], job_id=job_id)
-                    outputs = status["outputs"]["n"]
-                    assert outputs["integer"]["value"] == expected
-                    assert outputs["nested"]["elements"][0]["value"] == expected
-                    if len(digits) <= 256:
-                        assert outputs["text"]["value"] == digits
-                    else:
-                        assert "value" not in outputs["text"]
-                    assert outputs["float"]["value"] == 1.25
-                    assert outputs["boolean"]["value"] is True
-                    events = []
-                    async with asyncio.timeout(5):
-                        while True:
-                            event = await ws.receive_json()
-                            if event.get("jobId") != job_id:
-                                continue
-                            events.append(event)
-                            if event["type"] == "job_state" and event["state"] == "completed":
-                                break
-                    result_event = next(
-                        event
-                        for event in events
-                        if event["type"] == ("node_cached" if attempt else "node_finished")
-                    )
-                    assert result_event["detail"]["outputs"]["integer"]["value"] == expected
-                    discovery = await (
-                        await client.get(values_url("n", "integer", job_id=job_id))
-                    ).json()
-                    assert discovery["descriptor"]["value"] == expected
-            await ws.close()
         finally:
             await client.close()
 
@@ -2843,21 +2143,13 @@ class CurveOutput(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.curve_output",
-            body=(
-                Input("oversized", TypeExpr.concrete("BOOLEAN"), default=False),
-                Output("curve", TypeExpr.concrete(CURVE_TYPE)),
-            ),
+            outputs=(OutputSpec("curve", TypeExpr.concrete(CURVE_TYPE)),),
         )
 
     @classmethod
-    def execute(cls, *, oversized: bool = False) -> Mapping[str, object]:
+    def execute(cls) -> Mapping[str, object]:
         return cls.outputs(
-            curve=Curve(
-                tuple((float(index), float(index)) for index in range(4097))
-                if oversized
-                else ((0.0, 0.125), (1.25, 0.875), (4.0, 0.25)),
-                "monotone_cubic",
-            )
+            curve=Curve(((0.0, 0.125), (1.25, 0.875), (4.0, 0.25)), "monotone_cubic")
         )
 
 
@@ -3054,14 +2346,7 @@ def test_values_endpoint_element_traversal() -> None:
 def test_values_endpoint_file3d_manifest_preserves_named_asset_authority(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from dinkster_assets import (
-        AssetRef,
-        AssetVault,
-        LibraryStore,
-        digest_bytes,
-        register_file3d_types,
-    )
-    from dinkster_server import ServerLibrary
+    from dinkster_assets import AssetRef, AssetVault, digest_bytes, register_file3d_types
 
     vault = AssetVault(tmp_path / "vault")
     monkeypatch.setenv("DINKSTER_ASSET_VAULT", str(vault.root))
@@ -3083,7 +2368,7 @@ def test_values_endpoint_file3d_manifest_preserves_named_asset_authority(
         def define_schema(cls) -> NodeSchema:
             return NodeSchema(
                 node_type="test.model",
-                body=(Output("file", TypeExpr.concrete("FILE_3D_GLTF")),),
+                outputs=(OutputSpec("file", TypeExpr.concrete("FILE_3D_GLTF")),),
             )
 
         @classmethod
@@ -3105,10 +2390,7 @@ def test_values_endpoint_file3d_manifest_preserves_named_asset_authority(
         )
 
     async def scenario() -> None:
-        library = ServerLibrary(vault, LibraryStore(tmp_path / "library"))
-        for ref in refs:
-            library.store.grant_asset("local", ref.digest, ref.local_path())
-        client = TestClient(TestServer(create_app(factory, schemas, library=library)))
+        client = TestClient(TestServer(create_app(factory, schemas)))
         await client.start_server()
         try:
             await finish_job(client, Graph(nodes={"model": GraphNode("test.model", {})}), ["model"])
@@ -3176,15 +2458,17 @@ def test_values_endpoint_curve_points_rendition_is_authoritative_and_bounded() -
                 ],
             }
 
-            await finish_job(
-                client,
-                Graph(nodes={"curve": GraphNode("test.curve_output", {"oversized": True})}),
-                ["curve"],
-                job_id="oversized",
+            job = cast(TestServer, client.server).app[STATE_KEY].queue.get("c1", "j1")
+            assert job is not None and job.result is not None
+            outputs = cast(dict[str, dict[str, Value]], job.result.outputs)
+            oversized = {"points": [{"position": index, "value": index} for index in range(4097)]}
+            outputs["curve"]["curve"] = Value(
+                type_id=CURVE_TYPE,
+                fingerprint="oversized-curve",
+                meta=ValueMeta({"pointCount": 4097, "start": 0.0, "end": 4096.0}),
+                payload=PyObjPayload(oversized),
             )
-            response = await client.get(
-                values_url("curve", output_id="curve", job_id="oversized", rendition="curve-points")
-            )
+            response = await client.get(url + "&rendition=curve-points")
             refusal = await response.json()
             assert (response.status, refusal["available"], refusal["reason"]) == (
                 404,
@@ -3294,10 +2578,10 @@ def test_values_endpoint_av_renditions_share_discovery_and_response_mime(
         def define_schema(cls) -> NodeSchema:
             return NodeSchema(
                 node_type="test.av_outputs",
-                body=(
-                    Output("audio", TypeExpr.concrete(AUDIO_TYPE), preview=True),
-                    Output("mp4", TypeExpr.concrete(VIDEO_TYPE), preview=True),
-                    Output("webm", TypeExpr.concrete(VIDEO_TYPE), preview=True),
+                outputs=(
+                    OutputSpec("audio", TypeExpr.concrete(AUDIO_TYPE), preview=True),
+                    OutputSpec("mp4", TypeExpr.concrete(VIDEO_TYPE), preview=True),
+                    OutputSpec("webm", TypeExpr.concrete(VIDEO_TYPE), preview=True),
                 ),
             )
 
@@ -3518,10 +2802,8 @@ def test_compat_save_target_reaches_execution_with_default_and_explicit_value(
         def define_schema(cls) -> NodeSchema:
             return NodeSchema(
                 node_type="dinkster.string",
-                body=(
-                    Input("value", TypeExpr.concrete("STRING")),
-                    Output("value", TypeExpr.concrete("STRING")),
-                ),
+                inputs=(InputSpec("value", TypeExpr.concrete("STRING")),),
+                outputs=(OutputSpec("value", TypeExpr.concrete("STRING")),),
             )
 
         @classmethod
@@ -3533,11 +2815,11 @@ def test_compat_save_target_reaches_execution_with_default_and_explicit_value(
         def define_schema(cls) -> NodeSchema:
             return NodeSchema(
                 node_type="dinkster.set_save_target_prefix",
-                body=(
-                    Input("target", save_target),
-                    Input("prefix", TypeExpr.concrete("STRING")),
-                    Output("save_target", save_target),
+                inputs=(
+                    InputSpec("target", save_target),
+                    InputSpec("prefix", TypeExpr.concrete("STRING")),
                 ),
+                outputs=(OutputSpec("save_target", save_target),),
             )
 
         @classmethod
@@ -3551,15 +2833,15 @@ def test_compat_save_target_reaches_execution_with_default_and_explicit_value(
         def define_schema(cls) -> NodeSchema:
             return NodeSchema(
                 node_type="dinkster.save_image",
-                body=(
-                    Input(
+                inputs=(
+                    InputSpec(
                         "target",
                         save_target,
                         required=False,
                         default={"mount": "comfy-output", "prefix": "ComfyUI"},
                     ),
-                    Output("receipt", TypeExpr.concrete(ASSET_TYPE)),
                 ),
+                outputs=(OutputSpec("receipt", TypeExpr.concrete(ASSET_TYPE)),),
                 idempotent=False,
                 output_node=True,
             )
@@ -3712,7 +2994,7 @@ def test_compat_save_target_reaches_execution_with_default_and_explicit_value(
             assert response.status == 202
             unknown_status = await poll_job(client, "j6")
             assert unknown_status["state"] == "failed"
-            assert "'missing-output' is not on this machine" in json.dumps(unknown_status)
+            assert "no ready mount 'missing-output'" in json.dumps(unknown_status)
 
             snapshot.write_text(json.dumps({"mounts": []}), "utf-8")
             response = await client.post(
@@ -3722,7 +3004,7 @@ def test_compat_save_target_reaches_execution_with_default_and_explicit_value(
             assert response.status == 202
             revoked_status = await poll_job(client, "j7")
             assert revoked_status["state"] == "failed"
-            assert "'comfy-output' is not on this machine" in json.dumps(revoked_status)
+            assert "no ready mount 'comfy-output'" in json.dumps(revoked_status)
 
             assert CompatSave.seen == [
                 SaveTarget(mount="comfy-output", prefix="ComfyUI"),

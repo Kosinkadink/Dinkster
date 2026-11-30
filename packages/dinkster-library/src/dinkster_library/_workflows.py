@@ -188,11 +188,9 @@ def needs(
             continue
         for pack in cast("list[dict[str, object]]", facts["packs"]):
             packs[json.dumps(pack, sort_keys=True)] = pack
-    selection = object_value(project["packs"], "packs")
     return {
         "packs": [packs[key] for key in sorted(packs)],
-        "extra": selection["extra"],
-        "allInstalled": selection.get("allInstalled", not selection["extra"]),
+        "extra": object_value(project["packs"], "packs")["extra"],
         "unknown": unknown,
         **({"workflows": workflows} if include_workflows else {}),
     }

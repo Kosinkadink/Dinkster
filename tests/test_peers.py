@@ -21,10 +21,10 @@ from dinkster_memory import (
     Shedder,
 )
 from dinkster_schema import (
-    Input,
+    InputSpec,
     Node,
     NodeSchema,
-    Output,
+    OutputSpec,
     TypeExpr,
     build_node_types,
     build_schemas,
@@ -50,7 +50,8 @@ class Echo(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.echo",
-            body=(Input("text", STRING), Output("out", STRING)),
+            inputs=(InputSpec("text", STRING),),
+            outputs=(OutputSpec("out", STRING),),
         )
 
     @classmethod

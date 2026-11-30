@@ -8,10 +8,10 @@ import torch
 from dinkster_api.v1 import (
     CONDITIONING_TYPE,
     CORE_STRING,
-    Input,
+    InputSpec,
     Node,
     NodeSchema,
-    Output,
+    OutputSpec,
     TypeExpr,
     TypeRegistry,
     initialize_inference_process,
@@ -43,7 +43,7 @@ class GligenConditioningSource(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="gligen-fixture.source",
-            body=(Output("conditioning", TypeExpr.concrete(CONDITIONING_TYPE)),),
+            outputs=(OutputSpec("conditioning", TypeExpr.concrete(CONDITIONING_TYPE)),),
         )
 
     @classmethod
@@ -61,10 +61,8 @@ class GligenConditioningInspect(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="gligen-fixture.inspect",
-            body=(
-                Input("conditioning", TypeExpr.concrete(CONDITIONING_TYPE)),
-                Output("summary", TypeExpr.concrete(CORE_STRING)),
-            ),
+            inputs=(InputSpec("conditioning", TypeExpr.concrete(CONDITIONING_TYPE)),),
+            outputs=(OutputSpec("summary", TypeExpr.concrete(CORE_STRING)),),
         )
 
     @classmethod

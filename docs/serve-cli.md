@@ -653,11 +653,8 @@ Defaults: `$DINKSTER_IDENTITY_JWKS_URL`, `$DINKSTER_IDENTITY_ISSUER`, and
 `$DINKSTER_IDENTITY_AUDIENCE`, respectively. If one value is configured, all
 three are required. This enables short-lived identity-service JWTs as inbound
 Bearer credentials. When combined with `--auth`, static credentials are tried
-first and identity-service JWTs second. `--identity-owner-scope SCOPE` (default
-`$DINKSTER_IDENTITY_OWNER_SCOPE`) names the identity scope the engine belongs to;
-only grants in that scope change settings, manage principals or use deployment
-secrets. See [auth.md](auth.md) for token minting, grant handling, and JWKS cache
-behavior.
+first and identity-service JWTs second. See [auth.md](auth.md) for token minting,
+grant handling, and JWKS cache behavior.
 
 ### --federated-assets-store, --federated-assets-policy, --federated-assets-cursor-key
 

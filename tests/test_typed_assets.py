@@ -24,10 +24,10 @@ from dinkster_engine import Engine, ExecutionError, GraphValidationError
 from dinkster_graph import Graph, GraphNode, TypedLiteral
 from dinkster_schema import (
     AssetWidget,
-    Input,
+    InputSpec,
     Node,
     NodeSchema,
-    Output,
+    OutputSpec,
     TypeExpr,
     WidgetRepresentation,
     WidgetRepresentations,
@@ -82,7 +82,8 @@ class Upper(Node):
             node_type="ta.upper",
             display_name="Upper",
             category="test",
-            body=(Input("text", STRING), Output("text", STRING)),
+            inputs=(InputSpec("text", STRING),),
+            outputs=(OutputSpec("text", STRING),),
         )
 
     @classmethod
@@ -98,8 +99,8 @@ class AssetUpper(Node):
             node_type="ta.asset_upper",
             display_name="Asset Upper",
             category="test",
-            body=(
-                Input(
+            inputs=(
+                InputSpec(
                     "text",
                     STRING,
                     widget=WidgetRepresentations(
@@ -111,8 +112,8 @@ class AssetUpper(Node):
                         user_switchable=True,
                     ),
                 ),
-                Output("text", STRING),
             ),
+            outputs=(OutputSpec("text", STRING),),
         )
 
     @classmethod
@@ -128,7 +129,8 @@ class Join(Node):
             node_type="ta.join",
             display_name="Join",
             category="test",
-            body=(Input("texts", TypeExpr.list_of(STRING)), Output("text", STRING)),
+            inputs=(InputSpec("texts", TypeExpr.list_of(STRING)),),
+            outputs=(OutputSpec("text", STRING),),
         )
 
     @classmethod
@@ -358,7 +360,8 @@ def test_different_stamps_on_the_same_asset_never_share_a_cache_entry(
                 node_type="ta.identity",
                 display_name="Identity",
                 category="test",
-                body=(Input("ref", TypeExpr.asset_of(T)), Output("ref", TypeExpr.asset_of(T))),
+                inputs=(InputSpec("ref", TypeExpr.asset_of(T)),),
+                outputs=(OutputSpec("ref", TypeExpr.asset_of(T)),),
             )
 
         @classmethod
@@ -450,7 +453,8 @@ def test_declared_asset_inputs_still_receive_refs(tmp_path: Path) -> None:
                 node_type="ta.inspect",
                 display_name="Inspect",
                 category="test",
-                body=(Input("ref", TypeExpr.asset_of(STRING)), Output("name", STRING)),
+                inputs=(InputSpec("ref", TypeExpr.asset_of(STRING)),),
+                outputs=(OutputSpec("name", STRING),),
             )
 
         @classmethod
@@ -496,10 +500,8 @@ def test_current_wire_round_trips_asset_schemas() -> None:
                 node_type="ta.load",
                 display_name="Load",
                 category="test",
-                body=(
-                    Input("source", TypeExpr.asset_of(IMAGE)),
-                    Output("images", TypeExpr.list_of(TypeExpr.asset_of(IMAGE))),
-                ),
+                inputs=(InputSpec("source", TypeExpr.asset_of(IMAGE)),),
+                outputs=(OutputSpec("images", TypeExpr.list_of(TypeExpr.asset_of(IMAGE))),),
             )
 
         @classmethod
@@ -507,5 +509,5 @@ def test_current_wire_round_trips_asset_schemas() -> None:
             raise NotImplementedError
 
     wire = schema_to_wire(Loader.schema())
-    assert wire["schemaVersion"] == 2
+    assert wire["schemaVersion"] == 1
     assert schema_from_wire(wire) == Loader.schema()

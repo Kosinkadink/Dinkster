@@ -4,8 +4,6 @@ on:
   workflow_call:
   push:
     branches: [main]
-    # Preview rules and version identity: release-tools.md.
-    tags: ["tools-node-declaration-preview-*"]
     paths:
       - .github/workflows/release-tools.yml
       - scripts/build_tools_release.py
@@ -60,11 +58,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Require declaration preview source on the feature branch
-        if: startsWith(github.ref, 'refs/tags/tools-node-declaration-preview-')
-        run: git merge-base --is-ancestor HEAD origin/feature/node-declaration
       - uses: astral-sh/setup-uv@v5
-        if: ${{ !startsWith(github.ref, 'refs/tags/tools-node-declaration-preview-') }}
         with:
           version: '0.11.29'
           python-version: '3.12'
@@ -73,7 +67,7 @@ jobs:
         env:
           BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* || "$GITHUB_REF" == refs/tags/tools-node-declaration-preview-* ]]; then
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             echo 'changed=true' >> "$GITHUB_OUTPUT"
           else
             uv sync --locked --no-dev --package dinkster-supervisor
@@ -98,11 +92,9 @@ jobs:
       - name: Build the supervisor with the same source identity as the engine wheel
         env:
           RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
-          PREVIEW_TAG: ${{ startsWith(github.ref, 'refs/tags/tools-node-declaration-preview-') && github.ref_name || '' }}
         run: |
           arguments=()
           if [ -n "$RELEASE_TAG" ]; then arguments+=(--tag "$RELEASE_TAG"); fi
-          if [ -n "$PREVIEW_TAG" ]; then arguments+=(--tools-preview-tag "$PREVIEW_TAG"); fi
           uv run --no-project --python 3.12 --with packaging==26.2 -m scripts.build_release \
             --supervisor-only --output .release/supervisor "${arguments[@]}"
       - uses: actions/upload-artifact@v4
@@ -232,12 +224,10 @@ jobs:
       - name: Finalize the independent tools manifest and checksums
         env:
           STABLE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
-          PREVIEW_TAG: ${{ startsWith(github.ref, 'refs/tags/tools-node-declaration-preview-') && github.ref_name || '' }}
         run: |
           uv sync --locked --no-dev --package dinkster-supervisor
           arguments=()
           if [ "$STABLE_TAG" = true ]; then arguments+=(--stable); fi
-          if [ -n "$PREVIEW_TAG" ]; then arguments+=(--preview-tag "$PREVIEW_TAG"); fi
           uv run --no-project --python .venv python -m scripts.build_tools_release --output .release/tools "${arguments[@]}"
           (cd .release/tools && sha256sum -c SHA256SUMS)
       - uses: actions/upload-artifact@v4
@@ -274,7 +264,7 @@ jobs:
 
   publish:
     needs: finalize
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/tools-node-declaration-preview-'))
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -284,7 +274,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
           persist-credentials: true
       - uses: actions/checkout@v4
         with:

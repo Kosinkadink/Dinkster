@@ -18,9 +18,7 @@ from dinkster_supervisor.environment_channel_signatures import verify_channel
 from dinkster_supervisor.environment_downloads import fetch_artifact, read_metadata
 from dinkster_supervisor.environment_state import Channel, write_document
 from dinkster_supervisor.environment_tools import tools_reference, validate_tools_manifest
-from packaging.version import Version
 
-from scripts.build_release import tools_preview_version
 from scripts.publish_environment_channel import (
     check_collision,
     object_store,
@@ -34,44 +32,18 @@ def publish(release: Path) -> None:
     data = (release / "tools-manifest.json").read_bytes()
     digest = hashlib.sha256(data).hexdigest()
     manifest = validate_tools_manifest(data, digest)
-    preview = os.environ.get("GITHUB_REF", "").startswith(
-        "refs/tags/tools-node-declaration-preview-"
-    )
     if (
         os.environ.get("GITHUB_REPOSITORY") != "Kosinkadink/Dinkster"
         or (
             os.environ.get("GITHUB_REF") != "refs/heads/main"
             and re.fullmatch(r"refs/tags/v[0-9]+\.[0-9]+\.[0-9]+", os.environ.get("GITHUB_REF", ""))
             is None
-            and not preview
         )
         or os.environ.get("GITHUB_EVENT_NAME") != "push"
         or os.environ.get("GITHUB_SHA") != manifest["commit"]
     ):
-        raise ValueError("tools publication requires the exact repository main or release-tag push")
+        raise ValueError("tools publication requires the exact repository main or version-tag push")
     public = os.environ["R2_PUBLIC_BASE_URL"].rstrip("/")
-    if preview:
-        root = Path(__file__).resolve().parents[1]
-        expected = tools_preview_version(root, os.environ["GITHUB_REF"].removeprefix("refs/tags/"))
-        if manifest["version"] != expected:
-            raise ValueError("preview manifest version differs from its source tag")
-        subprocess.run(
-            [
-                "git",
-                "merge-base",
-                "--is-ancestor",
-                manifest["commit"],
-                "origin/feature/node-declaration",
-            ],
-            cwd=root,
-            check=True,
-        )
-        published = json.loads(read_metadata(public, "tools/index.json"))
-        if any(
-            Version(row["version"]).local is None and Version(row["version"]) >= Version(expected)
-            for row in published
-        ):
-            raise ValueError("preview version must sort after every published main tools release")
     label = f"{manifest['label']}-{digest[:8]}"
     prefix, tag = f"tools/{label}", f"tools-{label}"
     rows = artifact_rows(manifest["artifacts"], "name")
@@ -256,9 +228,6 @@ def publish(release: Path) -> None:
         )
         if read_metadata(public, "tools/index.json") != index.read_bytes():
             raise ValueError("public tools index differs after publication")
-        if preview:
-            print(f"Published preview tools {label}: {digest}; no channel changed")
-            return
         if os.environ["GITHUB_REF"].startswith("refs/tags/v"):
             print(f"Published version-tag tools {label}: {digest}; engine publication moves Stable")
             return

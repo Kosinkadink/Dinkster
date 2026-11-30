@@ -17,10 +17,10 @@ from dinkster_caches import MemoryLRUCache
 from dinkster_engine import Engine, EventListener
 from dinkster_graph import Graph, GraphNode, graph_to_wire
 from dinkster_schema import (
-    Input,
+    InputSpec,
     Node,
     NodeSchema,
-    Output,
+    OutputSpec,
     TypeExpr,
     build_node_types,
     build_schemas,
@@ -251,7 +251,8 @@ class Chatty(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="journal.chatty",
-            body=(Input("text", STRING), Output("out", STRING)),
+            inputs=(InputSpec("text", STRING),),
+            outputs=(OutputSpec("out", STRING),),
             idempotent=False,  # never cached: events must fire every run
         )
 

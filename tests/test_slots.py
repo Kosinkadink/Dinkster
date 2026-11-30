@@ -1,9 +1,10 @@
-"""Type choices: a pin whose chosen type leads the rows after it.
+"""Dynamic slots (hazard H10): type-driven variant specialization.
 
-The document stores the chosen variant; elaboration turns the choice into
-ordinary concrete inputs. Covers the graph wire, the value execute receives
-(SlotValue), cache identity, and validation of the connected type against
-the chosen variant.
+The schema declares per-type variants; the DOCUMENT stores which one is
+active; elaboration turns the choice into ordinary concrete inputs. Covers
+the model guardrails, elaboration semantics, wire round trips, graph wire,
+worker kwarg grouping (SlotValue), cache identity, and validation of the
+connected type against the chosen variant.
 """
 
 from __future__ import annotations
@@ -22,14 +23,14 @@ from dinkster_graph import (
     validate,
 )
 from dinkster_schema import (
-    Input,
+    DynamicSlotSpec,
+    InputSpec,
     Node,
     NodeSchema,
-    Output,
+    OutputSpec,
     SlotValue,
-    TypeChoice,
+    SlotVariant,
     TypeExpr,
-    Variant,
     build_node_types,
     build_schemas,
     elaborate,
@@ -44,29 +45,69 @@ STRING = TypeExpr.concrete("STRING")
 FLOAT = TypeExpr.concrete("FLOAT")
 MATCHED = TypeExpr.variable("T", ("STRING", "FLOAT"))
 
-SOURCE_SLOT = TypeChoice(
-    "source",
+SOURCE_SLOT = DynamicSlotSpec(
+    id="source",
     variants=(
-        Variant("text", STRING, rows=(Input("prefix", STRING, default=""),)),
-        Variant("number", FLOAT, rows=(Input("scale", FLOAT, default=1.0),)),
+        SlotVariant(
+            key="text",
+            type=STRING,
+            inputs=(InputSpec("prefix", STRING, default=""),),
+        ),
+        SlotVariant(
+            key="number",
+            type=FLOAT,
+            inputs=(InputSpec("scale", FLOAT, default=1.0),),
+        ),
     ),
 )
 
-STYLIZE_SCHEMA = NodeSchema(node_type="test.stylize", body=(SOURCE_SLOT, Output("text", STRING)))
+STYLIZE_SCHEMA = NodeSchema(
+    node_type="test.stylize",
+    slots=(SOURCE_SLOT,),
+    outputs=(OutputSpec("text", STRING),),
+)
 
+OPEN_SLOT = DynamicSlotSpec(
+    "source",
+    slot_type=STRING,
+    inputs=(InputSpec("scale", FLOAT),),
+    force_input=True,
+)
 OPEN_SCHEMA = NodeSchema(
     node_type="test.open-slot",
-    body=(TypeChoice("source", type=STRING, rows=(Input("scale", FLOAT),)), Output("out", STRING)),
+    slots=(OPEN_SLOT,),
+    outputs=(OutputSpec("out", STRING),),
 )
 
-MATCHED_SLOT = TypeChoice(
-    "source",
+MATCHED_SLOT = DynamicSlotSpec(
+    id="source",
     variants=(
-        Variant("text", STRING, rows=(Input("copy", MATCHED),)),
-        Variant("number", FLOAT, rows=(Input("copy", MATCHED),)),
+        SlotVariant("text", STRING, inputs=(InputSpec("copy", MATCHED),)),
+        SlotVariant("number", FLOAT, inputs=(InputSpec("copy", MATCHED),)),
     ),
-    type_variable="T",
+    type_template_id="T",
 )
+MATCHED_SCHEMA = NodeSchema(
+    node_type="test.matched-slot",
+    slots=(MATCHED_SLOT,),
+    outputs=(
+        OutputSpec("out", MATCHED),
+        OutputSpec("batch", TypeExpr.list_of(MATCHED)),
+        OutputSpec("asset", TypeExpr.asset_of(MATCHED)),
+    ),
+)
+
+
+# --- model guardrails ---
+
+
+# --- elaboration ---
+
+
+# --- schema wire ---
+
+
+# --- graph model + wire ---
 
 
 def test_graph_wire_round_trips_slot_variants() -> None:
@@ -128,7 +169,8 @@ class MatchedSlotPass(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.matched-slot-pass",
-            body=(MATCHED_SLOT, Output("out", MATCHED)),
+            slots=(MATCHED_SLOT,),
+            outputs=(OutputSpec("out", MATCHED),),
         )
 
     @classmethod
@@ -211,10 +253,13 @@ def test_slot_variant_switch_is_a_cache_miss_even_with_same_shape() -> None:
         def define_schema(cls) -> NodeSchema:
             return NodeSchema(
                 node_type="test.pick",
-                body=(
-                    TypeChoice("s", variants=(Variant("a", STRING), Variant("b", STRING))),
-                    Output("out", STRING),
+                slots=(
+                    DynamicSlotSpec(
+                        id="s",
+                        variants=(SlotVariant("a", STRING), SlotVariant("b", STRING)),
+                    ),
                 ),
+                outputs=(OutputSpec("out", STRING),),
             )
 
         @classmethod
@@ -259,7 +304,7 @@ def test_connected_type_mismatch_is_diagnosed_never_redispatched() -> None:
     # variant), because after elaboration the slot IS an ordinary input.
     schemas = build_schemas([*SCAFFOLD_NODES, Stylize])
     schemas["test.string_source"] = NodeSchema(
-        node_type="test.string_source", body=(Output("text", STRING),)
+        node_type="test.string_source", outputs=(OutputSpec("text", STRING),)
     )
     graph = Graph(
         nodes={
@@ -286,7 +331,7 @@ def test_missing_choice_is_a_validation_error_at_run() -> None:
     run_scenario(scenario())
 
 
-def test_worker_delivers_an_open_pin_and_none_when_absent() -> None:
+def test_worker_delivers_open_slot_plain_and_omits_it_when_absent() -> None:
     async def scenario() -> None:
         registry = TypeRegistry()
         register_core_types(registry)
@@ -307,7 +352,8 @@ def test_worker_delivers_an_open_pin_and_none_when_absent() -> None:
         )
         assert connected.error is None
         assert OpenSlotProbe.seen[-1] == {
-            "source": SlotValue(variant="", value="value", options={"scale": 2.0})
+            "source": "value",
+            "source.scale": 2.0,
         }
 
         absent = await worker.invoke(
@@ -320,6 +366,6 @@ def test_worker_delivers_an_open_pin_and_none_when_absent() -> None:
             )
         )
         assert absent.error is None
-        assert OpenSlotProbe.seen[-1] == {"source": None}
+        assert OpenSlotProbe.seen[-1] == {}
 
     run_scenario(scenario())

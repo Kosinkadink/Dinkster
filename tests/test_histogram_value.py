@@ -9,10 +9,10 @@ from pathlib import Path
 from dinkster_api.v1 import (
     CORE_STRING,
     HISTOGRAM_TYPE,
-    Input,
+    InputSpec,
     Node,
     NodeSchema,
-    Output,
+    OutputSpec,
     TypeExpr,
 )
 from dinkster_graph import Graph, GraphNode, Link
@@ -29,7 +29,7 @@ class HistogramProducer(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="histogram-value-fixture.producer",
-            body=(Output("histogram", TypeExpr.concrete(HISTOGRAM_TYPE)),),
+            outputs=(OutputSpec("histogram", TypeExpr.concrete(HISTOGRAM_TYPE)),),
         )
 
     @classmethod
@@ -42,10 +42,8 @@ class HistogramConsumer(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="histogram-value-transport.consumer",
-            body=(
-                Input("histogram", TypeExpr.concrete(HISTOGRAM_TYPE)),
-                Output("result", TypeExpr.concrete(CORE_STRING)),
-            ),
+            inputs=(InputSpec("histogram", TypeExpr.concrete(HISTOGRAM_TYPE)),),
+            outputs=(OutputSpec("result", TypeExpr.concrete(CORE_STRING)),),
         )
 
     @classmethod

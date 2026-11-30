@@ -13,10 +13,10 @@ import pytest
 from aiohttp import web
 from dinkster_api.v1 import (
     AUDIO_TYPE,
-    Input,
+    InputSpec,
     Node,
     NodeSchema,
-    Output,
+    OutputSpec,
     TypeExpr,
 )
 from dinkster_assets import (
@@ -27,7 +27,6 @@ from dinkster_assets import (
 from dinkster_assets.audio import bind_audio_value, register_audio_value_type
 from dinkster_assets.value import bind_video_value
 from dinkster_protocol import Invocation
-from dinkster_schema import elaborate
 from dinkster_values import (
     TypeRegistry,
     decode_video,
@@ -350,12 +349,12 @@ class TrimAudioFixture(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="audio-contract.trim",
-            body=(
-                Input("audio", TypeExpr.concrete(AUDIO_TYPE)),
-                Input("start", TypeExpr.concrete("FLOAT")),
-                Input("duration", TypeExpr.concrete("FLOAT")),
-                Output("audio", TypeExpr.concrete(AUDIO_TYPE)),
+            inputs=(
+                InputSpec("audio", TypeExpr.concrete(AUDIO_TYPE)),
+                InputSpec("start", TypeExpr.concrete("FLOAT")),
+                InputSpec("duration", TypeExpr.concrete("FLOAT")),
             ),
+            outputs=(OutputSpec("audio", TypeExpr.concrete(AUDIO_TYPE)),),
         )
 
     @classmethod
@@ -379,10 +378,8 @@ class DecodeAudioFixture(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="audio-contract.decode",
-            body=(
-                Input("audio", TypeExpr.concrete(AUDIO_TYPE)),
-                Output("audio", TypeExpr.concrete(AUDIO_TYPE)),
-            ),
+            inputs=(InputSpec("audio", TypeExpr.concrete(AUDIO_TYPE)),),
+            outputs=(OutputSpec("audio", TypeExpr.concrete(AUDIO_TYPE)),),
         )
 
     @classmethod
@@ -453,7 +450,7 @@ def test_remote_audio_stages_once_and_decodes_exact_edited_window(tmp_path, monk
                                 "start": registry.wrap("FLOAT", 0.113),
                                 "duration": registry.wrap("FLOAT", 0.751),
                             },
-                            effective_schema=elaborate(worker.schemas["audio-contract.trim"], ()),
+                            effective_schema=worker.schemas["audio-contract.trim"],
                         )
                     )
                     assert trimmed.error is None and trimmed.outputs is not None
