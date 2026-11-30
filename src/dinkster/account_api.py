@@ -241,7 +241,17 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
         state: dict[str, object] = {"state": "idle"}
         if pending is not None and pending.error is not None:
             state = {"state": "failed", "error": pending.error}
-        return {"available": True, **availability, **result, "signIn": state}
+        return {
+            "available": True,
+            **availability,
+            **result,
+            "signIn": state,
+            **(
+                {"machinesUrl": account.services.identity_base.rstrip("/") + "/account/machines"}
+                if result.get("signedIn")
+                else {}
+            ),
+        }
 
     async def stop(owner: str | None) -> None:
         nonlocal pending
