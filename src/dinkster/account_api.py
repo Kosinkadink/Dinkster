@@ -247,7 +247,10 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
             **result,
             "signIn": state,
             **(
-                {"machinesUrl": account.services.identity_base.rstrip("/") + "/account/machines"}
+                {
+                    "machinesUrl": account.services.identity_base.rstrip("/")
+                    + "/account/security#signed-in-computers"
+                }
                 if result.get("signedIn")
                 else {}
             ),

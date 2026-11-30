@@ -1368,7 +1368,11 @@ async def _browser_account_native_flow(identity, tmp_path):
             "canStartSignIn": True,
             "signInUnavailableReason": None,
             "signedIn": not legacy,
-            **({"machinesUrl": identity["base"] + "/account/machines"} if not legacy else {}),
+            **(
+                {"machinesUrl": identity["base"] + "/account/security#signed-in-computers"}
+                if not legacy
+                else {}
+            ),
             "profile": None
             if identity.get("scope")
             else {"displayName": "Test Person", "email": "person@example.test"},
