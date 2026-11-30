@@ -2829,8 +2829,16 @@ def test_catalog_recommends_only_the_matching_graphics_build(
     assert "intact expected artifact manifest" in json.loads(capsys.readouterr().out)["error"]
 
 
+@pytest.mark.parametrize(
+    ("compared_floor", "display_floor"),
+    [("1.18.40196", "26.40.40196"), ("1.18.40197", "1.18.40197")],
+)
 def test_catalog_offers_linux_intel_without_vendor_tools(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    compared_floor: str,
+    display_floor: str,
 ) -> None:
     import copy
     import subprocess
@@ -2843,7 +2851,7 @@ def test_catalog_offers_linux_intel_without_vendor_tools(
     base.update(
         variant="linux-intel",
         displayName="Intel graphics",
-        intel={"minimumDriver": "1.18.40196"},
+        intel={"minimumDriver": compared_floor},
     )
     payload = {key: value for key, value in base.items() if key not in {"id", "signature"}}
     payload["archive"] = {"format": "tar+zstd"}
@@ -2871,7 +2879,7 @@ def test_catalog_offers_linux_intel_without_vendor_tools(
         "Path",
         lambda path: pci if path == "/sys/bus/pci/devices" else Path(path),
     )
-    runtime = "1.18.40196"
+    runtime = compared_floor
 
     def command(arguments: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
         if Path(arguments[0]).name != "ldconfig":
@@ -2910,28 +2918,28 @@ def test_catalog_offers_linux_intel_without_vendor_tools(
         result = catalog()
         assert result["variant"] == "linux-intel", result
         assert result["buildLabel"] == "Intel graphics"
-        assert result["buildReason"] == "Needs Intel driver 1.18.40196 or newer."
+        assert result["buildReason"] == f"Needs Intel driver {display_floor} or newer."
         assert result["detectedCards"][0]["pciAddress"] == "0000:63:00.0"
-        assert result["detectedCards"][0]["driver"] == "1.18.40196"
+        assert result["detectedCards"][0]["driver"] == compared_floor
         assert result["gpus"] == ["0"]
         (device / "driver").unlink()
     (device / "driver").symlink_to(bound, target_is_directory=True)
-    runtime = "1.18.40195"
+    runtime = "1.18." + str(int(compared_floor.split(".")[-1]) - 1)
     result = catalog()
     assert [choice["variant"] for choice in result["choices"]] == ["fixture-cpu"]
     assert result["unusableCards"][0]["reason"] == "driver-too-old"
-    assert result["unusableCards"][0]["minimumDriver"] == "1.18.40196"
+    assert result["unusableCards"][0]["minimumDriver"] == display_floor
     runtime = "unknown"
     result = catalog()
     assert result["variant"] is None
     assert [choice["variant"] for choice in result["choices"]] == ["fixture-cpu"]
     assert result["unusableCards"][0]["reason"] == "driver-too-old"
-    assert result["unusableCards"][0]["minimumDriver"] == "1.18.40196"
+    assert result["unusableCards"][0]["minimumDriver"] == display_floor
     assert result["unusableCards"][0]["driver"] is None
     runtime = "failed"
     result = catalog()
     assert result["unusableCards"][0]["reason"] == "detection-tool-failed"
-    assert result["unusableCards"][0]["minimumDriver"] == "1.18.40196"
+    assert result["unusableCards"][0]["minimumDriver"] == display_floor
     assert result["unusableCards"][0]["tool"] == "libze_intel_gpu"
     (device / "vendor").write_text("0x9999")
     assert catalog()["unusableCards"] == []
