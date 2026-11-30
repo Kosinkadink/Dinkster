@@ -2301,9 +2301,22 @@ def main(argv: Sequence[str] | None = None) -> None:
         connect = "127.0.0.1" if args.host in {"", "0.0.0.0", "::"} else args.host
 
         async def record_listeners() -> None:
+            target = home.target
+            installation_source = (
+                await asyncio.to_thread(installation_frontend, target.root, target.engine)
+                if target is not None
+                else None
+            )
             origins = tuple(
                 origin
-                for runner in runners
+                for runner, available in (
+                    (main_runner, frontends.shared is not None),
+                    (
+                        installation_runner,
+                        installation_source is not None and installation_source.source is not None,
+                    ),
+                )
+                if available
                 for address in runner.addresses
                 for origin in listener_origins((args.host,), address[1])
             )
@@ -2313,7 +2326,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                     "url": f"http://{connect}:{main_runner.addresses[0][1]}",
                     "pid": os.getpid(),
                     "uploadOrigins": list(origins),
-                    "uploadInstallation": str(home.target.root.resolve()) if home.target else None,
+                    "uploadInstallation": str(target.root.resolve()) if target else None,
                 },
             )
 

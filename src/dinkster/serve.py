@@ -1529,7 +1529,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     try:
         inherited_upload_origins = json.loads(
-            os.environ.get("DINKSTER_TRUSTED_UPLOAD_ORIGINS", "[]")
+            os.environ.get("DINKSTER_FRONTEND_LISTENER_ORIGINS", "[]")
         )
         if not isinstance(inherited_upload_origins, list) or not all(
             isinstance(origin, str) for origin in inherited_upload_origins
@@ -1537,7 +1537,7 @@ def main(argv: list[str] | None = None) -> None:
             raise ValueError("expected an origin list")
     except ValueError as error:
         parser.error(f"invalid trusted upload origin configuration: {error}")
-    args.trusted_upload_origin.extend(inherited_upload_origins)
+    args.frontend_listener_origins = inherited_upload_origins
     from contextlib import ExitStack
 
     from dinkster_store.library_compatibility import LibraryCompatibilityError, check_library
@@ -2415,6 +2415,18 @@ def _serve(
 
     async def build_app() -> web.Application:
         nonlocal preview_root, previous_preview_roots
+        frontend_bundle = (
+            Path(args.frontend_root)
+            if args.frontend_root
+            else None
+            if args.frontend_dev
+            else discover_frontend_bundle()
+        )
+        frontend_listener_origins = (
+            (*listener_origins((args.host,), args.port), *args.frontend_listener_origins)
+            if frontend_bundle is not None or args.frontend_dev
+            else ()
+        )
         # Publish installed declarations without activating pack runtimes.
         # Explicit development packs use live discovery.
         # One governor per serving instance (DESIGN 3.10): declared budgets
@@ -2816,7 +2828,7 @@ def _serve(
                 allow_origins=args.allow_origin,
                 trusted_upload_origins=lambda: (
                     *args.trusted_upload_origin,
-                    *listener_origins((args.host,), args.port),
+                    *frontend_listener_origins,
                     *home_upload_origins(
                         args.generation.parent.parent if args.generation is not None else None
                     ),
@@ -3041,13 +3053,6 @@ def _serve(
                     }
 
                 watcher = PackWatcher(watch_targets, reload_changed)
-        frontend_bundle = (
-            Path(args.frontend_root)
-            if args.frontend_root
-            else None
-            if args.frontend_dev
-            else discover_frontend_bundle()
-        )
         if frontend_bundle is not None or args.frontend_dev:
             install_frontend(
                 app,

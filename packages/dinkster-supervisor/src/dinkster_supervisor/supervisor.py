@@ -411,7 +411,7 @@ class EngineProcess:
         self._lifecycle_lock = asyncio.Lock()
         self._process_family = process_family
         self.bound_endpoint = bound_endpoint
-        self.trusted_upload_origins: tuple[str, ...] = ()
+        self.frontend_listener_origins: tuple[str, ...] = ()
         self._endpoint_directory: tempfile.TemporaryDirectory[str] | None = None
         self._endpoint_file: Path | None = None
 
@@ -447,7 +447,8 @@ class EngineProcess:
             *command,
             env={
                 **os.environ,
-                "DINKSTER_TRUSTED_UPLOAD_ORIGINS": json.dumps(self.trusted_upload_origins),
+                # The engine admits these only when it actually serves a frontend.
+                "DINKSTER_FRONTEND_LISTENER_ORIGINS": json.dumps(self.frontend_listener_origins),
             },
         )
         self.link.pid = self._process.pid
@@ -1044,7 +1045,7 @@ def main() -> None:
                 listeners = bind_listeners(args.port)
             if not listeners:
                 listeners = bind_listeners(args.port)
-            engine.trusted_upload_origins = listener_origins(
+            engine.frontend_listener_origins = listener_origins(
                 public_listener.addresses if public_listener else (args.host,),
                 listeners[0].getsockname()[1],
                 secure=bool(public_listener and public_listener.certificate),
