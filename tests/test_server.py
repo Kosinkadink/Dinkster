@@ -373,6 +373,36 @@ def test_machine_trust_is_account_owned_persistent_and_bound_to_peer_identity(
                 )
                 assert response.status == 409
 
+            # Offline, a marked machine keeps its mark visible to the account that
+            # set it, which can clear it without waiting for it to reconnect.
+            online = peers[1]
+            peers[1] = replace(
+                online, status="disconnected", machine_id=None, last_machine_id=online.machine_id
+            )
+
+            async def offline_change(token: str, trusted: bool) -> int:
+                response = await client.put(
+                    "/api/machines/render/trust",
+                    json={"machineId": "tls-sha256:original", "trusted": trusted},
+                    headers={"Authorization": "Bearer " + token},
+                )
+                return response.status
+
+            assert await list_trust(client, "bob") == [True, False, False]
+            assert await offline_change("bob", False) == 409
+            assert await offline_change("alice", True) == 409
+            assert await list_trust(client, "alice") == [True, True, False]
+            assert await offline_change("alice", False) == 200
+            assert await list_trust(client, "alice") == [True, False, False]
+            peers[1] = online
+            assert await list_trust(client, "alice") == [True, False, False]
+            response = await client.put(
+                "/api/machines/render/trust",
+                json={"machineId": "tls-sha256:original", "trusted": True},
+                headers={"Authorization": "Bearer alice"},
+            )
+            assert response.status == 200
+
         async with TestClient(TestServer(app())) as client:
             assert await list_trust(client, "alice") == [True, True, False]
             peers[1] = replace(peers[1], name="renamed")

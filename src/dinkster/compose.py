@@ -4516,6 +4516,7 @@ class ServingComposer:
                     ),
                     device_qualifiers=(f"@{spec.name}",),
                     machine_id=record.worker.machine_id if record is not None else None,
+                    last_machine_id=record.worker.last_machine_id if record is not None else None,
                     approve=record.worker.approve_machine if record is not None else None,
                 )
             )

@@ -1080,6 +1080,9 @@ class WorkerInfo:
     device_qualifiers: tuple[str, ...] = ()
     machine_id: str | None = None
     """Host-authenticated identity, not a worker-supplied display name."""
+    last_machine_id: str | None = None
+    """The identity its last authenticated connection presented, kept while it
+    is offline so that a mark on it can still be seen and cleared."""
     approve: Callable[[], Awaitable[MachineIdentity | None]] | None = field(
         default=None, compare=False, repr=False
     )

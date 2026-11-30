@@ -219,6 +219,14 @@ class RemoteWorker:
         self._machine_issuer = machine_issuer
 
     @property
+    def last_machine_id(self) -> str | None:
+        """The TLS fingerprint its last connection presented, kept while offline.
+
+        Never authority to send anything: delivery reads ``machine_id``.
+        """
+        return self._machine_id
+
+    @property
     def machine_id(self) -> str | None:
         """The live TLS peer's certificate fingerprint; plaintext has no proof.
 

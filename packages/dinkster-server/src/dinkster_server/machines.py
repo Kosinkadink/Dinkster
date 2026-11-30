@@ -224,18 +224,33 @@ def add_machine_routes(
         for entry in entries:
             entry["canStopTrust"] = holder and entry["trustSource"] == "account"
 
+    def offline_mark(principal: Principal, worker: WorkerInfo) -> bool:
+        """Whether an offline worker's last identity carries a mark this caller can clear."""
+        last = worker.last_machine_id
+        if worker.machine_id is not None or last in (None, "local"):
+            return False
+        return store.trust_source(principal, last) == "marked" or (
+            principal.is_operator
+            and store.trust_source(principal, last, owner="deployment") == "marked"
+        )
+
     def describe(
         principal: Principal, worker: WorkerInfo, approved: MachineIdentity | None
     ) -> dict[str, object]:
-        source = store.trust_source(principal, worker.machine_id, approved)
+        machine_id = worker.machine_id
+        if machine_id is None and offline_mark(principal, worker):
+            # A marked machine that is offline keeps its mark visible and
+            # clearable; a lost one must not wait to reconnect to be untrusted.
+            machine_id = worker.last_machine_id
+        source = store.trust_source(principal, machine_id, approved)
         if source is None and principal.is_operator:
             # An administrator's switch also covers deployment values, so it
             # shows, and can clear, a deployment mark another one set.
-            source = store.trust_source(principal, worker.machine_id, approved, owner="deployment")
+            source = store.trust_source(principal, machine_id, approved, owner="deployment")
         return {
             "name": worker.name,
             "status": worker.status,
-            "machineId": worker.machine_id,
+            "machineId": machine_id,
             "trusted": source is not None,
             "trustSource": source,
             # Signing out on that machine, or its account holder stopping trust
@@ -244,7 +259,7 @@ def add_machine_routes(
             "canChangeTrust": (
                 principal.kind == "human"
                 and principal.delegation_id is None
-                and worker.machine_id not in (None, "local")
+                and machine_id not in (None, "local")
                 and source not in ("account", "service")
             ),
         }
@@ -293,10 +308,16 @@ def add_machine_routes(
                 {"error": "Invalid machine trust"}, status=400, headers=_HEADERS
             )
         worker = next((item for item in workers() if item.name == request.match_info["name"]), None)
-        if (
-            worker is None
-            or worker.machine_id in (None, "local")
-            or body["machineId"] != worker.machine_id
+        # An offline machine can only be unmarked, by the identity it last showed.
+        offline = (
+            worker is not None
+            and body["trusted"] is False
+            and body["machineId"] == worker.last_machine_id
+            and await asyncio.to_thread(offline_mark, principal, worker)
+        )
+        if worker is None or (
+            not offline
+            and (worker.machine_id in (None, "local") or body["machineId"] != worker.machine_id)
         ):
             return web.json_response(
                 {"error": "The machine changed. Refresh before changing trust"},
@@ -307,7 +328,7 @@ def add_machine_routes(
             await asyncio.to_thread(
                 store.set_trusted,
                 principal,
-                worker.machine_id,
+                body["machineId"],
                 body["trusted"],
             )
             (approved,) = await approve_all((worker,))

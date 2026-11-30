@@ -54,6 +54,19 @@ machine is revoked. The account holder can revoke it from the engine with
 `POST /api/machines/{name}/stop-trust`. Without the option, or while the install is not
 signed in, the daemon serves unproven.
 
+A machine that is not connected receives nothing, because the engine sends a
+secret only over a live connection to the certificate it pinned. Limits for a
+lost or stolen machine:
+
+- "Stop trusting" works only while the machine is connected. A lost machine
+  signed in to the account stays trusted for that account for up to 30 days
+  after it signed in, whenever it reconnects, and changing the account's
+  password does not end that. Until then, remove the worker from
+  `remotes.toml` or pin another certificate for it.
+- A mark set in Settings / Machines stays listed while the machine is offline
+  and can be cleared there without it reconnecting.
+- Rotate any credential that was already sent to the machine.
+
 ## Engine side
 
 Point `dinkster-serve` at a `remotes.toml` with `--remote-workers PATH`, or
