@@ -509,8 +509,14 @@ def space_report(root: Path) -> dict[str, object]:
                 continue
             for member in sorted(set(members) & projects - {str(root)}):
                 retained = Path(member)
+                if not retained.exists():
+                    continue
                 if (
                     any(p.is_symlink() or p.is_junction() for p in (retained, *retained.parents))
+                    or any(
+                        (retained / name).is_symlink() or (retained / name).is_junction()
+                        for name in ("store", "builds")
+                    )
                     or retained.is_relative_to(store)
                     or store.is_relative_to(retained)
                     or retained.is_relative_to(root)

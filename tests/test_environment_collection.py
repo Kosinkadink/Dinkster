@@ -2112,6 +2112,27 @@ def test_space_report_counts_shared_allocation_once_without_changing_project(
             assert space["allocatedBytes"] == retained_expected
             assert retained_expected > expected
             assert space["automaticReclaimableBytes"] == report["automaticReclaimableBytes"]
+            shutil.rmtree(previous)
+            pruned_expected = sum(
+                int(line.split()[0])
+                for line in subprocess.check_output(
+                    [
+                        "du",
+                        "-s",
+                        "--block-size=1",
+                        "--",
+                        *map(str, (p for p in measured if not p.is_relative_to(previous))),
+                    ],
+                    text=True,
+                ).splitlines()
+            )
+            response = await client.get(
+                "/supervisor/installations/space", params={"root": str(root)}
+            )
+            assert response.status == 200, await response.text()
+            space = (await response.json())["space"]
+            assert space["complete"], space
+            assert space["allocatedBytes"] == pruned_expected
 
     run_scenario(retained_space())
 
