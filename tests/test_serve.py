@@ -436,7 +436,7 @@ def test_auth_file_malformed_refuses_serve_startup(
 
     path = tmp_path / "auth.toml"
     path.write_text("version = 1\ntokens = []\n", encoding="utf-8")
-    monkeypatch.setattr(sys, "argv", ["dinkster-serve", "--auth", str(path)])
+    monkeypatch.setattr(sys, "argv", ["dinkster-serve", "--library-root", "", "--auth", str(path)])
     with pytest.raises(SystemExit, match="tokens must be a non-empty"):
         serve.main()
 
@@ -447,7 +447,7 @@ def test_non_loopback_bind_without_authentication_refuses_startup(
 ) -> None:
     from dinkster import serve
 
-    monkeypatch.setattr(sys, "argv", ["dinkster-serve", "--host", "0.0.0.0"])
+    monkeypatch.setattr(sys, "argv", ["dinkster-serve", "--library-root", "", "--host", "0.0.0.0"])
 
     with pytest.raises(SystemExit, match="2"):
         serve.main()
