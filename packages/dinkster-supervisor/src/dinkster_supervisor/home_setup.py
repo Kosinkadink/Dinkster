@@ -317,7 +317,13 @@ class SetupJobs:
         job_id = next(reversed(self._jobs), None)
         return self._jobs[job_id] if job_id is not None else None
 
-    async def plan(self, root: Path, channel: str, variant: str | None) -> dict[str, object]:
+    async def plan(
+        self, root: Path, channel: str, variant: str | None, name: str | None = None
+    ) -> dict[str, object]:
+        from .environment_stores import display_name
+
+        if name is not None:
+            name = display_name(name)
         resolved = await asyncio.to_thread(resolve_installation_root, root)
         if (
             self.busy
@@ -327,6 +333,7 @@ class SetupJobs:
             and str(resolved) == self._running_plan["root"]
             and channel == self._running_plan["channel"]
             and variant in (None, self._running_plan["variant"])
+            and name in (None, self._running_plan.get("name"))
         ):
             return self._running_plan
         identity = self._cancelled_roots.get(resolved)
@@ -370,6 +377,8 @@ class SetupJobs:
                     "message": "The drive has too little free space for the runtime download.",
                 }
         plan_id = uuid4().hex
+        if name is not None:
+            facts["name"] = name
         facts["id"] = plan_id
         self._plans[plan_id] = facts
         self._pack_identities[plan_id] = pack_identity
@@ -470,6 +479,7 @@ class SetupJobs:
                     Path(cast("str", previous["root"])),
                     cast("str", previous["channel"]),
                     cast("str | None", previous["variant"]),
+                    cast("str | None", previous.get("name")),
                 )
             refusal = facts.get("refusal")
             if isinstance(refusal, dict):
@@ -576,6 +586,7 @@ class SetupJobs:
                 "refusals": refusals,
                 "refusal": None,
                 "arguments": arguments,
+                **({"name": body["name"]} if "name" in body else {}),
             }
             if not refusals:
                 try:
@@ -716,6 +727,8 @@ class SetupJobs:
                 except PreparationCancelled:
                     result = {"status": "cancelled"}
             else:
+                if operation == "setup" and "name" in plan:
+                    arguments.extend(("--name", cast("str", plan["name"])))
                 result = await environment_command(
                     root,
                     *arguments,
@@ -865,7 +878,7 @@ async def handle_active(request: web.Request) -> web.Response:
 
 async def handle_plan(request: web.Request) -> web.Response:
     try:
-        if set(request.query) - {"root", "channel", "variant"}:
+        if set(request.query) - {"root", "channel", "variant", "name"}:
             raise ValueError("Unknown setup query field.")
         channel = request.query.get("channel", "nightly")
         if channel not in {"stable", "nightly"}:
@@ -875,6 +888,7 @@ async def handle_plan(request: web.Request) -> web.Response:
             Path(request.query.get("root", str(dinkster_home() / "project"))),
             channel,
             request.query.get("variant"),
+            request.query.get("name"),
         )
         active = jobs.active_job
         return web.json_response(
@@ -939,7 +953,7 @@ async def handle_sources_plan(request: web.Request) -> web.Response:
             if operation == "move"
             else {"root"}
             if operation == "remove"
-            else {"root", "engine", "packs", "editor"}
+            else {"root", "engine", "packs", "editor", "name"}
         )
         if set(body) - allowed:
             raise ValueError("Unknown form field.")
