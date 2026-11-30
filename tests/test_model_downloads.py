@@ -2725,7 +2725,11 @@ def test_model_child_discovery_is_authorized_bounded_and_revision_checked(
 
     write_settings(settings)
     service = MountService(
-        MountTable(), tmp_path / "mounts.toml", shared_models=True, library=helper
+        MountTable(),
+        tmp_path / "mounts.toml",
+        shared_models=True,
+        allow_changes=True,
+        library=helper,
     )
     grants = frozenset({"assets:read", "settings:read", "settings:write"})
     auth = StaticBearerAuthenticator(
@@ -2773,6 +2777,50 @@ def test_model_child_discovery_is_authorized_bounded_and_revision_checked(
             assert (await client.get("/api/models/locations/studio/children")).status == 400
             assert (await client.get(path.replace("studio", "missing"))).status == 404
             assert (await client.get(path.replace(state["revision"], "stale"))).status == 409
+
+            original_file = root / "not_a_known_kind" / "model.bin"
+            original_file.write_bytes(b"existing model remains in place")
+            assigned = {
+                **state["settings"],
+                "locations": [
+                    *state["settings"]["locations"],
+                    {
+                        "id": "studio-selected-child",
+                        "path": str(original_file.parent),
+                        "mode": "read",
+                        "visibility": "opt-in",
+                        "kind": "model/lora",
+                    },
+                ],
+            }
+            response = await client.put(
+                "/api/models/settings", json={"settings": assigned, "revision": state["revision"]}
+            )
+            assert response.status == 200, await response.text()
+            assigned_state = await response.json()
+            child = next(
+                row for row in assigned_state["locations"] if row["id"] == "studio-selected-child"
+            )
+            assert child["kind"] == "model/lora" and child["mode"] == "read"
+            assert child["path"] == str(original_file.parent)
+            assert child["mounts"] == ["studio-selected-child-lora"]
+            assert child["enabled"] is False
+            response = await client.put(
+                "/api/models/settings",
+                json={"settings": state["settings"], "revision": state["revision"]},
+            )
+            assert response.status == 409
+            assert (await (await client.get("/api/models/settings")).json())["settings"] == assigned
+            response = await client.put(
+                "/api/models/settings",
+                json={"settings": state["settings"], "revision": assigned_state["revision"]},
+            )
+            assert response.status == 200, await response.text()
+            state = await response.json()
+            assert state["settings"]["locations"] == settings["locations"]
+            assert original_file.read_bytes() == b"existing model remains in place"
+            assert [row["id"] for row in state["locations"]] == ["studio"]
+            path = f"/api/models/locations/studio/children?revision={state['revision']}"
 
             write_settings({**settings, "locations": []})
             assert (await client.get(path)).status == 409
