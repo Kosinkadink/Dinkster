@@ -25,7 +25,7 @@ from dinkster_server.auth import principal_for, resolve_scope
 from dinkster_server.lookups import announce_asset_kinds
 from dinkster_values.asset_folders import use_asset_folders
 
-from .model_downloads import ModelDownloads
+from .model_downloads import ModelDownloads, ModelDownloadSpaceError
 from .model_settings import filesystem_space
 from .project_folders import ProjectFolders
 from .provider_credentials import ProviderCredentialsError, ProviderCredentialsExpired
@@ -611,6 +611,10 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
             with job.lock:
                 job.status = "failed"
                 job.result = access_requirement(exc)
+        except ModelDownloadSpaceError as exc:
+            with job.lock:
+                job.status = "failed"
+                job.result = {"error": str(exc)}
         except Exception:
             with job.lock:
                 job.status = "failed"
