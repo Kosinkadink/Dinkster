@@ -342,6 +342,9 @@ def _start_engine(
     )
     compression = read_response_compression(settings.get("responseCompression", False))
     runtime_offline = read_runtime_offline(settings.get("runtimeOffline", False))
+    allow_settings_changes = settings.get("allowSettingsChanges", False)
+    if not isinstance(allow_settings_changes, bool):
+        raise EnvironmentError("allowSettingsChanges must be a boolean")
     excluded_nodes = read_node_exclusions(settings.get("excludedNodeTypes", []))
     project_scratch_storage(root)
     project_preview_storage(root)
@@ -371,6 +374,8 @@ def _start_engine(
             if _assignment(existing) == (generation, port, gpus):
                 if runtime_offline != previous.get("runtimeOffline", False):
                     raise EnvironmentError("runtime network policy changed; stop the engine first")
+                if allow_settings_changes != previous.get("allowSettingsChanges", False):
+                    raise EnvironmentError("settings permission changed; stop the engine first")
                 if compression != previous.get("responseCompression", False):
                     raise EnvironmentError("response compression changed; stop the engine first")
                 if pack_selection != previous.get("packSelection"):
@@ -419,6 +424,7 @@ def _start_engine(
         "publicListener": listener.document(),
         "responseCompression": compression,
         "runtimeOffline": runtime_offline,
+        "allowSettingsChanges": allow_settings_changes,
         "environmentId": identity,
         "library": {
             "path": str(library_path),
@@ -502,6 +508,7 @@ def _start_engine(
         library,
         "--prepare-stale-catalogs",
         "--allow-mount-changes",
+        *(["--allow-settings-changes", "all"] if allow_settings_changes else []),
         *(
             ["--node-table-record", str(node_table_record(root, name))]
             if isinstance(capabilities, list) and "node-table-record/1" in capabilities
