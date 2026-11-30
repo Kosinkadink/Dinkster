@@ -2052,6 +2052,69 @@ def test_space_report_counts_shared_allocation_once_without_changing_project(
     run_scenario(scenario())
     assert {p: p.read_bytes() for p in root.rglob("*") if p.is_file()} == protected
 
+    store, previous, independent = (
+        root.with_name(root.name + suffix) for suffix in ("-store", "-previous", "-independent")
+    )
+    for directory in (store, previous, independent):
+        directory.mkdir()
+    (root / "store").write_text(str(store))
+    (previous / "store").write_text(str(store))
+    (previous / "environment.json").write_text('{"format":"dinkster.project/1"}')
+    (previous / "builds").mkdir()
+    (previous / "builds/private.bin").write_bytes(b"previous software" * 12345)
+    os.link(shared, previous / "builds/shared.bin")
+    (previous / "models").mkdir()
+    (previous / "models/excluded.bin").write_bytes(b"user data" * 23456)
+    (independent / "private.bin").write_bytes(b"independent software" * 34567)
+    write_document(
+        store / "projects.json",
+        {"format": "dinkster.store/1", "projects": [str(root), str(previous), str(independent)]},
+    )
+    current = root.with_name(root.name + "-current")
+    current.symlink_to(root, target_is_directory=True)
+    code, registered = _run(
+        root, "installation", "--current", str(current), "--retain", str(previous), "--yes"
+    )
+    assert code == 0, registered
+    measured = [
+        *trees,
+        root / "store",
+        previous / "builds",
+        previous / "store",
+        previous / "environment.json",
+        *store.iterdir(),
+    ]
+    for tree in measured:
+        for path in [tree, *tree.rglob("*")] if tree.is_dir() else [tree]:
+            if path.is_file():
+                with path.open("rb") as stream:
+                    os.fsync(stream.fileno())
+    retained_expected = sum(
+        int(line.split()[0])
+        for line in subprocess.check_output(
+            ["du", "-s", "--block-size=1", "--", *map(str, measured)], text=True
+        ).splitlines()
+    )
+
+    async def retained_space() -> None:
+        monkeypatch.setattr(home_module, "installation_context", lambda path: None)
+        async with TestClient(
+            TestServer(
+                create_home_app(Home(installations=lambda: frozenset({root})), frontend=None)
+            )
+        ) as client:
+            response = await client.get(
+                "/supervisor/installations/space", params={"root": str(root)}
+            )
+            assert response.status == 200, await response.text()
+            space = (await response.json())["space"]
+            assert space["complete"], space
+            assert space["allocatedBytes"] == retained_expected
+            assert retained_expected > expected
+            assert space["automaticReclaimableBytes"] == report["automaticReclaimableBytes"]
+
+    run_scenario(retained_space())
+
 
 @pytest.mark.skipif(sys.platform != "win32", reason="native Windows allocation APIs")
 def test_space_report_windows_counts_hardlinks_and_resident_data_and_refuses_named_streams(
