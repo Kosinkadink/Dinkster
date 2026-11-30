@@ -47,6 +47,25 @@ def pci_address(value: object) -> str:
     return f"{int(match[1], 16):04x}:{match[2]}:{match[3]}"
 
 
+def intel_runtime_version() -> str | None:
+    """Read Level Zero library metadata without loading a GPU runtime."""
+    output = hardware_command([shutil.which("ldconfig") or "/sbin/ldconfig", "-p"])
+    try:
+        for line in output.splitlines():
+            if (
+                line.strip().startswith("libze_intel_gpu.so.1 ")
+                and "x86-64" in line
+                and " => " in line
+            ):
+                library = Path(line.split(" => ", 1)[1].strip()).resolve(strict=True)
+                match = re.fullmatch(r"libze_intel_gpu\.so\.(\d+\.\d+\.\d+)", library.name)
+                if match:
+                    return match[1]
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def card_inventory() -> list[GraphicsCard] | None:
     vendors = {"10de": "nvidia", "1002": "amd", "8086": "intel"}
     cards: list[GraphicsCard] = []
@@ -69,6 +88,30 @@ def card_inventory() -> list[GraphicsCard] | None:
                             "memoryMiB": None,
                         }
                     )
+                    if vendor == "intel":
+                        card = cards[-1]
+                        card.update(
+                            id=str(sum(other.get("vendor") == "intel" for other in cards) - 1),
+                            name="Intel graphics",
+                            detectionTool="libze_intel_gpu",
+                        )
+                        try:
+                            if (device / "driver").resolve(strict=True).name not in {"xe", "i915"}:
+                                continue
+                            if not any((device / "drm").glob("renderD*")):
+                                continue
+                        except OSError:
+                            continue
+                        try:
+                            card["driver"] = intel_runtime_version()
+                        except (OSError, subprocess.SubprocessError):
+                            card["detectionError"] = "detection-tool-failed"
+                        try:
+                            card["name"] = (device / "product_name").read_text().strip() or card[
+                                "name"
+                            ]
+                        except OSError:
+                            pass
                     if vendor == "amd":
                         card = cards[-1]
                         try:
@@ -308,6 +351,10 @@ def detect_graphics_cards() -> list[GraphicsCard] | None:
         # WSL may expose NVIDIA through its tool but not through PCI sysfs.
         if inventory is not None and not found and vendor != "nvidia":
             continue
+        if vendor == "intel" and sys.platform == "linux":
+            # Linux requirements use Level Zero's version, not xpu-smi's packed driver number.
+            cards.extend(found)
+            continue
         tool = filename
         if (
             vendor == "nvidia"
@@ -373,6 +420,17 @@ def graphics_vendor(base: dict[str, object]) -> str | None:
     return next(
         (vendor for vendor in ("nvidia", "amd", "intel") if base.get(vendor) is not None), None
     )
+
+
+def minimum_driver_display(base: dict[str, object]) -> str | None:
+    vendor = cast("str", graphics_vendor(base))
+    minimum = cast("dict[str, str]", base[vendor])["minimumDriver"]
+    if vendor != "intel" or cast("dict[str, str]", base["platform"])["os"] != "linux":
+        return minimum
+    # Intel's package release and Level Zero library use different version schemes.
+    return {
+        ("linux-intel", "1.18.40196"): "26.40.40196",
+    }.get((str(base.get("variant", "")), minimum))
 
 
 def supported_cards(base: dict[str, object], cards: list[GraphicsCard]) -> list[GraphicsCard]:
@@ -475,10 +533,15 @@ def unusable_cards(
                     {"nvidia": "nvidia-smi", "amd": "amd-smi", "intel": "xpu-smi"}[vendor],
                 ),
             )
+        elif vendor == "intel" and card["driver"] is None:
+            facts.update(reason="driver-too-old", driver=None)
         elif card["driver"] is None or (vendor == "nvidia" and card["computeCapability"] is None):
             facts.update(
                 reason="detection-tool-failed",
-                tool={"nvidia": "nvidia-smi", "amd": "amd-smi", "intel": "xpu-smi"}[vendor],
+                tool=card.get(
+                    "detectionTool",
+                    {"nvidia": "nvidia-smi", "amd": "amd-smi", "intel": "xpu-smi"}[vendor],
+                ),
             )
         else:
             limits = [cast("dict[str, str | None]", base[vendor]) for base in bases]
@@ -506,6 +569,14 @@ def unusable_cards(
                 facts.update(reason="driver-too-old", minimumDriver=minimum, driver=card["driver"])
             elif "reason" not in facts:
                 facts["reason"] = "no-published-build"
+        if vendor == "intel" and bases:
+            minimum_base = min(
+                bases,
+                key=lambda base: version(cast("dict[str, str]", base[vendor])["minimumDriver"]),
+            )
+            facts.pop("minimumDriver", None)
+            if minimum := minimum_driver_display(minimum_base):
+                facts["minimumDriver"] = minimum
         result.append(facts)
     return result
 
@@ -516,9 +587,11 @@ def build_reason(base: dict[str, object]) -> str:
         if cast("dict[str, str]", base["platform"])["os"] == "macos":
             return "Uses the graphics built into this Mac."
         return "Does not use the graphics card and is much slower."
-    limits = cast("dict[str, str | None]", base[vendor])
-    minimum = ".".join(str(part) for part in version(cast("str", limits["minimumDriver"])))
     brand = {"nvidia": "NVIDIA", "amd": "AMD", "intel": "Intel"}[vendor]
+    display = minimum_driver_display(base)
+    if display is None:
+        return f"Needs a newer {brand} driver."
+    minimum = ".".join(str(part) for part in version(display))
     return f"Needs {brand} driver {minimum} or newer."
 
 
@@ -528,6 +601,7 @@ def build_label(variant: str) -> str:
         "win-nvidia-cu126": "NVIDIA graphics, older drivers",
         "win-intel": "Intel graphics",
         "linux-nvidia": "NVIDIA graphics",
+        "linux-intel": "Intel graphics",
         "linux-amd": "AMD graphics",
         "mac-arm64": "Mac with Apple Silicon",
         "win-cpu": "CPU only",
