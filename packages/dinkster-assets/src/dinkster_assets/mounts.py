@@ -934,6 +934,9 @@ class MountTable:
         try:
             if not row.mount.path.is_dir():
                 raise AssetError(f"asset library root is not a directory: {row.mount.path}")
+            # Recursive globbing suppresses read errors, including at the granted root.
+            with os.scandir(row.mount.path) as children:
+                next(children, None)
             save_error = None
             if row.mount.mode == "readwrite":
                 try:

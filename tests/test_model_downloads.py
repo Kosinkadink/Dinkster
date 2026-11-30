@@ -2521,7 +2521,10 @@ def test_read_only_model_root_exposes_present_kinds_and_keeps_real_failures(
         )
     )
     service = MountService(
-        MountTable(), tmp_path / "mounts.toml", shared_models=True, allow_changes=True
+        MountTable(index_root=tmp_path / "indexes"),
+        tmp_path / "mounts.toml",
+        shared_models=True,
+        allow_changes=True,
     )
 
     async def scenario() -> None:
@@ -2578,18 +2581,18 @@ def test_read_only_model_root_exposes_present_kinds_and_keeps_real_failures(
             mkdir(root / "custom_model")
             (root / "custom_model" / "custom.bin").write_bytes(b"custom bytes")
             (root / "loras").write_bytes(b"invalid existing category")
+            (root / "vae").write_bytes(b"another invalid category")
             state = await (await client.get("/api/models/settings")).json()
             assert set(state["locations"][0]["mounts"]) == {
                 "studio-checkpoint",
-                "studio-lora",
                 "studio-clip",
                 "studio-custom-model",
             }
             assert "readError" not in state["locations"][0]
             for name in ("studio-clip", "studio-custom-model"):
                 await wait_for_state(client, name, "ready")
-            await wait_for_state(client, "studio-lora", "failed")
             rows = (await (await client.get("/api/mounts")).json())["mounts"]
+            assert not any(row["id"] in {"studio-lora", "studio-vae"} for row in rows)
             assert {
                 row["id"]
                 for row in rows
@@ -2599,8 +2602,51 @@ def test_read_only_model_root_exposes_present_kinds_and_keeps_real_failures(
                 "studio-clip",
                 "studio-custom-model",
             }
-            failure = next(row for row in rows if row["id"] == "studio-lora")
-            assert str(root / "loras") in failure["error"]
+            assert (root / "loras").read_bytes() == b"invalid existing category"
+            assert (root / "vae").read_bytes() == b"another invalid category"
+
+            denied = {root / "controlnet", root / "private_models"}
+            for folder in denied:
+                mkdir(folder)
+            original_stat = Path.stat
+
+            def deny_child_metadata(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+                if path in denied:
+                    raise PermissionError(f"Permission denied: {path}")
+                return original_stat(path, follow_symlinks=follow_symlinks)
+
+            monkeypatch.setattr(Path, "stat", deny_child_metadata)
+            state = await (await client.get("/api/models/settings")).json()
+            assert {"studio-controlnet", "studio-private-models"} <= set(
+                state["locations"][0]["mounts"]
+            )
+            assert "readError" not in state["locations"][0]
+            rows = (await (await client.get("/api/mounts")).json())["mounts"]
+            assert {"studio-controlnet", "studio-private-models"} <= {row["id"] for row in rows}
+            monkeypatch.setattr(Path, "stat", original_stat)
+
+            original_scandir = os.scandir
+
+            def deny_child_read(path: str | os.PathLike[str]):
+                if Path(path) in denied:
+                    raise PermissionError(f"Permission denied: {path}")
+                return original_scandir(path)
+
+            monkeypatch.setattr(os, "scandir", deny_child_read)
+            for name in ("studio-controlnet", "studio-private-models"):
+                response = await client.post(f"/api/mounts/{name}/retry")
+                assert response.status == 202, await response.text()
+                await wait_for_state(client, name, "failed")
+            rows = (await (await client.get("/api/mounts")).json())["mounts"]
+            failures = [
+                row for row in rows if row["id"] in {"studio-controlnet", "studio-private-models"}
+            ]
+            assert all("Permission denied" in row["error"] for row in failures)
+            monkeypatch.setattr(os, "scandir", original_scandir)
+            for name in ("studio-controlnet", "studio-private-models"):
+                response = await client.post(f"/api/mounts/{name}/retry")
+                assert response.status == 202, await response.text()
+                await wait_for_state(client, name, "ready")
 
             downloads = tmp_path / "downloads"
             settings = state["settings"]
