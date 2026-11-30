@@ -167,6 +167,23 @@ def register_project(root: Path, store: Path, *, installation: Path | None = Non
     write_document(registry_path(), {"format": "dinkster.stores/1", "volumes": entries})
 
 
+def unregister_project(root: Path, store: Path) -> None:
+    """Caller holds the store lock; a reused path must not inherit release ownership."""
+    projects = [project for project in store_projects(store) if project != str(root)]
+    installations = store_installations(store)
+    changed = {
+        pointer: [member for member in members if member != str(root)]
+        for pointer, members in installations.items()
+    }
+    changed = {pointer: members for pointer, members in changed.items() if members}
+    if changed != installations:
+        write_document(
+            store / "installations.json",
+            {"format": "dinkster.installations/1", "installations": changed},
+        )
+    write_document(store / "projects.json", {"format": "dinkster.store/1", "projects": projects})
+
+
 def setup_registration(root: Path, store: Path) -> dict[str, object]:
     """Snapshot only this setup's metadata ownership while all writer locks are held."""
     registry = registry_path()
@@ -193,23 +210,9 @@ def restore_setup_registration(root: Path, snapshot: dict[str, object]) -> None:
     registry = Path(cast("str", snapshot["registry"]))
     projects = store_projects(store)
     if snapshot["addedProject"]:
-        projects = [project for project in projects if project != str(root)]
-        installations = store_installations(store)
-        changed = {
-            pointer: [member for member in members if member != str(root)]
-            for pointer, members in installations.items()
-        }
-        changed = {pointer: members for pointer, members in changed.items() if members}
-        if changed != installations:
-            write_document(
-                store / "installations.json",
-                {"format": "dinkster.installations/1", "installations": changed},
-            )
-        if projects or snapshot["hadProjects"]:
-            write_document(
-                store / "projects.json", {"format": "dinkster.store/1", "projects": projects}
-            )
-        else:
+        unregister_project(root, store)
+        projects = store_projects(store)
+        if not projects and not snapshot["hadProjects"]:
             durable_unlink(store / "projects.json")
     entries = registered_stores(registry)
     device = volume(root)
