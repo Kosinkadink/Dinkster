@@ -216,14 +216,19 @@ def _dispatch(root: Path, operation: str, arguments: list[object]) -> object:
             Path(preferred) if isinstance(preferred, str) else None,
         )
     if operation == "project-choice":
+        from dinkster_library import LibraryError
+
         project, roots, preferred, revision = arguments
-        return home.project_installation_choice(
-            root,
-            cast("str", project),
-            frozenset(Path(value) for value in cast("list[str]", roots)),
-            Path(preferred) if isinstance(preferred, str) else None,
-            cast("int | None", revision),
-        )
+        try:
+            return home.project_installation_choice(
+                root,
+                cast("str", project),
+                frozenset(Path(value) for value in cast("list[str]", roots)),
+                Path(preferred) if isinstance(preferred, str) else None,
+                cast("int | None", revision),
+            )
+        except LibraryError as error:
+            return {"errorCode": error.code, "message": str(error)}
     if operation == "update-facts":
         return home_setup.update_facts(root)
     if operation == "restore-plan":

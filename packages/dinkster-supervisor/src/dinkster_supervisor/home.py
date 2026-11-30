@@ -641,8 +641,8 @@ class Home:
         from .environment_runtime import engine_status
 
         async with self._changing:
-            if self._default_root == source:
-                self._default_root = destination
+            if self.default_root == source:
+                self.default_root = destination
             self.opened = [
                 OpenTarget(destination, target.engine) if target.root == source else target
                 for target in self.opened
@@ -1630,8 +1630,14 @@ def installation_project_usage(
                 context.call(
                     root,
                     "project-usage",
-                    [context.guest_path(str(path)) for path in known or {root}],
-                    context.guest_path(str(preferred)) if preferred is not None else None,
+                    [
+                        context.guest_path(str(path))
+                        for path in known or {root}
+                        if installation_context(path) == context
+                    ],
+                    context.guest_path(str(preferred))
+                    if preferred is not None and installation_context(preferred) == context
+                    else None,
                 ),
             ),
             "root": str(root),
@@ -1695,11 +1701,19 @@ def project_installation_choice(
                 root,
                 "project-choice",
                 project,
-                [context.guest_path(str(path)) for path in known],
-                context.guest_path(str(preferred)) if preferred is not None else None,
+                [
+                    context.guest_path(str(path))
+                    for path in known
+                    if installation_context(path) == context
+                ],
+                context.guest_path(str(preferred))
+                if preferred is not None and installation_context(preferred) == context
+                else None,
                 revision,
             ),
         )
+        if "errorCode" in result:
+            raise LibraryError(str(result["errorCode"]), str(result["message"]))
         if isinstance(result.get("root"), str):
             result["root"] = str(context.windows_path(cast("str", result["root"])))
         return result
@@ -1730,27 +1744,30 @@ def project_installation_choice(
     return {"project": selected, "root": str(resolved) if resolved is not None else None}
 
 
-async def _handle_project_installation(request: web.Request) -> web.Response:
+def installation_library(root: Path) -> Path:
+    """The installation's library in this process's filesystem namespace."""
     from .environment_state import library_root
 
+    if (context := installation_context(root)) is not None:
+        return context.windows_path(cast("str", context.call(root, "library-root")))
+    return Path(library_root(root)).resolve()
+
+
+async def _handle_project_installation(request: web.Request) -> web.Response:
     home = request.app[HOME_KEY]
     try:
         known = await home.installations()
         preferred = home.target.root if home.target is not None else home.default_root
         shared = request.app[LIBRARY_KEY]
-        source = (
-            home.target.root
-            if home.target is not None
-            else next(
-                (
-                    candidate
-                    for candidate in sorted(known)
-                    if shared is None
-                    or Path(library_root(candidate)).resolve() == shared.root.resolve()
-                ),
-                None,
-            )
-        )
+        source = home.target.root if home.target is not None else None
+        if source is None:
+            for candidate in sorted(known):
+                if shared is None or (
+                    await asyncio.to_thread(installation_library, candidate)
+                    == shared.root.resolve()
+                ):
+                    source = candidate
+                    break
         revision = None
         if request.method == "PUT":
             raw: object = await request.json()
@@ -1766,7 +1783,9 @@ async def _handle_project_installation(request: web.Request) -> web.Response:
             root = await asyncio.to_thread(resolve_installation_root, Path(body["root"]))
             if root not in known:
                 raise LibraryError("missing", "not an installation Dinkster knows")
-            if source is None or library_root(root) != library_root(source):
+            if source is None or await asyncio.to_thread(
+                installation_library, root
+            ) != await asyncio.to_thread(installation_library, source):
                 raise ValueError("choose an installation that uses this project's library")
             revision = body["revision"]
         else:
