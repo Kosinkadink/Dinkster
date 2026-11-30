@@ -678,7 +678,11 @@ manifest. Locale filenames are canonical lowercase tags such as `en`,
       "description": "Uppercases text.",
       "inputs": { "text": { "displayName": "Text", "doc": "Text to change." } },
       "outputs": { "text": { "displayName": "Text", "doc": "Changed text." } },
-      "combos": { "mode": { "strict": "Strict" } }
+      "combos": { "mode": { "strict": "Strict" } },
+      "messages": {
+        "Text must not be empty.": "Please enter text.",
+        "Use default text": "Use sample text"
+      }
     }
   },
   "blueprints": { "starter": { "name": "Starter", "description": "Start here." } },
@@ -689,10 +693,16 @@ manifest. Locale filenames are canonical lowercase tags such as `en`,
 
 Every section is optional. Node and search-term keys must belong to the
 pack's namespace and resolve to a node the pack publishes. Blueprint and
-guide keys must resolve within the same pack. Translation strings and
-search-term arrays are non-empty. Unknown fields, invalid JSON, symlinks,
-and catalogs above 1 MiB warn and drop only that catalog; doctor reports a
-`docs.invalid` error. All catalogs together are capped at 16 MiB.
+guide keys must resolve within the same pack. A node's `messages` table uses
+its declared validation `message` and `fixLabel` strings as keys, with the
+translated strings as values. Both use the same per-string locale lookup;
+no rule numbering or declaration changes are needed. Equal source strings
+within a node share a translation, independent of rule order. Missing keys
+fall back to the next catalog, then to the declared plain string. Source
+keys may contain spaces and punctuation and are not identifier-length limited.
+Translation strings, source keys and search-term arrays are non-empty.
+Unknown fields, invalid JSON, symlinks, and catalogs above 1 MiB warn and
+drop only that catalog; doctor reports a `docs.invalid` error. All catalogs together are capped at 16 MiB.
 
 The schema lists surviving catalogs as
 `packs[packId].locales[locale] = "sha256:<hex>"`; the field is absent when

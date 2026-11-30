@@ -1484,13 +1484,30 @@ def test_manifest_rejects_docs_root_traversal_and_symlinks(tmp_path: Path) -> No
 def test_manifest_drops_bad_locale_files_independently(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import json
+
     from dinkster_workers.manifest import LOCALE_CATALOG_MAX_BYTES
 
     manifest_path = tmp_path / "dinkster-pack.toml"
     manifest_path.write_text('[pack]\nname = "p"\n[pack.entry]\nnodes = "m:N"\n')
     locales = tmp_path / "locales"
     locales.mkdir()
-    (locales / "en.json").write_text('{"nodes":{"p.echo":{"displayName":"Echo"}}}\n')
+    catalog_bytes = (
+        b'{"nodes":{"p.echo":{"displayName":"Echo","messages":{'
+        b'"Text must not be empty.":"Missing text","Use default text":"Standardtext",'
+        b'"A source message may contain punctuation and exceed the identifier length limit.":'
+        b'"Langer Text"}}}}\n'
+    )
+    (locales / "en.json").write_bytes(catalog_bytes)
+    for locale, messages in (
+        ("de", {"": "Empty source"}),
+        ("es", {"Text": ""}),
+        ("it", {"Text": 7}),
+        ("pt", []),
+    ):
+        (locales / f"{locale}.json").write_text(
+            json.dumps({"nodes": {"p.echo": {"messages": messages}}})
+        )
     (locales / "PT-br.json").write_text("{}")
     (locales / "bad.json").write_bytes(b"\xff")
     (locales / "fr.json").write_text("{")
@@ -1508,7 +1525,12 @@ def test_manifest_drops_bad_locale_files_independently(
     manifest = load_manifest(manifest_path)
 
     assert [catalog.locale for catalog in manifest.locale_catalogs] == ["en"]
-    assert len(manifest.locale_catalog_problems) == 5
+    assert manifest.locale_catalogs[0].data == catalog_bytes
+    assert len(manifest.locale_catalog_problems) == 9
+    assert any(
+        "messages must be an object" in problem for problem in manifest.locale_catalog_problems
+    )
+    assert sum("non-empty string" in problem for problem in manifest.locale_catalog_problems) == 3
     assert any("canonical lowercase" in problem for problem in manifest.locale_catalog_problems)
     assert sum("invalid JSON" in problem for problem in manifest.locale_catalog_problems) == 2
     assert any("byte cap" in problem for problem in manifest.locale_catalog_problems)

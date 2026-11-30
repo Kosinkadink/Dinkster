@@ -818,7 +818,14 @@ def _validate_locale_catalog(
         if not isinstance(raw, dict) or not raw:
             return None, f"{path} nodes.{node_type} must be a non-empty object"
         record = cast("dict[str, object]", raw)
-        unknown = set(record) - {"displayName", "description", "inputs", "outputs", "combos"}
+        unknown = set(record) - {
+            "displayName",
+            "description",
+            "inputs",
+            "outputs",
+            "combos",
+            "messages",
+        }
         if unknown:
             return (
                 None,
@@ -840,6 +847,16 @@ def _validate_locale_catalog(
             problem := _catalog_combo_map(record["combos"], f"{path} nodes.{node_type}.combos")
         ):
             return None, problem
+        if "messages" in record:
+            messages = record["messages"]
+            where = f"{path} nodes.{node_type}.messages"
+            if not isinstance(messages, dict):
+                return None, f"{where} must be an object"
+            for source, translation in cast("dict[str, object]", messages).items():
+                if problem := _catalog_text(source, f"{where} key"):
+                    return None, problem
+                if problem := _catalog_text(translation, f"{where}.{source}"):
+                    return None, problem
         node_references.add(node_type)
 
     blueprints = table.get("blueprints", {})
