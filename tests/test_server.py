@@ -37,6 +37,7 @@ from dinkster_protocol import (
     GRAPH_COMPILERS_SURFACE,
     GraphCompilerRegistrySnapshot,
     KeyedContribution,
+    MachineIdentity,
     PackSettingsSchema,
 )
 from dinkster_schema import (
@@ -65,10 +66,13 @@ from dinkster_server import (
     PackFrontendAsset,
     PackInfo,
     Principal,
+    SecretWorker,
+    WorkerInfo,
     create_app,
     principal_for,
     resolve_scope,
 )
+from dinkster_server.machines import INSTALL_ACCOUNT_KEY
 from dinkster_values import (
     CURVE_TYPE,
     PNG_CONTAINER_VERSION,
@@ -305,6 +309,239 @@ class MappingAuthenticator:
 
     async def authenticate(self, token: str) -> Principal | None:
         return self.principals.get(token)
+
+
+def test_machine_trust_is_account_owned_persistent_and_bound_to_peer_identity(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        peers = [
+            WorkerInfo("local", "connected", (), machine_id="local"),
+            WorkerInfo("render", "connected", (), machine_id="tls-sha256:original"),
+            WorkerInfo("unverified", "connected", ()),
+        ]
+        auth = MappingAuthenticator(
+            {
+                "alice": Principal("alice", {}),
+                "bob": Principal("bob", {}),
+                "agent": Principal("agent", {}, kind="agent"),
+                "delegated": Principal("alice", {}, delegation_id="delegation"),
+            }
+        )
+
+        def app() -> web.Application:
+            return create_app(
+                make_engine,
+                SCHEMAS,
+                authenticator=auth,
+                workers=lambda: tuple(peers),
+                machine_trust_path=tmp_path / "machine-trust.sqlite3",
+            )
+
+        async def list_trust(client: TestClient, token: str) -> list[bool]:
+            response = await client.get(
+                "/api/machines", headers={"Authorization": "Bearer " + token}
+            )
+            assert response.status == 200
+            assert response.headers["Cache-Control"] == "no-store"
+            return [item["trusted"] for item in (await response.json())["machines"]]
+
+        async with TestClient(TestServer(app())) as client:
+            assert (await client.get("/api/machines")).status == 401
+            assert await list_trust(client, "alice") == [True, False, False]
+            for token in ("agent", "delegated"):
+                response = await client.put(
+                    "/api/machines/render/trust",
+                    json={"machineId": "tls-sha256:original", "trusted": True},
+                    headers={"Authorization": "Bearer " + token},
+                )
+                assert response.status == 403
+            response = await client.put(
+                "/api/machines/render/trust",
+                json={"machineId": "tls-sha256:original", "trusted": True},
+                headers={"Authorization": "Bearer alice"},
+            )
+            assert response.status == 200
+            assert (await response.json())["trusted"] is True
+            assert await list_trust(client, "alice") == [True, True, False]
+            assert await list_trust(client, "bob") == [True, False, False]
+            for name, machine_id in (("local", "local"), ("unverified", "claimed")):
+                response = await client.put(
+                    f"/api/machines/{name}/trust",
+                    json={"machineId": machine_id, "trusted": True},
+                    headers={"Authorization": "Bearer alice"},
+                )
+                assert response.status == 409
+
+            # Offline, a marked machine keeps its mark visible to the account that
+            # set it, which can clear it without waiting for it to reconnect.
+            online = peers[1]
+            peers[1] = replace(
+                online, status="disconnected", machine_id=None, last_machine_id=online.machine_id
+            )
+
+            async def offline_change(token: str, trusted: bool) -> int:
+                response = await client.put(
+                    "/api/machines/render/trust",
+                    json={"machineId": "tls-sha256:original", "trusted": trusted},
+                    headers={"Authorization": "Bearer " + token},
+                )
+                return response.status
+
+            assert await list_trust(client, "bob") == [True, False, False]
+            assert await offline_change("bob", False) == 409
+            assert await offline_change("alice", True) == 409
+            assert await list_trust(client, "alice") == [True, True, False]
+            assert await offline_change("alice", False) == 200
+            assert await list_trust(client, "alice") == [True, False, False]
+            peers[1] = online
+            assert await list_trust(client, "alice") == [True, False, False]
+            response = await client.put(
+                "/api/machines/render/trust",
+                json={"machineId": "tls-sha256:original", "trusted": True},
+                headers={"Authorization": "Bearer alice"},
+            )
+            assert response.status == 200
+
+        async with TestClient(TestServer(app())) as client:
+            assert await list_trust(client, "alice") == [True, True, False]
+            peers[1] = replace(peers[1], name="renamed")
+            assert await list_trust(client, "alice") == [True, True, False]
+            peers[1] = replace(peers[1], machine_id="tls-sha256:replacement")
+            assert await list_trust(client, "alice") == [True, False, False]
+            response = await client.put(
+                "/api/machines/renamed/trust",
+                json={"machineId": "tls-sha256:original", "trusted": True},
+                headers={"Authorization": "Bearer alice"},
+            )
+            assert response.status == 409
+            peers[1] = replace(peers[1], machine_id="tls-sha256:original")
+            response = await client.put(
+                "/api/machines/renamed/trust",
+                json={"machineId": "tls-sha256:original", "trusted": False},
+                headers={"Authorization": "Bearer alice"},
+            )
+            assert response.status == 200
+            assert (await response.json())["trusted"] is False
+            assert await list_trust(client, "alice") == [True, False, False]
+
+        async with TestClient(TestServer(app())) as client:
+            assert await list_trust(client, "alice") == [True, False, False]
+
+    run_scenario(scenario())
+
+
+def test_account_holder_stops_trusting_a_machine_signed_in_to_their_account() -> None:
+    enrollment = "0193b2a4-7c1e-7d2f-9a3b-5c6d7e8f9a0b"
+
+    class InstallAccount:
+        issuer = "https://id.invalid"
+
+        def __init__(self) -> None:
+            self.revoked: list[str] = []
+            self.reachable = True
+
+        async def subject(self) -> str | None:
+            return "alice"
+
+        async def revoke_machine(self, enrollment_id: str) -> None:
+            if not self.reachable:
+                raise OSError("identity unreachable")
+            self.revoked.append(enrollment_id)
+            # Identity revokes the enrollment, so its status answers inactive.
+            answer[0] = None
+
+    proof = MachineIdentity(
+        "tls-sha256:ripper", "https://id.invalid", "alice", "account", "synthetic", enrollment
+    )
+    answer: list[MachineIdentity | None] = [proof]
+
+    async def approve() -> MachineIdentity | None:
+        return answer[0]
+
+    async def scenario() -> None:
+        account = InstallAccount()
+        app = create_app(
+            make_engine,
+            SCHEMAS,
+            authenticator=MappingAuthenticator(
+                {
+                    "alice": Principal("alice", {}, issuer="https://id.invalid"),
+                    "bob": Principal("bob", {}, issuer="https://id.invalid"),
+                    # The same subject named by another issuer is another account.
+                    "imposter": Principal("alice", {}, issuer="https://other.invalid"),
+                    "delegated": Principal(
+                        "alice", {}, delegation_id="delegation", issuer="https://id.invalid"
+                    ),
+                }
+            ),
+            workers=lambda: (
+                WorkerInfo("local", "connected", (), machine_id="local"),
+                WorkerInfo(
+                    "RipperPC", "connected", (), machine_id="tls-sha256:ripper", approve=approve
+                ),
+            ),
+        )
+        app[INSTALL_ACCOUNT_KEY] = account
+        async with TestClient(TestServer(app)) as client:
+
+            async def row(who: str) -> dict[str, object]:
+                listed = await client.get(
+                    "/api/machines", headers={"Authorization": "Bearer " + who}
+                )
+                assert listed.status == 200
+                return (await listed.json())["machines"][1]
+
+            async def stop(
+                who: str, machine_id: str = "tls-sha256:ripper"
+            ) -> aiohttp.ClientResponse:
+                return await client.post(
+                    "/api/machines/RipperPC/stop-trust",
+                    json={"machineId": machine_id},
+                    headers={"Authorization": "Bearer " + who},
+                )
+
+            assert (await row("alice"))["canStopTrust"] is True
+            unmarked = await client.put(
+                "/api/machines/RipperPC/trust",
+                json={"machineId": "tls-sha256:ripper", "trusted": False},
+                headers={"Authorization": "Bearer alice"},
+            )
+            assert (await unmarked.json())["canStopTrust"] is True
+            for who in ("bob", "imposter"):
+                assert (await row(who))["canStopTrust"] is False
+            for who in ("bob", "imposter", "delegated"):
+                assert (await stop(who)).status == 403
+            changed = await stop("alice", "tls-sha256:replacement")
+            assert changed.status == 409
+            assert (await changed.json())["error"] == (
+                "The machine changed. Refresh before changing trust"
+            )
+            account.reachable = False
+            unreachable = await stop("alice")
+            assert unreachable.status == 503
+            assert await unreachable.json() == {"error": "Cannot reach your account. Try again"}
+            assert account.revoked == []
+            assert (await row("alice"))["trustSource"] == "account"
+
+            account.reachable = True
+            stopped = await stop("alice")
+            assert stopped.status == 200
+            assert account.revoked == [enrollment]
+            entry = await stopped.json()
+            assert (entry["trusted"], entry["trustSource"], entry["canStopTrust"]) == (
+                False,
+                None,
+                False,
+            )
+            again = await stop("alice")
+            assert again.status == 409
+            assert await again.json() == {
+                "error": "This machine is no longer signed in to your account"
+            }
+            assert account.revoked == [enrollment]
+
+    run_scenario(scenario())
 
 
 def test_numeric_limit_diagnostics_name_cycles_without_rejecting_the_catalog() -> None:
@@ -1003,6 +1240,197 @@ def test_host_node_unavailability_is_visible_and_refused_before_queueing() -> No
     run_scenario(scenario())
 
 
+def test_secret_node_queues_only_to_a_machine_its_account_trusts(tmp_path: Path) -> None:
+    class RemoteSecret(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                node_type="test.remote_secret",
+                body=(
+                    Input("key", STRING, default="image-host", secret=True, pin=False),
+                    Output("out", STRING),
+                ),
+            )
+
+        @classmethod
+        def execute(cls, **kwargs: object) -> Mapping[str, object]:
+            return cls.outputs(out="done")
+
+    async def scenario() -> None:
+        registry = TypeRegistry()
+        register_core_types(registry)
+        schemas = build_schemas([RemoteSecret])
+        submit_scope = {"local": frozenset({"jobs:submit"})}
+        placed = [SecretWorker("RipperPC", "tls-sha256:ripper", True)]
+        peers = [
+            WorkerInfo("local", "connected", (), machine_id="local"),
+            WorkerInfo("RipperPC", "connected", (), machine_id="tls-sha256:ripper"),
+        ]
+        app = create_app(
+            lambda on_event: Engine(
+                schemas=schemas,
+                registry=registry,
+                worker=InProcessWorker(build_node_types([RemoteSecret]), registry),
+                cache=MemoryLRUCache(),
+                on_event=on_event,
+            ),
+            schemas,
+            authenticator=MappingAuthenticator(
+                {
+                    "alice": Principal("alice", submit_scope, issuer="https://id.invalid"),
+                    "bob": Principal("bob", submit_scope, issuer="https://id.invalid"),
+                    # The same subject named by another issuer is another account.
+                    "imposter": Principal("alice", submit_scope, issuer="https://other.invalid"),
+                    "carol": Principal(
+                        "carol",
+                        {"local": frozenset({"jobs:submit", "secrets:use"})},
+                        issuer="https://id.invalid",
+                    ),
+                    "admin": Principal(
+                        "admin",
+                        {"local": frozenset({"jobs:submit", "settings:write"})},
+                        issuer="https://id.invalid",
+                    ),
+                    "admin2": Principal(
+                        "admin2",
+                        {"local": frozenset({"jobs:submit", "settings:write"})},
+                        issuer="https://id.invalid",
+                    ),
+                }
+            ),
+            workers=lambda: tuple(peers),
+            machine_trust_path=tmp_path / "machine-trust.sqlite3",
+            secret_workers=lambda node_type, preferred_worker: placed,
+        )
+        app[STATE_KEY].queue.pause()
+        graph = Graph(nodes={"host": GraphNode("test.remote_secret")})
+        async with TestClient(TestServer(app)) as client:
+            sequence = 0
+
+            async def submit(who: str) -> aiohttp.ClientResponse:
+                nonlocal sequence
+                sequence += 1
+                return await client.post(
+                    "/api/jobs",
+                    json=submit_body(graph, ["host"], jobId=str(sequence)),
+                    headers={"Authorization": "Bearer " + who},
+                )
+
+            async def trust(trusted: bool, who: str = "alice") -> None:
+                response = await client.put(
+                    "/api/machines/RipperPC/trust",
+                    json={"machineId": "tls-sha256:ripper", "trusted": trusted},
+                    headers={"Authorization": "Bearer " + who},
+                )
+                assert response.status == 200
+
+            for who in ("alice", "bob"):
+                saved = await client.put(
+                    "/api/secrets/image-host",
+                    json={"value": f"synthetic-{who}-value"},
+                    headers={"Authorization": "Bearer " + who},
+                )
+                assert saved.status == 200
+            refusal = {
+                "code": "machine-not-trusted",
+                "message": 'RipperPC is not trusted to use the secret "image-host".',
+                "machine": "RipperPC",
+                "action": "Trust this machine",
+                "nodeId": "host",
+                "inputId": "key",
+            }
+            refused = await submit("alice")
+            assert refused.status == 409
+            assert await refused.json() == {"error": "secrets-not-ready", "problems": [refusal]}
+            assert app[STATE_KEY].queue.get("c1", str(sequence)) is None
+            await trust(True)
+            accepted = await submit("alice")
+            assert accepted.status == 202, await accepted.text()
+            # Trust belongs to the account that marked the machine, never to another one.
+            assert (await submit("bob")).status == 409
+            await trust(False)
+            assert (await submit("alice")).status == 409
+            # A peer without authenticated identity cannot be marked, so no action is offered.
+            placed[:] = [SecretWorker("RipperPC", None, False)]
+            unverified = await submit("alice")
+            assert (await unverified.json())["problems"] == [
+                {key: value for key, value in refusal.items() if key != "action"}
+            ]
+            placed[:] = [SecretWorker("local", "local", True)]
+            assert (await submit("alice")).status == 202
+
+            # An account proof the issuer answers active right now trusts the
+            # machine for that account only, with no mark and no control.
+            answer: list[MachineIdentity | None] = [
+                MachineIdentity(
+                    "tls-sha256:ripper",
+                    "https://id.invalid",
+                    "alice",
+                    "account",
+                    "synthetic-assertion",
+                )
+            ]
+
+            async def approve() -> MachineIdentity | None:
+                return answer[0]
+
+            placed[:] = [SecretWorker("RipperPC", "tls-sha256:ripper", True, approve)]
+            peers[1] = replace(peers[1], approve=approve)
+            assert (await submit("alice")).status == 202
+            assert (await submit("bob")).status == 409
+            assert (await submit("imposter")).status == 409
+            listed = await client.get("/api/machines", headers={"Authorization": "Bearer alice"})
+            row = (await listed.json())["machines"][1]
+            assert (row["trusted"], row["trustSource"], row["canChangeTrust"]) == (
+                True,
+                "account",
+                False,
+            )
+            # Revoked at the issuer: the next admission refuses.
+            answer[0] = None
+            assert (await submit("alice")).status == 409
+            # A proof made over another TLS identity approves nothing here.
+            answer[0] = MachineIdentity(
+                "tls-sha256:other", "https://id.invalid", "alice", "account", "synthetic"
+            )
+            assert (await submit("alice")).status == 409
+            answer[0] = MachineIdentity(
+                "tls-sha256:ripper", "https://id.invalid", "u_service", "service", "synthetic"
+            )
+            assert (await submit("bob")).status == 202
+
+            # A deployment value follows only an administrator's mark or a
+            # service proof, never the trust of the account that asks for it.
+            saved = await client.put(
+                "/api/secrets/image-host",
+                json={"scope": "deployment", "value": "synthetic-deployment-value"},
+                headers={"Authorization": "Bearer admin"},
+            )
+            assert saved.status == 200
+            answer[0] = MachineIdentity(
+                "tls-sha256:ripper", "https://id.invalid", "carol", "account", "synthetic"
+            )
+            await trust(True, "carol")
+            refused = await submit("carol")
+            assert refused.status == 409
+            # Carol's mark cannot help with this value, so no action is offered.
+            assert "action" not in (await refused.json())["problems"][0]
+            await trust(True, "admin")
+            assert (await submit("carol")).status == 202
+            # Another administrator sees that deployment mark and can clear it.
+            listed = await client.get("/api/machines", headers={"Authorization": "Bearer admin2"})
+            row = (await listed.json())["machines"][1]
+            assert (row["trusted"], row["trustSource"], row["canChangeTrust"]) == (
+                True,
+                "marked",
+                True,
+            )
+            await trust(False, "admin2")
+            assert (await submit("carol")).status == 409
+
+    run_scenario(scenario())
+
+
 @pytest.mark.parametrize(
     ("execution_available", "worker_capability"),
     [(False, True), (True, False), (True, None), (True, True)],
@@ -1075,7 +1503,9 @@ def test_queue_requires_the_submitters_secret_but_allows_optional_and_inactive_r
             schemas,
             authenticator=MappingAuthenticator({"alice": alice, "bob": bob, "admin": admin}),
             secret_execution_available=execution_available,
-            secret_worker_capability=lambda node_type, preferred_worker: worker_capability,
+            secret_workers=lambda node_type, preferred_worker: [
+                SecretWorker("local", "local", worker_capability)
+            ],
         )
         app[STATE_KEY].queue.pause()
         graph = Graph(

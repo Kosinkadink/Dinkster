@@ -44,6 +44,29 @@ openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem \
     -addext "subjectAltName=IP:192.168.1.53,DNS:upscale-box"
 ```
 
+A TLS daemon given `--account-root ROOT`, the install root of a Dinkster
+install on the same machine signed in with machine permission, proves to
+each engine that it runs on a machine of that account. The engine checks
+the proof with its own identity service and asks again before every node
+that would receive a secret, so that account's secrets reach the daemon
+without marking the machine trusted, until the install signs out or the
+machine is revoked. The account holder can revoke it from the engine with
+`POST /api/machines/{name}/stop-trust`. Without the option, or while the install is not
+signed in, the daemon serves unproven.
+
+A machine that is not connected receives nothing, because the engine sends a
+secret only over a live connection to the certificate it pinned. Limits for a
+lost or stolen machine:
+
+- "Stop trusting" works only while the machine is connected. A lost machine
+  signed in to the account stays trusted for that account for up to 30 days
+  after it signed in, whenever it reconnects, and changing the account's
+  password does not end that. Until then, remove the worker from
+  `remotes.toml` or pin another certificate for it.
+- A mark set in Settings / Machines stays listed while the machine is offline
+  and can be cleared there without it reconnecting.
+- Rotate any credential that was already sent to the machine.
+
 ## Engine side
 
 Point `dinkster-serve` at a `remotes.toml` with `--remote-workers PATH`, or

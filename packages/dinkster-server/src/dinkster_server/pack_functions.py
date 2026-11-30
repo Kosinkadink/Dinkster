@@ -102,11 +102,9 @@ def install_pack_functions(
             return _refusal(429, "paused", PAUSED_MESSAGE)
         try:
             if store is not None:
-
-                def get_credential(name: str) -> str | None:
-                    return store.resolve_for_execution(principal, name)
-
-                call_request = replace(call_request, resolve_secret=get_credential)
+                call_request = replace(
+                    call_request, resolve_secret=store.execution_resolver(principal)
+                )
             return await _stream(request, call_request, dispatch)
         finally:
             release()
