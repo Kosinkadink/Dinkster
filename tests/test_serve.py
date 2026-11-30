@@ -436,9 +436,7 @@ def test_auth_file_malformed_refuses_serve_startup(
 
     path = tmp_path / "auth.toml"
     path.write_text("version = 1\ntokens = []\n", encoding="utf-8")
-    monkeypatch.setattr(
-        sys, "argv", ["dinkster-serve", "--library-root", "", "--auth", str(path)]
-    )
+    monkeypatch.setattr(sys, "argv", ["dinkster-serve", "--library-root", "", "--auth", str(path)])
     with pytest.raises(SystemExit, match="tokens must be a non-empty"):
         serve.main()
 

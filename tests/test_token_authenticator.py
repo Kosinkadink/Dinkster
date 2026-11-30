@@ -362,9 +362,7 @@ def test_identity_accounts_administer_only_the_engine_owner_scope() -> None:
             SCHEMAS,
             authenticator=TokenAuthenticator(url, ISSUER, AUDIENCE, owner_scope=owner_scope),
         )
-        owner = {
-            "Authorization": "Bearer " + _sign(key, _claims(grants={owner_scope: admin}))
-        }
+        owner = {"Authorization": "Bearer " + _sign(key, _claims(grants={owner_scope: admin}))}
         other = {
             "Authorization": "Bearer "
             + _sign(key, _claims(sub=f"u_{UUID(int=9)}", grants={other_scope: admin}))
