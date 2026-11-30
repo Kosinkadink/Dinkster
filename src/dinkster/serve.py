@@ -2829,8 +2829,10 @@ def _serve(
                 trusted_upload_origins=lambda: (
                     *args.trusted_upload_origin,
                     *frontend_listener_origins,
-                    *home_upload_origins(
-                        args.generation.parent.parent if args.generation is not None else None
+                    *(
+                        home_upload_origins(args.generation.parent.parent)
+                        if args.generation is not None
+                        else ()
                     ),
                 ),
                 response_compression=response_compression,
@@ -3439,7 +3441,10 @@ def _serve(
         print(f"dinkster server on http://{args.host}:{args.port} (diagnostic core{pack_note})")
         return app
 
-    from dinkster_supervisor.environment_listener import home_upload_origins, listener_origins
+    from dinkster_security.origins import listener_origins
+
+    if args.generation is not None:
+        from dinkster_supervisor.environment_listener import home_upload_origins
 
     listener = socket.create_server(
         (args.host, args.port),

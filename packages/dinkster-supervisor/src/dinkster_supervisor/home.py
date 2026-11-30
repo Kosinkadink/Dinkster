@@ -186,7 +186,6 @@ from dinkster_library.previews import (
 from filelock import FileLock
 from yarl import URL
 
-from .environment_listener import listener_origins
 from .environment_state import dinkster_home, shared_library, write_document
 from .home_context import configured_wsl, installation_context, resolve_installation_root
 from .home_folders import handle_create_folder, handle_folders, handle_places
@@ -209,6 +208,7 @@ from .home_setup import (
     handle_start,
 )
 from .home_sources import destination_space, handle_git_refs
+from .security.origins import listener_origins
 from .supervisor import (
     CORS_KEY,
     HTTP_TASKS_KEY,

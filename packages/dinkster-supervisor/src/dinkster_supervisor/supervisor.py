@@ -922,8 +922,9 @@ def main() -> None:
     if not command:
         command = [sys.executable, "-m", "dinkster.serve"]
 
-    from .environment_listener import PublicListener, listener_origins, read_runtime_offline
+    from .environment_listener import PublicListener, read_runtime_offline
     from .environment_state import read_document
+    from .security.origins import listener_origins
 
     runtime_offline = (
         read_runtime_offline(
