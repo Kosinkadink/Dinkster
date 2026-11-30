@@ -462,7 +462,7 @@ class FeatureOptionFields(Node):
             body=(
                 Choice(
                     "mode",
-                    label="Mode",
+                    label="mode",
                     options=(
                         Option(
                             "fixed",
