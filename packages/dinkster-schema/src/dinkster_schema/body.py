@@ -48,6 +48,7 @@ from .model import (
     CompositorWidget,
     CurveWidget,
     Input,
+    MirrorBinding,
     MultiComboWidget,
     NodeSchema,
     NumberWidget,
@@ -1238,7 +1239,9 @@ class Described:
                 raise ValueError(f"described {self.id}: kind {kind.id} is declared twice")
             seen.add(kind.id)
             if isinstance(kind, Output) and (
-                kind.represents is not None or kind.known_value is not None
+                kind.represents is not None
+                or kind.known_value is not None
+                or kind.mirror is not None
             ):
                 raise ValueError(f"described {self.id}: kind {kind.id} cannot carry estimates")
         check_flag_or_formula(self.visible, f"described {self.id} visible")
@@ -1775,6 +1778,8 @@ def _own_fields(
     for item in dataclasses.fields(cast("Any", row)):
         if (rows_apart and item.name in _CHILD_FIELDS) or item.name in skip:
             continue
+        if isinstance(row, Output) and item.name == "mirror":
+            continue
         inner = getattr(row, item.name)
         if item.name in _STEP_FIELDS:
             yield _Steps(
@@ -1911,9 +1916,16 @@ def _calls_key(formula: CompiledFormula) -> bool:
 class _FormulaCheck:
     """Checks every formula and lookup argument against the scope of its row."""
 
-    def __init__(self, tables: Mapping[str, object], derived: Mapping[str, str]) -> None:
+    def __init__(
+        self,
+        tables: Mapping[str, object],
+        derived: Mapping[str, str],
+        mirror_names: Mapping[str, str] | None = None,
+    ) -> None:
         self.tables = tables
         self.derived = derived
+        self.mirror_names = mirror_names or {}
+        self.mirror_derived: set[str] = set()
         self.members: dict[str, tuple[BodyRow, ...]] = {}
         """The member rows of each group a step may name here, by its id."""
         self.inputs: dict[str, Input] = {}
@@ -1952,6 +1964,9 @@ class _FormulaCheck:
             fields=frozenset(fields | own.fields),
             counted=frozenset(counted | own.counted),
         )
+        for alias in self.mirror_names:
+            if alias in names or alias in self.tables or alias in self.derived:
+                raise ValueError(f"mirror alias {alias!r} collides with a row, table or formula")
         if not check_rows:
             return scope
         _check_curve_histograms(rows)
@@ -1979,6 +1994,15 @@ class _FormulaCheck:
         return scope
 
     def row(self, row: BodyRow, scope: FormulaScope) -> None:
+        if isinstance(row, Output) and row.mirror is not None:
+            compiled = parse_formula(
+                row.mirror.text, replace(scope, mirror_names=self.mirror_names)
+            )
+            pending = [compiled]
+            while pending:
+                item = pending.pop()
+                self.mirror_derived.update(item.derived)
+                pending.extend(item.derived.values())
         if isinstance(row, Group):
             self.check(_own_fields(row, frozenset({"member_label"})), scope)
             if isinstance(row.grows, Count):
@@ -2411,11 +2435,47 @@ def top_level_rows(
     return inputs, outputs
 
 
+def _check_mirror_bindings(
+    rows: tuple[BodyRow | Use, ...], bindings: Mapping[str, MirrorBinding]
+) -> dict[str, str]:
+    paths: dict[str, int] = {}
+
+    def visit(rows: tuple[BodyRow | Use, ...], prefix: str, groups: int) -> None:
+        for row in scope_rows(rows):
+            if not isinstance(row, (Input, Group, Choice, TypeChoice)):
+                continue
+            path = f"{prefix}{row.id}"
+            if isinstance(row, Input):
+                paths[path] = groups
+            elif isinstance(row, Group):
+                if isinstance(row.value, Input):
+                    paths[path] = groups + 1
+                elif row.member is not None:
+                    visit(row.member, f"{path}.", groups + 1)
+            elif isinstance(row, Choice):
+                visit(choice_scope_rows(row), f"{path}.", groups)
+            else:
+                paths[path] = groups
+                visit(row.rows, f"{path}.", groups)
+                for variant in row.variants or ():
+                    visit(variant.rows, f"{path}.", groups)
+
+    visit(rows, "", 0)
+    for alias, binding in bindings.items():
+        groups = paths.get(binding.input)
+        if groups is None:
+            raise ValueError(f"mirror alias {alias!r} names no declared input path")
+        if binding.members and groups != 1:
+            raise ValueError(f"mirror alias {alias!r} must collect exactly one group")
+    return {alias: binding.shape for alias, binding in bindings.items()}
+
+
 def check_body(
     body: tuple[BodyRow, ...],
     *,
     tables: Mapping[str, object] | None = None,
     derived: Mapping[str, Formula] | None = None,
+    mirror_bindings: Mapping[str, MirrorBinding] | None = None,
     validate: tuple[Rule, ...] = (),
     title_suffix: TextOrFormula = "",
     menu: tuple[Button, ...] = (),
@@ -2436,7 +2496,8 @@ def check_body(
     for name in tables:
         check_id(name, "table name")
     top = formula_names(body)
-    check_scope(FormulaScope(names=top.names, tables=tables, derived=derived_text))
+    check_scope(FormulaScope(names=top.names, tables=tables))
+    mirror_names = _check_mirror_bindings(body, mirror_bindings or {})
     for rule in validate:
         if not isinstance(cast("object", rule), Rule):
             raise ValueError("a node's validate holds Rule rows")
@@ -2444,7 +2505,7 @@ def check_body(
     menu_ids = [button.id for button in menu]
     if len(set(menu_ids)) != len(menu_ids):
         raise ValueError("menu: two buttons share an id")
-    check = _FormulaCheck(tables, derived_text)
+    check = _FormulaCheck(tables, derived_text, mirror_names)
     scope = check.scope(body, None, in_member=False)
     check.check(_formulas_in((validate, title_suffix)), scope)
     for rule in validate:
@@ -2453,6 +2514,10 @@ def check_body(
         if not isinstance(cast("object", button), Button):
             raise ValueError("a node's menu holds Button rows")
         check.row(button, scope)
+    ordinary = FormulaScope(names=top.names, tables=tables, derived=derived_text)
+    for name, text in derived_text.items():
+        if name not in check.mirror_derived:
+            parse_formula(text, ordinary)
 
 
 @dataclass

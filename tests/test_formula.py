@@ -143,3 +143,26 @@ def test_a_refused_character_is_named_by_code_point_and_position() -> None:
         parse_formula("'\U0001f600' +\r1", FormulaScope())
     with pytest.raises(FormulaRefused, match=r"U\+00E9 at position 6"):
         parse_formula("'\U0001f600' +\u00e91", FormulaScope())
+
+
+def test_mirror_aliases_preserve_primitive_kinds_and_lazy_unknowns() -> None:
+    scope = FormulaScope(mirror_names={"value": "scalar", "items": "list"})
+    scalar = parse_formula("value", scope)
+    for value in (2**80 + 1, 2.0, True, "text", None):
+        result = scalar.evaluate(FormulaValues(values={"value": value}))
+        assert type(result) is type(value) and result == value
+    mixed = [2**80 + 1, 2.0, True, "text", None]
+    result = parse_formula("items", scope).evaluate(FormulaValues(values={"items": mixed}))
+    assert isinstance(result, tuple)
+    assert [(type(item), item) for item in result] == [(type(item), item) for item in mixed]
+    for unsupported in (UNKNOWN, object(), {}, [], [1], (1,)):
+        assert scalar.evaluate(FormulaValues(values={"value": unsupported})) is UNKNOWN
+    for unsupported in ([1, [2]], [1, UNKNOWN], [object()], None):
+        assert (
+            parse_formula("items", scope).evaluate(FormulaValues(values={"items": unsupported}))
+            is UNKNOWN
+        )
+    assert parse_formula("42 if True else value", scope).evaluate(FormulaValues()) == 42
+    assert parse_formula("value", scope).evaluate(FormulaValues()) is UNKNOWN
+    with pytest.raises(FormulaRefused, match="unknown name 'value'"):
+        parse_formula("value", FormulaScope())
