@@ -1947,6 +1947,100 @@ def test_job_lifecycle_over_http() -> None:
     run_scenario(scenario())
 
 
+def test_native_integer_results_remain_exact_over_http_and_events() -> None:
+    class Integers(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            integer = TypeExpr.concrete("INT")
+            return NodeSchema(
+                node_type="test.integers",
+                body=(
+                    Input("digits", STRING),
+                    Output("integer", integer),
+                    Output("nested", TypeExpr.list_of(integer)),
+                    Output("text", STRING),
+                    Output("float", FLOAT),
+                    Output("boolean", TypeExpr.concrete("BOOLEAN")),
+                ),
+            )
+
+        @classmethod
+        async def execute(cls, *, digits: str) -> Mapping[str, object]:
+            number = int(digits)
+            return cls.outputs(
+                integer=number, nested=[number], text=digits, float=1.25, boolean=True
+            )
+
+    schemas = build_schemas([Integers])
+
+    def factory(on_event: EventListener) -> Engine:
+        registry = TypeRegistry()
+        register_core_types(registry)
+        return Engine(
+            schemas=schemas,
+            registry=registry,
+            worker=InProcessWorker(build_node_types([Integers]), registry),
+            cache=MemoryLRUCache(),
+            on_event=on_event,
+        )
+
+    async def scenario() -> None:
+        client = TestClient(TestServer(create_app(factory, schemas)))
+        await client.start_server()
+        try:
+            ws = await client.ws_connect("/api/events?clientId=c1")
+            for index, expected in enumerate(
+                (
+                    "18446744073709551615",
+                    "-987654321098765432109876543210987654321",
+                    "1234567890" * 30 + "123",
+                    "9007199254740992",
+                    "-9007199254740992",
+                    9007199254740991,
+                    -9007199254740991,
+                    37,
+                )
+            ):
+                digits = str(expected)
+                graph = Graph(nodes={"n": GraphNode("test.integers", {"digits": digits})})
+                for attempt in range(2):
+                    job_id = f"integer-{index}-{attempt}"
+                    status = await finish_job(client, graph, ["n"], job_id=job_id)
+                    outputs = status["outputs"]["n"]
+                    assert outputs["integer"]["value"] == expected
+                    assert outputs["nested"]["elements"][0]["value"] == expected
+                    if len(digits) <= 256:
+                        assert outputs["text"]["value"] == digits
+                    else:
+                        assert "value" not in outputs["text"]
+                    assert outputs["float"]["value"] == 1.25
+                    assert outputs["boolean"]["value"] is True
+                    events = []
+                    async with asyncio.timeout(5):
+                        while True:
+                            event = await ws.receive_json()
+                            if event.get("jobId") != job_id:
+                                continue
+                            events.append(event)
+                            if event["type"] == "job_state" and event["state"] == "completed":
+                                break
+                    result_event = next(
+                        event
+                        for event in events
+                        if event["type"] == ("node_cached" if attempt else "node_finished")
+                    )
+                    assert result_event["detail"]["outputs"]["integer"]["value"] == expected
+                    discovery = await (
+                        await client.get(values_url("n", "integer", job_id=job_id))
+                    ).json()
+                    assert discovery["descriptor"]["value"] == expected
+            await ws.close()
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
 def test_no_cache_submission_reexecutes_with_warm_runtime_and_process(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
