@@ -29,8 +29,14 @@ _COOKIE = "dinkster_account"
 
 
 def _same_origin(request: web.Request) -> bool:
+    # Behind the supervisor's proxy this engine sees its private Host, not the
+    # browser's origin, so the browser's own same-origin marking counts, as in
+    # the server's browser boundary.
+    site = request.headers.get("Sec-Fetch-Site")
+    if site == "same-origin":
+        return True
     origin = request.headers.get("Origin")
-    return request.headers.get("Sec-Fetch-Site") != "cross-site" and (
+    return site != "cross-site" and (
         origin is None or origin == f"{request.scheme}://{request.host}"
     )
 

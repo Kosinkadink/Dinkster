@@ -1690,9 +1690,17 @@ async def _account_route_authority(identity, tmp_path):
         )
         assert remote.status == 409
         assert (await remote.json())["error"] == "account-sign-in-requires-engine-machine"
-        started = await client.post(
-            "/api/account/sign-in", json={}, headers={"Authorization": "Bearer operator"}
+        # Through the supervisor's proxy the browser's origin is the public port,
+        # never the engine's own Host.
+        proxied = {"Authorization": "Bearer operator", "Origin": "http://127.0.0.1:1"}
+        other_site = await client.post(
+            "/api/account/sign-in", json={}, headers={**proxied, "Sec-Fetch-Site": "same-site"}
         )
+        assert other_site.status == 403
+        started = await client.post(
+            "/api/account/sign-in", json={}, headers={**proxied, "Sec-Fetch-Site": "same-origin"}
+        )
+        assert started.status == 202
         fields = parse_qs(urlsplit((await started.json())["authorizationUrl"]).query)
         identity["challenge"] = fields["code_challenge"][0]
         callback_url = (
