@@ -2672,6 +2672,346 @@ def test_read_only_model_root_exposes_present_kinds_and_keeps_real_failures(
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize("helper_storage", [False, True])
+def test_model_child_discovery_is_authorized_bounded_and_revision_checked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, helper_storage: bool
+) -> None:
+    import asyncio
+    import itertools
+    from dataclasses import replace
+    from threading import Event
+    from types import SimpleNamespace
+
+    from aiohttp.test_utils import TestClient, TestServer
+    from dinkster_assets import MountTable
+    from dinkster_library import LibraryClient
+    from dinkster_server import create_app
+    from dinkster_server.auth import Principal, StaticBearerAuthenticator
+
+    from dinkster.model_settings import ModelLocation, ModelSettings
+    from dinkster.mounts_api import MountService, add_mount_routes
+    from tests.async_scenarios import run_scenario
+    from tests.test_mounts import SCHEMAS, make_engine
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("DINKSTER_HOME", str(home))
+    root = tmp_path / "models"
+    root.mkdir()
+    for name in ("checkpoints", "clip", "upscale_models", "not_a_known_kind"):
+        (root / name).mkdir()
+    (root / "not_a_known_kind" / "nested").mkdir()
+    (root / "plain.bin").write_bytes(b"not a directory")
+    outside = tmp_path / "private"
+    outside.mkdir()
+    (outside / "secret-name").mkdir()
+    symlink_or_skip(root / "linked", outside, target_is_directory=True)
+    saved = home / "model-settings.json"
+    settings = {
+        "version": 1,
+        "downloadLocation": None,
+        "locations": [
+            {"id": "studio", "path": str(root), "mode": "read", "visibility": "opt-in"},
+        ],
+    }
+    helper = LibraryClient(tmp_path / "library") if helper_storage else None
+
+    def write_settings(value: dict[str, object]) -> None:
+        if helper is None:
+            saved.write_text(json.dumps(value))
+        else:
+            current = ModelSettings.load(helper)
+            replace(ModelSettings.from_wire(value), library=helper).save(current.revision)
+
+    write_settings(settings)
+    service = MountService(
+        MountTable(),
+        tmp_path / "mounts.toml",
+        shared_models=True,
+        allow_changes=True,
+        library=helper,
+    )
+    grants = frozenset({"assets:read", "settings:read", "settings:write"})
+    auth = StaticBearerAuthenticator(
+        {
+            "operator": Principal("owner", {"local": grants}),
+            "viewer": Principal("viewer", {"local": frozenset({"assets:read", "settings:read"})}),
+        }
+    )
+
+    async def scenario() -> None:
+        app = create_app(make_engine, SCHEMAS, authenticator=auth)
+        add_mount_routes(app, service)
+        client = TestClient(TestServer(app), headers={"Authorization": "Bearer operator"})
+        await client.start_server()
+        release = Event()
+        try:
+            from dinkster.model_settings import filesystem_space
+
+            started = Event()
+
+            def blocked_space(folder: Path) -> dict[str, object]:
+                started.set()
+                if not release.wait(10):
+                    raise RuntimeError("settings observation barrier not released")
+                return filesystem_space(folder)
+
+            with monkeypatch.context() as patch:
+                patch.setattr("dinkster.model_settings_api.filesystem_space", blocked_space)
+                pending = asyncio.create_task(client.get("/api/models/settings"))
+                assert await asyncio.to_thread(started.wait, 10)
+                try:
+                    health = await asyncio.wait_for(client.get("/api/health"), 10)
+                    assert health.status == 200
+                finally:
+                    release.set()
+                response = await pending
+                assert response.status == 200, await response.text()
+                assert (await response.json())["settings"]["locations"] == settings["locations"]
+            release.clear()
+            response = await client.get("/api/models/settings")
+            assert response.status == 200, await response.text()
+            state = await response.json()
+            path = f"/api/models/locations/studio/children?revision={state['revision']}"
+            response = await client.get(path)
+            assert response.status == 200
+            assert response.headers["Cache-Control"] == "no-store"
+            observed = await response.json()
+            assert observed["children"]["status"] == "available"
+            entries = {row["name"]: row for row in observed["children"]["entries"]}
+            for name, kinds, status in (
+                ("checkpoints", ["model/checkpoint"], "available"),
+                ("clip", ["model/text-encoder"], "available"),
+                ("linked", [], "symlink"),
+                ("not_a_known_kind", [], "available"),
+                ("upscale_models", ["model/upscale", "model/upscaler"], "available"),
+            ):
+                assert entries[name] == {"name": name, "kinds": kinds, "state": status}
+            assert "plain.bin" not in entries and "nested" not in entries
+            assert "secret-name" not in json.dumps(observed)
+            if helper is None:
+                assert saved.read_text() == json.dumps(settings)
+            denied = await client.get(path, headers={"Authorization": "Bearer viewer"})
+            assert denied.status == 403
+            assert (await denied.json())["error"] == "operator-required"
+            assert str(root) not in await denied.text()
+            for suffix in ("&path=/private", "&project=one&project=two", "&revision=other"):
+                assert (await client.get(path + suffix)).status == 400
+            assert (await client.get("/api/models/locations/studio/children")).status == 400
+            assert (await client.get(path.replace("studio", "missing"))).status == 404
+            assert (await client.get(path.replace(state["revision"], "stale"))).status == 409
+
+            original_file = root / "not_a_known_kind" / "model.bin"
+            original_file.write_bytes(b"existing model remains in place")
+            assigned = {
+                **state["settings"],
+                "locations": [
+                    *state["settings"]["locations"],
+                    {
+                        "id": "studio-selected-child",
+                        "path": str(original_file.parent),
+                        "mode": "read",
+                        "visibility": "opt-in",
+                        "kind": "model/lora",
+                    },
+                ],
+            }
+            response = await client.put(
+                "/api/models/settings", json={"settings": assigned, "revision": state["revision"]}
+            )
+            assert response.status == 200, await response.text()
+            assigned_state = await response.json()
+            child = next(
+                row for row in assigned_state["locations"] if row["id"] == "studio-selected-child"
+            )
+            assert child["kind"] == "model/lora" and child["mode"] == "read"
+            assert child["path"] == str(original_file.parent)
+            assert child["mounts"] == ["studio-selected-child-lora"]
+            assert child["enabled"] is False
+            response = await client.put(
+                "/api/models/settings",
+                json={"settings": state["settings"], "revision": state["revision"]},
+            )
+            assert response.status == 409
+            assert (await (await client.get("/api/models/settings")).json())["settings"] == assigned
+            response = await client.put(
+                "/api/models/settings",
+                json={"settings": state["settings"], "revision": assigned_state["revision"]},
+            )
+            assert response.status == 200, await response.text()
+            state = await response.json()
+            assert state["settings"]["locations"] == settings["locations"]
+            assert original_file.read_bytes() == b"existing model remains in place"
+            assert [row["id"] for row in state["locations"]] == ["studio"]
+            path = f"/api/models/locations/studio/children?revision={state['revision']}"
+
+            write_settings({**settings, "locations": []})
+            assert (await client.get(path)).status == 409
+            write_settings(settings)
+            if helper is None:
+                saved.write_text(json.dumps(settings, indent=2))
+                assert (await client.get(path)).status == 409
+            state = await (await client.get("/api/models/settings")).json()
+            path = f"/api/models/locations/studio/children?revision={state['revision']}"
+            assert (await client.get(path)).status == 200
+
+            scandir = os.scandir
+
+            @contextmanager
+            def swapped(path: int | str | os.PathLike[str]):
+                if path != root and not isinstance(path, int):
+                    with scandir(path) as rows:
+                        yield rows
+                    return
+                moved = tmp_path / "original-root"
+                root.rename(moved)
+                root.symlink_to(outside, target_is_directory=True)
+                try:
+                    with scandir(path) as rows:
+                        yield rows
+                finally:
+                    root.unlink()
+                    moved.rename(root)
+
+            if os.name == "posix":
+                with monkeypatch.context() as patch:
+                    patch.setattr("dinkster.model_settings.os.scandir", swapped)
+                    data = await (await client.get(path)).json()
+                    assert data["children"]["status"] == "available", data
+                    assert {row["name"] for row in data["children"]["entries"]} == set(entries)
+                    assert "secret-name" not in json.dumps(data)
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(
+                        "dinkster.model_settings.os",
+                        SimpleNamespace(**{**vars(os), "name": "unsupported", "scandir": swapped}),
+                    )
+                    data = await (await client.get(path)).json()
+                    assert data["children"] == {"status": "unavailable", "reason": "unsupported"}
+                    assert "secret-name" not in json.dumps(data)
+
+                def deny(path: int | str | os.PathLike[str]):
+                    if path == root or isinstance(path, int):
+                        raise PermissionError("denied")
+                    return scandir(path)
+
+                with monkeypatch.context() as patch:
+                    patch.setattr("dinkster.model_settings.os.scandir", deny)
+                    data = await (await client.get(path)).json()
+                    assert data["children"] == {
+                        "status": "unavailable",
+                        "reason": "permission-denied",
+                    }
+            clock = itertools.count(step=0.6)
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    "dinkster.model_settings.time", SimpleNamespace(monotonic=lambda: next(clock))
+                )
+                data = await (await client.get(path)).json()
+                assert data["children"]["status"] == "truncated"
+                assert len(data["children"]["entries"]) < 5
+
+            started = Event()
+            original = ModelLocation.children
+
+            def blocked(location: ModelLocation) -> dict[str, object]:
+                started.set()
+                if not release.wait(10):
+                    raise RuntimeError("discovery barrier not released")
+                return original(location)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(ModelLocation, "children", blocked)
+                pending = asyncio.create_task(client.get(path))
+                assert await asyncio.to_thread(started.wait, 10)
+                try:
+                    assert (await client.get("/api/health")).status == 200
+                    write_settings({**settings, "locations": []})
+                finally:
+                    release.set()
+                assert (await pending).status == 409
+            write_settings(settings)
+            state = await (await client.get("/api/models/settings")).json()
+            path = f"/api/models/locations/studio/children?revision={state['revision']}"
+            service.table.scan("studio-not-a-known-kind")
+            granted = {mount_id: service.table.get(mount_id) for mount_id in service.mount_ids()}
+            clock = itertools.count(step=0.6)
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    "dinkster.model_settings.time", SimpleNamespace(monotonic=lambda: next(clock))
+                )
+                response = await client.get("/api/models/settings")
+                assert response.status == 400
+                assert "model folder read limit exceeded" in (await response.json())["error"]
+            response = await client.get("/api/models/settings")
+            assert response.status == 200
+            for index in range(4097):
+                (root / f"file-{index}").touch()
+            data = await (await client.get(path)).json()
+            assert data["children"]["status"] == "truncated"
+            response = await client.get("/api/models/settings")
+            assert response.status == 400
+            assert "model folder read limit exceeded" in (await response.json())["error"]
+            assert {
+                mount_id: service.table.get(mount_id) for mount_id in service.mount_ids()
+            } == granted
+            existing = service.table.bind_name("model.bin", "model/not-a-known-kind")
+            assert existing is not None
+            with existing.open() as contents:
+                assert contents.read() == b"existing model remains in place"
+            for index in range(4097):
+                (root / f"file-{index}").unlink()
+            assert ModelSettings.load(helper).to_wire() == state["settings"]
+            restarting = MountService(
+                service.table,
+                tmp_path / "restart-mounts.toml",
+                shared_models=True,
+                restart_for_changes=True,
+                library=helper,
+            )
+            changed = {
+                **settings,
+                "locations": [
+                    {
+                        **settings["locations"][0],
+                        "path": str(original_file.parent),
+                        "kind": "model/lora",
+                    }
+                ],
+            }
+            write_settings(changed)
+            for index in range(4097):
+                (root / f"file-{index}").touch()
+            try:
+                from dinkster_assets import MountsError
+
+                with pytest.raises(MountsError, match="model folder read limit exceeded"):
+                    restarting.refresh_models()
+                for table in (restarting.table, restarting.settings_table):
+                    assert {
+                        str(row["id"]): table.get(str(row["id"])) for row in table.descriptors()
+                    } == granted
+                assert ModelSettings.load(helper).to_wire() == changed
+            finally:
+                await restarting.close()
+                for index in range(4097):
+                    (root / f"file-{index}").unlink()
+                write_settings(settings)
+            state = await (await client.get("/api/models/settings")).json()
+            path = f"/api/models/locations/studio/children?revision={state['revision']}"
+            root.rename(tmp_path / "removed")
+            data = await (await client.get(path)).json()
+            assert data["children"] == {"status": "unavailable", "reason": "missing"}
+        finally:
+            release.set()
+            await service.close()
+            await client.close()
+            if helper is not None:
+                helper.close()
+
+    run_scenario(scenario())
+
+
 def test_model_settings_report_each_location_space_without_changing_settings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

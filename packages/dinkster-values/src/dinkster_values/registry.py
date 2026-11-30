@@ -1053,6 +1053,8 @@ class TypeRegistry:
         Policy (DESIGN 3.5): only types with a declared inline fn, never
         lists (children inline individually through descriptor recursion),
         only JSON-native scalars out, strings capped at INLINE_STRING_CAP.
+        Integers outside JavaScript's safe range use exact decimal strings
+        without the text cap, so JSON clients never round recorded values.
         None always means "not inline" - absence has its own channel, and
         core types never produce None."""
         spec = self._types.get(value.type_id)
@@ -1065,6 +1067,8 @@ class TypeRegistry:
             # serialization paths; a buggy pack inline fn must degrade to
             # "not inline", never fail the run or the wire encoding.
             return None
+        if type(scalar) is int and not -(2**53 - 1) <= scalar <= 2**53 - 1:
+            return str(scalar)
         if isinstance(scalar, bool | int | float):
             return scalar
         if isinstance(scalar, str) and len(scalar) <= INLINE_STRING_CAP:

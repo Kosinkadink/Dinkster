@@ -1119,20 +1119,23 @@ class StringWidget:
     the backend receives and executes only the resulting literal string."""
 
     multiline: bool | None = True
-    placeholder: str | None = None
+    placeholder: str | Formula | None = None
     dynamic_prompts: bool | None = None
     completions: TextCompletions | Formula | Lookup | None = None
     """Literal ``TextCompletions``, or a ``Formula`` or ``Lookup`` whose
     list the editor filters while the user types."""
 
     def __post_init__(self) -> None:
+        from .body import Formula, Lookup
+
         if self.multiline is not None and type(self.multiline) is not bool:
             raise ValueError("string widget multiline must be a bool")
-        if self.placeholder is not None and type(self.placeholder) is not str:
-            raise ValueError("string widget placeholder must be a string")
+        if self.placeholder is not None and not isinstance(
+            cast("object", self.placeholder), (str, Formula)
+        ):
+            raise ValueError("string widget placeholder must be text or a Formula")
         if self.dynamic_prompts is not None and type(self.dynamic_prompts) is not bool:
             raise ValueError("string widget dynamic_prompts must be a bool")
-        from .body import Formula, Lookup
 
         if self.completions is not None and not isinstance(
             cast("object", self.completions), (TextCompletions, Formula, Lookup)
@@ -1914,6 +1917,8 @@ class Output:
     Presentation only: never submitted, hashed, scheduled, or executed."""
     known_value: OutputKnownValue | None = None
     """Optional exact primitive identity sourced from one top-level input."""
+    mirror: Formula | None = None
+    """A presentation-only estimate over held values, never an execution value."""
     label: TextOrFormula = ""
     """Presentation only, text or a formula; empty means "derive from the id"."""
     visible: FlagOrFormula = True
@@ -1943,6 +1948,13 @@ class Output:
             cast("object", self.known_value), OutputKnownValue
         ):
             raise ValueError(f"output {self.id}: known_value must be an OutputKnownValue")
+        if self.mirror is not None:
+            if not isinstance(cast("object", self.mirror), Formula):
+                raise ValueError(f"output {self.id}: mirror must be a Formula")
+            if self.mirror.fallback is not None:
+                raise ValueError("formula fallback is only allowed on text presentation properties")
+            if self.known_value is not None or self.represents is not None:
+                raise ValueError(f"output {self.id}: mirror cannot overlap another estimate")
         if self.list_count is not None:
             if self.type.kind != "list":
                 raise ValueError(f"output {self.id}: list_count needs a list output")
@@ -2328,6 +2340,34 @@ class _BodyRows[T](tuple[T, ...]):
 
 
 @dataclass(frozen=True)
+class MirrorBinding:
+    """A mirror-only alias of a declared input path.
+
+    ``members`` collects a group's scalar input row in instantiated member
+    order; a value group is named by the group itself. Without it, a path
+    inside a group addresses the output's current member. ``shape`` admits
+    only primitive scalars or flat primitive lists, preserving their kinds.
+    Unavailable, inactive and unsupported values remain unknown.
+    """
+
+    input: str
+    shape: Literal["scalar", "list"] = "scalar"
+    members: bool = False
+
+    def __post_init__(self) -> None:
+        from .body import check_id
+
+        if not isinstance(cast("object", self.input), str) or not self.input:
+            raise ValueError("mirror binding input must name a declared input path")
+        for part in self.input.split("."):
+            check_id(part, "mirror binding input path")
+        if self.shape not in ("scalar", "list"):
+            raise ValueError("mirror binding shape must be scalar or list")
+        if type(self.members) is not bool or (self.members and self.shape != "list"):
+            raise ValueError("mirror binding members needs list shape")
+
+
+@dataclass(frozen=True)
 class NodeSchema:
     node_type: str
     version: int = 1
@@ -2400,6 +2440,9 @@ class NodeSchema:
     these nodes. Region bodies also select them each iteration, and may omit
     exported outputs when they contain a declared sink. Not part of the
     schema signature."""
+    preview_section: bool = True
+    """Show a separate canvas Preview section. Presentation only: disabling
+    it leaves output values, mirrors and live-preview capability unchanged."""
     emits_previews: bool = False
     """This node's execution emits live previews (report_preview during
     sampling or other long-running work). One declaration, two consumers:
@@ -2433,6 +2476,10 @@ class NodeSchema:
     mirrored estimates never become outputs, and ``execute()`` stays the
     sole authoritative implementation. Never part of the schema signature -
     declaring, changing, or removing a mirror must not invalidate caches."""
+    mirror_bindings: Mapping[str, MirrorBinding] = field(
+        default_factory=lambda: MappingProxyType({}), hash=False
+    )
+    """Aliases visible only to output mirrors and their reachable derived formulas."""
     selector: SelectorSpec | None = None
     chunk_safe: tuple[tuple[str, ...], tuple[str, ...]] | None = None
     """Media ranges; ordinary inputs promise independent, cardinality-preserving execution."""
@@ -2480,10 +2527,12 @@ class NodeSchema:
         return {}
 
     def _check_body(self) -> None:
-        from .body import check_body
+        from .body import check_body, check_id
 
         has_body = bool(self.body or self.validate or self.menu or self.title_suffix)
         has_body = has_body or bool(self.tables or self.derived)
+        if not self.effective:
+            has_body = has_body or bool(self.mirror_bindings)
         if type(self.effective) is not bool:
             raise ValueError(f"{self.node_type}: effective must be a bool")
         if not has_body and not self.effective:
@@ -2513,12 +2562,18 @@ class NodeSchema:
             object.__setattr__(self, "outputs", _BodyRows(outputs))
         object.__setattr__(self, "tables", MappingProxyType(dict(self.tables)))
         object.__setattr__(self, "derived", MappingProxyType(dict(self.derived)))
+        object.__setattr__(self, "mirror_bindings", MappingProxyType(dict(self.mirror_bindings)))
+        for alias, binding in self.mirror_bindings.items():
+            check_id(alias, "mirror alias")
+            if not isinstance(cast("object", binding), MirrorBinding):
+                raise ValueError(f"mirror alias {alias!r} needs a MirrorBinding")
         if has_body:
             try:
                 check_body(
                     self.body,
                     tables=self.tables,
                     derived=self.derived,
+                    mirror_bindings=self.mirror_bindings,
                     validate=self.validate,
                     title_suffix=self.title_suffix,
                     menu=self.menu,
@@ -2598,6 +2653,8 @@ class NodeSchema:
             raise ValueError("input_values must be a bool")
         if type(self.input_types) is not bool:
             raise ValueError("input_types must be a bool")
+        if type(self.preview_section) is not bool:
+            raise ValueError("preview_section must be a bool")
         if self.editor_role is not None and (
             not isinstance(cast("object", self.editor_role), str) or not self.editor_role
         ):
@@ -2631,6 +2688,16 @@ class NodeSchema:
             raise ValueError(f"{self.node_type}: a node cannot replace itself")
         if self.mirror is not None and not isinstance(cast("object", self.mirror), MirrorSpec):
             raise ValueError(f"{self.node_type}: mirror must be a MirrorSpec")
+        from .body import all_rows
+
+        if self.mirror is not None and any(
+            output.mirror is not None
+            for output in (
+                *self.outputs,
+                *(row for row in all_rows(self.body) if isinstance(row, Output)),
+            )
+        ):
+            raise ValueError(f"{self.node_type}: node and output mirrors cannot overlap")
         if self.mirror is not None and self.mirror.applies is not None:
             # A key that names nothing (or covers an option the combo never
             # declared) would make clients gate estimates on a value that can

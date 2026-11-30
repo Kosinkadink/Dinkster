@@ -48,6 +48,7 @@ from .model import (
     CompositorWidget,
     CurveWidget,
     Input,
+    MirrorBinding,
     MultiComboWidget,
     NodeSchema,
     NumberWidget,
@@ -179,10 +180,13 @@ class Formula:
     schema is checked as a whole."""
 
     text: str
+    fallback: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(cast("object", self.text), str) or not self.text.strip():
             raise ValueError("a formula is non-empty text")
+        if self.fallback is not None and not isinstance(cast("object", self.fallback), str):
+            raise ValueError("a formula fallback must be text")
 
 
 type TextOrFormula = str | Formula
@@ -870,7 +874,7 @@ class Button:
     """Runs its steps when pressed. In ``NodeSchema.menu`` it is an item of the node's menu."""
 
     id: str
-    label: str
+    label: TextOrFormula
     steps: tuple[Step, ...]
     enabled: FlagOrFormula = True
     disabled_reason: TextOrFormula = ""
@@ -880,7 +884,8 @@ class Button:
 
     def __post_init__(self) -> None:
         check_layout_id(self.id, "button id")
-        if not isinstance(cast("object", self.label), str) or not self.label:
+        check_text_or_formula(self.label, f"button {self.id} label")
+        if self.label == "":
             raise ValueError(f"button {self.id}: a button needs a label, even with an icon")
         if not self.steps:
             raise ValueError(f"button {self.id}: a button needs at least one step")
@@ -1238,7 +1243,9 @@ class Described:
                 raise ValueError(f"described {self.id}: kind {kind.id} is declared twice")
             seen.add(kind.id)
             if isinstance(kind, Output) and (
-                kind.represents is not None or kind.known_value is not None
+                kind.represents is not None
+                or kind.known_value is not None
+                or kind.mirror is not None
             ):
                 raise ValueError(f"described {self.id}: kind {kind.id} cannot carry estimates")
         check_flag_or_formula(self.visible, f"described {self.id} visible")
@@ -1754,9 +1761,11 @@ ON_EDIT_STEPS: Final = (Set, Reset, Swap, SetEach)
 """The steps a field's change may apply: those that set fields and nothing else."""
 
 
-def _formulas_in(value: object) -> Iterator[Formula | Lookup | _Steps]:
+def _formulas_in(value: object, *, text: bool = False) -> Iterator[Formula | Lookup | _Steps]:
     """Formulas, lookups and step lists in a row's own fields, not in the rows it holds."""
     if isinstance(value, (Formula, Lookup)):
+        if isinstance(value, Formula) and value.fallback is not None and not text:
+            raise ValueError("a formula fallback is allowed only on a text presentation property")
         yield value
     elif isinstance(value, (tuple, list)):
         for item in cast("tuple[object, ...]", value):
@@ -1775,6 +1784,8 @@ def _own_fields(
     for item in dataclasses.fields(cast("Any", row)):
         if (rows_apart and item.name in _CHILD_FIELDS) or item.name in skip:
             continue
+        if isinstance(row, Output) and item.name == "mirror":
+            continue
         inner = getattr(row, item.name)
         if item.name in _STEP_FIELDS:
             yield _Steps(
@@ -1783,7 +1794,11 @@ def _own_fields(
                 owner=cast("str", getattr(row, "id", "")),
             )
         else:
-            yield from _formulas_in(inner)
+            yield from _formulas_in(
+                inner,
+                text=item.name
+                in {"label", "tooltip", "text", "placeholder", "member_label", "disabled_reason"},
+            )
 
 
 def _refuse_outside_run(formula: Formula, scope: FormulaScope, where: str) -> None:
@@ -1911,9 +1926,16 @@ def _calls_key(formula: CompiledFormula) -> bool:
 class _FormulaCheck:
     """Checks every formula and lookup argument against the scope of its row."""
 
-    def __init__(self, tables: Mapping[str, object], derived: Mapping[str, str]) -> None:
+    def __init__(
+        self,
+        tables: Mapping[str, object],
+        derived: Mapping[str, str],
+        mirror_names: Mapping[str, str] | None = None,
+    ) -> None:
         self.tables = tables
         self.derived = derived
+        self.mirror_names = mirror_names or {}
+        self.mirror_derived: set[str] = set()
         self.members: dict[str, tuple[BodyRow, ...]] = {}
         """The member rows of each group a step may name here, by its id."""
         self.inputs: dict[str, Input] = {}
@@ -1952,6 +1974,9 @@ class _FormulaCheck:
             fields=frozenset(fields | own.fields),
             counted=frozenset(counted | own.counted),
         )
+        for alias in self.mirror_names:
+            if alias in names or alias in self.tables or alias in self.derived:
+                raise ValueError(f"mirror alias {alias!r} collides with a row, table or formula")
         if not check_rows:
             return scope
         _check_curve_histograms(rows)
@@ -1979,6 +2004,15 @@ class _FormulaCheck:
         return scope
 
     def row(self, row: BodyRow, scope: FormulaScope) -> None:
+        if isinstance(row, Output) and row.mirror is not None:
+            compiled = parse_formula(
+                row.mirror.text, replace(scope, mirror_names=self.mirror_names)
+            )
+            pending = [compiled]
+            while pending:
+                item = pending.pop()
+                self.mirror_derived.update(item.derived)
+                pending.extend(item.derived.values())
         if isinstance(row, Group):
             self.check(_own_fields(row, frozenset({"member_label"})), scope)
             if isinstance(row.grows, Count):
@@ -1987,7 +2021,7 @@ class _FormulaCheck:
                 row.member if row.member is not None else (cast("BodyRow", row.value),)
             )
             member_scope = self.scope(member_rows, scope, in_member=True)
-            self.check(_formulas_in(row.member_label), member_scope)
+            self.check(_formulas_in(row.member_label, text=True), member_scope)
             if isinstance(row.keys, Numbered) and isinstance(row.member_label, Formula):
                 if _calls_key(parse_formula(row.member_label.text, member_scope)):
                     raise ValueError(
@@ -2040,6 +2074,10 @@ class _FormulaCheck:
         name = function_name(function)
         for argument in args:
             if isinstance(argument, Formula):
+                if argument.fallback is not None:
+                    raise ValueError(
+                        "a formula fallback is allowed only on a text presentation property"
+                    )
                 _refuse_counted(parse_formula(argument.text, scope), scope)
             elif argument in scope.counted:
                 raise ValueError(
@@ -2411,11 +2449,47 @@ def top_level_rows(
     return inputs, outputs
 
 
+def _check_mirror_bindings(
+    rows: tuple[BodyRow | Use, ...], bindings: Mapping[str, MirrorBinding]
+) -> dict[str, str]:
+    paths: dict[str, int] = {}
+
+    def visit(rows: tuple[BodyRow | Use, ...], prefix: str, groups: int) -> None:
+        for row in scope_rows(rows):
+            if not isinstance(row, (Input, Group, Choice, TypeChoice)):
+                continue
+            path = f"{prefix}{row.id}"
+            if isinstance(row, Input):
+                paths[path] = groups
+            elif isinstance(row, Group):
+                if isinstance(row.value, Input):
+                    paths[path] = groups + 1
+                elif row.member is not None:
+                    visit(row.member, f"{path}.", groups + 1)
+            elif isinstance(row, Choice):
+                visit(choice_scope_rows(row), f"{path}.", groups)
+            else:
+                paths[path] = groups
+                visit(row.rows, f"{path}.", groups)
+                for variant in row.variants or ():
+                    visit(variant.rows, f"{path}.", groups)
+
+    visit(rows, "", 0)
+    for alias, binding in bindings.items():
+        groups = paths.get(binding.input)
+        if groups is None:
+            raise ValueError(f"mirror alias {alias!r} names no declared input path")
+        if binding.members and groups != 1:
+            raise ValueError(f"mirror alias {alias!r} must collect exactly one group")
+    return {alias: binding.shape for alias, binding in bindings.items()}
+
+
 def check_body(
     body: tuple[BodyRow, ...],
     *,
     tables: Mapping[str, object] | None = None,
     derived: Mapping[str, Formula] | None = None,
+    mirror_bindings: Mapping[str, MirrorBinding] | None = None,
     validate: tuple[Rule, ...] = (),
     title_suffix: TextOrFormula = "",
     menu: tuple[Button, ...] = (),
@@ -2432,11 +2506,14 @@ def check_body(
         check_id(name, "derived formula name")
         if not isinstance(cast("object", formula), Formula):
             raise ValueError(f"derived {name}: is a Formula")
+        if formula.fallback is not None:
+            raise ValueError("a formula fallback is allowed only on a text presentation property")
         derived_text[name] = formula.text
     for name in tables:
         check_id(name, "table name")
     top = formula_names(body)
-    check_scope(FormulaScope(names=top.names, tables=tables, derived=derived_text))
+    check_scope(FormulaScope(names=top.names, tables=tables))
+    mirror_names = _check_mirror_bindings(body, mirror_bindings or {})
     for rule in validate:
         if not isinstance(cast("object", rule), Rule):
             raise ValueError("a node's validate holds Rule rows")
@@ -2444,15 +2521,20 @@ def check_body(
     menu_ids = [button.id for button in menu]
     if len(set(menu_ids)) != len(menu_ids):
         raise ValueError("menu: two buttons share an id")
-    check = _FormulaCheck(tables, derived_text)
+    check = _FormulaCheck(tables, derived_text, mirror_names)
     scope = check.scope(body, None, in_member=False)
-    check.check(_formulas_in((validate, title_suffix)), scope)
+    check.check(_formulas_in(validate), scope)
+    check.check(_formulas_in(title_suffix, text=True), scope)
     for rule in validate:
         _refuse_outside_run(rule.check, scope, "validate rule")
     for button in menu:
         if not isinstance(cast("object", button), Button):
             raise ValueError("a node's menu holds Button rows")
         check.row(button, scope)
+    ordinary = FormulaScope(names=top.names, tables=tables, derived=derived_text)
+    for name, text in derived_text.items():
+        if name not in check.mirror_derived:
+            parse_formula(text, ordinary)
 
 
 @dataclass

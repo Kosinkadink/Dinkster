@@ -481,6 +481,7 @@ async def start_managed_engine(target: OpenTarget, found: Callable[[str], None])
     names it, so startup progress can be read while the start is running.
     """
     from .environment_runtime import engine_status
+    from .environment_state import SandboxUnavailable
 
     def address() -> str | None:
         for row in engine_status(target.root):
@@ -558,6 +559,12 @@ async def start_managed_engine(target: OpenTarget, found: Callable[[str], None])
     except ValueError:
         result = {}
     if process.returncode != 0 or not isinstance(result.get("url"), str):
+        reason = result.get("reason")
+        if isinstance(reason, dict):
+            failure = cast("dict[str, object]", reason)
+            detail = failure.get("detail")
+            if failure.get("code") == "sandbox-unavailable" and isinstance(detail, str):
+                raise SandboxUnavailable(detail)
         raise RuntimeError(str(result.get("error") or f"engine start exited {process.returncode}"))
     return cast(str, result["url"])
 
@@ -808,9 +815,17 @@ class Home:
             await callback()
         self._task = asyncio.create_task(self._run(target))
 
-    def _set(self, *, state: str, base_url: str | None = None, detail: str = "") -> None:
+    def _set(
+        self,
+        *,
+        state: str,
+        base_url: str | None = None,
+        detail: str = "",
+        reason: dict[str, str] | None = None,
+    ) -> None:
         self.link.state = state
         self.link.detail = detail
+        self.link.reason = reason
         if base_url is not None:
             self.link.base_url = base_url
         if state != "ready":
@@ -863,8 +878,16 @@ class Home:
                             "Another Windows process may be using its port."
                         )
             except Exception as error:  # noqa: BLE001 - every start failure is reported in status
+                from .environment_state import SandboxUnavailable
+
                 log.warning("opening %s failed: %s", target.root, error)
-                self._set(state="failed", detail=str(error))
+                self._set(
+                    state="failed",
+                    detail=str(error),
+                    reason={"code": "sandbox-unavailable", "detail": error.detail}
+                    if isinstance(error, SandboxUnavailable)
+                    else None,
+                )
                 return
             finally:
                 if not starting.done():

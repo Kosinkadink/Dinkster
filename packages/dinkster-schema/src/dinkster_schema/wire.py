@@ -33,6 +33,7 @@ from .model import (
     CurveWidget,
     Deprecation,
     Input,
+    MirrorBinding,
     MirrorSpec,
     MirrorTolerance,
     MountWidget,
@@ -222,7 +223,7 @@ def _widget_descriptor_to_wire(
         if widget.multiline is not None:
             string_wire["multiline"] = widget.multiline
         if widget.placeholder is not None:
-            string_wire["placeholder"] = widget.placeholder
+            string_wire["placeholder"] = _formula_to_wire(widget.placeholder)
         if widget.dynamic_prompts is not None:
             string_wire["dynamicPrompts"] = widget.dynamic_prompts
         if isinstance(widget.completions, (body.Formula, body.Lookup)):
@@ -614,8 +615,8 @@ def _widget_descriptor_from_wire(
         if "multiline" in widget_data and type(multiline) is not bool:
             raise ValueError("STRING widget multiline must be a boolean")
         placeholder = widget_data.get("placeholder")
-        if "placeholder" in widget_data and type(placeholder) is not str:
-            raise ValueError("STRING widget placeholder must be a string")
+        if "placeholder" in widget_data:
+            placeholder = _text_or_formula_from_wire(placeholder, "STRING widget placeholder")
         dynamic_prompts = widget_data.get("dynamicPrompts")
         if "dynamicPrompts" in widget_data and type(dynamic_prompts) is not bool:
             raise ValueError("STRING widget dynamicPrompts must be a boolean")
@@ -671,7 +672,7 @@ def _widget_descriptor_from_wire(
             completions = TextCompletions(items=tuple(items))
         return StringWidget(
             multiline=cast("bool | None", multiline),
-            placeholder=cast("str | None", placeholder),
+            placeholder=cast("str | body.Formula | None", placeholder),
             dynamic_prompts=cast("bool | None", dynamic_prompts),
             completions=completions,
         )
@@ -977,6 +978,8 @@ def _output_entry_to_wire(out: Output, wire_version: int) -> dict[str, object]:
         if out.known_value.limits:
             known_value["limits"] = dict(out.known_value.limits)
         out_entry["knownValue"] = known_value
+    if out.mirror is not None:
+        out_entry["mirror"] = _formula_to_wire(out.mirror)
     if out.list_count is not None:
         if isinstance(out.list_count, OutputListCount):
             count: dict[str, object] = {"input": out.list_count.input}
@@ -1068,6 +1071,8 @@ def schema_to_wire(
         }
     if schema.emits_previews:
         wire["emitsPreviews"] = True
+    if not schema.preview_section:
+        wire["previewSection"] = False
     if schema.may_expand_graph:
         wire["mayExpandGraph"] = True
     if schema.admission_validation:
@@ -1078,6 +1083,11 @@ def schema_to_wire(
         wire["inputValues"] = True
     if schema.input_types:
         wire["inputTypes"] = True
+    if schema.mirror_bindings:
+        wire["mirrorBindings"] = {
+            alias: {"input": binding.input, "shape": binding.shape, "members": binding.members}
+            for alias, binding in schema.mirror_bindings.items()
+        }
     if schema.mirror is not None:
         mirror: dict[str, object] = {
             "kind": schema.mirror.kind,
@@ -1151,7 +1161,9 @@ def schema_signature(schema: NodeSchema) -> str:
             schema,
             inputs=tuple(strip_editor_widget(input_spec) for input_spec in schema.inputs),
             replacements=(),
-            outputs=tuple(replace(output, known_value=None) for output in schema.outputs),
+            outputs=tuple(
+                replace(output, known_value=None, mirror=None) for output in schema.outputs
+            ),
         )
     )
     wire = schema_to_wire(signature_schema)
@@ -1164,8 +1176,10 @@ def schema_signature(schema: NodeSchema) -> str:
     wire.pop("replacements", None)
     wire.pop("outputNode", None)
     wire.pop("emitsPreviews", None)
+    wire.pop("previewSection", None)
     wire.pop("mayExpandGraph", None)
     wire.pop("mirror", None)
+    wire.pop("mirrorBindings", None)
     wire.pop("displayName", None)
     wire.pop("editorRole", None)
     wire.pop("category", None)
@@ -1212,6 +1226,7 @@ def schema_signature(schema: NodeSchema) -> str:
         entry.pop("preview", None)
         entry.pop("represents", None)
         entry.pop("knownValue", None)
+        entry.pop("mirror", None)
         entry.pop("listCount", None)
         entry.pop("listCountOf", None)
 
@@ -1583,6 +1598,7 @@ _OUTPUT_FIELDS = _MEDIA_POLICY_FIELDS | {
     "preview",
     "represents",
     "knownValue",
+    "mirror",
     "listCount",
 }
 
@@ -1717,6 +1733,9 @@ def _output_entry_from_wire(entry: dict[str, Any], wire_version: int) -> Output:
         preview=preview,
         represents=represents,
         known_value=known_value,
+        mirror=None
+        if "mirror" not in entry
+        else cast("body.Formula", _formula_from_wire(entry["mirror"], "output.mirror")),
         list_count=list_count,
         label=_text_or_formula_from_wire(entry.get("label", ""), "output.label"),
         visible=True
@@ -1821,6 +1840,7 @@ def schema_from_wire(wire: dict[str, Any]) -> NodeSchema:
         replacements=replacements,
         output_node=_expect_bool(wire.get("outputNode", False), "outputNode"),
         emits_previews=_expect_bool(wire.get("emitsPreviews", False), "emitsPreviews"),
+        preview_section=_expect_bool(wire.get("previewSection", True), "previewSection"),
         may_expand_graph=_expect_bool(wire.get("mayExpandGraph", False), "mayExpandGraph"),
         admission_validation=_expect_bool(
             wire.get("admissionValidation", False), "admissionValidation"
@@ -1829,11 +1849,26 @@ def schema_from_wire(wire: dict[str, Any]) -> NodeSchema:
         input_values=_expect_bool(wire.get("inputValues", False), "inputValues"),
         input_types=_expect_bool(wire.get("inputTypes", False), "inputTypes"),
         mirror=_mirror_from_wire(wire.get("mirror"), wire_version),
+        mirror_bindings=_mirror_bindings_from_wire(wire.get("mirrorBindings", {})),
         selector=selector,
         chunk_safe=chunk_safe,
         chunk_safe_applies=chunk_safe_applies,
         effective=_expect_bool(wire.get("effective", False), "effective"),
     )
+
+
+def _mirror_bindings_from_wire(wire: object) -> dict[str, MirrorBinding]:
+    bindings = _expect_object(wire, "mirrorBindings")
+    result: dict[str, MirrorBinding] = {}
+    for alias, raw in bindings.items():
+        data = _expect_object(raw, f"mirrorBindings.{alias}")
+        _reject_unknown_fields(data, frozenset({"input", "shape", "members"}), "mirror binding")
+        result[alias] = MirrorBinding(
+            input=_expect_str(data.get("input"), "mirror binding input"),
+            shape=cast("Any", _expect_str(data.get("shape", "scalar"), "mirror binding shape")),
+            members=_expect_bool(data.get("members", False), "mirror binding members"),
+        )
+    return result
 
 
 def _mirror_from_wire(wire: Any, wire_version: int) -> MirrorSpec | None:
@@ -1938,7 +1973,10 @@ def _camel(name: str) -> str:
 def _formula_to_wire(value: object) -> object:
     """Text or a flag as itself, a formula or a lookup as an object."""
     if isinstance(value, body.Formula):
-        return {"formula": value.text}
+        return {
+            "formula": value.text,
+            **({"fallback": value.fallback} if value.fallback is not None else {}),
+        }
     if isinstance(value, body.Lookup):
         return _lookup_to_wire(value)
     return value
@@ -1947,8 +1985,11 @@ def _formula_to_wire(value: object) -> object:
 def _formula_from_wire(value: object, field: str) -> object:
     if isinstance(value, dict):
         data = cast("dict[str, Any]", value)
-        if set(data) == {"formula"}:
-            return body.Formula(_expect_str(data["formula"], f"{field}.formula"))
+        if "formula" in data and set(data) <= {"formula", "fallback"}:
+            return body.Formula(
+                _expect_str(data["formula"], f"{field}.formula"),
+                _expect_str(data["fallback"], f"{field}.fallback") if "fallback" in data else None,
+            )
         if "lookup" in data:
             return _lookup_from_wire(data, field)
         raise ValueError(f"{field} must be a value, a formula or a lookup")
@@ -2449,7 +2490,7 @@ def body_row_from_wire(data: dict[str, Any], wire_version: int) -> body.BodyRow 
         common = _common_from_wire(rest, "button")
         return body.Button(
             _expect_str(rest.get("id"), "button.id"),
-            _expect_str(common.pop("label", None), "button.label"),
+            cast("body.TextOrFormula", common.pop("label", "")),
             _steps_from_wire(rest.get("steps"), "button.steps", wire_version),
             enabled=cast("Any", _formula_from_wire(rest.get("enabled", True), "button.enabled")),
             disabled_reason=cast(
