@@ -11,20 +11,35 @@ import stat
 import subprocess
 import tempfile
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal, NamedTuple, cast
 
 from aiohttp import web
 from cryptography.fernet import Fernet, InvalidToken
 from dinkster_graph import Graph, RegionNode, elaborate_graph
 from dinkster_graph.model import top_level_node_id
+from dinkster_protocol import AccountSecretResolver, MachineIdentity
 from dinkster_schema import NodeSchema
 from dinkster_schema.model import SECRET_NAME_PATTERN
 
 from .auth import Principal, principal_for
+from .machines import MachineTrustStore
 
 SECRETS_KEY: web.AppKey[SecretStore] = web.AppKey("secrets")
+
+
+class SecretWorker(NamedTuple):
+    """One place a node could run: its worker, authenticated machine and secret channel.
+
+    ``approve`` asks that machine for a fresh account proof and the issuer whether
+    it is active; it is None where the machine cannot prove an account.
+    """
+
+    name: str
+    machine_id: str | None
+    secret_channel: bool | None
+    approve: Callable[[], Awaitable[MachineIdentity | None]] | None = None
 
 
 class SecretStoreError(ValueError):
@@ -44,10 +59,12 @@ class SecretStore:
         root: Path | None = None,
         *,
         execution_available: bool = True,
-        worker_capability: Callable[[str, str | None], bool | None] | None = None,
+        workers: Callable[[str, str | None], Sequence[SecretWorker]] | None = None,
+        machine_trust: MachineTrustStore | None = None,
     ) -> None:
         self.execution_available = execution_available
-        self._worker_capability = worker_capability
+        self._workers = workers
+        self._machine_trust = machine_trust or MachineTrustStore()
         self._root = root
         self._memory: dict[tuple[str, str], str] = {}
         self._lock = threading.Lock()
@@ -209,11 +226,21 @@ class SecretStore:
             except (OSError, sqlite3.Error, InvalidToken, ValueError):
                 raise SecretStoreError("Cannot read private secret storage") from None
 
-    def resolve_for_execution(self, principal: Principal, name: str) -> str | None:
-        value = self.resolve(principal, name)[0]
-        if value is not None and not self.execution_available:
-            raise SecretStoreError("This base does not support secret execution")
-        return value
+    def execution_resolver(self, principal: Principal) -> AccountSecretResolver:
+        """The resolver an invocation carries: each value with its owner, and that owner's trust."""
+
+        def resolve_owned(name: str) -> tuple[str | None, str | None]:
+            value, owner, _fallback = self.resolve(principal, name)
+            if value is not None and not self.execution_available:
+                raise SecretStoreError("This base does not support secret execution")
+            return value, owner
+
+        def machine_trusted(
+            owner: str | None, machine_id: str | None, approved: MachineIdentity | None
+        ) -> bool:
+            return self._machine_trust.trusted(principal, machine_id, approved, owner=owner)
+
+        return AccountSecretResolver(resolve_owned, machine_trusted)
 
     def names(self, principal: Principal) -> list[str]:
         """List only entries this account may resolve, without reading values."""
@@ -250,8 +277,15 @@ class SecretStore:
         graph: Graph,
         schemas: Mapping[str, NodeSchema],
         placement: Mapping[str, str] | None = None,
+        *,
+        approved: Mapping[str, MachineIdentity] | None = None,
+        unproven: dict[str, SecretWorker] | None = None,
     ) -> list[dict[str, object]]:
         """Reject missing required credentials without exporting their values.
+
+        ``approved`` holds the issuer-approved account proofs by worker name.
+        Untrusted workers that could still prove an account are added to
+        ``unproven`` so that :meth:`admission_preflight` can ask them.
 
         Check the elaborated interface so inactive choice rows are ignored and
         selected group members and nested regions receive their own diagnostics.
@@ -287,26 +321,28 @@ class SecretStore:
                                 "inputId": spec.id,
                             }
                         )
-                    elif (
-                        not self.execution_available
-                        or (
-                            self._worker_capability is not None
-                            and self._worker_capability(
-                                node.node_type, (placement or {}).get(top_level_node_id(path))
-                            )
-                            is False
-                        )
-                    ) and (spec.required or self.status(principal, cast("str", name))["set"]):
+                    elif not (spec.required or self.status(principal, cast("str", name))["set"]):
+                        continue
+                    elif not self.execution_available:
                         problems.append(
                             {
                                 "code": "secret-channel-unavailable",
-                                "message": "This dependency base does not support secret execution"
-                                if not self.execution_available
-                                else "This worker does not support secret execution",
+                                "message": "This dependency base does not support secret execution",
                                 "nodeId": path,
                                 "inputId": spec.id,
                             }
                         )
+                    elif (
+                        refusal := self._worker_refusal(
+                            principal,
+                            node.node_type,
+                            (placement or {}).get(top_level_node_id(path)),
+                            cast("str | None", name),
+                            approved or {},
+                            unproven,
+                        )
+                    ) is not None:
+                        problems.append({**refusal, "nodeId": path, "inputId": spec.id})
                     elif spec.required and (
                         name is None or not self.status(principal, cast("str", name))["set"]
                     ):
@@ -321,6 +357,87 @@ class SecretStore:
                             }
                         )
         return problems
+
+    async def admission_preflight(
+        self,
+        principal: Principal,
+        graph: Graph,
+        schemas: Mapping[str, NodeSchema],
+        placement: Mapping[str, str] | None = None,
+    ) -> list[dict[str, object]]:
+        """Preflight, asking machines no mark trusts for a live account proof.
+
+        Nothing is cached: every admission asks the issuer again.
+        """
+        unproven: dict[str, SecretWorker] = {}
+        problems = await asyncio.to_thread(
+            self.preflight, principal, graph, schemas, placement, unproven=unproven
+        )
+        if not unproven:
+            return problems
+        answers = await asyncio.gather(
+            *(worker.approve() for worker in unproven.values() if worker.approve is not None)
+        )
+        approved = {
+            name: identity
+            for name, identity in zip(unproven, answers, strict=True)
+            if identity is not None
+        }
+        if not approved:
+            return problems
+        return await asyncio.to_thread(
+            self.preflight, principal, graph, schemas, placement, approved=approved
+        )
+
+    def _worker_refusal(
+        self,
+        principal: Principal,
+        node_type: str,
+        preferred: str | None,
+        name: str | None,
+        approved: Mapping[str, MachineIdentity],
+        unproven: dict[str, SecretWorker] | None,
+    ) -> dict[str, object] | None:
+        """Refuse when no place this node could run is both trusted and able to receive.
+
+        Delivery checks the actual machine again for every value, so a planner
+        choosing among several places cannot reach an untrusted one.
+        """
+        workers = tuple(self._workers(node_type, preferred)) if self._workers is not None else ()
+        if not workers:
+            return None
+        owner = self.resolve(principal, name)[1] if name is not None else None
+        trusted = [
+            w
+            for w in workers
+            if self._machine_trust.trusted(
+                principal, w.machine_id, approved.get(w.name), owner=owner
+            )
+        ]
+        if not trusted:
+            if unproven is not None:
+                unproven.update((w.name, w) for w in workers if w.approve is not None)
+            worker = workers[0]
+            # Marking helps only someone whose mark covers this value.
+            markable = (
+                principal.kind == "human"
+                and principal.delegation_id is None
+                and worker.machine_id is not None
+                and (owner != "deployment" or principal.is_operator)
+            )
+            secret = f'the secret "{name}"' if name is not None else "a secret"
+            return {
+                "code": "machine-not-trusted",
+                "message": f"{worker.name} is not trusted to use {secret}.",
+                "machine": worker.name,
+                **({"action": "Trust this machine"} if markable else {}),
+            }
+        if all(w.secret_channel is False for w in trusted):
+            return {
+                "code": "secret-channel-unavailable",
+                "message": "This worker does not support secret execution",
+            }
+        return None
 
     def write(
         self,
