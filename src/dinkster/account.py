@@ -343,7 +343,7 @@ class AccountSession:
                     registered = self._object(
                         "/register",
                         document={
-                            "client_name": "Dinkster install",
+                            "client_name": "Dinkster",
                             "redirect_uris": [redirect],
                             "scope": _SCOPE,
                             "token_endpoint_auth_method": "none",
