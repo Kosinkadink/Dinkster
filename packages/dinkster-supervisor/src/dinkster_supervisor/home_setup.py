@@ -329,8 +329,11 @@ class SetupJobs:
         task = asyncio.create_task(environment_command(root, *arguments, "--plan"))
         self._planning.add(task)
         try:
-            return await task
+            return await asyncio.shield(task)
         except asyncio.CancelledError:
+            if not task.cancelling():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
             if self._closed:
                 raise SetupRefused("home-stopping", "Home stopped planning.") from None
             raise
@@ -876,7 +879,8 @@ class SetupJobs:
             self._closed = True
             planning = tuple(self._planning)
             for task in planning:
-                task.cancel()
+                if not task.cancelling():
+                    task.cancel()
             await asyncio.gather(*planning, return_exceptions=True)
             if self._task is not None and not self._task.done():
                 assert self.active_job is not None
