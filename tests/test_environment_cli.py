@@ -2553,6 +2553,15 @@ def test_catalog_recommends_only_the_matching_graphics_build(
         "fixture-cpu",
     ]
     assert result["choices"][1]["gpus"] == []
+    if native and system == "linux" and vendor == "amd":
+        cards[0]["driver"] = "Linuxversion31.2.0-42-generic(buildd@host)(gcc13.3.0)#42"
+        result = catalog()
+        assert result["variant"] == "fixture-amd"
+        assert result["detectedCards"][0]["driver"] == "31.2.0"
+        cards[0]["driver"] = "Linuxversion31.1.9-42-generic(buildd@host)(gcc13.3.0)#42"
+        result = catalog()
+        assert [choice["variant"] for choice in result["choices"]] == ["fixture-cpu"]
+        assert result["unusableCards"][0]["reason"] == "driver-too-old"
     cards[0]["driver"] = "31.1"
     result = catalog()
     assert result["variant"] is None and result["refusal"] is None

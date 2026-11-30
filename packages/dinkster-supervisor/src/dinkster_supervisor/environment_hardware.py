@@ -225,6 +225,11 @@ def vendor_cards(vendor: str, tool: str) -> list[GraphicsCard]:
                 continue
             if not isinstance(name, str) or not isinstance(driver, str):
                 continue
+            if vendor == "amd" and sys.platform == "linux":
+                # AMD SMI reports the kernel build string for inbox amdgpu drivers.
+                kernel = re.match(r"Linuxversion(\d+(?:\.\d+)+)(?=[-+(])", driver)
+                if kernel is not None:
+                    driver = kernel[1]
             cards.append(
                 {
                     "id": index,
