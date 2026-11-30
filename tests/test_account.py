@@ -250,9 +250,19 @@ def browser(identity: dict):
                 with pytest.raises(HTTPError) as failure:
                     urlopen(target + "?" + urlencode(params), timeout=5)
                 identity["callback_statuses"].append(failure.value.code)
+                page = failure.value.read().decode()
+                assert failure.value.headers.get_content_type() == "text/html"
+                assert "This page does not belong to a sign-in that is waiting." in page
+                assert "<a " not in page
+                assert "one-use-code" not in page
             params = {"state": fields["state"][0], "iss": identity["base"], "code": "one-use-code"}
             with urlopen(target + "?" + urlencode(params), timeout=5) as response:
                 identity["callback_statuses"].append(response.status)
+                page = response.read().decode()
+                assert response.headers.get_content_type() == "text/html"
+                assert "You can close this tab." in page
+                assert "<a " not in page
+                assert "one-use-code" not in page
 
         thread = threading.Thread(target=callback, daemon=True)
         thread.start()
@@ -943,6 +953,11 @@ def test_consent_denial_never_exchanges_or_persists_tokens(identity: dict, tmp_p
         def callback() -> None:
             with urlopen(target + "?" + urlencode(params), timeout=5) as response:
                 statuses.append(response.status)
+                page = response.read().decode()
+                assert "Sign-in was not allowed" in page
+                assert "Nothing was allowed. To sign in, start again from Dinkster." in page
+                assert "access_denied" not in page
+                assert "<a " not in page
 
         thread = threading.Thread(target=callback, daemon=True)
         thread.start()
@@ -1019,6 +1034,7 @@ def test_machine_sign_in_confirms_on_this_computer_with_the_install_key(identity
     session = AccountSession(_machine_services(identity), home=tmp_path)
     opened: list[str] = []
     visits: list[dict[str, tuple[int, str | None]]] = []
+    refused_pages: list[tuple[int, dict[str, str], bytes]] = []
     threads = []
 
     def open_browser(url: str) -> None:
@@ -1039,6 +1055,13 @@ def test_machine_sign_in_confirms_on_this_computer_with_the_install_key(identity
             # /start needs the token only the opened browser has. Each page then
             # answers once, and /confirm only after /start, so another local
             # process can neither take the request nor sign for its browser.
+            refused = HTTPConnection("127.0.0.1", urlsplit(local).port, timeout=5)
+            try:
+                refused.request("GET", "/start?token=guess")
+                answer = refused.getresponse()
+                refused_pages.append((answer.status, dict(answer.getheaders()), answer.read()))
+            finally:
+                refused.close()
             outcomes = {
                 "early": confirm(MACHINE_REQUEST),
                 "start without token": _local_get(local + "/start"),
@@ -1082,6 +1105,13 @@ def test_machine_sign_in_confirms_on_this_computer_with_the_install_key(identity
         assert form["client_id"] == [MACHINE_CLIENT]
         assert "machines:manage" in form["scope"][0].split()
         assert form["code_challenge_method"] == ["S256"]
+    # A refused local page is the shared sign-in failure page, never a redirect.
+    for status, headers, page in refused_pages:
+        assert status == 400 and "Location" not in headers
+        assert headers["Cache-Control"] == "no-store"
+        assert headers["Referrer-Policy"] == "no-referrer"
+        assert b"This page does not belong to a sign-in that is waiting." in page
+        assert b"<a " not in page
     for outcomes in visits:
         status, location = outcomes["start"]
         assert status == 303 and location is not None

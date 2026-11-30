@@ -55,6 +55,7 @@ angle = [
 release-publication = ["boto3>=1.40,<2", "dinkster-supervisor"]
 dev = [
     "boto3>=1.40,<2",
+    "dinkster-frontend==0.1.1.dev916",
     "dinkster-supervisor",
     "hypothesis>=6",
     "onnxruntime==1.29.0",

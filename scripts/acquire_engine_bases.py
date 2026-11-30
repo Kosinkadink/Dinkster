@@ -23,6 +23,7 @@ from scripts.build_release import LINUX_PLATFORMS, engine_base_interfaces, read_
 
 REPOSITORY = "Kosinkadink/Dinkster-Environments"
 TORCH_PACKAGES = {"torch", "torchvision"}
+BASE_PACKAGE_INDEXES = {"win-amd": "https://stable.repo.amd.com/rocm/whl-next"}
 BASE_LABEL = (
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}-py[0-9][A-Za-z0-9.]*"
     r"-torch[0-9][A-Za-z0-9.]*(?:-cu[0-9]+)?-[0-9a-f]{8}"
@@ -158,11 +159,16 @@ def qualify(root: Path, path: Path, tag: str) -> dict:
         ]
         exact = any((row.get("size"), row.get("hash")) == identity for row in artifacts)
         if name in TORCH_PACKAGES and platform["os"] != "macos":
-            index = f"https://download.pytorch.org/whl/{version.local}"
+            index = BASE_PACKAGE_INDEXES.get(
+                variant, f"https://download.pytorch.org/whl/{version.local}"
+            )
             if not version.local or wheel["index"] != index or wheel["verification"] != "index":
                 raise ValueError(f"base torch source disagrees with variant index: {name}")
         else:
-            if wheel["index"] != "https://pypi.org/simple":
+            if wheel["index"] not in (
+                "https://pypi.org/simple",
+                BASE_PACKAGE_INDEXES.get(variant, "https://pypi.org/simple"),
+            ):
                 raise ValueError(f"base wheel does not use the producer package index: {name}")
             if name in interfaces and artifacts and not exact:
                 raise ValueError(f"base interface artifact differs from engine lock: {name}")
