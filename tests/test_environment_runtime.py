@@ -205,6 +205,73 @@ def make_generation(root: Path, number: int = 1, *, fake_serve: bool = True) -> 
         (root / "current").write_text(f"{number}\n")
 
 
+@pytest.mark.parametrize("grant", [None, False, True])
+def test_managed_settings_permission_persists_with_installation(
+    tmp_path: Path, grant: bool | None
+) -> None:
+    from urllib.error import HTTPError
+
+    from dinkster_registry import LockedPack, Lockfile, build_artifact
+    from dinkster_workers.doctor import prepare_catalog
+    from test_serve import write_shutdown_pack
+
+    from dinkster.generation_packs import stage_generation_packs
+
+    manifest = write_shutdown_pack(tmp_path / "source", 57)
+    archive = tmp_path / "pack.zip"
+    digest = build_artifact(manifest.parent, archive)
+    pack = "shutdown-pack-57"
+    generation = tmp_path / "builds/1"
+    generation.mkdir(parents=True)
+    stage_generation_packs(
+        generation,
+        Lockfile.of([LockedPack(pack, "1.2.3", digest, "dinkster", ("shutdown57",))]),
+        {pack: archive},
+    )
+    source = generation / "pack-sources" / pack
+    assert prepare_catalog(
+        source / "dinkster-pack.toml", environment={"PYTHONPATH": str(source)}
+    ).ok
+    make_generation(tmp_path, fake_serve=False)
+    build = generation / "build.json"
+    build.write_text(json.dumps(json.loads(build.read_text()) | {"inProcessPacks": [pack]}))
+    project = tmp_path / "environment.json"
+    settings = {} if grant is None else {"allowSettingsChanges": grant}
+    project.write_text(json.dumps(settings))
+    library = tmp_path / "dinkster-library"
+    library.mkdir()
+    mapping = tmp_path / "extra_model_paths.yaml"
+    mapping.write_text("desktop:\n  checkpoints: /models/checkpoints\n")
+    arguments = ["--extra-model-paths-config", str(mapping)]
+    (library / "settings.json").write_text(json.dumps({"worker-comfy-args": arguments}))
+    port = free_port()
+    base = f"http://127.0.0.1:{port}/api/settings"
+    try:
+        for _ in range(2):
+            start_engine(tmp_path, 1, "main", port)
+            with urlopen(base, timeout=10) as response:
+                active = json.load(response)
+            assert active["settings"]["worker-comfy-args"]["value"] == arguments
+            request = Request(
+                base + "/jobs",
+                data=b'{"maxRunningJobs": 3}',
+                headers={"Content-Type": "application/json"},
+                method="PUT",
+            )
+            if grant:
+                with urlopen(request, timeout=10) as response:
+                    assert response.status == 200
+                    assert json.load(response)["value"] == {"maxRunningJobs": 3}
+            else:
+                with pytest.raises(HTTPError) as refused:
+                    urlopen(request, timeout=10)
+                assert refused.value.code == 403
+            stop_engine(tmp_path, "main")
+        assert json.loads(project.read_text()) == settings
+    finally:
+        stop_engine(tmp_path, "main")
+
+
 @pytest.mark.parametrize("helper", [False, True])
 def test_managed_state_selection_requires_helper_capability(
     tmp_path: Path, helper: bool, monkeypatch: pytest.MonkeyPatch
