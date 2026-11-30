@@ -7,12 +7,13 @@ import json
 import os
 import shutil
 import stat
+import struct
 import sys
 import tempfile
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 from dinkster_assets import AssetError, MountDef, MountsError
 from dinkster_assets.kind import is_asset_kind
@@ -117,6 +118,106 @@ class ModelSettingsConflict(MountsError):
     """A different project changed shared settings after this edit was opened."""
 
 
+def _windows_children(path: Path) -> dict[str, object]:
+    import ctypes
+    from ctypes import wintypes
+
+    kernel: Any = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)  # noqa: B009
+    kernel.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.GetFileInformationByHandleEx.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+    ]
+    handles: list[Any] = []
+    rows: list[dict[str, object]] = []
+    deadline = time.monotonic() + 1.0
+    count = 0
+    try:
+        # Deny renames and reject reparses from the volume down before enumerating.
+        for part in (*reversed(path.parents), path):
+            if time.monotonic() >= deadline:
+                return {"status": "truncated", "entries": []}
+            handle = kernel.CreateFileW(str(part), 0x81, 3, None, 3, 0x02200000, None)
+            if handle == ctypes.c_void_p(-1).value:
+                raise getattr(ctypes, "WinError")()  # noqa: B009
+            handles.append(handle)
+            attributes = ctypes.create_string_buffer(8)
+            if not kernel.GetFileInformationByHandleEx(handle, 9, attributes, len(attributes)):
+                raise getattr(ctypes, "WinError")()  # noqa: B009
+            flags = struct.unpack_from("=I", attributes.raw)[0]
+            if flags & 0x400 or not flags & 0x10:
+                return {"status": "unavailable", "reason": "changed"}
+        restart = True
+        while time.monotonic() < deadline:
+            buffer = ctypes.create_string_buffer(65536)
+            if not kernel.GetFileInformationByHandleEx(
+                handles[-1], 15 if restart else 14, buffer, len(buffer)
+            ):
+                error = getattr(ctypes, "get_last_error")()  # noqa: B009
+                if error == 18:  # ERROR_NO_MORE_FILES
+                    return {
+                        "status": "available",
+                        "entries": sorted(rows, key=lambda row: str(row["name"])),
+                    }
+                raise getattr(ctypes, "WinError")(error)  # noqa: B009
+            restart = False
+            data = buffer.raw
+            offset = 0
+            while True:
+                if count >= 4096 or time.monotonic() >= deadline:
+                    return {
+                        "status": "truncated",
+                        "entries": sorted(rows, key=lambda row: str(row["name"])),
+                    }
+                following = struct.unpack_from("=I", data, offset)[0]
+                flags, length = struct.unpack_from("=II", data, offset + 56)
+                if length % 2 or offset + 68 + length > len(data):
+                    raise OSError("invalid Windows directory entry")
+                name = data[offset + 68 : offset + 68 + length].decode("utf-16-le", "surrogatepass")
+                count += 1
+                if name not in {".", ".."}:
+                    if not name or "/" in name or "\\" in name or "\x00" in name:
+                        raise OSError("invalid Windows directory entry name")
+                    if flags & 0x400 or flags & 0x10:
+                        kinds = [kind for kind, folder in MODEL_FOLDERS.items() if folder == name]
+                        if name in MODEL_FOLDER_ALIASES:
+                            kinds.append(MODEL_FOLDER_ALIASES[name])
+                        rows.append(
+                            {
+                                "name": name,
+                                "kinds": kinds,
+                                "state": "symlink" if flags & 0x400 else "available",
+                            }
+                        )
+                if not following:
+                    break
+                if following % 8 or following < 68 + length or offset + following + 68 > len(data):
+                    raise OSError("invalid Windows directory entry offset")
+                offset += following
+        return {"status": "truncated", "entries": sorted(rows, key=lambda row: str(row["name"]))}
+    except OSError as error:
+        code = getattr(error, "winerror", None)
+        reason = (
+            "missing" if code in {2, 3} else "permission-denied" if code == 5 else "read-failed"
+        )
+        return {"status": "unavailable", "reason": reason}
+    finally:
+        for handle in reversed(handles):
+            kernel.CloseHandle(handle)
+
+
 @dataclass(frozen=True)
 class ModelLocation:
     id: str
@@ -127,6 +228,8 @@ class ModelLocation:
 
     def children(self) -> dict[str, object]:
         """Observe one level only; child links remain untraversed boundaries."""
+        if sys.platform == "win32":
+            return _windows_children(self.path)
         if os.name != "posix":
             return {"status": "unavailable", "reason": "unsupported"}
         rows: list[dict[str, object]] = []

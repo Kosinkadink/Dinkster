@@ -2881,24 +2881,27 @@ def test_model_child_discovery_is_authorized_bounded_and_revision_checked(
                     assert {row["name"] for row in data["children"]["entries"]} == set(entries)
                     assert "secret-name" not in json.dumps(data)
 
-            with monkeypatch.context() as patch:
-                patch.setattr(
-                    "dinkster.model_settings.os",
-                    SimpleNamespace(**{**vars(os), "name": "nt", "scandir": swapped}),
-                )
-                data = await (await client.get(path)).json()
-                assert data["children"] == {"status": "unavailable", "reason": "unsupported"}
-                assert "secret-name" not in json.dumps(data)
+                with monkeypatch.context() as patch:
+                    patch.setattr(
+                        "dinkster.model_settings.os",
+                        SimpleNamespace(**{**vars(os), "name": "unsupported", "scandir": swapped}),
+                    )
+                    data = await (await client.get(path)).json()
+                    assert data["children"] == {"status": "unavailable", "reason": "unsupported"}
+                    assert "secret-name" not in json.dumps(data)
 
-            def deny(path: int | str | os.PathLike[str]):
-                if path == root or isinstance(path, int):
-                    raise PermissionError("denied")
-                return scandir(path)
+                def deny(path: int | str | os.PathLike[str]):
+                    if path == root or isinstance(path, int):
+                        raise PermissionError("denied")
+                    return scandir(path)
 
-            with monkeypatch.context() as patch:
-                patch.setattr("dinkster.model_settings.os.scandir", deny)
-                data = await (await client.get(path)).json()
-                assert data["children"] == {"status": "unavailable", "reason": "permission-denied"}
+                with monkeypatch.context() as patch:
+                    patch.setattr("dinkster.model_settings.os.scandir", deny)
+                    data = await (await client.get(path)).json()
+                    assert data["children"] == {
+                        "status": "unavailable",
+                        "reason": "permission-denied",
+                    }
             clock = itertools.count(step=0.6)
             with monkeypatch.context() as patch:
                 patch.setattr(

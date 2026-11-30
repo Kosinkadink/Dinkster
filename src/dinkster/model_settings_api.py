@@ -13,8 +13,9 @@ knownKinds lists the built-in model kinds accepted for child assignment.
 Only immediate directories, unreadable entries and link boundaries appear.
 Enumeration runs off-loop and stops after 4096 entries or one second; an OS
 call can outlast that cooperative budget. Truncated results are incomplete.
-POSIX reads pin the opened root descriptor. Platforms without pinned-root
-enumeration return unavailable with reason unsupported, never a path-based fallback.
+POSIX reads pin the opened root descriptor. Windows pins all ancestors against
+renames, refuses reparse ancestors and enumerates the root handle. Other
+platforms return unavailable with reason unsupported, never a path-based fallback.
 No byte total is inferred from discovery; GET /api/mounts owns folderSize.
 """
 
