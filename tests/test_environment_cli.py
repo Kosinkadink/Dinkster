@@ -2399,6 +2399,7 @@ def test_catalog_recommends_only_the_matching_graphics_build(
         }
     ]
     pci = tmp_path / "pci"
+    sysfs_amd = False
     vendor_ids = {"nvidia": "10de", "amd": "1002", "intel": "8086", "unknown": "9999"}
 
     def card_address(card: dict) -> str:
@@ -2535,6 +2536,13 @@ def test_catalog_recommends_only_the_matching_graphics_build(
                 device.mkdir()
                 (device / "vendor").write_text("0x" + vendor_ids[card["vendor"]])
                 (device / "class").write_text("0x030000")
+                if sysfs_amd and card["vendor"] == "amd":
+                    driver = tmp_path / "amdgpu"
+                    driver.mkdir(exist_ok=True)
+                    (device / "driver").symlink_to(driver, target_is_directory=True)
+                    (device / "unique_id").write_text("6c366b7d79f7989f")
+                    (device / "product_name").write_text("Radeon test board")
+                    (device / "mem_info_vram_total").write_text(str(12 * 1024**3))
         assert environment.run(args) == 0
         return json.loads(capsys.readouterr().out)["hardware"]
 
@@ -2562,6 +2570,23 @@ def test_catalog_recommends_only_the_matching_graphics_build(
         result = catalog()
         assert [choice["variant"] for choice in result["choices"]] == ["fixture-cpu"]
         assert result["unusableCards"][0]["reason"] == "driver-too-old"
+        sysfs_amd = True
+        monkeypatch.setattr(environment_hardware.platform, "release", lambda: "31.2.0-42-generic")
+        for failure in ["detection-tool-missing", "malformed"]:
+            cards[0]["detectionError"] = failure
+            result = catalog()
+            assert result["variant"] == "fixture-amd"
+            assert result["gpus"] == ["GPU-6c366b7d79f7989f"]
+            assert result["detectedCards"][0]["name"] == "Radeon test board"
+            assert result["detectedCards"][0]["driver"] == "31.2.0"
+            assert result["detectedCards"][0]["memoryMiB"] == 12288
+            assert result["unusableCards"] == []
+        monkeypatch.setattr(environment_hardware.platform, "release", lambda: "31.1.9-42-generic")
+        result = catalog()
+        assert [choice["variant"] for choice in result["choices"]] == ["fixture-cpu"]
+        assert result["unusableCards"][0]["reason"] == "driver-too-old"
+        sysfs_amd = False
+        del cards[0]["detectionError"]
     cards[0]["driver"] = "31.1"
     result = catalog()
     assert result["variant"] is None and result["refusal"] is None
