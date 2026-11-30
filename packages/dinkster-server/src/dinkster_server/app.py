@@ -331,6 +331,7 @@ from dinkster_values.asset_folders import use_asset_folders
 from ._federated_asset_catalog import add_federated_asset_routes
 from .asset_stream import open_verified_sized, stream_verified
 from .auth import (
+    BROWSER_ORIGINS_KEY,
     Authenticator,
     Principal,
     PrincipalPermissionStore,
@@ -2317,6 +2318,7 @@ def install_browser_request_security(
             raise ValueError("allowed hosts must be hostnames or IP address literals")
         allowed_hosts.add(hostname)
     allowed_origins = frozenset(allow_origins)
+    app[BROWSER_ORIGINS_KEY] = allowed_origins - {"*"}
 
     @web.middleware
     async def validate_browser_boundary(

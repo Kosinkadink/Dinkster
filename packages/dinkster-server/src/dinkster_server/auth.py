@@ -170,6 +170,9 @@ class BrowserAuthenticator(Protocol):
 
 
 BROWSER_AUTH_KEY: web.AppKey[BrowserAuthenticator] = web.AppKey("browser_auth")
+# Exact browser origins the operator allows, never "*". Behind a proxy such as
+# the supervisor, the browser's origin is not this server's own Host.
+BROWSER_ORIGINS_KEY: web.AppKey[frozenset[str]] = web.AppKey("browser_origins")
 
 
 class StaticBearerAuthenticator:

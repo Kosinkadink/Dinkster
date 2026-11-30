@@ -13,7 +13,7 @@ from uuid import UUID
 
 from aiohttp import web
 from dinkster_library import LibraryError
-from dinkster_server.auth import BROWSER_AUTH_KEY, Principal, principal_for
+from dinkster_server.auth import BROWSER_AUTH_KEY, BROWSER_ORIGINS_KEY, Principal, principal_for
 from dinkster_server.machines import INSTALL_ACCOUNT_KEY
 from dinkster_server.projects import PROJECTS_KEY
 
@@ -32,14 +32,17 @@ _COOKIE = "dinkster_account"
 
 def _same_origin(request: web.Request) -> bool:
     # Behind the supervisor's proxy this engine sees its private Host, not the
-    # browser's origin, so the browser's own same-origin marking counts, as in
-    # the server's browser boundary.
+    # browser's origin. The browser's own same-origin marking counts, as in the
+    # server's browser boundary, and so does an origin the operator allows. A
+    # WebSocket handshake carries only Origin, so it needs the second.
     site = request.headers.get("Sec-Fetch-Site")
     if site == "same-origin":
         return True
     origin = request.headers.get("Origin")
     return site != "cross-site" and (
-        origin is None or origin == f"{request.scheme}://{request.host}"
+        origin is None
+        or origin == f"{request.scheme}://{request.host}"
+        or origin in request.app.get(BROWSER_ORIGINS_KEY, frozenset[str]())
     )
 
 

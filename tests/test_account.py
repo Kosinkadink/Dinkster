@@ -28,7 +28,13 @@ from aiohttp.test_utils import TestClient, TestServer
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from dinkster_library import AsyncLibraryClient, LibraryClient
-from dinkster_server.auth import Principal, handle_ws_ticket, install_auth, principal_for
+from dinkster_server.auth import (
+    BROWSER_ORIGINS_KEY,
+    Principal,
+    handle_ws_ticket,
+    install_auth,
+    principal_for,
+)
 from dinkster_server.machines import INSTALL_ACCOUNT_KEY
 from dinkster_server.projects import PROJECTS_KEY, project_request
 
@@ -1707,6 +1713,8 @@ async def _account_route_authority(identity, tmp_path):
         home=tmp_path,
     )
     app = web.Application()
+    # The supervisor passes its browser-facing origin to the engine it proxies.
+    app[BROWSER_ORIGINS_KEY] = frozenset({"http://127.0.0.1:3"})
     install_auth(app, Auth())
     add_account_routes(app, session)
     async with TestClient(TestServer(app)) as client:
@@ -1788,6 +1796,11 @@ async def _account_route_authority(identity, tmp_path):
             if (await response.json()).get("signedIn"):
                 break
             await asyncio.sleep(0.01)
+        # A WebSocket handshake carries the account cookie and only an Origin:
+        # an origin the operator allows passes, any other is still refused.
+        for origin, status in (("http://127.0.0.1:3", 200), ("http://127.0.0.1:1", 403)):
+            response = await client.get("/api/account", headers={"Origin": origin})
+            assert response.status == status
         response = await client.post(
             "/api/account/sign-out", json={}, headers={"Authorization": "Bearer other"}
         )
