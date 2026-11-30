@@ -44,12 +44,14 @@ import secrets
 import socket
 import ssl
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 
 from dinkster_assets import DeclaredAsset, RemoteSource
 from dinkster_memory import MemoryGovernor, ReportedTelemetry, ReservationService
 from dinkster_protocol import (
+    AccountSecretResolver,
     AdmissionInvocation,
     AdmissionResult,
     CompatGateDiagnostic,
@@ -158,6 +160,9 @@ class RemoteWorker:
                 telemetry=telemetry,
                 death_detail=lambda: f" (connection to {host}:{port} lost)",
                 resumable=self._resumable,
+                # Credentials cross only server-authenticated TLS; each value
+                # still needs the requesting account's trust of this machine.
+                trusted_secret_channel=tls_ca_file is not None,
             )
 
         self._session_factory: Callable[[], tuple[ValueCodec, BoundarySession]] = new_session
@@ -254,10 +259,50 @@ class RemoteWorker:
     ) -> dict[str, object]:
         return await self._session.call_pack_route(route, data)
 
+    def _trusted_resolver(
+        self, resolver: Callable[[str], str | None] | None
+    ) -> Callable[[str], str | None] | None:
+        if resolver is None:
+            return None
+        trusted = resolver.machine_trusted if isinstance(resolver, AccountSecretResolver) else None
+
+        def resolve(name: str) -> str | None:
+            # Asked at every disclosure, so revoked trust or a replaced peer
+            # refuses the next value even within a run.
+            if trusted is None or not trusted(self.machine_id):
+                raise PermissionError(f"{self._name} is not trusted to use this secret")
+            return resolver(name)
+
+        return resolve
+
+    def _untrusted_secret(
+        self,
+        schema: NodeSchema,
+        inputs: Mapping[str, Value],
+        resolver: Callable[[str], str | None] | None,
+    ) -> bool:
+        """Whether a named secret input would be sent to a machine its account has not trusted."""
+        if resolver is None:
+            return False
+        trusted = resolver.machine_trusted if isinstance(resolver, AccountSecretResolver) else None
+        if trusted is not None and trusted(self.machine_id):
+            return False
+        for spec in schema.inputs:
+            named = inputs.get(spec.id) if spec.secret else None
+            try:
+                if named is not None and named.resolve() is not None:
+                    return True
+            except Exception:  # noqa: BLE001 - an unreadable name must fail closed
+                return True
+        return False
+
     async def call_pack_function(
         self, request: PackFunctionRequest, on_progress: Callable[[float, str], None]
     ) -> PackFunctionAnswer:
-        return await self._session.call_pack_function(request, on_progress)
+        return await self._session.call_pack_function(
+            replace(request, resolve_secret=self._trusted_resolver(request.resolve_secret)),
+            on_progress,
+        )
 
     async def call_lookup(self, function: str, args: Sequence[object]) -> object:
         return await self._session.call_lookup(function, args)
@@ -907,6 +952,19 @@ class RemoteWorker:
         invocation: Invocation,
         on_event: OnInvocationEvent | None = None,
     ) -> InvocationResult:
+        if self._untrusted_secret(
+            invocation.effective_schema, invocation.inputs, invocation.resolve_secret
+        ):
+            return InvocationResult(
+                error=NodeError(
+                    invocation.node_id,
+                    invocation.node_type,
+                    f"{self._name} is not trusted to use this secret",
+                )
+            )
+        invocation = replace(
+            invocation, resolve_secret=self._trusted_resolver(invocation.resolve_secret)
+        )
         try:
             await self._verify_provider_assets(invocation)
             await self._stage_job_assets(invocation)
@@ -926,7 +984,20 @@ class RemoteWorker:
         invocation: LazyStatusInvocation,
         on_event: OnInvocationEvent | None = None,
     ) -> LazyStatusResult:
-        return await self._session.check_lazy_status(invocation, on_event=on_event)
+        if self._untrusted_secret(
+            invocation.effective_schema, invocation.available_inputs, invocation.resolve_secret
+        ):
+            return LazyStatusResult(
+                error=NodeError(
+                    invocation.node_id,
+                    invocation.node_type,
+                    f"{self._name} is not trusted to use this secret",
+                )
+            )
+        return await self._session.check_lazy_status(
+            replace(invocation, resolve_secret=self._trusted_resolver(invocation.resolve_secret)),
+            on_event=on_event,
+        )
 
     async def validate_admission(
         self,

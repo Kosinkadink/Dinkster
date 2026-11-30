@@ -11,9 +11,9 @@ import stat
 import subprocess
 import tempfile
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal, NamedTuple, cast
 
 from aiohttp import web
 from cryptography.fernet import Fernet, InvalidToken
@@ -23,8 +23,17 @@ from dinkster_schema import NodeSchema
 from dinkster_schema.model import SECRET_NAME_PATTERN
 
 from .auth import Principal, principal_for
+from .machines import MachineTrustStore
 
 SECRETS_KEY: web.AppKey[SecretStore] = web.AppKey("secrets")
+
+
+class SecretWorker(NamedTuple):
+    """One place a node could run: its worker, authenticated machine and secret channel."""
+
+    name: str
+    machine_id: str | None
+    secret_channel: bool | None
 
 
 class SecretStoreError(ValueError):
@@ -44,10 +53,12 @@ class SecretStore:
         root: Path | None = None,
         *,
         execution_available: bool = True,
-        worker_capability: Callable[[str, str | None], bool | None] | None = None,
+        workers: Callable[[str, str | None], Sequence[SecretWorker]] | None = None,
+        machine_trust: MachineTrustStore | None = None,
     ) -> None:
         self.execution_available = execution_available
-        self._worker_capability = worker_capability
+        self._workers = workers
+        self._machine_trust = machine_trust or MachineTrustStore()
         self._root = root
         self._memory: dict[tuple[str, str], str] = {}
         self._lock = threading.Lock()
@@ -287,26 +298,26 @@ class SecretStore:
                                 "inputId": spec.id,
                             }
                         )
-                    elif (
-                        not self.execution_available
-                        or (
-                            self._worker_capability is not None
-                            and self._worker_capability(
-                                node.node_type, (placement or {}).get(top_level_node_id(path))
-                            )
-                            is False
-                        )
-                    ) and (spec.required or self.status(principal, cast("str", name))["set"]):
+                    elif not (spec.required or self.status(principal, cast("str", name))["set"]):
+                        continue
+                    elif not self.execution_available:
                         problems.append(
                             {
                                 "code": "secret-channel-unavailable",
-                                "message": "This dependency base does not support secret execution"
-                                if not self.execution_available
-                                else "This worker does not support secret execution",
+                                "message": "This dependency base does not support secret execution",
                                 "nodeId": path,
                                 "inputId": spec.id,
                             }
                         )
+                    elif (
+                        refusal := self._worker_refusal(
+                            principal,
+                            node.node_type,
+                            (placement or {}).get(top_level_node_id(path)),
+                            cast("str | None", name),
+                        )
+                    ) is not None:
+                        problems.append({**refusal, "nodeId": path, "inputId": spec.id})
                     elif spec.required and (
                         name is None or not self.status(principal, cast("str", name))["set"]
                     ):
@@ -321,6 +332,39 @@ class SecretStore:
                             }
                         )
         return problems
+
+    def _worker_refusal(
+        self, principal: Principal, node_type: str, preferred: str | None, name: str | None
+    ) -> dict[str, object] | None:
+        """Refuse when no place this node could run is both trusted and able to receive.
+
+        Delivery checks the actual machine again for every value, so a planner
+        choosing among several places cannot reach an untrusted one.
+        """
+        workers = tuple(self._workers(node_type, preferred)) if self._workers is not None else ()
+        if not workers:
+            return None
+        trusted = [w for w in workers if self._machine_trust.trusted(principal, w.machine_id)]
+        if not trusted:
+            worker = workers[0]
+            markable = (
+                principal.kind == "human"
+                and principal.delegation_id is None
+                and worker.machine_id is not None
+            )
+            secret = f'the secret "{name}"' if name is not None else "a secret"
+            return {
+                "code": "machine-not-trusted",
+                "message": f"{worker.name} is not trusted to use {secret}.",
+                "machine": worker.name,
+                **({"action": "Trust this machine"} if markable else {}),
+            }
+        if all(w.secret_channel is False for w in trusted):
+            return {
+                "code": "secret-channel-unavailable",
+                "message": "This worker does not support secret execution",
+            }
+        return None
 
     def write(
         self,

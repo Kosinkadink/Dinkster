@@ -12,14 +12,22 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import psutil
 import pytest
 from dinkster_caches import MemoryLRUCache
-from dinkster_engine import Engine, EngineEvent, ExecutionError, GraphValidationError
+from dinkster_engine import (
+    Engine,
+    EngineEvent,
+    ExecutionError,
+    ExecutionRuntime,
+    GraphValidationError,
+)
 from dinkster_graph import Graph, GraphNode, Link
 from dinkster_memory import MemoryGovernor
+from dinkster_protocol import AccountSecretResolver
 from dinkster_values import TypeRegistry, register_core_types
 from dinkster_workers import (
     BoundaryDiagnostic,
@@ -677,6 +685,55 @@ def test_tls_round_trip_executes(tmp_path: Path) -> None:
             finally:
                 await worker.close()
             assert worker.machine_id is None
+        finally:
+            await stop_service(proc)
+
+    run_scenario(scenario())
+
+
+def test_tls_worker_receives_a_secret_only_while_its_account_trusts_that_machine(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        manifest = tmp_path / "dinkster-pack.toml"
+        manifest.write_text(
+            '[pack]\nname = "secretpack"\npublisher = "dinkster"\n\n'
+            '[pack.entry]\nnodes = "secretpack_nodes:NODES"\n'
+        )
+        proc, host, port = await start_service(manifest, tmp_path, *TLS_ARGS)
+        trusted: set[str | None] = set()
+        resolver = AccountSecretResolver(
+            lambda name: "synthetic-credential" if name == "image-host" else None,
+            lambda machine: machine in trusted,
+        )
+        graph = Graph(nodes={"n": GraphNode("secretpack.length", {"key": "image-host"})})
+        try:
+            registry = core_registry()
+            worker = remote_worker(host, port, registry, tls_ca_file=TLS_CERT)
+            await worker.start()
+            try:
+                engine = make_engine(registry, worker)
+                execution = ExecutionRuntime(
+                    worker, resolve_secret=resolver, secret_account_id="alice"
+                )
+                with pytest.raises(ExecutionError, match="box1 is not trusted to use this secret"):
+                    await engine.run(graph, ["n"], execution=execution, cache_enabled=False)
+                trusted.add(worker.machine_id)
+                result = await engine.run(graph, ["n"], execution=execution, cache_enabled=False)
+                assert result.outputs["n"]["length"].resolve() == len("synthetic-credential")
+                # A resolver without its account's machine trust never leaves this engine.
+                with pytest.raises(ExecutionError, match="box1 is not trusted to use this secret"):
+                    await engine.run(
+                        graph,
+                        ["n"],
+                        execution=replace(execution, resolve_secret=resolver.resolve),
+                        cache_enabled=False,
+                    )
+                trusted.clear()
+                with pytest.raises(ExecutionError, match="box1 is not trusted to use this secret"):
+                    await engine.run(graph, ["n"], execution=execution, cache_enabled=False)
+            finally:
+                await worker.close()
         finally:
             await stop_service(proc)
 

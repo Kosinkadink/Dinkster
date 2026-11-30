@@ -65,6 +65,7 @@ from dinkster_server import (
     PackFrontendAsset,
     PackInfo,
     Principal,
+    SecretWorker,
     WorkerInfo,
     create_app,
     principal_for,
@@ -1094,6 +1095,110 @@ def test_host_node_unavailability_is_visible_and_refused_before_queueing() -> No
     run_scenario(scenario())
 
 
+def test_secret_node_queues_only_to_a_machine_its_account_trusts(tmp_path: Path) -> None:
+    class RemoteSecret(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                node_type="test.remote_secret",
+                body=(
+                    Input("key", STRING, default="image-host", secret=True, pin=False),
+                    Output("out", STRING),
+                ),
+            )
+
+        @classmethod
+        def execute(cls, **kwargs: object) -> Mapping[str, object]:
+            return cls.outputs(out="done")
+
+    async def scenario() -> None:
+        registry = TypeRegistry()
+        register_core_types(registry)
+        schemas = build_schemas([RemoteSecret])
+        submit_scope = {"local": frozenset({"jobs:submit"})}
+        placed = [SecretWorker("RipperPC", "tls-sha256:ripper", True)]
+        app = create_app(
+            lambda on_event: Engine(
+                schemas=schemas,
+                registry=registry,
+                worker=InProcessWorker(build_node_types([RemoteSecret]), registry),
+                cache=MemoryLRUCache(),
+                on_event=on_event,
+            ),
+            schemas,
+            authenticator=MappingAuthenticator(
+                {
+                    "alice": Principal("alice", submit_scope),
+                    "bob": Principal("bob", submit_scope),
+                }
+            ),
+            workers=lambda: (
+                WorkerInfo("local", "connected", (), machine_id="local"),
+                WorkerInfo("RipperPC", "connected", (), machine_id="tls-sha256:ripper"),
+            ),
+            machine_trust_path=tmp_path / "machine-trust.sqlite3",
+            secret_workers=lambda node_type, preferred_worker: placed,
+        )
+        app[STATE_KEY].queue.pause()
+        graph = Graph(nodes={"host": GraphNode("test.remote_secret")})
+        async with TestClient(TestServer(app)) as client:
+            sequence = 0
+
+            async def submit(who: str) -> aiohttp.ClientResponse:
+                nonlocal sequence
+                sequence += 1
+                return await client.post(
+                    "/api/jobs",
+                    json=submit_body(graph, ["host"], jobId=str(sequence)),
+                    headers={"Authorization": "Bearer " + who},
+                )
+
+            async def trust(trusted: bool) -> None:
+                response = await client.put(
+                    "/api/machines/RipperPC/trust",
+                    json={"machineId": "tls-sha256:ripper", "trusted": trusted},
+                    headers={"Authorization": "Bearer alice"},
+                )
+                assert response.status == 200
+
+            for who in ("alice", "bob"):
+                saved = await client.put(
+                    "/api/secrets/image-host",
+                    json={"value": f"synthetic-{who}-value"},
+                    headers={"Authorization": "Bearer " + who},
+                )
+                assert saved.status == 200
+            refusal = {
+                "code": "machine-not-trusted",
+                "message": 'RipperPC is not trusted to use the secret "image-host".',
+                "machine": "RipperPC",
+                "action": "Trust this machine",
+                "nodeId": "host",
+                "inputId": "key",
+            }
+            refused = await submit("alice")
+            assert refused.status == 409
+            assert await refused.json() == {"error": "secrets-not-ready", "problems": [refusal]}
+            assert app[STATE_KEY].queue.get("c1", str(sequence)) is None
+            await trust(True)
+            accepted = await submit("alice")
+            assert accepted.status == 202, await accepted.text()
+            # Trust belongs to the account that marked the machine, never to another one.
+            assert (await submit("bob")).status == 409
+            await trust(False)
+            assert (await submit("alice")).status == 409
+            # A peer without authenticated identity cannot be marked, so no action is offered.
+            placed[:] = [SecretWorker("RipperPC", None, False)]
+            unverified = await submit("alice")
+            assert (await unverified.json())["problems"] == [
+                {key: value for key, value in refusal.items() if key != "action"}
+            ]
+            placed[:] = [SecretWorker("local", "local", True)]
+            assert (await submit("alice")).status == 202
+
+    run_scenario(scenario())
+
+
 @pytest.mark.parametrize(
     ("execution_available", "worker_capability"),
     [(False, True), (True, False), (True, None), (True, True)],
@@ -1166,7 +1271,9 @@ def test_queue_requires_the_submitters_secret_but_allows_optional_and_inactive_r
             schemas,
             authenticator=MappingAuthenticator({"alice": alice, "bob": bob, "admin": admin}),
             secret_execution_available=execution_available,
-            secret_worker_capability=lambda node_type, preferred_worker: worker_capability,
+            secret_workers=lambda node_type, preferred_worker: [
+                SecretWorker("local", "local", worker_capability)
+            ],
         )
         app[STATE_KEY].queue.pause()
         graph = Graph(

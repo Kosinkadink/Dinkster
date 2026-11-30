@@ -14,9 +14,11 @@ import json
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
+from functools import partial
 from typing import Final
 
 from aiohttp import web
+from dinkster_protocol import AccountSecretResolver
 from dinkster_protocol.lookups import LookupCallError
 from dinkster_protocol.pack_functions import (
     FAILED_MESSAGE,
@@ -34,6 +36,7 @@ from dinkster_schema.body import MAX_PACK_FUNCTION_TIME_LIMIT
 
 from .auth import principal_for
 from .call_budget import CallBudget
+from .machines import MACHINES_KEY, MachineTrustStore
 from .secrets import SECRETS_KEY
 
 PackFunctionDispatch = Callable[
@@ -106,7 +109,13 @@ def install_pack_functions(
                 def get_credential(name: str) -> str | None:
                     return store.resolve_for_execution(principal, name)
 
-                call_request = replace(call_request, resolve_secret=get_credential)
+                machines = request.app.get(MACHINES_KEY) or MachineTrustStore()
+                call_request = replace(
+                    call_request,
+                    resolve_secret=AccountSecretResolver(
+                        get_credential, partial(machines.trusted, principal)
+                    ),
+                )
             return await _stream(request, call_request, dispatch)
         finally:
             release()

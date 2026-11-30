@@ -389,6 +389,22 @@ def use_export_snapshot(snapshot: ExportSnapshot | None) -> Generator[None]:
 
 
 @dataclass(frozen=True)
+class AccountSecretResolver:
+    """An account's credential resolver and that account's machine trust.
+
+    Calling it resolves for this engine. A connection to another machine asks
+    ``machine_trusted`` with that machine's authenticated identity before each
+    disclosure; a plain callable resolver is never disclosed to another machine.
+    """
+
+    resolve: Callable[[str], str | None] = field(repr=False)
+    machine_trusted: Callable[[str | None], bool] = field(repr=False)
+
+    def __call__(self, name: str) -> str | None:
+        return self.resolve(name)
+
+
+@dataclass(frozen=True)
 class Invocation:
     """One node execution request.
 
@@ -832,6 +848,7 @@ from .result_algebra import (  # noqa: E402 - NodeError is the algebra's leaf er
 )
 
 __all__ = [
+    "AccountSecretResolver",
     "AssetFolderContext",
     "ExportSnapshot",
     "current_export_snapshot",

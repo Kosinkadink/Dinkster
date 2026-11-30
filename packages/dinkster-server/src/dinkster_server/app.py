@@ -223,6 +223,7 @@ import time
 from collections import deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Protocol, cast
@@ -276,6 +277,7 @@ from dinkster_memory import (
     ReservationTimeout,
 )
 from dinkster_protocol import (
+    AccountSecretResolver,
     AssetFolderContext,
     AttentionPolicy,
     AttentionPolicyConfig,
@@ -370,7 +372,7 @@ from .lookups import (
     lookups_changed,
     recorded_asset_kinds,
 )
-from .machines import MachineTrustStore, add_machine_routes
+from .machines import MACHINES_KEY, MachineTrustStore, add_machine_routes
 from .pack_functions import PackFunctionDispatch, install_pack_functions
 from .pack_settings import PackSettingsStore
 from .pack_surfaces import FrontendModuleRead, PackRouteDispatch, install_pack_surfaces
@@ -386,7 +388,13 @@ from .preflight import (
 )
 from .queue import TERMINAL_STATES, Job, JobGraphAdmissionError, JobQueue, JobState
 from .redaction import PathRedactor
-from .secrets import SECRETS_KEY, SecretStore, SecretStoreError, add_secret_routes
+from .secrets import (
+    SECRETS_KEY,
+    SecretStore,
+    SecretStoreError,
+    SecretWorker,
+    add_secret_routes,
+)
 from .settings import SETTINGS_CATEGORIES, RuntimeSettings, add_settings_routes
 from .training_sessions import TrainingSessionStore, add_training_routes
 
@@ -3844,7 +3852,9 @@ async def handle_submit(request: web.Request) -> web.Response:
 
         execution = replace(
             execution,
-            resolve_secret=resolve_secret,
+            resolve_secret=AccountSecretResolver(
+                resolve_secret, partial(request.app[MACHINES_KEY].trusted, principal)
+            ),
             secret_deployment_allowed=principal.is_operator or principal.allows("secrets:use"),
         )
         try:
@@ -4935,7 +4945,7 @@ def create_app(
     secrets_root: Path | None = None,
     machine_trust_path: Path | None = None,
     secret_execution_available: bool = True,
-    secret_worker_capability: Callable[[str, str | None], bool | None] | None = None,
+    secret_workers: Callable[[str, str | None], Sequence[SecretWorker]] | None = None,
     memory_headroom_changed: Callable[[int], None] | None = None,
     residency_memory_budgets: Callable[[], Mapping[str, Mapping[str, int]]] | None = None,
     applied_aimdo_policies: Callable[[], Mapping[str, str]] | None = None,
@@ -5456,15 +5466,17 @@ def create_app(
     app.router.add_post("/api/queue/resume", handle_queue_resume)
     app.router.add_post("/api/queue/clear", handle_queue_clear)
     app.router.add_get("/api/events", handle_events)
+    machine_trust = MachineTrustStore(machine_trust_path)
     add_secret_routes(
         app,
         SecretStore(
             secrets_root,
             execution_available=secret_execution_available,
-            worker_capability=secret_worker_capability,
+            workers=secret_workers,
+            machine_trust=machine_trust,
         ),
     )
-    add_machine_routes(app, MachineTrustStore(machine_trust_path), state.workers)
+    add_machine_routes(app, machine_trust, state.workers)
     add_settings_routes(app, state.settings)
     app.router.add_get("/memory/status", handle_memory_status)
     app.router.add_post("/memory/reset-peak", handle_memory_reset_peak)

@@ -200,6 +200,7 @@ from dinkster_server import (
     ChoiceOwnerGone,
     LazyChoiceFetcher,
     PackInfo,
+    SecretWorker,
     WorkerInfo,
 )
 from dinkster_values import (
@@ -4823,19 +4824,21 @@ class ServingComposer:
             worker = record.worker
         return await worker.call_pack_function(request, on_progress)
 
-    def secret_worker_capability(
+    def secret_workers(
         self, node_type: str, preferred_worker: str | None = None
-    ) -> bool | None:
-        """Only refuse early when every eligible execution arm is known incapable."""
+    ) -> tuple[SecretWorker, ...]:
+        """Every execution arm that could run ``node_type``, with the machine it runs on."""
         arms = _provider_arms(self._topology.get(node_type, ()), preferred_worker, self._remotes)
-        capabilities = [
-            getattr(arm.execution_worker, "secret_execution_available", None) for arm in arms
-        ]
-        if any(capability is True for capability in capabilities):
-            return True
-        if capabilities and all(capability is False for capability in capabilities):
-            return False
-        return None
+        return tuple(
+            SecretWorker(
+                "local" if arm.remote is None else arm.remote,
+                "local"
+                if arm.remote is None
+                else getattr(arm.execution_worker, "machine_id", None),
+                getattr(arm.execution_worker, "secret_execution_available", None),
+            )
+            for arm in arms
+        )
 
     def _lookup_worker(self, node_type: str) -> Any:
         owner = self._owners.get(node_type)

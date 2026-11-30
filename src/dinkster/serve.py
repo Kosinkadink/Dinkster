@@ -2792,7 +2792,7 @@ def _serve(
                 compat_skips=composition.compat_skips,
                 settings=runtime_settings,
                 secret_execution_available=secret_base_available,
-                secret_worker_capability=composer.secret_worker_capability,
+                secret_workers=composer.secret_workers,
                 machine_trust_path=Path(
                     os.environ.get("DINKSTER_HOME", Path.home() / ".dinkster")
                 ).expanduser()
