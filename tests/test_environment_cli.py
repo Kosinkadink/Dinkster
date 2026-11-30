@@ -2530,7 +2530,7 @@ def test_catalog_recommends_only_the_matching_graphics_build(
         return f"0000:0{card['id']}:0{slot}.0"
 
     def card_id(card: dict) -> str:
-        if native and system == "win32" and card["vendor"] == "amd":
+        if native and system == "win32" and card["vendor"] in {"amd", "intel"}:
             return {"7": "0", "8": "1"}[card["id"]]
         return card["id"]
 
@@ -2576,7 +2576,7 @@ def test_catalog_recommends_only_the_matching_graphics_build(
             tool_vendor = {
                 "nvidia-smi": "nvidia",
                 "amd-smi": "amd",
-                "powershell.exe": "amd",
+                "powershell.exe": "intel" if "VEN_8086" in arguments[-1] else "amd",
                 "xpu-smi": "intel",
             }[arguments[0]]
             selected = [card for card in cards if card["vendor"] == tool_vendor]
@@ -2677,7 +2677,7 @@ def test_catalog_recommends_only_the_matching_graphics_build(
     assert result["graphicsVendor"] == vendor
     assert result["gpus"] == [card_id(cards[0])]
     assert result["detectedCards"][0]["memoryMiB"] == (
-        None if native and system == "win32" and vendor == "amd" else 8192
+        None if native and system == "win32" and vendor in {"amd", "intel"} else 8192
     )
     assert [choice["variant"] for choice in result["choices"]] == [
         "fixture-" + vendor,
@@ -2749,7 +2749,7 @@ def test_catalog_recommends_only_the_matching_graphics_build(
                 "reason": reason,
                 "tool": (
                     "powershell.exe"
-                    if vendor == "amd" and system == "win32"
+                    if vendor in {"amd", "intel"} and system == "win32"
                     else "xpu-smi"
                     if vendor == "intel"
                     else f"{vendor}-smi"

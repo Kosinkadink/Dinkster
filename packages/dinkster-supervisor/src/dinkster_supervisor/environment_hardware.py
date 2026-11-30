@@ -145,7 +145,8 @@ def card_inventory() -> list[GraphicsCard] | None:
 
 def vendor_cards(vendor: str, tool: str) -> list[GraphicsCard]:
     cards: list[GraphicsCard] = []
-    if vendor == "amd" and sys.platform == "win32":
+    if vendor in {"amd", "intel"} and sys.platform == "win32":
+        vendor_id = {"amd": "1002", "intel": "8086"}[vendor]
         parsed: Any = json.loads(
             hardware_command(
                 [
@@ -154,6 +155,7 @@ def vendor_cards(vendor: str, tool: str) -> list[GraphicsCard]:
                     "-NonInteractive",
                     "-Command",
                     "Get-CimInstance Win32_VideoController | "
+                    f"Where-Object {{ $_.PNPDeviceID -match 'VEN_{vendor_id}(?:&|\\\\|$)' }} | "
                     "Select-Object PNPDeviceID,Name,DriverVersion | ConvertTo-Json -Compress",
                 ]
             )
@@ -163,7 +165,9 @@ def vendor_cards(vendor: str, tool: str) -> list[GraphicsCard]:
         for value in windows_rows:
             if isinstance(value, dict):
                 device = cast("dict[str, object]", value)
-                if re.search(r"VEN_1002(?:&|\\|$)", str(device.get("PNPDeviceID", "")).upper()):
+                if re.search(
+                    rf"VEN_{vendor_id}(?:&|\\|$)", str(device.get("PNPDeviceID", "")).upper()
+                ):
                     devices.append(device)
         for index, row in enumerate(sorted(devices, key=lambda row: str(row["PNPDeviceID"]))):
             name, driver = row.get("Name"), row.get("DriverVersion")
@@ -298,7 +302,7 @@ def detect_graphics_cards() -> list[GraphicsCard] | None:
     for vendor, filename in [
         ("nvidia", "nvidia-smi"),
         ("amd", "powershell.exe" if sys.platform == "win32" else "amd-smi"),
-        ("intel", "xpu-smi"),
+        ("intel", "powershell.exe" if sys.platform == "win32" else "xpu-smi"),
     ]:
         found = [card for card in inventory or [] if card.get("vendor") == vendor]
         # WSL may expose NVIDIA through its tool but not through PCI sysfs.
@@ -522,6 +526,7 @@ def build_label(variant: str) -> str:
     return {
         "win-nvidia": "NVIDIA graphics",
         "win-nvidia-cu126": "NVIDIA graphics, older drivers",
+        "win-intel": "Intel graphics",
         "linux-nvidia": "NVIDIA graphics",
         "linux-amd": "AMD graphics",
         "mac-arm64": "Mac with Apple Silicon",
