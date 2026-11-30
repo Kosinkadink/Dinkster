@@ -709,7 +709,6 @@ def test_tls_round_trip_executes(tmp_path: Path) -> None:
                 result = await engine.run(image_graph(), ["s", "b"])
                 assert result.outputs["s"], "TLS round trip must produce outputs"
                 assert await worker.approve_machine() is None
-                assert worker.machine_identity is None
             finally:
                 await worker.close()
             assert worker.machine_id is None

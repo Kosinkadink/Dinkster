@@ -213,22 +213,11 @@ class RemoteWorker:
         self._started = False
         self._machine_id: str | None = None
         self._machine_issuer = machine_issuer
-        self._machine_identity: MachineIdentity | None = None
-        self._handshake_proof: asyncio.Task[MachineIdentity | None] | None = None
 
     @property
     def machine_id(self) -> str | None:
         """The live TLS peer's certificate fingerprint; plaintext has no proof."""
         return self._machine_id if self.alive else None
-
-    @property
-    def machine_identity(self) -> MachineIdentity | None:
-        """The account proof this connection last verified with the issuer.
-
-        Only an approval from :meth:`approve_machine` says it is still active.
-        """
-        identity = self._machine_identity
-        return identity if identity is not None and identity.machine_id == self.machine_id else None
 
     async def _prove(self) -> MachineIdentity | None:
         """Verify a fresh proof over a new nonce; every reply is checked again."""
@@ -260,16 +249,7 @@ class RemoteWorker:
         machine_class = claims.get("class")
         if type(issuer) is not str or type(subject) is not str or type(machine_class) is not str:
             return None
-        identity = MachineIdentity(machine_id, issuer, subject, machine_class, assertion)
-        self._machine_identity = identity
-        return identity
-
-    async def _handshake(self) -> MachineIdentity | None:
-        try:
-            async with asyncio.timeout(self._connect_timeout):
-                return await self._prove()
-        except Exception:  # noqa: BLE001 - an unproven machine is simply not trusted
-            return None
+        return MachineIdentity(machine_id, issuer, subject, machine_class, assertion)
 
     async def approve_machine(self) -> MachineIdentity | None:
         """A fresh account proof from this machine that the issuer answers active now.
@@ -683,10 +663,6 @@ class RemoteWorker:
                 # daemon applies to us - neither side waits on TCP).
                 ttl = float(lease_ttl)
                 self._session.start_keepalive(min(max(ttl / 3.0, 1.0), 15.0), ttl)
-            if self._machine_issuer is not None and self._session.machine_proof:
-                # Off the connect path: a missing or invalid proof never delays
-                # or fails the connection; the peer is simply unproven.
-                self._handshake_proof = asyncio.create_task(self._handshake())
         except BaseException:
             writer.close()
             await self.rollback_start()
@@ -1157,8 +1133,6 @@ class RemoteWorker:
         """Disconnect. The service keeps running and keeps its pack state;
         this ends only our conversation (deliberately no ``shutdown`` frame
         - a client must not be able to stop a shared daemon)."""
-        if self._handshake_proof is not None:
-            self._handshake_proof.cancel()
         await self._session.close()
 
     async def rollback_start(self) -> None:
