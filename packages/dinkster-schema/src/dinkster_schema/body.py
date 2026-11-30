@@ -2455,6 +2455,7 @@ def _check_mirror_bindings(
             elif isinstance(row, Choice):
                 visit(choice_scope_rows(row), f"{path}.", groups)
             else:
+                paths[path] = groups
                 visit(row.rows, f"{path}.", groups)
                 for variant in row.variants or ():
                     visit(variant.rows, f"{path}.", groups)

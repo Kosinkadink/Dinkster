@@ -1190,7 +1190,20 @@ def test_the_wire_refuses_the_layout_flags_sections_and_rows_replaced(
 def test_mirror_only_derived_values_cannot_drive_execution_or_invalidate_caches() -> None:
     from dataclasses import replace
 
-    from dinkster_schema import Formula, Input, MirrorBinding, NodeSchema, Output, Rule, TypeExpr
+    from dinkster_schema import (
+        Formula,
+        Group,
+        Input,
+        MirrorBinding,
+        Named,
+        NodeSchema,
+        Output,
+        Rule,
+        TypeChoice,
+        TypeExpr,
+        Variant,
+    )
+    from dinkster_schema.elaborate import elaborate
     from dinkster_schema.wire import schema_from_wire, schema_signature, schema_to_wire
 
     integer = TypeExpr.concrete("INT")
@@ -1222,3 +1235,28 @@ def test_mirror_only_derived_values_cannot_drive_execution_or_invalidate_caches(
         replace(preview, mirror_bindings={"source": MirrorBinding("source")})
     with pytest.raises(ValueError, match="no declared input"):
         replace(preview, mirror_bindings={"payload": MirrorBinding("missing")})
+
+    pin = TypeChoice("source", variants=(Variant("number", integer),))
+    for body, path, values, members, choices, output_id in (
+        ((pin, output), "source", {"source": 7}, {}, {"source": "number"}, "result"),
+        (
+            (Group("items", member=(pin, output), keys=Named(("a", "b"))),),
+            "items.source",
+            {"items.b.source": 7},
+            {"items": ("b",)},
+            {"items.b.source": "number"},
+            "items.b.result",
+        ),
+    ):
+        declared = NodeSchema(
+            "test.pin",
+            body=body,
+            derived=preview.derived,
+            mirror_bindings={"payload": MirrorBinding(path)},
+        )
+        decoded_pin = schema_from_wire(schema_to_wire(declared))
+        effective = elaborate(decoded_pin, values, members, choices)
+        assert next(item for item in effective.outputs if item.id == output_id).mirror == Formula(
+            "computed"
+        )
+        assert effective.inputs[0].id == next(iter(values))
