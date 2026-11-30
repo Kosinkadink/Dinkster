@@ -64,7 +64,17 @@ def test_download_through_kind_symlink_uses_destination_disk(
         mounts = MountService(table, tmp_path / "mounts.toml", shared_models=True)
         downloads = ModelDownloads(mounts, ProvenanceStore(tmp_path / "provenance.json"))
         payload = b"model written to the second filesystem"
-        size = shutil.disk_usage(destination).free + 1 if oversized else len(payload)
+        size = shutil.disk_usage(destination).total + 1 if oversized else len(payload)
+        disk_usage = shutil.disk_usage
+        observed_free: list[int] = []
+
+        def observe_space(path: Path) -> object:
+            usage = disk_usage(path)
+            if path.stat().st_dev == destination.stat().st_dev:
+                observed_free.append(usage.free)
+            return usage
+
+        monkeypatch.setattr(shutil, "disk_usage", observe_space)
         name = "linked.safetensors"
         transferred: list[str] = []
 
@@ -104,7 +114,8 @@ def test_download_through_kind_symlink_uses_destination_disk(
                 )
                 assert response.status == 200
                 plan = await response.json()
-                assert plan["destinationSpace"]["freeBytes"] == shutil.disk_usage(destination).free
+                assert observed_free
+                assert plan["destinationSpace"]["freeBytes"] == observed_free[-1]
                 response = await client.post(
                     "/api/models/downloads/start",
                     json={
@@ -126,7 +137,7 @@ def test_download_through_kind_symlink_uses_destination_disk(
                     assert job["error"] == (
                         f"Not enough room in {models / 'diffusion_models'}: "
                         f"download needs {size:,} bytes, "
-                        f"{shutil.disk_usage(destination).free:,} bytes free."
+                        f"{observed_free[-1]:,} bytes free."
                     )
                     assert transferred == []
                     assert not list(destination.glob(".dinkster-save-*"))
