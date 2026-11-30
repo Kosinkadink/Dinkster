@@ -21,6 +21,32 @@ from dinkster_schema import (
 )
 
 
+def test_hiding_the_preview_section_preserves_outputs_and_cached_computation() -> None:
+    from dinkster_schema import elaborate, schema_signature
+
+    integer = TypeExpr.concrete("INT")
+    plain = NodeSchema(
+        "test.display",
+        body=(Input("value", integer), Output("result", integer, mirror=Formula("value + 7"))),
+        emits_previews=True,
+    )
+    hidden = schema_from_wire(schema_to_wire(replace(plain, preview_section=False)))
+    assert hidden.outputs == plain.outputs
+    assert hidden.emits_previews is True
+    assert hidden.preview_section is False
+    assert schema_from_wire(schema_to_wire(plain)).preview_section is True
+    assert schema_signature(hidden) == schema_signature(plain)
+    effective = elaborate(hidden, {"value": 13})
+    assert schema_from_wire(schema_to_wire(effective)).preview_section is False
+    assert effective.outputs == elaborate(plain, {"value": 13}).outputs
+    assert schema_signature(effective) == schema_signature(elaborate(plain, {"value": 13}))
+    for invalid in (None, "false", 0, 1):
+        with pytest.raises(ValueError, match="preview_section must be a bool"):
+            replace(plain, preview_section=cast("bool", invalid))
+        with pytest.raises(ValueError, match="previewSection must be a bool"):
+            schema_from_wire({**schema_to_wire(plain), "previewSection": invalid})
+
+
 def test_list_count_advice_does_not_invalidate_cached_computation() -> None:
     from dinkster_schema import elaborate, schema_signature
 

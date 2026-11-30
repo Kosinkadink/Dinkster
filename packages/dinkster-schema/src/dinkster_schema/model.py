@@ -2435,6 +2435,9 @@ class NodeSchema:
     these nodes. Region bodies also select them each iteration, and may omit
     exported outputs when they contain a declared sink. Not part of the
     schema signature."""
+    preview_section: bool = True
+    """Show a separate canvas Preview section. Presentation only: disabling
+    it leaves output values, mirrors and live-preview capability unchanged."""
     emits_previews: bool = False
     """This node's execution emits live previews (report_preview during
     sampling or other long-running work). One declaration, two consumers:
@@ -2645,6 +2648,8 @@ class NodeSchema:
             raise ValueError("input_values must be a bool")
         if type(self.input_types) is not bool:
             raise ValueError("input_types must be a bool")
+        if type(self.preview_section) is not bool:
+            raise ValueError("preview_section must be a bool")
         if self.editor_role is not None and (
             not isinstance(cast("object", self.editor_role), str) or not self.editor_role
         ):

@@ -1071,6 +1071,8 @@ def schema_to_wire(
         }
     if schema.emits_previews:
         wire["emitsPreviews"] = True
+    if not schema.preview_section:
+        wire["previewSection"] = False
     if schema.may_expand_graph:
         wire["mayExpandGraph"] = True
     if schema.admission_validation:
@@ -1174,6 +1176,7 @@ def schema_signature(schema: NodeSchema) -> str:
     wire.pop("replacements", None)
     wire.pop("outputNode", None)
     wire.pop("emitsPreviews", None)
+    wire.pop("previewSection", None)
     wire.pop("mayExpandGraph", None)
     wire.pop("mirror", None)
     wire.pop("mirrorBindings", None)
@@ -1837,6 +1840,7 @@ def schema_from_wire(wire: dict[str, Any]) -> NodeSchema:
         replacements=replacements,
         output_node=_expect_bool(wire.get("outputNode", False), "outputNode"),
         emits_previews=_expect_bool(wire.get("emitsPreviews", False), "emitsPreviews"),
+        preview_section=_expect_bool(wire.get("previewSection", True), "previewSection"),
         may_expand_graph=_expect_bool(wire.get("mayExpandGraph", False), "mayExpandGraph"),
         admission_validation=_expect_bool(
             wire.get("admissionValidation", False), "admissionValidation"
