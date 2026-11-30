@@ -27,6 +27,7 @@ from dinkster_library import LibraryClient, LibraryError
 
 from .services import Services, resolve_services
 from .setup import default_project
+from .sign_in_page import sign_in_page
 from .storelock import hold_lock
 
 _SCOPE = "openid profile email projects:gateway offline_access"
@@ -271,6 +272,7 @@ class AccountSession:
         timeout: float = 180,
         client_id: str | None = None,
         sign_in: AccountSignIn | None = None,
+        return_url: str | None = None,
     ) -> None:
         attempt = sign_in or AccountSignIn()
         attempt.check()
@@ -283,6 +285,16 @@ class AccountSession:
         )
         received: dict[str, str] = {}
         issuer = self.services.identity_base
+        allowed_page = sign_in_page("Signed in", "You can close this tab.", return_url)
+        denied_page = sign_in_page(
+            "Sign-in was not allowed",
+            "Nothing was allowed. To sign in, start again from Dinkster.",
+            return_url,
+        )
+        failed_page = sign_in_page(
+            "Sign-in failed",
+            "This page does not belong to a sign-in that is waiting. Start again from Dinkster.",
+        )
 
         class Callback(BaseHTTPRequestHandler):
             def setup(self) -> None:
@@ -309,15 +321,19 @@ class AccountSession:
                         )
                     )
                 )
-                self.send_response(200 if valid else 400)
-                self.send_header("Content-Type", "text/plain; charset=utf-8")
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                self.wfile.write(b"Return to Dinkster." if valid else b"Invalid sign-in callback.")
+                body, headers = (denied_page if denied else allowed_page) if valid else failed_page
                 if valid:
                     received["error" if denied else "code"] = query["error" if denied else "code"][
                         0
                     ]
+                self.send_response(200 if valid else 400)
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                self.end_headers()
+                try:
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
 
         with HTTPServer(("127.0.0.1", 0), Callback) as server:
             server.timeout = min(1.0, timeout)

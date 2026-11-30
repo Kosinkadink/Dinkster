@@ -3800,7 +3800,14 @@ def test_provider_oauth_pkce_device_and_cancellation_are_owner_bound(
             assert remote.status == 421
             invalid = await client.post(path + "?scope=local", json={"method": []})
             assert invalid.status == 400
-            started = await client.post(path + "?scope=local", json={"method": "pkce"})
+            started = await client.post(
+                path + "?scope=local",
+                json={"method": "pkce"},
+                headers={
+                    "Origin": str(client.make_url("/")).rstrip("/"),
+                    "Sec-Fetch-Site": "same-origin",
+                },
+            )
             assert started.status == 201
             flow = await started.json()
             query = parse_qs(urlsplit(flow["authorizationUrl"]).query)
@@ -3814,11 +3821,20 @@ def test_provider_oauth_pkce_device_and_cancellation_are_owner_bound(
                     query["redirect_uri"][0], params={"state": "wrong", "code": "synthetic-code"}
                 )
                 assert wrong.status == 400
+                failed_page = await wrong.text()
+                assert wrong.content_type == "text/html"
+                assert "The provider did not authorize this sign-in." in failed_page
+                assert "synthetic-code" not in failed_page
                 callback = await browser.get(
                     query["redirect_uri"][0],
                     params={"state": query["state"][0], "code": "synthetic-code"},
                 )
                 assert callback.status == 200
+                page = await callback.text()
+                assert callback.content_type == "text/html"
+                assert "You can return to Dinkster to continue your download." in page
+                assert f'href="{client.make_url("/")}"' in page
+                assert "synthetic-code" not in page
                 replay = await browser.get(
                     query["redirect_uri"][0],
                     params={"state": query["state"][0], "code": "synthetic-code"},

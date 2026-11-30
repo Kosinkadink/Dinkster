@@ -207,9 +207,19 @@ def browser(identity: dict):
                 with pytest.raises(HTTPError) as failure:
                     urlopen(target + "?" + urlencode(params), timeout=5)
                 identity["callback_statuses"].append(failure.value.code)
+                page = failure.value.read().decode()
+                assert failure.value.headers.get_content_type() == "text/html"
+                assert "This page does not belong to a sign-in that is waiting." in page
+                assert "<a " not in page
+                assert "one-use-code" not in page
             params = {"state": fields["state"][0], "iss": identity["base"], "code": "one-use-code"}
             with urlopen(target + "?" + urlencode(params), timeout=5) as response:
                 identity["callback_statuses"].append(response.status)
+                page = response.read().decode()
+                assert response.headers.get_content_type() == "text/html"
+                assert "You can close this tab." in page
+                assert "<a " not in page
+                assert "one-use-code" not in page
 
         thread = threading.Thread(target=callback, daemon=True)
         thread.start()
@@ -844,6 +854,11 @@ def test_consent_denial_never_exchanges_or_persists_tokens(identity: dict, tmp_p
         def callback() -> None:
             with urlopen(target + "?" + urlencode(params), timeout=5) as response:
                 statuses.append(response.status)
+                page = response.read().decode()
+                assert "Sign-in was not allowed" in page
+                assert "Nothing was allowed. To sign in, start again from Dinkster." in page
+                assert "access_denied" not in page
+                assert "<a " not in page
 
         thread = threading.Thread(target=callback, daemon=True)
         thread.start()

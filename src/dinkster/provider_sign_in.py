@@ -23,6 +23,7 @@ from .provider_credentials import (
     ProviderCredentialsError,
     oauth_credential,
 )
+from .sign_in_page import browser_return_url, sign_in_page
 
 _SCOPE = "openid profile gated-repos"
 _HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
@@ -162,6 +163,19 @@ def add_provider_sign_in_routes(
             if method == "pkce":
                 flow.state = secrets.token_urlsafe(32)
                 flow.verifier = secrets.token_urlsafe(48)
+                return_url = browser_return_url(
+                    request.headers.get("Origin"), f"{request.scheme}://{request.host}"
+                )
+                allowed_page, page_headers = sign_in_page(
+                    "Sign-in complete",
+                    "You can return to Dinkster to continue your download.",
+                    return_url,
+                )
+                failed_page, _ = sign_in_page(
+                    "Sign-in failed",
+                    "The provider did not authorize this sign-in. Return to Dinkster to try again.",
+                    return_url,
+                )
 
                 async def callback(callback_request: web.Request) -> web.Response:
                     query = callback_request.query
@@ -177,15 +191,15 @@ def add_provider_sign_in_routes(
                         or not 1 <= len(query.get("code", "")) <= 8192
                     ):
                         return web.Response(
-                            text="Sign-in unavailable. Return to Dinkster and try again.",
+                            body=failed_page,
                             status=400,
-                            headers=_HEADERS,
+                            headers=page_headers,
                         )
                     flow.code = query["code"]
                     flow.state = ""
                     return web.Response(
-                        text="Authorization received. Return to Dinkster to finish signing in.",
-                        headers=_HEADERS,
+                        body=allowed_page,
+                        headers=page_headers,
                     )
 
                 callback_app = web.Application(client_max_size=16384)

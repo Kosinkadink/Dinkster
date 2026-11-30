@@ -721,6 +721,7 @@ angle = [
 ]
 dev = [
     { name = "boto3" },
+    { name = "dinkster-frontend" },
     { name = "dinkster-inference" },
     { name = "dinkster-opentimelineio" },
     { name = "dinkster-supervisor" },
@@ -780,6 +781,7 @@ angle = [
 ]
 dev = [
     { name = "boto3", specifier = ">=1.40,<2" },
+    { name = "dinkster-frontend", specifier = "==0.1.1.dev916" },
     { name = "dinkster-inference" },
     { name = "dinkster-opentimelineio", specifier = "==0.19.0" },
     { name = "dinkster-supervisor", editable = "packages/dinkster-supervisor" },
@@ -907,6 +909,14 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [{ name = "dinkster-api", editable = "packages/dinkster-api" }]
+
+[[package]]
+name = "dinkster-frontend"
+version = "0.1.1.dev916"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/fe/3b/fd3d8bd410e777d22c63ef198bbd9c282bcea6661f09f7e0e8446351cc6e/dinkster_frontend-0.1.1.dev916-py3-none-any.whl", hash = "sha256:b70bac4f9c9349d1aee95b14d3640515348496e4cebdd075aa37327fdbba06bb", size = 8193553, upload-time = "2026-11-26T18:09:44.924Z" },
+]
 
 [[package]]
 name = "dinkster-graph"
