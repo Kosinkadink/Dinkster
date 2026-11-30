@@ -451,6 +451,16 @@ def _start_engine(
     }
     environment = dict(os.environ)
     environment["CUDA_VISIBLE_DEVICES"] = ",".join(gpus)
+    base_manifest = target / "base-manifest.json"
+    if (
+        sys.platform == "linux"
+        and base_manifest.is_file()
+        and read_document(base_manifest).get("amd") is not None
+    ):
+        environment["ROCR_VISIBLE_DEVICES"] = ",".join(gpus)
+        environment["HIP_VISIBLE_DEVICES"] = ",".join(str(index) for index in range(len(gpus)))
+        environment["CUDA_VISIBLE_DEVICES"] = environment["HIP_VISIBLE_DEVICES"]
+        environment.pop("GPU_DEVICE_ORDINAL", None)
     environment["DINKSTER_LIBRARY_COMMAND"] = json.dumps(helper)
     environment["DINKSTER_ENGINE_IDENTITY"] = json.dumps(
         {

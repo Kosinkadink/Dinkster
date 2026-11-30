@@ -10,9 +10,11 @@ from typing import cast
 from .environment_state import (
     EnvironmentError,
     atomic_write,
+    dinkster_home,
     durable_unlink,
     read_document,
     write_document,
+    writer_lock,
 )
 
 
@@ -131,11 +133,18 @@ def register_installation(store: Path, pointer: Path, roots: list[Path]) -> None
         raise EnvironmentError("environment already belongs to another installation")
     if not members.issubset(projects):
         raise EnvironmentError("installation environments must be registered in the same store")
+    previous_name = (
+        next((name for root in roots if (name := installation_name(root))), None)
+        if str(pointer) not in entries
+        else None
+    )
     entries[str(pointer)] = sorted(members)
     write_document(
         store / "installations.json",
         {"format": "dinkster.installations/1", "installations": entries},
     )
+    if previous_name is not None:
+        installation_name(roots[0], name=previous_name)
 
 
 def installation_roots(store: Path) -> set[Path]:
@@ -149,6 +158,59 @@ def installation_roots(store: Path) -> set[Path]:
         if (selected := Path(pointer).resolve()) in {Path(root).resolve() for root in roots}
     }
     return (projects - retained) | (projects & current)
+
+
+def installation_id(root: Path) -> str:
+    """The stable pointer identifies every retained root of one installation."""
+    from .home_context import installation_context
+
+    if (context := installation_context(root)) is not None:
+        return str(context.windows_path(cast("str", context.call(root, "installation-id"))))
+    key = str(root.resolve())
+    store_path = root / "store"
+    if store_path.is_file():
+        store = Path(store_path.read_text(encoding="utf-8").strip())
+        for pointer, members in store_installations(store).items():
+            if str(Path(os.path.abspath(root))) == pointer or key in members:
+                key = pointer
+                break
+    return key
+
+
+def installation_name(root: Path, *, name: str | None = None) -> str | None:
+    """Home owns names by stable pointer, independently of retained software roots."""
+    from .home_context import installation_context
+
+    if (context := installation_context(root)) is not None:
+        return cast("str | None", context.call(root, "name", name))
+    key = installation_id(root)
+    path = dinkster_home() / "installation-names.json"
+
+    def names() -> dict[str, object]:
+        return read_document(path) if path.exists() else {}
+
+    if name is not None:
+        name = display_name(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with writer_lock(path.parent):
+            entries = names()
+            if name:
+                entries[key] = name
+            else:
+                entries.pop(key, None)
+            write_document(path, entries)
+        return name or None
+    value = names().get(key)
+    if value is not None and not isinstance(value, str):
+        raise EnvironmentError("installation name must be text")
+    return (display_name(value) or None) if isinstance(value, str) else None
+
+
+def display_name(value: str) -> str:
+    """An empty name restores the folder fallback; control characters are not names."""
+    if any(ord(character) < 32 or ord(character) == 127 for character in value):
+        raise EnvironmentError("installation name must not contain control characters")
+    return value.strip()
 
 
 def register_project(root: Path, store: Path, *, installation: Path | None = None) -> None:

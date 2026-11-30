@@ -1320,6 +1320,7 @@ def test_retained_release_is_not_an_installation_after_update_or_existing_rollba
 ) -> None:
     from test_environment_cli import _run
 
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "home"))
     store = tmp_path / "store"
     store.mkdir()
     old, new, independent = (tmp_path / name for name in ("older", "newer", "independent"))
@@ -1345,6 +1346,8 @@ def test_retained_release_is_not_an_installation_after_update_or_existing_rollba
         "installation",
         "--current",
         str(pointer),
+        "--name",
+        "Feature branch",
         "--retain",
         str(old),
         "--retain",
@@ -1354,14 +1357,33 @@ def test_retained_release_is_not_an_installation_after_update_or_existing_rollba
     assert code == 0, registered
 
     async def scenario() -> None:
-        async with TestClient(TestServer(create_home_app(Home(), frontend=None))) as client:
+        engine = TestServer(make_engine("main"))
+        await engine.start_server()
 
-            async def listed() -> set[str]:
+        async def start(target: OpenTarget, found: Callable[[str], None]) -> str:
+            return str(engine.make_url("")).rstrip("/")
+
+        home = Home(start=start, stop=lambda _: None)
+        async with (
+            engine,
+            TestClient(TestServer(create_home_app(home, frontend=None))) as client,
+        ):
+
+            async def listed() -> dict[str, str | None]:
                 response = await client.get("/supervisor/installations")
                 assert response.status == 200, await response.text()
-                return {row["root"] for row in (await response.json())["installations"]}
+                rows = (await response.json())["installations"]
+                assert next(row for row in rows if row["root"] != str(independent))[
+                    "installationId"
+                ] == str(pointer)
+                return {row["root"]: row.get("name") for row in rows}
 
-            assert await listed() == {str(active), str(independent)}
+            assert await listed() == {str(active): "Feature branch", str(independent): None}
+            assert (
+                await client.post("/supervisor/engine", json={"root": str(active)})
+            ).status == 200
+            await wait_for(client, lambda status: status["state"] == "ready")
+            assert (await client.post("/supervisor/engine/stop")).status == 200
             denied = await client.post(
                 "/supervisor/engine", json={"root": str(new if rolled_back else old)}
             )
@@ -1369,7 +1391,30 @@ def test_retained_release_is_not_an_installation_after_update_or_existing_rollba
             replacement = tmp_path / "current.new"
             symlink_or_skip(replacement, new if rolled_back else old, target_is_directory=True)
             replacement.replace(pointer)
-            assert await listed() == {str(new if rolled_back else old), str(independent)}
+            changed = new if rolled_back else old
+            code, registered = await asyncio.to_thread(
+                _run,
+                changed,
+                "installation",
+                "--current",
+                str(pointer),
+                "--retain",
+                str(active),
+                "--yes",
+            )
+            assert code == 0, registered
+            assert await listed() == {str(changed): "Feature branch", str(independent): None}
+            status = await (await client.get("/supervisor/status")).json()
+            assert status["open"] == {
+                "root": str(active),
+                "engine": "main",
+                "installationId": str(pointer),
+                "name": "Feature branch",
+            }
+            replacement = tmp_path / "current.previous"
+            symlink_or_skip(replacement, active, target_is_directory=True)
+            replacement.replace(pointer)
+            assert await listed() == {str(active): "Feature branch", str(independent): None}
             assert json.loads((store / "projects.json").read_text()) == projects
             assert (old / "environment.json").is_file() and (new / "environment.json").is_file()
 

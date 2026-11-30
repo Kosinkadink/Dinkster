@@ -274,6 +274,14 @@ def _dispatch(root: Path, operation: str, arguments: list[object]) -> object:
             "selected": found.selected,
             "source": None if found.source is None else found.source.wire(),
         }
+    if operation == "installation-id":
+        from .environment_stores import installation_id
+
+        return installation_id(root)
+    if operation == "name":
+        from .environment_stores import installation_name
+
+        return installation_name(root, name=cast("str | None", arguments[0]))
     raise EnvironmentError("unknown WSL installation operation")
 
 

@@ -69,6 +69,43 @@ def card_inventory() -> list[GraphicsCard] | None:
                             "memoryMiB": None,
                         }
                     )
+                    if vendor == "amd":
+                        card = cards[-1]
+                        try:
+                            if (device / "driver").resolve(strict=True).name != "amdgpu":
+                                continue
+                            module_version = device / "driver/module/version"
+                            release = (
+                                module_version.read_text().strip()
+                                if module_version.is_file()
+                                else platform.release()
+                            )
+                            kernel = re.match(r"(\d+(?:\.\d+)+)(?:[-+]|$)", release)
+                            if kernel is None:
+                                continue
+                            identifier = (device / "unique_id").read_text().strip().lower()
+                            if (
+                                re.fullmatch(r"[0-9a-f]{16}", identifier) is None
+                                or int(identifier, 16) == 0
+                            ):
+                                continue
+                            # Inbox amdgpu follows the kernel, as reported by AMD SMI.
+                            card.update(
+                                id=f"GPU-{identifier}", name="AMD graphics", driver=kernel[1]
+                            )
+                        except OSError:
+                            continue
+                        try:
+                            card["name"] = (device / "product_name").read_text().strip() or card[
+                                "name"
+                            ]
+                        except OSError:
+                            pass
+                        try:
+                            memory = int((device / "mem_info_vram_total").read_text())
+                            card["memoryMiB"] = memory // (1024 * 1024) if memory > 0 else None
+                        except (OSError, ValueError):
+                            pass
             return cards
         output = hardware_command(
             [
@@ -225,6 +262,11 @@ def vendor_cards(vendor: str, tool: str) -> list[GraphicsCard]:
                 continue
             if not isinstance(name, str) or not isinstance(driver, str):
                 continue
+            if vendor == "amd" and sys.platform == "linux":
+                # AMD SMI reports the kernel build string for inbox amdgpu drivers.
+                kernel = re.match(r"Linuxversion(\d+(?:\.\d+)+)(?=[-+(])", driver)
+                if kernel is not None:
+                    driver = kernel[1]
             cards.append(
                 {
                     "id": index,
@@ -294,6 +336,8 @@ def detect_graphics_cards() -> list[GraphicsCard] | None:
                 None,
             )
             if match is not None:
+                if vendor == "amd" and sys.platform == "linux" and card["id"].startswith("GPU-"):
+                    match["id"] = card["id"]
                 remaining.remove(match)
             else:
                 unmatched.append(card)
@@ -306,7 +350,10 @@ def detect_graphics_cards() -> list[GraphicsCard] | None:
         ):
             unmatched = []
         cards.extend(
-            {**card, "detectionError": error, "detectionTool": filename} for card in unmatched
+            card
+            if vendor == "amd" and sys.platform == "linux" and card["driver"] is not None
+            else {**card, "detectionError": error, "detectionTool": filename}
+            for card in unmatched
         )
     return cards if cards or inventory is not None else None
 
@@ -476,6 +523,7 @@ def build_label(variant: str) -> str:
         "win-nvidia": "NVIDIA graphics",
         "win-nvidia-cu126": "NVIDIA graphics, older drivers",
         "linux-nvidia": "NVIDIA graphics",
+        "linux-amd": "AMD graphics",
         "mac-arm64": "Mac with Apple Silicon",
         "win-cpu": "CPU only",
         "linux-cpu": "CPU only",
