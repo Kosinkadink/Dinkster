@@ -2070,7 +2070,7 @@ def test_start_status_idempotence_and_stop(
         monkeypatch.setenv("HIP_VISIBLE_DEVICES", "9")
         monkeypatch.setenv("GPU_DEVICE_ORDINAL", "8")
         try:
-            start_engine(tmp_path, 1, "main", port, ("GPU-aB12", "GPU-cD34"))
+            start_engine(tmp_path, 1, "amd", port, ("GPU-aB12", "GPU-cD34"))
             with urlopen(f"http://127.0.0.1:{port}/api/rocm") as response:  # noqa: S310
                 assert json.loads(response.read()) == {
                     "ROCR_VISIBLE_DEVICES": "GPU-aB12,GPU-cD34",
@@ -2080,7 +2080,7 @@ def test_start_status_idempotence_and_stop(
             with urlopen(f"http://127.0.0.1:{port}/api/cuda") as response:  # noqa: S310
                 assert json.loads(response.read()) == {"cuda": "0,1"}
         finally:
-            stop_engine(tmp_path, "main")
+            stop_engine(tmp_path, "amd")
 
 
 def test_stop_engine_closes_open_http_stream(tmp_path: Path) -> None:
