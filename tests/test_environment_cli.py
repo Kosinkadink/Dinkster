@@ -2341,6 +2341,129 @@ def test_catalog_uses_common_envelope_and_leaves_prospective_root_absent(
 
 
 @pytest.mark.parametrize("system", ["linux", "win32"])
+@pytest.mark.parametrize("vendors", [("amd", "intel"), ("intel", "nvidia"), ("nvidia", "amd")])
+@pytest.mark.parametrize(
+    ("memory", "preferred"),
+    [
+        ((10240, 16384), 1),
+        ((16384, 10240), 0),
+        ((None, 10240), 1),
+        ((10240, None), 0),
+        ((None, None), 0),
+        ((10240, 10240), 0),
+    ],
+)
+def test_catalog_recommends_largest_usable_vendor_without_reordering_its_builds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    system: str,
+    vendors: tuple[str, str],
+    memory: tuple[int | None, int | None],
+    preferred: int,
+) -> None:
+    import copy
+
+    from dinkster_supervisor import environment, environment_hardware
+
+    mirror, root = tmp_path / "mirror", tmp_path / "prospective"
+    base, _, channel = _mirror(
+        mirror, target=("windows" if system == "win32" else "linux", "x86_64")
+    )
+    for vendor in vendors:
+        for suffix, driver in [("-older", "31.1"), ("", "31.2")]:
+            variant = "fixture-" + vendor + suffix
+            document = copy.deepcopy(base)
+            limits: dict[str, object] = {"minimumDriver": driver}
+            if vendor == "nvidia":
+                limits.update(
+                    minimumComputeCapability="7.5", maximumExclusiveComputeCapability=None
+                )
+            document.update(
+                variant=variant, displayName=vendor + " graphics" + suffix, **{vendor: limits}
+            )
+            payload = {
+                key: value for key, value in document.items() if key not in {"id", "signature"}
+            }
+            payload["archive"] = {"format": "tar+zstd"}
+            identity = hashlib.sha256(_json(payload)).hexdigest()
+            document["id"] = "sha256:" + identity
+            path = mirror / f"base/{variant}/{identity}/manifest.json"
+            path.parent.mkdir(parents=True)
+            path.write_bytes(_json(document))
+            channel["base"][variant] = {
+                "id": document["id"],
+                "locations": [{"type": "mirror", "path": path.relative_to(mirror).as_posix()}],
+            }
+    (mirror / "channels/nightly.json").write_bytes(_channel_json(channel, "nightly"))
+    monkeypatch.setattr(environment_hardware, "sys", SimpleNamespace(platform=system))
+    monkeypatch.setattr(environment_hardware.platform, "machine", lambda: "x86_64")
+    cards = [
+        {
+            "id": str(index),
+            "name": vendor + " card",
+            "vendor": vendor,
+            "driver": "31.2",
+            "computeCapability": "8.6" if vendor == "nvidia" else None,
+            "memoryMiB": memory[index],
+        }
+        for index, vendor in enumerate(vendors)
+    ]
+    # Neither an unusable larger card nor one without a native build can win.
+    cards.extend(
+        [
+            {**cards[1 - preferred], "id": "2", "driver": "31.0", "memoryMiB": 98304},
+            {**cards[0], "id": "3", "vendor": "unknown", "memoryMiB": 131072},
+        ]
+    )
+    monkeypatch.setattr(environment, "detect_graphics_cards", lambda: cards)
+    args = environment.argument_parser().parse_args(
+        [
+            "--root",
+            str(root),
+            "catalog",
+            "--channel",
+            "nightly",
+            "--mirror",
+            str(mirror),
+            "--hardware",
+            "--json",
+        ]
+    )
+
+    def catalog() -> dict:
+        assert environment.run(args) == 0
+        return json.loads(capsys.readouterr().out)["hardware"]
+
+    result = catalog()
+    expected = [
+        "fixture-" + vendors[index] + suffix
+        for index in [preferred, 1 - preferred]
+        for suffix in ["", "-older"]
+    ] + ["fixture-cpu"]
+    assert result["variant"] == expected[0]
+    assert [choice["variant"] for choice in result["choices"]] == expected
+    assert result["gpus"] == [str(preferred)]
+    assert result["refusal"] is None
+    args.gpu = [str(1 - preferred)]
+    alternative = catalog()
+    assert alternative["variant"] == expected[2]
+    assert alternative["gpus"] == [str(1 - preferred)]
+    assert [choice["variant"] for choice in alternative["choices"]] == expected[2:]
+    args.gpu = []
+    cards[2]["driver"] = "31.1"
+    older_card = catalog()
+    assert older_card["variant"] == expected[2]
+    assert [choice["variant"] for choice in older_card["choices"]] == (
+        expected[2:4] + expected[:2] + ["fixture-cpu"]
+    )
+    assert older_card["gpus"] == [str(1 - preferred)]
+    args.gpu = ["2"]
+    assert catalog()["variant"] == expected[3]
+    assert not root.exists()
+
+
+@pytest.mark.parametrize("system", ["linux", "win32"])
 @pytest.mark.parametrize("vendor", ["nvidia", "amd", "intel"])
 @pytest.mark.parametrize("native", [False, True])
 def test_catalog_recommends_only_the_matching_graphics_build(
@@ -2399,6 +2522,7 @@ def test_catalog_recommends_only_the_matching_graphics_build(
         }
     ]
     pci = tmp_path / "pci"
+    sysfs_amd = False
     vendor_ids = {"nvidia": "10de", "amd": "1002", "intel": "8086", "unknown": "9999"}
 
     def card_address(card: dict) -> str:
@@ -2535,6 +2659,13 @@ def test_catalog_recommends_only_the_matching_graphics_build(
                 device.mkdir()
                 (device / "vendor").write_text("0x" + vendor_ids[card["vendor"]])
                 (device / "class").write_text("0x030000")
+                if sysfs_amd and card["vendor"] == "amd":
+                    driver = tmp_path / "amdgpu"
+                    driver.mkdir(exist_ok=True)
+                    (device / "driver").symlink_to(driver, target_is_directory=True)
+                    (device / "unique_id").write_text("6c366b7d79f7989f")
+                    (device / "product_name").write_text("Radeon test board")
+                    (device / "mem_info_vram_total").write_text(str(12 * 1024**3))
         assert environment.run(args) == 0
         return json.loads(capsys.readouterr().out)["hardware"]
 
@@ -2553,6 +2684,32 @@ def test_catalog_recommends_only_the_matching_graphics_build(
         "fixture-cpu",
     ]
     assert result["choices"][1]["gpus"] == []
+    if native and system == "linux" and vendor == "amd":
+        cards[0]["driver"] = "Linuxversion31.2.0-42-generic(buildd@host)(gcc13.3.0)#42"
+        result = catalog()
+        assert result["variant"] == "fixture-amd"
+        assert result["detectedCards"][0]["driver"] == "31.2.0"
+        cards[0]["driver"] = "Linuxversion31.1.9-42-generic(buildd@host)(gcc13.3.0)#42"
+        result = catalog()
+        assert [choice["variant"] for choice in result["choices"]] == ["fixture-cpu"]
+        assert result["unusableCards"][0]["reason"] == "driver-too-old"
+        sysfs_amd = True
+        monkeypatch.setattr(environment_hardware.platform, "release", lambda: "31.2.0-42-generic")
+        for failure in ["detection-tool-missing", "malformed"]:
+            cards[0]["detectionError"] = failure
+            result = catalog()
+            assert result["variant"] == "fixture-amd"
+            assert result["gpus"] == ["GPU-6c366b7d79f7989f"]
+            assert result["detectedCards"][0]["name"] == "Radeon test board"
+            assert result["detectedCards"][0]["driver"] == "31.2.0"
+            assert result["detectedCards"][0]["memoryMiB"] == 12288
+            assert result["unusableCards"] == []
+        monkeypatch.setattr(environment_hardware.platform, "release", lambda: "31.1.9-42-generic")
+        result = catalog()
+        assert [choice["variant"] for choice in result["choices"]] == ["fixture-cpu"]
+        assert result["unusableCards"][0]["reason"] == "driver-too-old"
+        sysfs_amd = False
+        del cards[0]["detectionError"]
     cards[0]["driver"] = "31.1"
     result = catalog()
     assert result["variant"] is None and result["refusal"] is None

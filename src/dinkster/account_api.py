@@ -24,6 +24,7 @@ from .account import (
     AccountSignInDenied,
     AccountSignInExpired,
 )
+from .sign_in_page import browser_return_url
 from .storelock import StoreLockTimeout
 
 _HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
@@ -307,6 +308,11 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
             flow = _SignIn(owner)
             pending = flow
             loop = asyncio.get_running_loop()
+            return_url = browser_return_url(
+                request.headers.get("Origin"),
+                f"{request.scheme}://{request.host}",
+                same_origin=request.headers.get("Sec-Fetch-Site") == "same-origin",
+            )
 
             def ready(url: str) -> None:
                 def publish() -> None:
@@ -318,7 +324,12 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
             async def login() -> None:
                 assert account is not None and browser is not None
                 try:
-                    await asyncio.to_thread(account.login, open_browser=ready, sign_in=flow.attempt)
+                    await asyncio.to_thread(
+                        account.login,
+                        open_browser=ready,
+                        sign_in=flow.attempt,
+                        return_url=return_url,
+                    )
                     identity = await asyncio.to_thread(account.authenticated_identity)
                     if identity is not None and browser.revision == flow.owner:
                         session_id, subject = identity

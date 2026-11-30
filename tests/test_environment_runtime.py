@@ -62,6 +62,10 @@ class Handler(BaseHTTPRequestHandler):
             body = {'pid': os.getpid()}
         elif self.path == '/api/cuda':
             body = {'cuda': os.environ.get('CUDA_VISIBLE_DEVICES')}
+        elif self.path == '/api/rocm':
+            body = {key: os.environ.get(key) for key in (
+                'ROCR_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES', 'GPU_DEVICE_ORDINAL',
+            )}
         elif self.path == '/api/environment':
             body = json.loads(os.environ['DINKSTER_ENGINE_IDENTITY'])
         elif self.path == '/api/engine-state':
@@ -2058,6 +2062,25 @@ def test_start_status_idempotence_and_stop(
     stopped = engine_status(tmp_path)[0]
     assert stopped["state"] == "stopped"
     assert stopped["gpus"] == ["0", "GPU-aB12"]
+    if sys.platform == "linux" and not redirecting_launcher and not health_body_timeout:
+        (tmp_path / "builds/1/base-manifest.json").write_text(
+            json.dumps({"amd": {"minimumDriver": "6.8"}})
+        )
+        monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "GPU-dead")
+        monkeypatch.setenv("HIP_VISIBLE_DEVICES", "9")
+        monkeypatch.setenv("GPU_DEVICE_ORDINAL", "8")
+        try:
+            start_engine(tmp_path, 1, "amd", port, ("GPU-aB12", "GPU-cD34"))
+            with urlopen(f"http://127.0.0.1:{port}/api/rocm") as response:  # noqa: S310
+                assert json.loads(response.read()) == {
+                    "ROCR_VISIBLE_DEVICES": "GPU-aB12,GPU-cD34",
+                    "HIP_VISIBLE_DEVICES": "0,1",
+                    "GPU_DEVICE_ORDINAL": None,
+                }
+            with urlopen(f"http://127.0.0.1:{port}/api/cuda") as response:  # noqa: S310
+                assert json.loads(response.read()) == {"cuda": "0,1"}
+        finally:
+            stop_engine(tmp_path, "amd")
 
 
 def test_stop_engine_closes_open_http_stream(tmp_path: Path) -> None:
