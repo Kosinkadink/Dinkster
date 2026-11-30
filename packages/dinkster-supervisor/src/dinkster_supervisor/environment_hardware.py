@@ -512,6 +512,7 @@ def build_label(variant: str) -> str:
         "win-nvidia": "NVIDIA graphics",
         "win-nvidia-cu126": "NVIDIA graphics, older drivers",
         "linux-nvidia": "NVIDIA graphics",
+        "linux-amd": "AMD graphics",
         "mac-arm64": "Mac with Apple Silicon",
         "win-cpu": "CPU only",
         "linux-cpu": "CPU only",
