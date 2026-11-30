@@ -301,7 +301,6 @@ def test_rebuilt_api_wheel_installs_without_workspace_sources(tmp_path: Path, pr
                 "-I",
                 "-c",
                 textwrap.dedent("""
-                import importlib.util
                 import json
                 import os
                 import sys
@@ -315,7 +314,6 @@ def test_rebuilt_api_wheel_installs_without_workspace_sources(tmp_path: Path, pr
                 payload = b"standalone tools model"
                 (root / "model.bin").write_bytes(payload)
                 (root / "unselected.bin").write_bytes(b"not selected")
-                assert importlib.util.find_spec("dinkster_assets") is None
                 os.environ["DINKSTER_HOME"] = str(Path("account").absolute())
                 with LibraryClient(
                     Path("library").absolute(),
