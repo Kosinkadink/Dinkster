@@ -408,7 +408,7 @@ def native_bases(manifests: dict[str, dict[str, object]]) -> dict[str, dict[str,
 def supported_builds(
     manifests: dict[str, dict[str, object]], cards: list[GraphicsCard]
 ) -> list[str]:
-    """Prefer the newest compatible GPU base, with native CPU alternatives last."""
+    """Rank vendors by usable card memory, preserving their compatible base order."""
     native = native_bases(manifests)
     gpu = [name for name, base in native.items() if supported_cards(base, cards)]
     gpu.sort(
@@ -432,6 +432,17 @@ def supported_builds(
             if card.get("vendor", "nvidia") == graphics_vendor(native[name])
         )
     )
+    vendor_memory: dict[str | None, int] = {}
+    for name in gpu:
+        vendor = graphics_vendor(native[name])
+        vendor_memory[vendor] = max(
+            vendor_memory.get(vendor, -1),
+            *(
+                card["memoryMiB"] if card["memoryMiB"] is not None else -1
+                for card in supported_cards(native[name], cards)
+            ),
+        )
+    gpu.sort(key=lambda name: vendor_memory[graphics_vendor(native[name])], reverse=True)
     return gpu + [name for name, base in native.items() if graphics_vendor(base) is None]
 
 
