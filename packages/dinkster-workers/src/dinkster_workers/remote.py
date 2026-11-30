@@ -37,6 +37,7 @@ network or an authenticated tunnel (see service.py's docstring).
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import math
 import os
@@ -46,7 +47,7 @@ import ssl
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 from dinkster_assets import DeclaredAsset, RemoteSource
 from dinkster_memory import MemoryGovernor, ReportedTelemetry, ReservationService
@@ -59,6 +60,7 @@ from dinkster_protocol import (
     InvocationResult,
     LazyStatusInvocation,
     LazyStatusResult,
+    MachineIdentity,
     NodeError,
     OnInvocationEvent,
     ReplicaId,
@@ -86,6 +88,39 @@ from .session import BoundarySession, RenditionDeclaration, WorkerDied
 from .staging import StageAsset, StagingSource
 from .transport import TransportError
 from .workgroup import ReplicaEndpoint
+
+MACHINE_HELLO_DOMAIN = b"dinkster-machine-hello"
+
+
+def machine_hello_message(engine_instance_id: str, nonce: bytes, certificate_sha256: str) -> bytes:
+    """The bytes a remote machine signs to prove its account key on one connection.
+
+    ``nonce`` is the engine's fresh 32 random bytes and ``certificate_sha256``
+    the lowercase hex SHA-256 of the DER certificate the engine sees over TLS.
+    """
+    return b"\x00".join(
+        (
+            MACHINE_HELLO_DOMAIN,
+            engine_instance_id.encode("utf-8"),
+            nonce,
+            certificate_sha256.encode("ascii"),
+        )
+    )
+
+
+class MachineIssuer(Protocol):
+    """The engine's configured identity issuer, the only judge of machine proofs."""
+
+    async def verify(
+        self, assertion: str, message: bytes, signature: str
+    ) -> Mapping[str, object] | None:
+        """The assertion's claims when this issuer signed it, it is current, and
+        ``signature`` by the machine key it names signs ``message``."""
+        ...
+
+    async def active(self, assertion: str) -> bool:
+        """Whether the issuer answers now that the assertion's enrollment is active."""
+        ...
 
 
 class RemoteWorker:
@@ -120,6 +155,7 @@ class RemoteWorker:
         tls_ca_file: Path | None = None,
         engine_instance_id: str | None = None,
         resume_from: RemoteWorker | None = None,
+        machine_issuer: MachineIssuer | None = None,
     ) -> None:
         if not name:
             raise ValueError("RemoteWorker requires a non-empty name")
@@ -176,11 +212,106 @@ class RemoteWorker:
             self._codec, self._session = self._session_factory()
         self._started = False
         self._machine_id: str | None = None
+        self._machine_issuer = machine_issuer
+        self._machine_identity: MachineIdentity | None = None
+        self._handshake_proof: asyncio.Task[MachineIdentity | None] | None = None
 
     @property
     def machine_id(self) -> str | None:
         """The live TLS peer's certificate fingerprint; plaintext has no proof."""
         return self._machine_id if self.alive else None
+
+    @property
+    def machine_identity(self) -> MachineIdentity | None:
+        """The account proof this connection last verified with the issuer.
+
+        Only an approval from :meth:`approve_machine` says it is still active.
+        """
+        identity = self._machine_identity
+        return identity if identity is not None and identity.machine_id == self.machine_id else None
+
+    async def _prove(self) -> MachineIdentity | None:
+        """Verify a fresh proof over a new nonce; every reply is checked again."""
+        machine_id = self.machine_id
+        if self._machine_issuer is None or machine_id is None or not self._session.machine_proof:
+            return None
+        nonce = secrets.token_bytes(32)
+        reply = await self._session.request_machine_proof(
+            base64.urlsafe_b64encode(nonce).rstrip(b"=").decode("ascii")
+        )
+        assertion = reply.get("assertion")
+        signature = reply.get("signature")
+        if type(assertion) is not str or type(signature) is not str:
+            return None
+        fingerprint = machine_id.removeprefix("tls-sha256:")
+        claims = await self._machine_issuer.verify(
+            assertion,
+            machine_hello_message(self._engine_instance_id, nonce, fingerprint),
+            signature,
+        )
+        if (
+            claims is None
+            or claims.get("certificate_sha256") != fingerprint
+            or self.machine_id != machine_id
+        ):
+            return None
+        issuer = claims.get("iss")
+        subject = claims.get("sub")
+        machine_class = claims.get("class")
+        if type(issuer) is not str or type(subject) is not str or type(machine_class) is not str:
+            return None
+        identity = MachineIdentity(machine_id, issuer, subject, machine_class, assertion)
+        self._machine_identity = identity
+        return identity
+
+    async def _handshake(self) -> MachineIdentity | None:
+        try:
+            async with asyncio.timeout(self._connect_timeout):
+                return await self._prove()
+        except Exception:  # noqa: BLE001 - an unproven machine is simply not trusted
+            return None
+
+    async def approve_machine(self) -> MachineIdentity | None:
+        """A fresh account proof from this machine that the issuer answers active now.
+
+        Never cached: each call signs a new nonce and asks the issuer. Any
+        failure, timeout or inactive answer means no approval.
+        """
+        if self._machine_issuer is None:
+            return None
+        try:
+            async with asyncio.timeout(self._connect_timeout):
+                identity = await self._prove()
+                if identity is not None and not await self._machine_issuer.active(
+                    identity.assertion
+                ):
+                    # Renewal makes the previous assertion inactive; a proof
+                    # raced against it asks once more for the current one.
+                    identity = await self._prove()
+                    if identity is not None and not await self._machine_issuer.active(
+                        identity.assertion
+                    ):
+                        identity = None
+                if identity is None:
+                    return None
+        except Exception:  # noqa: BLE001 - an unproven machine is simply not trusted
+            return None
+        return identity if self.machine_id == identity.machine_id else None
+
+    async def _secret_approval(
+        self,
+        resolver: Callable[[str], str | None] | None,
+        schema: NodeSchema | None = None,
+        inputs: Mapping[str, Value] | None = None,
+    ) -> MachineIdentity | None:
+        """Approve this machine's account proof when a secret could go to it unmarked."""
+        if not isinstance(resolver, AccountSecretResolver) or resolver.machine_trusted(
+            self.machine_id, None
+        ):
+            return None
+        if schema is not None and not _names_secret(schema, inputs or {}):
+            return None
+        return await self.approve_machine()
 
     @property
     def session_identity(self) -> object:
@@ -260,7 +391,9 @@ class RemoteWorker:
         return await self._session.call_pack_route(route, data)
 
     def _trusted_resolver(
-        self, resolver: Callable[[str], str | None] | None
+        self,
+        resolver: Callable[[str], str | None] | None,
+        approved: MachineIdentity | None,
     ) -> Callable[[str], str | None] | None:
         if resolver is None:
             return None
@@ -268,8 +401,9 @@ class RemoteWorker:
 
         def resolve(name: str) -> str | None:
             # Asked at every disclosure, so revoked trust or a replaced peer
-            # refuses the next value even within a run.
-            if trusted is None or not trusted(self.machine_id):
+            # refuses the next value even within a run. The account proof is
+            # only the one this invocation's issuer check approved.
+            if trusted is None or not trusted(self.machine_id, approved):
                 raise PermissionError(f"{self._name} is not trusted to use this secret")
             return resolver(name)
 
@@ -280,27 +414,24 @@ class RemoteWorker:
         schema: NodeSchema,
         inputs: Mapping[str, Value],
         resolver: Callable[[str], str | None] | None,
+        approved: MachineIdentity | None,
     ) -> bool:
         """Whether a named secret input would be sent to a machine its account has not trusted."""
         if resolver is None:
             return False
         trusted = resolver.machine_trusted if isinstance(resolver, AccountSecretResolver) else None
-        if trusted is not None and trusted(self.machine_id):
+        if trusted is not None and trusted(self.machine_id, approved):
             return False
-        for spec in schema.inputs:
-            named = inputs.get(spec.id) if spec.secret else None
-            try:
-                if named is not None and named.resolve() is not None:
-                    return True
-            except Exception:  # noqa: BLE001 - an unreadable name must fail closed
-                return True
-        return False
+        return _names_secret(schema, inputs)
 
     async def call_pack_function(
         self, request: PackFunctionRequest, on_progress: Callable[[float, str], None]
     ) -> PackFunctionAnswer:
+        approved = await self._secret_approval(request.resolve_secret)
         return await self._session.call_pack_function(
-            replace(request, resolve_secret=self._trusted_resolver(request.resolve_secret)),
+            replace(
+                request, resolve_secret=self._trusted_resolver(request.resolve_secret, approved)
+            ),
             on_progress,
         )
 
@@ -552,6 +683,10 @@ class RemoteWorker:
                 # daemon applies to us - neither side waits on TCP).
                 ttl = float(lease_ttl)
                 self._session.start_keepalive(min(max(ttl / 3.0, 1.0), 15.0), ttl)
+            if self._machine_issuer is not None and self._session.machine_proof:
+                # Off the connect path: a missing or invalid proof never delays
+                # or fails the connection; the peer is simply unproven.
+                self._handshake_proof = asyncio.create_task(self._handshake())
         except BaseException:
             writer.close()
             await self.rollback_start()
@@ -952,8 +1087,11 @@ class RemoteWorker:
         invocation: Invocation,
         on_event: OnInvocationEvent | None = None,
     ) -> InvocationResult:
+        approved = await self._secret_approval(
+            invocation.resolve_secret, invocation.effective_schema, invocation.inputs
+        )
         if self._untrusted_secret(
-            invocation.effective_schema, invocation.inputs, invocation.resolve_secret
+            invocation.effective_schema, invocation.inputs, invocation.resolve_secret, approved
         ):
             return InvocationResult(
                 error=NodeError(
@@ -963,7 +1101,7 @@ class RemoteWorker:
                 )
             )
         invocation = replace(
-            invocation, resolve_secret=self._trusted_resolver(invocation.resolve_secret)
+            invocation, resolve_secret=self._trusted_resolver(invocation.resolve_secret, approved)
         )
         try:
             await self._verify_provider_assets(invocation)
@@ -984,8 +1122,14 @@ class RemoteWorker:
         invocation: LazyStatusInvocation,
         on_event: OnInvocationEvent | None = None,
     ) -> LazyStatusResult:
+        approved = await self._secret_approval(
+            invocation.resolve_secret, invocation.effective_schema, invocation.available_inputs
+        )
         if self._untrusted_secret(
-            invocation.effective_schema, invocation.available_inputs, invocation.resolve_secret
+            invocation.effective_schema,
+            invocation.available_inputs,
+            invocation.resolve_secret,
+            approved,
         ):
             return LazyStatusResult(
                 error=NodeError(
@@ -995,7 +1139,10 @@ class RemoteWorker:
                 )
             )
         return await self._session.check_lazy_status(
-            replace(invocation, resolve_secret=self._trusted_resolver(invocation.resolve_secret)),
+            replace(
+                invocation,
+                resolve_secret=self._trusted_resolver(invocation.resolve_secret, approved),
+            ),
             on_event=on_event,
         )
 
@@ -1010,6 +1157,8 @@ class RemoteWorker:
         """Disconnect. The service keeps running and keeps its pack state;
         this ends only our conversation (deliberately no ``shutdown`` frame
         - a client must not be able to stop a shared daemon)."""
+        if self._handshake_proof is not None:
+            self._handshake_proof.cancel()
         await self._session.close()
 
     async def rollback_start(self) -> None:
@@ -1018,3 +1167,14 @@ class RemoteWorker:
             await self._session.detach_transport()
         else:
             await self._session.close()
+
+
+def _names_secret(schema: NodeSchema, inputs: Mapping[str, Value]) -> bool:
+    for spec in schema.inputs:
+        named = inputs.get(spec.id) if spec.secret else None
+        try:
+            if named is not None and named.resolve() is not None:
+                return True
+        except Exception:  # noqa: BLE001 - an unreadable name must fail closed
+            return True
+    return False

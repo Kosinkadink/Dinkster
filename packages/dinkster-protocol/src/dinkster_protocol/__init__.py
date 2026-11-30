@@ -389,16 +389,34 @@ def use_export_snapshot(snapshot: ExportSnapshot | None) -> Generator[None]:
 
 
 @dataclass(frozen=True)
+class MachineIdentity:
+    """A remote machine's account proof, verified against the identity issuer.
+
+    ``machine_id`` is the TLS identity the proof was made over and ``subject``
+    the account at ``issuer``. A value is approval only when the issuer has
+    just answered that ``assertion`` is active; it never outlives the
+    invocation that asked.
+    """
+
+    machine_id: str
+    issuer: str
+    subject: str
+    machine_class: str
+    assertion: str = field(repr=False)
+
+
+@dataclass(frozen=True)
 class AccountSecretResolver:
     """An account's credential resolver and that account's machine trust.
 
     Calling it resolves for this engine. A connection to another machine asks
-    ``machine_trusted`` with that machine's authenticated identity before each
+    ``machine_trusted`` with that machine's authenticated identity, and the
+    account proof the issuer approved for this invocation if any, before each
     disclosure; a plain callable resolver is never disclosed to another machine.
     """
 
     resolve: Callable[[str], str | None] = field(repr=False)
-    machine_trusted: Callable[[str | None], bool] = field(repr=False)
+    machine_trusted: Callable[[str | None, MachineIdentity | None], bool] = field(repr=False)
 
     def __call__(self, name: str) -> str | None:
         return self.resolve(name)
@@ -849,6 +867,7 @@ from .result_algebra import (  # noqa: E402 - NodeError is the algebra's leaf er
 
 __all__ = [
     "AccountSecretResolver",
+    "MachineIdentity",
     "AssetFolderContext",
     "ExportSnapshot",
     "current_export_snapshot",

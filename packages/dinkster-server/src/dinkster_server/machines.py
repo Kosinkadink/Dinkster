@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from aiohttp import web
+from dinkster_protocol import MachineIdentity
 
 from .auth import Principal, principal_for
 
@@ -33,11 +34,47 @@ class MachineTrustStore:
         self._lock = threading.Lock()
         self._grants: set[tuple[str, str]] = set()
 
-    def trusted(self, principal: Principal, machine_id: str | None) -> bool:
+    def trusted(
+        self,
+        principal: Principal,
+        machine_id: str | None,
+        approved: MachineIdentity | None = None,
+    ) -> bool:
+        return self.trust_source(principal, machine_id, approved) is not None
+
+    def trust_source(
+        self,
+        principal: Principal,
+        machine_id: str | None,
+        approved: MachineIdentity | None = None,
+    ) -> str | None:
+        """Why ``principal`` trusts ``machine_id``: local, marked, account or service.
+
+        ``approved`` is a proof the issuer answered active for this check; it
+        counts only for the TLS identity it was made over. An explicit mark wins
+        so that its control stays visible while an automatic reason also holds.
+        """
         if machine_id == "local":
-            return True
+            return "local"
         if machine_id is None:
-            return False
+            return None
+        if self._marked(principal, machine_id):
+            return "marked"
+        if approved is None or approved.machine_id != machine_id:
+            return None
+        if approved.machine_class == "service":
+            return "service"
+        # The same account means the same subject at the same issuer; an
+        # operator-named principal or another issuer's subject never matches.
+        if (
+            approved.machine_class == "account"
+            and principal.issuer == approved.issuer
+            and approved.subject == principal.principal_id
+        ):
+            return "account"
+        return None
+
+    def _marked(self, principal: Principal, machine_id: str) -> bool:
         with self._lock:
             if self._path is None:
                 return (principal.principal_id, machine_id) in self._grants
@@ -98,16 +135,30 @@ def add_machine_routes(
 ) -> None:
     app[MACHINES_KEY] = store
 
-    def describe(principal: Principal, worker: WorkerInfo) -> dict[str, object]:
+    async def approve_all(
+        snapshot: Sequence[WorkerInfo],
+    ) -> list[MachineIdentity | None]:
+        async def approve(worker: WorkerInfo) -> MachineIdentity | None:
+            return await worker.approve() if worker.approve is not None else None
+
+        return list(await asyncio.gather(*(approve(worker) for worker in snapshot)))
+
+    def describe(
+        principal: Principal, worker: WorkerInfo, approved: MachineIdentity | None
+    ) -> dict[str, object]:
+        source = store.trust_source(principal, worker.machine_id, approved)
         return {
             "name": worker.name,
             "status": worker.status,
             "machineId": worker.machine_id,
-            "trusted": store.trusted(principal, worker.machine_id),
+            "trusted": source is not None,
+            # Signing out on that machine, not a control here, ends automatic trust.
+            "trustSource": source,
             "canChangeTrust": (
                 principal.kind == "human"
                 and principal.delegation_id is None
                 and worker.machine_id not in (None, "local")
+                and source not in ("account", "service")
             ),
         }
 
@@ -115,8 +166,12 @@ def add_machine_routes(
         principal = principal_for(request)
         try:
             snapshot = tuple(workers())
+            approvals = await approve_all(snapshot)
             entries = await asyncio.to_thread(
-                lambda: [describe(principal, worker) for worker in snapshot]
+                lambda: [
+                    describe(principal, worker, approved)
+                    for worker, approved in zip(snapshot, approvals, strict=True)
+                ]
             )
         except (OSError, sqlite3.Error):
             return web.json_response(
@@ -167,7 +222,8 @@ def add_machine_routes(
                 worker.machine_id,
                 body["trusted"],
             )
-            entry = await asyncio.to_thread(describe, principal, worker)
+            (approved,) = await approve_all((worker,))
+            entry = await asyncio.to_thread(describe, principal, worker, approved)
         except (OSError, sqlite3.Error):
             return web.json_response(
                 {"error": "Cannot access machine trust. Try again"}, status=503, headers=_HEADERS

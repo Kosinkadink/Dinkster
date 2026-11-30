@@ -121,6 +121,8 @@ class Principal:
     verified_jwt: bool = False
     authorization_error: str | None = None
     browser_session_id: str | None = None
+    issuer: str | None = None
+    """The identity issuer that verified ``principal_id``; None when an operator named it."""
 
     def __post_init__(self) -> None:
         if not self.principal_id:
@@ -208,6 +210,7 @@ class TokenAuthenticator:
     """Verify identity-service access tokens against its cached JWKS."""
 
     def __init__(self, jwks_url: str, issuer: str, audience: str) -> None:
+        self._issuer = issuer
         self._verifier = TokenVerifier(
             jwks_url=jwks_url,
             issuer=issuer,
@@ -227,6 +230,7 @@ class TokenAuthenticator:
             kind=verified.kind,
             expires_at=float(claims["exp"]),
             verified_jwt=True,
+            issuer=self._issuer,
         )
 
 

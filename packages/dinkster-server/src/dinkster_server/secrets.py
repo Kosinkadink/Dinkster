@@ -11,7 +11,7 @@ import stat
 import subprocess
 import tempfile
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Literal, NamedTuple, cast
 
@@ -19,6 +19,7 @@ from aiohttp import web
 from cryptography.fernet import Fernet, InvalidToken
 from dinkster_graph import Graph, RegionNode, elaborate_graph
 from dinkster_graph.model import top_level_node_id
+from dinkster_protocol import MachineIdentity
 from dinkster_schema import NodeSchema
 from dinkster_schema.model import SECRET_NAME_PATTERN
 
@@ -29,11 +30,16 @@ SECRETS_KEY: web.AppKey[SecretStore] = web.AppKey("secrets")
 
 
 class SecretWorker(NamedTuple):
-    """One place a node could run: its worker, authenticated machine and secret channel."""
+    """One place a node could run: its worker, authenticated machine and secret channel.
+
+    ``approve`` asks that machine for a fresh account proof and the issuer whether
+    it is active; it is None where the machine cannot prove an account.
+    """
 
     name: str
     machine_id: str | None
     secret_channel: bool | None
+    approve: Callable[[], Awaitable[MachineIdentity | None]] | None = None
 
 
 class SecretStoreError(ValueError):
@@ -261,8 +267,15 @@ class SecretStore:
         graph: Graph,
         schemas: Mapping[str, NodeSchema],
         placement: Mapping[str, str] | None = None,
+        *,
+        approved: Mapping[str, MachineIdentity] | None = None,
+        unproven: dict[str, SecretWorker] | None = None,
     ) -> list[dict[str, object]]:
         """Reject missing required credentials without exporting their values.
+
+        ``approved`` holds the issuer-approved account proofs by worker name.
+        Untrusted workers that could still prove an account are added to
+        ``unproven`` so that :meth:`admission_preflight` can ask them.
 
         Check the elaborated interface so inactive choice rows are ignored and
         selected group members and nested regions receive their own diagnostics.
@@ -315,6 +328,8 @@ class SecretStore:
                             node.node_type,
                             (placement or {}).get(top_level_node_id(path)),
                             cast("str | None", name),
+                            approved or {},
+                            unproven,
                         )
                     ) is not None:
                         problems.append({**refusal, "nodeId": path, "inputId": spec.id})
@@ -333,8 +348,45 @@ class SecretStore:
                         )
         return problems
 
+    async def admission_preflight(
+        self,
+        principal: Principal,
+        graph: Graph,
+        schemas: Mapping[str, NodeSchema],
+        placement: Mapping[str, str] | None = None,
+    ) -> list[dict[str, object]]:
+        """Preflight, asking machines no mark trusts for a live account proof.
+
+        Nothing is cached: every admission asks the issuer again.
+        """
+        unproven: dict[str, SecretWorker] = {}
+        problems = await asyncio.to_thread(
+            self.preflight, principal, graph, schemas, placement, unproven=unproven
+        )
+        if not unproven:
+            return problems
+        answers = await asyncio.gather(
+            *(worker.approve() for worker in unproven.values() if worker.approve is not None)
+        )
+        approved = {
+            name: identity
+            for name, identity in zip(unproven, answers, strict=True)
+            if identity is not None
+        }
+        if not approved:
+            return problems
+        return await asyncio.to_thread(
+            self.preflight, principal, graph, schemas, placement, approved=approved
+        )
+
     def _worker_refusal(
-        self, principal: Principal, node_type: str, preferred: str | None, name: str | None
+        self,
+        principal: Principal,
+        node_type: str,
+        preferred: str | None,
+        name: str | None,
+        approved: Mapping[str, MachineIdentity],
+        unproven: dict[str, SecretWorker] | None,
     ) -> dict[str, object] | None:
         """Refuse when no place this node could run is both trusted and able to receive.
 
@@ -344,8 +396,14 @@ class SecretStore:
         workers = tuple(self._workers(node_type, preferred)) if self._workers is not None else ()
         if not workers:
             return None
-        trusted = [w for w in workers if self._machine_trust.trusted(principal, w.machine_id)]
+        trusted = [
+            w
+            for w in workers
+            if self._machine_trust.trusted(principal, w.machine_id, approved.get(w.name))
+        ]
         if not trusted:
+            if unproven is not None:
+                unproven.update((w.name, w) for w in workers if w.approve is not None)
             worker = workers[0]
             markable = (
                 principal.kind == "human"

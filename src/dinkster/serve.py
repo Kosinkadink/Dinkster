@@ -170,6 +170,7 @@ from .generation_api import GenerationModel, GenerationService, add_generation_r
 from .generation_packs import load_generation_packs
 from .guess_api import add_guess_routes
 from .installer import Installer
+from .machine_identity import IdentityMachineIssuer
 from .model_downloads import QUICKSTART_CHECKPOINT, ModelDownloads, shared_model_mounts
 from .model_downloads_api import add_model_download_routes
 from .mounts_api import MountService, add_mount_routes
@@ -2542,6 +2543,9 @@ def _serve(
             # Bulk boundary values land once and later runs cross as digest references.
             remote_value_store=(
                 BudgetedDiskCAS(engine_root / "value-store") if engine_root is not None else None
+            ),
+            machine_issuer=(
+                IdentityMachineIssuer(services.identity_base) if services.identity_base else None
             ),
             on_schema_reload=request_schema_reload,
             cache_mode=cache_mode,

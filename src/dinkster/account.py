@@ -269,6 +269,76 @@ class AccountSession:
             document = self._object("/userinfo", token=self._oauth(state))
             return _text(state, "session_id"), _text(document, "sub")
 
+    def machine_assertion(
+        self, certificate_sha256: str, enrollment_id: str | None = None
+    ) -> tuple[str, str, str] | None:
+        """Enroll or renew this install's machine key for a served TLS certificate.
+
+        Returns the issuer's assertion, its enrollment ID and the session it
+        belongs to, or None when this install is not signed in with machine
+        permission. The OAuth token goes only to identity.
+        """
+        with hold_lock(self.lock_path, timeout=20):
+            try:
+                state = self._read()
+            except AccountError:
+                return None
+            if "machines:manage" not in str(state.get("scope", "")).split():
+                return None
+            token = self._oauth(state)
+            key = self._machine_key()
+            public_key = _base64url(key.public_key().public_bytes_raw())
+            challenge = self._object(
+                "/machines/challenges",
+                token=token,
+                document={
+                    "public_key": {"kty": "OKP", "crv": "Ed25519", "x": public_key},
+                    "certificate_sha256": certificate_sha256,
+                    **({"enrollment_id": enrollment_id} if enrollment_id else {}),
+                },
+            )
+            message = _text(challenge, "message")
+            prefix, _, body = message.partition("\n")
+            try:
+                bound = json.loads(body)
+            except ValueError:
+                bound = None
+            # Sign only the enrollment of this key for this certificate.
+            if (
+                prefix != "dinkster-machine-enrollment-v1"
+                or not isinstance(bound, dict)
+                or cast("dict[str, object]", bound).get("public_key") != public_key
+                or cast("dict[str, object]", bound).get("certificate_sha256") != certificate_sha256
+            ):
+                raise AccountError("Identity sent an invalid machine challenge")
+            result = self._object(
+                "/machines/assertions",
+                token=token,
+                document={
+                    "challenge_id": _text(challenge, "challenge_id"),
+                    "signature": _base64url(key.sign(message.encode("ascii"))),
+                },
+            )
+            return (
+                _text(result, "assertion"),
+                _text(result, "enrollment_id"),
+                _text(state, "session_id"),
+            )
+
+    def machine_signature(self, session_id: str, message: bytes) -> bytes | None:
+        """Sign with the machine key only while ``session_id`` is still signed in here."""
+        with hold_lock(self.lock_path, timeout=20):
+            try:
+                state = self._read()
+            except AccountError:
+                return None
+            if (
+                state.get("session_id") != session_id
+                or "machines:manage" not in str(state.get("scope", "")).split()
+            ):
+                return None
+            return self._machine_key().sign(message)
+
     def matches_session(self, session_id: str) -> bool:
         """Check revocation without refreshing credentials or contacting identity."""
         try:

@@ -267,6 +267,7 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
                             cast(Principal, browser.initiator),
                             principal_id=subject,
                             browser_session_id=browser.revision,
+                            issuer=account.services.identity_base,
                         )
                 except AccountSignInDenied:
                     flow.error = "account-sign-in-denied"

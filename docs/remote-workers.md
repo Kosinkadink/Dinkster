@@ -44,6 +44,15 @@ openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem \
     -addext "subjectAltName=IP:192.168.1.53,DNS:upscale-box"
 ```
 
+A TLS daemon given `--account-root ROOT`, the install root of a Dinkster
+install on the same machine signed in with machine permission, proves to
+each engine that it runs on a machine of that account. The engine checks
+the proof with its own identity service and asks again before every node
+that would receive a secret, so that account's secrets reach the daemon
+without marking the machine trusted, until the install signs out or the
+machine is revoked. Without the option, or while the install is not
+signed in, the daemon serves unproven.
+
 ## Engine side
 
 Point `dinkster-serve` at a `remotes.toml` with `--remote-workers PATH`, or

@@ -284,6 +284,7 @@ from dinkster_protocol import (
     CachedResult,
     CompatGateDiagnostic,
     ExportSnapshot,
+    MachineIdentity,
     PackSettingsSchema,
     PreviewPolicy,
     SavedArtifact,
@@ -1080,6 +1081,10 @@ class WorkerInfo:
     device_qualifiers: tuple[str, ...] = ()
     machine_id: str | None = None
     """Host-authenticated identity, not a worker-supplied display name."""
+    approve: Callable[[], Awaitable[MachineIdentity | None]] | None = field(
+        default=None, compare=False, repr=False
+    )
+    """Ask the machine for a fresh account proof and the issuer whether it is active."""
 
     def to_wire(self) -> dict[str, object]:
         return {
@@ -3715,8 +3720,7 @@ async def handle_submit(request: web.Request) -> web.Response:
             preflight_graph = execution_graph
         assert execution.schemas is not None
         try:
-            secret_problems = await asyncio.to_thread(
-                request.app[SECRETS_KEY].preflight,
+            secret_problems = await request.app[SECRETS_KEY].admission_preflight(
                 principal,
                 preflight_graph,
                 execution.schemas,

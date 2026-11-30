@@ -37,6 +37,7 @@ from dinkster_protocol import (
     GRAPH_COMPILERS_SURFACE,
     GraphCompilerRegistrySnapshot,
     KeyedContribution,
+    MachineIdentity,
     PackSettingsSchema,
 )
 from dinkster_schema import (
@@ -1117,6 +1118,10 @@ def test_secret_node_queues_only_to_a_machine_its_account_trusts(tmp_path: Path)
         schemas = build_schemas([RemoteSecret])
         submit_scope = {"local": frozenset({"jobs:submit"})}
         placed = [SecretWorker("RipperPC", "tls-sha256:ripper", True)]
+        peers = [
+            WorkerInfo("local", "connected", (), machine_id="local"),
+            WorkerInfo("RipperPC", "connected", (), machine_id="tls-sha256:ripper"),
+        ]
         app = create_app(
             lambda on_event: Engine(
                 schemas=schemas,
@@ -1128,14 +1133,13 @@ def test_secret_node_queues_only_to_a_machine_its_account_trusts(tmp_path: Path)
             schemas,
             authenticator=MappingAuthenticator(
                 {
-                    "alice": Principal("alice", submit_scope),
-                    "bob": Principal("bob", submit_scope),
+                    "alice": Principal("alice", submit_scope, issuer="https://id.invalid"),
+                    "bob": Principal("bob", submit_scope, issuer="https://id.invalid"),
+                    # The same subject named by another issuer is another account.
+                    "imposter": Principal("alice", submit_scope, issuer="https://other.invalid"),
                 }
             ),
-            workers=lambda: (
-                WorkerInfo("local", "connected", (), machine_id="local"),
-                WorkerInfo("RipperPC", "connected", (), machine_id="tls-sha256:ripper"),
-            ),
+            workers=lambda: tuple(peers),
             machine_trust_path=tmp_path / "machine-trust.sqlite3",
             secret_workers=lambda node_type, preferred_worker: placed,
         )
@@ -1195,6 +1199,46 @@ def test_secret_node_queues_only_to_a_machine_its_account_trusts(tmp_path: Path)
             ]
             placed[:] = [SecretWorker("local", "local", True)]
             assert (await submit("alice")).status == 202
+
+            # An account proof the issuer answers active right now trusts the
+            # machine for that account only, with no mark and no control.
+            answer: list[MachineIdentity | None] = [
+                MachineIdentity(
+                    "tls-sha256:ripper",
+                    "https://id.invalid",
+                    "alice",
+                    "account",
+                    "synthetic-assertion",
+                )
+            ]
+
+            async def approve() -> MachineIdentity | None:
+                return answer[0]
+
+            placed[:] = [SecretWorker("RipperPC", "tls-sha256:ripper", True, approve)]
+            peers[1] = replace(peers[1], approve=approve)
+            assert (await submit("alice")).status == 202
+            assert (await submit("bob")).status == 409
+            assert (await submit("imposter")).status == 409
+            listed = await client.get("/api/machines", headers={"Authorization": "Bearer alice"})
+            row = (await listed.json())["machines"][1]
+            assert (row["trusted"], row["trustSource"], row["canChangeTrust"]) == (
+                True,
+                "account",
+                False,
+            )
+            # Revoked at the issuer: the next admission refuses.
+            answer[0] = None
+            assert (await submit("alice")).status == 409
+            # A proof made over another TLS identity approves nothing here.
+            answer[0] = MachineIdentity(
+                "tls-sha256:other", "https://id.invalid", "alice", "account", "synthetic"
+            )
+            assert (await submit("alice")).status == 409
+            answer[0] = MachineIdentity(
+                "tls-sha256:ripper", "https://id.invalid", "u_service", "service", "synthetic"
+            )
+            assert (await submit("bob")).status == 202
 
     run_scenario(scenario())
 

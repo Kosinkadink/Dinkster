@@ -533,6 +533,9 @@ class BoundarySession:
         # after a timeout finds nothing and is discarded.
         self._choices_pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._choices_request_index = 0
+        self._machine_proof = False
+        self._proof_pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._proof_request_index = 0
         self._stage_event_sinks: dict[str, Callable[[dict[str, Any]], None]] = {}
         self._asset_staging = False
         self._declared_assets: tuple[DeclaredAsset, ...] = ()
@@ -972,6 +975,7 @@ class BoundarySession:
         self._convert_legacy_checkpoint = header.get("convertLegacyCheckpoint") is True
         self._schema_reload = header.get("schemaReload") is True
         self._asset_staging = header.get("assetStaging") is True
+        self._machine_proof = header.get("machineProof") is True
         declared_raw = header.get("declaredAssets")
         if declared_raw is not None:
             try:
@@ -1544,6 +1548,29 @@ class BoundarySession:
             return await future
         finally:
             self._staging_pending.pop(request_id, None)
+
+    @property
+    def machine_proof(self) -> bool:
+        """Whether the peer answers ``machineProof`` requests (an older peer never does)."""
+        return self._machine_proof
+
+    async def request_machine_proof(self, nonce: str) -> dict[str, Any]:
+        """Ask the peer to sign ``nonce`` with its account machine key.
+
+        Returns the raw ``machineProofResult`` header, which carries
+        ``assertion`` and ``signature`` only when the peer can prove an account.
+        """
+        if not self._alive or not self._machine_proof:
+            raise WorkerDied()
+        request_id = f"proof-{self._proof_request_index}"
+        self._proof_request_index += 1
+        future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self._proof_pending[request_id] = future
+        try:
+            await self.send({"type": "machineProof", "requestId": request_id, "nonce": nonce}, [])
+            return await future
+        finally:
+            self._proof_pending.pop(request_id, None)
 
     async def fetch_choices(self, choice_id: str) -> tuple[str, ...]:
         """Ask the peer to run the lazy choice provider for ``choice_id``
@@ -2221,6 +2248,10 @@ class BoundarySession:
             if not future.done():
                 future.set_exception(WorkerDied())
         self._choices_pending.clear()
+        for future in self._proof_pending.values():
+            if not future.done():
+                future.set_exception(WorkerDied())
+        self._proof_pending.clear()
         self._stage_event_sinks.clear()
         self._event_sinks.clear()
         self._run_controls.clear()
@@ -2727,6 +2758,10 @@ class BoundarySession:
                     future = self._choices_pending.pop(str(header.get("requestId")), None)
                     if future is not None and not future.done():
                         future.set_result(header)
+                elif kind == "machineProofResult":
+                    future = self._proof_pending.pop(str(header.get("requestId")), None)
+                    if future is not None and not future.done():
+                        future.set_result(header)
                 elif kind == "stageEvent":
                     stage_sink = self._stage_event_sinks.get(str(header.get("requestId")))
                     if stage_sink is not None:
@@ -2870,6 +2905,7 @@ class BoundarySession:
             self._rendition_pending,
             self._staging_pending,
             self._choices_pending,
+            self._proof_pending,
         ):
             for future in pending.values():
                 if not future.done():
