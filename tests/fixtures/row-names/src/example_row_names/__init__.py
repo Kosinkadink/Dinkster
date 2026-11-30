@@ -31,7 +31,8 @@ class RowNames(Node):
                 Input("VAE", number, default=1.0, widget=widget),
                 Input("Blur_Radius_px", number, default=2.0, widget=widget),
                 Input(
-                    "a_very_long_raw_input_name_that_needs_truncation",
+                    "a_very_long_raw_input_name_that_needs_truncation"
+                    "_at_the_default_node_width_without_changing_the_stored_name",
                     number,
                     default=3.0,
                     widget=widget,
