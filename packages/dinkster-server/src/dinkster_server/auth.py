@@ -57,6 +57,7 @@ CAPABILITIES = frozenset(
         "secrets:use",
     }
 )
+_ENGINE_ADMIN_CAPABILITIES = frozenset({"settings:write", "principals:manage", "secrets:use"})
 
 PERMISSION_CATEGORIES: Mapping[str, frozenset[str]] = MappingProxyType(
     {
@@ -205,14 +206,23 @@ class StaticBearerAuthenticator:
 
 
 class TokenAuthenticator:
-    """Verify identity-service access tokens against its cached JWKS."""
+    """Verify identity-service access tokens against its cached JWKS.
 
-    def __init__(self, jwks_url: str, issuer: str, audience: str) -> None:
+    Every account administers its own identity projects, so engine
+    administration capabilities count only in ``owner_scope``, the identity
+    scope this engine belongs to. Without one, no identity token administers
+    the engine.
+    """
+
+    def __init__(
+        self, jwks_url: str, issuer: str, audience: str, owner_scope: str | None = None
+    ) -> None:
         self._verifier = TokenVerifier(
             jwks_url=jwks_url,
             issuer=issuer,
             audience=audience,
         )
+        self._owner_scope = owner_scope
 
     async def authenticate(self, token: str) -> Principal | None:
         verified = await self._verifier.verify(token)
@@ -223,7 +233,12 @@ class TokenAuthenticator:
         claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
         return Principal(
             principal_id=verified.principal_id,
-            grants=verified.grants,
+            grants={
+                scope: capabilities
+                if scope == self._owner_scope
+                else frozenset(capabilities) - _ENGINE_ADMIN_CAPABILITIES
+                for scope, capabilities in verified.grants.items()
+            },
             kind=verified.kind,
             expires_at=float(claims["exp"]),
             verified_jwt=True,
