@@ -95,8 +95,11 @@ with the existing read-only managed-software physical allocation report.
 Its scope includes shared stores, excludes user data and preserves unknown
 allocation as null; a report that cannot be read answers 503.
 ``GET /supervisor/installations/usage`` returns ``{root, projects}`` for the
-installation's recorded environment and library, excluding deleted projects.
+installation's effective project bindings in its library, excluding deleted projects.
 No recorded identity means ``projects: null``; unreadable usage answers 503.
+``GET /supervisor/projects/{id}/installation`` returns ``{root, project}`` using
+the saved environment, or the open/first installation in that library when unbound.
+``PUT`` accepts ``{root, revision}`` and saves the project's environment selection.
 ``internetAddresses`` lists effective exact HTTPS origins with ``source`` of
 ``pack`` or ``user``; ``graphicsCard`` reports nullable ``requested`` and
 ``granted`` booleans. These describe next-start sandbox policy, not live devices.
@@ -603,7 +606,7 @@ class Home:
         self.opened: list[OpenTarget] = []
         """Every engine this process opened, in order; shutdown stops them all."""
         self._installations = installations
-        self._default_root = (default_root or dinkster_home() / "project").resolve()
+        self.default_root = (default_root or dinkster_home() / "project").resolve()
         self._start = start
         self._stop = stop
         self._stopped = stopped
@@ -639,8 +642,8 @@ class Home:
         from .environment_runtime import engine_status
 
         async with self._changing:
-            if self._default_root == source:
-                self._default_root = destination
+            if self.default_root == source:
+                self.default_root = destination
             self.opened = [
                 OpenTarget(destination, target.engine) if target.root == source else target
                 for target in self.opened
@@ -730,8 +733,8 @@ class Home:
         await self._replace(self.target)
 
     def _default_installation(self, known: frozenset[Path]) -> Path:
-        if self._default_root in known:
-            return self._default_root
+        if self.default_root in known:
+            return self.default_root
         if len(known) == 1:
             (root,) = known
             return root
@@ -1601,7 +1604,38 @@ async def _handle_installation_space(request: web.Request) -> web.Response:
         return web.json_response({"error": "space-unavailable", "message": str(error)}, status=503)
 
 
-def installation_project_usage(root: Path) -> dict[str, object]:
+def project_installation_roots(
+    root: Path, known: frozenset[Path], preferred: Path | None
+) -> tuple[dict[str, Path], Path | None]:
+    """Resolve saved identities and the unbound-project default in one library."""
+    from .environment_state import library_root, read_environment_identity
+
+    library = Path(library_root(root)).resolve()
+    identities: dict[str, Path] = {}
+    for candidate in sorted(known):
+        if installation_context(candidate) is not None:
+            continue
+        if Path(library_root(candidate)).resolve() == library:
+            identity = read_environment_identity(candidate)
+            if identity is not None:
+                identities[identity] = candidate
+    roots = list(identities.values())
+    fallback = preferred if preferred in roots else next(iter(roots), None)
+    return identities, fallback
+
+
+def effective_project_installation(
+    project: dict[str, object], identities: dict[str, Path], fallback: Path | None
+) -> Path | None:
+    environment = project.get("environment")
+    if environment is None:
+        return fallback
+    return identities.get(str(cast("dict[str, object]", environment)["id"]))
+
+
+def installation_project_usage(
+    root: Path, known: frozenset[Path] | None = None, preferred: Path | None = None
+) -> dict[str, object]:
     from dinkster_library import LibraryClient
 
     from .environment_state import EnvironmentError, library_root, read_environment_identity
@@ -1609,7 +1643,21 @@ def installation_project_usage(root: Path) -> dict[str, object]:
     context = installation_context(root)
     if context is not None:
         return {
-            **cast("dict[str, object]", context.call(root, "project-usage")),
+            **cast(
+                "dict[str, object]",
+                context.call(
+                    root,
+                    "project-usage",
+                    [
+                        context.guest_path(str(path))
+                        for path in known or {root}
+                        if installation_context(path) == context
+                    ],
+                    context.guest_path(str(preferred))
+                    if preferred is not None and installation_context(preferred) == context
+                    else None,
+                ),
+            ),
             "root": str(root),
         }
     if not root.is_dir():
@@ -1620,12 +1668,16 @@ def installation_project_usage(root: Path) -> dict[str, object]:
     library = Path(library_root(root)).resolve()
     if not (library / "records.sqlite").is_file():
         raise FileNotFoundError("the installation's project library is missing")
+    identities, fallback = project_installation_roots(root, known or frozenset({root}), preferred)
     count = 0
     cursor = ""
     with LibraryClient(library) as helper:
         while True:
-            page = helper.call("projects.list", environment=identity, cursor=cursor, limit=1000)
-            count += len(cast("list[object]", page["items"]))
+            page = helper.call("projects.list", cursor=cursor, limit=1000)
+            count += sum(
+                effective_project_installation(project, identities, fallback) == root
+                for project in cast("list[dict[str, object]]", page["items"])
+            )
             if page["cursor"] is None:
                 break
             cursor = cast("str", page["cursor"])
@@ -1637,9 +1689,142 @@ def installation_project_usage(root: Path) -> dict[str, object]:
 async def _handle_installation_usage(request: web.Request) -> web.Response:
     root, _ = await _installation_fields(request, {"root"})
     try:
-        return web.json_response(await asyncio.to_thread(installation_project_usage, root))
+        home = request.app[HOME_KEY]
+        known = await home.installations()
+        preferred = home.target.root if home.target is not None else home.default_root
+        return web.json_response(
+            await asyncio.to_thread(installation_project_usage, root, known, preferred)
+        )
     except (LibraryError, OSError, ValueError) as error:
         return web.json_response({"error": "usage-unavailable", "message": str(error)}, status=503)
+
+
+def project_installation_choice(
+    root: Path,
+    project: str,
+    known: frozenset[Path],
+    preferred: Path | None,
+    revision: int | None = None,
+) -> dict[str, object]:
+    """Read a project's effective installation, or save an observed-revision selection."""
+    from dinkster_library import LibraryClient
+
+    from .environment_state import library_root, read_environment_identity
+
+    context = installation_context(root)
+    if context is not None:
+        result = cast(
+            "dict[str, object]",
+            context.call(
+                root,
+                "project-choice",
+                project,
+                [
+                    context.guest_path(str(path))
+                    for path in known
+                    if installation_context(path) == context
+                ],
+                context.guest_path(str(preferred))
+                if preferred is not None and installation_context(preferred) == context
+                else None,
+                revision,
+            ),
+        )
+        if "errorCode" in result:
+            raise LibraryError(str(result["errorCode"]), str(result["message"]))
+        if isinstance(result.get("root"), str):
+            result["root"] = str(context.windows_path(cast("str", result["root"])))
+        return result
+    library = Path(library_root(root)).resolve()
+    if not (library / "records.sqlite").is_file():
+        raise FileNotFoundError("the installation's project library is missing")
+    identities, fallback = project_installation_roots(root, known, preferred)
+    with LibraryClient(library) as helper:
+        selected = cast(
+            "dict[str, object] | None", helper.call("projects.get", id=project)["project"]
+        )
+        if selected is None or selected["deleted"]:
+            raise LibraryError("missing", "project is unavailable")
+        if revision is not None:
+            identity = read_environment_identity(root)
+            if identity is None:
+                raise ValueError("the installation has no recorded identity")
+            selected = cast(
+                "dict[str, object]",
+                helper.call(
+                    "projects.patch",
+                    id=project,
+                    revision=revision,
+                    patch={"environment": {"id": identity}},
+                )["project"],
+            )
+    resolved = effective_project_installation(selected, identities, fallback)
+    return {"project": selected, "root": str(resolved) if resolved is not None else None}
+
+
+def installation_library(root: Path) -> Path:
+    """The installation's library in this process's filesystem namespace."""
+    from .environment_state import library_root
+
+    if (context := installation_context(root)) is not None:
+        return context.windows_path(cast("str", context.call(root, "library-root")))
+    return Path(library_root(root)).resolve()
+
+
+async def _handle_project_installation(request: web.Request) -> web.Response:
+    home = request.app[HOME_KEY]
+    try:
+        known = await home.installations()
+        preferred = home.target.root if home.target is not None else home.default_root
+        shared = request.app[LIBRARY_KEY]
+        source = home.target.root if home.target is not None else None
+        if source is None:
+            for candidate in sorted(known):
+                if shared is None or (
+                    await asyncio.to_thread(installation_library, candidate)
+                    == shared.root.resolve()
+                ):
+                    source = candidate
+                    break
+        revision = None
+        if request.method == "PUT":
+            raw: object = await request.json()
+            body = cast("dict[str, object]", raw) if isinstance(raw, dict) else {}
+            if (
+                set(body) != {"root", "revision"}
+                or not isinstance(body["root"], str)
+                or type(body["revision"]) is not int
+                or body["revision"] < 1
+                or not Path(body["root"]).is_absolute()
+            ):
+                raise ValueError("supply an installation root and positive project revision")
+            root = await asyncio.to_thread(resolve_installation_root, Path(body["root"]))
+            if root not in known:
+                raise LibraryError("missing", "not an installation Dinkster knows")
+            if source is None or await asyncio.to_thread(
+                installation_library, root
+            ) != await asyncio.to_thread(installation_library, source):
+                raise ValueError("choose an installation that uses this project's library")
+            revision = body["revision"]
+        else:
+            root = source
+            if root is None:
+                return web.json_response({"root": None})
+        result = await asyncio.to_thread(
+            project_installation_choice,
+            root,
+            request.match_info["project"],
+            known,
+            preferred,
+            revision,
+        )
+        return web.json_response(result, headers={"Cache-Control": "no-store"})
+    except LibraryError as error:
+        return web.json_response({"error": str(error)}, status=ERROR_STATUS.get(error.code, 503))
+    except (OSError, ValueError) as error:
+        return web.json_response(
+            {"error": str(error)}, status=400 if isinstance(error, ValueError) else 503
+        )
 
 
 async def _handle_installation_folder(request: web.Request) -> web.Response:
@@ -2090,6 +2275,8 @@ def create_home_app(
     app.router.add_delete("/supervisor/installations/jobs/{id}", handle_job)
     app.router.add_post("/supervisor/shutdown", _handle_shutdown)
     app.router.add_post("/supervisor/projects/{project}/folder", _handle_open_folder)
+    app.router.add_get("/supervisor/projects/{project}/installation", _handle_project_installation)
+    app.router.add_put("/supervisor/projects/{project}/installation", _handle_project_installation)
     app.router.add_route("*", "/supervisor/{tail:.*}", _handle_unknown)
     app.router.add_get("/api/nodes/provisional", _handle_provisional_nodes)
     app.router.add_route("*", "/{tail:.*}", _route)
