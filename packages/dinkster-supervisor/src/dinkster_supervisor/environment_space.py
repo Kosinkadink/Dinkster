@@ -18,7 +18,6 @@ from dinkster_store import object_entries
 
 from .environment_collection import collection_plan, collection_preview, store_collection_plan
 from .environment_state import EnvironmentError
-from .environment_stores import store_installations, store_projects
 
 
 @dataclass(frozen=True)
@@ -485,8 +484,6 @@ def space_report(root: Path) -> dict[str, object]:
     pointer = root / "store"
     store: Path | None = None
     store_directory: tuple[int, ...] | None = None
-    installations: dict[str, list[str]] = {}
-    retained_directories: dict[Path, tuple[int, ...]] = {}
     if pointer.exists():
         if pointer.is_symlink() or pointer.is_junction():
             raise EnvironmentError("space report refuses a linked store pointer")
@@ -502,30 +499,6 @@ def space_report(root: Path) -> dict[str, object]:
         ):
             raise EnvironmentError("space report requires separate unlinked environment and store")
         store_directory = _signature(store.stat())
-        installations = store_installations(store)
-        projects = set(store_projects(store))
-        for current, members in installations.items():
-            if Path(current).resolve() != root or str(root) not in members:
-                continue
-            for member in sorted(set(members) & projects - {str(root)}):
-                retained = Path(member)
-                if not retained.exists():
-                    continue
-                if (
-                    any(p.is_symlink() or p.is_junction() for p in (retained, *retained.parents))
-                    or any(
-                        (retained / name).is_symlink() or (retained / name).is_junction()
-                        for name in ("store", "builds")
-                    )
-                    or retained.is_relative_to(store)
-                    or store.is_relative_to(retained)
-                    or retained.is_relative_to(root)
-                    or root.is_relative_to(retained)
-                    or ".." in retained.parts
-                    or (retained / "store").read_text(encoding="utf-8").strip() != str(store)
-                ):
-                    raise EnvironmentError("space report requires separate unlinked retained roots")
-                retained_directories[retained] = _signature(retained.stat())
     try:
         _, _, explicit_generations = collection_plan(root)
         if store is not None:
@@ -566,48 +539,24 @@ def space_report(root: Path) -> dict[str, object]:
             if path.is_symlink() or path.is_junction():
                 raise EnvironmentError("space report refuses linked store directories")
             trees.append((path, _Owner(group, False, False)))
-        for name in ("projects.json", "installations.json", ".lock"):
+        for name in ("projects.json", ".lock"):
             path = store / name
             if path.exists():
                 trees.append((path, _Owner("store/metadata", False, False)))
-    for environment in (root, *retained_directories):
-        retained_group = f"retained/{environment}"
-        if environment != root:
-            # Retained releases are measured together to deduplicate hardlinks and
-            # extents, but current-root cleanup cannot reclaim their private files.
-            trees.append((environment / "builds", _Owner(retained_group, False, False)))
-        if (environment / ".garbage").exists():
-            trees.append(
-                (
-                    environment / ".garbage",
-                    _Owner(
-                        "generation-quarantine" if environment == root else retained_group,
-                        False,
-                        False,
-                    ),
-                )
-            )
-        for name in (
-            "history",
-            "journal",
-            "current",
-            "environment.json",
-            "store",
-            "cleanup.json",
-            ".lock",
-        ):
-            path = environment / name
-            if path.exists():
-                trees.append(
-                    (
-                        path,
-                        _Owner(
-                            "project/software-metadata" if environment == root else retained_group,
-                            False,
-                            False,
-                        ),
-                    )
-                )
+    if (root / ".garbage").exists():
+        trees.append((root / ".garbage", _Owner("generation-quarantine", False, False)))
+    for name in (
+        "history",
+        "journal",
+        "current",
+        "environment.json",
+        "store",
+        "cleanup.json",
+        ".lock",
+    ):
+        path = root / name
+        if path.exists():
+            trees.append((path, _Owner("project/software-metadata", False, False)))
     allocation = _allocation(
         trees,
         {store / name for name in explicit_paths} if store is not None else set(),
@@ -632,10 +581,6 @@ def space_report(root: Path) -> dict[str, object]:
         or _signature((root / "builds").stat()) != generation_directory
         or (store is not None and _signature(store.stat()) != store_directory)
         or (store is not None and pointer.read_text(encoding="utf-8").strip() != str(store))
-        or (store is not None and store_installations(store) != installations)
-        or any(
-            _signature(path.stat()) != signature for path, signature in retained_directories.items()
-        )
     ):
         allocation.update(
             complete=False,
