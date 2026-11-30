@@ -30,7 +30,7 @@ from dinkster_values.asset_folders import (
     use_asset_folders,
 )
 
-from .model_settings import ModelSettings
+from .model_settings import ModelSettings, filesystem_space
 from .mounts_api import MountService
 from .provider_credentials import ProviderCredentials
 
@@ -55,6 +55,30 @@ QUICKSTART_CHECKPOINT = AssetNeed(
 def shared_model_mounts(library: LibraryClient | None = None) -> tuple[MountDef, ...]:
     """Load model locations independently of the currently selected project library."""
     return ModelSettings.load(library).prepare()
+
+
+class ModelDownloadSpaceError(AssetError):
+    def __init__(self, folder: Path, required: int, free: int) -> None:
+        super().__init__(
+            f"Not enough room in {folder}: download needs {required:,} bytes, {free:,} bytes free."
+        )
+        self.required = required
+        self.free = free
+
+    def to_wire(self) -> dict[str, object]:
+        return {
+            "error": "model-download-space",
+            "message": str(self),
+            "requiredBytes": self.required,
+            "freeBytes": self.free,
+        }
+
+
+def require_download_space(folder: Path, size: int) -> None:
+    space = filesystem_space(folder)
+    free = space.get("freeBytes")
+    if space["status"] == "available" and isinstance(free, int) and size > free:
+        raise ModelDownloadSpaceError(folder, size, free)
 
 
 class ModelDownloads:
@@ -254,7 +278,9 @@ class ModelDownloads:
         if settings is not None:
             for location in settings.locations:
                 if any(mount.id == target.id for mount in location.mounts(0)):
-                    search_root = location.path.resolve()
+                    location_root = location.path.resolve()
+                    if search_root.is_relative_to(location_root):
+                        search_root = location_root
                     break
 
         def admit_file(selection: ModelFileSelection) -> None:
@@ -281,6 +307,7 @@ class ModelDownloads:
         if ref is not None:
             return ref
         require_target()
+        require_download_space(target.path, selected.size)
         with use_asset_folders(self.mounts.project_context(project)):
             ref = selected.download(
                 writer,

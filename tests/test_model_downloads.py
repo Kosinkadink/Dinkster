@@ -19,6 +19,128 @@ from tests.platform_support import symlink_or_skip
 from tests.test_asset_writer import one_mount_snapshot
 
 
+@pytest.mark.parametrize("oversized", [False, True])
+def test_download_through_kind_symlink_uses_destination_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, oversized: bool
+) -> None:
+    import asyncio
+    import shutil
+    from tempfile import TemporaryDirectory
+
+    from aiohttp.test_utils import TestClient, TestServer
+    from dinkster_assets import MountTable, huggingface
+    from dinkster_assets.provenance import ProvenanceStore
+    from dinkster_server import create_app
+
+    from dinkster.model_downloads import ModelDownloads, shared_model_mounts
+    from dinkster.model_downloads_api import add_model_download_routes
+    from dinkster.mounts_api import MountService
+    from tests.async_scenarios import run_scenario
+    from tests.test_mounts import SCHEMAS, make_engine
+
+    second_filesystem = Path(os.environ.get("DINKSTER_TEST_SECOND_FILESYSTEM", "/dev/shm"))
+    if not second_filesystem.is_dir():
+        pytest.skip("a second writable filesystem is required")
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path))
+    with TemporaryDirectory(prefix="dinkster-download-", dir=second_filesystem) as directory:
+        destination = Path(directory)
+        if destination.stat().st_dev == tmp_path.stat().st_dev:
+            pytest.skip("the model folder and destination must be on different filesystems")
+        models = tmp_path / "models"
+        models.mkdir()
+        symlink_or_skip(models / "diffusion_models", destination, target_is_directory=True)
+        (tmp_path / "model-settings.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "downloadLocation": "studio",
+                    "locations": [{"id": "studio", "path": str(models), "mode": "readwrite"}],
+                }
+            )
+        )
+        table = MountTable(tmp_path / "snapshot.json", index_root=tmp_path / "indexes")
+        for mount in shared_model_mounts():
+            table.add(mount, source="shared-models")
+        mounts = MountService(table, tmp_path / "mounts.toml", shared_models=True)
+        downloads = ModelDownloads(mounts, ProvenanceStore(tmp_path / "provenance.json"))
+        payload = b"model written to the second filesystem"
+        size = shutil.disk_usage(destination).free + 1 if oversized else len(payload)
+        name = "linked.safetensors"
+        transferred: list[str] = []
+
+        @contextmanager
+        def respond(url: str, **_kwargs: object) -> Generator[HTTPSResponse]:
+            if "/api/models/" in url:
+                body = {
+                    "sha": "b" * 40,
+                    "siblings": [
+                        {
+                            "rfilename": name,
+                            "size": size,
+                            "lfs": {"sha256": hashlib.sha256(payload).hexdigest(), "size": size},
+                        }
+                    ],
+                }
+                yield cast("HTTPSResponse", io.BytesIO(json.dumps(body).encode()))
+            else:
+                transferred.append(url)
+                yield cast("HTTPSResponse", io.BytesIO(payload))
+
+        monkeypatch.setattr(huggingface, "open_model_response", respond)
+
+        async def scenario() -> None:
+            app = create_app(make_engine, SCHEMAS)
+            add_model_download_routes(app, downloads)
+            async with TestClient(TestServer(app)) as client:
+                response = await client.post(
+                    "/api/models/downloads/plan",
+                    json={
+                        "name": name,
+                        "kind": "model/diffusion",
+                        "project": "work",
+                        "scope": "local",
+                        "source": f"https://huggingface.co/studio/models/resolve/main/{name}",
+                    },
+                )
+                assert response.status == 200
+                plan = await response.json()
+                assert plan["destinationSpace"]["freeBytes"] == shutil.disk_usage(destination).free
+                response = await client.post(
+                    "/api/models/downloads/start",
+                    json={
+                        "planId": plan["planId"],
+                        "consent": True,
+                    },
+                )
+                if oversized:
+                    assert response.status == 409
+                    refusal = await response.json()
+                    assert refusal["error"] == "model-download-space"
+                    assert str(models / "diffusion_models") in refusal["message"]
+                    assert refusal["requiredBytes"] == size
+                    assert refusal["freeBytes"] == shutil.disk_usage(destination).free
+                    assert transferred == []
+                    assert not list(destination.glob(".dinkster-save-*"))
+                    assert not (destination / name).exists()
+                    return
+                assert response.status == 202
+                job = await response.json()
+                async with asyncio.timeout(10):
+                    while job["status"] not in {"completed", "failed"}:
+                        await asyncio.sleep(0.01)
+                        job = await (
+                            await client.get(f"/api/models/downloads/{job['jobId']}")
+                        ).json()
+                assert job["status"] == "completed", job
+                assert (destination / name).read_bytes() == payload
+                assert (models / "diffusion_models" / name).samefile(destination / name)
+                assert job["asset"]["digest"] == digest_bytes(payload)
+                assert len(transferred) == 1
+            await mounts.close()
+
+        run_scenario(scenario())
+
+
 @pytest.mark.parametrize("indexed", [False, True])
 @pytest.mark.parametrize("authenticated", [False, True])
 @pytest.mark.parametrize("hidden_first", [False, True])

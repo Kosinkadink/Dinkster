@@ -25,7 +25,7 @@ from dinkster_server.auth import principal_for, resolve_scope
 from dinkster_server.lookups import announce_asset_kinds
 from dinkster_values.asset_folders import use_asset_folders
 
-from .model_downloads import ModelDownloads
+from .model_downloads import ModelDownloads, ModelDownloadSpaceError, require_download_space
 from .model_settings import filesystem_space
 from .project_folders import ProjectFolders
 from .provider_credentials import ProviderCredentialsError, ProviderCredentialsExpired
@@ -611,6 +611,10 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
             with job.lock:
                 job.status = "failed"
                 job.result = access_requirement(exc)
+        except ModelDownloadSpaceError as exc:
+            with job.lock:
+                job.status = "failed"
+                job.result = {"error": str(exc)}
         except Exception:
             with job.lock:
                 job.status = "failed"
@@ -670,6 +674,10 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
             or selected.target.path.resolve() != selected.root
         ):
             return web.json_response({"error": "download-destination-changed"}, status=409)
+        try:
+            require_download_space(selected.target.path, selected.selected.size)
+        except ModelDownloadSpaceError as exc:
+            return web.json_response(exc.to_wire(), status=409)
         if (
             len(jobs) >= 64
             or len(tasks) >= 4
