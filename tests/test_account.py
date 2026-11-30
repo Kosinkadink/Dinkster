@@ -1034,6 +1034,7 @@ def test_machine_sign_in_confirms_on_this_computer_with_the_install_key(identity
     session = AccountSession(_machine_services(identity), home=tmp_path)
     opened: list[str] = []
     visits: list[dict[str, tuple[int, str | None]]] = []
+    refused_pages: list[tuple[int, dict[str, str], bytes]] = []
     threads = []
 
     def open_browser(url: str) -> None:
@@ -1054,6 +1055,13 @@ def test_machine_sign_in_confirms_on_this_computer_with_the_install_key(identity
             # /start needs the token only the opened browser has. Each page then
             # answers once, and /confirm only after /start, so another local
             # process can neither take the request nor sign for its browser.
+            refused = HTTPConnection("127.0.0.1", urlsplit(local).port, timeout=5)
+            try:
+                refused.request("GET", "/start?token=guess")
+                answer = refused.getresponse()
+                refused_pages.append((answer.status, dict(answer.getheaders()), answer.read()))
+            finally:
+                refused.close()
             outcomes = {
                 "early": confirm(MACHINE_REQUEST),
                 "start without token": _local_get(local + "/start"),
@@ -1098,6 +1106,13 @@ def test_machine_sign_in_confirms_on_this_computer_with_the_install_key(identity
         assert form["client_id"] == [MACHINE_CLIENT]
         assert "machines:manage" in form["scope"][0].split()
         assert form["code_challenge_method"] == ["S256"]
+    # A refused local page is the shared sign-in failure page, never a redirect.
+    for status, headers, page in refused_pages:
+        assert status == 400 and "Location" not in headers
+        assert headers["Cache-Control"] == "no-store"
+        assert headers["Referrer-Policy"] == "no-referrer"
+        assert b"This page does not belong to a sign-in that is waiting." in page
+        assert b"<a " not in page
     for outcomes in visits:
         status, location = outcomes["start"]
         assert status == 303 and location is not None

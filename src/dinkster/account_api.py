@@ -311,7 +311,7 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
             return_url = browser_return_url(
                 request.headers.get("Origin"),
                 f"{request.scheme}://{request.host}",
-                same_origin=request.headers.get("Sec-Fetch-Site") == "same-origin",
+                same_origin=_same_origin(request),
             )
 
             def ready(url: str) -> None:

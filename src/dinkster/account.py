@@ -516,15 +516,22 @@ class AccountSession:
                 query = parse_qs(parsed.query)
                 if parsed.path in {"/start", "/confirm"}:
                     location = self.local_redirect(parsed.path, query)
-                    self.send_response(303 if location else 400)
                     if location:
+                        self.send_response(303)
                         self.send_header("Location", location)
-                    self.send_header("Content-Type", "text/plain; charset=utf-8")
-                    self.send_header("Cache-Control", "no-store")
-                    self.send_header("Referrer-Policy", "no-referrer")
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Referrer-Policy", "no-referrer")
+                        self.end_headers()
+                        return
+                    body, headers = failed_page
+                    self.send_response(400)
+                    for name, value in headers.items():
+                        self.send_header(name, value)
                     self.end_headers()
-                    if not location:
-                        self.wfile.write(b"This sign-in is not waiting for this page.")
+                    try:
+                        self.wfile.write(body)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
                     return
                 denied = len(query.get("error", [])) == 1 and "code" not in query
                 valid = (
