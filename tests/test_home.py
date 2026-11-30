@@ -3042,7 +3042,7 @@ def test_installation_facts_read_selected_records_without_starting_or_migrating(
     run_scenario(scenario())
 
 
-def test_installation_usage_counts_only_live_projects_in_its_recorded_library(
+def test_project_installation_choice_and_usage_share_saved_and_unbound_projects(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from dinkster_library import LibraryClient
@@ -3083,7 +3083,7 @@ def test_installation_usage_counts_only_live_projects_in_its_recorded_library(
 
     async def scenario() -> None:
         home = Home(installations=lambda: frozenset(roots))
-        client = TestClient(TestServer(create_home_app(home, frontend=None, library=libraries[1])))
+        client = TestClient(TestServer(create_home_app(home, frontend=None, library=libraries[0])))
         await client.start_server()
         try:
             endpoint = "/supervisor/installations/usage"
@@ -3095,9 +3095,30 @@ def test_installation_usage_counts_only_live_projects_in_its_recorded_library(
                 ([("root", str(roots[0])), ("root", str(roots[1]))], 400),
             ):
                 assert (await client.get(endpoint, params=query)).status == expected
-            for root, expected in zip(roots[:4], (1001, 2, 0, None), strict=True):
+            for root, expected in zip(roots[:4], (1003, 4, 0, None), strict=True):
                 response = await client.get(endpoint, params={"root": str(root)})
                 assert response.status == 200
+                assert await response.json() == {"root": str(root), "projects": expected}
+            choice = "/supervisor/projects/unassigned-decoy/installation"
+            assert (await (await client.get(choice)).json())["root"] == str(roots[0])
+            changed = await client.put(choice, json={"root": str(roots[2]), "revision": 1})
+            assert changed.status == 200
+            saved = await changed.json()
+            assert saved["project"]["environment"] == {
+                "id": "c" * 32,
+                "lastSnapshot": None,
+                "lastRunAt": None,
+            }
+            assert saved["root"] == str(roots[2])
+            assert (await (await client.get(choice)).json())["root"] == str(roots[2])
+            assert (
+                await client.put(choice, json={"root": str(roots[0]), "revision": 1})
+            ).status == 409
+            assert (
+                await client.put(choice, json={"root": str(roots[1]), "revision": 2})
+            ).status == 400
+            for root, expected in ((roots[0], 1002), (roots[2], 1)):
+                response = await client.get(endpoint, params={"root": str(root)})
                 assert await response.json() == {"root": str(root), "projects": expected}
             assert not (roots[3] / "environment-id").exists()
             missing = await client.get(endpoint, params={"root": str(roots[4])})

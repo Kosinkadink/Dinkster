@@ -209,7 +209,21 @@ def _dispatch(root: Path, operation: str, arguments: list[object]) -> object:
     if root not in home.known_installations():
         raise EnvironmentError("not an installation Dinkster knows")
     if operation == "project-usage":
-        return home.installation_project_usage(root)
+        roots, preferred = arguments
+        return home.installation_project_usage(
+            root,
+            frozenset(Path(value) for value in cast("list[str]", roots)),
+            Path(preferred) if isinstance(preferred, str) else None,
+        )
+    if operation == "project-choice":
+        project, roots, preferred, revision = arguments
+        return home.project_installation_choice(
+            root,
+            cast("str", project),
+            frozenset(Path(value) for value in cast("list[str]", roots)),
+            Path(preferred) if isinstance(preferred, str) else None,
+            cast("int | None", revision),
+        )
     if operation == "update-facts":
         return home_setup.update_facts(root)
     if operation == "restore-plan":
