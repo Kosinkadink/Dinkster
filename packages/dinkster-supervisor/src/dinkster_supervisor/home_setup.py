@@ -502,6 +502,8 @@ class SetupJobs:
                     cast("str", previous["channel"]),
                     cast("str | None", previous["variant"]),
                 )
+            if self._closed:
+                raise SetupRefused("setup-stopping", "The process is shutting down.")
             refusal = facts.get("refusal")
             if isinstance(refusal, dict):
                 refusal = cast("dict[str, str]", refusal)
@@ -875,13 +877,14 @@ class SetupJobs:
         return job
 
     async def close(self) -> None:
+        # A start can hold the job lock while awaiting read-only revalidation.
+        self._closed = True
+        planning = tuple(self._planning)
+        for task in planning:
+            if not task.cancelling():
+                task.cancel()
+        await asyncio.gather(*planning, return_exceptions=True)
         async with self._lock:
-            self._closed = True
-            planning = tuple(self._planning)
-            for task in planning:
-                if not task.cancelling():
-                    task.cancel()
-            await asyncio.gather(*planning, return_exceptions=True)
             if self._task is not None and not self._task.done():
                 assert self.active_job is not None
                 await self.cancel(cast("str", self.active_job["id"]))

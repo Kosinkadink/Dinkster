@@ -978,15 +978,20 @@ def test_home_source_field_refusals_and_destination_space(
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize("cancel_request", [False, True])
+@pytest.mark.parametrize("request_kind", ["plan", "cancelled-plan", "start"])
 def test_home_shutdown_reaps_pending_setup_plans(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel_request: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request_kind: str
 ) -> None:
     launch = asyncio.create_subprocess_exec
     children: list[asyncio.subprocess.Process] = []
     ready = asyncio.Event()
+    calls = 0
 
     async def stalled(*_args: object, **kwargs: Any) -> asyncio.subprocess.Process:
+        nonlocal calls
+        calls += 1
+        if request_kind == "start" and calls == 1:
+            return await launch(sys.executable, "-I", "-c", "print('{}')", **kwargs)
         child = await launch(
             sys.executable,
             "-I",
@@ -1004,30 +1009,46 @@ def test_home_shutdown_reaps_pending_setup_plans(
     monkeypatch.setattr(
         home_setup,
         "setup_facts",
-        lambda *_args: {
+        lambda root, channel, _variant: {
+            "root": str(root),
+            "channel": channel,
             "engineRelease": "engine",
             "baseId": "base",
             "variant": "linux-cpu",
             "refusal": None,
+            "gpus": [],
         },
     )
+    monkeypatch.setattr(home_setup, "library_refusal", lambda _root: None)
 
     async def scenario() -> None:
         home = Home()
         async with TestClient(TestServer(create_home_app(home, frontend=None))) as client:
-            request = asyncio.ensure_future(
-                home.setup.plan(tmp_path / "new", "nightly", None)
-                if cancel_request
-                else client.get("/supervisor/setup", params={"root": str(tmp_path / "new")})
-            )
+            if request_kind == "start":
+                response = await client.get(
+                    "/supervisor/setup", params={"root": str(tmp_path / "new")}
+                )
+                plan = (await response.json())["plan"]
+                request = asyncio.ensure_future(
+                    client.post("/supervisor/setup", json={"planId": plan["id"]})
+                )
+            else:
+                request = asyncio.ensure_future(
+                    home.setup.plan(tmp_path / "new", "nightly", None)
+                    if request_kind == "cancelled-plan"
+                    else client.get("/supervisor/setup", params={"root": str(tmp_path / "new")})
+                )
+            closing = None
             try:
                 await ready.wait()
-                if cancel_request:
+                if request_kind == "cancelled-plan":
                     request.cancel()
-                response = await client.post("/supervisor/shutdown")
+                closing = asyncio.ensure_future(client.post("/supervisor/shutdown"))
+                response = await asyncio.wait_for(asyncio.shield(closing), timeout=30)
                 assert response.status == 200
                 assert (await response.json())["status"] == "stopped"
                 assert len(children) == 1 and children[0].returncode is not None
+                assert home.setup.active_job is None
                 response = await client.get(
                     "/supervisor/setup", params={"root": str(tmp_path / "later")}
                 )
@@ -1041,6 +1062,8 @@ def test_home_shutdown_reaps_pending_setup_plans(
                     await child.wait()
                 request.cancel()
                 await asyncio.gather(request, return_exceptions=True)
+                if closing is not None:
+                    await closing
 
     run_scenario(scenario())
 
