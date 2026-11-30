@@ -68,6 +68,7 @@ revalidates it before forwarding any path bytes; missing/invalid snapshots
 return 400 and changed/unverified bindings return 409
 ``execution-binding-mismatch``. This check does not grant file access.
 
+``PUT /supervisor/installations/name`` sets a registered root's nonempty name.
 ``GET /supervisor/installations`` lists each installation's current root,
 optional stable ``installationId`` and name with its
 frontend facts (``home_frontend.InstallationFrontend``): ``wire``,
@@ -1466,6 +1467,23 @@ async def _handle_installations(request: web.Request) -> web.Response:
     return web.json_response({"installations": rows})
 
 
+async def _handle_installation_name(request: web.Request) -> web.Response:
+    from .environment_stores import display_name, installation_name
+
+    root, fields = await _installation_fields(request, {"root", "name"})
+    try:
+        name = fields.get("name")
+        if not isinstance(name, str) or not display_name(name):
+            raise ValueError("Enter a name.")
+    except ValueError as error:
+        return web.json_response({"error": "invalid-name", "message": str(error)}, status=400)
+    try:
+        saved = await asyncio.to_thread(installation_name, root, name=name)
+    except (OSError, ValueError) as error:
+        return web.json_response({"error": "name-unavailable", "message": str(error)}, status=503)
+    return web.json_response({"root": str(root), "name": saved})
+
+
 async def _handle_update_plan(request: web.Request) -> web.Response:
     root, _ = await _installation_fields(request, {"root"})
     try:
@@ -2031,6 +2049,7 @@ def create_home_app(
     app.router.add_get("/supervisor/folders", handle_folders)
     app.router.add_post("/supervisor/folders/create", handle_create_folder)
     app.router.add_get("/supervisor/installations", _handle_installations)
+    app.router.add_put("/supervisor/installations/name", _handle_installation_name)
     app.router.add_get("/supervisor/installations/facts", _handle_installation_facts)
     app.router.add_get("/supervisor/installations/space", _handle_installation_space)
     app.router.add_get("/supervisor/installations/git-refs", handle_git_refs)
