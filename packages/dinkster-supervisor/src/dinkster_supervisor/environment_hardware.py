@@ -49,8 +49,8 @@ def pci_address(value: object) -> str:
 
 def intel_runtime_version() -> str | None:
     """Read Level Zero library metadata without loading a GPU runtime."""
+    output = hardware_command([shutil.which("ldconfig") or "/sbin/ldconfig", "-p"])
     try:
-        output = hardware_command([shutil.which("ldconfig") or "/sbin/ldconfig", "-p"])
         for line in output.splitlines():
             if (
                 line.strip().startswith("libze_intel_gpu.so.1 ")
@@ -61,7 +61,7 @@ def intel_runtime_version() -> str | None:
                 match = re.fullmatch(r"libze_intel_gpu\.so\.(\d+\.\d+\.\d+)", library.name)
                 if match:
                     return match[1]
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (OSError, ValueError):
         pass
     return None
 
@@ -100,9 +100,12 @@ def card_inventory() -> list[GraphicsCard] | None:
                                 continue
                             if not any((device / "drm").glob("renderD*")):
                                 continue
-                            card["driver"] = intel_runtime_version()
                         except OSError:
                             continue
+                        try:
+                            card["driver"] = intel_runtime_version()
+                        except (OSError, subprocess.SubprocessError):
+                            card["detectionError"] = "detection-tool-failed"
                         try:
                             card["name"] = (device / "product_name").read_text().strip() or card[
                                 "name"
@@ -447,6 +450,11 @@ def unusable_cards(
             "name": card["name"] or None,
             "vendor": vendor,
         }
+        if vendor == "intel" and bases:
+            facts["minimumDriver"] = min(
+                (cast("dict[str, str]", base[vendor])["minimumDriver"] for base in bases),
+                key=version,
+            )
         if not bases:
             facts["reason"] = "no-published-build"
         elif error := card.get("detectionError"):
@@ -457,6 +465,8 @@ def unusable_cards(
                     {"nvidia": "nvidia-smi", "amd": "amd-smi", "intel": "xpu-smi"}[vendor],
                 ),
             )
+        elif vendor == "intel" and card["driver"] is None:
+            facts.update(reason="driver-too-old", driver=None)
         elif card["driver"] is None or (vendor == "nvidia" and card["computeCapability"] is None):
             facts.update(
                 reason="detection-tool-failed",

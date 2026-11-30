@@ -2752,6 +2752,8 @@ def test_catalog_offers_linux_intel_without_vendor_tools(
     def command(arguments: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
         if Path(arguments[0]).name != "ldconfig":
             raise FileNotFoundError(arguments[0])
+        if runtime == "failed":
+            raise subprocess.CalledProcessError(1, arguments)
         library = tmp_path / f"libze_intel_gpu.so.{runtime}"
         library.touch()
         return subprocess.CompletedProcess(
@@ -2794,11 +2796,18 @@ def test_catalog_offers_linux_intel_without_vendor_tools(
     result = catalog()
     assert [choice["variant"] for choice in result["choices"]] == ["fixture-cpu"]
     assert result["unusableCards"][0]["reason"] == "driver-too-old"
+    assert result["unusableCards"][0]["minimumDriver"] == "1.18.40196"
     runtime = "unknown"
     result = catalog()
     assert result["variant"] is None
     assert [choice["variant"] for choice in result["choices"]] == ["fixture-cpu"]
+    assert result["unusableCards"][0]["reason"] == "driver-too-old"
+    assert result["unusableCards"][0]["minimumDriver"] == "1.18.40196"
+    assert result["unusableCards"][0]["driver"] is None
+    runtime = "failed"
+    result = catalog()
     assert result["unusableCards"][0]["reason"] == "detection-tool-failed"
+    assert result["unusableCards"][0]["minimumDriver"] == "1.18.40196"
     assert result["unusableCards"][0]["tool"] == "libze_intel_gpu"
     (device / "vendor").write_text("0x9999")
     assert catalog()["unusableCards"] == []
