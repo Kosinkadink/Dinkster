@@ -29,7 +29,7 @@ class RowNames(Node):
                 Input("noise_seed", number, default=7.0, widget=widget),
                 Input("Strength", number, default=0.5, widget=widget),
                 Input("VAE", number, default=1.0, widget=widget),
-                Input("Blur_Radius (px)", number, default=2.0, widget=widget),
+                Input("Blur_Radius_px", number, default=2.0, widget=widget),
                 Input(
                     "a_very_long_raw_input_name_that_needs_truncation",
                     number,
