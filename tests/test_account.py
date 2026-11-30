@@ -1027,7 +1027,7 @@ def test_machine_sign_in_confirms_on_this_computer_with_the_install_key(identity
         identity["challenge"] = form["code_challenge"][0]
 
         def visit() -> None:
-            local = url.removesuffix("/start")
+            local = url.split("/start?", 1)[0]
 
             def confirm(request_uri: str) -> tuple[int, str | None]:
                 return _local_get(
@@ -1036,9 +1036,15 @@ def test_machine_sign_in_confirms_on_this_computer_with_the_install_key(identity
                     + urlencode({"request_uri": request_uri, "challenge": "identity-challenge"})
                 )
 
-            # Each page answers once, and /confirm only after /start, so another
-            # local process can neither take the request nor sign for its browser.
-            outcomes = {"early": confirm(MACHINE_REQUEST), "start": _local_get(url)}
+            # /start needs the token only the opened browser has. Each page then
+            # answers once, and /confirm only after /start, so another local
+            # process can neither take the request nor sign for its browser.
+            outcomes = {
+                "early": confirm(MACHINE_REQUEST),
+                "start without token": _local_get(local + "/start"),
+                "start with another token": _local_get(local + "/start?token=guess"),
+                "start": _local_get(url),
+            }
             outcomes["start again"] = _local_get(url)
             outcomes["foreign"] = confirm(MACHINE_REQUEST + "-other")
             outcomes["own"] = confirm(MACHINE_REQUEST)
@@ -1069,7 +1075,9 @@ def test_machine_sign_in_confirms_on_this_computer_with_the_install_key(identity
     assert first["public_key"][0] not in session.state_path.read_text()
     for url, form in zip(opened, (first, second), strict=True):
         port = urlsplit(form["redirect_uri"][0]).port
-        assert url == f"http://127.0.0.1:{port}/start"
+        start = urlsplit(url)
+        assert f"{start.scheme}://{start.netloc}{start.path}" == f"http://127.0.0.1:{port}/start"
+        assert len(parse_qs(start.query)["token"][0]) >= 32
         assert form["local_port"] == [str(port)]
         assert form["client_id"] == [MACHINE_CLIENT]
         assert "machines:manage" in form["scope"][0].split()
@@ -1084,7 +1092,14 @@ def test_machine_sign_in_confirms_on_this_computer_with_the_install_key(identity
             "request_uri": [MACHINE_REQUEST],
             "local": ["1"],
         }
-        for refused in ("early", "start again", "foreign", "own again"):
+        for refused in (
+            "early",
+            "start without token",
+            "start with another token",
+            "start again",
+            "foreign",
+            "own again",
+        ):
             assert outcomes[refused] == (400, None)
         status, location = outcomes["own"]
         assert status == 303 and location is not None

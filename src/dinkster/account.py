@@ -429,9 +429,11 @@ class AccountSession:
         issuer = self.services.identity_base
         # The pending machine request this listener answers /start and /confirm for.
         pending: dict[str, str] = {}
-        # /start and /confirm each answer once, /confirm only after /start, so
-        # another local process cannot take the request or have a browser of
-        # its own confirmed for it without racing this person's browser.
+        # /start answers only with this sign-in's unguessable token, which only
+        # the opened browser receives. /start and /confirm each answer once,
+        # /confirm only after /start, so another local process can neither take
+        # the request nor have a browser of its own confirmed for it.
+        start_token = secrets.token_urlsafe(32)
         served: set[str] = set()
         machine_key: Ed25519PrivateKey | None = None
 
@@ -452,6 +454,11 @@ class AccountSession:
                 if path in served or (path == "/confirm" and "/start" not in served):
                     return None
                 if path == "/start":
+                    token = query.get("token", [""])
+                    if len(token) != 1 or not secrets.compare_digest(
+                        token[0].encode(), start_token.encode()
+                    ):
+                        return None
                     served.add(path)
                     return (
                         issuer
@@ -581,7 +588,7 @@ class AccountSession:
                         + urlencode({"client_id": client_id, "request_uri": pending["request_uri"]})
                     )
                     timeout = min(timeout, lifetime)
-                    url = f"http://127.0.0.1:{server.server_port}/start"
+                    url = f"http://127.0.0.1:{server.server_port}/start?token={start_token}"
                 try:
                     attempt.check()
                     open_browser(url)

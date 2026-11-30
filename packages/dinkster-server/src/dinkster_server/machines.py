@@ -228,6 +228,10 @@ def add_machine_routes(
         principal: Principal, worker: WorkerInfo, approved: MachineIdentity | None
     ) -> dict[str, object]:
         source = store.trust_source(principal, worker.machine_id, approved)
+        if source is None and principal.is_operator:
+            # An administrator's switch also covers deployment values, so it
+            # shows, and can clear, a deployment mark another one set.
+            source = store.trust_source(principal, worker.machine_id, approved, owner="deployment")
         return {
             "name": worker.name,
             "status": worker.status,

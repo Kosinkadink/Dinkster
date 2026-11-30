@@ -1261,6 +1261,11 @@ def test_secret_node_queues_only_to_a_machine_its_account_trusts(tmp_path: Path)
                         {"local": frozenset({"jobs:submit", "settings:write"})},
                         issuer="https://id.invalid",
                     ),
+                    "admin2": Principal(
+                        "admin2",
+                        {"local": frozenset({"jobs:submit", "settings:write"})},
+                        issuer="https://id.invalid",
+                    ),
                 }
             ),
             workers=lambda: tuple(peers),
@@ -1382,7 +1387,15 @@ def test_secret_node_queues_only_to_a_machine_its_account_trusts(tmp_path: Path)
             assert "action" not in (await refused.json())["problems"][0]
             await trust(True, "admin")
             assert (await submit("carol")).status == 202
-            await trust(False, "admin")
+            # Another administrator sees that deployment mark and can clear it.
+            listed = await client.get("/api/machines", headers={"Authorization": "Bearer admin2"})
+            row = (await listed.json())["machines"][1]
+            assert (row["trusted"], row["trustSource"], row["canChangeTrust"]) == (
+                True,
+                "marked",
+                True,
+            )
+            await trust(False, "admin2")
             assert (await submit("carol")).status == 409
 
     run_scenario(scenario())
