@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import secrets
+import socket
 from dataclasses import dataclass, field, replace
 from typing import cast
 from urllib.parse import urlsplit
@@ -15,7 +16,13 @@ from dinkster_library import LibraryError
 from dinkster_server.auth import BROWSER_AUTH_KEY, Principal, principal_for
 from dinkster_server.projects import PROJECTS_KEY
 
-from .account import AccountError, AccountSession, AccountSignIn
+from .account import (
+    AccountError,
+    AccountSession,
+    AccountSignIn,
+    AccountSignInDenied,
+    AccountSignInExpired,
+)
 
 _HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 _COOKIE = "dinkster_account"
@@ -159,12 +166,16 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
                 "signIn": {"state": "idle"},
             }
         if pending is not None and pending.task is not None and not pending.task.done():
+            sign_in: dict[str, object] = {"state": "pending"}
+            if account.services.machine_client_id:
+                # The code stays behind its own route, so status never carries it.
+                sign_in.update(machineSignIn=True, computerName=socket.gethostname())
             return {
                 "available": True,
                 **availability,
                 "signedIn": False,
                 "profile": None,
-                "signIn": {"state": "pending"},
+                "signIn": sign_in,
             }
         try:
             result = (
@@ -257,6 +268,10 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
                             principal_id=subject,
                             browser_session_id=browser.revision,
                         )
+                except AccountSignInDenied:
+                    flow.error = "account-sign-in-denied"
+                except AccountSignInExpired:
+                    flow.error = "account-sign-in-expired"
                 except (AccountError, OSError):
                     flow.error = "account-sign-in-failed"
                 finally:
@@ -288,6 +303,20 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
             if was_pending:
                 response.del_cookie(_COOKIE, path="/")
             return response
+
+    async def code(request: web.Request) -> web.Response:
+        owner = authority(request)
+        if not local_browser(request):
+            return reply({"error": "account-sign-in-requires-engine-machine"}, 409)
+        async with control:
+            flow = pending
+            if flow is None or flow.task is None or flow.task.done():
+                flow = None
+            if flow is not None and flow.owner != owner:
+                return reply({"error": "account-sign-in-owner-required"}, 403)
+            if flow is None or not flow.attempt.code:
+                return reply({"error": "account-sign-in-code-unavailable"}, 409)
+            return reply({"code": flow.attempt.code})
 
     async def sign_out(request: web.Request) -> web.Response:
         owner = authority(request)
@@ -394,5 +423,6 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
     app.router.add_put("/api/account/projects/{project}", link_project)
     app.router.add_post("/api/account/sign-in", start)
     app.router.add_delete("/api/account/sign-in", cancel)
+    app.router.add_post("/api/account/sign-in/code", code)
     app.router.add_post("/api/account/sign-out", sign_out)
     app.on_cleanup.append(cleanup)

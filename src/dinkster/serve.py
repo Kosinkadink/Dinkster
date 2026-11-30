@@ -1077,6 +1077,11 @@ def main(argv: list[str] | None = None) -> None:
         help="custom account identity service URL",
     )
     parser.add_argument(
+        "--account-machine-client-id",
+        default=os.environ.get("DINKSTER_ACCOUNT_MACHINE_CLIENT_ID"),
+        help="admin-registered native client that may trust this machine with account secrets",
+    )
+    parser.add_argument(
         "--remote-catalog-base",
         default=os.environ.get(_REMOTE_CATALOG_BASE_ENV),
         metavar="URL",
@@ -1650,6 +1655,7 @@ def _serve(
             identity_base=args.account_identity_base,
             catalog_base=args.remote_catalog_base,
             gateway_base=args.remote_gateway_base,
+            machine_client_id=args.account_machine_client_id,
         )
     except ValueError as exc:
         parser.error(str(exc))
@@ -1783,6 +1789,7 @@ def _serve(
         "DINKSTER_SERVICES",
         "DINKSTER_ACCOUNT_ROOT",
         "DINKSTER_ACCOUNT_IDENTITY_BASE",
+        "DINKSTER_ACCOUNT_MACHINE_CLIENT_ID",
         _REMOTE_CATALOG_BASE_ENV,
         _REMOTE_GATEWAY_BASE_ENV,
         _REMOTE_AUTH_TOKEN_FILE_ENV,

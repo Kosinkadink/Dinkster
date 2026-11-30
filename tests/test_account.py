@@ -14,6 +14,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import cast
@@ -24,17 +25,28 @@ from urllib.request import Request, urlopen
 import pytest
 from aiohttp import ClientSession, WSServerHandshakeError, web
 from aiohttp.test_utils import TestClient, TestServer
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from dinkster_library import AsyncLibraryClient, LibraryClient
 from dinkster_server.auth import Principal, handle_ws_ticket, install_auth, principal_for
 from dinkster_server.projects import PROJECTS_KEY, project_request
 
-from dinkster.account import AccountError, AccountSession, AccountSignIn
+from dinkster.account import (
+    AccountError,
+    AccountSession,
+    AccountSignIn,
+    AccountSignInDenied,
+    AccountSignInExpired,
+)
 from dinkster.account_api import add_account_routes
 from dinkster.cli import main
 from dinkster.services import resolve_services
 from tests.async_scenarios import run_scenario
 
 PROJECT = "89790f18-fdad-4f48-bf67-823fdddb89da"
+MACHINE_CLIENT = "native-machine-client"
+MACHINE_REQUEST = "urn:dinkster:machine-request:pending-sign-in"
+MACHINE_CODE = "KQ7M-2XPD"
 
 
 def _legacy_selection(
@@ -117,12 +129,26 @@ def identity():
                 assert document["grant_types"] == ["authorization_code", "refresh_token"]
                 assert document["redirect_uris"][0].startswith("http://127.0.0.1:")
                 self.reply({"client_id": "public-install-client"})
+            elif self.path == "/oauth/machine-requests":
+                observed.setdefault("machine_requests", []).append(parse_qs(raw.decode()))
+                self.reply(
+                    {
+                        "request_uri": MACHINE_REQUEST,
+                        "user_code": MACHINE_CODE,
+                        "expires_in": observed.get("machine_lifetime", 600),
+                    },
+                    201,
+                )
+            elif self.path == "/oauth/machine-requests/cancel":
+                observed.setdefault("machine_cancels", []).append(parse_qs(raw.decode()))
+                self.send_response(204)
+                self.end_headers()
             elif self.path == "/token":
                 fields = parse_qs(raw.decode())
                 if observed.get("lost_refresh") and fields["grant_type"] == ["refresh_token"]:
                     self.connection.close()
                     return
-                assert fields["client_id"] == ["public-install-client"]
+                assert fields["client_id"] == [observed.get("client_id", "public-install-client")]
                 if fields["grant_type"] == ["authorization_code"]:
                     assert fields["code"] == ["one-use-code"]
                     challenge = (
@@ -883,6 +909,228 @@ def test_cancel_during_exchange_never_saves_late_tokens(identity, tmp_path):
     assert not session.token_path.exists()
 
 
+def _local_get(url: str) -> tuple[int, str | None]:
+    parsed = urlsplit(url)
+    connection = HTTPConnection(parsed.hostname or "", parsed.port, timeout=5)
+    try:
+        connection.request("GET", f"{parsed.path}?{parsed.query}" if parsed.query else parsed.path)
+        response = connection.getresponse()
+        response.read()
+        return response.status, response.getheader("Location")
+    finally:
+        connection.close()
+
+
+def _machine_services(identity: dict):
+    identity["client_id"] = MACHINE_CLIENT
+    return resolve_services(
+        identity_base=identity["base"],
+        catalog_base=identity["base"],
+        machine_client_id=MACHINE_CLIENT,
+    )
+
+
+def _callback(form: dict, identity: dict, **result: str) -> str:
+    return (
+        form["redirect_uri"][0]
+        + "?"
+        + urlencode({"state": form["state"][0], "iss": identity["base"], **result})
+    )
+
+
+def _unpadded(value: str) -> bytes:
+    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+
+
+def test_machine_sign_in_confirms_on_this_computer_with_the_install_key(identity, tmp_path):
+    session = AccountSession(_machine_services(identity), home=tmp_path)
+    opened: list[str] = []
+    visits: list[dict[str, tuple[int, str | None]]] = []
+    threads = []
+
+    def open_browser(url: str) -> None:
+        opened.append(url)
+        form = identity["machine_requests"][-1]
+        identity["challenge"] = form["code_challenge"][0]
+
+        def visit() -> None:
+            local = url.removesuffix("/start")
+            outcomes = {"start": _local_get(url)}
+            for name, request_uri in (("foreign", MACHINE_REQUEST + "-other"), ("own", None)):
+                outcomes[name] = _local_get(
+                    local
+                    + "/confirm?"
+                    + urlencode(
+                        {
+                            "request_uri": request_uri or MACHINE_REQUEST,
+                            "challenge": "identity-challenge",
+                        }
+                    )
+                )
+            visits.append(outcomes)
+            _local_get(_callback(form, identity, code="one-use-code"))
+
+        thread = threading.Thread(target=visit, daemon=True)
+        thread.start()
+        threads.append(thread)
+
+    session.login(open_browser=open_browser, timeout=5)
+    session.login(open_browser=open_browser, timeout=5)
+    for thread in threads:
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+    assert session.state_path.exists()
+    assert not any(path == "/register" for path, _ in identity["requests"])
+    first, second = identity["machine_requests"]
+    # One key per install: a later sign-in proves the same machine.
+    assert first["public_key"] == second["public_key"]
+    stored = serialization.load_pem_private_key(session.machine_key_path.read_bytes(), None)
+    assert isinstance(stored, Ed25519PrivateKey)
+    public = stored.public_key()
+    assert _unpadded(first["public_key"][0]) == public.public_bytes_raw()
+    if os.name != "nt":
+        assert session.machine_key_path.stat().st_mode & 0o777 == 0o600
+    assert first["public_key"][0] not in session.state_path.read_text()
+    for url, form in zip(opened, (first, second), strict=True):
+        port = urlsplit(form["redirect_uri"][0]).port
+        assert url == f"http://127.0.0.1:{port}/start"
+        assert form["local_port"] == [str(port)]
+        assert form["client_id"] == [MACHINE_CLIENT]
+        assert "machines:manage" in form["scope"][0].split()
+        assert form["code_challenge_method"] == ["S256"]
+    for outcomes in visits:
+        status, location = outcomes["start"]
+        assert status == 303 and location is not None
+        start = urlsplit(location)
+        assert f"{start.scheme}://{start.netloc}{start.path}" == identity["base"] + "/authorize"
+        assert parse_qs(start.query) == {
+            "client_id": [MACHINE_CLIENT],
+            "request_uri": [MACHINE_REQUEST],
+            "local": ["1"],
+        }
+        assert outcomes["foreign"] == (400, None)
+        status, location = outcomes["own"]
+        assert status == 303 and location is not None
+        confirm = urlsplit(location)
+        assert f"{confirm.scheme}://{confirm.netloc}{confirm.path}" == (
+            identity["base"] + "/authorize/local-confirm"
+        )
+        fields = parse_qs(confirm.query)
+        assert fields["client_id"] == [MACHINE_CLIENT]
+        assert fields["request_uri"] == [MACHINE_REQUEST]
+        assert fields["challenge"] == ["identity-challenge"]
+        public.verify(
+            _unpadded(fields["signature"][0]),
+            b"dinkster-machine-local-confirm\0"
+            + identity["base"].encode()
+            + b"\0"
+            + MACHINE_REQUEST.encode()
+            + b"\0identity-challenge",
+        )
+    assert "machine_cancels" not in identity
+
+
+def test_machine_sign_in_ends_its_pending_request_when_it_fails(identity, tmp_path):
+    session = AccountSession(_machine_services(identity), home=tmp_path)
+    attempt = AccountSignIn()
+    with pytest.raises(AccountError, match="cancelled"):
+        session.login(open_browser=lambda _: attempt.cancel(), timeout=5, sign_in=attempt)
+    assert attempt.code == ""
+    # Identity's shorter request lifetime bounds the wait.
+    identity["machine_lifetime"] = 1
+    started = time.monotonic()
+    with pytest.raises(AccountSignInExpired):
+        session.login(open_browser=lambda _: None, timeout=30)
+    assert time.monotonic() - started < 10
+    threads = []
+
+    def deny(_: str) -> None:
+        form = identity["machine_requests"][-1]
+        thread = threading.Thread(
+            target=_local_get, args=(_callback(form, identity, error="access_denied"),)
+        )
+        thread.start()
+        threads.append(thread)
+
+    with pytest.raises(AccountSignInDenied):
+        session.login(open_browser=deny, timeout=5)
+    for thread in threads:
+        thread.join(timeout=5)
+    assert (
+        identity["machine_cancels"]
+        == [{"client_id": [MACHINE_CLIENT], "request_uri": [MACHINE_REQUEST]}] * 3
+    )
+    assert not session.state_path.exists()
+    assert not any(path == "/token" for path, _ in identity["requests"])
+
+
+def test_machine_sign_in_code_reaches_only_its_owner_on_this_computer(identity, tmp_path):
+    run_scenario(_machine_sign_in_code(identity, tmp_path))
+
+
+async def _machine_sign_in_code(identity, tmp_path):
+    class Auth:
+        async def authenticate(self, token):
+            if token in {"operator", "other"}:
+                return Principal(
+                    "owner" if token == "operator" else "other",
+                    {"*": frozenset({"settings:read", "settings:write"})},
+                )
+            return None
+
+    session = AccountSession(_machine_services(identity), home=tmp_path)
+    app = web.Application()
+    install_auth(app, Auth())
+    add_account_routes(app, session)
+    owner = {"Authorization": "Bearer operator"}
+    async with TestClient(TestServer(app)) as client:
+        started = await client.post("/api/account/sign-in", json={}, headers=owner)
+        assert started.status == 202
+        assert MACHINE_CODE not in await started.text()
+        assert urlsplit((await started.json())["authorizationUrl"]).path == "/start"
+        status = await client.get("/api/account", headers=owner)
+        assert MACHINE_CODE not in await status.text()
+        assert (await status.json())["signIn"] == {
+            "state": "pending",
+            "machineSignIn": True,
+            "computerName": socket.gethostname(),
+        }
+        other = await client.post(
+            "/api/account/sign-in/code", headers={"Authorization": "Bearer other"}
+        )
+        assert other.status == 403
+        assert MACHINE_CODE not in await other.text()
+        remote = await client.post(
+            "/api/account/sign-in/code", headers={**owner, "Host": "remote.example"}
+        )
+        assert remote.status == 409
+        assert MACHINE_CODE not in await remote.text()
+        code = await client.post("/api/account/sign-in/code", headers=owner)
+        assert code.status == 200
+        assert code.headers["Cache-Control"] == "no-store"
+        assert await code.json() == {"code": MACHINE_CODE}
+        await client.delete("/api/account/sign-in", headers=owner)
+        assert identity["machine_cancels"] == [
+            {"client_id": [MACHINE_CLIENT], "request_uri": [MACHINE_REQUEST]}
+        ]
+        ended = await client.post("/api/account/sign-in/code", headers=owner)
+        assert ended.status == 409
+        assert MACHINE_CODE not in await ended.text()
+        await client.post("/api/account/sign-in", json={}, headers=owner)
+        form = identity["machine_requests"][-1]
+
+        def deny() -> None:
+            assert _local_get(_callback(form, identity, error="access_denied"))[0] == 200
+
+        await asyncio.to_thread(deny)
+        async with asyncio.timeout(5):
+            while (
+                state := (await (await client.get("/api/account", headers=owner)).json())["signIn"]
+            )["state"] == "pending":
+                await asyncio.sleep(0.01)
+        assert state == {"state": "failed", "error": "account-sign-in-denied"}
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 def test_browser_account_native_flow_cancel_profile_and_local_logout(identity, tmp_path, legacy):
     if legacy:
@@ -932,6 +1180,8 @@ async def _browser_account_native_flow(identity, tmp_path):
         choices = await client.get("/api/account/projects")
         assert choices.status == 409
         assert await choices.json() == {"error": "account-sign-in-pending"}
+        code = await client.post("/api/account/sign-in/code")
+        assert code.status == 409
         fields = parse_qs(urlsplit(pending["authorizationUrl"]).query)
         assert fields["nonce"]
         duplicate = await client.post("/api/account/sign-in", json={})

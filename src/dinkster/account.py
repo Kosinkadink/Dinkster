@@ -23,6 +23,8 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import UUID
 
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from dinkster_library import LibraryClient, LibraryError
 
 from .services import Services, resolve_services
@@ -30,10 +32,19 @@ from .setup import default_project
 from .storelock import hold_lock
 
 _SCOPE = "openid profile email projects:gateway offline_access"
+_LOCAL_CONFIRM = "dinkster-machine-local-confirm"
 
 
 class AccountError(ValueError):
     """Sign-in or current project authority is unavailable."""
+
+
+class AccountSignInDenied(AccountError):
+    """Identity answered the sign-in with access_denied."""
+
+
+class AccountSignInExpired(AccountError):
+    """The sign-in was not finished before its time ran out."""
 
 
 class AccountSignIn:
@@ -42,6 +53,9 @@ class AccountSignIn:
     def __init__(self) -> None:
         self.cancelled = threading.Event()
         self.lock = threading.Lock()
+        # The single-use code of a pending machine sign-in, for the app to show
+        # only when the person asks for it.
+        self.code = ""
 
     def cancel(self) -> None:
         with self.lock:
@@ -70,6 +84,10 @@ def _private_write(path: Path, value: str) -> None:
         os.replace(temporary, path)
     finally:
         Path(temporary).unlink(missing_ok=True)
+
+
+def _base64url(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
 
 def _text(document: Mapping[str, object], key: str) -> str:
@@ -123,6 +141,7 @@ class AccountSession:
         self.state_path = root.expanduser() / "accounts" / key / "session.json"
         self.token_path = root.expanduser() / "gateway-tokens" / key / "access-token"
         self.lock_path = self.state_path.with_suffix(".lock")
+        self.machine_key_path = self.state_path.with_name("machine-key.pem")
         self.run_token_directory = self.token_path.parent / "runs"
         self._runs: dict[str, tuple[str, str, float] | None] = {}
 
@@ -133,6 +152,7 @@ class AccountSession:
         token: str | None = None,
         document: Mapping[str, object] | None = None,
         form: Mapping[str, str] | None = None,
+        timeout: float = 15,
     ) -> object:
         headers = {"Accept": "application/json"}
         data = None
@@ -146,7 +166,7 @@ class AccountSession:
             headers["Content-Type"] = "application/x-www-form-urlencoded"
         request = Request(self.services.identity_base + path, data=data, headers=headers)
         try:
-            with build_opener(_NoRedirect()).open(request, timeout=15) as response:
+            with build_opener(_NoRedirect()).open(request, timeout=timeout) as response:
                 raw = response.read(1024 * 1024 + 1)
                 if len(raw) > 1024 * 1024:
                     raise AccountError("Identity response exceeds the account response limit")
@@ -172,6 +192,26 @@ class AccountSession:
         if not isinstance(value, dict):
             raise AccountError("Identity response must be an object")
         return cast("dict[str, object]", value)
+
+    def _machine_key(self) -> Ed25519PrivateKey:
+        """Load this install's machine key, creating it on first machine sign-in."""
+        try:
+            key = serialization.load_pem_private_key(self.machine_key_path.read_bytes(), None)
+        except FileNotFoundError:
+            key = Ed25519PrivateKey.generate()
+            _private_write(
+                self.machine_key_path,
+                key.private_bytes(
+                    serialization.Encoding.PEM,
+                    serialization.PrivateFormat.PKCS8,
+                    serialization.NoEncryption(),
+                ).decode("ascii"),
+            )
+        except (OSError, ValueError):
+            raise AccountError("Machine key is unreadable") from None
+        if not isinstance(key, Ed25519PrivateKey):
+            raise AccountError("Machine key is unreadable")
+        return key
 
     def _read(self) -> dict[str, object]:
         try:
@@ -272,10 +312,20 @@ class AccountSession:
         client_id: str | None = None,
         sign_in: AccountSignIn | None = None,
     ) -> None:
+        """Sign this install in through the browser and the loopback callback.
+
+        With a machine client, identity holds the sign-in as a pending request
+        bound to this install's machine key. The browser opens the loopback
+        /start page, so identity can confirm it on this computer through /confirm
+        without a typed code; any other browser needs the code the app shows.
+        """
         attempt = sign_in or AccountSignIn()
         attempt.check()
         if not math.isfinite(timeout) or timeout <= 0:
             raise AccountError("Sign-in timeout must be positive and finite")
+        machine_client = self.services.machine_client_id
+        if machine_client:
+            client_id = machine_client
         state_value = secrets.token_urlsafe(32)
         verifier = secrets.token_urlsafe(48)
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(
@@ -283,6 +333,9 @@ class AccountSession:
         )
         received: dict[str, str] = {}
         issuer = self.services.identity_base
+        # The pending machine request this listener answers /start and /confirm for.
+        pending: dict[str, str] = {}
+        machine_key: Ed25519PrivateKey | None = None
 
         class Callback(BaseHTTPRequestHandler):
             def setup(self) -> None:
@@ -292,9 +345,65 @@ class AccountSession:
             def log_message(self, format: str, *args: object) -> None:
                 pass
 
+            def local_redirect(self, path: str, query: dict[str, list[str]]) -> str | None:
+                # Answered without network work, so identity's round trip through
+                # this computer stays well under its limit.
+                request_uri = pending.get("request_uri")
+                if received or not request_uri or machine_key is None:
+                    return None
+                if path == "/start":
+                    return (
+                        issuer
+                        + "/authorize?"
+                        + urlencode(
+                            {
+                                "client_id": pending["client_id"],
+                                "request_uri": request_uri,
+                                "local": "1",
+                            }
+                        )
+                    )
+                if (
+                    path != "/confirm"
+                    or query.get("request_uri") != [request_uri]
+                    or len(query.get("challenge", [])) != 1
+                ):
+                    return None
+                local_challenge = query["challenge"][0]
+                signature = machine_key.sign(
+                    b"\0".join(
+                        value.encode("utf-8")
+                        for value in (_LOCAL_CONFIRM, issuer, request_uri, local_challenge)
+                    )
+                )
+                return (
+                    issuer
+                    + "/authorize/local-confirm?"
+                    + urlencode(
+                        {
+                            "client_id": pending["client_id"],
+                            "request_uri": request_uri,
+                            "challenge": local_challenge,
+                            "signature": _base64url(signature),
+                        }
+                    )
+                )
+
             def do_GET(self) -> None:
                 parsed = urlsplit(self.path)
                 query = parse_qs(parsed.query)
+                if parsed.path in {"/start", "/confirm"}:
+                    location = self.local_redirect(parsed.path, query)
+                    self.send_response(303 if location else 400)
+                    if location:
+                        self.send_header("Location", location)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Referrer-Policy", "no-referrer")
+                    self.end_headers()
+                    if not location:
+                        self.wfile.write(b"This sign-in is not waiting for this page.")
+                    return
                 denied = len(query.get("error", [])) == 1 and "code" not in query
                 valid = (
                     parsed.path == "/callback"
@@ -336,51 +445,89 @@ class AccountSession:
                         },
                     )
                     client_id = _text(registered, "client_id")
-                parameters = urlencode(
-                    {
-                        "response_type": "code",
-                        "client_id": client_id,
-                        "redirect_uri": redirect,
-                        "scope": _SCOPE,
-                        "state": state_value,
-                        "nonce": secrets.token_urlsafe(32),
-                        "code_challenge": challenge.decode(),
-                        "code_challenge_method": "S256",
-                        "resource": issuer,
-                    }
-                )
-                attempt.check()
-                open_browser(issuer + "/authorize?" + parameters)
-                deadline = time.monotonic() + timeout
-                while not received and time.monotonic() < deadline:
-                    attempt.check()
-                    server.handle_request()
-                attempt.check()
-                if not received:
-                    raise AccountError("Account sign-in timed out")
-                if "error" in received:
-                    raise AccountError("Account consent was refused")
-                result = self._object(
-                    "/token",
-                    form={
-                        "grant_type": "authorization_code",
-                        "client_id": client_id,
-                        "code": received["code"],
-                        "redirect_uri": redirect,
-                        "code_verifier": verifier,
-                    },
-                )
-                state: dict[str, object] = {
-                    "format": "dinkster.account/1",
+                parameters = {
+                    "response_type": "code",
                     "client_id": client_id,
-                    "session_id": secrets.token_hex(32),
+                    "redirect_uri": redirect,
+                    "scope": _SCOPE + " machines:manage" if machine_client else _SCOPE,
+                    "state": state_value,
+                    "nonce": secrets.token_urlsafe(32),
+                    "code_challenge": challenge.decode(),
+                    "code_challenge_method": "S256",
+                    "resource": issuer,
                 }
-                self._accept_oauth(state, result)
-                with attempt.lock:
+                url = issuer + "/authorize?" + urlencode(parameters)
+                if machine_client:
+                    machine_key = self._machine_key()
                     attempt.check()
-                    self.token_path.unlink(missing_ok=True)
-                    self._clear_run_tokens()
-                    self._save(state)
+                    created = self._object(
+                        "/oauth/machine-requests",
+                        form={
+                            **parameters,
+                            "public_key": _base64url(machine_key.public_key().public_bytes_raw()),
+                            "local_port": str(server.server_port),
+                        },
+                    )
+                    lifetime = created.get("expires_in")
+                    if type(lifetime) is not int or lifetime < 1:
+                        raise AccountError("Identity response requires a positive expires_in")
+                    pending.update(client_id=client_id, request_uri=_text(created, "request_uri"))
+                    attempt.code = _text(created, "user_code")
+                    timeout = min(timeout, lifetime)
+                    url = f"http://127.0.0.1:{server.server_port}/start"
+                try:
+                    attempt.check()
+                    open_browser(url)
+                    deadline = time.monotonic() + timeout
+                    while not received and time.monotonic() < deadline:
+                        attempt.check()
+                        server.handle_request()
+                    attempt.check()
+                    if not received:
+                        raise AccountSignInExpired("Account sign-in timed out")
+                    if "error" in received:
+                        if received["error"] == "access_denied":
+                            raise AccountSignInDenied("Account consent was refused")
+                        raise AccountError("Account consent was refused")
+                    result = self._object(
+                        "/token",
+                        form={
+                            "grant_type": "authorization_code",
+                            "client_id": client_id,
+                            "code": received["code"],
+                            "redirect_uri": redirect,
+                            "code_verifier": verifier,
+                        },
+                    )
+                    state: dict[str, object] = {
+                        "format": "dinkster.account/1",
+                        "client_id": client_id,
+                        "session_id": secrets.token_hex(32),
+                    }
+                    self._accept_oauth(state, result)
+                    with attempt.lock:
+                        attempt.check()
+                        self.token_path.unlink(missing_ok=True)
+                        self._clear_run_tokens()
+                        self._save(state)
+                except BaseException:
+                    if pending:
+                        try:
+                            # Best effort: identity also drops the request when it expires.
+                            self._request(
+                                "/oauth/machine-requests/cancel",
+                                form={
+                                    "client_id": pending["client_id"],
+                                    "request_uri": pending["request_uri"],
+                                },
+                                timeout=5,
+                            )
+                        except AccountError:
+                            pass
+                    raise
+                finally:
+                    pending.clear()
+                    attempt.code = ""
 
     def projects(self) -> list[dict[str, object]]:
         with hold_lock(self.lock_path, timeout=20):
@@ -579,6 +726,11 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="operation", required=True)
     login = commands.add_parser("login")
     login.add_argument("--client-id")
+    login.add_argument(
+        "--machine-client-id",
+        default=os.environ.get("DINKSTER_ACCOUNT_MACHINE_CLIENT_ID"),
+        help="admin-registered native client that may trust this machine with account secrets",
+    )
     login.add_argument("--no-browser", action="store_true")
     commands.add_parser("projects")
     for operation in ("link-project", "unlink-project"):
@@ -599,12 +751,22 @@ def main(argv: list[str] | None = None) -> int:
                 identity_base=args.identity_base,
                 catalog_base=args.catalog_base,
                 gateway_base=args.gateway_base,
+                machine_client_id=getattr(args, "machine_client_id", None),
             ),
             install_root=args.root,
         )
         if args.operation == "login":
-            opener = print if args.no_browser else webbrowser.open
-            session.login(open_browser=opener, client_id=args.client_id)
+            attempt = AccountSignIn()
+
+            def opener(url: str) -> None:
+                if args.no_browser:
+                    print(url)
+                else:
+                    webbrowser.open(url)
+                if attempt.code:
+                    print(f"If the page asks for a code, type {attempt.code}")
+
+            session.login(open_browser=opener, client_id=args.client_id, sign_in=attempt)
             print("Signed in. List account projects, then link one to a library project.")
         elif args.operation == "projects":
             for project in session.projects():
