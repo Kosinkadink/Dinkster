@@ -2462,21 +2462,31 @@ def test_status_reader_does_not_abort_supervisor_state_publication(
     opened, release = Event(), Event()
     original_open = Path.open
 
-    def open_reader(path: Path, *args, **kwargs):
-        handle = original_open(path, *args, **kwargs)
-        if path == lifecycle / "state.json":
-            read = handle.read
+    def pause_reader(handle):
+        read = handle.read
 
-            def paused_read(*args, **kwargs):
-                opened.set()
-                if not release.wait(10):
-                    raise TimeoutError("status reader was not released")
-                return read(*args, **kwargs)
+        def paused_read(*args, **kwargs):
+            opened.set()
+            if not release.wait(10):
+                raise TimeoutError("status reader was not released")
+            return read(*args, **kwargs)
 
-            handle.read = paused_read
+        handle.read = paused_read
         return handle
 
-    monkeypatch.setattr(Path, "open", open_reader)
+    def open_reader(path: Path, *args, **kwargs):
+        handle = original_open(path, *args, **kwargs)
+        return pause_reader(handle) if path == lifecycle / "state.json" else handle
+
+    if os.name == "nt":
+        original_fdopen = os.fdopen
+
+        def open_native_reader(*args, **kwargs):
+            return pause_reader(original_fdopen(*args, **kwargs))
+
+        monkeypatch.setattr(os, "fdopen", open_native_reader)
+    else:
+        monkeypatch.setattr(Path, "open", open_reader)
     command = [
         sys.executable,
         "-c",

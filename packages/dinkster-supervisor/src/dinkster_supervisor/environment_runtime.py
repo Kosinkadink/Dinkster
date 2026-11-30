@@ -89,11 +89,14 @@ def generation_runtime_lock(root: Path) -> Generator[None]:
 
 def run_generation(root: Path, command: list[str]) -> int:
     """Keep the active interpreter protected from collection while a tool uses it."""
+    from .environment_removal import require_complete_installation
+
     if command[:1] == ["--"]:
         command = command[1:]
     if not command:
         raise EnvironmentError("run requires a command after --")
     with writer_lock(root):
+        require_complete_installation(root)
         current = read_current(root)
         if current is None:
             raise EnvironmentError("environment has no active snapshot; run develop or setup first")
@@ -278,6 +281,9 @@ def start_engine(
         if not readiness["available"]:
             raise EnvironmentError(f"pack sandbox unavailable: {readiness['detail']}")
     with generation_runtime_lock(root):
+        from .environment_removal import require_complete_installation
+
+        require_complete_installation(root)
         return _start_engine(
             root,
             generation,

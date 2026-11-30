@@ -12,6 +12,7 @@ import json
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import aiohttp
@@ -32,6 +33,298 @@ def make_frontend(root: Path) -> Path:
     (root / "index.html").write_text("<!doctype html><title>Dinkster</title>")
     (root / "assets" / "index-abc.js").write_text("export const built = true\n", newline="\n")
     return root
+
+
+def test_home_folder_navigation_and_creation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    selected = tmp_path / "home"
+    selected.mkdir()
+    for name in ("Zulu", "Alpha"):
+        (selected / name).mkdir()
+    (selected / "file").write_text("not a folder")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: selected))
+
+    async def scenario() -> None:
+        @web.middleware
+        async def peer(request: web.Request, handler: Any) -> web.StreamResponse:
+            remote = request.headers.get("X-Test-Peer")
+            return await handler(request.clone(remote=remote) if remote else request)
+
+        app = create_home_app(Home(installations=frozenset), frontend=None)
+        app.middlewares.insert(0, peer)
+        async with TestClient(TestServer(app)) as client:
+            listing = {
+                "path": str(selected),
+                "parent": str(tmp_path),
+                "folders": [
+                    {"name": name, "path": str(selected / name)} for name in ("Alpha", "Zulu")
+                ],
+            }
+            for params in (
+                {},
+                {"path": ""},
+                {"path": str(selected / "lost" / "child"), "nearest": "true"},
+            ):
+                response = await client.get("/supervisor/folders", params=params)
+                assert response.status == 200
+                assert await response.json() == listing
+            response = await client.get("/supervisor/folders", headers={"X-Test-Peer": "::1"})
+            assert (response.status, await response.json()) == (200, listing)
+            for path, code, error in (
+                (str(selected / "missing"), 404, "not-found"),
+                (str(selected / "file"), 403, "cannot-open"),
+                ("relative", 403, "cannot-open"),
+                (str(selected) + "\0", 403, "cannot-open"),
+            ):
+                response = await client.get("/supervisor/folders", params={"path": path})
+                assert (response.status, await response.json()) == (code, {"error": error})
+            response = await client.get(
+                "/supervisor/folders", params={"path": str(selected / "file"), "nearest": "true"}
+            )
+            assert (response.status, await response.json()) == (403, {"error": "cannot-open"})
+            response = await client.get(
+                "/supervisor/folders", params={"path": str(selected / "Alpha")}
+            )
+            assert await response.json() == {
+                "path": str(selected / "Alpha"),
+                "parent": str(selected),
+                "folders": [],
+            }
+            root = Path(selected.anchor)
+            response = await client.get("/supervisor/folders", params={"path": str(root)})
+            assert (await response.json())["parent"] is None
+            response = await client.post(
+                "/supervisor/folders/create", json={"parent": str(selected), "name": "New folder"}
+            )
+            assert (response.status, await response.json()) == (
+                201,
+                {"path": str(selected / "New folder")},
+            )
+            assert (selected / "New folder").is_dir()
+            before = sorted(selected.iterdir())
+            for name in (
+                "",
+                "  ",
+                ".",
+                "..",
+                "../escape",
+                "a/b",
+                "a\\b",
+                "/absolute",
+                "C:drive",
+                "bad\0name",
+                "New folder",
+                "file",
+            ):
+                response = await client.post(
+                    "/supervisor/folders/create", json={"parent": str(selected), "name": name}
+                )
+                assert (response.status, await response.json()) == (409, {"error": "cannot-create"})
+                assert sorted(selected.iterdir()) == before
+            for parent in ("relative", str(selected / "missing"), str(selected / "file")):
+                response = await client.post(
+                    "/supervisor/folders/create", json={"parent": parent, "name": "child"}
+                )
+                assert (response.status, await response.json()) == (409, {"error": "cannot-create"})
+
+    run_scenario(scenario())
+
+
+def test_home_folder_routes_refuse_nonlocal_peers_before_filesystem_access(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unexpected(*args: object, **kwargs: object) -> Any:
+        raise AssertionError("nonlocal request touched the filesystem")
+
+    async def scenario() -> None:
+        @web.middleware
+        async def peer(request: web.Request, handler: Any) -> web.StreamResponse:
+            remote = request.headers["X-Test-Peer"]
+            cloned = request.clone(remote=remote)
+            if remote == "missing":
+                # clone(remote=None) retains the transport's real loopback address.
+                cloned._cache["remote"] = None
+            return await handler(cloned)
+
+        app = create_home_app(Home(installations=frozenset), frontend=None)
+        app.middlewares.insert(0, peer)
+        async with TestClient(TestServer(app)) as client:
+            with monkeypatch.context() as patch:
+                patch.setattr(Path, "home", unexpected)
+                patch.setattr(Path, "resolve", unexpected)
+                patch.setattr(Path, "mkdir", unexpected)
+                for remote in ("192.0.2.7", "missing", "invalid"):
+                    headers = {
+                        "X-Test-Peer": remote,
+                        "X-Forwarded-For": "127.0.0.1",
+                        "Forwarded": "for=127.0.0.1",
+                    }
+                    response = await client.get("/supervisor/folders/places", headers=headers)
+                    assert (response.status, await response.json()) == (200, {"places": []})
+                    response = await client.get(
+                        "/supervisor/folders", params={"path": str(tmp_path)}, headers=headers
+                    )
+                    assert (response.status, await response.json()) == (
+                        403,
+                        {"error": "cannot-open"},
+                    )
+                    response = await client.post(
+                        "/supervisor/folders/create", data="not json", headers=headers
+                    )
+                    assert (response.status, await response.json()) == (
+                        403,
+                        {"error": "cannot-create"},
+                    )
+                    response = await client.post(
+                        "/supervisor/folders/create",
+                        json={"parent": str(tmp_path), "name": "forbidden"},
+                        headers=headers,
+                    )
+                    assert (response.status, await response.json()) == (
+                        403,
+                        {"error": "cannot-create"},
+                    )
+        assert list(tmp_path.iterdir()) == []
+
+    run_scenario(scenario())
+
+
+def test_home_folders_return_canonical_paths_for_directory_links(tmp_path: Path) -> None:
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "child").mkdir()
+    alias = tmp_path / "alias"
+    symlink_or_skip(alias, target, target_is_directory=True)
+
+    async def scenario() -> None:
+        app = create_home_app(Home(installations=frozenset), frontend=None)
+        async with TestClient(TestServer(app)) as client:
+            response = await client.get("/supervisor/folders", params={"path": str(alias)})
+            assert (response.status, await response.json()) == (
+                200,
+                {
+                    "path": str(target.resolve()),
+                    "parent": str(tmp_path.resolve()),
+                    "folders": [{"name": "child", "path": str((target / "child").resolve())}],
+                },
+            )
+            response = await client.post(
+                "/supervisor/folders/create", json={"parent": str(alias), "name": "new"}
+            )
+            assert (response.status, await response.json()) == (
+                201,
+                {"path": str((target / "new").resolve())},
+            )
+            response = await client.get("/supervisor/folders", params={"path": str(tmp_path)})
+            folders = (await response.json())["folders"]
+            assert folders[0] == {"name": "alias", "path": str(target.resolve())}
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
+def test_home_folder_places_discover_disks_and_preserve_unknown_room(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str
+) -> None:
+    from dinkster_supervisor import home_folders, home_sources
+
+    home, disk, pseudo = (tmp_path / name for name in ("home", "disk space", "pseudo"))
+    for path in (home, disk, pseudo):
+        path.mkdir()
+    file = tmp_path / "file"
+    file.write_text("not a disk")
+    roots = [home, disk, disk / ".." / disk.name, file]
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(home_folders, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(
+        home_folders, "os", SimpleNamespace(listdrives=lambda: [str(p) for p in roots])
+    )
+    read_text, iterdir = Path.read_text, Path.iterdir
+
+    def mounts(path: Path, *args: Any, **kwargs: Any) -> str:
+        if path == Path("/proc/self/mountinfo"):
+            rows = []
+            for index, root in enumerate([*roots, pseudo]):
+                escaped = str(root).replace(" ", "\\040")
+                source, kind = ("tmpfs", "tmpfs") if root == pseudo else ("/dev/sda1", "ext4")
+                if root == disk:
+                    source, kind = "tank/data", "zfs"
+                rows.append(f"{index} 0 8:1 / {escaped} rw - {kind} {source} rw")
+            return "\n".join(rows)
+        return read_text(path, *args, **kwargs)
+
+    def volumes(path: Path) -> Any:
+        return iter([*roots, pseudo]) if path == Path("/Volumes") else iterdir(path)
+
+    def room(path: Any) -> Any:
+        if Path(path) == disk:
+            raise PermissionError
+        return SimpleNamespace(free=1234567)
+
+    monkeypatch.setattr(Path, "read_text", mounts)
+    monkeypatch.setattr(Path, "iterdir", volumes)
+    monkeypatch.setattr(Path, "is_mount", lambda path: path in roots)
+    monkeypatch.setattr(home_sources.shutil, "disk_usage", room)
+
+    async def scenario() -> None:
+        app = create_home_app(Home(installations=frozenset), frontend=None)
+        async with TestClient(TestServer(app)) as client:
+            response = await client.get("/supervisor/folders/places")
+            assert response.status == 200
+            expected = [{"kind": "home", "name": "Home", "path": str(home), "freeBytes": 1234567}]
+            if platform != "win32":
+                root = Path("/").resolve()
+                expected.append(
+                    {
+                        "kind": "disk",
+                        "name": str(Path("/")),
+                        "path": str(root),
+                        "freeBytes": 1234567,
+                    }
+                )
+            expected.append(
+                {"kind": "disk", "name": "disk space", "path": str(disk), "freeBytes": None}
+            )
+            assert await response.json() == {"places": expected}
+
+    run_scenario(scenario())
+
+
+def test_home_folder_permission_errors_are_safe_responses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    denied = tmp_path / "denied"
+    denied.mkdir()
+    iterdir, mkdir = Path.iterdir, Path.mkdir
+
+    def listing(path: Path) -> Any:
+        if path == denied:
+            raise PermissionError("private diagnostic")
+        return iterdir(path)
+
+    def create(path: Path, *args: Any, **kwargs: Any) -> None:
+        if path.parent == denied:
+            raise PermissionError("private diagnostic")
+        mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "iterdir", listing)
+    monkeypatch.setattr(Path, "mkdir", create)
+
+    async def scenario() -> None:
+        app = create_home_app(Home(installations=frozenset), frontend=None)
+        async with TestClient(TestServer(app)) as client:
+            response = await client.get(
+                "/supervisor/folders", params={"path": str(denied), "nearest": "true"}
+            )
+            assert (response.status, await response.json()) == (403, {"error": "cannot-open"})
+            response = await client.post(
+                "/supervisor/folders/create", json={"parent": str(denied), "name": "child"}
+            )
+            assert (response.status, await response.json()) == (409, {"error": "cannot-create"})
+            assert not (denied / "child").exists()
+
+    run_scenario(scenario())
 
 
 def make_engine(
@@ -970,6 +1263,28 @@ def test_execution_binding_tracks_managed_target_and_host_changes(
         home = Home(installations=lambda: frozenset(roots), start=start, watch_interval=0.05)
         async with TestClient(TestServer(create_home_app(home, frontend=None))) as client:
 
+            async def restarted_binding(previous: dict, child: dict) -> dict:
+                # Restart acknowledges spawning, not health. The scenario deadline
+                # bounds startup; binding assertions apply to its completed result.
+                while True:
+                    async with aiohttp.ClientSession() as session:
+                        supervisor = await (
+                            await session.get(
+                                previous["execution"]["engine"]["url"] + "/supervisor/status"
+                            )
+                        ).json()
+                    assert supervisor["engine"] == child, "another engine-child restart"
+                    assert supervisor["instance"] == previous["execution"]["engine"]["instance"]
+                    status = await (await client.get("/supervisor/status?project=film")).json()
+                    assert status["state"] in {"starting", "ready"}, status
+                    if status["execution"] and status["execution"]["filesystem"]:
+                        assert status["homeId"] == previous["homeId"]
+                        assert status["open"] == previous["open"]
+                        for field in ("project", "host", "installation", "engine"):
+                            assert status["execution"][field] == previous["execution"][field]
+                        return status
+                    await asyncio.sleep(0.02)
+
             async def opened(root: Path, engine: str = "main") -> dict:
                 nonlocal started
                 started = asyncio.Event()
@@ -1017,27 +1332,27 @@ def test_execution_binding_tracks_managed_target_and_host_changes(
             assert other_engine["execution"]["filesystem"] != again["execution"]["filesystem"]
 
             async with aiohttp.ClientSession() as session:
-                assert (
-                    await session.post(
-                        other_engine["execution"]["engine"]["url"] + "/supervisor/engine/restart"
-                    )
-                ).status == 200
-            external_restart = await wait_for(
-                client,
-                lambda s: bool(s["execution"] and s["execution"]["filesystem"]),
-                "/supervisor/status?project=film",
-            )
+                response = await session.post(
+                    other_engine["execution"]["engine"]["url"] + "/supervisor/engine/restart"
+                )
+                assert response.status == 200
+                child = (await response.json())["engine"]
+            external_restart = await restarted_binding(other_engine, child)
             assert external_restart["execution"]["engine"] == other_engine["execution"]["engine"]
             assert (
                 external_restart["execution"]["filesystem"]
                 != other_engine["execution"]["filesystem"]
             )
             assert (await client.post("/supervisor/engine/restart")).status == 200
-            restarted = await wait_for(
-                client,
-                lambda s: bool(s["execution"] and s["execution"]["filesystem"]),
-                "/supervisor/status?project=film",
-            )
+            async with aiohttp.ClientSession() as session:
+                child = (
+                    await (
+                        await session.get(
+                            external_restart["execution"]["engine"]["url"] + "/supervisor/status"
+                        )
+                    ).json()
+                )["engine"]
+            restarted = await restarted_binding(external_restart, child)
             assert (
                 restarted["execution"]["filesystem"] != external_restart["execution"]["filesystem"]
             )
@@ -1416,15 +1731,18 @@ def test_projects_page_data_answers_from_the_library_with_no_engine(tmp_path: Pa
     }
 
     async def scenario() -> None:
+        held = {digest: library / "vault" / digest[7:9] / digest[7:] for digest in sizes}
+        engine_library = ServerLibrary(
+            AssetVault(library / "vault"), LibraryStore(tmp_path / "engine-library.sqlite")
+        )
+        for digest, path in held.items():
+            engine_library.store.grant_asset("local", digest, path)
         engine_app = create_app(
             make_execution_engine,
             SCHEMAS,
-            library=ServerLibrary(
-                AssetVault(library / "vault"), LibraryStore(tmp_path / "engine-library.sqlite")
-            ),
+            library=engine_library,
         )
         add_project_routes(engine_app, library, engine_version="0.0.18")
-        held = {digest: library / "vault" / digest[7:9] / digest[7:] for digest in sizes}
         home_app = create_home_app(Home(installations=frozenset), frontend=None, library=library)
         async with (
             TestClient(TestServer(engine_app)) as engine,
@@ -1461,6 +1779,10 @@ def test_projects_page_data_answers_from_the_library_with_no_engine(tmp_path: Pa
             # The process serves only a listed project's outputs and saved workflows.
             for digest in (upload, elsewhere, model):
                 assert (await process.get(f"/api/assets/{digest}/preview")).status == 404
+                denied = await process.get(
+                    f"/api/assets/{digest}/thumbnail", headers={"If-None-Match": "*"}
+                )
+                assert denied.status == 404
             document = await process.get(f"/api/assets/{known}")
             assert document.status == 200
             assert document.content_type == "application/x-dinkster-workflow+json"
@@ -1514,8 +1836,8 @@ def test_projects_page_data_answers_from_the_library_with_no_engine(tmp_path: Pa
             held[wide].unlink()
             held[small].write_bytes(b"unreadable image")
             for client in (engine, process):
-                for digest in (wide, small):
-                    assert (await client.get(f"/api/assets/{digest}/preview")).status == 404
+                for digest, status in ((wide, 404), (small, 409)):
+                    assert (await client.get(f"/api/assets/{digest}/preview")).status == status
                 outputs = await client.get("/api/projects/film/outputs?limit=6")
                 assert outputs.status == 200
                 assert len((await outputs.json())["assets"]) == 4
@@ -1784,6 +2106,172 @@ def test_home_refused_copy_leaves_no_project_records_or_new_folders(tmp_path: Pa
         assert helper.call("changes", cursor=cursor)["items"] == []
 
 
+def test_digest_thumbnails_draw_media_without_an_engine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import builtins
+    import io
+    import struct
+    import wave
+
+    import av
+    import numpy as np
+    from dinkster_assets import AssetVault, LibraryStore
+    from dinkster_library import LibraryClient
+    from dinkster_library.asset_identity import digest_bytes
+    from dinkster_server import ServerLibrary
+    from PIL import Image
+
+    library = tmp_path / "library"
+    library.mkdir()
+    out = io.BytesIO()
+    Image.new("RGB", (900, 300), "red").save(out, "PNG")
+    image = out.getvalue()
+    out = io.BytesIO()
+    with av.open(out, "w", format="mp4") as container:
+        stream = container.add_stream("libx264", rate=4)
+        stream.width, stream.height, stream.pix_fmt = 96, 48, "yuv420p"
+        for color in ((255, 0, 0), (0, 0, 255), (0, 0, 255), (0, 0, 255)):
+            frame = av.VideoFrame.from_ndarray(
+                np.full((48, 96, 3), color, dtype=np.uint8), format="rgb24"
+            )
+            for packet in stream.encode(frame):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+    video = out.getvalue()
+    out = io.BytesIO()
+    with wave.open(out, "wb") as recording:
+        recording.setparams((2, 2, 1024, 0, "NONE", "not compressed"))
+        recording.writeframes(
+            b"".join(
+                struct.pack("<hh", *((8192, 24576) if n < 512 else (-16384, -8192)))
+                for n in range(1024)
+            )
+        )
+    audio = out.getvalue()
+    payloads = (image, video, audio, b"not drawable")
+    digests = [digest_bytes(data) for data in payloads]
+    with LibraryClient(library) as helper:
+        helper.call("projects.register", id="film")
+        for index, (digest, data) in enumerate(zip(digests, payloads, strict=True)):
+            held = library / "vault" / digest[7:9] / digest[7:]
+            held.parent.mkdir(parents=True, exist_ok=True)
+            held.write_bytes(data)
+            seen = observation("film", digest, float(index + 1), "produced")
+            seen["id"] = f"{index + 1:032x}"
+            seen["asset"] = {**cast(dict, seen["asset"]), "size": len(data)}
+            helper.call("assets.record", scope="local", observation=seen)
+
+    async def scenario() -> None:
+        engine_library = ServerLibrary(
+            AssetVault(library / "vault"), LibraryStore(tmp_path / "engine.sqlite")
+        )
+        engine_app = create_app(
+            make_execution_engine,
+            SCHEMAS,
+            library=engine_library,
+        )
+        home_app = create_home_app(Home(installations=frozenset), frontend=None, library=library)
+        async with (
+            TestClient(TestServer(engine_app)) as engine,
+            TestClient(TestServer(home_app)) as process,
+        ):
+            for suffix in ("thumbnail", "preview"):
+                denied = await engine.get(
+                    f"/api/assets/{digests[0]}/{suffix}", headers={"If-None-Match": "*"}
+                )
+                assert denied.status == 404
+                assert denied.headers["Cache-Control"] == "no-store"
+            for digest, data in zip(digests, payloads, strict=True):
+                engine_library.store.grant_asset("local", digest, data)
+            for client in (engine, process):
+                for digest, expected_size in ((digests[0], (256, 85)), (digests[1], (96, 48))):
+                    response = await client.get(f"/api/assets/{digest}/thumbnail")
+                    assert response.status == 200, (
+                        await response.text() if response.status != 200 else ""
+                    )
+                    assert response.content_type == "image/webp"
+                    with Image.open(io.BytesIO(await response.read())) as picture:
+                        assert picture.size == expected_size
+                        red, _, blue = cast(
+                            tuple[int, int, int], picture.convert("RGB").getpixel((10, 10))
+                        )
+                        assert red > 200 and blue < 30
+                    if digest == digests[1]:
+                        assert float(response.headers["Duration"]) == 1.0
+                    cached = await client.get(
+                        f"/api/assets/{digest}/thumbnail",
+                        headers={"If-None-Match": response.headers["ETag"]},
+                    )
+                    assert cached.status == 304
+                    larger = await client.get(f"/api/assets/{digest}/thumbnail?size=512")
+                    preview = await client.get(f"/api/assets/{digest}/preview")
+                    assert await larger.read() == await preview.read()
+                    assert larger.headers["ETag"] != response.headers["ETag"]
+                    if client is engine:
+                        scoped = await client.get(f"/api/assets/{digest}/thumbnail?scope=local")
+                        assert scoped.status == 200
+                        assert await scoped.read() == await response.read()
+                        assert scoped.headers["Vary"] == "Authorization"
+                        assert cached.headers["Vary"] == "Authorization"
+                        denied = await client.get(
+                            f"/api/assets/{digest}/thumbnail?scope=other",
+                            headers={"If-None-Match": "*"},
+                        )
+                        assert denied.status == 404
+                sound = await client.get(f"/api/assets/{digests[2]}/thumbnail?size=128")
+                assert sound.status == 200
+                answer = await sound.json()
+                assert answer == {
+                    "duration": 1.0,
+                    "peaks": [[0.25, 0.75]] * 64 + [[-0.5, -0.25]] * 64,
+                }
+                for suffix in ("?size=129", "?size=256&size=128", "?path=/tmp/a"):
+                    assert (
+                        await client.get(f"/api/assets/{digests[0]}/thumbnail{suffix}")
+                    ).status == 400
+                for digest in (digests[3], "blake3:" + "f" * 64):
+                    refused = await client.get(f"/api/assets/{digest}/thumbnail")
+                    assert refused.status == 404 and (await refused.json())["error"]
+                absent = await client.get(
+                    f"/api/assets/blake3:{'f' * 64}/thumbnail",
+                    headers={"If-None-Match": "*"},
+                )
+                assert absent.status == 404
+
+            original_import = builtins.__import__
+
+            def without_video(name: str, *args: Any, **kwargs: Any) -> Any:
+                if name == "dinkster_video_runtime":
+                    raise ImportError("video runtime unavailable")
+                return original_import(name, *args, **kwargs)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(builtins, "__import__", without_video)
+                refused = await process.get(f"/api/assets/{digests[1]}/thumbnail?size=128")
+                assert refused.status == 404
+                assert "video thumbnail runtime is unavailable" in (await refused.json())["error"]
+                for digest in (digests[0], digests[2]):
+                    assert (await process.get(f"/api/assets/{digest}/thumbnail")).status == 200
+            held = library / "vault" / digests[0][7:9] / digests[0][7:]
+            held.write_bytes(b"changed after thumbnail was cached")
+            for client in (engine, process):
+                changed = await client.get(f"/api/assets/{digests[0]}/thumbnail")
+                assert changed.status == 409
+                assert changed.headers["Cache-Control"] == "no-store"
+            project = (await (await process.get("/api/projects/film")).json())["project"]
+            assert (
+                await process.delete("/api/projects/film", json={"revision": project["revision"]})
+            ).status == 200
+            denied = await process.get(
+                f"/api/assets/{digests[1]}/thumbnail", headers={"If-None-Match": "*"}
+            )
+            assert denied.status == 404
+
+    run_scenario(scenario())
+
+
 def test_a_projects_output_folder_is_listed_and_opened_only_on_this_machine(
     tmp_path: Path,
 ) -> None:
@@ -1937,6 +2425,28 @@ def test_a_projects_output_folder_is_listed_and_opened_only_on_this_machine(
             async with asyncio.timeout(5):
                 while (await events.receive_json())["type"] != "library_changed":
                     pass
+
+            installation_folder = "/supervisor/installations/folder"
+            root.mkdir()
+            for body, expected_status in (
+                ({"root": str(renders)}, 404),
+                ({"root": "relative"}, 400),
+                ({"root": str(root), "folder": str(renders)}, 400),
+            ):
+                refused = await process.post(installation_folder, json=body)
+                assert refused.status == expected_status
+            for client, headers in ((headless, {}), (process, {"X-Test-Peer": "192.0.2.7"})):
+                refused = await client.post(
+                    installation_folder, json={"root": str(root)}, headers=headers
+                )
+                assert (refused.status, (await refused.json())["error"]) == (404, "no-file-manager")
+            shown = await process.post(installation_folder, json={"root": str(root)})
+            assert (shown.status, await shown.json()) == (200, {"folder": str(root.resolve())})
+            assert opened == [renders, parent, renders, parent, root.resolve()]
+            root.rmdir()
+            gone = await process.post(installation_folder, json={"root": str(root)})
+            assert (gone.status, (await gone.json())["error"]) == (404, "no-folder")
+            assert opened == [renders, parent, renders, parent, root.resolve()]
 
     run_scenario(scenario())
 
@@ -2231,11 +2741,13 @@ def test_installation_facts_read_selected_records_without_starting_or_migrating(
             facts = await response.json()
             assert facts == {
                 "root": str(nightly),
+                "host": {"kind": "local"},
                 "current": 2,
                 "build": {
                     "version": "0.4.2",
                     "release": "sha256:" + "b" * 64,
                     "variant": "linux-cuda128",
+                    "label": "linux-cuda128",
                     "baseId": "sha256:" + "a" * 64,
                     "source": "source",
                 },
@@ -2252,8 +2764,10 @@ def test_installation_facts_read_selected_records_without_starting_or_migrating(
             other = await (await client.get(endpoint, params={"root": str(stable)})).json()
             assert other["current"] == 1 and other["build"]["version"] == "0.3.1"
             assert other["build"]["variant"] == "linux-cpu" and other["engines"] == []
+            assert other["build"]["label"] == "CPU only"
             assert await (await client.get(endpoint, params={"root": str(empty)})).json() == {
                 "root": str(empty),
+                "host": {"kind": "local"},
                 "current": None,
                 "build": None,
                 "engines": [],
@@ -2274,6 +2788,82 @@ def test_installation_facts_read_selected_records_without_starting_or_migrating(
             empty.rmdir()
             assert (await client.get(endpoint, params={"root": str(empty)})).status == 503
             assert not empty.exists()
+            status = await (await client.get("/supervisor/status")).json()
+            assert status["state"] == "stopped" and "open" not in status
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
+def test_installation_usage_counts_only_live_projects_in_its_recorded_library(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster_library import LibraryClient
+
+    monkeypatch.delenv("DINKSTER_LIBRARY_ROOT", raising=False)
+    libraries = [tmp_path / "library-a", tmp_path / "library-b"]
+    roots = [tmp_path / name for name in ("nightly", "stable", "zero", "legacy", "missing")]
+    for root, identity, library in zip(
+        roots,
+        ("a" * 32, "b" * 32, "c" * 32, None, "d" * 32),
+        (libraries[0], libraries[1], libraries[0], libraries[0], tmp_path / "absent-library"),
+        strict=True,
+    ):
+        root.mkdir()
+        if identity is not None:
+            (root / "environment-id").write_text(identity)
+        (root / "environment.json").write_text(json.dumps({"libraryRoot": str(library)}))
+    for library, identity, count in ((libraries[0], "a" * 32, 1001), (libraries[1], "b" * 32, 2)):
+        with LibraryClient(library) as helper:
+            for number in range(count + 1):
+                identifier = f"project-{number:04}"
+                helper.call("projects.register", id=identifier)
+                helper.call(
+                    "projects.patch",
+                    id=identifier,
+                    revision=1,
+                    patch={"environment": {"id": identity}},
+                )
+            helper.call("projects.delete", id=f"project-{count:04}", revision=2)
+            helper.call("projects.register", id="unassigned-decoy")
+            helper.call("projects.register", id="other-environment-decoy")
+            helper.call(
+                "projects.patch",
+                id="other-environment-decoy",
+                revision=1,
+                patch={"environment": {"id": "f" * 32}},
+            )
+
+    async def scenario() -> None:
+        home = Home(installations=lambda: frozenset(roots))
+        client = TestClient(TestServer(create_home_app(home, frontend=None, library=libraries[1])))
+        await client.start_server()
+        try:
+            endpoint = "/supervisor/installations/usage"
+            for query, expected in (
+                ({}, 400),
+                ({"root": "relative"}, 400),
+                ({"root": str(tmp_path / "unknown")}, 404),
+                ({"root": str(roots[0]), "environment": "b" * 32}, 400),
+                ([("root", str(roots[0])), ("root", str(roots[1]))], 400),
+            ):
+                assert (await client.get(endpoint, params=query)).status == expected
+            for root, expected in zip(roots[:4], (1001, 2, 0, None), strict=True):
+                response = await client.get(endpoint, params={"root": str(root)})
+                assert response.status == 200
+                assert await response.json() == {"root": str(root), "projects": expected}
+            assert not (roots[3] / "environment-id").exists()
+            missing = await client.get(endpoint, params={"root": str(roots[4])})
+            assert missing.status == 503
+            assert (await missing.json())["error"] == "usage-unavailable"
+            assert not (tmp_path / "absent-library").exists()
+            (libraries[1] / "records.sqlite").write_bytes(b"not a SQLite database")
+            unreadable = await client.get(endpoint, params={"root": str(roots[1])})
+            assert unreadable.status == 503
+            assert (await unreadable.json())["error"] == "usage-unavailable"
+            (roots[0] / "environment-id").write_text("invalid")
+            assert (await client.get(endpoint, params={"root": str(roots[0])})).status == 503
             status = await (await client.get("/supervisor/status")).json()
             assert status["state"] == "stopped" and "open" not in status
         finally:
@@ -2337,6 +2927,7 @@ def test_installation_history_reads_recorded_entries_without_retained_builds(
                 "0.4.2",
             ]
             assert [entry["reason"] for entry in body["history"]] == ["setup", "update"]
+            assert all("buildKind" not in entry for entry in body["history"])
             known_empty = await (await client.get(endpoint, params={"root": str(empty)})).json()
             assert known_empty == {"root": str(empty.resolve()), "current": None, "history": []}
             (empty / "history").write_text("not a directory")

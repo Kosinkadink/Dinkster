@@ -39,6 +39,7 @@ from .body import (
     Use,
     choice_scope_rows,
     formula_names,
+    formula_reads,
     option_rows,
     scope_rows,
     shared_rows,
@@ -53,9 +54,8 @@ class FlattenError(ValueError):
 
 
 @dataclass(frozen=True)
-class AutomaticSite:
-    """A field that declares ``automatic`` and has nothing stored and no wire:
-    its flattened input and the scopes a formula on it sees."""
+class InputSite:
+    """A flattened input and the scopes a formula on it sees."""
 
     input: Input
     frames: tuple[_Frame, ...]
@@ -69,20 +69,23 @@ class Flattened:
     members: list[tuple[str, tuple[str, ...]]] = field(
         default_factory=list[tuple[str, tuple[str, ...]]]
     )
-    automatic: list[AutomaticSite] = field(default_factory=list["AutomaticSite"])
+    automatic: list[InputSite] = field(default_factory=list["InputSite"])
+    sites: list[InputSite] = field(default_factory=list["InputSite"])
     rules: list[Outcome] = field(default_factory=list[Outcome])
     """The outcome of each of the ``rules`` passed in, in order."""
 
 
 @dataclass(frozen=True)
 class SiteEvaluator:
-    """Works out formulas and file arguments in the scope of an automatic site."""
+    """Works out formulas and file arguments in an input's declaration scope."""
 
-    formula: Callable[[Formula, AutomaticSite], Outcome]
-    file: Callable[[str, AutomaticSite], object]
+    formula: Callable[[Formula, InputSite], Outcome]
+    file: Callable[[str, InputSite], object]
     """The picked file of the file field a lookup argument names: its stored
     wire form, None when no file is picked, unknown when a wire feeds it or
     its row is not chosen. ``NOT_A_FILE`` when the name is not a file field."""
+    dependencies: Callable[[Formula | str, InputSite], set[str]]
+    """Flattened input ids read by a formula or lookup argument at the site."""
 
 
 NOT_A_FILE = object()
@@ -99,8 +102,9 @@ def site_evaluator(
     linked: Callable[[object], bool] | None,
     literal: Callable[[object], object] | None,
     in_use: Mapping[str, object],
+    file_facts: Mapping[str, Mapping[str, object]] | None = None,
 ) -> SiteEvaluator:
-    """Evaluates a formula in the scope of an automatic site, over the stored
+    """Evaluates a formula in an input's declaration scope, over the stored
     values, the choices ``chosen`` by a walk, and ``in_use`` for unstored
     automatic fields."""
     flattener = _Flattener(
@@ -115,11 +119,13 @@ def site_evaluator(
         literal=literal or (lambda value: value),
         formulas=True,
         in_use=in_use,
+        file_facts=file_facts or {},
     )
     flattener.chosen = dict(chosen)
     return SiteEvaluator(
         lambda formula, site: flattener.evaluate(formula, site.frames),
         lambda name, site: flattener.file(name, site.frames),
+        lambda formula, site: flattener.dependencies(formula, site.frames),
     )
 
 
@@ -211,7 +217,7 @@ class _LazyValues(Mapping[str, object]):
 
 
 def scope_member_type(expr: TypeExpr, member: str) -> TypeExpr:
-    if expr.kind == "variable":
+    if expr.kind == "variable" or (expr.kind == "record" and expr.template_id):
         return replace(expr, template_id=f"{member}:{expr.template_id}")
     return replace(
         expr,
@@ -370,6 +376,7 @@ class _Flattener:
         literal: Callable[[object], object],
         formulas: bool,
         in_use: Mapping[str, object],
+        file_facts: Mapping[str, Mapping[str, object]] | None = None,
     ) -> None:
         self.stored_ids = stored_ids
         self.in_use = in_use
@@ -382,6 +389,8 @@ class _Flattener:
         self.derived = derived
         self.linked = linked
         self.literal = literal
+        # Structural walks leave facts unknown; only automatic sites receive them.
+        self.file_facts = file_facts
         self.frames: list[_Frame] = []
         self.chosen: dict[str, str] = {}
 
@@ -513,6 +522,29 @@ class _Flattener:
                         held.discard(name)
         return names, where, inputs, unknown, files
 
+    def dependencies(self, formula: Formula | str, frames: Sequence[_Frame]) -> set[str]:
+        names, where, inputs, unknown, files = self.names_at(frames)
+        if isinstance(formula, str) and formula in files:
+            return {where[formula]} if formula not in unknown else set()
+        scope = FormulaScope(
+            names=names,
+            inputs=frozenset(inputs),
+            tables=self.tables,
+            derived=self.derived,
+            in_member=any(frame.index is not None for frame in frames),
+        )
+        reads: set[str] = set()
+        for name in formula_reads(Formula(formula) if isinstance(formula, str) else formula, scope):
+            if name not in where or name in unknown:
+                continue
+            flat_id = where[name]
+            if names[name].endswith("[]"):
+                group, row = flat_id.rsplit(".", 1)
+                reads.update(f"{group}.{key}.{row}" for key in self.discovered(group))
+            else:
+                reads.add(flat_id)
+        return reads
+
     def file(self, name: str, frames: Sequence[_Frame]) -> object:
         """The stored wire form of the file field ``name`` names in the scope
         of ``frames``: None when no file is picked, unknown when a wire feeds
@@ -534,13 +566,39 @@ class _Flattener:
         if not self.at_hand:
             return UNKNOWN
         frames = self.frames if frames is None else frames
-        names, where, inputs, unknown, _ = self.names_at(frames)
+        names, where, inputs, unknown, files = self.names_at(frames)
         defaults: dict[str, object] = {}
         self.defaults(frames[0].rows, "", defaults)
         member = next((frame for frame in reversed(frames) if frame.index is not None), None)
         values: dict[str, Callable[[], object]] = {}
         wired: dict[str, bool] = {}
         sizes: dict[str, int] = {}
+        facts: dict[tuple[str, str], object] = {}
+        for name in files - unknown if self.file_facts is not None else ():
+            value = self.value(where[name], defaults)[0]
+            if not isinstance(value, Mapping):
+                continue
+            asset = cast("Mapping[str, object]", value)
+            digest = asset.get("digest")
+            if not isinstance(digest, str):
+                continue
+            assert self.file_facts is not None
+            decoded = self.file_facts.get(digest, {})
+            for fact in ("width", "height", "frames", "fps", "duration"):
+                if fact in decoded:
+                    facts[fact, name] = decoded[fact]
+            filename, media_type = asset.get("name"), asset.get("mediaType")
+            if isinstance(filename, str):
+                facts["filename", name] = filename.replace("\\", "/").rsplit("/", 1)[-1]
+            if isinstance(media_type, str) and media_type:
+                family = media_type.split("/", 1)[0] if "/" in media_type else ""
+                facts["kind", name] = (
+                    "3d"
+                    if family == "model"
+                    else family
+                    if family in ("image", "video", "audio", "text")
+                    else "file"
+                )
         for name, kind in names.items():
             flat_id = where[name]
             if name in unknown:
@@ -575,6 +633,7 @@ class _Flattener:
                 values=_LazyValues(values),
                 linked=wired,
                 group_sizes=sizes,
+                facts=facts,
                 member_index=None if member is None else member.index,
                 member_key=None if member is None else member.key,
             )
@@ -606,8 +665,10 @@ class _Flattener:
             if member is not None:
                 spec = replace(spec, type=scope_member_type(spec.type, member))
             self.flat.inputs.append(spec)
+            site = InputSite(spec, tuple(self.frames))
+            self.flat.sites.append(site)
             if spec.automatic is not None and self.values is not None and path not in self.values:
-                self.flat.automatic.append(AutomaticSite(spec, tuple(self.frames)))
+                self.flat.automatic.append(site)
         elif isinstance(row, Output):
             spec = replace(row, id=path)
             if member is not None:
@@ -805,7 +866,9 @@ class _Flattener:
                 except (TypeError, ValueError) as error:
                     raise FlattenError(f"described '{path}': entry {entry_id}: {error}") from error
             try:
-                self.flat.inputs.append(replace(kind, **changes))
+                spec = replace(kind, **changes)
+                self.flat.inputs.append(spec)
+                self.flat.sites.append(InputSite(spec, tuple(self.frames)))
             except (TypeError, ValueError) as error:
                 raise FlattenError(f"described '{path}': entry {entry_id}: {error}") from error
 

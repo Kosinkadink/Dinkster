@@ -473,8 +473,10 @@ def test_separately_shipped_worker_negotiates_protocol(
                 assert session.secret_execution_available
                 await session.send({"type": "shutdown"}, [])
             else:
-                with pytest.raises(RuntimeError, match="protocol mismatch"):
+                with pytest.raises(RuntimeError, match="protocol mismatch") as error:
                     await session.begin(reader, writer, timeout=2)
+                if worker_protocol == 14:
+                    assert "cannot receive linked record declarations" in str(error.value)
                 assert not session.alive
                 assert not session.secret_execution_available
         finally:

@@ -41,10 +41,12 @@ from dinkster_protocol import (
 )
 from dinkster_schema import (
     Choice,
+    Formula,
     Input,
     MappingSource,
     Node,
     NodeSchema,
+    NumberWidget,
     Option,
     Output,
     ReplacementCase,
@@ -303,6 +305,41 @@ class MappingAuthenticator:
 
     async def authenticate(self, token: str) -> Principal | None:
         return self.principals.get(token)
+
+
+def test_numeric_limit_diagnostics_name_cycles_without_rejecting_the_catalog() -> None:
+    async def scenario() -> None:
+        integer = TypeExpr.concrete("INT")
+        limited = NodeSchema(
+            node_type="test.limited",
+            body=(
+                Input("amount", integer, pin=False, widget=NumberWidget(max=Formula("cap"))),
+                Input("cap", integer, pin=False, default=0, automatic=Formula("amount - 1")),
+                Input("other", integer, pin=False, widget=NumberWidget(min=Formula("floor"))),
+                Input("floor", integer, pin=False),
+            ),
+        )
+        client = TestClient(
+            TestServer(create_app(make_engine, {**SCHEMAS, "test.limited": limited}))
+        )
+        await client.start_server()
+        try:
+            response = await client.get("/api/diagnostics")
+            assert response.status == 200
+            problems = (await response.json())["numericLimitProblems"]
+            assert len(problems) == 1
+            assert problems[0]["nodeType"] == "test.limited"
+            assert problems[0]["field"] == "amount"
+            assert problems[0]["limit"] == "max"
+            assert problems[0]["cycle"] == ["amount", "cap", "amount"]
+            assert "treated as unknown" in problems[0]["message"]
+            catalog = await client.get("/api/nodes")
+            assert catalog.status == 200
+            assert "test.limited" in (await catalog.json())["nodes"]
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
 
 
 def test_authentication_failures_are_structured_and_never_echo_tokens() -> None:
@@ -814,6 +851,7 @@ def test_node_catalog_reports_run_validation_type_acceptance(cold: bool) -> None
         registry = TypeRegistry()
         register_core_types(registry)
         atoms = ("compat.value", "native.value", "other.value", "incoming.value")
+        registry.claim_types("native-pack~plain", ("native",))
         pairs = {"compat.value": "native.value", "native.value": "compat.value"}
         if cold:
             authority = CatalogTypeRegistry(
@@ -868,7 +906,10 @@ def test_node_catalog_reports_run_validation_type_acceptance(cold: bool) -> None
         async with TestClient(TestServer(create_app(factory, SCHEMAS))) as client:
             response = await client.get("/api/nodes")
             assert response.status == 200
-            facts = (await response.json())["dinkster"]["typeAcceptance"]
+            catalog = await response.json()
+            assert catalog["typeOwners"]["native.value"] == "native-pack"
+            assert catalog["typeOwners"]["other.value"] is None
+            facts = catalog["dinkster"]["typeAcceptance"]
             assert facts["atoms"]["native.value"] == (
                 ["compat.value", "incoming.value", "native.value"]
                 if cold
@@ -1774,6 +1815,88 @@ def test_invalid_retired_node_value_is_an_admission_error_not_a_server_error() -
             assert body["error"] == "node-replacement"
             assert "value" in body["message"] and "numeric" in body["message"]
             assert (await (await client.get("/api/jobs")).json())["jobs"] == []
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("terminal", ("completed", "failed", "cancelled"))
+def test_folder_scan_waits_only_during_http_job_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, terminal: str
+) -> None:
+    from dinkster_library import LibraryClient
+
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "home"))
+    root = tmp_path / "models"
+    root.mkdir()
+    (root / "model.bin").write_bytes(b"model bytes")
+    output = tmp_path / "index.json"
+
+    async def scenario() -> None:
+        reset_sleeper()
+        preparing = asyncio.Event()
+        finish_preparing = asyncio.Event()
+
+        async def prepare(_project: str) -> None:
+            preparing.set()
+            await finish_preparing.wait()
+
+        async def scan_state(helper: LibraryClient, identifier: object, expected: str) -> None:
+            async with asyncio.timeout(10):
+                while True:
+                    result = await asyncio.to_thread(helper.call, "index.progress", id=identifier)
+                    if result["state"] == expected:
+                        return
+                    assert result["state"] != "failed", result
+                    await asyncio.sleep(0.01)
+
+        client = TestClient(
+            TestServer(create_app(make_engine, SCHEMAS, prepare_project_run=prepare))
+        )
+        await client.start_server()
+        with LibraryClient(tmp_path / "library") as helper:
+            try:
+                assert (await client.post("/api/queue/pause")).status == 200
+                nodes = {"n": GraphNode("test.sleeper", {"tag": "x"})}
+                target = "n"
+                if terminal == "failed":
+                    nodes["fail"] = GraphNode("test.boom", {"tag": Link("n", "out")})
+                    target = "fail"
+                response = await client.post("/api/jobs", json=submit_body(Graph(nodes), [target]))
+                assert response.status == 202
+                first = await asyncio.to_thread(
+                    helper.call, "index.scan", root=str(root), output=str(output)
+                )
+                await scan_state(helper, first["id"], "complete")
+                assert (await client.post("/api/queue/resume")).status == 200
+                async with asyncio.timeout(10):
+                    await preparing.wait()
+                prerequisite = await asyncio.to_thread(
+                    helper.call, "index.scan", root=str(root), output=str(output)
+                )
+                await scan_state(helper, prerequisite["id"], "complete")
+                finish_preparing.set()
+                async with asyncio.timeout(10):
+                    await Sleeper.entered.wait()
+                second = await asyncio.to_thread(
+                    helper.call, "index.scan", root=str(root), output=str(output)
+                )
+                await scan_state(helper, second["id"], "waiting")
+                if terminal == "cancelled":
+                    assert (await client.delete("/api/jobs/c1/j1")).status == 200
+                else:
+                    Sleeper.gate.set()
+                async with asyncio.timeout(10):
+                    while True:
+                        state = (await (await client.get("/api/jobs/c1/j1")).json())["state"]
+                        if state == terminal:
+                            break
+                        await asyncio.sleep(0.01)
+                await scan_state(helper, second["id"], "complete")
+                assert json.loads(output.read_text())["model.bin"]["size"] == len(b"model bytes")
+            finally:
+                finish_preparing.set()
+                Sleeper.gate.set()
+                await client.close()
 
     run_scenario(scenario())
 
@@ -2837,7 +2960,14 @@ def test_values_endpoint_element_traversal() -> None:
 def test_values_endpoint_file3d_manifest_preserves_named_asset_authority(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from dinkster_assets import AssetRef, AssetVault, digest_bytes, register_file3d_types
+    from dinkster_assets import (
+        AssetRef,
+        AssetVault,
+        LibraryStore,
+        digest_bytes,
+        register_file3d_types,
+    )
+    from dinkster_server import ServerLibrary
 
     vault = AssetVault(tmp_path / "vault")
     monkeypatch.setenv("DINKSTER_ASSET_VAULT", str(vault.root))
@@ -2881,7 +3011,10 @@ def test_values_endpoint_file3d_manifest_preserves_named_asset_authority(
         )
 
     async def scenario() -> None:
-        client = TestClient(TestServer(create_app(factory, schemas)))
+        library = ServerLibrary(vault, LibraryStore(tmp_path / "library"))
+        for ref in refs:
+            library.store.grant_asset("local", ref.digest, ref.local_path())
+        client = TestClient(TestServer(create_app(factory, schemas, library=library)))
         await client.start_server()
         try:
             await finish_job(client, Graph(nodes={"model": GraphNode("test.model", {})}), ["model"])

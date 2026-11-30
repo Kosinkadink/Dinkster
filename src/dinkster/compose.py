@@ -278,6 +278,8 @@ from dinkster_workers.session import WorkerDied
 from dinkster_workers.windows_sandbox import WindowsProcessLauncher
 from packaging.requirements import Requirement
 
+from dinkster.record_nodes import record_declarations, record_helpers
+
 from .composition_error import CompositionError
 from .extension_assets import read_module, resolve_frontend_modules
 from .lazy_worker import CatalogTypeRegistry, LazyWorker
@@ -1747,6 +1749,7 @@ class _PackRecord:
     extension_contributions: tuple[tuple[ExtensionScope, ContributionSurfaceDescriptor], ...] = ()
     tenant_registrations: _PackTenantRegistry | None = None
     owns_tenant_registrations: bool = True
+    record_makers: Mapping[str, type[Node]] = field(default_factory=dict)
 
 
 PackContractInput = tuple[PackManifest, PackSpec]
@@ -2020,6 +2023,7 @@ class _RemoteSurface:
     compat_skips: dict[str, dict[str, CompatGateDiagnostic]]
     vision_providers: tuple[VisionProvider, ...] | None
     generation_providers: tuple[GenerationProvider, ...] | None
+    record_makers: Mapping[str, type[Node]]
 
 
 @dataclass(frozen=True)
@@ -2044,6 +2048,7 @@ class _RemoteRecord:
     """The daemon's process-lifetime token at compose time. The session
     clears its own copy on death, so reattach compares against this record
     to tell a daemon restart from a transport-only reconnect."""
+    record_makers: Mapping[str, type[Node]] = field(default_factory=dict)
 
 
 class _PackTenantRegistry(ModelTenantRegistry):
@@ -5035,6 +5040,90 @@ class ServingComposer:
     def _require_available_inference(self, inputs: Mapping[str, Value]) -> None:
         del inputs
 
+    def _add_record_makers(
+        self,
+        schemas: dict[str, NodeSchema],
+        node_packs: dict[str, str],
+        manifest: PackManifest,
+        spec: PackSpec,
+        packs: Mapping[str, PackInfo],
+        replacing: Collection[str] = (),
+    ) -> dict[str, type[Node]]:
+        try:
+            makers = record_helpers(schemas.values())
+        except ValueError as exc:
+            raise CompositionError(f"{manifest.name}: {exc}") from exc
+        makers = {
+            node_type: node
+            for node_type, node in makers.items()
+            if any(
+                claim_covers(claim, node_type.rsplit(".", 1)[0])
+                for claim in (*manifest.namespaces, *manifest.type_namespaces)
+            )
+        }
+        for node_type in makers:
+            owner = self._owners.get(node_type)
+            if node_type in schemas or (owner is not None and owner not in replacing):
+                raise CompositionError(
+                    f"{manifest.name}: generated record node {node_type!r} collides"
+                )
+        generated = build_schemas(makers.values())
+        self._validate_record_migrations(manifest.name, schemas, generated)
+        attributed = {
+            node_type: spec.attribute(node_type) if spec.attribute else manifest.name
+            for node_type in generated
+        }
+        for node_type, pack_id in attributed.items():
+            if pack_id not in packs:
+                raise CompositionError(
+                    f"{manifest.name}: generated record node {node_type!r} attributes to "
+                    f"{pack_id!r}, which is not among this spec's pack entries"
+                )
+        schemas.update(generated)
+        node_packs.update(attributed)
+        return makers
+
+    def _validate_record_migrations(
+        self,
+        pack: str,
+        schemas: Mapping[str, NodeSchema],
+        generated: Mapping[str, NodeSchema],
+    ) -> None:
+        for node_type, schema in generated.items():
+            if not node_type.endswith(".make"):
+                continue
+            rules = [
+                rule
+                for carrier in schemas.values()
+                for rule in carrier.replacements
+                if rule.from_type == node_type and all(case.to == node_type for case in rule.cases)
+            ]
+            if any(not rule.from_signature or not rule.note.strip() for rule in rules):
+                raise CompositionError(
+                    f"{pack}: {node_type} migration requires from_signature "
+                    "and a note explaining how saved Make nodes are updated"
+                )
+            previous = self.composition.schemas.get(node_type)
+            if previous is None:
+                continue
+            added_required = [
+                spec.label or spec.id
+                for spec in schema.inputs
+                if spec.required
+                and spec.default is None
+                and ((old := previous.input(spec.id)) is None or not old.required)
+            ]
+            if added_required and not any(
+                rule.from_signature == schema_signature(previous) and not rule.from_version
+                for rule in rules
+            ):
+                raise CompositionError(
+                    f"{pack}: {node_type} adds required fields {added_required!r}; "
+                    "declare a same-type replacement with "
+                    f"from_signature={schema_signature(previous)!r} and a note explaining "
+                    "how saved Make nodes are updated"
+                )
+
     def _build_topology(
         self,
         records: Mapping[str, _PackRecord],
@@ -5137,12 +5226,33 @@ class ServingComposer:
                 ),
             )
             for node_type in record.delta.schemas:
+                if node_type in records_by_owned_type:
+                    other = records_by_owned_type[node_type].delta.pack
+                    raise CompositionError(
+                        f"node type {node_type!r} is declared by both "
+                        f"{other!r} and {record.delta.pack!r}"
+                    )
                 arms_by_type[node_type] = (
                     []
                     if node_type in record.schema_only
                     else [annotate_local(arm, record, node_type)]
                 )
                 records_by_owned_type[node_type] = record
+            if record.record_makers:
+                host = InProcessWorker(record.record_makers, self.composition._registry)
+                for node_type in record.record_makers:
+                    arms_by_type[node_type] = [
+                        ArmRecord(
+                            name=record.delta.pack,
+                            worker=ArmWorker(host, None),
+                            domain=self._core_domain,
+                            instance_token=lambda worker=host: worker.instance_token,
+                            default_cache_tag="record-maker:1",
+                            default_arm=record.delta.pack,
+                            owner_worker=host,
+                            implementation_pack=record.manifest.name,
+                        )
+                    ]
             body_records: list[tuple[tuple[str, ...], ArmRecord]] = []
             for local_arm, node_types in record.body_arms:
                 if isinstance(record.worker, _SingleJobWorkerPool):
@@ -5316,6 +5426,8 @@ class ServingComposer:
                 implementation_pack=remote.pack_name,
             )
             for node_type in remote.node_types:
+                if node_type in remote.record_makers:
+                    continue
                 appended = (
                     replace(remote_arm, execution_arm="native")
                     if compat_pack and node_type.startswith("dinkster.")
@@ -5353,6 +5465,21 @@ class ServingComposer:
                     arms_by_type[node_type] = [appended]
                 else:
                     arms.append(appended)
+            if remote.record_makers:
+                host = InProcessWorker(remote.record_makers, self.composition._registry)
+                for node_type in remote.record_makers:
+                    arms_by_type.setdefault(node_type, []).append(
+                        ArmRecord(
+                            name=remote.spec.name,
+                            worker=ArmWorker(host, None),
+                            domain=self._core_domain,
+                            instance_token=lambda worker=host: worker.instance_token,
+                            default_cache_tag="record-maker:1",
+                            default_arm=remote.spec.name,
+                            owner_worker=host,
+                            implementation_pack=remote.pack_name,
+                        )
+                    )
             for local_arm, node_types in remote.body_arms:
                 arm_name = f"{remote.spec.name}@{local_arm}"
                 selected = ArmRecord(
@@ -5503,7 +5630,9 @@ class ServingComposer:
                     continue
                 new_schema = schemas.get(node_type) if schemas is not None else None
                 if new_schema is None or schema_signature(new_schema) != schema_signature(
-                    remote.worker.schemas[node_type]
+                    remote.record_makers[node_type].define_schema()
+                    if node_type in remote.record_makers
+                    else remote.worker.schemas[node_type]
                 ):
                     blockers.setdefault(remote_name, []).append(node_type)
         return blockers
@@ -5826,6 +5955,9 @@ class ServingComposer:
                     )
                 delta_schemas[node_type] = schema
                 delta_node_packs[node_type] = pack_id
+            makers = self._add_record_makers(
+                delta_schemas, delta_node_packs, manifest, spec, spec_packs
+            )
             delta_choices: dict[str, tuple[str, ...]] = {}
             for choice_id, values in worker.combo_choices.items():
                 if not any(claim_covers(claim, choice_id) for claim in manifest.namespaces):
@@ -5931,6 +6063,7 @@ class ServingComposer:
                 else tenant_proxy
             ),
             owns_tenant_registrations=reused_in_process is None,
+            record_makers=makers,
         )
         staged_records = {**self._records, manifest.execution_id: record}
         snapshot: ExtensionSnapshot | None = None
@@ -6154,6 +6287,7 @@ class ServingComposer:
                 node_types=tuple(surface.composed),
                 pack_name=worker.pack,
                 body_arms=surface.body_arms,
+                record_makers=surface.record_makers,
                 vision_providers=surface.vision_providers,
                 generation_providers=surface.generation_providers,
                 instance_token=worker.instance_token,
@@ -6392,9 +6526,57 @@ class ServingComposer:
             if generation_providers is None
             else tuple(provider for provider in generation_providers if provider.node in composed)
         )
-        # No namespace-claim check for remotes: the daemon side already
-        # enforced its own manifest claims, and engine-side claims do
-        # not cross the wire. Reserved roots still gate on host trust.
+        try:
+            selected = record_declarations(composed.values())
+            makers = {
+                node_type: node
+                for node_type, node in record_helpers(announced.values()).items()
+                if node_type.rsplit(".", 1)[0] in selected
+            }
+        except ValueError as exc:
+            raise CompositionError(f"remote worker {spec.name!r}: {exc}") from exc
+        if makers and worker.record_namespaces is None:
+            raise CompositionError(
+                f"remote worker {spec.name!r}: record declarations require recordNamespaces"
+            )
+        makers = {
+            node_type: node
+            for node_type, node in makers.items()
+            if any(
+                claim_covers(claim, node_type.rsplit(".", 1)[0])
+                for claim in worker.record_namespaces or ()
+            )
+        }
+        generated = build_schemas(makers.values())
+        self._validate_record_migrations(spec.name, announced, generated)
+        generated = {
+            node_type: replace(
+                schema,
+                replacements=tuple(
+                    rule
+                    for carrier in announced.values()
+                    for rule in carrier.replacements
+                    if rule.from_type == node_type
+                    and all(case.to == node_type for case in rule.cases)
+                ),
+            )
+            for node_type, schema in generated.items()
+        }
+        for node_type, schema in generated.items():
+            if node_type in announced:
+                raise CompositionError(
+                    f"remote worker {spec.name!r}: generated record node {node_type!r} collides"
+                )
+            owner = self._owners.get(node_type)
+            if owner is not None and owner != replacing:
+                if schema_signature(composition.schemas[node_type]) != schema_signature(schema):
+                    raise CompositionError(
+                        f"remote worker {spec.name!r}: generated record node {node_type!r} "
+                        f"does not match the schema signature served by {owner!r}"
+                    )
+        composed = {**composed, **generated}
+        # Authored node claims are enforced by the daemon. Generated helper
+        # claims arrive explicitly; reserved roots still require host trust.
         delta_schemas: dict[str, NodeSchema] = {}
         delta_node_packs: dict[str, str] = {}
         for node_type, schema in composed.items():
@@ -6464,6 +6646,7 @@ class ServingComposer:
             compat_skips=delta_compat_skips,
             vision_providers=vision_providers,
             generation_providers=generation_providers,
+            record_makers=makers,
         )
 
     def _remote_owner_blockers(
@@ -6488,7 +6671,9 @@ class ServingComposer:
                 if remote_name == name or node_type not in remote.node_types:
                     continue
                 if new_schema is None or schema_signature(new_schema) != schema_signature(
-                    remote.worker.schemas[node_type]
+                    remote.record_makers[node_type].define_schema()
+                    if node_type in remote.record_makers
+                    else remote.worker.schemas[node_type]
                 ):
                     blockers.setdefault(remote_name, []).append(node_type)
         return blockers
@@ -6595,6 +6780,7 @@ class ServingComposer:
                 node_types=tuple(surface.composed),
                 pack_name=worker.pack,
                 body_arms=surface.body_arms,
+                record_makers=surface.record_makers,
                 vision_providers=surface.vision_providers,
                 generation_providers=surface.generation_providers,
                 instance_token=worker.instance_token,
@@ -6870,6 +7056,9 @@ class ServingComposer:
                         )
                     delta_schemas[node_type] = schema
                     delta_node_packs[node_type] = pack_id
+                makers = self._add_record_makers(
+                    delta_schemas, delta_node_packs, manifest, spec, spec_packs, (name,)
+                )
                 delta_choices: dict[str, tuple[str, ...]] = {}
                 for choice_id, values in worker.combo_choices.items():
                     if not any(claim_covers(claim, choice_id) for claim in manifest.namespaces):
@@ -6960,6 +7149,7 @@ class ServingComposer:
                 asset_roots=_pack_asset_roots(spec, manifest, spec_packs),
                 extension=manifest.extension if manifest.extension_declared else None,
                 extension_contributions=worker.extension_contributions,
+                record_makers=makers,
             )
             staged_records = dict(self._records)
             del staged_records[name]
@@ -7326,6 +7516,9 @@ class ServingComposer:
                             f"{prior!r} and {pack!r}"
                         )
                     compat_skips.setdefault(pack_id, {})[node_id] = diagnostic
+                makers = self._add_record_makers(
+                    announced, node_packs, manifest, member_spec, spec_packs, group_names
+                )
                 delta = replace(
                     old_record.delta,
                     schemas=announced,
@@ -7352,6 +7545,7 @@ class ServingComposer:
                     asset_roots=_pack_asset_roots(member_spec, manifest, spec_packs),
                     extension=manifest.extension if manifest.extension_declared else None,
                     extension_contributions=member.extension_contributions,
+                    record_makers=makers,
                 )
             staged_owners = {
                 node_type: pack

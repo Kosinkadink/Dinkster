@@ -84,7 +84,7 @@ from dinkster_protocol import AssetFolderContext
 from dinkster_schema import core_logger
 from dinkster_server import STATE_KEY, decode_cursor, encode_cursor
 from dinkster_server.auth import principal_for, resolve_scope
-from dinkster_server.library import LIBRARY_KEY, import_file, run_owned_thread
+from dinkster_server.library import ASSET_GRANTS_KEY, LIBRARY_KEY, import_file, run_owned_thread
 from dinkster_server.lookups import announce_asset_kinds
 from dinkster_server.projects import PROJECTS_KEY, validate_project
 from dinkster_values.asset_folders import use_asset_folders
@@ -247,6 +247,7 @@ class MountService:
             )
             or self.table.output_mount != self.settings_table.output_mount
             or self.model_modes() != self.model_modes(settings=True)
+            or self.model_settings() != self.model_settings(settings=True)
         )
         return {"restartRequired": changed, "pendingRemovals": removed}
 
@@ -256,7 +257,7 @@ class MountService:
             return ()
         with self._model_lock:
             settings = ModelSettings.load(self.library)
-            desired = {mount.id: mount for mount in settings.mounts()}
+            desired = {mount.id: mount for mount in settings.prepare()}
             if settings == self._model_settings and desired == {
                 str(row["id"]): self.settings_table.get(str(row["id"]))
                 for row in self.settings_table.descriptors()
@@ -264,7 +265,8 @@ class MountService:
             }:
                 return ()
             candidate = self.copy_settings()
-            for mount_id in desired:
+            for mount in settings.mounts(include_absent=True):
+                mount_id = mount.id
                 if (
                     candidate.get(mount_id) is not None
                     and candidate.source(mount_id) != "shared-models"
@@ -301,11 +303,13 @@ class MountService:
             assert live_settings is not None
             self.projects.initialize(
                 self.mount_ids(),
-                shared_defaults=tuple(mount.id for mount in live_settings.mounts()),
+                shared_defaults=tuple(
+                    mount.id for mount in live_settings.mounts(include_absent=True)
+                ),
                 groups=tuple(
                     tuple(
                         mount.id
-                        for mount in replace(location, kind="").mounts(0)
+                        for mount in replace(location, kind="").mounts(0, include_absent=True)
                         if self.table.get(mount.id) is None
                         or self.table.source(mount.id) == "shared-models"
                     )
@@ -336,7 +340,13 @@ class MountService:
         }
 
     def update_project(
-        self, project: str, mounts: object, output: str | None, *, input_mount: str | None = None
+        self,
+        project: str,
+        mounts: object,
+        output: str | None,
+        *,
+        input_mount: str | None = None,
+        group_choice: tuple[tuple[str, ...], bool] | None = None,
     ) -> None:
         with self._model_lock:
             self.refresh_models()
@@ -370,11 +380,12 @@ class MountService:
                     if mode == "always-on"
                 ),
                 groups=tuple(
-                    tuple(mount.id for mount in location.mounts(0))
+                    tuple(mount.id for mount in location.mounts(0, include_absent=True))
                     for location in settings.locations
                 )
                 if settings is not None
                 else (),
+                group_choice=group_choice,
                 grant_revision=self._folder_revision,
                 preserve_output=self.library is not None,
             )
@@ -527,6 +538,7 @@ class MountService:
                             cast(int, result["bytesDone"]),
                             cast(int, result["bytesTotal"]),
                             cast(float, result["elapsed"]),
+                            result["state"] == "waiting",
                         )
                     )
                 if result["state"] == "complete":
@@ -550,7 +562,10 @@ class MountService:
             if pending_only and mount_id not in self.table.pending():
                 return
             loop = asyncio.get_running_loop()
-            announced_files_done = 0
+            announced_progress = (0, False)
+            mount = self.table.get(mount_id)
+            store = app.get(ASSET_GRANTS_KEY)
+            granted: set[str] = set()
 
             def publish_progress(progress: AssetScanProgress) -> None:
                 _log.info(
@@ -564,10 +579,11 @@ class MountService:
                 )
 
                 def announce() -> None:
-                    nonlocal announced_files_done
-                    if progress.files_done == announced_files_done:
+                    nonlocal announced_progress
+                    current = (progress.files_done, progress.waiting_for_run)
+                    if current == announced_progress:
                         return
-                    announced_files_done = progress.files_done
+                    announced_progress = current
                     self.refresh_resolution_store()
                     self.publish(app)
 
@@ -575,6 +591,14 @@ class MountService:
                     loop.call_soon_threadsafe(announce)
                 except RuntimeError:
                     pass  # the hashing thread may outlive server shutdown
+
+            def admit_progress(progress: AssetScanProgress) -> None:
+                if progress.files_done and store is not None and self.table.get(mount_id) is mount:
+                    for entry in self.table.entries(mount_id):
+                        if entry.digest not in granted:
+                            store.grant_asset("local", entry.digest, entry.ref(resolver=self.table))
+                            granted.add(entry.digest)
+                publish_progress(progress)
 
             helper = app.get(PROJECTS_KEY)
 
@@ -590,7 +614,7 @@ class MountService:
                     asyncio.to_thread(
                         self.table.scan,
                         mount_id,
-                        on_progress=publish_progress,
+                        on_progress=admit_progress,
                         progress_interval=_SCAN_PROGRESS_INTERVAL,
                         scan_index=scan_index if helper is not None else None,
                     )
@@ -694,6 +718,9 @@ async def handle_mounts_list(request: web.Request) -> web.Response:
             sizes = await run_owned_thread(lambda: service.table.folder_sizes(tuple(grants)))
         await validate_project(request, project)
         body = service.project_response(project)
+        library = request.app.get(LIBRARY_KEY)
+        if library is not None and library.upload_writer is not None:
+            body["importMount"] = library.import_mount_for(project)
         rows = cast(list[dict[str, object]], body["mounts"])
         for row in rows:
             mount_id = str(row["id"])
@@ -733,6 +760,7 @@ async def handle_mount_locations(request: web.Request) -> web.Response:
         "importMount": None,
         "resolvePath": True,
         "importFile": False,
+        "importProgress": False,
     }
     library = request.app.get(LIBRARY_KEY)
     if library is not None:
@@ -740,6 +768,7 @@ async def handle_mount_locations(request: web.Request) -> web.Response:
         if library.upload_writer is not None and library.project_folders_for is not None:
             body["importMount"] = library.import_mount_for(project)
             body["importFile"] = service.allow_changes
+            body["importProgress"] = service.allow_changes
     if "digest" in request.query:
         scope = resolve_scope(principal_for(request), "assets:read", request.query.get("scope"))
         try:
@@ -834,7 +863,7 @@ async def handle_mount_locations(request: web.Request) -> web.Response:
     return web.json_response(body, headers={"Cache-Control": "no-store"})
 
 
-async def handle_mount_import_file(request: web.Request) -> web.Response:
+async def handle_mount_import_file(request: web.Request) -> web.StreamResponse:
     _require_operator(request)
     service = request.app[MOUNTS_KEY]
     if not service.allow_changes:
@@ -925,6 +954,9 @@ async def handle_mount_resolve_path(request: web.Request) -> web.Response:
                 mount_id
             ) is not grants.get(mount_id):
                 return respond(refused)
+            store = request.app.get(ASSET_GRANTS_KEY)
+            if store is not None and body["scope"] == "local":
+                await run_owned_thread(lambda: store.grant_asset("local", ref.digest, ref))
             service.refresh_resolution_store()
             service.publish(request.app, mount_ids=(mount_id,))
             return respond({"status": "resolved", "asset": ref.to_wire()})

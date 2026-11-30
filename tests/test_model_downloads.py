@@ -114,6 +114,7 @@ def test_individual_model_hiding_is_project_scoped_and_revision_bound(
         hidden_model=downloads.hidden_digest,
         model_sources_for_name=lambda *_: ["https://example.org/must-not-download"],
     )
+    store.grant_asset("local", digest_bytes(payload), payload)
     schemas = {
         "loader": NodeSchema(
             "loader",
@@ -520,8 +521,7 @@ def test_declared_model_plan_pins_metadata_without_downloading_and_respects_fold
             assert isinstance(space["freeBytes"], int) and space["freeBytes"] >= 0
             assert isinstance(space["filesystem"], str) and space["filesystem"]
             assert str(tmp_path) not in space["filesystem"]
-            assert not destination_folder.exists()
-            destination_folder.mkdir()
+            assert destination_folder.is_dir()
             assert plan == {
                 "project": "work",
                 "status": "consent-required",
@@ -2002,6 +2002,7 @@ def test_model_folder_modes_persist_project_choices_and_follow_shared_changes(
         table.add(mount, source="shared-models")
     private = tmp_path / "private" / "checkpoints"
     private.mkdir(parents=True)
+    (private.parent / "vae").mkdir()
     payload = b"opt-in checkpoint, intentionally not indexed"
     (private / "private.safetensors").write_bytes(payload)
     service = MountService(
@@ -2173,6 +2174,7 @@ def test_explicit_digest_requires_enabled_folder_before_consent(
         local_resolver=table,
         disabled_model_locations=downloads.disabled_locations,
     )
+    store.grant_asset("local", digest, payload)
     try:
         expected = [
             {
@@ -2455,13 +2457,219 @@ def test_model_settings_preserve_fixed_project_authority_until_restart(
         assert restarted.project_context("disabled").mounts == ("studio-checkpoint",)
     else:
         enabled = restarted.project_context("enabled").mounts
-        assert (len(enabled) > 1) if change == "layout" else enabled == ("studio-checkpoint",)
+        if change == "layout":
+            assert "studio-checkpoint" in enabled
+            assert "studio-lora" in enabled
+            assert "other-checkpoint" not in enabled
+        else:
+            assert enabled == ("studio-checkpoint",)
         assert restarted.project_context("disabled").mounts == ()
     restarted.update_project(
         "enabled", [*restarted.project_context("enabled").mounts, "other-checkpoint"], None
     )
     assert "other-checkpoint" in restarted.project_context("enabled").mounts
     assert (root / "keep.safetensors").read_bytes() == b"keep the original model"
+
+
+@pytest.mark.parametrize("denied_mode", ["read", "readwrite"])
+def test_read_only_model_root_exposes_present_kinds_and_keeps_real_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, denied_mode: str
+) -> None:
+    from dinkster_assets import MountTable
+
+    from dinkster.mounts_api import MountService
+    from tests.async_scenarios import run_scenario
+    from tests.test_mounts import make_client, wait_for_state
+
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path))
+    root = tmp_path / "models"
+    root.mkdir()
+    (root / "checkpoints").mkdir()
+    (root / "checkpoints" / "kept.bin").write_bytes(b"checkpoint bytes")
+    permitted = tmp_path / "permitted"
+    permitted.mkdir()
+    (permitted / "checkpoints").mkdir()
+    (permitted / "checkpoints" / "kept.bin").write_bytes(b"unchanged model bytes")
+    mkdir = Path.mkdir
+
+    def refuse_kind_creation(
+        path: Path, mode: int = 0o777, parents: bool = False, exist_ok: bool = False
+    ) -> None:
+        if path.parent == root and not path.exists():
+            raise PermissionError("model folder does not allow creating children")
+        mkdir(path, mode=mode, parents=parents, exist_ok=exist_ok)
+
+    monkeypatch.setattr(Path, "mkdir", refuse_kind_creation)
+    invalid = tmp_path / "not-a-folder"
+    invalid.write_bytes(b"not a directory")
+    (tmp_path / "model-settings.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "downloadLocation": "studio" if denied_mode == "readwrite" else None,
+                "locations": [
+                    {"id": "studio", "path": str(root), "mode": denied_mode},
+                    {"id": "permitted", "path": str(permitted), "mode": "read"},
+                    {
+                        "id": "invalid",
+                        "path": str(invalid),
+                        "mode": "read",
+                        "kind": "model/vae",
+                    },
+                ],
+            }
+        )
+    )
+    service = MountService(
+        MountTable(index_root=tmp_path / "indexes"),
+        tmp_path / "mounts.toml",
+        shared_models=True,
+        allow_changes=True,
+    )
+
+    async def scenario() -> None:
+        client = await make_client(service)
+        try:
+            response = await client.get("/api/models/settings")
+            assert response.status == 200
+            state = await response.json()
+            assert state["locations"][0]["mounts"] == ["studio-checkpoint"]
+            assert "readError" not in state["locations"][0]
+            assert "readError" not in state["locations"][1]
+            assert str(invalid) in state["locations"][2]["readError"]
+            assert all("readError" not in row for row in state["settings"]["locations"])
+            assert (permitted / "loras").is_dir()
+            assert not any((permitted / "loras").iterdir())
+            assert (permitted / "checkpoints" / "kept.bin").read_bytes() == b"unchanged model bytes"
+            await wait_for_state(client, "permitted-lora", "ready")
+            await wait_for_state(client, "studio-checkpoint", "ready")
+            await wait_for_state(client, "invalid-vae", "failed")
+            rows = (await (await client.get("/api/mounts")).json())["mounts"]
+            assert {row["id"] for row in rows if not str(row["id"]).startswith("permitted-")} == {
+                "studio-checkpoint",
+                "invalid-vae",
+            }
+            checkpoint = next(row for row in rows if row["id"] == "studio-checkpoint")
+            assert checkpoint["entryCount"] == 1
+            failure = next(row for row in rows if row["id"] == "invalid-vae")
+            assert str(invalid) in failure["error"]
+            assert not (root / "loras").exists()
+
+            (root / "checkpoints").rename(tmp_path / "kept-checkpoints")
+            response = await client.put(
+                "/api/models/locations/studio/projects/default", json={"enabled": False}
+            )
+            assert response.status == 200, await response.text()
+            disabled = (await response.json())["locations"][0]
+            assert disabled["mounts"] == []
+            assert disabled["enabled"] is False
+            (tmp_path / "kept-checkpoints").rename(root / "checkpoints")
+            state = await (await client.get("/api/models/settings")).json()
+            assert state["locations"][0]["enabled"] is False
+            rows = (await (await client.get("/api/mounts")).json())["mounts"]
+            assert {row["id"] for row in rows if not str(row["id"]).startswith("permitted-")} == {
+                "invalid-vae"
+            }
+            response = await client.put(
+                "/api/models/locations/studio/projects/default", json={"enabled": True}
+            )
+            assert response.status == 200, await response.text()
+            assert (await response.json())["locations"][0]["enabled"] is True
+
+            mkdir(root / "clip")
+            (root / "clip" / "encoder.bin").write_bytes(b"alias bytes")
+            mkdir(root / "custom_model")
+            (root / "custom_model" / "custom.bin").write_bytes(b"custom bytes")
+            (root / "loras").write_bytes(b"invalid existing category")
+            (root / "vae").write_bytes(b"another invalid category")
+            state = await (await client.get("/api/models/settings")).json()
+            assert set(state["locations"][0]["mounts"]) == {
+                "studio-checkpoint",
+                "studio-clip",
+                "studio-custom-model",
+            }
+            assert "readError" not in state["locations"][0]
+            for name in ("studio-clip", "studio-custom-model"):
+                await wait_for_state(client, name, "ready")
+            rows = (await (await client.get("/api/mounts")).json())["mounts"]
+            assert not any(row["id"] in {"studio-lora", "studio-vae"} for row in rows)
+            assert {
+                row["id"]
+                for row in rows
+                if row["state"] == "ready" and not str(row["id"]).startswith("permitted-")
+            } == {
+                "studio-checkpoint",
+                "studio-clip",
+                "studio-custom-model",
+            }
+            assert (root / "loras").read_bytes() == b"invalid existing category"
+            assert (root / "vae").read_bytes() == b"another invalid category"
+
+            denied = {root / "controlnet", root / "private_models"}
+            for folder in denied:
+                mkdir(folder)
+            original_stat = Path.stat
+
+            def deny_child_metadata(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+                if path in denied:
+                    raise PermissionError(f"Permission denied: {path}")
+                return original_stat(path, follow_symlinks=follow_symlinks)
+
+            monkeypatch.setattr(Path, "stat", deny_child_metadata)
+            state = await (await client.get("/api/models/settings")).json()
+            assert {"studio-controlnet", "studio-private-models"} <= set(
+                state["locations"][0]["mounts"]
+            )
+            assert "readError" not in state["locations"][0]
+            rows = (await (await client.get("/api/mounts")).json())["mounts"]
+            assert {"studio-controlnet", "studio-private-models"} <= {row["id"] for row in rows}
+            monkeypatch.setattr(Path, "stat", original_stat)
+
+            original_scandir = os.scandir
+
+            def deny_child_read(path: str | os.PathLike[str]):
+                if Path(path) in denied:
+                    raise PermissionError(f"Permission denied: {path}")
+                return original_scandir(path)
+
+            monkeypatch.setattr(os, "scandir", deny_child_read)
+            for name in ("studio-controlnet", "studio-private-models"):
+                response = await client.post(f"/api/mounts/{name}/retry")
+                assert response.status == 202, await response.text()
+                await wait_for_state(client, name, "failed")
+            rows = (await (await client.get("/api/mounts")).json())["mounts"]
+            failures = [
+                row for row in rows if row["id"] in {"studio-controlnet", "studio-private-models"}
+            ]
+            assert all("Permission denied" in row["error"] for row in failures)
+            monkeypatch.setattr(os, "scandir", original_scandir)
+            for name in ("studio-controlnet", "studio-private-models"):
+                response = await client.post(f"/api/mounts/{name}/retry")
+                assert response.status == 202, await response.text()
+                await wait_for_state(client, name, "ready")
+
+            downloads = tmp_path / "downloads"
+            settings = state["settings"]
+            settings["locations"].append(
+                {"id": "downloads", "path": str(downloads), "mode": "readwrite"}
+            )
+            settings["downloadLocation"] = "downloads"
+            response = await client.put(
+                "/api/models/settings", json={"settings": settings, "revision": state["revision"]}
+            )
+            assert response.status == 200, await response.text()
+            await wait_for_state(client, "downloads-lora", "ready")
+            assert (downloads / "loras").is_dir()
+            assert (downloads / "checkpoints").is_dir()
+            rows = (await (await client.get("/api/mounts")).json())["mounts"]
+            destination = next(row for row in rows if row["id"] == "downloads-lora")
+            assert destination["entryCount"] == 0
+            assert destination["mode"] == "readwrite"
+        finally:
+            await service.close()
+            await client.close()
+
+    run_scenario(scenario())
 
 
 def test_model_settings_report_each_location_space_without_changing_settings(
@@ -2530,8 +2738,12 @@ def test_model_settings_report_each_location_space_without_changing_settings(
 def test_model_management_shares_locations_without_deleting_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sandboxed: bool, helper_storage: bool
 ) -> None:
-    from dinkster_assets import MountTable
+    import asyncio
+    from threading import Event
+
+    from dinkster_assets import AssetScanProgress, LocalAssetLibrary, MountTable
     from dinkster_library import LibraryClient
+    from dinkster_library.reading import executing_workflow
 
     from dinkster.model_settings import ModelSettings
     from dinkster.mounts_api import MountService
@@ -2578,6 +2790,42 @@ def test_model_management_shares_locations_without_deleting_files(
         a, b = await make_client(first), await make_client(second)
         try:
             empty = await (await a.get("/api/models/settings?project=work")).json()
+            waiting = Event()
+
+            def progress(update: AssetScanProgress) -> None:
+                if update.waiting_for_run:
+                    waiting.set()
+
+            reader = LocalAssetLibrary(models, index_path=tmp_path / "reading-index.json")
+            with executing_workflow():
+                scan = asyncio.create_task(asyncio.to_thread(reader.scan, on_progress=progress))
+                assert await asyncio.to_thread(waiting.wait, 10)
+                changed = await a.put(
+                    "/api/models/settings?project=work",
+                    json={
+                        "settings": {**empty["settings"], "readFoldersWhileRunning": True},
+                        "revision": empty["revision"],
+                    },
+                )
+                assert changed.status == 200
+                updated = await changed.json()
+                assert not updated["restartRequired"]
+                assert await asyncio.wait_for(scan, 10) == 1
+                assert reader.entries()[0].digest == digest_bytes(original.read_bytes())
+            assert (await (await b.get("/api/models/settings?project=work")).json())["settings"][
+                "readFoldersWhileRunning"
+            ] is True
+            stale = await b.put(
+                "/api/models/settings?project=work",
+                json={"settings": empty["settings"], "revision": empty["revision"]},
+            )
+            assert stale.status == 409
+            reset = await a.put(
+                "/api/models/settings?project=work",
+                json={"settings": empty["settings"], "revision": updated["revision"]},
+            )
+            assert reset.status == 200
+            empty = await reset.json()
             settings = {
                 "version": 1,
                 "downloadLocation": None,
