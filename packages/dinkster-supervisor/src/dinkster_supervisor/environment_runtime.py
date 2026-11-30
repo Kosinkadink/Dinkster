@@ -43,6 +43,7 @@ from .environment_sandbox import (
 from .environment_state import (
     EnvironmentError,
     Generation,
+    SandboxUnavailable,
     atomic_write,
     interpreter,
     library_root,
@@ -279,7 +280,7 @@ def start_engine(
     if sandbox_packs:
         readiness = sandbox_readiness(root, generation)
         if not readiness["available"]:
-            raise EnvironmentError(f"pack sandbox unavailable: {readiness['detail']}")
+            raise SandboxUnavailable(str(readiness["detail"]))
     with generation_runtime_lock(root):
         from .environment_removal import require_complete_installation
 

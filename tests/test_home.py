@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -568,6 +569,66 @@ def test_open_engine_receives_the_api_and_events_until_another_opens(tmp_path: P
             await client.close()
             for server in engines.values():
                 await server.close()
+
+    run_scenario(scenario())
+
+
+def test_saved_sandbox_refusal_reaches_public_status_without_relabelling_other_failures(
+    tmp_path: Path,
+) -> None:
+    from dinkster_supervisor.environment_runtime import engine_status
+    from dinkster_supervisor.environment_state import interpreter
+    from test_environment_runtime import free_port, make_generation
+
+    root = tmp_path / "installation"
+    make_generation(root)
+    settings = {
+        "format": "dinkster.project/1",
+        "channel": "nightly",
+        "variant": "linux-cpu",
+        "port": free_port(),
+        "mirrors": [],
+    }
+    (root / "environment.json").write_text(json.dumps(settings))
+    (root / "pack-sandbox.json").write_text(
+        json.dumps({"sandboxPacks": True, "added": {}, "removed": {}})
+    )
+
+    site = Path(
+        subprocess.check_output(
+            [
+                str(interpreter(root / "builds/1")),
+                "-I",
+                "-c",
+                "import sysconfig; print(sysconfig.get_path('purelib'))",
+            ],
+            text=True,
+        ).strip()
+    )
+    workers = site / "dinkster_workers"
+    workers.mkdir()
+    (workers / "__init__.py").write_text("")
+    (workers / "doctor.py").write_text(
+        "import json; print(json.dumps({'format': 'dinkster.sandbox-readiness/1', "
+        "'available': False, 'detail': 'bubblewrap is missing'}))\n"
+    )
+
+    async def scenario() -> None:
+        home = Home(installations=lambda: frozenset({root.resolve()}), watch_interval=0.02)
+        async with TestClient(TestServer(create_home_app(home, frontend=None))) as client:
+            await client.post("/supervisor/engine", json={"root": str(root), "engine": "main"})
+            status = await wait_for(client, lambda s: s["state"] == "failed")
+            assert status["reason"] == {
+                "code": "sandbox-unavailable",
+                "detail": "bubblewrap is missing",
+            }
+            assert engine_status(root) == ()
+            settings["channel"] = "invalid"
+            (root / "environment.json").write_text(json.dumps(settings))
+            assert (await client.post("/supervisor/engine/restart")).status == 200
+            status = await wait_for(client, lambda s: s["state"] == "failed")
+            assert status["detail"] == "environment channel must be stable or nightly"
+            assert "reason" not in status
 
     run_scenario(scenario())
 

@@ -309,11 +309,14 @@ class EngineLink:
     """Mirrored composition progress from the engine's health body
     ({"done": int, "total": int, "phase"?: str}); None once (or while)
     the engine reports no in-flight composition."""
+    reason: dict[str, str] | None = None
 
     def status_wire(self) -> dict[str, object]:
         wire: dict[str, object] = {"protocol": PROTOCOL_VERSION, "state": self.state}
         if self.detail:
             wire["detail"] = self.detail
+        if self.state == "failed" and self.reason is not None:
+            wire["reason"] = dict(self.reason)
         engine: dict[str, object] = {}
         if self.pid is not None:
             engine["pid"] = self.pid
