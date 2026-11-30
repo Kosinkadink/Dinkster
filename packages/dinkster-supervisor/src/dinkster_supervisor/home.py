@@ -602,7 +602,7 @@ class Home:
         self.opened: list[OpenTarget] = []
         """Every engine this process opened, in order; shutdown stops them all."""
         self._installations = installations
-        self._default_root = (default_root or dinkster_home() / "project").resolve()
+        self.default_root = (default_root or dinkster_home() / "project").resolve()
         self._start = start
         self._stop = stop
         self._stopped = stopped
@@ -729,8 +729,8 @@ class Home:
         await self._replace(self.target)
 
     def _default_installation(self, known: frozenset[Path]) -> Path:
-        if self._default_root in known:
-            return self._default_root
+        if self.default_root in known:
+            return self.default_root
         if len(known) == 1:
             (root,) = known
             return root
@@ -1644,7 +1644,7 @@ async def _handle_installation_usage(request: web.Request) -> web.Response:
     try:
         home = request.app[HOME_KEY]
         known = await home.installations()
-        preferred = home.target.root if home.target is not None else home._default_root
+        preferred = home.target.root if home.target is not None else home.default_root
         return web.json_response(
             await asyncio.to_thread(installation_project_usage, root, known, preferred)
         )
@@ -1713,7 +1713,7 @@ async def _handle_project_installation(request: web.Request) -> web.Response:
     home = request.app[HOME_KEY]
     try:
         known = await home.installations()
-        preferred = home.target.root if home.target is not None else home._default_root
+        preferred = home.target.root if home.target is not None else home.default_root
         shared = request.app[LIBRARY_KEY]
         source = (
             home.target.root
@@ -1730,10 +1730,10 @@ async def _handle_project_installation(request: web.Request) -> web.Response:
         )
         revision = None
         if request.method == "PUT":
-            body = await request.json()
+            raw: object = await request.json()
+            body = cast("dict[str, object]", raw) if isinstance(raw, dict) else {}
             if (
-                not isinstance(body, dict)
-                or set(body) != {"root", "revision"}
+                set(body) != {"root", "revision"}
                 or not isinstance(body["root"], str)
                 or type(body["revision"]) is not int
                 or body["revision"] < 1
