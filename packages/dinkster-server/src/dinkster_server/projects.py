@@ -188,13 +188,12 @@ async def project_needs(request: web.Request, identifier: str) -> dict[str, obje
         raise web.HTTPForbidden(
             text='{"error": "project needs are unavailable"}', content_type="application/json"
         ) from error
+    unreadable: set[tuple[str, str]] = set()
     for record in workflows:
         try:
             await require_asset_read(request, record["digest"], scope=record["scope"])
-        except web.HTTPNotFound as error:
-            raise web.HTTPConflict(
-                text='{"error": "project needs are unavailable"}', content_type="application/json"
-            ) from error
+        except web.HTTPNotFound:
+            unreadable.add((record["scope"], record["id"]))
     state = request.app[STATE_KEY]
     library = request.app[LIBRARY_KEY]
     schemas, node_packs = state.schemas, state.node_packs
@@ -208,6 +207,9 @@ async def project_needs(request: web.Request, identifier: str) -> dict[str, obje
         packs: dict[str, dict[str, object]] = {}
         unknown: list[dict[str, object]] = []
         for record in workflows:
+            if (record["scope"], record["id"]) in unreadable:
+                unknown.append({"scope": record["scope"], "id": record["id"]})
+                continue
             try:
                 data = AssetRef(
                     record["digest"], record["name"], 0, resolver=library.vault

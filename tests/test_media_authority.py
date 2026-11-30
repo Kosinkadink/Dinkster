@@ -1536,7 +1536,7 @@ def test_digest_reads_require_a_grant_in_the_authorized_scope(tmp_path: Path) ->
     run_scenario(scenario())
 
 
-def test_project_facts_require_every_record_scope_and_grant(tmp_path: Path) -> None:
+def test_project_facts_require_scopes_and_skip_unreadable_workflows(tmp_path: Path) -> None:
     from dinkster_library import AsyncLibraryClient
     from dinkster_library._records import Records
     from dinkster_server.projects import PROJECTS_KEY, project_request
@@ -1604,9 +1604,14 @@ def test_project_facts_require_every_record_scope_and_grant(tmp_path: Path) -> N
                 assert refused.status == 404, await refused.text()
                 assert library.store.get("b", record.id) == record
                 assert records.dispatch("workflows.get", {"scope": "b", "id": record.id}) == before
+                catalog = await client.get("/api/nodes?project=default", headers=both)
+                assert catalog.status == 200, await catalog.text()
+                assert "test.media_noop" in (await catalog.json())["nodes"]
                 denied = await client.get("/api/projects/default/needs", headers=both)
-                assert denied.status == 409, await denied.text()
-                assert await denied.json() == denied_wire
+                assert denied.status == 200, await denied.text()
+                needs = await denied.json()
+                assert [pack["pack"] for pack in needs["packs"]] == ["private-tools"]
+                assert needs["unknown"] == [{"scope": "b", "id": record.id}]
                 assert not library.store.has_asset_grant("b", digest)
                 uploaded = await client.post("/api/assets?scope=b", data=data, headers=both)
                 assert uploaded.status == 201, await uploaded.text()
@@ -1646,6 +1651,9 @@ def test_project_facts_require_every_record_scope_and_grant(tmp_path: Path) -> N
                     ("b", record.id),
                     ("b", invalid.id),
                 }
+                catalog = await client.get("/api/nodes?project=default", headers=both)
+                assert catalog.status == 200, await catalog.text()
+                assert "test.media_noop" in (await catalog.json())["nodes"]
         finally:
             records.close()
 
