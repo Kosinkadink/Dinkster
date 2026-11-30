@@ -735,8 +735,10 @@ def test_tls_worker_receives_a_secret_only_while_its_account_trusts_that_machine
         proc, host, port = await start_service(manifest, tmp_path, *TLS_ARGS)
         trusted: set[str | None] = set()
         resolver = AccountSecretResolver(
-            lambda name: "synthetic-credential" if name == "image-host" else None,
-            lambda machine, approved: machine in trusted,
+            lambda name: (
+                ("synthetic-credential", "account") if name == "image-host" else (None, None)
+            ),
+            lambda owner, machine, approved: machine in trusted,
         )
         graph = Graph(nodes={"n": GraphNode("secretpack.length", {"key": "image-host"})})
         try:
@@ -758,7 +760,7 @@ def test_tls_worker_receives_a_secret_only_while_its_account_trusts_that_machine
                     await engine.run(
                         graph,
                         ["n"],
-                        execution=replace(execution, resolve_secret=resolver.resolve),
+                        execution=replace(execution, resolve_secret=lambda name: resolver(name)),
                         cache_enabled=False,
                     )
                 trusted.clear()
@@ -907,10 +909,13 @@ def signed_in_install(tmp_path: Path, issuer: str) -> dict[str, str]:
     }
 
 
-def account_resolver(trust: MachineTrustStore, account: str, issuer: str) -> AccountSecretResolver:
+def account_resolver(
+    trust: MachineTrustStore, account: str, issuer: str, owner: str = "account"
+) -> AccountSecretResolver:
+    principal = Principal(account, {}, issuer=issuer)
     return AccountSecretResolver(
-        lambda name: "synthetic-credential" if name == "image-host" else None,
-        partial(trust.trusted, Principal(account, {}, issuer=issuer)),
+        lambda name: ("synthetic-credential", owner) if name == "image-host" else (None, None),
+        lambda owner, machine, approved: trust.trusted(principal, machine, approved, owner=owner),
     )
 
 
@@ -955,10 +960,10 @@ def test_tls_worker_signed_in_to_an_account_receives_its_secrets_without_a_mark(
                 await worker.start()
                 engine = make_engine(registry, worker)
 
-                async def run(account: str) -> object:
+                async def run(account: str, owner: str = "account") -> object:
                     execution = ExecutionRuntime(
                         worker,
-                        resolve_secret=account_resolver(trust, account, issuer.base),
+                        resolve_secret=account_resolver(trust, account, issuer.base, owner),
                         secret_account_id=account,
                     )
                     result = await engine.run(
@@ -974,12 +979,16 @@ def test_tls_worker_signed_in_to_an_account_receives_its_secrets_without_a_mark(
                         assert await run("u_alice") == len("synthetic-credential")
                         with refused():
                             await run("u_bob")
+                        # A deployment value never follows one account's own machine.
+                        with refused():
+                            await run("u_alice", "deployment")
                         # Revoked at the issuer: the very next invocation refuses.
                         issuer.active = False
                         with refused():
                             await run("u_alice")
                     elif proof == "service":
                         assert await run("u_bob") == len("synthetic-credential")
+                        assert await run("u_bob", "deployment") == len("synthetic-credential")
                     else:
                         with refused():
                             await run("u_alice")

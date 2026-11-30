@@ -223,7 +223,6 @@ import time
 from collections import deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from functools import partial
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Protocol, cast
@@ -277,7 +276,6 @@ from dinkster_memory import (
     ReservationTimeout,
 )
 from dinkster_protocol import (
-    AccountSecretResolver,
     AssetFolderContext,
     AttentionPolicy,
     AttentionPolicyConfig,
@@ -373,7 +371,7 @@ from .lookups import (
     lookups_changed,
     recorded_asset_kinds,
 )
-from .machines import MACHINES_KEY, MachineTrustStore, add_machine_routes
+from .machines import MachineTrustStore, add_machine_routes
 from .pack_functions import PackFunctionDispatch, install_pack_functions
 from .pack_settings import PackSettingsStore
 from .pack_surfaces import FrontendModuleRead, PackRouteDispatch, install_pack_surfaces
@@ -3849,16 +3847,9 @@ async def handle_submit(request: web.Request) -> web.Response:
             return web.json_response(
                 {"error": "assets-missing", "assets": missing_assets}, status=409
             )
-        secret_store = request.app[SECRETS_KEY]
-
-        def resolve_secret(name: str) -> str | None:
-            return secret_store.resolve_for_execution(principal, name)
-
         execution = replace(
             execution,
-            resolve_secret=AccountSecretResolver(
-                resolve_secret, partial(request.app[MACHINES_KEY].trusted, principal)
-            ),
+            resolve_secret=request.app[SECRETS_KEY].execution_resolver(principal),
             secret_deployment_allowed=principal.is_operator or principal.allows("secrets:use"),
         )
         try:

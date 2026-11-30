@@ -19,7 +19,7 @@ from aiohttp import web
 from cryptography.fernet import Fernet, InvalidToken
 from dinkster_graph import Graph, RegionNode, elaborate_graph
 from dinkster_graph.model import top_level_node_id
-from dinkster_protocol import MachineIdentity
+from dinkster_protocol import AccountSecretResolver, MachineIdentity
 from dinkster_schema import NodeSchema
 from dinkster_schema.model import SECRET_NAME_PATTERN
 
@@ -226,11 +226,21 @@ class SecretStore:
             except (OSError, sqlite3.Error, InvalidToken, ValueError):
                 raise SecretStoreError("Cannot read private secret storage") from None
 
-    def resolve_for_execution(self, principal: Principal, name: str) -> str | None:
-        value = self.resolve(principal, name)[0]
-        if value is not None and not self.execution_available:
-            raise SecretStoreError("This base does not support secret execution")
-        return value
+    def execution_resolver(self, principal: Principal) -> AccountSecretResolver:
+        """The resolver an invocation carries: each value with its owner, and that owner's trust."""
+
+        def resolve_owned(name: str) -> tuple[str | None, str | None]:
+            value, owner, _fallback = self.resolve(principal, name)
+            if value is not None and not self.execution_available:
+                raise SecretStoreError("This base does not support secret execution")
+            return value, owner
+
+        def machine_trusted(
+            owner: str | None, machine_id: str | None, approved: MachineIdentity | None
+        ) -> bool:
+            return self._machine_trust.trusted(principal, machine_id, approved, owner=owner)
+
+        return AccountSecretResolver(resolve_owned, machine_trusted)
 
     def names(self, principal: Principal) -> list[str]:
         """List only entries this account may resolve, without reading values."""
@@ -396,19 +406,24 @@ class SecretStore:
         workers = tuple(self._workers(node_type, preferred)) if self._workers is not None else ()
         if not workers:
             return None
+        owner = self.resolve(principal, name)[1] if name is not None else None
         trusted = [
             w
             for w in workers
-            if self._machine_trust.trusted(principal, w.machine_id, approved.get(w.name))
+            if self._machine_trust.trusted(
+                principal, w.machine_id, approved.get(w.name), owner=owner
+            )
         ]
         if not trusted:
             if unproven is not None:
                 unproven.update((w.name, w) for w in workers if w.approve is not None)
             worker = workers[0]
+            # Marking helps only someone whose mark covers this value.
             markable = (
                 principal.kind == "human"
                 and principal.delegation_id is None
                 and worker.machine_id is not None
+                and (owner != "deployment" or principal.is_operator)
             )
             secret = f'the secret "{name}"' if name is not None else "a secret"
             return {

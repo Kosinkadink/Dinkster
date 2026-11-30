@@ -545,6 +545,10 @@ class BoundarySession:
         # already landed) are dropped - they are chatter by contract.
         self._event_sinks: dict[str, OnInvocationEvent] = {}
         self._network_invocations: dict[str, Invocation] = {}
+        # Invocations admitted before the current stream; a resumed stream
+        # carries no secret authority of its own, so these get no values.
+        self._secrets_closed: frozenset[str] = frozenset()
+        self._machine_id: str | None = None
         self._lazy_secret_invocations: dict[str, LazyStatusInvocation] = {}
         self._run_controls: dict[str, Invocation] = {}
         self._run_control_requests: set[tuple[str, str]] = set()
@@ -881,11 +885,13 @@ class BoundarySession:
         resuming: bool = False,
         owner_epoch: int = 0,
         resume_grace: float = 0.0,
+        machine_id: str | None = None,
     ) -> dict[str, Any]:
         """Adopt an authenticated stream pair: read the peer's hello, wire
         the relay, start the read loop. Returns the raw hello header so a
         caller can validate negotiated fields (protocol, transports); on
-        any failure the caller still owns close()."""
+        any failure the caller still owns close(). ``machine_id`` is this
+        stream's authenticated peer identity, if any."""
         previous_instance = self._instance_token
         if self._resume_timeout_task is not None:
             timeout_task = self._resume_timeout_task
@@ -897,6 +903,15 @@ class BoundarySession:
             raise RuntimeError(f"{self._role} '{self._pack}' has no invocation state to resume")
         self._owner_epoch = owner_epoch
         self._resume_grace = resume_grace
+        self._machine_id = machine_id
+        if resuming:
+            self._secrets_closed = frozenset(
+                (
+                    *self._network_invocations,
+                    *self._lazy_secret_invocations,
+                    *self._function_secret_requests,
+                )
+            )
         self._closing = False
         self._rebinding = resuming
         self._worker_protocol = None
@@ -1548,6 +1563,11 @@ class BoundarySession:
             return await future
         finally:
             self._staging_pending.pop(request_id, None)
+
+    @property
+    def machine_id(self) -> str | None:
+        """The live stream's authenticated peer identity; None without TLS or while detached."""
+        return self._machine_id if self._alive else None
 
     @property
     def machine_proof(self) -> bool:
@@ -2505,6 +2525,9 @@ class BoundarySession:
         }
         value: str | None = None
         invocation: Invocation | LazyStatusInvocation | None = None
+        if invocation_id in self._secrets_closed:
+            await self.send(reply, [])
+            return
         pending = self._pending.get(str(invocation_id))
         if pending is not None and not pending.done():
             invocation = self._network_invocations.get(str(invocation_id))

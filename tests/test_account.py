@@ -955,18 +955,21 @@ def test_machine_sign_in_confirms_on_this_computer_with_the_install_key(identity
 
         def visit() -> None:
             local = url.removesuffix("/start")
-            outcomes = {"start": _local_get(url)}
-            for name, request_uri in (("foreign", MACHINE_REQUEST + "-other"), ("own", None)):
-                outcomes[name] = _local_get(
+
+            def confirm(request_uri: str) -> tuple[int, str | None]:
+                return _local_get(
                     local
                     + "/confirm?"
-                    + urlencode(
-                        {
-                            "request_uri": request_uri or MACHINE_REQUEST,
-                            "challenge": "identity-challenge",
-                        }
-                    )
+                    + urlencode({"request_uri": request_uri, "challenge": "identity-challenge"})
                 )
+
+            # Each page answers once, and /confirm only after /start, so another
+            # local process can neither take the request nor sign for its browser.
+            outcomes = {"early": confirm(MACHINE_REQUEST), "start": _local_get(url)}
+            outcomes["start again"] = _local_get(url)
+            outcomes["foreign"] = confirm(MACHINE_REQUEST + "-other")
+            outcomes["own"] = confirm(MACHINE_REQUEST)
+            outcomes["own again"] = confirm(MACHINE_REQUEST)
             visits.append(outcomes)
             _local_get(_callback(form, identity, code="one-use-code"))
 
@@ -1008,7 +1011,8 @@ def test_machine_sign_in_confirms_on_this_computer_with_the_install_key(identity
             "request_uri": [MACHINE_REQUEST],
             "local": ["1"],
         }
-        assert outcomes["foreign"] == (400, None)
+        for refused in ("early", "start again", "foreign", "own again"):
+            assert outcomes[refused] == (400, None)
         status, location = outcomes["own"]
         assert status == 303 and location is not None
         confirm = urlsplit(location)

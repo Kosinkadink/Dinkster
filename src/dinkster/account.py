@@ -56,6 +56,9 @@ class AccountSignIn:
         # The single-use code of a pending machine sign-in, for the app to show
         # only when the person asks for it.
         self.code = ""
+        # The identity page for that sign-in where the code is typed, without
+        # this computer's loopback start.
+        self.page = ""
 
     def cancel(self) -> None:
         with self.lock:
@@ -405,6 +408,10 @@ class AccountSession:
         issuer = self.services.identity_base
         # The pending machine request this listener answers /start and /confirm for.
         pending: dict[str, str] = {}
+        # /start and /confirm each answer once, /confirm only after /start, so
+        # another local process cannot take the request or have a browser of
+        # its own confirmed for it without racing this person's browser.
+        served: set[str] = set()
         machine_key: Ed25519PrivateKey | None = None
 
         class Callback(BaseHTTPRequestHandler):
@@ -421,7 +428,10 @@ class AccountSession:
                 request_uri = pending.get("request_uri")
                 if received or not request_uri or machine_key is None:
                     return None
+                if path in served or (path == "/confirm" and "/start" not in served):
+                    return None
                 if path == "/start":
+                    served.add(path)
                     return (
                         issuer
                         + "/authorize?"
@@ -439,6 +449,7 @@ class AccountSession:
                     or len(query.get("challenge", [])) != 1
                 ):
                     return None
+                served.add(path)
                 local_challenge = query["challenge"][0]
                 signature = machine_key.sign(
                     b"\0".join(
@@ -543,6 +554,11 @@ class AccountSession:
                         raise AccountError("Identity response requires a positive expires_in")
                     pending.update(client_id=client_id, request_uri=_text(created, "request_uri"))
                     attempt.code = _text(created, "user_code")
+                    attempt.page = (
+                        issuer
+                        + "/authorize?"
+                        + urlencode({"client_id": client_id, "request_uri": pending["request_uri"]})
+                    )
                     timeout = min(timeout, lifetime)
                     url = f"http://127.0.0.1:{server.server_port}/start"
                 try:
@@ -597,7 +613,7 @@ class AccountSession:
                     raise
                 finally:
                     pending.clear()
-                    attempt.code = ""
+                    attempt.code = attempt.page = ""
 
     def projects(self) -> list[dict[str, object]]:
         with hold_lock(self.lock_path, timeout=20):
@@ -830,7 +846,7 @@ def main(argv: list[str] | None = None) -> int:
 
             def opener(url: str) -> None:
                 if args.no_browser:
-                    print(url)
+                    print(attempt.page or url)
                 else:
                     webbrowser.open(url)
                 if attempt.code:

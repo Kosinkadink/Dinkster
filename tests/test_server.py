@@ -1137,6 +1137,16 @@ def test_secret_node_queues_only_to_a_machine_its_account_trusts(tmp_path: Path)
                     "bob": Principal("bob", submit_scope, issuer="https://id.invalid"),
                     # The same subject named by another issuer is another account.
                     "imposter": Principal("alice", submit_scope, issuer="https://other.invalid"),
+                    "carol": Principal(
+                        "carol",
+                        {"local": frozenset({"jobs:submit", "secrets:use"})},
+                        issuer="https://id.invalid",
+                    ),
+                    "admin": Principal(
+                        "admin",
+                        {"local": frozenset({"jobs:submit", "settings:write"})},
+                        issuer="https://id.invalid",
+                    ),
                 }
             ),
             workers=lambda: tuple(peers),
@@ -1157,11 +1167,11 @@ def test_secret_node_queues_only_to_a_machine_its_account_trusts(tmp_path: Path)
                     headers={"Authorization": "Bearer " + who},
                 )
 
-            async def trust(trusted: bool) -> None:
+            async def trust(trusted: bool, who: str = "alice") -> None:
                 response = await client.put(
                     "/api/machines/RipperPC/trust",
                     json={"machineId": "tls-sha256:ripper", "trusted": trusted},
-                    headers={"Authorization": "Bearer alice"},
+                    headers={"Authorization": "Bearer " + who},
                 )
                 assert response.status == 200
 
@@ -1239,6 +1249,27 @@ def test_secret_node_queues_only_to_a_machine_its_account_trusts(tmp_path: Path)
                 "tls-sha256:ripper", "https://id.invalid", "u_service", "service", "synthetic"
             )
             assert (await submit("bob")).status == 202
+
+            # A deployment value follows only an administrator's mark or a
+            # service proof, never the trust of the account that asks for it.
+            saved = await client.put(
+                "/api/secrets/image-host",
+                json={"scope": "deployment", "value": "synthetic-deployment-value"},
+                headers={"Authorization": "Bearer admin"},
+            )
+            assert saved.status == 200
+            answer[0] = MachineIdentity(
+                "tls-sha256:ripper", "https://id.invalid", "carol", "account", "synthetic"
+            )
+            await trust(True, "carol")
+            refused = await submit("carol")
+            assert refused.status == 409
+            # Carol's mark cannot help with this value, so no action is offered.
+            assert "action" not in (await refused.json())["problems"][0]
+            await trust(True, "admin")
+            assert (await submit("carol")).status == 202
+            await trust(False, "admin")
+            assert (await submit("carol")).status == 409
 
     run_scenario(scenario())
 

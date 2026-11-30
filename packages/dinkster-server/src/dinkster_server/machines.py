@@ -19,6 +19,14 @@ if TYPE_CHECKING:
 
 MACHINES_KEY: web.AppKey[MachineTrustStore] = web.AppKey("machines")
 _HEADERS = {"Cache-Control": "no-store"}
+# Marks for deployment-owned values. No issuer is empty, and an operator-named
+# principal (issuer None) is stored under "local", so no account can share it.
+_DEPLOYMENT = ("", "deployment")
+
+
+def _account(principal: Principal) -> tuple[str, str]:
+    """Key marks by issuer as well as subject; the same subject elsewhere is another account."""
+    return (principal.issuer or "local", principal.principal_id)
 
 
 class MachineTrustStore:
@@ -32,24 +40,32 @@ class MachineTrustStore:
     def __init__(self, path: Path | None = None) -> None:
         self._path = path
         self._lock = threading.Lock()
-        self._grants: set[tuple[str, str]] = set()
+        self._grants: set[tuple[str, str, str]] = set()
 
     def trusted(
         self,
         principal: Principal,
         machine_id: str | None,
         approved: MachineIdentity | None = None,
+        *,
+        owner: str | None = "account",
     ) -> bool:
-        return self.trust_source(principal, machine_id, approved) is not None
+        return self.trust_source(principal, machine_id, approved, owner=owner) is not None
 
     def trust_source(
         self,
         principal: Principal,
         machine_id: str | None,
         approved: MachineIdentity | None = None,
+        *,
+        owner: str | None = "account",
     ) -> str | None:
-        """Why ``principal`` trusts ``machine_id``: local, marked, account or service.
+        """Why a value ``owner`` holds may go to ``machine_id``: local, marked, account or service.
 
+        An account's own value (``owner`` "account", or None when nothing is
+        stored) follows ``principal``'s marks and own-account proof. A
+        deployment value follows only an administrator's mark or a service
+        proof, so no user can send it to a machine by trusting it themselves.
         ``approved`` is a proof the issuer answered active for this check; it
         counts only for the TLS identity it was made over. An explicit mark wins
         so that its control stays visible while an automatic reason also holds.
@@ -58,7 +74,8 @@ class MachineTrustStore:
             return "local"
         if machine_id is None:
             return None
-        if self._marked(principal, machine_id):
+        deployment = owner == "deployment"
+        if self._marked(_DEPLOYMENT if deployment else _account(principal), machine_id):
             return "marked"
         if approved is None or approved.machine_id != machine_id:
             return None
@@ -67,25 +84,27 @@ class MachineTrustStore:
         # The same account means the same subject at the same issuer; an
         # operator-named principal or another issuer's subject never matches.
         if (
-            approved.machine_class == "account"
+            not deployment
+            and approved.machine_class == "account"
             and principal.issuer == approved.issuer
             and approved.subject == principal.principal_id
         ):
             return "account"
         return None
 
-    def _marked(self, principal: Principal, machine_id: str) -> bool:
+    def _marked(self, account: tuple[str, str], machine_id: str) -> bool:
         with self._lock:
             if self._path is None:
-                return (principal.principal_id, machine_id) in self._grants
+                return (*account, machine_id) in self._grants
             if not self._path.exists():
                 return False
             connection = self._connect()
             try:
                 return (
                     connection.execute(
-                        "SELECT 1 FROM machine_trust WHERE account = ? AND machine = ?",
-                        (principal.principal_id, machine_id),
+                        "SELECT 1 FROM account_machine_trust "
+                        "WHERE issuer = ? AND account = ? AND machine = ?",
+                        (*account, machine_id),
                     ).fetchone()
                     is not None
                 )
@@ -93,27 +112,36 @@ class MachineTrustStore:
                 connection.close()
 
     def set_trusted(self, principal: Principal, machine_id: str, trusted: bool) -> None:
+        """Mark or unmark for ``principal``; an administrator's mark also covers deployment."""
         if principal.kind != "human" or principal.delegation_id is not None:
             raise PermissionError("Only a person can change machine trust")
         if not machine_id or machine_id == "local":
             raise ValueError("Choose an authenticated remote machine")
+        keys = [(*_account(principal), machine_id)]
+        if principal.is_operator:
+            keys.append((*_DEPLOYMENT, machine_id))
         with self._lock:
-            key = (principal.principal_id, machine_id)
             if self._path is None:
-                if trusted:
-                    self._grants.add(key)
-                else:
-                    self._grants.discard(key)
+                for key in keys:
+                    if trusted:
+                        self._grants.add(key)
+                    else:
+                        self._grants.discard(key)
                 return
             connection = self._connect()
             try:
                 with connection:
-                    if trusted:
-                        connection.execute("INSERT OR IGNORE INTO machine_trust VALUES (?, ?)", key)
-                    else:
-                        connection.execute(
-                            "DELETE FROM machine_trust WHERE account = ? AND machine = ?", key
-                        )
+                    for key in keys:
+                        if trusted:
+                            connection.execute(
+                                "INSERT OR IGNORE INTO account_machine_trust VALUES (?, ?, ?)", key
+                            )
+                        else:
+                            connection.execute(
+                                "DELETE FROM account_machine_trust "
+                                "WHERE issuer = ? AND account = ? AND machine = ?",
+                                key,
+                            )
             finally:
                 connection.close()
 
@@ -122,8 +150,8 @@ class MachineTrustStore:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         connection = sqlite3.connect(self._path)
         connection.execute(
-            "CREATE TABLE IF NOT EXISTS machine_trust "
-            "(account TEXT NOT NULL, machine TEXT NOT NULL, PRIMARY KEY (account, machine))"
+            "CREATE TABLE IF NOT EXISTS account_machine_trust (issuer TEXT NOT NULL, "
+            "account TEXT NOT NULL, machine TEXT NOT NULL, PRIMARY KEY (issuer, account, machine))"
         )
         return connection
 

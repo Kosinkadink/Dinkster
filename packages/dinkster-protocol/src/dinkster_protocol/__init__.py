@@ -407,19 +407,24 @@ class MachineIdentity:
 
 @dataclass(frozen=True)
 class AccountSecretResolver:
-    """An account's credential resolver and that account's machine trust.
+    """An account's credential resolver and the machine trust of each value's owner.
 
-    Calling it resolves for this engine. A connection to another machine asks
-    ``machine_trusted`` with that machine's authenticated identity, and the
-    account proof the issuer approved for this invocation if any, before each
-    disclosure; a plain callable resolver is never disclosed to another machine.
+    Calling it resolves for this engine. A connection to another machine reads
+    ``resolve_owned``, which returns the value with its owner ("account",
+    "deployment", or None when nothing is stored), and discloses it only when
+    ``machine_trusted`` accepts that owner, the machine's authenticated identity
+    and the account proof the issuer approved for this invocation if any. A
+    deployment value thus follows the deployment's trust, never the requester's.
+    A plain callable resolver is never disclosed to another machine.
     """
 
-    resolve: Callable[[str], str | None] = field(repr=False)
-    machine_trusted: Callable[[str | None, MachineIdentity | None], bool] = field(repr=False)
+    resolve_owned: Callable[[str], tuple[str | None, str | None]] = field(repr=False)
+    machine_trusted: Callable[[str | None, str | None, MachineIdentity | None], bool] = field(
+        repr=False
+    )
 
     def __call__(self, name: str) -> str | None:
-        return self.resolve(name)
+        return self.resolve_owned(name)[0]
 
 
 @dataclass(frozen=True)

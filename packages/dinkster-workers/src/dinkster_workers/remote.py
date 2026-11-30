@@ -216,8 +216,12 @@ class RemoteWorker:
 
     @property
     def machine_id(self) -> str | None:
-        """The live TLS peer's certificate fingerprint; plaintext has no proof."""
-        return self._machine_id if self.alive else None
+        """The live TLS peer's certificate fingerprint; plaintext has no proof.
+
+        Read from the shared session, so a resumed connection's new peer
+        replaces the old one for every worker that shares it.
+        """
+        return self._session.machine_id
 
     async def _prove(self) -> MachineIdentity | None:
         """Verify a fresh proof over a new nonce; every reply is checked again."""
@@ -285,11 +289,16 @@ class RemoteWorker:
         inputs: Mapping[str, Value] | None = None,
     ) -> MachineIdentity | None:
         """Approve this machine's account proof when a secret could go to it unmarked."""
-        if not isinstance(resolver, AccountSecretResolver) or resolver.machine_trusted(
-            self.machine_id, None
-        ):
+        if not isinstance(resolver, AccountSecretResolver):
             return None
-        if schema is not None and not _names_secret(schema, inputs or {}):
+        owners = (
+            _secret_owners(schema, inputs or {}, resolver)
+            if schema is not None
+            else {"account", "deployment"}
+        )
+        if not owners or all(
+            resolver.machine_trusted(owner, self.machine_id, None) for owner in owners
+        ):
             return None
         return await self.approve_machine()
 
@@ -377,15 +386,18 @@ class RemoteWorker:
     ) -> Callable[[str], str | None] | None:
         if resolver is None:
             return None
-        trusted = resolver.machine_trusted if isinstance(resolver, AccountSecretResolver) else None
+        account = resolver if isinstance(resolver, AccountSecretResolver) else None
 
         def resolve(name: str) -> str | None:
             # Asked at every disclosure, so revoked trust or a replaced peer
             # refuses the next value even within a run. The account proof is
-            # only the one this invocation's issuer check approved.
-            if trusted is None or not trusted(self.machine_id, approved):
+            # only the one this invocation's issuer check approved. The owner
+            # is read with the value, so the trust checked is the trust of the
+            # value actually sent.
+            value, owner = account.resolve_owned(name) if account is not None else (None, None)
+            if account is None or not account.machine_trusted(owner, self.machine_id, approved):
                 raise PermissionError(f"{self._name} is not trusted to use this secret")
-            return resolver(name)
+            return value
 
         return resolve
 
@@ -399,10 +411,15 @@ class RemoteWorker:
         """Whether a named secret input would be sent to a machine its account has not trusted."""
         if resolver is None:
             return False
-        trusted = resolver.machine_trusted if isinstance(resolver, AccountSecretResolver) else None
-        if trusted is not None and trusted(self.machine_id, approved):
-            return False
-        return _names_secret(schema, inputs)
+        owners = _secret_owners(schema, inputs, resolver)
+        if owners is None:
+            return True
+        return bool(owners) and (
+            not isinstance(resolver, AccountSecretResolver)
+            or not all(
+                resolver.machine_trusted(owner, self.machine_id, approved) for owner in owners
+            )
+        )
 
     async def call_pack_function(
         self, request: PackFunctionRequest, on_progress: Callable[[float, str], None]
@@ -613,6 +630,7 @@ class RemoteWorker:
                     resuming=resumed,
                     owner_epoch=owner_epoch,
                     resume_grace=float(cast("float", resume_grace)),
+                    machine_id=self._machine_id,
                 )
                 if resumed:
                     await self._session.rebind()
@@ -1143,12 +1161,26 @@ class RemoteWorker:
             await self._session.close()
 
 
-def _names_secret(schema: NodeSchema, inputs: Mapping[str, Value]) -> bool:
+def _secret_owners(
+    schema: NodeSchema, inputs: Mapping[str, Value], resolver: Callable[[str], str | None]
+) -> set[str | None] | None:
+    """The owner of each value this node names (None when unset or unknown).
+
+    None when a name or its owner cannot be read, so callers fail closed.
+    """
+    owners: set[str | None] = set()
     for spec in schema.inputs:
         named = inputs.get(spec.id) if spec.secret else None
         try:
-            if named is not None and named.resolve() is not None:
-                return True
+            name = named.resolve() if named is not None else None
+            if name is not None:
+                if type(name) is not str:
+                    return None
+                owners.add(
+                    resolver.resolve_owned(name)[1]
+                    if isinstance(resolver, AccountSecretResolver)
+                    else None
+                )
         except Exception:  # noqa: BLE001 - an unreadable name must fail closed
-            return True
-    return False
+            return None
+    return owners
