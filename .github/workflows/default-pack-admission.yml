@@ -96,7 +96,7 @@ jobs:
             python=$(jq -r '.python' admission-runtime/runtime.json)
             constraints=$(jq -r '.constraints' admission-runtime/runtime.json)
             python scripts/develop.py run -- python .run/admission-packs/scripts/build_official_packs.py \
-              --output "$PWD/admission-wheels" --variant linux-cpu --python "$python" \
+              --output "$PWD/admission-wheels" --variant linux-cpu --snapshot-python "$python" \
               --constraints "$constraints" --index https://pypi.org/simple \
               --find-links "$PWD/admission-runtime/wheelhouse" --accelerator cpu
             arguments+=(--source-wheels admission-wheels --nodes-commit "$DECLARATION_PACKS_REF")
