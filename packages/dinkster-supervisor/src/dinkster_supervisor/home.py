@@ -46,7 +46,9 @@ so a client can tell whether it is the one it would have served),
 ``"installationFrontend"`` (the installation frontend address, while it
 listens), ``"installationFrontendWarning"`` (why that address is not one below
 the process's own port, or why there is none) and ``"open": {"root",
-"engine"}`` while an installation is open. Top-level ``state`` is the open
+"engine", "installationId"?, "name"?}`` while an installation is open.
+Optional ``installationId`` identifies a registered installation across retained release roots;
+``root`` remains the actual engine root. Top-level ``state`` is the open
 engine's, ``stopped`` when none is open or the open engine was stopped on
 purpose. Restart with nothing open opens the default installation, or refuses
 with a ``message`` saying why.
@@ -66,7 +68,8 @@ revalidates it before forwarding any path bytes; missing/invalid snapshots
 return 400 and changed/unverified bindings return 409
 ``execution-binding-mismatch``. This check does not grant file access.
 
-``GET /supervisor/installations`` lists each installation's root and optional name with its
+``GET /supervisor/installations`` lists each installation's current root,
+optional stable ``installationId`` and name with its
 frontend facts (``home_frontend.InstallationFrontend``): ``wire``,
 ``selected`` and ``available``. ``GET /supervisor/installations/packs`` takes
 an absolute registered ``root`` and optional ``engine`` (default ``main``).
@@ -1321,7 +1324,7 @@ async def _check_execution_binding(request: web.Request) -> web.Response | None:
 
 
 async def _handle_status(request: web.Request) -> web.Response:
-    from .environment_stores import installation_name
+    from .environment_stores import installation_id, installation_name
 
     home = request.app[HOME_KEY]
     count = await home.installation_count()
@@ -1334,6 +1337,9 @@ async def _handle_status(request: web.Request) -> web.Response:
     if home.target is not None:
         opened = home.target.wire()
         with contextlib.suppress(OSError, ValueError):
+            identity = await asyncio.to_thread(installation_id, home.target.root)
+            if identity != str(home.target.root):
+                opened["installationId"] = identity
             if name := await asyncio.to_thread(installation_name, home.target.root):
                 opened["name"] = name
         status["open"] = opened
@@ -1436,7 +1442,7 @@ async def _handle_open_folder(request: web.Request) -> web.Response:
 
 
 async def _handle_installations(request: web.Request) -> web.Response:
-    from .environment_stores import installation_name
+    from .environment_stores import installation_id, installation_name
 
     try:
         roots = await request.app[HOME_KEY].installations()
@@ -1444,8 +1450,14 @@ async def _handle_installations(request: web.Request) -> web.Response:
         for root in sorted(roots):
             found = await asyncio.to_thread(installation_frontend, root)
             name = await asyncio.to_thread(installation_name, root)
+            identity = await asyncio.to_thread(installation_id, root)
             rows.append(
-                {"root": str(root), "frontend": found.facts(), **({"name": name} if name else {})}
+                {
+                    "root": str(root),
+                    **({"installationId": identity} if identity != str(root) else {}),
+                    "frontend": found.facts(),
+                    **({"name": name} if name else {}),
+                }
             )
     except (OSError, ValueError) as error:
         return web.json_response(

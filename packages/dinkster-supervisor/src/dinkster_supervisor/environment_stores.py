@@ -160,12 +160,12 @@ def installation_roots(store: Path) -> set[Path]:
     return (projects - retained) | (projects & current)
 
 
-def installation_name(root: Path, *, name: str | None = None) -> str | None:
-    """Home owns names by stable pointer, independently of retained software roots."""
+def installation_id(root: Path) -> str:
+    """The stable pointer identifies every retained root of one installation."""
     from .home_context import installation_context
 
     if (context := installation_context(root)) is not None:
-        return cast("str | None", context.call(root, "name", name))
+        return str(context.windows_path(cast("str", context.call(root, "installation-id"))))
     key = str(root.resolve())
     store_path = root / "store"
     if store_path.is_file():
@@ -174,6 +174,16 @@ def installation_name(root: Path, *, name: str | None = None) -> str | None:
             if str(Path(os.path.abspath(root))) == pointer or key in members:
                 key = pointer
                 break
+    return key
+
+
+def installation_name(root: Path, *, name: str | None = None) -> str | None:
+    """Home owns names by stable pointer, independently of retained software roots."""
+    from .home_context import installation_context
+
+    if (context := installation_context(root)) is not None:
+        return cast("str | None", context.call(root, "name", name))
+    key = installation_id(root)
     path = dinkster_home() / "installation-names.json"
 
     def names() -> dict[str, object]:
