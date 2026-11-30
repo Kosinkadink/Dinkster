@@ -111,7 +111,7 @@ class _Node:
     answers: dict[LookupCall, LookupAnswer]
     outcomes: dict[str, AutomaticOutcome]
 
-    def work_out(self) -> None:
+    def work_out(self, file_facts: Mapping[str, Mapping[str, object]] | None) -> None:
         self.outcomes = work_out_automatic(
             self.schema.body,
             self.node.inputs,
@@ -122,6 +122,7 @@ class _Node:
             linked=is_link,
             literal=literal_value,
             answers=self.answers,
+            file_facts=file_facts,
         )
 
 
@@ -180,6 +181,7 @@ async def resolve_automatic(
     schemas: Mapping[str, NodeSchema],
     *,
     call_lookup: CallLookup | None = None,
+    file_facts: Mapping[str, Mapping[str, object]] | None = None,
     time_limit: float = LOOKUP_TIME_LIMIT,
     clock: Callable[[], float] = time.monotonic,
 ) -> tuple[Graph, tuple[AutomaticRecord, ...]]:
@@ -187,7 +189,8 @@ async def resolve_automatic(
 
     The lookups of the run are called side by side; the step waits for them
     at most ``time_limit`` seconds in all, and a lookup without an answer by
-    then gives the field's default."""
+    then gives the field's default. ``file_facts`` contains already-authorized
+    decoded answers keyed by digest; this step never reads file bytes."""
     nodes = [
         node for node in _nodes(graph, schemas, targets, "") if _declares_automatic(node.schema)
     ]
@@ -195,7 +198,7 @@ async def resolve_automatic(
         return graph, ()
     deadline = clock() + time_limit
     for node in nodes:
-        node.work_out()
+        node.work_out(file_facts)
     for round_number in range(MAX_LOOKUP_ROUNDS):
         pending = [
             (node, outcome.call)
@@ -225,7 +228,7 @@ async def resolve_automatic(
                 else Failed("lookup-timeout")
             )
         for node in nodes:
-            node.work_out()
+            node.work_out(file_facts)
     values: dict[str, dict[str, object]] = {}
     records: list[AutomaticRecord] = []
     for node in nodes:
@@ -389,6 +392,7 @@ async def _resolve_numeric_corrections(
     ready: set[tuple[str, str]],
     call_lookup: CallLookup | None = None,
     automatic: Sequence[AutomaticRecord] = (),
+    file_facts: Mapping[str, Mapping[str, object]] | None = None,
 ) -> tuple[Graph, tuple[CorrectedRecord, ...]]:
     """Apply unanswered numeric fixes only to the run, never its source document.
 
@@ -426,6 +430,7 @@ async def _resolve_numeric_corrections(
             linked=is_link,
             literal=literal_value,
             in_use=in_use,
+            file_facts=file_facts,
         )
         for site in flat.sites:
             if (node.path, site.input.id) not in ready:
@@ -522,6 +527,7 @@ async def resolve_run_values(
     schemas: Mapping[str, NodeSchema],
     *,
     call_lookup: CallLookup | None = None,
+    file_facts: Mapping[str, Mapping[str, object]] | None = None,
 ) -> tuple[Graph, tuple[AutomaticRecord, ...], tuple[CorrectedRecord, ...]]:
     """Settle numeric dependencies before correcting a value, at most once.
 
@@ -546,20 +552,32 @@ async def resolve_run_values(
         except TimeoutError:
             return Failed("lookup-timeout")
 
-    _, preview = await resolve_automatic(graph, targets, schemas, call_lookup=answer)
+    _, preview = await resolve_automatic(
+        graph, targets, schemas, call_lookup=answer, file_facts=file_facts
+    )
     order = _correction_order(graph, targets, schemas, preview)
     order.prepare()
     corrected: list[CorrectedRecord] = []
     while order.is_active():
         ready = order.get_ready()
         graph, records = await _resolve_numeric_corrections(
-            graph, targets, schemas, ready=set(ready), call_lookup=answer, automatic=preview
+            graph,
+            targets,
+            schemas,
+            ready=set(ready),
+            call_lookup=answer,
+            automatic=preview,
+            file_facts=file_facts,
         )
         corrected.extend(records)
         order.done(*ready)
         if order.is_active():
-            _, preview = await resolve_automatic(graph, targets, schemas, call_lookup=answer)
-    graph, automatic = await resolve_automatic(graph, targets, schemas, call_lookup=answer)
+            _, preview = await resolve_automatic(
+                graph, targets, schemas, call_lookup=answer, file_facts=file_facts
+            )
+    graph, automatic = await resolve_automatic(
+        graph, targets, schemas, call_lookup=answer, file_facts=file_facts
+    )
     return (
         graph,
         automatic,
