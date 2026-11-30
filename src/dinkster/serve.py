@@ -1772,6 +1772,7 @@ def _serve(
     # Each remote's budgets land on its qualified devices before persisted
     # and CLI entries apply, so those still win on collision.
     merge_remote_budgets(memory_budgets, remote_specs)
+    default_memory_budgets = dict(memory_budgets)
     memory_source: SettingsSource = "config" if memory_budgets else "default"
     persisted_budgets = persisted_settings.get("memory-budgets")
     if persisted_budgets is not None:
@@ -1917,6 +1918,7 @@ def _serve(
         persisted_values=None if library_helper is not None else persisted_settings,
         features=features,
         environment=environment if library_helper is not None else None,
+        defaults={"memory-budgets": default_memory_budgets},
     )
 
     if args.allow_mount_changes and not args.library_root:
