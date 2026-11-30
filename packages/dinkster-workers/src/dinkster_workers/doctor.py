@@ -30,6 +30,7 @@ from __future__ import annotations
 import ast
 import json
 import os
+import platform
 import re
 import subprocess
 import sys
@@ -1499,18 +1500,28 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
-        if sys.platform == "win32":
+        system = platform.system()
+        worker_platform = {"Windows": "windows", "Linux": "linux", "Darwin": "macos"}.get(
+            system, "unknown"
+        )
+        if worker_platform == "linux" and "microsoft" in platform.release().lower():
+            worker_platform = "linux-wsl"
+        mechanism = "unknown"
+        if worker_platform == "windows":
             from .windows_sandbox import check_windows_sandbox
 
+            mechanism = "windows-process-container"
             windows = check_windows_sandbox()
             available, detail = windows.available, windows.detail
-        elif sys.platform == "darwin":
+        elif worker_platform == "macos":
             from .seatbelt import detect_seatbelt
 
+            mechanism = "seatbelt"
             seatbelt = detect_seatbelt()
             available = seatbelt.available and seatbelt.sandbox_exec is not None
             detail = "Pack sandboxing is available" if available else seatbelt.detail
-        else:
+        elif worker_platform in {"linux", "linux-wsl"}:
+            mechanism = "bubblewrap"
             capability = detect_bubblewrap()
             available = (
                 capability.available and capability.bwrap is not None and capability.user_namespaces
@@ -1520,10 +1531,15 @@ def main(argv: list[str] | None = None) -> int:
                 detail = "pack sandbox requires bubblewrap user and PID namespaces; " + detail
             if available:
                 detail = "Pack sandboxing is available"
+        else:
+            available, detail = False, "The worker platform is not supported."
         report = {
             "format": "dinkster.sandbox-readiness/1",
             "available": available,
             "detail": detail,
+            "platform": worker_platform,
+            "mechanism": mechanism,
+            "status": "unknown" if worker_platform == "unknown" else "ok",
         }
         print(json.dumps(report) if as_json else report["detail"])
         return 0

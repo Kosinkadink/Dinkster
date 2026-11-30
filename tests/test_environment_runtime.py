@@ -2095,7 +2095,12 @@ def test_doctor_sandbox_uses_selected_generation_readiness(
         main(["--root", str(tmp_path), "doctor", "--sandbox", "--json"])
     assert exit.value.code == 0
     result = json.loads(capsys.readouterr().out)
-    assert result["sandbox"] == report
+    assert result["sandbox"] == {
+        **report,
+        "platform": "unknown",
+        "mechanism": "unknown",
+        "status": "unknown",
+    }
     assert engine_status(tmp_path) == ()
     (workers / "doctor.py").write_text("raise RuntimeError('unsupported probe')\n")
     with pytest.raises(SystemExit) as exit:

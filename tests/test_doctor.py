@@ -697,6 +697,7 @@ def test_cli_pack_sandbox_readiness_without_importing_a_pack(
     from dinkster_workers.sandbox import BubblewrapCapability
 
     monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr("dinkster_workers.doctor.platform.system", lambda: "Linux")
     monkeypatch.setattr(
         "dinkster_workers.doctor.detect_bubblewrap",
         lambda: BubblewrapCapability(
@@ -721,6 +722,7 @@ def test_cli_native_windows_sandbox_readiness(
     from dinkster_workers.windows_sandbox import WindowsSandboxCapability
 
     monkeypatch.setattr("dinkster_workers.doctor.sys.platform", "win32")
+    monkeypatch.setattr("dinkster_workers.doctor.platform.system", lambda: "Windows")
     monkeypatch.setattr(
         "dinkster_workers.windows_sandbox.check_windows_sandbox",
         lambda: WindowsSandboxCapability(available, None, "Windows isolation prerequisite detail"),
@@ -731,6 +733,9 @@ def test_cli_native_windows_sandbox_readiness(
         "format": "dinkster.sandbox-readiness/1",
         "available": available,
         "detail": "Windows isolation prerequisite detail",
+        "platform": "windows",
+        "mechanism": "windows-process-container",
+        "status": "ok",
     }
 
 
@@ -770,6 +775,7 @@ def test_cli_macos_sandbox_readiness(
     from dinkster_workers.seatbelt import SeatbeltCapability
 
     monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr("dinkster_workers.doctor.platform.system", lambda: "Darwin")
     monkeypatch.setattr(
         "dinkster_workers.seatbelt.detect_seatbelt",
         lambda: SeatbeltCapability(available, executable, detail),
@@ -780,6 +786,9 @@ def test_cli_macos_sandbox_readiness(
         "format": "dinkster.sandbox-readiness/1",
         "available": expected,
         "detail": "Pack sandboxing is available" if expected else detail,
+        "platform": "macos",
+        "mechanism": "seatbelt",
+        "status": "ok",
     }
     assert main(["--sandbox-readiness"]) == 0
     assert capsys.readouterr().out.strip() == report["detail"]

@@ -573,6 +573,129 @@ def test_open_engine_receives_the_api_and_events_until_another_opens(tmp_path: P
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize(
+    "system,release,expected_platform,mechanism",
+    [
+        ("Linux", "6.8.0", "linux", "bubblewrap"),
+        ("Windows", "10", "windows", "windows-process-container"),
+        ("Linux", "6.6.87.2-microsoft-standard-WSL2", "linux-wsl", "bubblewrap"),
+        ("Darwin", "24.0.0", "macos", "seatbelt"),
+    ],
+)
+def test_installation_readiness_reports_selected_worker_platform(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    system: str,
+    release: str,
+    expected_platform: str,
+    mechanism: str,
+) -> None:
+    from dinkster_supervisor import environment_runtime, environment_sandbox, home, home_context
+    from dinkster_supervisor.environment_state import interpreter
+    from test_environment_runtime import make_generation
+
+    root = tmp_path / "installation"
+    make_generation(root)
+    site = Path(
+        subprocess.check_output(
+            [
+                str(interpreter(root / "builds/1")),
+                "-I",
+                "-c",
+                "import sysconfig; print(sysconfig.get_path('purelib'))",
+            ],
+            text=True,
+        ).strip()
+    )
+    # Only the platform boundary is substituted in the selected interpreter.
+    (site / "worker-platform.pth").write_text(
+        f"import platform; platform.system = lambda: {system!r}; "
+        f"platform.release = lambda: {release!r}\n"
+    )
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.delenv("DINKSTER_MXC_EXECUTABLE", raising=False)
+
+    if expected_platform == "linux-wsl":
+
+        class GuestContext(home_context.WslContext):
+            def call(self, root: Path, operation: str, *arguments: object) -> object:
+                # In-process WSL transport; guest dispatch and worker subprocess stay real.
+                with monkeypatch.context() as guest:
+                    guest.setattr(environment_runtime, "installation_context", lambda _: None)
+                    guest.setattr(environment_sandbox, "installation_context", lambda _: None)
+                    return home_context._dispatch(root, operation, list(arguments))
+
+        context = GuestContext("Dinkster-Desktop-test", sys.executable)
+        monkeypatch.setattr(home, "installation_context", lambda _: context)
+        monkeypatch.setattr(environment_runtime, "installation_context", lambda _: context)
+        monkeypatch.setattr(environment_sandbox, "installation_context", lambda _: context)
+        monkeypatch.setattr(home, "known_installations", lambda: frozenset({root.resolve()}))
+
+    async def scenario() -> None:
+        app = create_home_app(
+            Home(installations=lambda: frozenset({root.resolve()})), frontend=None
+        )
+        async with TestClient(TestServer(app)) as client:
+            response = await client.get(
+                "/supervisor/installations/sandbox/readiness", params={"root": str(root)}
+            )
+            assert response.status == 200
+            report = await response.json()
+            assert report["platform"] == expected_platform
+            assert report["mechanism"] == mechanism
+            assert report["status"] == "ok"
+            if expected_platform != "macos":
+                assert report["available"] is False
+            assert report["sandboxPacks"] is False
+            assert report["detail"]
+            (root / "builds/1/build.json").write_text("unreadable")
+            failure = await (
+                await client.get(
+                    "/supervisor/installations/sandbox/readiness", params={"root": str(root)}
+                )
+            ).json()
+            assert failure["status"] == "failed"
+            assert failure["platform"] == failure["mechanism"] == "unknown"
+            assert failure["available"] is False
+            (root / "current").unlink()
+            missing = await (
+                await client.get(
+                    "/supervisor/installations/sandbox/readiness", params={"root": str(root)}
+                )
+            ).json()
+            assert missing["status"] == "unknown"
+            assert missing["platform"] == missing["mechanism"] == "unknown"
+            assert missing["available"] is False
+
+    run_scenario(scenario())
+
+
+def test_installation_readiness_does_not_infer_platform_when_build_is_unreadable(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "installation"
+    (root / "builds/1").mkdir(parents=True)
+    (root / "current").write_text("1\n")
+    (root / "builds/1/build.json").write_text("unreadable")
+
+    async def scenario() -> None:
+        app = create_home_app(
+            Home(installations=lambda: frozenset({root.resolve()})), frontend=None
+        )
+        async with TestClient(TestServer(app)) as client:
+            response = await client.get(
+                "/supervisor/installations/sandbox/readiness", params={"root": str(root)}
+            )
+            assert response.status == 200
+            report = await response.json()
+            assert report["status"] == "failed"
+            assert report["platform"] == report["mechanism"] == "unknown"
+            assert report["available"] is False
+            assert "Update or repair" in report["detail"]
+
+    run_scenario(scenario())
+
+
 def test_saved_sandbox_refusal_reaches_public_status_without_relabelling_other_failures(
     tmp_path: Path,
 ) -> None:
