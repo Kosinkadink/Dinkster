@@ -38,7 +38,10 @@ refetch GET /api/mounts, never a diff.
 folderSize is {status: "available", bytes: N, folder: "opaque identity"} or
 {status: "unavailable"}. It observes logical regular-file bytes in finished
 grants without hashing, excluding hidden/ignored files, partial downloads,
-indexes and child symlinks. Alias grants share a canonical-folder identity;
+indexes and child symlinks. Each file identity counts once per grant. Optional
+hardlinks maps opaque file identities to byte sizes for multiply-linked files;
+clients combining grants subtract repeated identities within each total.
+Alias grants share a canonical-folder identity;
 overlapping parent/child grants are separate observations, not additive disk
 usage. Reads share a cooperative one-second budget, with at most 100,000
 entries and 64 directory levels per grant; an OS call can outlast that budget.

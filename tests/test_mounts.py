@@ -920,6 +920,49 @@ async def wait_for_state(
             await asyncio.sleep(0.02)
 
 
+def test_mount_folder_sizes_count_hardlinks_without_removing_names(tmp_path: Path) -> None:
+    root = tmp_path / "models"
+    seed(root, {"checkpoints/one.bin": b"1234567", "loras/other.bin": b"abc"})
+    (root / "checkpoints/alias.bin").hardlink_to(root / "checkpoints/one.bin")
+    (root / "loras/shared.bin").hardlink_to(root / "checkpoints/one.bin")
+    table = MountTable(tmp_path / "snapshot.json")
+    for mount_id, path, kind in (
+        ("models", root, ""),
+        ("checkpoints", root / "checkpoints", "model/checkpoint"),
+        ("loras", root / "loras", "model/lora"),
+    ):
+        table.add(MountDef(mount_id, path), kind=kind)
+        table.scan(mount_id)
+
+    async def scenario() -> None:
+        client = await make_client(MountService(table))
+        try:
+            response = await client.get("/api/mounts")
+            assert response.status == 200
+            rows = {row["id"]: row for row in (await response.json())["mounts"]}
+            assert rows["models"]["folderSize"]["bytes"] == 10
+            assert rows["checkpoints"]["folderSize"]["bytes"] == 7
+            assert rows["loras"]["folderSize"]["bytes"] == 10
+            shared = rows["checkpoints"]["folderSize"]["hardlinks"]
+            assert len(shared) == 1 and list(shared.values()) == [7]
+            assert rows["loras"]["folderSize"]["hardlinks"] == shared
+            assert rows["models"]["folderSize"]["hardlinks"] == shared
+            assert [rows[key]["entryCount"] for key in ("models", "checkpoints", "loras")] == [
+                4,
+                2,
+                2,
+            ]
+            entries = await client.get("/api/mounts/checkpoints/entries")
+            assert {row["name"] for row in (await entries.json())["entries"]} == {
+                "one.bin",
+                "alias.bin",
+            }
+        finally:
+            await client.close()
+
+    asyncio.run(scenario())
+
+
 def test_mount_folder_sizes_observe_current_files_without_hashing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

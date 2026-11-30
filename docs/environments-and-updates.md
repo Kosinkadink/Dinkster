@@ -244,6 +244,25 @@ silently giving existing projects a different environment. The engine reports
 Standalone engines and older tools without a stable identity report
 `{"environment":null}`. Assignment names such as `main` are not environment IDs.
 
+The installation owner can set `"allowSettingsChanges": true` in
+`environment.json` while its engines are stopped. Every managed start then
+grants all engine settings categories, including starts by the always-on
+process and recovery launches. Omitted or `false` grants no settings changes;
+non-boolean values refuse startup. This is installation-owned authority, not
+an engine setting or a loose managed-start argument. Leave it off for remote
+or shared engines unless their clients should have that authority. Changing
+the grant requires stopping the engine before starting it again.
+
+Extra model-paths mappings use the existing persisted `worker-comfy-args`
+setting, not another installation field. For example, the library's legacy
+`settings.json` can contain
+`{"worker-comfy-args":["--extra-model-paths-config","/absolute/extra_model_paths.yaml"]}`.
+Managed engines import legacy settings into environment-scoped library records
+and load those arguments on every start. With the owner grant enabled,
+`PUT /api/settings/worker-comfy-args` edits the same persisted value. Keep the
+mapping file at a path accessible to the engine's workers; the setting stores
+arguments, not a copy of the YAML file.
+
 The wheel store is shared: every environment on a volume records the same
 `<data>` directory in its `store` file, so a second environment costs no second
 base. An environment on another volume uses a store on that volume, because the

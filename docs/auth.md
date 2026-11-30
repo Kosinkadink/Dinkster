@@ -88,9 +88,13 @@ Cookie: <identity session>
 
 The identity service compiles current roles into the signed `grants` claim.
 Dinkster verifies the token through one long-lived `TokenVerifier` and passes the
-verified principal id, immutable grants, and principal kind directly into its
-normal capability and agent-permission checks. Dinkster never derives grants from
-organization, billing-account, project, or local role data.
+verified principal id, grants, and principal kind into its normal capability and
+agent-permission checks. Because every account administers its own Personal
+Project, `settings:write`, `principals:manage` and `secrets:use` count only in
+the scope named by `--identity-owner-scope` (for example `project:019...`), the
+identity project or organization the engine belongs to; without it no identity
+token administers the engine or uses its deployment secrets. Dinkster never
+derives grants from organization, billing-account, project, or local role data.
 
 When `--auth` and identity-service configuration are both present, static
 credentials are tried first and identity-service JWTs second. A failed static

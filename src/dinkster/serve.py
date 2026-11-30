@@ -590,6 +590,7 @@ _REMOTE_FAKE_OUTCOME_ENV = "DINKSTER_REMOTE_FAKE_OUTCOME"
 _IDENTITY_JWKS_URL_ENV = "DINKSTER_IDENTITY_JWKS_URL"
 _IDENTITY_ISSUER_ENV = "DINKSTER_IDENTITY_ISSUER"
 _IDENTITY_AUDIENCE_ENV = "DINKSTER_IDENTITY_AUDIENCE"
+_IDENTITY_OWNER_SCOPE_ENV = "DINKSTER_IDENTITY_OWNER_SCOPE"
 _FEDERATED_ASSET_PATHS = {
     "catalog": "/api/catalog",
     "candidates": "/api/catalog/candidates",
@@ -1448,6 +1449,14 @@ def main(argv: list[str] | None = None) -> None:
         help="expected identity-service token audience (default: $DINKSTER_IDENTITY_AUDIENCE)",
     )
     parser.add_argument(
+        "--identity-owner-scope",
+        default=os.environ.get(_IDENTITY_OWNER_SCOPE_ENV, ""),
+        metavar="SCOPE",
+        help="identity scope this engine belongs to, such as project:<id>; only its "
+        "administrators change settings and deployment secrets "
+        "(default: $DINKSTER_IDENTITY_OWNER_SCOPE; unset means no identity account does)",
+    )
+    parser.add_argument(
         "--federated-assets-store",
         metavar="PATH",
         help="SQLite resolution store for the read-only federated asset catalog",
@@ -1799,6 +1808,7 @@ def _serve(
         _IDENTITY_JWKS_URL_ENV,
         _IDENTITY_ISSUER_ENV,
         _IDENTITY_AUDIENCE_ENV,
+        _IDENTITY_OWNER_SCOPE_ENV,
     ):
         os.environ.pop(name, None)
     identity_values = (
@@ -1811,11 +1821,17 @@ def _serve(
             "identity token authentication requires --identity-jwks-url, "
             "--identity-issuer, and --identity-audience"
         )
+    if args.identity_owner_scope and not all(identity_values):
+        parser.error("--identity-owner-scope requires identity token authentication")
     try:
         static_authenticator = load_authenticator(Path(args.auth)) if args.auth else None
     except AuthError as exc:
         raise SystemExit(str(exc)) from exc
-    token_authenticator = TokenAuthenticator(*identity_values) if all(identity_values) else None
+    token_authenticator = (
+        TokenAuthenticator(*identity_values, owner_scope=args.identity_owner_scope or None)
+        if all(identity_values)
+        else None
+    )
     if static_authenticator is not None and token_authenticator is not None:
         authenticator = CompositeAuthenticator(static_authenticator, token_authenticator)
     else:
@@ -1907,6 +1923,7 @@ def _serve(
     # Each remote's budgets land on its qualified devices before persisted
     # and CLI entries apply, so those still win on collision.
     merge_remote_budgets(memory_budgets, remote_specs)
+    default_memory_budgets = dict(memory_budgets)
     memory_source: SettingsSource = "config" if memory_budgets else "default"
     persisted_budgets = persisted_settings.get("memory-budgets")
     if persisted_budgets is not None:
@@ -2052,6 +2069,7 @@ def _serve(
         persisted_values=None if library_helper is not None else persisted_settings,
         features=features,
         environment=environment if library_helper is not None else None,
+        defaults={"memory-budgets": default_memory_budgets},
     )
 
     if args.allow_mount_changes and not args.library_root:

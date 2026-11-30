@@ -820,7 +820,19 @@ class MountTable:
                         observations[identity] = (
                             {
                                 "status": "available",
-                                "bytes": size,
+                                "bytes": size[0],
+                                **(
+                                    {
+                                        "hardlinks": {
+                                            hashlib.sha256(
+                                                f"{device}:{inode}".encode("ascii")
+                                            ).hexdigest(): byte_count
+                                            for (device, inode), byte_count in size[1].items()
+                                        }
+                                    }
+                                    if size[1]
+                                    else {}
+                                ),
                                 "folder": hashlib.sha256(
                                     f"{original.st_dev}:{original.st_ino}".encode("ascii")
                                 ).hexdigest(),
