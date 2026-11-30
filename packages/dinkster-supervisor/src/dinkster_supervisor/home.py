@@ -66,7 +66,7 @@ revalidates it before forwarding any path bytes; missing/invalid snapshots
 return 400 and changed/unverified bindings return 409
 ``execution-binding-mismatch``. This check does not grant file access.
 
-``GET /supervisor/installations`` lists each installation's root with its
+``GET /supervisor/installations`` lists each installation's root and optional name with its
 frontend facts (``home_frontend.InstallationFrontend``): ``wire``,
 ``selected`` and ``available``. ``GET /supervisor/installations/packs`` takes
 an absolute registered ``root`` and optional ``engine`` (default ``main``).
@@ -1321,6 +1321,8 @@ async def _check_execution_binding(request: web.Request) -> web.Response | None:
 
 
 async def _handle_status(request: web.Request) -> web.Response:
+    from .environment_stores import installation_name
+
     home = request.app[HOME_KEY]
     count = await home.installation_count()
     execution = await _execution_status(request)
@@ -1330,7 +1332,11 @@ async def _handle_status(request: web.Request) -> web.Response:
     status["homeId"] = home.home_id
     status["execution"] = execution
     if home.target is not None:
-        status["open"] = home.target.wire()
+        opened = home.target.wire()
+        with contextlib.suppress(OSError, ValueError):
+            if name := await asyncio.to_thread(installation_name, home.target.root):
+                opened["name"] = name
+        status["open"] = opened
     frontends = request.app[FRONTENDS_KEY]
     if frontends.shared is not None:
         status["frontend"] = frontends.shared.location
@@ -1430,16 +1436,21 @@ async def _handle_open_folder(request: web.Request) -> web.Response:
 
 
 async def _handle_installations(request: web.Request) -> web.Response:
+    from .environment_stores import installation_name
+
     try:
         roots = await request.app[HOME_KEY].installations()
-    except ValueError as error:
+        rows: list[dict[str, object]] = []
+        for root in sorted(roots):
+            found = await asyncio.to_thread(installation_frontend, root)
+            name = await asyncio.to_thread(installation_name, root)
+            rows.append(
+                {"root": str(root), "frontend": found.facts(), **({"name": name} if name else {})}
+            )
+    except (OSError, ValueError) as error:
         return web.json_response(
             {"error": "installations-unavailable", "message": str(error)}, status=503
         )
-    rows: list[dict[str, object]] = []
-    for root in sorted(roots):
-        found = await asyncio.to_thread(installation_frontend, root)
-        rows.append({"root": str(root), "frontend": found.facts()})
     return web.json_response({"installations": rows})
 
 

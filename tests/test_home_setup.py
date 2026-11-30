@@ -53,7 +53,7 @@ def test_home_removal_guards_and_preserves_user_files(
     import sqlite3
 
     from dinkster_supervisor import environment_removal
-    from dinkster_supervisor.environment_stores import registry_path, volume
+    from dinkster_supervisor.environment_stores import installation_name, registry_path, volume
 
     def directory_link(link: Path, target: Path) -> None:
         if os.name == "nt":
@@ -104,8 +104,9 @@ def test_home_removal_guards_and_preserves_user_files(
         shutil.copytree(root, peer)
         write_document(
             peer / "environment.json",
-            {"name": "Other installation", "libraryRoot": str(peer / "library")},
+            {"libraryRoot": str(peer / "library")},
         )
+        installation_name(peer, name="Other installation")
         write_document(
             store / "projects.json",
             {"format": "dinkster.store/1", "projects": [str(root), str(peer)]},

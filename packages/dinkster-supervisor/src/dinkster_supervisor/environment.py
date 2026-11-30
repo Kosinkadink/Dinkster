@@ -2460,6 +2460,7 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
     )
     installation.add_argument("--current", type=Path, required=True)
     installation.add_argument("--retain", type=Path, action="append", default=[])
+    installation.add_argument("--name", help="Home installation display name; empty clears it")
     security = commands.add_parser(
         "security", help="inspect notices, change answers/policy or import signed evidence"
     )
@@ -2635,6 +2636,8 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
     develop = commands.add_parser(
         "develop", help="capture and build explicit local or public git sources"
     )
+    for command in (setup, develop):
+        command.add_argument("--name", help="Home installation display name; empty clears it")
     develop.add_argument("--source", required=True, help="engine folder or HTTPS git URL")
     develop.add_argument(
         "--installation", type=Path, help="stable current-environment pointer for this release"
@@ -2936,6 +2939,10 @@ def _run(args: argparse.Namespace) -> int:
         "status": "clean",
     }
     try:
+        if getattr(args, "name", None) is not None:
+            from .environment_stores import display_name
+
+            args.name = display_name(args.name)
         current = read_current(args.root)
         if (
             args.operation not in {"library-list", "project-get", "project-check", "project-select"}
@@ -3122,6 +3129,10 @@ def _run(args: argparse.Namespace) -> int:
             code = _runtime(args, result)
         else:
             code = _query(args, result)
+        if code == 0 and result["status"] == "applied" and getattr(args, "name", None) is not None:
+            from .environment_stores import installation_name
+
+            result["name"] = installation_name(args.root, name=args.name)
         if code == 0 and result["status"] == "applied" and result["current"] is not None:
             applied_root = (
                 Path(cast("str", result["destination"]))
