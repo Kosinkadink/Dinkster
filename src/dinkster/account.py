@@ -157,6 +157,7 @@ class AccountSession:
         document: Mapping[str, object] | None = None,
         form: Mapping[str, str] | None = None,
         timeout: float = 15,
+        method: str | None = None,
     ) -> object:
         headers = {"Accept": "application/json"}
         data = None
@@ -168,7 +169,9 @@ class AccountSession:
         elif form is not None:
             data = urlencode(form).encode()
             headers["Content-Type"] = "application/x-www-form-urlencoded"
-        request = Request(self.services.identity_base + path, data=data, headers=headers)
+        request = Request(
+            self.services.identity_base + path, data=data, headers=headers, method=method
+        )
         try:
             with build_opener(_NoRedirect()).open(request, timeout=timeout) as response:
                 raw = response.read(1024 * 1024 + 1)
@@ -264,11 +267,15 @@ class AccountSession:
             scope=_text(result, "scope"),
         )
 
-    def authenticated_identity(self) -> tuple[str, str] | None:
-        """Bind the current native session to the identity issuer's verified subject."""
+    def authenticated_identity(self, permission: str | None = None) -> tuple[str, str] | None:
+        """Bind the current native session to the identity issuer's verified subject.
+
+        None when the session's consent lacks openid, or ``permission`` when given.
+        """
         with hold_lock(self.lock_path, timeout=20):
             state = self._read()
-            if "openid" not in str(state.get("scope", "")).split():
+            scopes = str(state.get("scope", "")).split()
+            if "openid" not in scopes or (permission is not None and permission not in scopes):
                 return None
             document = self._object("/userinfo", token=self._oauth(state))
             return _text(state, "session_id"), _text(document, "sub")
@@ -342,6 +349,19 @@ class AccountSession:
             ):
                 return None
             return self._machine_key().sign(message)
+
+    def revoke_machine(self, enrollment_id: str) -> None:
+        """Revoke one of this account's machine enrollments at identity.
+
+        Identity also ends that machine's refresh family, so it stops proving
+        the account. The OAuth token goes only to identity.
+        """
+        enrollment = str(UUID(enrollment_id))
+        with hold_lock(self.lock_path, timeout=20):
+            state = self._read()
+            self._request(
+                f"/machines/enrollments/{enrollment}", token=self._oauth(state), method="DELETE"
+            )
 
     def matches_session(self, session_id: str) -> bool:
         """Check revocation without refreshing credentials or contacting identity."""

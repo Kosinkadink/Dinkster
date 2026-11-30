@@ -7,7 +7,7 @@ import sqlite3
 import threading
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 from aiohttp import web
 from dinkster_protocol import MachineIdentity
@@ -18,6 +18,26 @@ if TYPE_CHECKING:
     from .app import WorkerInfo
 
 MACHINES_KEY: web.AppKey[MachineTrustStore] = web.AppKey("machines")
+
+
+class InstallAccount(Protocol):
+    """The account this engine install is signed in with, at its identity issuer."""
+
+    @property
+    def issuer(self) -> str: ...
+
+    async def subject(self) -> str | None:
+        """The signed-in subject when its session may manage the account's machines,
+        else None; ValueError or OSError when identity cannot answer."""
+        ...
+
+    async def revoke_machine(self, enrollment_id: str) -> None:
+        """Revoke one of that account's machine enrollments; ValueError or OSError
+        when identity cannot be reached or refuses."""
+        ...
+
+
+INSTALL_ACCOUNT_KEY: web.AppKey[InstallAccount] = web.AppKey("install_account")
 _HEADERS = {"Cache-Control": "no-store"}
 # Marks for deployment-owned values. No issuer is empty, and an operator-named
 # principal (issuer None) is stored under "local", so no account can share it.
@@ -171,6 +191,39 @@ def add_machine_routes(
 
         return list(await asyncio.gather(*(approve(worker) for worker in snapshot)))
 
+    def install_account(request: web.Request, principal: Principal) -> InstallAccount | None:
+        """The install's account when a person at its issuer could be its holder."""
+        account = request.app.get(INSTALL_ACCOUNT_KEY)
+        if (
+            account is None
+            or principal.kind != "human"
+            or principal.delegation_id is not None
+            or principal.issuer != account.issuer
+        ):
+            return None
+        return account
+
+    async def account_holder(request: web.Request, principal: Principal) -> bool:
+        """Whether a person is the account this install is signed in with.
+
+        Only that account's own token can revoke its machines at identity.
+        """
+        account = install_account(request, principal)
+        return account is not None and await account.subject() == principal.principal_id
+
+    async def offer_stop(
+        request: web.Request, principal: Principal, entries: Sequence[dict[str, object]]
+    ) -> None:
+        """Offer "Stop trusting" on account-trusted rows only to the install's account holder."""
+        if not any(entry["trustSource"] == "account" for entry in entries):
+            return
+        try:
+            holder = await account_holder(request, principal)
+        except (ValueError, OSError):
+            holder = False
+        for entry in entries:
+            entry["canStopTrust"] = holder and entry["trustSource"] == "account"
+
     def describe(
         principal: Principal, worker: WorkerInfo, approved: MachineIdentity | None
     ) -> dict[str, object]:
@@ -180,8 +233,10 @@ def add_machine_routes(
             "status": worker.status,
             "machineId": worker.machine_id,
             "trusted": source is not None,
-            # Signing out on that machine, not a control here, ends automatic trust.
             "trustSource": source,
+            # Signing out on that machine, or its account holder stopping trust
+            # here, ends automatic trust.
+            "canStopTrust": False,
             "canChangeTrust": (
                 principal.kind == "human"
                 and principal.delegation_id is None
@@ -205,6 +260,7 @@ def add_machine_routes(
             return web.json_response(
                 {"error": "Cannot access machine trust. Try again"}, status=503, headers=_HEADERS
             )
+        await offer_stop(request, principal, entries)
         return web.json_response({"machines": entries}, headers=_HEADERS)
 
     async def change(request: web.Request) -> web.Response:
@@ -256,7 +312,75 @@ def add_machine_routes(
             return web.json_response(
                 {"error": "Cannot access machine trust. Try again"}, status=503, headers=_HEADERS
             )
+        await offer_stop(request, principal, [entry])
+        return web.json_response(entry, headers=_HEADERS)
+
+    async def stop_trust(request: web.Request) -> web.Response:
+        """Revoke at identity the enrollment of a machine signed in to the caller's account."""
+        principal = principal_for(request)
+        account = install_account(request, principal)
+        refused = web.json_response(
+            {"error": "Machine trust cannot be changed by this caller"},
+            status=403,
+            headers=_HEADERS,
+        )
+        unreachable = web.json_response(
+            {"error": "Cannot reach your account. Try again"}, status=503, headers=_HEADERS
+        )
+        if account is None:
+            return refused
+        try:
+            raw: object = await request.json()
+        except (ValueError, UnicodeError):
+            raw = None
+        body = cast("dict[str, object]", raw) if isinstance(raw, dict) else {}
+        if set(body) != {"machineId"} or type(body["machineId"]) is not str:
+            return web.json_response(
+                {"error": "Invalid machine trust"}, status=400, headers=_HEADERS
+            )
+        try:
+            if not await account_holder(request, principal):
+                return refused
+        except (ValueError, OSError):
+            return unreachable
+        worker = next((item for item in workers() if item.name == request.match_info["name"]), None)
+        if (
+            worker is None
+            or worker.machine_id in (None, "local")
+            or body["machineId"] != worker.machine_id
+        ):
+            return web.json_response(
+                {"error": "The machine changed. Refresh before changing trust"},
+                status=409,
+                headers=_HEADERS,
+            )
+        (approved,) = await approve_all((worker,))
+        if (
+            approved is None
+            or approved.enrollment_id is None
+            or approved.machine_class != "account"
+            or approved.issuer != principal.issuer
+            or approved.subject != principal.principal_id
+        ):
+            return web.json_response(
+                {"error": "This machine is no longer signed in to your account"},
+                status=409,
+                headers=_HEADERS,
+            )
+        try:
+            await account.revoke_machine(approved.enrollment_id)
+        except (ValueError, OSError):
+            return unreachable
+        try:
+            (approved,) = await approve_all((worker,))
+            entry = await asyncio.to_thread(describe, principal, worker, approved)
+        except (OSError, sqlite3.Error):
+            return web.json_response(
+                {"error": "Cannot access machine trust. Try again"}, status=503, headers=_HEADERS
+            )
+        await offer_stop(request, principal, [entry])
         return web.json_response(entry, headers=_HEADERS)
 
     app.router.add_get("/api/machines", machines)
     app.router.add_put("/api/machines/{name}/trust", change)
+    app.router.add_post("/api/machines/{name}/stop-trust", stop_trust)

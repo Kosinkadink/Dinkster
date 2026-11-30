@@ -50,7 +50,8 @@ each engine that it runs on a machine of that account. The engine checks
 the proof with its own identity service and asks again before every node
 that would receive a secret, so that account's secrets reach the daemon
 without marking the machine trusted, until the install signs out or the
-machine is revoked. Without the option, or while the install is not
+machine is revoked. The account holder can revoke it from the engine with
+`POST /api/machines/{name}/stop-trust`. Without the option, or while the install is not
 signed in, the daemon serves unproven.
 
 ## Engine side

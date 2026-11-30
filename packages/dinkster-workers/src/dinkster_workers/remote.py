@@ -257,7 +257,15 @@ class RemoteWorker:
         machine_class = claims.get("class")
         if type(issuer) is not str or type(subject) is not str or type(machine_class) is not str:
             return None
-        return MachineIdentity(machine_id, issuer, subject, machine_class, assertion)
+        enrollment = claims.get("machine_id")
+        return MachineIdentity(
+            machine_id,
+            issuer,
+            subject,
+            machine_class,
+            assertion,
+            enrollment if type(enrollment) is str and enrollment else None,
+        )
 
     async def approve_machine(self) -> MachineIdentity | None:
         """A fresh account proof from this machine that the issuer answers active now.

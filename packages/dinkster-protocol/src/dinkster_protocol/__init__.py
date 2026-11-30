@@ -395,7 +395,8 @@ class MachineIdentity:
     ``machine_id`` is the TLS identity the proof was made over and ``subject``
     the account at ``issuer``. A value is approval only when the issuer has
     just answered that ``assertion`` is active; it never outlives the
-    invocation that asked.
+    invocation that asked. ``enrollment_id`` is the issuer's enrollment the
+    assertion names, which the account can revoke there.
     """
 
     machine_id: str
@@ -403,6 +404,7 @@ class MachineIdentity:
     subject: str
     machine_class: str
     assertion: str = field(repr=False)
+    enrollment_id: str | None = None
 
 
 @dataclass(frozen=True)

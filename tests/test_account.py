@@ -29,6 +29,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from dinkster_library import AsyncLibraryClient, LibraryClient
 from dinkster_server.auth import Principal, handle_ws_ticket, install_auth, principal_for
+from dinkster_server.machines import INSTALL_ACCOUNT_KEY
 from dinkster_server.projects import PROJECTS_KEY, project_request
 
 from dinkster.account import (
@@ -117,6 +118,10 @@ def identity():
                 ]
             )
             self.reply(rows)
+
+        def do_DELETE(self):
+            observed["requests"].append((self.path, self.headers.get("Authorization")))
+            self.reply({"revoked": True})
 
         def do_POST(self):
             raw = self.rfile.read(int(self.headers["Content-Length"]))
@@ -449,6 +454,33 @@ def test_sign_out_revokes_the_session_at_identity(identity, tmp_path):
     session.logout()
     assert not session.state_path.exists()
     assert len(identity["revocations"]) == 1
+
+
+def test_stop_trusting_revokes_the_enrollment_with_the_account_token(identity, tmp_path):
+    enrollment = "0193b2a4-7c1e-7d2f-9a3b-5c6d7e8f9a0b"
+
+    def install_account(home: Path):
+        app = web.Application()
+        add_account_routes(app, _signed_in(identity, home))
+        return app[INSTALL_ACCOUNT_KEY]
+
+    async def scenario() -> None:
+        identity["scope"] = "openid profile email projects:gateway offline_access machines:manage"
+        install = install_account(tmp_path / "machine")
+        # Machine trust controls recognize the same account this install signed in with.
+        assert await install.subject() == "account-id"
+        await install.revoke_machine(enrollment)
+        # The refreshed account token goes only to identity's enrollment endpoint.
+        assert identity["requests"][-1] == (
+            f"/machines/enrollments/{enrollment}",
+            "Bearer oauth-next",
+        )
+        # Identity revokes enrollments only for a session with machine permission,
+        # so an install signed in without it holds no machines.
+        identity["scope"] = "openid profile email projects:gateway offline_access"
+        assert await install_account(tmp_path / "plain").subject() is None
+
+    run_scenario(scenario())
 
 
 def test_server_run_credentials_use_library_links_and_settle_all_terminal_states(

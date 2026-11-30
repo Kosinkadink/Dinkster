@@ -14,6 +14,7 @@ from uuid import UUID
 from aiohttp import web
 from dinkster_library import LibraryError
 from dinkster_server.auth import BROWSER_AUTH_KEY, Principal, principal_for
+from dinkster_server.machines import INSTALL_ACCOUNT_KEY
 from dinkster_server.projects import PROJECTS_KEY
 
 from .account import (
@@ -23,6 +24,7 @@ from .account import (
     AccountSignInDenied,
     AccountSignInExpired,
 )
+from .storelock import StoreLockTimeout
 
 _HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 _COOKIE = "dinkster_account"
@@ -102,6 +104,41 @@ class _BrowserAccount:
         )
 
 
+class _InstallAccount:
+    """The install's signed-in account for machine trust controls."""
+
+    def __init__(self, account: AccountSession) -> None:
+        self._account = account
+        # The native session and its verified subject, so listing machines
+        # asks identity again only after the session changes or expires.
+        self._known: tuple[str, str] | None = None
+
+    @property
+    def issuer(self) -> str:
+        return self._account.services.identity_base
+
+    async def subject(self) -> str | None:
+        known = self._known
+        if known is not None and await asyncio.to_thread(self._account.matches_session, known[0]):
+            return known[1]
+        if not self._account.state_path.exists():
+            return None
+        try:
+            # Identity revokes enrollments only for a session with machine permission.
+            self._known = await asyncio.to_thread(
+                self._account.authenticated_identity, "machines:manage"
+            )
+        except StoreLockTimeout as error:
+            raise OSError("Account session is busy") from error
+        return self._known[1] if self._known is not None else None
+
+    async def revoke_machine(self, enrollment_id: str) -> None:
+        try:
+            await asyncio.to_thread(self._account.revoke_machine, enrollment_id)
+        except StoreLockTimeout as error:
+            raise OSError("Account session is busy") from error
+
+
 @dataclass
 class _SignIn:
     owner: str
@@ -116,8 +153,9 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
     pending: _SignIn | None = None
     control = asyncio.Lock()
     browser = _BrowserAccount(account) if account is not None else None
-    if browser is not None:
+    if account is not None and browser is not None:
         app[BROWSER_AUTH_KEY] = browser
+        app[INSTALL_ACCOUNT_KEY] = _InstallAccount(account)
 
     def authority(request: web.Request) -> str:
         if request.method not in {"GET", "HEAD"} and not _same_origin(request):

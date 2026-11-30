@@ -72,6 +72,7 @@ from dinkster_server import (
     principal_for,
     resolve_scope,
 )
+from dinkster_server.machines import INSTALL_ACCOUNT_KEY
 from dinkster_values import (
     CURVE_TYPE,
     PNG_CONTAINER_VERSION,
@@ -396,6 +397,119 @@ def test_machine_trust_is_account_owned_persistent_and_bound_to_peer_identity(
 
         async with TestClient(TestServer(app())) as client:
             assert await list_trust(client, "alice") == [True, False, False]
+
+    run_scenario(scenario())
+
+
+def test_account_holder_stops_trusting_a_machine_signed_in_to_their_account() -> None:
+    enrollment = "0193b2a4-7c1e-7d2f-9a3b-5c6d7e8f9a0b"
+
+    class InstallAccount:
+        issuer = "https://id.invalid"
+
+        def __init__(self) -> None:
+            self.revoked: list[str] = []
+            self.reachable = True
+
+        async def subject(self) -> str | None:
+            return "alice"
+
+        async def revoke_machine(self, enrollment_id: str) -> None:
+            if not self.reachable:
+                raise OSError("identity unreachable")
+            self.revoked.append(enrollment_id)
+            # Identity revokes the enrollment, so its status answers inactive.
+            answer[0] = None
+
+    proof = MachineIdentity(
+        "tls-sha256:ripper", "https://id.invalid", "alice", "account", "synthetic", enrollment
+    )
+    answer: list[MachineIdentity | None] = [proof]
+
+    async def approve() -> MachineIdentity | None:
+        return answer[0]
+
+    async def scenario() -> None:
+        account = InstallAccount()
+        app = create_app(
+            make_engine,
+            SCHEMAS,
+            authenticator=MappingAuthenticator(
+                {
+                    "alice": Principal("alice", {}, issuer="https://id.invalid"),
+                    "bob": Principal("bob", {}, issuer="https://id.invalid"),
+                    # The same subject named by another issuer is another account.
+                    "imposter": Principal("alice", {}, issuer="https://other.invalid"),
+                    "delegated": Principal(
+                        "alice", {}, delegation_id="delegation", issuer="https://id.invalid"
+                    ),
+                }
+            ),
+            workers=lambda: (
+                WorkerInfo("local", "connected", (), machine_id="local"),
+                WorkerInfo(
+                    "RipperPC", "connected", (), machine_id="tls-sha256:ripper", approve=approve
+                ),
+            ),
+        )
+        app[INSTALL_ACCOUNT_KEY] = account
+        async with TestClient(TestServer(app)) as client:
+
+            async def row(who: str) -> dict[str, object]:
+                listed = await client.get(
+                    "/api/machines", headers={"Authorization": "Bearer " + who}
+                )
+                assert listed.status == 200
+                return (await listed.json())["machines"][1]
+
+            async def stop(
+                who: str, machine_id: str = "tls-sha256:ripper"
+            ) -> aiohttp.ClientResponse:
+                return await client.post(
+                    "/api/machines/RipperPC/stop-trust",
+                    json={"machineId": machine_id},
+                    headers={"Authorization": "Bearer " + who},
+                )
+
+            assert (await row("alice"))["canStopTrust"] is True
+            unmarked = await client.put(
+                "/api/machines/RipperPC/trust",
+                json={"machineId": "tls-sha256:ripper", "trusted": False},
+                headers={"Authorization": "Bearer alice"},
+            )
+            assert (await unmarked.json())["canStopTrust"] is True
+            for who in ("bob", "imposter"):
+                assert (await row(who))["canStopTrust"] is False
+            for who in ("bob", "imposter", "delegated"):
+                assert (await stop(who)).status == 403
+            changed = await stop("alice", "tls-sha256:replacement")
+            assert changed.status == 409
+            assert (await changed.json())["error"] == (
+                "The machine changed. Refresh before changing trust"
+            )
+            account.reachable = False
+            unreachable = await stop("alice")
+            assert unreachable.status == 503
+            assert await unreachable.json() == {"error": "Cannot reach your account. Try again"}
+            assert account.revoked == []
+            assert (await row("alice"))["trustSource"] == "account"
+
+            account.reachable = True
+            stopped = await stop("alice")
+            assert stopped.status == 200
+            assert account.revoked == [enrollment]
+            entry = await stopped.json()
+            assert (entry["trusted"], entry["trustSource"], entry["canStopTrust"]) == (
+                False,
+                None,
+                False,
+            )
+            again = await stop("alice")
+            assert again.status == 409
+            assert await again.json() == {
+                "error": "This machine is no longer signed in to your account"
+            }
+            assert account.revoked == [enrollment]
 
     run_scenario(scenario())
 
