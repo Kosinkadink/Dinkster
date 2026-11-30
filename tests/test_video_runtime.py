@@ -129,6 +129,31 @@ def test_frame_rendition_selects_real_vfr_pictures_and_presentation_times() -> N
     with Image.open(io.BytesIO(selected.data)) as image:
         assert image.getpixel((512, 15)) == colors[2]
 
+    for clip, expected_ticks, expected_colors in (
+        (value, ticks, colors),
+        (edited, (0, 230, 280), colors[1:4]),
+    ):
+        preview = registry.render(clip, "preview")
+        assert preview.mime == "video/mp4"
+        with av.open(io.BytesIO(preview.data), mode="r") as opened:
+            decoded = list(opened.decode(video=0))
+        assert [
+            float(cast(int, frame.pts) * cast(Fraction, frame.time_base)) for frame in decoded
+        ] == [tick / 1000 for tick in expected_ticks]
+        for frame, color in zip(decoded, expected_colors, strict=True):
+            assert max(frame.width, frame.height) <= 1024
+            assert (
+                np.max(np.abs(frame.to_ndarray(format="rgb24")[15, 512].astype(int) - color)) <= 8
+            )
+
+    from dinkster_values.registry import RenditionUnavailable
+
+    too_long = registry.wrap(
+        VIDEO_TYPE, assemble_video(np.zeros((1, 16, 16, 3), np.uint8), fps=Fraction(1, 121))
+    )
+    with pytest.raises(RenditionUnavailable, match="at most 120 seconds"):
+        registry.render(too_long, "preview")
+
 
 def _x264_options(data: bytes) -> bytes:
     payload = b"".join(_packets(data))
