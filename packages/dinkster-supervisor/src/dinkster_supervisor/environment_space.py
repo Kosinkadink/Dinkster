@@ -539,7 +539,7 @@ def space_report(root: Path) -> dict[str, object]:
             if path.is_symlink() or path.is_junction():
                 raise EnvironmentError("space report refuses linked store directories")
             trees.append((path, _Owner(group, False, False)))
-        for name in ("projects.json", ".lock"):
+        for name in ("projects.json", "installations.json", ".lock"):
             path = store / name
             if path.exists():
                 trees.append((path, _Owner("store/metadata", False, False)))

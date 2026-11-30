@@ -250,12 +250,12 @@ def discover_frontend() -> Path | None:
 
 def known_installations() -> frozenset[Path]:
     """Every managed installation Dinkster's store registry lists."""
-    from .environment_stores import registered_stores, store_projects
+    from .environment_stores import installation_roots, registered_stores
 
     roots: set[Path] = set()
     for store in registered_stores().values():
         if Path(store).is_dir():
-            roots.update(Path(project).resolve() for project in store_projects(Path(store)))
+            roots.update(installation_roots(Path(store)))
     roots = {root for root in roots if (root / "environment.json").is_file()}
     if (context := configured_wsl()) is not None:
         anchor = context.windows_path("/")
