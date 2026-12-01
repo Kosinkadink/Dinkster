@@ -78,6 +78,8 @@ class GraphNode:
     or runtime types (hazard H10)."""
     schema_signature: str = ""
     """Recorded source interface for signature-restricted document replacements."""
+    automatic_inputs: frozenset[str] = frozenset()
+    """Materialized run inputs that were automatic, rather than authored values."""
     fixed_seed_inputs: tuple[str, ...] = ()
     """Seed inputs lowered from outside a frame and not derived per round."""
 
@@ -277,6 +279,7 @@ def snapshot_graph(graph: Graph) -> Graph:
             ),
             slot_variants=MappingProxyType(dict(node.slot_variants)),
             schema_signature=node.schema_signature,
+            automatic_inputs=frozenset(node.automatic_inputs),
             fixed_seed_inputs=tuple(node.fixed_seed_inputs),
         )
 

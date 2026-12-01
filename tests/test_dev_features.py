@@ -15,6 +15,49 @@ from tests.async_scenarios import run_scenario
 DEV_PACK = Path(__file__).parents[1] / "packages/dinkster-nodes-dev/dinkster-pack.toml"
 
 
+def test_pair_lists_warns_without_blocking_or_changing_inputs() -> None:
+    from dinkster_caches import MemoryLRUCache
+    from dinkster_engine import Engine
+    from dinkster_graph import graph_to_wire, validate
+    from dinkster_nodes_dev.gallery import GalleryPairLists
+    from dinkster_schema import build_node_types, build_schemas
+    from dinkster_values import TypeRegistry, register_core_types
+    from dinkster_workers import InProcessWorker
+
+    async def scenario() -> None:
+        registry = TypeRegistry()
+        register_core_types(registry)
+        nodes = (GalleryPairLists,)
+        schemas = build_schemas(nodes)
+        engine = Engine(
+            schemas=schemas,
+            registry=registry,
+            worker=InProcessWorker(build_node_types(nodes), registry),
+            cache=MemoryLRUCache(),
+        )
+        for left, right, pairs in (
+            ([2, 5], [7, 11, 13], [[2, 7], [5, 11]]),
+            ([3, 9, 17], [13], [[3, 13]]),
+            ([2, 5], [7, 11], [[2, 7], [5, 11]]),
+            ([], [7], []),
+            ([], [], []),
+        ):
+            graph = Graph(
+                {"pair": GraphNode("dev.gallery.pair_lists", {"left": left, "right": right})}
+            )
+            before = graph_to_wire(graph)
+            diagnostics = validate(graph, schemas, ["pair"])
+            assert [(d.severity, d.code) for d in diagnostics] == (
+                [("warning", "rule-failed")] if len(left) != len(right) else []
+            )
+            result = await engine.run(graph, ["pair"])
+            assert result.outputs["pair"]["pairs"].resolve() == pairs
+            assert result.skipped == ()
+            assert graph_to_wire(graph) == before
+
+    run_scenario(scenario())
+
+
 def test_dev_features_execute_through_pack_worker() -> None:
     async def scenario() -> None:
         composition = await compose_serving(

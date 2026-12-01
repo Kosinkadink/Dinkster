@@ -3,8 +3,9 @@
 Before a run is compiled, admitted or looked up in any cache, every field in
 the run that declares ``automatic`` and has nothing stored and no wire is
 worked out again here, and the value used is written into the run's graph as
-an ordinary stored value. From then on the run treats it like any value the
-user typed, so it is in the cache key as any field value is. The record says
+an ordinary stored value. It is in the cache key as any field value is;
+automatic provenance is retained so list counts do not treat a lookup or
+fallback as an authored workflow fact. The record says
 for each such field which value was used and whether it was worked out or
 was the field's default. An automatic value never blocks a run.
 """
@@ -20,6 +21,7 @@ from graphlib import TopologicalSorter
 from typing import cast
 
 from dinkster_graph import Graph, GraphNode, RegionNode
+from dinkster_graph.counts import ListCounts
 from dinkster_graph.model import TypedLiteral, is_link, literal_value
 from dinkster_graph.plan import output_node_targets, reachable_from
 from dinkster_schema import Input, NodeSchema, NumberWidget, WidgetRepresentations, core_logger
@@ -117,7 +119,9 @@ class _Node:
     answers: dict[LookupCall, LookupAnswer]
     outcomes: dict[str, AutomaticOutcome]
 
-    def work_out(self, file_facts: Mapping[str, Mapping[str, object]] | None) -> None:
+    def work_out(
+        self, file_facts: Mapping[str, Mapping[str, object]] | None, counts: ListCounts
+    ) -> None:
         self.outcomes = work_out_automatic(
             self.schema.body,
             self.node.inputs,
@@ -129,6 +133,7 @@ class _Node:
             literal=literal_value,
             answers=self.answers,
             file_facts=file_facts,
+            list_count_of=lambda port: counts.input(self.path, port),
         )
 
 
@@ -142,7 +147,16 @@ def _nodes(
         node = graph.nodes[node_id]
         path = f"{prefix}{node_id}"
         if isinstance(node, RegionNode):
-            found.extend(_nodes(node.body, schemas, (), f"{path}/"))
+            sources = [output.source for output in node.outputs.values()]
+            if node.continue_source is not None:
+                sources.append(node.continue_source)
+            if node.until_source is not None:
+                sources.append(node.until_source)
+            body_targets = sorted(
+                {source.node_id for source in sources}
+                | set(output_node_targets(node.body, schemas))
+            )
+            found.extend(_nodes(node.body, schemas, body_targets, f"{path}/"))
             continue
         schema = schemas.get(node.node_type)
         if schema is not None and not schema.effective:
@@ -164,16 +178,26 @@ async def _answer(call_lookup: CallLookup | None, node_type: str, call: LookupCa
 
 
 def _with_values(
-    graph: Graph, values: Mapping[str, Mapping[str, object]], prefix: str = ""
+    graph: Graph,
+    values: Mapping[str, Mapping[str, object]],
+    prefix: str = "",
+    *,
+    automatic: bool = False,
 ) -> Graph:
     nodes: dict[str, GraphNode | RegionNode] = {}
     for node_id, node in graph.nodes.items():
         path = f"{prefix}{node_id}"
         if isinstance(node, RegionNode):
-            body = _with_values(node.body, values, f"{path}/")
+            body = _with_values(node.body, values, f"{path}/", automatic=automatic)
             nodes[node_id] = node if body is node.body else replace(node, body=body)
         elif path in values:
-            nodes[node_id] = replace(node, inputs={**node.inputs, **values[path]})
+            nodes[node_id] = replace(
+                node,
+                inputs={**node.inputs, **values[path]},
+                automatic_inputs=node.automatic_inputs.union(values[path])
+                if automatic
+                else node.automatic_inputs,
+            )
         else:
             nodes[node_id] = node
     if all(nodes[node_id] is node for node_id, node in graph.nodes.items()):
@@ -203,8 +227,9 @@ async def resolve_automatic(
     if not nodes:
         return graph, ()
     deadline = clock() + time_limit
+    counts = ListCounts(graph, schemas)
     for node in nodes:
-        node.work_out(file_facts)
+        node.work_out(file_facts, counts)
     for round_number in range(MAX_LOOKUP_ROUNDS):
         pending = [
             (node, outcome.call)
@@ -234,7 +259,7 @@ async def resolve_automatic(
                 else Failed("lookup-timeout")
             )
         for node in nodes:
-            node.work_out(file_facts)
+            node.work_out(file_facts, counts)
     values: dict[str, dict[str, object]] = {}
     records: list[AutomaticRecord] = []
     for node in nodes:
@@ -253,7 +278,7 @@ async def resolve_automatic(
             records.append(
                 AutomaticRecord(node.path, input_id, outcome.value, outcome.worked_out, reason)
             )
-    return _with_values(graph, values), tuple(records)
+    return _with_values(graph, values, automatic=True), tuple(records)
 
 
 def _correct_number(
@@ -304,13 +329,15 @@ def _correction_order(
     schemas: Mapping[str, NodeSchema],
     automatic: Sequence[AutomaticRecord],
 ) -> TopologicalSorter[tuple[str, str]]:
-    order: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    reads: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    numbers: set[tuple[str, str]] = set()
+    counts = ListCounts(graph, schemas)
     for node in _nodes(graph, schemas, targets, ""):
         in_use = {
             record.input_id: record.value for record in automatic if record.node_id == node.path
         }
         if any(
-            not rule.fix
+            rule.severity == "error" or (rule.severity is None and not rule.fix)
             for rule in failed_rules(
                 node.schema,
                 {**node.node.inputs, **in_use},
@@ -318,6 +345,7 @@ def _correction_order(
                 node.node.slot_variants,
                 linked=is_link,
                 literal=literal_value,
+                list_count_of=lambda port, path=node.path: counts.input(path, port),
             )
         ):
             continue
@@ -346,10 +374,9 @@ def _correction_order(
             literal=literal_value,
             in_use=in_use,
         )
-        reads: dict[str, set[str]] = {}
-        numbers: set[str] = set()
         for site in flat.sites:
             spec = site.input
+            key = (node.path, spec.id)
             expressions: Sequence[object] = ()
             if spec.id not in node.node.inputs and spec.automatic is not None:
                 expressions = (spec.automatic,)
@@ -358,36 +385,42 @@ def _correction_order(
                 and type(literal_value(node.node.inputs.get(spec.id))) in (int, float)
                 and (widget := _number_widget(spec)) is not None
             ):
-                numbers.add(spec.id)
+                numbers.add(key)
                 expressions = tuple(
                     getattr(widget, name) for name in ("min", "max", "step", "offset")
                 )
-            reads[spec.id] = set()
+            found: set[tuple[str, str]] = set()
+            sources = ListCounts(
+                graph,
+                schemas,
+                on_input_read=lambda path, port, found=found: found.add((path, port)),
+            )
             for expression in expressions:
                 arguments = expression.args if isinstance(expression, Lookup) else (expression,)
                 for argument in arguments:
                     if isinstance(argument, (Formula, str)):
                         try:
-                            reads[spec.id].update(evaluator.dependencies(argument, site))
+                            for dependency in evaluator.dependencies(argument, site):
+                                found.add((node.path, dependency))
+                                sources.input(node.path, dependency)
                         except FormulaRefused:
                             pass
-        dependencies: dict[str, set[str]] = {}
-        for input_id in numbers:
-            found: set[str] = set()
-            pending = list(reads[input_id])
-            while pending:
-                dependency = pending.pop()
-                if dependency not in found:
-                    found.add(dependency)
-                    pending.extend(reads.get(dependency, ()))
-            # A circular limit is unknown, not a reason to refuse or hold a run.
-            if input_id not in found:
-                dependencies[input_id] = found & numbers
-        for input_id, found in dependencies.items():
-            order[node.path, input_id] = {
-                (node.path, dependency) for dependency in found if dependency in dependencies
-            }
-    return TopologicalSorter(order)
+            reads[key] = found
+    dependencies: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    for key in numbers:
+        found = set()
+        pending = list(reads[key])
+        while pending:
+            dependency = pending.pop()
+            if dependency not in found:
+                found.add(dependency)
+                pending.extend(reads.get(dependency, ()))
+        # A circular limit is unknown, not a reason to refuse or hold a run.
+        if key not in found:
+            dependencies[key] = found & numbers
+    return TopologicalSorter(
+        {key: found & dependencies.keys() for key, found in dependencies.items()}
+    )
 
 
 async def _resolve_numeric_corrections(
@@ -406,7 +439,8 @@ async def _resolve_numeric_corrections(
     failed hard rules still see the submitted values and cannot be repaired away.
     """
     nodes = _nodes(graph, schemas, targets, "")
-    candidates: list[tuple[_Node, InputSite, NumberWidget, dict[str, object]]] = []
+    counts = ListCounts(graph, schemas)
+    candidates: list[tuple[_Node, InputSite, NumberWidget, dict[str, object], bool]] = []
     calls: dict[tuple[str, LookupCall], asyncio.Future[LookupAnswer]] = {}
     for node in nodes:
         in_use = {
@@ -437,6 +471,50 @@ async def _resolve_numeric_corrections(
             literal=literal_value,
             in_use=in_use,
             file_facts=file_facts,
+            list_count_of=lambda port, path=node.path: counts.input(path, port),
+        )
+        known_inputs = dict(node.node.inputs)
+        declared_automatic = {
+            site.input.id for site in flat.sites if site.input.automatic is not None
+        }
+        for key in node.node.automatic_inputs:
+            if key in declared_automatic:
+                known_inputs.pop(key, None)
+            else:
+                known_inputs[key] = UNKNOWN
+        known_outcomes = work_out_automatic(
+            node.schema.body or node.schema.inputs,
+            known_inputs,
+            node.node.output_members,
+            node.node.slot_variants,
+            tables=node.schema.tables,
+            derived=node.schema.derived,
+            linked=is_link,
+            literal=literal_value,
+            list_count_of=lambda port, path=node.path: counts.input(path, port),
+            known_only=True,
+        )
+        known_evaluator = site_evaluator(
+            known_inputs,
+            node.node.output_members,
+            node.node.slot_variants,
+            dict(flat.choices),
+            tables=node.schema.tables,
+            derived=node.schema.derived,
+            linked=is_link,
+            literal=literal_value,
+            in_use={
+                key: outcome.value
+                if outcome.worked_out
+                and (
+                    key not in node.node.automatic_inputs
+                    or outcome.value == literal_value(node.node.inputs.get(key))
+                )
+                else UNKNOWN
+                for key, outcome in known_outcomes.items()
+            },
+            list_count_of=lambda port, path=node.path: counts.input(path, port),
+            known_only=True,
         )
         for site in flat.sites:
             if (node.path, site.input.id) not in ready:
@@ -448,12 +526,16 @@ async def _resolve_numeric_corrections(
             if widget is None:
                 continue
             bounds: dict[str, object] = {}
+            run_derived = False
             for name in ("min", "max", "step", "offset"):
                 bound = getattr(widget, name)
                 try:
                     if isinstance(bound, Formula):
+                        known = known_evaluator.formula(bound, site)
                         bound = evaluator.formula(bound, site)
+                        run_derived |= known is UNKNOWN or known != bound
                     elif isinstance(bound, Lookup):
+                        run_derived = True
                         arguments: list[object] = []
                         for argument in bound.args:
                             found = (
@@ -484,14 +566,15 @@ async def _resolve_numeric_corrections(
                 except FormulaRefused:
                     bound = UNKNOWN
                 bounds[name] = bound
-            candidates.append((node, site, widget, bounds))
+            candidates.append((node, site, widget, bounds, run_derived))
     if calls:
         _, late = await asyncio.wait(calls.values(), timeout=LOOKUP_TIME_LIMIT)
         for task in late:
             task.cancel()
     values: dict[str, dict[str, object]] = {}
+    run_values: dict[str, dict[str, object]] = {}
     records: list[CorrectedRecord] = []
-    for node, site, widget, bounds in candidates:
+    for node, site, widget, bounds, run_derived in candidates:
         for name, bound in bounds.items():
             if isinstance(bound, asyncio.Future):
                 bounds[name] = bound.result() if bound.done() and not bound.cancelled() else UNKNOWN
@@ -523,8 +606,12 @@ async def _resolve_numeric_corrections(
             values.setdefault(node.path, {})[site.input.id] = (
                 replace(stored, value=corrected) if isinstance(stored, TypedLiteral) else corrected
             )
+            if run_derived:
+                run_values.setdefault(node.path, {})[site.input.id] = values[node.path][
+                    site.input.id
+                ]
             records.append(CorrectedRecord(node.path, site.input.id, corrected))
-    return _with_values(graph, values), tuple(records)
+    return _with_values(_with_values(graph, values), run_values, automatic=True), tuple(records)
 
 
 async def resolve_run_values(
