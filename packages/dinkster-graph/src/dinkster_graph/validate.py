@@ -706,9 +706,8 @@ def _check_input_value(
                         "error",
                         "list-into-scalar",
                         f"input '{input_id}' expects one value but is "
-                        f"driven by a list; apply the node per element "
-                        "with a Map region, reduce the list with a "
-                        "Gather/Fold, or pick one element explicitly",
+                        "wired to a list; repeat the node for each item "
+                        "or choose one item explicitly",
                         where,
                         input_id,
                     )
@@ -719,8 +718,7 @@ def _check_input_value(
                         "error",
                         "scalar-into-list",
                         f"input '{input_id}' expects a list but is "
-                        "driven by one value; collect values into a "
-                        "list explicitly (a MakeList/Collect node)",
+                        "wired to one value; put the value in a list explicitly",
                         where,
                         input_id,
                     )
