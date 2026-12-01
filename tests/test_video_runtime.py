@@ -129,9 +129,15 @@ def test_frame_rendition_selects_real_vfr_pictures_and_presentation_times() -> N
     with Image.open(io.BytesIO(selected.data)) as image:
         assert image.getpixel((512, 15)) == colors[2]
 
+    between_frames = registry.wrap(
+        VIDEO_TYPE,
+        edit_video(value.payload.load(), {"trim": {"start_time": 0.15, "duration": 0.5}}),
+    )
+    assert registry.render(between_frames, "frame", {"frame": "0"}).frame_time == 0.16
     for clip, expected_ticks, expected_colors in (
         (value, ticks, colors),
         (edited, (0, 230, 280), colors[1:4]),
+        (between_frames, (0, 210), colors[2:4]),
     ):
         preview = registry.render(clip, "preview")
         assert preview.mime == "video/mp4"

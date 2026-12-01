@@ -1008,6 +1008,7 @@ def save_video_stream(
     on_diagnostic: Callable[[Mapping[str, object]], None] | None = None,
     source_components: bool = False,
     preset: str | None = None,
+    hold_first_frame: bool = False,
 ) -> tuple[str, str]:
     """Write one container; the caller owns bounded spooling and atomic publication."""
     import av
@@ -1534,7 +1535,13 @@ def save_video_stream(
                 frame.time_base = (
                     Fraction(1, 1_000_000) if index == 0 else Fraction(1, frame.sample_rate)
                 )
-                frame.pts = round(t / frame.time_base)
+                # Hold the first picture from zero instead of muxing a leading empty edit.
+                # Browsers otherwise subtract that gap from the playable video timeline.
+                frame.pts = (
+                    0
+                    if hold_first_frame and index == 0 and video_frames == 1
+                    else round(t / frame.time_base)
+                )
             frames = [frame] if index == 0 else resamplers[index].resample(frame)
             for converted in frames:
                 for packet in streams[index].encode(converted):

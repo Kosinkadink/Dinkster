@@ -42,7 +42,9 @@ def render_preview(obj: object) -> bytes:
     output = _PreviewOutput()
     try:
         with output:
-            _, mime = save_video_stream(value, output, container="mp4", codec="h264", crf=18)
+            _, mime = save_video_stream(
+                value, output, container="mp4", codec="h264", crf=18, hold_first_frame=True
+            )
             if mime != "video/mp4":
                 raise RenditionUnavailable(
                     "video cannot be represented by the browser preview codec"
