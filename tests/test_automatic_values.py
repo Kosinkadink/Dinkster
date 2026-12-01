@@ -375,10 +375,12 @@ def test_declared_list_counts_drive_rules_and_automatic_values_without_source_ex
     )
     from dinkster_graph.counts import ListCounts
     from dinkster_schema import (
+        Choice,
         Count,
         Group,
         MappingSource,
         Numbered,
+        Option,
         OutputListCount,
         ReplacementCase,
         ReplacementRule,
@@ -767,6 +769,58 @@ def test_declared_list_counts_drive_rules_and_automatic_values_without_source_ex
                     assert ListCounts(migrated, final_schemas).input("read", "items") == (
                         expected if keep_automatic else None
                     )
+
+        for automatic, explicit, expected in (
+            (True, False, None),
+            (False, False, 7),
+            (True, True, 4),
+        ):
+            successor = NodeSchema(
+                "selected",
+                body=(
+                    Choice(
+                        "mode",
+                        options=(
+                            Option(
+                                "a",
+                                rows=(
+                                    Input(
+                                        "size",
+                                        INT,
+                                        default=7,
+                                        automatic=Lookup("pack.size") if automatic else None,
+                                    ),
+                                    Output("out", items, list_count=Formula("size")),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+                replacements=(
+                    ReplacementRule(
+                        from_type="retired",
+                        cases=(
+                            ReplacementCase.build(
+                                "selected",
+                                inputs={"mode.size": MappingSource.constant(4)} if explicit else {},
+                                slot_variants={"mode": "a"},
+                                outputs={"mode.out": "out"},
+                            ),
+                        ),
+                    ),
+                ),
+            )
+            final_schemas = schemas | {"selected": successor}
+            migrated = migrate_node_replacements(
+                Graph(
+                    {
+                        "source": GraphNode("retired"),
+                        "read": GraphNode("read", {"items": Link("source", "out")}),
+                    }
+                ),
+                final_schemas,
+            )
+            assert ListCounts(migrated, final_schemas).input("read", "items") == expected
 
         chain = {"source": GraphNode("counted", {"size": 3})}
         previous = "source"

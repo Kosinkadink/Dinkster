@@ -364,8 +364,10 @@ def _apply_case(
             literal=literal_value,
         )
         for spec in effective.inputs:
-            if spec.default is not None:
-                inputs[local_id].setdefault(spec.id, spec.default)
+            if spec.default is not None and spec.id not in inputs[local_id]:
+                inputs[local_id][spec.id] = spec.default
+                if spec.automatic is not None:
+                    automatic_inputs[local_id].add(spec.id)
             value = inputs[local_id].get(spec.id)
             stamp = _UNION_STAMPS.get(type(value)) if spec.type.kind == "union" else None
             # A plain literal needs a concrete input; on a union it carries its member type.
