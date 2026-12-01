@@ -206,9 +206,12 @@ def test_list_count_rules_read_facts_without_reading_opaque_list_values() -> Non
     assert paired.evaluate(empty) is UNKNOWN
     assert bounds.evaluate(FormulaValues(values={"index": 0})) is UNKNOWN
     assert available.evaluate(FormulaValues()) is False
-    assert paired.evaluate(
-        FormulaValues(facts={("list_count", "left"): 4, ("list_count", "right"): 4})
-    ) is True
+    assert (
+        paired.evaluate(
+            FormulaValues(facts={("list_count", "left"): 4, ("list_count", "right"): 4})
+        )
+        is True
+    )
     for text in ("list_count(missing)", 'list_count("left")', "len(left)"):
         with pytest.raises(FormulaRefused):
             parse_formula(text, scope)
