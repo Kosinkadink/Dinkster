@@ -1235,7 +1235,7 @@ def _validate_region(
 
     if region.binding == "zip":
         lengths = {
-            port: len(value)
+            port: len(cast(list[object], value))
             for port in region.element_ports
             if isinstance(value := literal_value(region.inputs.get(port)), list)
         }
