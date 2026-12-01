@@ -150,6 +150,8 @@ def _nodes(
             sources = [output.source for output in node.outputs.values()]
             if node.continue_source is not None:
                 sources.append(node.continue_source)
+            if node.until_source is not None:
+                sources.append(node.until_source)
             body_targets = sorted(
                 {source.node_id for source in sources}
                 | set(output_node_targets(node.body, schemas))

@@ -918,6 +918,39 @@ def test_declared_list_counts_drive_rules_and_automatic_values_without_source_ex
             inner = cast("RegionNode", region.body.nodes["inner"])
             assert inner.body.nodes["read"].inputs["count"] == expected
 
+        until_schemas = schemas | {
+            "stop": NodeSchema(
+                "stop",
+                body=(*schemas["read"].body, Output("stop", TypeExpr.concrete("BOOLEAN"))),
+            )
+        }
+        graph = Graph(
+            {
+                "source": GraphNode("counted", {"size": 3}),
+                "region": RegionNode(
+                    "repeat",
+                    Graph(
+                        {
+                            "stop": GraphNode(
+                                "stop", {"items": Link("$region", "items"), "index": 9}
+                            ),
+                            "unused": GraphNode("stop", {"items": [1], "index": 9}),
+                        }
+                    ),
+                    ports={"times": INT, "items": items},
+                    inputs={"times": 2, "items": Link("source", "out")},
+                    count_port="times",
+                    until_source=Link("stop", "stop"),
+                    outputs={"rounds": RegionOutput(Link("$region", "index"))},
+                ),
+            }
+        )
+        resolved, _, _ = await resolve_run_values(graph, ["region"], until_schemas)
+        body = cast("RegionNode", resolved.nodes["region"]).body
+        assert body.nodes["stop"].inputs["count"] == 3
+        assert body.nodes["stop"].inputs["index"] == 2
+        assert body.nodes["unused"].inputs == {"items": [1], "index": 9}
+
         optional_schemas = schemas | {
             "optional": NodeSchema("optional", body=(Output("out", items, optional=True),)),
             "optional_scalar": NodeSchema(
