@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import tempfile
 import time
 from datetime import UTC, datetime
@@ -411,6 +412,11 @@ def publish(
     extra_nightly = (
         channel == "nightly" and os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
     )
+    feature_nightly = channel == "nightly" and os.environ.get("GITHUB_REF") == (
+        f"refs/tags/engine-node-declaration-preview-{engine['commit']}"
+    )
+    if feature_nightly:
+        expected_ref = f"refs/tags/engine-node-declaration-preview-{engine['commit']}"
     source_commit = os.environ.get("DINKSTER_RELEASE_COMMIT" if extra_nightly else "GITHUB_SHA")
     if (
         os.environ.get("GITHUB_REPOSITORY") != "Kosinkadink/Dinkster"
@@ -420,6 +426,17 @@ def publish(
     ):
         raise ValueError(
             "channel publication requires the exact repository push or Nightly request"
+        )
+    if feature_nightly:
+        subprocess.run(
+            [
+                "git",
+                "merge-base",
+                "--is-ancestor",
+                engine["commit"],
+                "origin/feature/node-declaration",
+            ],
+            check=True,
         )
     if not all(
         os.environ.get(name)
@@ -476,18 +493,20 @@ def publish(
         document.pop("signature", None)
         document["channel"] = channel
         write_document(path, document)
-        if channel == "stable":
-            if tools_release is None:
-                raise ValueError("Stable publication requires tools from the same engine source")
+        if channel == "stable" and tools_release is None:
+            raise ValueError("Stable publication requires tools from the same engine source")
+        if feature_nightly and tools_release is None:
+            raise ValueError("Feature Nightly requires tools from the same engine source")
+        if tools_release is not None:
             tools_data = (tools_release / "tools-manifest.json").read_bytes()
             tools_digest = hashlib.sha256(tools_data).hexdigest()
             tools_manifest = validate_tools_manifest(tools_data, tools_digest)
             if tools_manifest["commit"] != engine["commit"]:
-                raise ValueError("Stable tools and engine must come from the same commit")
+                raise ValueError("Channel tools and engine must come from the same commit")
             label = f"{tools_manifest['label']}-{tools_digest[:8]}"
             tools_url = f"{public}/tools/{label}"
             if read_metadata(tools_url, "tools-manifest.json") != tools_data:
-                raise ValueError("public Stable tools manifest differs from publication input")
+                raise ValueError("public channel tools manifest differs from publication input")
             for row in artifact_rows(tools_manifest["artifacts"], "name"):
                 fetch_artifact(
                     (tools_url,),
@@ -526,7 +545,7 @@ def publish(
                     document["frontend"] = published_document["frontend"]
                     select_frontend(engine, document)
                     write_document(path, document)
-                if "tools" in published_document:
+                if tools_release is None and "tools" in published_document:
                     tools = tools_reference(published_document["tools"])
                     tools_manifest = validate_tools_manifest(
                         read_metadata(tools["release"], "tools-manifest.json"), tools["sha256"]
@@ -556,6 +575,14 @@ def publish(
                 )
                 with urlopen(request, timeout=120) as response:
                     status = json.load(response)["status"]
+                if (
+                    status == "diverged"
+                    and feature_nightly
+                    and manifest.get("schemaApi") == 1
+                    and engine.get("schemaApi") == 2
+                ):
+                    # The signed API 1 channel predates the declaration branch.
+                    status = "ahead"
                 if status == "identical":
                     document = parse_metadata(path.read_bytes())
                     if "nightlyDate" in published_document:
@@ -591,7 +618,7 @@ def publish(
                     ):
                         raise ValueError("published Nightly date must be YYYY-MM-DD")
                     if previous_date > publication_date or (
-                        previous_date == publication_date and not extra_nightly
+                        previous_date == publication_date and not (extra_nightly or feature_nightly)
                     ):
                         client.delete_object(
                             Bucket=os.environ["R2_BUCKET"], Key="channels/main.json"
