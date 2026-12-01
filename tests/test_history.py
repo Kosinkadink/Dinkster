@@ -23,7 +23,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from dinkster_assets import AssetError, AssetRef, digest_bytes
 from dinkster_caches import MemoryLRUCache
 from dinkster_engine import Engine, EventListener, ExecutionSelection, PlanExecution, RunResult
-from dinkster_graph import Graph, GraphNode, graph_to_wire
+from dinkster_graph import Graph, GraphNode, Link, graph_to_wire
 from dinkster_library import LibraryClient, LibraryError
 from dinkster_protocol import SavedArtifact
 from dinkster_schema import (
@@ -538,7 +538,12 @@ def test_terminal_jobs_are_recorded_with_source_document(tmp_path: Path) -> None
             body = submit_body(graph, ["e"], sourceDocument=SOURCE_DIGEST)
             assert (await client.post("/api/jobs", json=body)).status == 202
 
-            boom = Graph(nodes={"b": GraphNode("test.boom", {"tag": "t"})})
+            boom = Graph(
+                nodes={
+                    "e": GraphNode("test.echo", {"text": "before failure"}),
+                    "b": GraphNode("test.boom", {"tag": Link("e", "out")}),
+                }
+            )
             body = submit_body(boom, ["b"], jobId="j2")
             assert (await client.post("/api/jobs", json=body)).status == 202
 
@@ -566,6 +571,8 @@ def test_terminal_jobs_are_recorded_with_source_document(tmp_path: Path) -> None
 
             failed = by_job["j2"]
             assert failed["state"] == "failed"
+            assert failed["executed"] == 1
+            assert failed["cached"] == 0
             assert "sourceDocument" not in failed
             error = failed["error"]
             assert isinstance(error, dict)

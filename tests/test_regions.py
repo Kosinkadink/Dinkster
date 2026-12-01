@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Literal, cast
 
 import pytest
@@ -40,10 +41,14 @@ from dinkster_schema import (
     ComboWidget,
     Group,
     Input,
+    MappingSource,
     Named,
     Node,
     NodeSchema,
+    NumberWidget,
     Output,
+    ReplacementCase,
+    ReplacementRule,
     SelectorSpec,
     TypeExpr,
     build_node_types,
@@ -1617,8 +1622,17 @@ def test_zip_binding_requires_equal_lengths() -> None:
             element_ports=("xs", "ys"),
             outputs={"sums": RegionOutput(Link("add", "out"))},
         )
+        assert has_errors(validate(Graph(nodes={"m": region}), build_schemas(NODES), ["m"]))
+        region = replace(region, inputs={"xs": Link("xs", "value"), "ys": Link("ys", "value")})
+        graph = Graph(
+            nodes={
+                "xs": GraphNode("test.list_identity", {"value": [1, 2, 3]}),
+                "ys": GraphNode("test.list_identity", {"value": [10, 20]}),
+                "m": region,
+            }
+        )
         with pytest.raises(ExecutionError, match="equal-length"):
-            await engine.run(Graph(nodes={"m": region}), ["m"])
+            await engine.run(graph, ["m"])
 
     run_scenario(scenario())
 
@@ -2122,12 +2136,13 @@ def test_compact_gather_does_not_turn_failed_iterations_into_absence() -> None:
             event.kind == "region_iteration_started" and event.detail["iteration"] == 1
             for event in events
         )
-        failed_iteration_finished = any(
-            event.kind == "region_iteration_finished" and event.detail["iteration"] == 1
+        failed_iteration_finished = [
+            event.detail
             for event in events
-        )
+            if event.kind == "region_iteration_finished" and event.detail["iteration"] == 1
+        ]
         assert failed_iteration_started
-        assert not failed_iteration_finished
+        assert failed_iteration_finished == [{"iteration": 1, "status": "failed"}]
 
     run_scenario(scenario())
 
@@ -2349,5 +2364,234 @@ def test_occurrence_ids_compose_and_terminate_exactly_once() -> None:
         assert set(started) <= set(terminated), set(started) - set(terminated)
         for node_id in result.executed:
             assert terminated.get(node_id) == 1, f"{node_id} never terminated"
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("wired", [False, True])
+@pytest.mark.parametrize("times", [0, 3])
+def test_repeat_count_feeds_back_state(times: int, wired: bool) -> None:
+    async def scenario() -> None:
+        repeat = RegionNode(
+            kind="repeat",
+            body=Graph(nodes={"add": GraphNode("test.add_one", {"value": port("value")})}),
+            ports={"times": INT, "value": INT},
+            inputs={"times": Link("source", "out") if wired else times, "value": 10},
+            count_port="times",
+            state_ports=("value",),
+            outputs={
+                "value": RegionOutput(Link("add", "out"), "state"),
+                "scan": RegionOutput(Link("add", "out")),
+                "last": RegionOutput(Link("add", "out"), "last"),
+            },
+        )
+        graph = Graph(
+            nodes={"source": GraphNode("test.add_one", {"value": times - 1}), "r": repeat}
+        )
+        result = await make_engine().run(graph_from_wire(graph_to_wire(graph)), ["r"])
+        assert result.outputs["r"]["value"].resolve() == (13 if times else 10)
+        assert result.outputs["r"]["scan"].resolve() == ([11, 12, 13] if times else [])
+        if times:
+            assert result.outputs["r"]["last"].resolve() == 13
+        else:
+            assert is_absent(result.outputs["r"]["last"])
+        assert ("source" in result.executed) == wired
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("items,expected", [([2, 3, 8], [3, 4]), ([0, 2], [1, 3]), ([], [])])
+@pytest.mark.parametrize("skipped", [False, True])
+def test_repeat_until_stops_after_each_item(
+    items: list[int], expected: list[int], skipped: bool
+) -> None:
+    async def scenario() -> None:
+        repeat = replace(
+            map_region(),
+            kind="repeat",
+            inputs={"item": items},
+            body=Graph(
+                nodes={
+                    "add": GraphNode("test.add_one", {"value": port("item")}),
+                    "even": GraphNode("test.is_even", {"value": Link("add", "out")}),
+                    "gate": GraphNode(
+                        "dinkster.route.gate", {"condition": False, "value": Link("even", "result")}
+                    ),
+                }
+            ),
+            until_source=Link("gate", "value") if skipped else Link("even", "result"),
+        )
+        events: list[EngineEvent] = []
+        result = await make_engine(events, extra_nodes=(RouteGate,)).run(
+            Graph(nodes={"r": repeat}), ["r"]
+        )
+        actual = [item + 1 for item in items] if skipped else expected
+        assert result.outputs["r"]["results"].resolve() == actual
+        assert [e.detail for e in events if e.kind == "region_finished"] == [
+            {"iterations": len(actual), "stoppedAtLimit": False}
+        ]
+
+    run_scenario(scenario())
+
+
+def test_repeat_until_limit_returns_results_to_downstream() -> None:
+    async def scenario() -> None:
+        events: list[EngineEvent] = []
+        repeat = RegionNode(
+            kind="repeat",
+            body=Graph(nodes={"even": GraphNode("test.is_even", {"value": port("value")})}),
+            ports={"value": INT, "times": INT},
+            inputs={"value": 3, "times": 2},
+            count_port="times",
+            until_source=Link("even", "result"),
+            outputs={
+                "rounds": RegionOutput(port("index")),
+                "last": RegionOutput(port("index"), "last"),
+            },
+        )
+        graph = Graph(
+            nodes={"r": repeat, "after": GraphNode("test.add_one", {"value": Link("r", "last")})}
+        )
+        result = await make_engine(events).run(graph, ["after", "r"])
+        assert result.outputs["r"]["rounds"].resolve() == [0, 1]
+        assert result.outputs["after"]["out"].resolve() == 2
+        finished = [event.detail for event in events if event.kind == "region_finished"]
+        assert finished == [{"iterations": 2, "stoppedAtLimit": True}]
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("wired", [False, True])
+@pytest.mark.parametrize("count,until", [(-1, False), (-1, True), (0, True)])
+def test_repeat_bad_count_refuses_before_round_zero(wired: bool, count: int, until: bool) -> None:
+    async def scenario() -> None:
+        region = RegionNode(
+            kind="repeat",
+            body=Graph(nodes={"even": GraphNode("test.is_even", {"value": port("index")})}),
+            ports={"times": INT},
+            inputs={"times": Link("count", "out") if wired else count},
+            count_port="times",
+            until_source=Link("even", "result") if until else None,
+            outputs={"values": RegionOutput(port("index"))},
+        )
+        graph = Graph(nodes={"r": region, "count": GraphNode("test.add_one", {"value": count - 1})})
+        events: list[EngineEvent] = []
+        if wired:
+            with pytest.raises(ExecutionError) as error:
+                await make_engine(events).run(graph, ["r"])
+            assert error.value.error.node_id == "r"
+            assert error.value.error.hints[0].code == "bad-count"
+            assert not any(e.kind == "region_iteration_started" for e in events)
+        else:
+            assert "bad-count" in codes(graph, ["r"])
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("sequential", [False, True])
+def test_repeat_seeds_follow_whole_round_path(nested: bool, sequential: bool) -> None:
+    class SeedValue(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                node_type="test.seed_value",
+                replacements=(
+                    ReplacementRule(
+                        from_type="test.old_seed",
+                        cases=(
+                            ReplacementCase.build(
+                                "test.seed_value",
+                                inputs={"value": MappingSource.copy("outside")},
+                                outputs={"value": "value"},
+                            ),
+                        ),
+                    ),
+                ),
+                body=(
+                    Input("value", INT, widget=NumberWidget(min=0, max=65535), seed=True),
+                    Input(
+                        "stepped",
+                        INT,
+                        default=9,
+                        widget=NumberWidget(min=3, max=55, step=4, offset=1),
+                        seed=True,
+                    ),
+                    Input("seed", INT, default=7, after_run="increment"),
+                    Output("value", INT),
+                    Output("stepped", INT),
+                    Output("ordinary", INT),
+                ),
+            )
+
+        @classmethod
+        def execute(cls, *, value: int, stepped: int, seed: int) -> Mapping[str, object]:
+            return cls.outputs(value=value, stepped=stepped, ordinary=seed)
+
+    async def scenario() -> None:
+        body = Graph(
+            nodes={
+                "source": GraphNode("test.seed_value", {"value": 7, "stepped": 9, "seed": 7}),
+                "receiver": GraphNode("test.seed_value", {"value": Link("source", "value")}),
+                "fixed": GraphNode("test.old_seed", {"outside": 7}, fixed_seed_inputs=("outside",)),
+            }
+        )
+        inner = RegionNode(
+            kind="repeat",
+            body=body,
+            ports={"times": INT, **({"state": INT} if sequential else {})},
+            inputs={"times": 3 if nested else 4, **({"state": 0} if sequential else {})},
+            count_port="times",
+            state_ports=("state",) if sequential else (),
+            outputs={
+                "seeds": RegionOutput(Link("source", "value")),
+                "stepped": RegionOutput(Link("source", "stepped")),
+                "received": RegionOutput(Link("receiver", "value")),
+                "fixed": RegionOutput(Link("fixed", "value")),
+                "ordinary": RegionOutput(Link("source", "ordinary")),
+                **({"state": RegionOutput(port("state"), "state")} if sequential else {}),
+            },
+        )
+        region = inner
+        if nested:
+            region = RegionNode(
+                kind="repeat",
+                body=Graph(nodes={"inner": inner}),
+                ports={"times": INT},
+                inputs={"times": 2},
+                count_port="times",
+                outputs={
+                    name: RegionOutput(Link("inner", name), "flatten")
+                    for name in ("seeds", "stepped", "received", "fixed", "ordinary")
+                },
+            )
+        graph = graph_from_wire(graph_to_wire(Graph(nodes={"r": region})))
+        expected = [7, 7569, 17525, 19150, 64960, 15374] if nested else [7, 37824, 26238, 20600]
+        events: list[EngineEvent] = []
+        engine = make_engine(events, extra_nodes=(SeedValue,))
+        for _ in range(2):
+            events.clear()
+            result = await engine.run(graph, ["r"])
+            outputs = result.outputs["r"]
+            assert outputs["seeds"].resolve() == expected
+            assert outputs["stepped"].resolve() == (
+                [9, 41, 41, 53, 9, 53] if nested else [9, 17, 9, 5]
+            )
+            assert outputs["received"].resolve() == expected
+            assert outputs["fixed"].resolve() == [7] * len(expected)
+            assert outputs["ordinary"].resolve() == [7] * len(expected)
+            records = [
+                cast("Mapping[str, object]", event.detail["data"])
+                for event in events
+                if event.kind == "node_event" and event.detail.get("name") == "round_seed"
+            ]
+            paths = (
+                [(i, j) for i in range(2) for j in range(3)] if nested else [(i,) for i in range(4)]
+            )
+            assert sorted(
+                (tuple(cast("list[int]", record["roundNumbers"])), record["value"])
+                for record in records
+                if record["inputId"] == "value"
+            ) == list(zip(paths, expected, strict=True))
 
     run_scenario(scenario())
