@@ -372,7 +372,7 @@ def _apply_case(
     for key, node in tuple(nodes.items()):
         if key not in target_ids:
             nodes[key] = replace(node, inputs=mapped_inputs(node.inputs))
-    return Graph(nodes), outputs
+    return Graph(nodes, graph.seed_fields), outputs
 
 
 def migrate_node_replacements(graph: Graph, schemas: Mapping[str, NodeSchema]) -> Graph:
@@ -432,7 +432,8 @@ def _migrate(
                             if original.until_source is None
                             else moved(original.until_source),
                         ),
-                    }
+                    },
+                    current.seed_fields,
                 )
             continue
         node = original

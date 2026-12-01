@@ -82,7 +82,7 @@ def lower_selectors(
         )
         if selector_id is None:
             _prune(nodes, candidates, target_set)
-            return LoweringResult(Graph(nodes), target_tuple)
+            return LoweringResult(Graph(nodes, graph.seed_fields), target_tuple)
         node = nodes[selector_id]
         assert isinstance(node, GraphNode)
         schema = schemas[node.node_type]

@@ -37,6 +37,7 @@ from dinkster_graph import (
     PORTS_NODE_ID,
     REGION_INDEX_PORT_ID,
     REGION_INDEX_PORT_TYPE,
+    SEEDS_NODE_ID,
     AbsentInput,
     Diagnostic,
     Graph,
@@ -2568,6 +2569,37 @@ class Engine:
         table, admission lanes, and pin list govern both."""
         if run_cache_enabled is None:
             run_cache_enabled = cache_enabled
+        if graph.seed_fields:
+            fields: dict[str, Value] = {}
+            for key, source in graph.seed_fields.items():
+                schema = self._schemas_for(run_id)[source.node_type]
+                spec = source.input(schema)
+                assert spec is not None and spec.seed
+                widget = spec.widget
+                assert isinstance(widget, NumberWidget)
+                value = round_seed(
+                    source.value,
+                    round_numbers,
+                    cast(int, widget.min),
+                    cast(int, widget.max),
+                    cast(int, widget.step) if widget.step is not None else 1,
+                    cast("int | None", widget.offset),
+                )
+                fields[key] = self._registry.wrap(CORE_INT, value)
+                if round_numbers:
+                    self._emit_node_event(
+                        run_id,
+                        prefix + source.node_id,
+                        InvocationEvent(
+                            "round_seed",
+                            {
+                                "inputId": source.input_id,
+                                "value": {"$int": str(value)} if abs(value) > 2**53 - 1 else value,
+                                "roundNumbers": list(round_numbers),
+                            },
+                        ),
+                    )
+            produced[SEEDS_NODE_ID] = fields
         initial_targets = (
             list(targets)
             if targets is not None
@@ -2689,7 +2721,10 @@ class Engine:
                 ).nodes[target]
                 assert isinstance(replacement, GraphNode)
                 overlay = snapshot_graph(
-                    Graph({**graph.nodes, target: replace(original, inputs=replacement.inputs)})
+                    Graph(
+                        {**graph.nodes, target: replace(original, inputs=replacement.inputs)},
+                        graph.seed_fields,
+                    )
                 )
                 admitted, diagnostics = elaborate_graph(overlay, self._schemas_for(run_id))
                 diagnostics += validate(
@@ -3166,7 +3201,7 @@ class Engine:
         if region.until_source is not None:
             sources.append(region.until_source)
         body_targets = sorted(
-            {src.node_id for src in sources if src.node_id != PORTS_NODE_ID}
+            {src.node_id for src in sources if src.node_id not in (PORTS_NODE_ID, SEEDS_NODE_ID)}
             | set(output_node_targets(region.body, self._schemas_for(run_id)))
         )
         body_order, body_deps = self._strong_plan(region.body, body_targets, body_effective)
