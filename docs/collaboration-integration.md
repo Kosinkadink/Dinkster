@@ -52,7 +52,13 @@ The Problems panel displays the denial and agent `settle()` rejects with it.
 Keep the unacknowledged local document available for recovery. This is client
 normalization, not a server error-body or operation-protocol change.
 
-Presence activity is ephemeral display state, never authorization or an op.
+Presence activity and the server's session name roster are ephemeral display
+state, never authorization or an op. The roster is a presence payload
+`{v: 1, people: {actorId: identity}}`, including the receiving actor. Unnamed
+human identities carry `guestNumber` and the engine-wide `guestCount`. A number
+is shared across the actor's live memberships and retained for reconnects;
+numbers reset only when no unnamed human remains. Roster identities are visible
+only within the same shared session, even though the count is engine-wide.
 For `activity: {v: 1, type: "agent_tool_call", tool, status, pendingAsks}`,
 status is `running`, `success` or `error`; asks contain `id` and `prompt`.
 The frontend limits tool text and ask ids to 128 characters, asks to 8 and

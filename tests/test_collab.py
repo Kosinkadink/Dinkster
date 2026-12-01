@@ -9,6 +9,7 @@ of the design: the surface must be extractable to its own process.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
 from copy import deepcopy
@@ -1329,6 +1330,116 @@ def test_ws_presence_binds_actors_and_drops_spoofed_frames() -> None:
             await alice_ws.close()
             await bob_ws.close()
         finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
+def test_guest_names_stay_consistent_across_memberships_and_departures() -> None:
+    async def scenario() -> None:
+        class NamedPrincipal(StubPrincipal):
+            display_name = "Avery"
+
+        class AgentPrincipal(StubPrincipal):
+            kind = "agent"
+            display_name = "Helper"
+
+        app = web.Application()
+        principals = {"named": NamedPrincipal("named"), "agent": AgentPrincipal("agent")}
+        add_session_routes(
+            app,
+            SessionService(),
+            principal_for=lambda request: principals.get(
+                request.headers["X-Principal"], StubPrincipal(request.headers["X-Principal"])
+            ),
+            resolve_scope=lambda _principal, _capability, explicit: str(explicit or "team"),
+        )
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        sockets = []
+
+        async def connect(person: str, session_id: str):
+            ws = await client.ws_connect(
+                f"/api/sessions/{session_id}/events", headers={"X-Principal": person}
+            )
+            sockets.append(ws)
+            await ws.receive_json()
+            await ws.send_json(
+                {
+                    "type": "presence",
+                    "actorId": person,
+                    "payload": {
+                        "v": 1,
+                        "graph": "root",
+                        "selection": [],
+                        "identity": {"displayName": "forged", "guestNumber": 99},
+                    },
+                }
+            )
+            return ws
+
+        async def people(ws, numbers: dict[str, int], count: int, named: bool = False):
+            async with asyncio.timeout(5):
+                while True:
+                    frame = await ws.receive_json()
+                    roster = frame.get("payload", {}).get("people")
+                    if not isinstance(roster, dict):
+                        continue
+                    actual = {
+                        key: identity["guestNumber"]
+                        for key, identity in roster.items()
+                        if "guestNumber" in identity
+                    }
+                    if actual != numbers:
+                        continue
+                    if any(roster[key].get("guestCount") != count for key in numbers):
+                        continue
+                    if named and not {"named", "agent"}.issubset(roster):
+                        continue
+                    assert all("displayName" not in roster[key] for key in numbers)
+                    if named:
+                        assert roster["named"]["displayName"] == "Avery"
+                        assert roster["agent"]["displayName"] == "Helper"
+                        assert "guestNumber" not in roster["agent"]
+                    return roster
+
+        try:
+            sessions = []
+            for document in ("first", "second"):
+                created = await client.post(
+                    "/api/sessions",
+                    json={"scope": "team", "documentId": document, "snapshot": None},
+                    headers={"X-Principal": "g1"},
+                )
+                sessions.append((await created.json())["sessionId"])
+            first = await connect("g1", sessions[0])
+            await people(first, {"g1": 1}, 1)
+            second = await connect("g2", sessions[0])
+            await people(first, {"g1": 1, "g2": 2}, 2)
+            third = await connect("g3", sessions[0])
+            await people(first, {"g1": 1, "g2": 2, "g3": 3}, 3)
+            other_view = await connect("g1", sessions[1])
+            await people(other_view, {"g1": 1}, 3)
+            named = await connect("named", sessions[0])
+            await connect("agent", sessions[0])
+            await people(named, {"g1": 1, "g2": 2, "g3": 3}, 3, named=True)
+            await second.close()
+            await people(first, {"g1": 1, "g3": 3}, 2, named=True)
+            fourth = await connect("g4", sessions[0])
+            await people(fourth, {"g1": 1, "g3": 3, "g4": 4}, 3, named=True)
+            await first.close()
+            await people(other_view, {"g1": 1}, 3)
+            await other_view.close()
+            await people(fourth, {"g3": 3, "g4": 4}, 2, named=True)
+            await third.close()
+            await people(fourth, {"g4": 4}, 1, named=True)
+            await fourth.close()
+            await people(named, {}, 0, named=True)
+            restarted = await connect("g5", sessions[0])
+            await people(restarted, {"g5": 1}, 1, named=True)
+        finally:
+            for ws in sockets:
+                await ws.close()
             await client.close()
 
     run_scenario(scenario())
