@@ -1045,10 +1045,40 @@ def test_run_selected_output_membership_does_not_supply_workflow_counts() -> Non
                         ),
                         Choice(
                             "mode",
-                            options=(Option("on", rows=(Output("out", items, list_count=3),)),),
+                            options=(
+                                Option(
+                                    "on",
+                                    rows=(
+                                        Input("width", INT, default=3),
+                                        Input("payload", items, default=[2, 5, 9]),
+                                        Group(
+                                            "slots",
+                                            keys=Numbered("slot"),
+                                            member=(Input("value", INT),),
+                                        ),
+                                        Choice(
+                                            "inner",
+                                            options=(Option("yes"),),
+                                            leader=Formula("'yes'"),
+                                        ),
+                                        Output("out", items, list_count=3),
+                                    ),
+                                ),
+                            ),
                             leader=Formula("'on' if size else 'off'"),
                         ),
                         Output("selected", items, list_count=Formula("3 if mode == 'on' else 2")),
+                        Output("selected_field", items, list_count=Formula("mode.width")),
+                        Output("selected_group", items, list_count=Formula("len(mode.slots)")),
+                        Output("selected_keys", items, list_count=Formula("len(keys(mode.slots))")),
+                        Output(
+                            "selected_fact", items, list_count=Formula("list_count(mode.payload)")
+                        ),
+                        Output(
+                            "selected_inner",
+                            items,
+                            list_count=Formula("3 if mode.inner == 'yes' else 2"),
+                        ),
                         Output("empty", items, list_count=Formula("0 if mode == 'on' else 3")),
                     ),
                 ),
@@ -1068,11 +1098,26 @@ def test_run_selected_output_membership_does_not_supply_workflow_counts() -> Non
             async def lookup(*_args: object) -> object:
                 return 1
 
-            for port in ("parts.part1.out", "values.part1", "mode.out", "selected", "empty"):
+            for port in (
+                "parts.part1.out",
+                "values.part1",
+                "mode.out",
+                "selected",
+                "selected_field",
+                "selected_group",
+                "selected_keys",
+                "selected_fact",
+                "selected_inner",
+                "empty",
+            ):
                 count = 0 if port == "empty" and expected != 91 else expected
                 graph = Graph(
                     {
-                        "source": GraphNode("source", {"size": 1} if authored else {}),
+                        "source": GraphNode(
+                            "source",
+                            {"size": 1} if authored else {},
+                            output_members={"mode.slots": ("slot1", "slot2", "slot3")},
+                        ),
                         "read": GraphNode("reader", {"items": Link("source", port), "index": 9}),
                     }
                 )

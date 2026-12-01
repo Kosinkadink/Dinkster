@@ -213,29 +213,29 @@ class _Frame:
 _MISSING = object()
 
 
-class _LazyValues[K](Mapping[K, object]):
+class _LazyValues[K, V](Mapping[K, V]):
     """Formula values worked out only when the formula reads them, so an
     automatic value is worked out only for the formulas that read it."""
 
     def __init__(
         self,
-        thunks: Mapping[K, Callable[[], object]],
-        on_read: Callable[[object], None] | None = None,
+        thunks: Mapping[K, Callable[[], V]],
+        on_read: Callable[[K, object], None] | None = None,
     ) -> None:
         self._thunks = thunks
-        self._found: dict[K, object] = {}
+        self._found: dict[K, V] = {}
         self._on_read = on_read
 
-    def __getitem__(self, name: K) -> object:
+    def __getitem__(self, name: K) -> V:
         if name not in self._thunks:
             if self._on_read is not None:
-                self._on_read(UNKNOWN)
+                self._on_read(name, UNKNOWN)
             raise KeyError(name)
         if name not in self._found:
             self._found[name] = self._thunks[name]()
         value = self._found[name]
         if self._on_read is not None:
-            self._on_read(value)
+            self._on_read(name, value)
         return value
 
     def __iter__(self) -> Iterator[K]:
@@ -450,6 +450,8 @@ class _Flattener:
         frames: Sequence[_Frame] = (),
     ) -> tuple[object, bool]:
         """A stored value as a formula reads it, and whether a wire feeds it."""
+        if self.known_only and not self.known_ancestors(flat_id, defaults, frames):
+            return UNKNOWN, False
         if self.known_only and (leader := self.choice_leader(flat_id, frames)) is not None:
             if flat_id in self.reading_choices:
                 return UNKNOWN, False
@@ -474,6 +476,17 @@ class _Flattener:
         if self.linked(raw):
             return UNKNOWN, True
         return self.literal(raw), False
+
+    def known_ancestors(
+        self, flat_id: str, defaults: Mapping[str, object], frames: Sequence[_Frame]
+    ) -> bool:
+        parts = flat_id.split(".")
+        for end in range(1, len(parts)):
+            ancestor = ".".join(parts[:end])
+            if self.choice_leader(ancestor, frames) is not None:
+                if self.value(ancestor, defaults, frames)[0] is UNKNOWN:
+                    return False
+        return True
 
     def unchosen(self, rows: tuple[BodyRow | Use, ...], prefix: str) -> set[str]:
         """The names, as a formula in this scope writes them, of rows under an
@@ -641,8 +654,11 @@ class _Flattener:
             else:
                 reads.add(flat_id)
         for flat_id in tuple(reads):
-            if flat_id not in seen_choices and (leader := self.choice_leader(flat_id, frames)):
-                reads.update(self.dependencies(*leader, seen_choices | {flat_id}))
+            parts = flat_id.split(".")
+            for end in range(1, len(parts) + 1):
+                path = ".".join(parts[:end])
+                if path not in seen_choices and (leader := self.choice_leader(path, frames)):
+                    reads.update(self.dependencies(*leader, seen_choices | {path}))
         return reads
 
     def port_dependencies(self, body: Sequence[BodyRow], port: str) -> set[str]:
@@ -819,21 +835,42 @@ class _Flattener:
                 )
         unresolved = False
 
-        def read(value: object) -> None:
+        def read(_name: object, value: object) -> None:
             nonlocal unresolved
             if value is UNKNOWN:
                 unresolved = True
             elif isinstance(value, tuple):
                 for item in cast("tuple[object, ...]", value):
-                    read(item)
+                    read(_name, item)
+
+        def read_scoped(name: str, value: object) -> None:
+            if not self.known_ancestors(where[name], defaults, frames):
+                read(name, UNKNOWN)
+            else:
+                read(name, value)
 
         result = parse_formula(formula.text, scope).evaluate(
             FormulaValues(
                 values=_LazyValues(values, read if self.known_only else None),
                 linked=wired,
-                group_sizes=sizes,
-                group_keys=keys,
-                facts=_LazyValues(fact_reads, read if self.known_only else None),
+                group_sizes=(
+                    _LazyValues(
+                        {name: lambda size=size: size for name, size in sizes.items()}, read_scoped
+                    )
+                    if self.known_only
+                    else sizes
+                ),
+                group_keys=(
+                    _LazyValues(
+                        {name: lambda key=key: key for name, key in keys.items()}, read_scoped
+                    )
+                    if self.known_only
+                    else keys
+                ),
+                facts=_LazyValues(
+                    fact_reads,
+                    (lambda fact, value: read_scoped(fact[1], value)) if self.known_only else None,
+                ),
                 member_index=None if member is None else member.index,
                 member_key=None if member is None else member.key,
             )
