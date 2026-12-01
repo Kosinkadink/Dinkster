@@ -23,7 +23,14 @@ from scripts.build_release import LINUX_PLATFORMS, engine_base_interfaces, read_
 
 REPOSITORY = "Kosinkadink/Dinkster-Environments"
 TORCH_PACKAGES = {"torch", "torchvision"}
-BASE_PACKAGE_INDEXES = {"win-amd": "https://stable.repo.amd.com/rocm/whl-next"}
+BASE_PACKAGE_INDEXES = {
+    "win-amd": "https://stable.repo.amd.com/rocm/whl-next",
+    "linux-amd": "https://stable.repo.amd.com/rocm/whl-next",
+}
+BASE_TORCH_VERSIONS = {
+    "win-amd": {"torch": "2.14.0+rocm10.2.0", "torchvision": "0.29.0+rocm10.2.0"},
+    "linux-amd": {"torch": "2.14.0+rocm10.2.0", "torchvision": "0.29.0+rocm10.2.0"},
+}
 BASE_LABEL = (
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}-py[0-9][A-Za-z0-9.]*"
     r"-torch[0-9][A-Za-z0-9.]*(?:-cu[0-9]+)?-[0-9a-f]{8}"
@@ -146,7 +153,11 @@ def qualify(root: Path, path: Path, tag: str) -> dict:
             wheel["verification"] == "lock" and declared != str(version)
         ):
             raise ValueError(f"base wheel falsely claims artifact verification: {name}")
-        if name in interfaces and {Version(value).public for value in interfaces[name]} != {
+        selected_version = BASE_TORCH_VERSIONS.get(variant, {}).get(name)
+        if selected_version is not None:
+            if version != Version(selected_version):
+                raise ValueError(f"base torch version disagrees with variant pin: {name}")
+        elif name in interfaces and {Version(value).public for value in interfaces[name]} != {
             version.public
         }:
             raise ValueError(f"base interface version disagrees with engine lock: {name}")
