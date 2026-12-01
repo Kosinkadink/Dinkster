@@ -504,7 +504,13 @@ async def _resolve_numeric_corrections(
             linked=is_link,
             literal=literal_value,
             in_use={
-                key: outcome.value if outcome.worked_out else UNKNOWN
+                key: outcome.value
+                if outcome.worked_out
+                and (
+                    key not in node.node.automatic_inputs
+                    or outcome.value == literal_value(node.node.inputs.get(key))
+                )
+                else UNKNOWN
                 for key, outcome in known_outcomes.items()
             },
             list_count_of=lambda port, path=node.path: counts.input(path, port),

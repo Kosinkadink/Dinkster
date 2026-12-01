@@ -1247,10 +1247,12 @@ def test_numeric_run_fact_corrections_do_not_supply_workflow_list_counts() -> No
         return 2
 
     async def scenario() -> None:
-        for maximum, known in (
-            (2, True),
-            (Lookup("pack.limit"), False),
-            (Formula("frames(file)"), False),
+        for maximum, automatic, width, known in (
+            (2, None, Formula("size"), True),
+            (Lookup("pack.limit"), None, Formula("size"), False),
+            (Formula("frames(file)"), None, Formula("size"), False),
+            (Lookup("pack.limit"), Formula("0"), Formula("2 if known(size) else 0"), False),
+            (Lookup("pack.limit"), Formula("2"), Formula("2 if known(size) else 0"), True),
         ):
             schemas = {
                 "source": NodeSchema(
@@ -1259,8 +1261,14 @@ def test_numeric_run_fact_corrections_do_not_supply_workflow_list_counts() -> No
                         Input(
                             "file", TypeExpr.asset_of(TypeExpr.concrete("IMAGE")), required=False
                         ),
-                        Input("size", INT, widget=NumberWidget(max=maximum)),
-                        Input("width", INT, widget=NumberWidget(max=Formula("size"))),
+                        Input(
+                            "size",
+                            INT,
+                            default=0,
+                            automatic=automatic,
+                            widget=NumberWidget(max=maximum),
+                        ),
+                        Input("width", INT, widget=NumberWidget(max=width)),
                         Output("out", items, list_count=Formula("width")),
                     ),
                 ),
