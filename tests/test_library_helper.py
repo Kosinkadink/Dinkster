@@ -1599,6 +1599,70 @@ def test_recorded_asset_membership_is_global_bounded_and_read_only(
             assert list(database.iterdump()) == before
 
 
+@pytest.mark.parametrize("kind", ("workflow", "board"))
+def test_document_names_are_unique_per_project_without_renaming_existing_duplicates(
+    tmp_path: Path, kind: str
+) -> None:
+    media_type = f"application/x-dinkster-{kind}+json"
+    record = {"name": "Untitled", "digest": "blake3:" + "ab" * 32, "mediaType": media_type}
+    with LibraryClient(tmp_path) as first, LibraryClient(tmp_path) as second:
+        first.call("projects.register", id="other")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            writes = [
+                pool.submit(client.call, "records.create", scope="local", record=record)
+                for client in (first, second)
+            ]
+            accepted: list[dict[str, object]] = []
+            refused: list[str] = []
+            for write in writes:
+                try:
+                    accepted.append(cast("dict[str, object]", write.result()["record"]))
+                except LibraryError as error:
+                    refused.append(str(error))
+        assert len(accepted) == 1
+        assert refused == [f"A {kind} with this name already exists."]
+        for arguments in ({"scope": "private"}, {"scope": "local", "project": "other"}):
+            assert first.call("records.create", record=record, **arguments)["record"]
+        original = accepted[0]
+        another = cast(
+            "dict[str, object]",
+            first.call("records.create", scope="local", record=record | {"name": "Another"})[
+                "record"
+            ],
+        )
+        with pytest.raises(LibraryError, match=f"A {kind} with this name already exists."):
+            first.call(
+                "records.patch",
+                scope="local",
+                id=another["id"],
+                revision=1,
+                patch={"name": "Untitled"},
+            )
+        assert first.call("records.get", scope="local", id=another["id"])["record"] == another
+        with closing(sqlite3.connect(tmp_path / "records.sqlite")) as database:
+            database.execute(
+                "UPDATE saved_records SET document=json_set(document,'$.name','Untitled') "
+                "WHERE id=?",
+                (another["id"],),
+            )
+            database.commit()
+        for saved in (original, another):
+            updated = cast(
+                "dict[str, object]",
+                first.call(
+                    "records.patch",
+                    scope="local",
+                    id=saved["id"],
+                    revision=1,
+                    patch={"digest": "blake3:" + "cd" * 32},
+                )["record"],
+            )
+            assert updated["name"] == "Untitled"
+            assert updated["revision"] == 2
+            first.call("records.delete", scope="local", id=saved["id"], revision=2)
+        assert first.call("records.create", scope="local", record=record)["record"]
+
+
 def test_saved_records_keep_projects_revisions_unknown_fields_and_reference_barriers(
     tmp_path: Path,
 ) -> None:
