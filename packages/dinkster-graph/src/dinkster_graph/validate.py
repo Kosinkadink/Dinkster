@@ -1474,7 +1474,7 @@ def _validate_graph_node(
                 )
             )
 
-    # A failed rule with a fix is the editor's to fix; the run goes on.
+    # Without an explicit severity, a fix leaves the run eligible as before.
     for rule in failed_rules(
         base_schema,
         node.inputs,
@@ -1485,7 +1485,7 @@ def _validate_graph_node(
     ):
         diags.append(
             Diagnostic(
-                "warning" if rule.fix else "error",
+                rule.severity or ("warning" if rule.fix else "error"),
                 "rule-failed",
                 f"{node.node_type}: {rule.message}",
                 where,

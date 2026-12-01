@@ -4295,11 +4295,10 @@ def test_serve_mounted_save_end_to_end(
         stop_logged_serve(process, log, pending_error)
 
 
-def test_serve_checks_node_rules_when_a_job_is_queued(tmp_path: Path) -> None:
-    """A job submitted through the API meets the node's rules before any
-    node runs: a failed rule with no fix fails the run naming the node, a
-    failed rule with a fix leaves one warning on the node and the run goes
-    on, and a rule that reads a wired value has no answer yet and passes."""
+@pytest.mark.parametrize("severity", [None, "warning", "error"])
+def test_serve_checks_node_rules_when_a_job_is_queued(tmp_path: Path, severity: str | None) -> None:
+    """Explicit severity controls run eligibility and numeric corrections;
+    omission preserves fix-derived behavior and unknown checks pass."""
     from dinkster_graph import Graph, GraphNode, Link, graph_to_wire
 
     pack = tmp_path / "rules"
@@ -4336,9 +4335,12 @@ def test_serve_checks_node_rules_when_a_job_is_queued(tmp_path: Path) -> None:
         "                        widget=NumberWidget(min=8, max=50, step=4)),\n"
         "                  Input('frames', INT, default=16)),\n"
         "            validate=(\n"
-        "                Rule(Formula('steps <= 50'), 'steps must be 50 or fewer'),\n"
+        "                Rule(Formula('steps <= 50'), 'steps must be 50 or fewer',"
+        f"                     severity={severity!r}),\n"
         "                Rule(Formula('frames <= 32'), 'frames above 32 run slowly',\n"
-        "                     fix=(Set('frames', 32),), fix_label='Use 32 frames'),\n"
+        f"                     fix=() if {severity!r} == 'warning' else (Set('frames', 32),),"
+        "                     fix_label='Use 32 frames',"
+        f"                     severity={severity!r}),\n"
         "            ))\n"
         "    @classmethod\n"
         "    def execute(cls, *, steps, frames):\n"
@@ -4409,26 +4411,56 @@ def test_serve_checks_node_rules_when_a_job_is_queued(tmp_path: Path) -> None:
             refused = await run(
                 "too-many-steps", {"s": GraphNode("rules.sampler", {"steps": 12000})}
             )
-            assert refused["state"] == "failed", refused
-            assert refused["error"] == {
-                "kind": "validation",
-                "diagnostics": [
+            if severity == "warning":
+                assert refused["state"] == "completed", refused
+                assert refused["correctedValues"] == [
                     {
-                        "severity": "error",
-                        "code": "rule-failed",
                         "nodeId": "s",
-                        "inputId": None,
-                        "message": "rules.sampler: steps must be 50 or fewer",
+                        "inputId": "steps",
+                        "value": 48,
+                        "source": "number-outside-limits",
                     }
-                ],
-            }
-            assert not ran.exists()
+                ]
+                assert ran.read_text().splitlines() == ["sampler 48 16"]
+            else:
+                assert refused["state"] == "failed", refused
+                assert refused["error"] == {
+                    "kind": "validation",
+                    "diagnostics": [
+                        {
+                            "severity": "error",
+                            "code": "rule-failed",
+                            "nodeId": "s",
+                            "inputId": None,
+                            "message": "rules.sampler: steps must be 50 or fewer",
+                        }
+                    ],
+                }
+                assert not ran.exists()
 
-            slow = await run("slow-frames", {"s": GraphNode("rules.sampler", {"frames": 48})})
-            assert slow["state"] == "completed", slow
-            assert await warnings(slow) == [("s", "rules.sampler: frames above 32 run slowly")]
-            # The engine does not run the fix: the node receives the value as stored.
-            assert ran.read_text().splitlines() == ["sampler 20 48"]
+            slow = await run(
+                "slow-frames", {"s": GraphNode("rules.sampler", {"steps": 19, "frames": 48})}
+            )
+            if severity == "error":
+                assert slow["state"] == "failed", slow
+                assert "correctedValues" not in slow
+                assert slow["error"]["diagnostics"][0]["message"] == (  # type: ignore[index]
+                    "rules.sampler: frames above 32 run slowly"
+                )
+                assert not ran.exists()
+                fixed = await run(
+                    "corrected-frames", {"s": GraphNode("rules.sampler", {"frames": 32})}
+                )
+                assert fixed["state"] == "completed", fixed
+                assert await warnings(fixed) == []
+                assert ran.read_text().splitlines() == ["sampler 20 32"]
+            else:
+                assert slow["state"] == "completed", slow
+                assert await warnings(slow) == [("s", "rules.sampler: frames above 32 run slowly")]
+                # The engine does not run the fix: the node receives the value as stored.
+                assert ran.read_text().splitlines()[-1] == "sampler 20 48"
+
+            before_wired = len(ran.read_text().splitlines())
 
             wired = await run(
                 "wired-steps",
@@ -4439,7 +4471,7 @@ def test_serve_checks_node_rules_when_a_job_is_queued(tmp_path: Path) -> None:
             )
             assert wired["state"] == "completed", wired
             assert await warnings(wired) == []
-            assert ran.read_text().splitlines()[1:] == ["source", "sampler 12000 16"]
+            assert ran.read_text().splitlines()[before_wired:] == ["source", "sampler 12000 16"]
 
             off_step = await run(
                 "wired-off-step",
@@ -4450,7 +4482,10 @@ def test_serve_checks_node_rules_when_a_job_is_queued(tmp_path: Path) -> None:
             )
             assert off_step["state"] == "completed", off_step
             assert await warnings(off_step) == []
-            assert ran.read_text().splitlines()[3:] == ["source", "sampler 12001 16"]
+            assert ran.read_text().splitlines()[before_wired + 2 :] == [
+                "source",
+                "sampler 12001 16",
+            ]
 
     pending_error: BaseException | None = None
     try:

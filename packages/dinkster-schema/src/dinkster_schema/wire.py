@@ -2168,20 +2168,28 @@ def _rule_to_wire(rule: body.Rule, wire_version: int) -> dict[str, object]:
     if rule.fix:
         wire["fix"] = _steps_to_wire(rule.fix, wire_version)
         wire["fixLabel"] = rule.fix_label
+    if rule.severity is not None:
+        wire["severity"] = rule.severity
     return wire
 
 
 def _rule_from_wire(value: object, wire_version: int) -> body.Rule:
     data = _expect_object(value, "rule")
-    _reject_unknown_fields(data, frozenset({"check", "message", "fix", "fixLabel"}), "rule")
+    _reject_unknown_fields(
+        data, frozenset({"check", "message", "fix", "fixLabel", "severity"}), "rule"
+    )
     check = _formula_from_wire(data.get("check"), "rule.check")
     if not isinstance(check, body.Formula):
         raise ValueError("rule.check is a formula")
+    severity = data.get("severity")
+    if "severity" in data and severity not in ("error", "warning"):
+        raise ValueError("rule.severity is error or warning")
     return body.Rule(
         check,
         _expect_str(data.get("message"), "rule.message"),
         _steps_from_wire(data.get("fix", []), "rule.fix", wire_version),
         _expect_str(data.get("fixLabel", ""), "rule.fixLabel"),
+        cast("Literal['error', 'warning'] | None", severity),
     )
 
 

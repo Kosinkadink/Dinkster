@@ -304,7 +304,7 @@ def _correction_order(
             record.input_id: record.value for record in automatic if record.node_id == node.path
         }
         if any(
-            not rule.fix
+            rule.severity == "error" or (rule.severity is None and not rule.fix)
             for rule in failed_rules(
                 node.schema,
                 {**node.node.inputs, **in_use},
