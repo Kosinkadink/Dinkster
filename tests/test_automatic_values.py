@@ -1156,15 +1156,23 @@ def test_run_selected_output_membership_does_not_supply_workflow_counts() -> Non
 @pytest.mark.parametrize("payload", ([], [2, 5, 9]))
 @pytest.mark.parametrize("authored_size", (None, 0, 1))
 @pytest.mark.parametrize("lookup_size", (False, True))
+@pytest.mark.parametrize("pin_kind", ("input", "open", "variant"))
 def test_choice_input_counts_require_workflow_known_membership(
-    payload: list[int], authored_size: int | None, lookup_size: bool
+    payload: list[int], authored_size: int | None, lookup_size: bool, pin_kind: str
 ) -> None:
     from dinkster_engine import GraphValidationError
     from dinkster_graph import graph_from_wire, snapshot_graph, validate
     from dinkster_graph.counts import ListCounts
-    from dinkster_schema import Choice, Option, Rule
+    from dinkster_schema import Choice, Option, Rule, TypeChoice, Variant
 
     items = TypeExpr.list_of(INT)
+    pin = (
+        Input("payload", items, default=payload)
+        if pin_kind == "input"
+        else TypeChoice("payload", type=items)
+        if pin_kind == "open"
+        else TypeChoice("payload", variants=(Variant("list", items),))
+    )
     schema = NodeSchema(
         "source",
         body=(
@@ -1177,7 +1185,7 @@ def test_choice_input_counts_require_workflow_known_membership(
             Choice(
                 "mode",
                 options=(
-                    Option("empty", rows=(Input("payload", items, default=payload),)),
+                    Option("empty", rows=(pin,)),
                     Option("full"),
                 ),
                 leader=Formula("'full' if size else 'empty'"),
@@ -1212,13 +1220,13 @@ def test_choice_input_counts_require_workflow_known_membership(
         return 0
 
     async def scenario() -> None:
-        graph = Graph(
-            {
-                "source": GraphNode(
-                    "source", {} if authored_size is None else {"size": authored_size}
-                )
-            }
-        )
+        stored: dict[str, object] = {} if authored_size is None else {"size": authored_size}
+        choices = {}
+        if pin_kind != "input" and authored_size != 1:
+            stored["mode.payload"] = payload
+            if pin_kind == "variant":
+                choices["mode.payload"] = "list"
+        graph = Graph({"source": GraphNode("source", stored, slot_variants=choices)})
         before = graph_to_wire(graph)
         prepared, _, _ = await resolve_run_values(graph, ["source"], schemas, call_lookup=lookup)
         replays = (

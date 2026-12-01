@@ -917,7 +917,9 @@ class _Flattener:
             self.flat.output_sites.append(OutputSite(spec, tuple(self.frames)))
         elif isinstance(row, State):
             if row.part_of_run:
-                self.flat.inputs.append(row.as_input(path))
+                spec = row.as_input(path)
+                self.flat.inputs.append(spec)
+                self.flat.sites.append(InputSite(spec, tuple(self.frames)))
         elif isinstance(row, Group):
             self.group(row, path, member, required)
         elif isinstance(row, Choice):
@@ -1032,9 +1034,9 @@ class _Flattener:
 
     def described(self, described: Described, path: str) -> None:
         """The description stored under the row's own id, and one row per entry."""
-        self.flat.inputs.append(
-            Input(path, TypeExpr.concrete(CORE_STRING), required=False, hidden=True, pin=False)
-        )
+        spec = Input(path, TypeExpr.concrete(CORE_STRING), required=False, hidden=True, pin=False)
+        self.flat.inputs.append(spec)
+        self.flat.sites.append(InputSite(spec, tuple(self.frames)))
         if self.values is None:
             if any(stored.startswith(path + ".") for stored in self.stored_ids):
                 raise FlattenError(f"described rows '{path}' need the stored description")
@@ -1120,9 +1122,11 @@ class _Flattener:
     ) -> None:
         if choice.variants is None:
             assert choice.type is not None
-            self.flat.inputs.append(
-                Input(path, choice.type, required=False, tooltip=choice.tooltip, label=choice.label)
+            spec = Input(
+                path, choice.type, required=False, tooltip=choice.tooltip, label=choice.label
             )
+            self.flat.inputs.append(spec)
+            self.flat.sites.append(InputSite(spec, tuple(self.frames)))
             if path in self.stored_ids:
                 self.frames.append(_Frame(f"{path}.", choice.rows))
                 self.rows(choice.rows, f"{path}.", member=member, required=required)
@@ -1137,9 +1141,9 @@ class _Flattener:
         if variant is None:
             raise FlattenError(f"type choice '{path}' has unknown variant {key!r}")
         self.flat.choices.append((path, key))
-        self.flat.inputs.append(
-            Input(path, variant.type, required=True, tooltip=choice.tooltip, label=choice.label)
-        )
+        spec = Input(path, variant.type, required=True, tooltip=choice.tooltip, label=choice.label)
+        self.flat.inputs.append(spec)
+        self.flat.sites.append(InputSite(spec, tuple(self.frames)))
         rows = (*choice.rows, *variant.rows)
         self.frames.append(_Frame(f"{path}.", rows))
         self.rows(rows, f"{path}.", member=member, required=required)
