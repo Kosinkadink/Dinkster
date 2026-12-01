@@ -644,16 +644,18 @@ class _Flattener:
             in_member=any(frame.index is not None for frame in frames),
         )
         reads: set[str] = set()
+        paths: set[str] = set()
         for name in formula_reads(Formula(formula) if isinstance(formula, str) else formula, scope):
             if name not in where or name in unknown:
                 continue
             flat_id = where[name]
+            paths.add(flat_id)
             if names[name].endswith("[]"):
                 group, row = flat_id.rsplit(".", 1)
                 reads.update(f"{group}.{key}.{row}" for key in self.discovered(group))
             else:
                 reads.add(flat_id)
-        for flat_id in tuple(reads):
+        for flat_id in reads | paths:
             parts = flat_id.split(".")
             for end in range(1, len(parts) + 1):
                 path = ".".join(parts[:end])
@@ -851,7 +853,7 @@ class _Flattener:
 
         result = parse_formula(formula.text, scope).evaluate(
             FormulaValues(
-                values=_LazyValues(values, read if self.known_only else None),
+                values=_LazyValues(values, read_scoped if self.known_only else None),
                 linked=wired,
                 group_sizes=(
                     _LazyValues(

@@ -1056,6 +1056,11 @@ def test_run_selected_output_membership_does_not_supply_workflow_counts() -> Non
                                             keys=Numbered("slot"),
                                             member=(Input("value", INT),),
                                         ),
+                                        Group(
+                                            "vacant",
+                                            keys=Numbered("slot"),
+                                            member=(Input("value", INT),),
+                                        ),
                                         Choice(
                                             "inner",
                                             options=(Option("yes"),),
@@ -1071,6 +1076,9 @@ def test_run_selected_output_membership_does_not_supply_workflow_counts() -> Non
                         Output("selected_field", items, list_count=Formula("mode.width")),
                         Output("selected_group", items, list_count=Formula("len(mode.slots)")),
                         Output("selected_keys", items, list_count=Formula("len(keys(mode.slots))")),
+                        Output(
+                            "selected_empty", items, list_count=Formula("len(mode.vacant.value)")
+                        ),
                         Output(
                             "selected_fact", items, list_count=Formula("list_count(mode.payload)")
                         ),
@@ -1106,11 +1114,12 @@ def test_run_selected_output_membership_does_not_supply_workflow_counts() -> Non
                 "selected_field",
                 "selected_group",
                 "selected_keys",
+                "selected_empty",
                 "selected_fact",
                 "selected_inner",
                 "empty",
             ):
-                count = 0 if port == "empty" and expected != 91 else expected
+                count = 0 if port in ("empty", "selected_empty") and expected != 91 else expected
                 graph = Graph(
                     {
                         "source": GraphNode(
