@@ -1704,9 +1704,9 @@ class Input:
                 or (widget.offset is not None and type(widget.offset) is not int)
             ):
                 raise ValueError(f"input {self.id}: seed needs INT and bounded integer limits")
-            minimum, maximum = cast(int, widget.min), cast(int, widget.max)
-            step = cast(int, widget.step) if widget.step is not None else 1
-            offset = cast(int, widget.offset) if widget.offset is not None else minimum
+            minimum, maximum = widget.min, widget.max
+            step = widget.step if widget.step is not None else 1
+            offset = widget.offset if widget.offset is not None else minimum
             if minimum + (offset - minimum) % step > maximum:
                 raise ValueError(f"input {self.id}: seed limits contain no step-grid value")
         if type(self.accepts_storage) is not bool:

@@ -1200,10 +1200,11 @@ def schema_signature(schema: NodeSchema) -> str:
         ):
             entry.pop("onAbsent")
         widget = entry.pop("widget", None)
-        if entry.get("seed") and isinstance(widget, dict):
+        if entry.get("seed"):
+            seed_widget = cast("dict[str, object]", widget)
             entry["widget"] = {
                 key: value
-                for key, value in widget.items()
+                for key, value in seed_widget.items()
                 if key in ("kind", "min", "max", "step", "offset")
             }
         dynamic_identity = dynamic_prompts_identity(widget)
