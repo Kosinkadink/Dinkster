@@ -136,9 +136,7 @@ def card_inventory() -> list[GraphicsCard] | None:
                                 or int(identifier, 16) == 0
                             ):
                                 continue
-                            card.update(
-                                id=f"GPU-{identifier}", name="AMD graphics", driver=kernel[1]
-                            )
+                            card.update(id=f"GPU-{identifier}", driver=kernel[1])
                         except OSError:
                             continue
                         try:

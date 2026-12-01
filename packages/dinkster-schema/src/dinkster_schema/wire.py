@@ -830,6 +830,8 @@ def _widget_from_wire(widget_wire: object, wire_version: int) -> Widget:
 def type_expr_to_wire(expr: TypeExpr, wire_version: int = SCHEMA_WIRE_VERSION) -> dict[str, object]:
     wire: dict[str, object] = {"kind": expr.kind}
     if expr.kind == "record":
+        if expr.display_name:
+            wire["displayName"] = expr.display_name
         wire["fields"] = [
             {
                 "id": item.id,
@@ -1556,6 +1558,7 @@ def type_expr_from_wire(wire: dict[str, Any], wire_version: int = SCHEMA_WIRE_VE
         input_id=_expect_str(wire.get("input", ""), "type.input"),
         index=wire.get("index"),
         fields=tuple(fields),
+        display_name=_expect_str(wire.get("displayName", ""), "type.displayName"),
     )
 
 

@@ -2802,6 +2802,18 @@ def test_native_file_import_copies_with_upload_policy_and_operator_authority(
                         **({"Accept": "application/x-ndjson"} if streaming else {}),
                     },
                 )
+                if limited and native != small_source:
+                    if streaming:
+                        assert response.status == 200, await response.text()
+                        events = [json.loads(line) for line in (await response.text()).splitlines()]
+                        assert events[-1]["type"] == "result"
+                        assert events[-1]["status"] == 413
+                    else:
+                        assert response.status == 413, await response.text()
+                    assert not (imports / native.name).exists()
+                    assert library.vault.resolve(digest_bytes(body)) is None
+                    assert native.read_bytes() == body
+                    continue
                 assert response.status == (200 if streaming else 201), await response.text()
                 assert str(tmp_path) not in await response.text()
                 if streaming:
