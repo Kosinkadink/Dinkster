@@ -560,6 +560,62 @@ def test_declared_list_counts_drive_rules_and_automatic_values_without_source_ex
                     ("read", "index", expected - 1),
                 }
 
+        conditional = NodeSchema(
+            "conditional",
+            body=(
+                Input("selector", INT, widget=NumberWidget(max=0)),
+                Input("a", INT),
+                Input("b", INT, widget=NumberWidget(max=Formula("limit"))),
+                Input("limit", INT, widget=NumberWidget(max=2)),
+                Output("out", items, list_count=Formula("a if selector > 0 else b")),
+            ),
+        )
+        for initial in (1, 3):
+            graph = Graph(
+                {
+                    "source": GraphNode(
+                        "conditional", {"selector": 1, "a": initial, "b": 10, "limit": 10}
+                    ),
+                    "read": GraphNode("read", {"items": Link("source", "out"), "index": 9}),
+                }
+            )
+            resolved, _, corrected = await resolve_run_values(
+                graph, ["read"], schemas | {"conditional": conditional}
+            )
+            assert resolved.nodes["source"].inputs["b"] == 2
+            assert resolved.nodes["read"].inputs["index"] == 1
+            assert resolved.nodes["read"].inputs["count"] == 2
+            assert [record.value for record in corrected if record.node_id == "read"] == [1]
+
+        for unrelated in (False, True):
+            schema = NodeSchema(
+                "local",
+                output_node=True,
+                body=(
+                    Input("items", items),
+                    Input("size", INT, widget=NumberWidget(max=Formula("list_count(items)"))),
+                    *(
+                        (
+                            Group(
+                                "parts",
+                                value=Input("part", INT, default=1),
+                                keys=Numbered("part"),
+                                grows=Count(Formula("size")),
+                            ),
+                        )
+                        if unrelated
+                        else ()
+                    ),
+                ),
+            )
+            resolved, _, corrected = await resolve_run_values(
+                Graph({"n": GraphNode("local", {"items": [1, 2], "size": 10})}),
+                ["n"],
+                {"local": schema},
+            )
+            assert resolved.nodes["n"].inputs["size"] == 2
+            assert [record.value for record in corrected] == [2]
+
         chain = {"source": GraphNode("counted", {"size": 3})}
         previous = "source"
         for index in range(150):

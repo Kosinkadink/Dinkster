@@ -30,6 +30,8 @@ class ListCounts:
         self.graph = graph
         self.schemas = schemas
         self.on_input_read = on_input_read
+        # Whole-node flattening must not report unrelated membership dependencies.
+        self.structure_counts = self if on_input_read is None else ListCounts(graph, schemas)
         self.children: dict[str, ListCounts] = {}
         self.flat: dict[str, Flattened | None] = {}
         self.reading: set[tuple[str, str, str]] = set()
@@ -42,7 +44,6 @@ class ListCounts:
         return graph_output_types(self.graph, self.schemas)
 
     def _flat(self, node_id: str, node: GraphNode) -> Flattened | None:
-        read = self.on_input_read
         if node_id not in self.flat:
             schema = self.schemas.get(node.node_type)
             self.flat[node_id] = None
@@ -57,7 +58,6 @@ class ListCounts:
                         derived=schema.derived,
                         linked=is_link,
                         literal=literal_value,
-                        on_value_read=None if read is None else lambda port: read(node_id, port),
                     )
                     # Keep the declared inputs available while group counts read
                     # this same node's incoming wires.
@@ -70,8 +70,7 @@ class ListCounts:
                         derived=schema.derived,
                         linked=is_link,
                         literal=literal_value,
-                        list_count_of=lambda path: self.input(node_id, path),
-                        on_value_read=None if read is None else lambda port: read(node_id, port),
+                        list_count_of=lambda path: self.structure_counts.input(node_id, path),
                     )
                 except FlattenError:
                     self.flat[node_id] = None
@@ -230,7 +229,6 @@ class ListCounts:
     def _formula(
         self, node_id: str, node: GraphNode, flat: Flattened, port: str, formula: Formula
     ) -> int | None:
-        read = self.on_input_read
         schema = self.schemas[node.node_type]
         site = next((site for site in flat.output_sites if site.output.id == port), None)
         if site is None:
@@ -248,8 +246,12 @@ class ListCounts:
                 in_use={site.input.id: UNKNOWN for site in flat.automatic},
                 list_count_of=lambda path: self.input(node_id, path),
                 known_only=True,
-                on_value_read=None if read is None else lambda input_id: read(node_id, input_id),
             )
+            if self.on_input_read is not None:
+                # A correction can select another branch before this count is used.
+                for dependency in evaluator.dependencies(formula, site):
+                    self.on_input_read(node_id, dependency)
+                    self.input(node_id, dependency)
             evaluated = evaluator.formula(formula, site)
             return evaluated if type(evaluated) is int else None
         except (FlattenError, FormulaRefused):
