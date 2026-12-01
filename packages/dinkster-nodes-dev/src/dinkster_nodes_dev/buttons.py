@@ -229,6 +229,7 @@ class ButtonSeed(Node):
                     default=0,
                     widget=NumberWidget(min=-1125899906842624, max=1125899906842624),
                     after_run="randomize",
+                    seed=True,
                 ),
                 Row(
                     rows=(
