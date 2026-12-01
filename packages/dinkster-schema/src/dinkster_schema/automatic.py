@@ -143,6 +143,7 @@ class _WorkingOut:
             lambda _formula, _site: UNKNOWN,
             lambda _name, _site: UNKNOWN,
             lambda _formula, _site: set(),
+            lambda _body, _port: set(),
         )
         self.sites = sites
         self.answers = answers

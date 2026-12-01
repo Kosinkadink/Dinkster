@@ -146,6 +146,21 @@ class ListCounts:
         node = self.graph.nodes.get(node_id)
         if not isinstance(node, GraphNode):
             return None
+        if self.on_input_read is not None and (schema := self.schemas.get(node.node_type)):
+            evaluator = site_evaluator(
+                node.inputs,
+                node.output_members,
+                node.slot_variants,
+                {},
+                tables=schema.tables,
+                derived=schema.derived,
+                linked=is_link,
+                literal=literal_value,
+                in_use={},
+            )
+            for dependency in evaluator.port_dependencies(schema.body or schema.inputs, port):
+                self.on_input_read(node_id, dependency)
+                self.input(node_id, dependency)
         flat = self._flat(node_id, node)
         if flat is None:
             return None

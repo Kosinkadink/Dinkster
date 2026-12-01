@@ -93,6 +93,8 @@ class SiteEvaluator:
     its row is not chosen. ``NOT_A_FILE`` when the name is not a file field."""
     dependencies: Callable[[Formula | str, InputSite | OutputSite], set[str]]
     """Flattened input ids read by a formula or lookup argument at the site."""
+    port_dependencies: Callable[[Sequence[BodyRow], str], set[str]]
+    """Inputs controlling a declared port's count and ancestors, even when absent."""
 
 
 NOT_A_FILE = object()
@@ -138,6 +140,7 @@ def site_evaluator(
         lambda formula, site: flattener.evaluate(formula, site.frames),
         lambda name, site: flattener.file(name, site.frames),
         lambda formula, site: flattener.dependencies(formula, site.frames),
+        flattener.port_dependencies,
     )
 
 
@@ -574,6 +577,72 @@ class _Flattener:
             else:
                 reads.add(flat_id)
         return reads
+
+    def port_dependencies(self, body: Sequence[BodyRow], port: str) -> set[str]:
+        def walk(
+            rows: tuple[BodyRow | Use, ...], parts: list[str], frames: tuple[_Frame, ...]
+        ) -> tuple[bool, set[str]]:
+            found: set[str] = set()
+            declared = False
+            for row in scope_rows(rows):
+                if not parts or _row_id(row) != parts[0]:
+                    continue
+                path = frames[-1].prefix + _row_id(row)
+                if isinstance(row, Group) and len(parts) >= 2:
+                    assert row.keys is not None
+                    position = _key_position(row.keys, parts[1])
+                    if position is None:
+                        continue
+                    if row.value is not None:
+                        present, reads = len(parts) == 2, set[str]()
+                    else:
+                        member_rows = row.member or ()
+                        present, reads = walk(
+                            member_rows,
+                            parts[2:],
+                            (
+                                *frames,
+                                _Frame(f"{path}.{parts[1]}.", member_rows, position, parts[1]),
+                            ),
+                        )
+                    if present:
+                        declared = True
+                        found.update(reads)
+                        if isinstance(row.grows, Count):
+                            found.update(self.dependencies(row.grows.formula, frames))
+                elif isinstance(row, Choice) and len(parts) >= 2:
+                    for option in row.options:
+                        present, reads = walk(
+                            option_rows(row, option.key),
+                            parts[1:],
+                            (*frames, _Frame(f"{path}.", choice_scope_rows(row))),
+                        )
+                        if present:
+                            declared = True
+                            found.update(reads)
+                            if row.leader is not None:
+                                found.update(self.dependencies(row.leader, frames))
+                elif isinstance(row, TypeChoice) and len(parts) >= 2:
+                    for variant_rows in (
+                        (tuple((*row.rows, *variant.rows)) for variant in row.variants or ())
+                        if row.variants is not None
+                        else (row.rows,)
+                    ):
+                        present, reads = walk(
+                            variant_rows,
+                            parts[1:],
+                            (*frames, _Frame(f"{path}.", variant_rows)),
+                        )
+                        declared |= present
+                        found.update(reads)
+                elif isinstance(row, (Input, Output, State)) and len(parts) == 1:
+                    declared = True
+                    if isinstance(row, Output) and isinstance(row.list_count, Formula):
+                        found.update(self.dependencies(row.list_count, frames))
+            return declared, found
+
+        rows = tuple(body)
+        return walk(rows, port.split("."), (_Frame("", rows),))[1]
 
     def file(self, name: str, frames: Sequence[_Frame]) -> object:
         """The stored wire form of the file field ``name`` names in the scope

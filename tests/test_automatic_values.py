@@ -575,6 +575,51 @@ def test_declared_list_counts_drive_rules_and_automatic_values_without_source_ex
                     ("read", "index", expected - 1),
                 }
 
+        for initial, settled in ((0, 1), (1, 0), (1, 1)):
+            for count in (3, Formula("3"), Formula("width")):
+                for nested in (False, True):
+                    body = (
+                        Input("size", INT, widget=NumberWidget(min=settled, max=settled)),
+                        Input("width", INT, widget=NumberWidget(max=3)),
+                        Group(
+                            "parts",
+                            keys=Numbered("part"),
+                            grows=Count(Formula("size")),
+                            member=(Output("out", items, list_count=count),),
+                        ),
+                    )
+                    prefix = "outer.part2." if nested else ""
+                    schema = NodeSchema(
+                        "membership",
+                        body=(Group("outer", keys=Numbered("part"), member=body),)
+                        if nested
+                        else body,
+                    )
+                    resolved, _, corrected = await resolve_run_values(
+                        Graph(
+                            {
+                                "source": GraphNode(
+                                    "membership", {prefix + "size": initial, prefix + "width": 10}
+                                ),
+                                "read": GraphNode(
+                                    "read",
+                                    {
+                                        "items": Link("source", prefix + "parts.part1.out"),
+                                        "index": 9,
+                                    },
+                                ),
+                            }
+                        ),
+                        ["read"],
+                        schemas | {"membership": schema},
+                    )
+                    assert resolved.nodes["source"].inputs[prefix + "size"] == settled
+                    assert resolved.nodes["read"].inputs["count"] == (3 if settled else 91)
+                    assert resolved.nodes["read"].inputs["index"] == (2 if settled else 9)
+                    assert [record.value for record in corrected if record.node_id == "read"] == (
+                        [2] if settled else []
+                    )
+
         conditional = NodeSchema(
             "conditional",
             body=(
