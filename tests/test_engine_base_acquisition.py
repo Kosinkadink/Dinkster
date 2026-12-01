@@ -15,18 +15,38 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.mark.parametrize(
-    ("variant", "index", "accepted"),
+    ("variant", "index", "torch_version", "vision_version", "accepted"),
     [
-        ("win-amd", "https://stable.repo.amd.com/rocm/whl-next", True),
-        ("win-cpu", "https://stable.repo.amd.com/rocm/whl-next", False),
-        ("win-amd", "https://stable.repo.amd.com.evil.example/rocm/whl-next", False),
+        ("win-amd", "https://stable.repo.amd.com/rocm/whl-next", "2.14.0", "0.29.0", True),
+        ("linux-amd", "https://stable.repo.amd.com/rocm/whl-next", "2.14.0", "0.29.0", True),
+        ("win-cpu", "https://stable.repo.amd.com/rocm/whl-next", "2.14.1", "0.29.1", False),
+        (
+            "win-amd",
+            "https://stable.repo.amd.com.evil.example/rocm/whl-next",
+            "2.14.0",
+            "0.29.0",
+            False,
+        ),
+        ("linux-amd", "https://download.pytorch.org/whl/rocm10.2.0", "2.14.0", "0.29.0", False),
+        ("win-amd", "https://stable.repo.amd.com/rocm/whl-next", "2.14.1", "0.29.0", False),
+        ("linux-amd", "https://stable.repo.amd.com/rocm/whl-next", "2.15.0", "0.29.0", False),
+        ("win-amd", "https://stable.repo.amd.com/rocm/whl-next", "2.14.0", "0.29.1", False),
+        ("win-cpu", "https://download.pytorch.org/whl/rocm10.2.0", "2.14.0", "0.29.0", False),
     ],
 )
 def test_release_acquisition_requires_declared_vendor_index(
-    tmp_path: Path, variant: str, index: str, accepted: bool
+    tmp_path: Path,
+    variant: str,
+    index: str,
+    torch_version: str,
+    vision_version: str,
+    accepted: bool,
 ) -> None:
     release = "20261026"
-    filename = f"cpython-3.14.10+{release}-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
+    linux = variant.startswith("linux-")
+    platform = "linux_x86_64" if linux else "win_amd64"
+    triple = "x86_64-unknown-linux-gnu" if linux else "x86_64-pc-windows-msvc"
+    filename = f"cpython-3.14.10+{release}-{triple}-install_only_stripped.tar.gz"
     boundary = ROOT / "packages/dinkster-workers/src/dinkster_workers/boundary.py"
     protocol = next(
         int(line.split("=", 1)[1])
@@ -35,8 +55,8 @@ def test_release_acquisition_requires_declared_vendor_index(
     )
     versions = {
         "amd-torch-device-gfx1102": "2.14.1+rocm10.2.0",
-        "torch": "2.14.1+rocm10.2.0",
-        "torchvision": "0.29.1+rocm10.2.0",
+        "torch": f"{torch_version}+rocm10.2.0",
+        "torchvision": f"{vision_version}+rocm10.2.0",
         "numpy": "2.5.1",
         "opencv-contrib-python-headless": "5.0.0.93",
     }
@@ -44,7 +64,7 @@ def test_release_acquisition_requires_declared_vendor_index(
         {
             "name": name,
             "version": version,
-            "filename": f"{name.replace('-', '_')}-{version}-cp314-cp314-win_amd64.whl",
+            "filename": f"{name.replace('-', '_')}-{version}-cp314-cp314-{platform}.whl",
             "size": 1,
             "sha256": "a" * 64,
             "index": index
@@ -63,7 +83,11 @@ def test_release_acquisition_requires_declared_vendor_index(
         artifact = next(
             w
             for w in package["wheels"]
-            if w["url"].endswith("-win_amd64.whl")
+            if (
+                "manylinux_2_28_x86_64" in w["url"]
+                if linux
+                else w["url"].endswith("-win_amd64.whl")
+            )
             and ("-cp314-cp314-" in w["url"] or "-abi3-" in w["url"])
         )
         wheel.update(
@@ -74,7 +98,7 @@ def test_release_acquisition_requires_declared_vendor_index(
     manifest = {
         "format": "dinkster.base/1",
         "variant": variant,
-        "platform": {"os": "windows", "arch": "x86_64"},
+        "platform": {"os": "linux" if linux else "windows", "arch": "x86_64"},
         "python": "3.14.10",
         "interpreter": {
             "release": release,
@@ -82,7 +106,7 @@ def test_release_acquisition_requires_declared_vendor_index(
             "url": f"https://github.com/astral-sh/python-build-standalone/releases/download/{release}/{filename}",
             "size": 1,
             "sha256": "b" * 64,
-            "executable": "python/python.exe",
+            "executable": "python/bin/python3" if linux else "python/python.exe",
         },
         "wheels": wheels,
         "replaces": list(versions),
@@ -99,5 +123,8 @@ def test_release_acquisition_requires_declared_vendor_index(
     if accepted:
         assert qualify(ROOT, path, tag)["wheels"] == wheels
     else:
-        with pytest.raises(ValueError, match="source disagrees|producer package index"):
+        with pytest.raises(
+            ValueError,
+            match="source disagrees|producer package index|version disagrees",
+        ):
             qualify(ROOT, path, tag)
