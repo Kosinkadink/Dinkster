@@ -1,15 +1,15 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.12"
 resolution-markers = [
-    "python_full_version >= '3.15' or (python_full_version == '3.14.*' and implementation_name != 'cpython') or (python_full_version == '3.14.*' and platform_machine != 'AMD64' and platform_machine != 'x86_64') or (python_full_version == '3.14.*' and platform_machine == 'AMD64' and sys_platform == 'linux') or (python_full_version == '3.14.*' and platform_machine == 'x86_64' and sys_platform == 'win32') or (python_full_version == '3.14.*' and sys_platform != 'linux' and sys_platform != 'win32')",
+    "(python_full_version >= '3.15' and implementation_name == 'cpython' and platform_machine == 'x86_64' and sys_platform == 'linux') or (python_full_version >= '3.15' and implementation_name == 'cpython' and platform_machine == 'AMD64' and sys_platform == 'win32') or (python_full_version >= '3.14' and implementation_name != 'cpython' and sys_platform == 'linux') or (python_full_version >= '3.14' and implementation_name != 'cpython' and sys_platform == 'win32') or (python_full_version >= '3.14' and platform_machine != 'x86_64' and sys_platform == 'linux') or (python_full_version >= '3.14' and platform_machine != 'AMD64' and sys_platform == 'win32') or (python_full_version >= '3.14' and sys_platform != 'linux' and sys_platform != 'win32')",
     "python_full_version == '3.14.*' and implementation_name == 'cpython' and platform_machine == 'x86_64' and sys_platform == 'linux'",
     "python_full_version == '3.14.*' and implementation_name == 'cpython' and platform_machine == 'AMD64' and sys_platform == 'win32'",
     "python_full_version < '3.14' and platform_machine == 'x86_64' and platform_python_implementation == 'CPython' and sys_platform == 'linux'",
     "python_full_version < '3.14' and platform_machine == 'aarch64' and platform_python_implementation == 'CPython' and sys_platform == 'linux'",
     "python_full_version < '3.14' and platform_machine == 'AMD64' and platform_python_implementation == 'CPython' and sys_platform == 'win32'",
     "python_full_version < '3.14' and platform_machine == 'arm64' and platform_python_implementation == 'CPython' and sys_platform == 'darwin'",
-    "(python_full_version < '3.14' and platform_machine != 'AMD64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and platform_machine != 'x86_64') or (python_full_version < '3.14' and platform_machine == 'AMD64' and sys_platform == 'darwin') or (python_full_version < '3.14' and platform_machine == 'aarch64' and sys_platform == 'darwin') or (python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform == 'darwin') or (python_full_version < '3.14' and platform_machine == 'AMD64' and sys_platform == 'linux') or (python_full_version < '3.14' and platform_machine == 'arm64' and sys_platform == 'linux') or (python_full_version < '3.14' and platform_machine == 'aarch64' and sys_platform == 'win32') or (python_full_version < '3.14' and platform_machine == 'arm64' and sys_platform == 'win32') or (python_full_version < '3.14' and platform_machine == 'x86_64' and sys_platform == 'win32') or (python_full_version < '3.14' and platform_python_implementation != 'CPython') or (python_full_version < '3.14' and sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32')",
+    "(python_full_version < '3.14' and platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux') or (python_full_version < '3.14' and platform_machine == 'aarch64' and platform_python_implementation != 'CPython' and sys_platform == 'linux') or (python_full_version < '3.14' and platform_machine == 'x86_64' and platform_python_implementation != 'CPython' and sys_platform == 'linux') or (python_full_version < '3.14' and platform_machine != 'arm64' and sys_platform == 'darwin') or (python_full_version < '3.14' and platform_machine != 'AMD64' and sys_platform == 'win32') or (python_full_version < '3.14' and platform_python_implementation != 'CPython' and sys_platform == 'darwin') or (python_full_version < '3.14' and platform_python_implementation != 'CPython' and sys_platform == 'win32') or (python_full_version < '3.14' and sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32')",
 ]
 
 [manifest]
@@ -679,7 +679,7 @@ nvtx = [
 
 [[package]]
 name = "dinkster"
-version = "0.0.18"
+version = "0.0.19"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
@@ -783,7 +783,7 @@ angle = [
 ]
 dev = [
     { name = "boto3", specifier = ">=1.40,<2" },
-    { name = "dinkster-frontend", specifier = "==0.1.1.dev916" },
+    { name = "dinkster-frontend", specifier = "==0.1.1.dev1124" },
     { name = "dinkster-inference" },
     { name = "dinkster-opentimelineio", specifier = "==0.19.0" },
     { name = "dinkster-supervisor", editable = "packages/dinkster-supervisor" },
@@ -811,7 +811,7 @@ release-publication = [
 
 [[package]]
 name = "dinkster-api"
-version = "0.0.18"
+version = "0.0.19"
 source = { editable = "packages/dinkster-api" }
 dependencies = [
     { name = "aiohttp" },
@@ -850,7 +850,7 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-assets"
-version = "0.0.18"
+version = "0.0.19"
 source = { editable = "packages/dinkster-assets" }
 dependencies = [
     { name = "alembic" },
@@ -873,7 +873,7 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-caches"
-version = "0.0.18"
+version = "0.0.19"
 source = { editable = "packages/dinkster-caches" }
 dependencies = [
     { name = "dinkster-assets" },
@@ -892,7 +892,7 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-collab"
-version = "0.0.18"
+version = "0.0.19"
 source = { editable = "packages/dinkster-collab" }
 dependencies = [
     { name = "aiohttp" },
@@ -903,7 +903,7 @@ requires-dist = [{ name = "aiohttp", specifier = ">=3.10" }]
 
 [[package]]
 name = "dinkster-engine"
-version = "0.0.18"
+version = "0.0.19"
 source = { editable = "packages/dinkster-engine" }
 dependencies = [
     { name = "dinkster-api" },
@@ -914,15 +914,15 @@ requires-dist = [{ name = "dinkster-api", editable = "packages/dinkster-api" }]
 
 [[package]]
 name = "dinkster-frontend"
-version = "0.1.1.dev916"
+version = "0.1.1.dev1124"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/fe/3b/fd3d8bd410e777d22c63ef198bbd9c282bcea6661f09f7e0e8446351cc6e/dinkster_frontend-0.1.1.dev916-py3-none-any.whl", hash = "sha256:b70bac4f9c9349d1aee95b14d3640515348496e4cebdd075aa37327fdbba06bb", size = 8193553, upload-time = "2026-11-26T18:09:44.924Z" },
+    { url = "https://files.pythonhosted.org/packages/03/1f/ca50a6194209ffd270bb8827375c0536850be9749bc2bb401c93221b8139/dinkster_frontend-0.1.1.dev1124-py3-none-any.whl", hash = "sha256:56cb47330b750437ead4f273c7cf6a1219c169d2d7024afa424e5ec37b1715cd", size = 8502220, upload-time = "2026-11-30T12:01:42.61Z" },
 ]
 
 [[package]]
 name = "dinkster-graph"
-version = "0.0.18"
+version = "0.0.19"
 source = { editable = "packages/dinkster-graph" }
 dependencies = [
     { name = "dinkster-schema" },
@@ -937,7 +937,7 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-image-document"
-version = "0.0.18"
+version = "0.0.19"
 source = { editable = "packages/dinkster-image-document" }
 dependencies = [
     { name = "dinkster-assets" },
@@ -985,7 +985,7 @@ wheels = [
 
 [[package]]
 name = "dinkster-inference-wire"
-version = "0.0.18"
+version = "0.0.19"
 source = { editable = "packages/dinkster-inference-wire" }
 dependencies = [
     { name = "aiohttp" },
@@ -1006,7 +1006,7 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-library"
-version = "0.0.18"
+version = "0.0.19"
 source = { editable = "packages/dinkster-library" }
 dependencies = [
     { name = "blake3" },
@@ -1023,7 +1023,7 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-memory"
-version = "0.0.18"
+version = "0.0.19"
 source = { editable = "packages/dinkster-memory" }
 dependencies = [
     { name = "dinkster-values" },
@@ -1038,7 +1038,7 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-nodes-dev"
-version = "0.0.18"
+version = "0.0.19"
 source = { editable = "packages/dinkster-nodes-dev" }
 dependencies = [
     { name = "dinkster-api" },
@@ -1075,7 +1075,7 @@ wheels = [
 
 [[package]]
 name = "dinkster-protocol"
-version = "0.0.18"
+version = "0.0.19"
 source = { editable = "packages/dinkster-protocol" }
 dependencies = [
     { name = "dinkster-schema" },
@@ -1090,7 +1090,7 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-registry"
-version = "0.0.18"
+version = "0.0.19"
 source = { editable = "packages/dinkster-registry" }
 dependencies = [
     { name = "blake3" },
@@ -1109,7 +1109,7 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-schema"
-version = "0.0.18"
+version = "0.0.19"
 source = { editable = "packages/dinkster-schema" }
 dependencies = [
     { name = "dinkster-values" },
@@ -1124,7 +1124,7 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-server"
-version = "0.0.18"
+version = "0.0.19"
 source = { editable = "packages/dinkster-server" }
 dependencies = [
     { name = "aiohttp" },
@@ -1169,7 +1169,7 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-supervisor"
-version = "0.0.15"
+version = "0.0.16"
 source = { editable = "packages/dinkster-supervisor" }
 dependencies = [
     { name = "aiohttp" },
@@ -1233,12 +1233,12 @@ wheels = [
 
 [[package]]
 name = "dinkster-values"
-version = "0.0.18"
+version = "0.0.19"
 source = { editable = "packages/dinkster-values" }
 
 [[package]]
 name = "dinkster-video-runtime"
-version = "0.0.18"
+version = "0.0.19"
 source = { editable = "packages/dinkster-video-runtime" }
 dependencies = [
     { name = "av" },
@@ -1261,7 +1261,7 @@ requires-dist = [
 
 [[package]]
 name = "dinkster-workers"
-version = "0.0.18"
+version = "0.0.19"
 source = { editable = "packages/dinkster-workers" }
 dependencies = [
     { name = "dinkster-assets" },
