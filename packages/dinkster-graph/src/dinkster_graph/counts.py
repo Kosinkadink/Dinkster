@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from functools import cached_property
 from typing import cast
 
@@ -20,9 +20,16 @@ class _CountDependency(Exception):
 
 
 class ListCounts:
-    def __init__(self, graph: Graph, schemas: Mapping[str, NodeSchema]) -> None:
+    def __init__(
+        self,
+        graph: Graph,
+        schemas: Mapping[str, NodeSchema],
+        *,
+        on_input_read: Callable[[str, str], None] | None = None,
+    ) -> None:
         self.graph = graph
         self.schemas = schemas
+        self.on_input_read = on_input_read
         self.children: dict[str, ListCounts] = {}
         self.flat: dict[str, Flattened | None] = {}
         self.reading: set[tuple[str, str, str]] = set()
@@ -35,6 +42,7 @@ class ListCounts:
         return graph_output_types(self.graph, self.schemas)
 
     def _flat(self, node_id: str, node: GraphNode) -> Flattened | None:
+        read = self.on_input_read
         if node_id not in self.flat:
             schema = self.schemas.get(node.node_type)
             self.flat[node_id] = None
@@ -49,6 +57,7 @@ class ListCounts:
                         derived=schema.derived,
                         linked=is_link,
                         literal=literal_value,
+                        on_value_read=None if read is None else lambda port: read(node_id, port),
                     )
                     # Keep the declared inputs available while group counts read
                     # this same node's incoming wires.
@@ -62,6 +71,7 @@ class ListCounts:
                         linked=is_link,
                         literal=literal_value,
                         list_count_of=lambda path: self.input(node_id, path),
+                        on_value_read=None if read is None else lambda port: read(node_id, port),
                     )
                 except FlattenError:
                     self.flat[node_id] = None
@@ -77,7 +87,12 @@ class ListCounts:
             if not isinstance(node, RegionNode):
                 return None
             if node_id not in self.children:
-                self.children[node_id] = ListCounts(node.body, self.schemas)
+
+                def read(child: str, port: str) -> None:
+                    if self.on_input_read is not None:
+                        self.on_input_read(f"{node_id}/{child}", port)
+
+                self.children[node_id] = ListCounts(node.body, self.schemas, on_input_read=read)
             return self.children[node_id].input(rest, input_id)
         if not isinstance(node, GraphNode) or (flat := self._flat(node_id, node)) is None:
             return None
@@ -138,6 +153,8 @@ class ListCounts:
             spec = next((item for item in flat.inputs if item.id == port), None)
             if spec is None:
                 return None
+            if self.on_input_read is not None:
+                self.on_input_read(node_id, port)
             value = node.inputs.get(port, spec.default)
             if isinstance(value, Link):
                 return self._count(value.node_id, "output", value.output_id)
@@ -213,6 +230,7 @@ class ListCounts:
     def _formula(
         self, node_id: str, node: GraphNode, flat: Flattened, port: str, formula: Formula
     ) -> int | None:
+        read = self.on_input_read
         schema = self.schemas[node.node_type]
         site = next((site for site in flat.output_sites if site.output.id == port), None)
         if site is None:
@@ -230,6 +248,7 @@ class ListCounts:
                 in_use={site.input.id: UNKNOWN for site in flat.automatic},
                 list_count_of=lambda path: self.input(node_id, path),
                 known_only=True,
+                on_value_read=None if read is None else lambda input_id: read(node_id, input_id),
             )
             evaluated = evaluator.formula(formula, site)
             return evaluated if type(evaluated) is int else None

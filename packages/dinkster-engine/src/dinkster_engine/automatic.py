@@ -303,7 +303,8 @@ def _correction_order(
     schemas: Mapping[str, NodeSchema],
     automatic: Sequence[AutomaticRecord],
 ) -> TopologicalSorter[tuple[str, str]]:
-    order: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    reads: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    numbers: set[tuple[str, str]] = set()
     counts = ListCounts(graph, schemas)
     for node in _nodes(graph, schemas, targets, ""):
         in_use = {
@@ -347,10 +348,9 @@ def _correction_order(
             literal=literal_value,
             in_use=in_use,
         )
-        reads: dict[str, set[str]] = {}
-        numbers: set[str] = set()
         for site in flat.sites:
             spec = site.input
+            key = (node.path, spec.id)
             expressions: Sequence[object] = ()
             if spec.id not in node.node.inputs and spec.automatic is not None:
                 expressions = (spec.automatic,)
@@ -359,36 +359,42 @@ def _correction_order(
                 and type(literal_value(node.node.inputs.get(spec.id))) in (int, float)
                 and (widget := _number_widget(spec)) is not None
             ):
-                numbers.add(spec.id)
+                numbers.add(key)
                 expressions = tuple(
                     getattr(widget, name) for name in ("min", "max", "step", "offset")
                 )
-            reads[spec.id] = set()
+            found: set[tuple[str, str]] = set()
+            sources = ListCounts(
+                graph,
+                schemas,
+                on_input_read=lambda path, port, found=found: found.add((path, port)),
+            )
             for expression in expressions:
                 arguments = expression.args if isinstance(expression, Lookup) else (expression,)
                 for argument in arguments:
                     if isinstance(argument, (Formula, str)):
                         try:
-                            reads[spec.id].update(evaluator.dependencies(argument, site))
+                            for dependency in evaluator.dependencies(argument, site):
+                                found.add((node.path, dependency))
+                                sources.input(node.path, dependency)
                         except FormulaRefused:
                             pass
-        dependencies: dict[str, set[str]] = {}
-        for input_id in numbers:
-            found: set[str] = set()
-            pending = list(reads[input_id])
-            while pending:
-                dependency = pending.pop()
-                if dependency not in found:
-                    found.add(dependency)
-                    pending.extend(reads.get(dependency, ()))
-            # A circular limit is unknown, not a reason to refuse or hold a run.
-            if input_id not in found:
-                dependencies[input_id] = found & numbers
-        for input_id, found in dependencies.items():
-            order[node.path, input_id] = {
-                (node.path, dependency) for dependency in found if dependency in dependencies
-            }
-    return TopologicalSorter(order)
+            reads[key] = found
+    dependencies: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    for key in numbers:
+        found = set()
+        pending = list(reads[key])
+        while pending:
+            dependency = pending.pop()
+            if dependency not in found:
+                found.add(dependency)
+                pending.extend(reads.get(dependency, ()))
+        # A circular limit is unknown, not a reason to refuse or hold a run.
+        if key not in found:
+            dependencies[key] = found & numbers
+    return TopologicalSorter(
+        {key: found & dependencies.keys() for key, found in dependencies.items()}
+    )
 
 
 async def _resolve_numeric_corrections(

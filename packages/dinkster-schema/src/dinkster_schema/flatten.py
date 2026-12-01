@@ -112,6 +112,7 @@ def site_evaluator(
     file_facts: Mapping[str, Mapping[str, object]] | None = None,
     list_count_of: Callable[[str], int | None] | None = None,
     known_only: bool = False,
+    on_value_read: Callable[[str], None] | None = None,
 ) -> SiteEvaluator:
     """Evaluates a formula in a row's declaration scope, over the stored
     values, the choices ``chosen`` by a walk, and ``in_use`` for unstored
@@ -132,6 +133,7 @@ def site_evaluator(
         file_facts=file_facts or {},
         list_count_of=list_count_of,
         known_only=known_only,
+        on_value_read=on_value_read,
     )
     flattener.chosen = dict(chosen)
     return SiteEvaluator(
@@ -160,6 +162,7 @@ def flatten_body(
     in_use: Mapping[str, object] | None = None,
     rules: Sequence[Formula] = (),
     list_count_of: Callable[[str], int | None] | None = None,
+    on_value_read: Callable[[str], None] | None = None,
 ) -> Flattened:
     """Flatten ``body`` against one node's document state.
 
@@ -188,6 +191,7 @@ def flatten_body(
         formulas=formulas,
         in_use=in_use or {},
         list_count_of=list_count_of,
+        on_value_read=on_value_read,
     )
     flattener.frames.append(_Frame("", tuple(body)))
     flattener.rows(body, "")
@@ -405,6 +409,7 @@ class _Flattener:
         file_facts: Mapping[str, Mapping[str, object]] | None = None,
         list_count_of: Callable[[str], int | None] | None = None,
         known_only: bool = False,
+        on_value_read: Callable[[str], None] | None = None,
     ) -> None:
         self.stored_ids = stored_ids
         self.in_use = in_use
@@ -421,6 +426,7 @@ class _Flattener:
         self.file_facts = file_facts
         self.list_count_of = list_count_of
         self.known_only = known_only
+        self.on_value_read = on_value_read
         self.frames: list[_Frame] = []
         self.chosen: dict[str, str] = {}
 
@@ -441,6 +447,8 @@ class _Flattener:
 
     def value(self, flat_id: str, defaults: Mapping[str, object]) -> tuple[object, bool]:
         """A stored value as a formula reads it, and whether a wire feeds it."""
+        if self.on_value_read is not None:
+            self.on_value_read(flat_id)
         if flat_id in self.chosen:
             return self.chosen[flat_id], False
         if flat_id in self.choices:

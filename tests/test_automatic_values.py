@@ -376,6 +376,13 @@ def test_declared_list_counts_drive_rules_and_automatic_values_without_source_ex
             "counted",
             body=(Input("size", INT, default=3), Output("out", items, list_count=Formula("size"))),
         ),
+        "limited_count": NodeSchema(
+            "limited_count",
+            body=(
+                Input("size", INT, default=3, widget=NumberWidget(min=2, max=3)),
+                Output("out", items, list_count=Formula("size")),
+            ),
+        ),
         "unknown": NodeSchema("unknown", body=(Output("out", items),)),
         "scalar": NodeSchema("scalar", body=(Output("out", INT),)),
         "grown": NodeSchema(
@@ -532,6 +539,26 @@ def test_declared_list_counts_drive_rules_and_automatic_values_without_source_ex
             assert resolved.nodes["read"].inputs["count"] == expected
             assert resolved.nodes["read"].inputs["index"] == (4 if expected == 5 else 8)
             assert [record.value for record in corrected] == ([4] if expected == 5 else [])
+
+        for size, expected in ((10, 3), (1, 2)):
+            for forwarding in (None, "forward", "formula_forward", "grown"):
+                nodes = {
+                    "read": GraphNode("read", {"items": Link("source", "out"), "index": 9}),
+                    "source": GraphNode("limited_count", {"size": size}),
+                }
+                if forwarding is not None:
+                    nodes["forward"] = GraphNode(forwarding, {"items": Link("source", "out")})
+                    nodes["read"] = GraphNode("read", {"items": Link("forward", "out"), "index": 9})
+                resolved, _, corrected = await resolve_run_values(Graph(nodes), ["read"], schemas)
+                assert resolved.nodes["source"].inputs["size"] == expected
+                assert resolved.nodes["read"].inputs["index"] == expected - 1
+                assert resolved.nodes["read"].inputs["count"] == expected
+                assert {
+                    (record.node_id, record.input_id, record.value) for record in corrected
+                } == {
+                    ("source", "size", expected),
+                    ("read", "index", expected - 1),
+                }
 
         chain = {"source": GraphNode("counted", {"size": 3})}
         previous = "source"
