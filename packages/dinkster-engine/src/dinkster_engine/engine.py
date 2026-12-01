@@ -3114,6 +3114,8 @@ class Engine:
         sources = [out.source for out in region.outputs.values()]
         if region.continue_source is not None:
             sources.append(region.continue_source)
+        if region.until_source is not None:
+            sources.append(region.until_source)
         body_targets = sorted(
             {src.node_id for src in sources if src.node_id != PORTS_NODE_ID}
             | set(output_node_targets(region.body, self._schemas_for(run_id)))
@@ -3176,10 +3178,22 @@ class Engine:
                 ]
             else:  # pragma: no cover - validation rejects this
                 raise region_error(f"unknown binding mode {region.binding!r}")
-            if region.max_iterations is not None and len(bindings) > region.max_iterations:
+            if (
+                region.until_source is None
+                and region.max_iterations is not None
+                and len(bindings) > region.max_iterations
+            ):
                 raise region_error(
                     f"{len(bindings)} bindings exceed max_iterations={region.max_iterations}"
                 )
+        elif region.count_port is not None:
+            count_value = inputs[region.count_port]
+            count = count_value.resolve()
+            if count_value.type_id != "INT" or isinstance(count, bool) or not isinstance(count, int):
+                raise region_error("count must be a nonnegative integer")
+            if count < 0:
+                raise region_error("count must be a nonnegative integer")
+            bindings = [{} for _ in range(count)]
 
         self._emit(
             EngineEvent(
@@ -3189,7 +3203,11 @@ class Engine:
                 {
                     "kind": region.kind,
                     "binding": region.binding,
-                    "iterations": None if region.kind == "while" else len(bindings),
+                    "iterations": (
+                        None
+                        if region.kind == "while" or region.until_source is not None
+                        else len(bindings)
+                    ),
                 },
             )
         )
@@ -3234,12 +3252,26 @@ class Engine:
                     run_cache_enabled=cache_enabled,
                     region_ports=region.ports,
                 )
-            except BaseException:
+            except BaseException as exc:
+                self._emit(
+                    EngineEvent(
+                        "region_iteration_finished",
+                        run_id,
+                        label,
+                        {
+                            "iteration": index,
+                            "status": "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed",
+                        },
+                    )
+                )
                 body_produced.clear()
                 body_ports.clear()
                 raise
             self._emit(
-                EngineEvent("region_iteration_finished", run_id, label, {"iteration": index})
+                EngineEvent(
+                    "region_iteration_finished", run_id, label,
+                    {"iteration": index, "status": "completed"},
+                )
             )
             return body_produced
 
@@ -3264,7 +3296,10 @@ class Engine:
                         raise region_error(f"state port '{out_id}': {exc}") from exc
 
         iterations_done = 0
-        if region.kind == "map":
+        stopped_at_limit = False
+        if region.kind == "map" or (
+            region.kind == "repeat" and not region.state_ports and region.until_source is None
+        ):
             # Independent iterations dispatch concurrently; admission lanes
             # still bound real resource use, and identical bindings coalesce
             # through single-flight. Gather order is index order regardless
@@ -3292,6 +3327,35 @@ class Engine:
                 advance_state(body_produced)
                 body_produced.clear()
             iterations_done = len(bindings)
+        elif region.kind == "repeat":
+            bounded = bool(region.element_ports) or region.count_port is not None
+            count = len(bindings) if bounded else region.max_iterations
+            assert count is not None
+            for index in range(count):
+                if region.max_iterations is not None and index >= region.max_iterations:
+                    stopped_at_limit = True
+                    break
+                body_produced = await run_iteration(index, bindings[index] if bounded else {}, state)
+                try:
+                    collect(body_produced)
+                    advance_state(body_produced)
+                    iterations_done += 1
+                    if region.until_source is not None:
+                        until_value = source_value(body_produced, region.until_source)
+                        if is_absent(until_value):
+                            raise region_error("until source produced no value (absent)")
+                        until = until_value.resolve()
+                        if not isinstance(until, bool):
+                            raise region_error("until source must produce a boolean")
+                        if until:
+                            break
+                finally:
+                    body_produced.clear()
+            else:
+                stopped_at_limit = (
+                    region.until_source is not None
+                    and iterations_done == region.max_iterations
+                )
         elif region.kind == "while":
             assert region.continue_source is not None
             assert region.max_iterations is not None
@@ -3380,7 +3444,12 @@ class Engine:
                         collected_children.extend(iteration_children)
                 outputs[out_id] = make_list_value(element_type, collected_children)
         produced[node_id] = outputs
-        self._emit(EngineEvent("region_finished", run_id, label, {"iterations": iterations_done}))
+        self._emit(
+            EngineEvent(
+                "region_finished", run_id, label,
+                {"iterations": iterations_done, "stoppedAtLimit": stopped_at_limit},
+            )
+        )
 
     @staticmethod
     def _strong_plan(

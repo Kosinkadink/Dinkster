@@ -104,7 +104,7 @@ def top_level_node_id(runtime_node_id: str) -> str:
     return runtime_node_id.partition("/")[0].partition("[")[0]
 
 
-RegionKind = Literal["map", "fold", "while"]
+RegionKind = Literal["map", "fold", "while", "repeat"]
 
 BindingMode = Literal["zip", "cross", "broadcast"]
 
@@ -174,6 +174,10 @@ class RegionNode:
     a safety bound on binding counts (cross products can explode)."""
     continue_source: Link | None = None
     """while only: the body's boolean output deciding whether to iterate."""
+    count_port: str | None = None
+    """Repeat's INT input giving its number of rounds instead of element lists."""
+    until_source: Link | None = None
+    """Repeat's boolean body output; true stops after the completed round."""
 
 
 AnyNode = GraphNode | RegionNode
@@ -232,6 +236,8 @@ def snapshot_graph(graph: Graph) -> Graph:
                 cache_policy=node.cache_policy,
                 max_iterations=node.max_iterations,
                 continue_source=node.continue_source,
+                count_port=node.count_port,
+                until_source=node.until_source,
             )
         return GraphNode(
             node_type=node.node_type,

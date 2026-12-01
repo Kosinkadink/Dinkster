@@ -404,6 +404,9 @@ def _migrate(
                             continue_source=None
                             if original.continue_source is None
                             else moved(original.continue_source),
+                            until_source=None
+                            if original.until_source is None
+                            else moved(original.until_source),
                         ),
                     }
                 )

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Literal, cast
 
 import pytest
@@ -1617,8 +1618,15 @@ def test_zip_binding_requires_equal_lengths() -> None:
             element_ports=("xs", "ys"),
             outputs={"sums": RegionOutput(Link("add", "out"))},
         )
+        assert has_errors(validate(Graph(nodes={"m": region}), build_schemas(NODES), ["m"]))
+        region = replace(region, inputs={"xs": Link("xs", "value"), "ys": Link("ys", "value")})
+        graph = Graph(nodes={
+            "xs": GraphNode("test.list_identity", {"value": [1, 2, 3]}),
+            "ys": GraphNode("test.list_identity", {"value": [10, 20]}),
+            "m": region,
+        })
         with pytest.raises(ExecutionError, match="equal-length"):
-            await engine.run(Graph(nodes={"m": region}), ["m"])
+            await engine.run(graph, ["m"])
 
     run_scenario(scenario())
 
@@ -2122,12 +2130,13 @@ def test_compact_gather_does_not_turn_failed_iterations_into_absence() -> None:
             event.kind == "region_iteration_started" and event.detail["iteration"] == 1
             for event in events
         )
-        failed_iteration_finished = any(
-            event.kind == "region_iteration_finished" and event.detail["iteration"] == 1
+        failed_iteration_finished = [
+            event.detail
             for event in events
-        )
+            if event.kind == "region_iteration_finished" and event.detail["iteration"] == 1
+        ]
         assert failed_iteration_started
-        assert not failed_iteration_finished
+        assert failed_iteration_finished == [{"iteration": 1, "status": "failed"}]
 
     run_scenario(scenario())
 
@@ -2349,5 +2358,77 @@ def test_occurrence_ids_compose_and_terminate_exactly_once() -> None:
         assert set(started) <= set(terminated), set(started) - set(terminated)
         for node_id in result.executed:
             assert terminated.get(node_id) == 1, f"{node_id} never terminated"
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("wired", [False, True])
+@pytest.mark.parametrize("times", [0, 3])
+def test_repeat_count_feeds_back_state(times: int, wired: bool) -> None:
+    async def scenario() -> None:
+        repeat = RegionNode(
+            kind="repeat",
+            body=Graph(nodes={"add": GraphNode("test.add_one", {"value": port("value")})}),
+            ports={"times": INT, "value": INT},
+            inputs={"times": Link("source", "out") if wired else times, "value": 10},
+            count_port="times",
+            state_ports=("value",),
+            outputs={
+                "value": RegionOutput(Link("add", "out"), "state"),
+                "scan": RegionOutput(Link("add", "out")),
+                "last": RegionOutput(Link("add", "out"), "last"),
+            },
+        )
+        graph = Graph(nodes={"source": GraphNode("test.add_one", {"value": times - 1}), "r": repeat})
+        result = await make_engine().run(graph_from_wire(graph_to_wire(graph)), ["r"])
+        assert result.outputs["r"]["value"].resolve() == (13 if times else 10)
+        assert result.outputs["r"]["scan"].resolve() == ([11, 12, 13] if times else [])
+        if times:
+            assert result.outputs["r"]["last"].resolve() == 13
+        else:
+            assert is_absent(result.outputs["r"]["last"])
+        assert ("source" in result.executed) == wired
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("items,expected", [([2, 3, 8], [3, 4]), ([], [])])
+def test_repeat_until_stops_after_each_item(items: list[int], expected: list[int]) -> None:
+    async def scenario() -> None:
+        repeat = replace(
+            map_region(),
+            kind="repeat",
+            inputs={"item": items},
+            body=Graph(nodes={
+                "add": GraphNode("test.add_one", {"value": port("item")}),
+                "even": GraphNode("test.is_even", {"value": Link("add", "out")}),
+            }),
+            until_source=Link("even", "result"),
+            max_iterations=10,
+        )
+        result = await make_engine().run(Graph(nodes={"r": repeat}), ["r"])
+        assert result.outputs["r"]["results"].resolve() == expected
+
+    run_scenario(scenario())
+
+
+def test_repeat_until_limit_returns_results_to_downstream() -> None:
+    async def scenario() -> None:
+        events: list[EngineEvent] = []
+        repeat = RegionNode(
+            kind="repeat",
+            body=Graph(nodes={"even": GraphNode("test.is_even", {"value": port("value")})}),
+            ports={"value": INT},
+            inputs={"value": 3},
+            until_source=Link("even", "result"),
+            max_iterations=2,
+            outputs={"rounds": RegionOutput(port("index")), "last": RegionOutput(port("index"), "last")},
+        )
+        graph = Graph(nodes={"r": repeat, "after": GraphNode("test.add_one", {"value": Link("r", "last")})})
+        result = await make_engine(events).run(graph, ["after", "r"])
+        assert result.outputs["r"]["rounds"].resolve() == [0, 1]
+        assert result.outputs["after"]["out"].resolve() == 2
+        finished = [event.detail for event in events if event.kind == "region_finished"]
+        assert finished == [{"iterations": 2, "stoppedAtLimit": True}]
 
     run_scenario(scenario())
