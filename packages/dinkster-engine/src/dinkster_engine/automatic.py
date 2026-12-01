@@ -141,7 +141,14 @@ def _nodes(
         node = graph.nodes[node_id]
         path = f"{prefix}{node_id}"
         if isinstance(node, RegionNode):
-            found.extend(_nodes(node.body, schemas, (), f"{path}/"))
+            sources = [output.source for output in node.outputs.values()]
+            if node.continue_source is not None:
+                sources.append(node.continue_source)
+            body_targets = sorted(
+                {source.node_id for source in sources}
+                | set(output_node_targets(node.body, schemas))
+            )
+            found.extend(_nodes(node.body, schemas, body_targets, f"{path}/"))
             continue
         schema = schemas.get(node.node_type)
         if schema is not None and not schema.effective:

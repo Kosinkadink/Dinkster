@@ -11,7 +11,7 @@ from collections.abc import Mapping, Sequence
 from fractions import Fraction
 from io import BytesIO
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import av
 import numpy as np
@@ -368,6 +368,8 @@ def test_a_value_that_cannot_be_worked_out_runs_with_the_default() -> None:
 
 def test_declared_list_counts_drive_rules_and_automatic_values_without_source_execution() -> None:
     from dinkster_graph import (
+        RegionNode,
+        RegionOutput,
         graph_from_wire,
         migrate_node_replacements,
         snapshot_graph,
@@ -821,6 +823,107 @@ def test_declared_list_counts_drive_rules_and_automatic_values_without_source_ex
                 final_schemas,
             )
             assert ListCounts(migrated, final_schemas).input("read", "items") == expected
+
+        for binding, left, right, iterations in (
+            ("zip", [], [], 0),
+            ("zip", [2, 7, 9], [4, 5, 6], 3),
+            ("cross", [2, 7], [4, 5, 6], 6),
+            ("broadcast", [2], [4, 5, 6], 3),
+        ):
+            for mode, source, expected in (
+                ("gather", GraphNode("scalar"), iterations),
+                ("flatten", GraphNode("counted", {"size": 2}), iterations * 2),
+                ("flatten", GraphNode("limited_count", {"size": 10}), iterations * 3),
+                ("last", GraphNode("counted", {"size": 2}), 2 if iterations else 91),
+                ("flatten", GraphNode("unknown"), 91 if iterations else 0),
+            ):
+                region = RegionNode(
+                    "map",
+                    Graph({"source": source}),
+                    ports={"left": INT, "right": INT},
+                    inputs={"left": left, "right": right},
+                    element_ports=("left", "right"),
+                    binding=cast("Literal['zip', 'cross', 'broadcast']", binding),
+                    outputs={
+                        "out": RegionOutput(
+                            Link("source", "out"),
+                            mode=cast("Literal['gather', 'flatten', 'last']", mode),
+                        )
+                    },
+                )
+                graph = Graph(
+                    {
+                        "region": region,
+                        "read": GraphNode("read", {"items": Link("region", "out"), "index": 99}),
+                    }
+                )
+                resolved, _, _ = await resolve_run_values(graph, ["read"], schemas)
+                assert resolved.nodes["read"].inputs["count"] == expected, (binding, mode)
+                assert resolved.nodes["read"].inputs["index"] == (
+                    99 if expected == 91 else expected - 1
+                ), (binding, mode)
+
+        for source_type, expected in (("counted", 3), ("unknown", 91)):
+            inner = RegionNode(
+                "map",
+                Graph({"read": GraphNode("read", {"items": Link("$region", "items")})}),
+                ports={"value": INT, "items": items},
+                inputs={"value": [2], "items": Link("$region", "items")},
+                element_ports=("value",),
+            )
+            graph = Graph(
+                {
+                    "source": GraphNode(source_type),
+                    "region": RegionNode(
+                        "map",
+                        Graph({"inner": inner}),
+                        ports={"value": INT, "items": items},
+                        inputs={"value": [2, 7], "items": Link("source", "out")},
+                        element_ports=("value",),
+                    ),
+                }
+            )
+            resolved, _, _ = await resolve_run_values(graph, ["region"], schemas)
+            region = cast("RegionNode", resolved.nodes["region"])
+            inner = cast("RegionNode", region.body.nodes["inner"])
+            assert inner.body.nodes["read"].inputs["count"] == expected
+
+        optional_schemas = schemas | {
+            "optional": NodeSchema("optional", body=(Output("out", items, optional=True),)),
+            "optional_scalar": NodeSchema(
+                "optional_scalar", body=(Output("out", INT, optional=True),)
+            ),
+        }
+        for mode in ("gather", "compact", "flatten", "last"):
+            for values in ([], [2, 7]):
+                region = RegionNode(
+                    "map",
+                    Graph(
+                        {
+                            "source": GraphNode(
+                                "optional_scalar" if mode in ("gather", "compact") else "optional"
+                            )
+                        }
+                    ),
+                    ports={"value": INT},
+                    inputs={"value": values},
+                    element_ports=("value",),
+                    outputs={
+                        "out": RegionOutput(
+                            Link("source", "out"),
+                            mode=cast("Literal['gather', 'compact', 'flatten', 'last']", mode),
+                        )
+                    },
+                )
+                graph = Graph(
+                    {
+                        "region": region,
+                        "read": GraphNode("read", {"items": Link("region", "out")}),
+                    }
+                )
+                resolved, _, _ = await resolve_run_values(graph, ["read"], optional_schemas)
+                expected = 0 if not values and mode != "last" else 91
+                assert resolved.nodes["read"].inputs["count"] == expected
 
         chain = {"source": GraphNode("counted", {"size": 3})}
         previous = "source"

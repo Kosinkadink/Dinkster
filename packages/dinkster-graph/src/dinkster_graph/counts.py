@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from functools import cached_property
+from math import prod
 from typing import cast
 
 from dinkster_schema import NodeSchema, OutputListCount, TypeExpr
@@ -12,7 +13,18 @@ from dinkster_schema.body import Count, Formula, Group, scope_rows
 from dinkster_schema.flatten import Flattened, FlattenError, flatten_body, site_evaluator
 from dinkster_schema.formula import UNKNOWN, FormulaRefused
 
-from .model import Graph, GraphNode, Link, RegionNode, TypedLiteral, is_link, literal_value
+from .model import (
+    PORTS_NODE_ID,
+    REGION_INDEX_PORT_ID,
+    REGION_INDEX_PORT_TYPE,
+    Graph,
+    GraphNode,
+    Link,
+    RegionNode,
+    TypedLiteral,
+    is_link,
+    literal_value,
+)
 
 
 class _CountDependency(Exception):
@@ -27,12 +39,22 @@ class ListCounts:
         schemas: Mapping[str, NodeSchema],
         *,
         on_input_read: Callable[[str, str], None] | None = None,
+        parent: ListCounts | None = None,
+        region_id: str = "",
     ) -> None:
         self.graph = graph
         self.schemas = schemas
         self.on_input_read = on_input_read
+        self.parent = parent
+        self.region_id = region_id
         # Whole-node flattening must not report unrelated membership dependencies.
-        self.structure_counts = self if on_input_read is None else ListCounts(graph, schemas)
+        if on_input_read is None:
+            self.structure_counts = self
+        elif parent is None:
+            self.structure_counts = ListCounts(graph, schemas)
+        else:
+            region = cast("RegionNode", parent.graph.nodes[region_id])
+            self.structure_counts = parent.structure_counts._child(region_id, region)
         self.children: dict[str, ListCounts] = {}
         self.flat: dict[str, Flattened | None] = {}
         self.reading: set[tuple[str, str, str]] = set()
@@ -42,7 +64,31 @@ class ListCounts:
     def output_types(self) -> dict[str, dict[str, TypeExpr]]:
         from .validate import graph_output_types
 
-        return graph_output_types(self.graph, self.schemas)
+        region = None if self.parent is None else self.parent.graph.nodes[self.region_id]
+        types = graph_output_types(
+            self.graph, self.schemas, region.ports if isinstance(region, RegionNode) else None
+        )
+        if isinstance(region, RegionNode):
+            ports = dict(region.ports)
+            ports.setdefault(REGION_INDEX_PORT_ID, REGION_INDEX_PORT_TYPE)
+            types[PORTS_NODE_ID] = ports
+        return types
+
+    def _child(self, node_id: str, node: RegionNode) -> ListCounts:
+        if node_id not in self.children:
+
+            def read(child: str, port: str) -> None:
+                if self.on_input_read is not None:
+                    self.on_input_read(f"{node_id}/{child}", port)
+
+            self.children[node_id] = ListCounts(
+                node.body,
+                self.schemas,
+                on_input_read=None if self.on_input_read is None else read,
+                parent=self,
+                region_id=node_id,
+            )
+        return self.children[node_id]
 
     def _flat(self, node_id: str, node: GraphNode) -> Flattened | None:
         if node_id not in self.flat:
@@ -86,14 +132,12 @@ class ListCounts:
         if separator:
             if not isinstance(node, RegionNode):
                 return None
-            if node_id not in self.children:
-
-                def read(child: str, port: str) -> None:
-                    if self.on_input_read is not None:
-                        self.on_input_read(f"{node_id}/{child}", port)
-
-                self.children[node_id] = ListCounts(node.body, self.schemas, on_input_read=read)
-            return self.children[node_id].input(rest, input_id)
+            return self._child(node_id, node).input(rest, input_id)
+        if isinstance(node, RegionNode):
+            port = node.ports.get(input_id)
+            if port is None or input_id not in node.element_ports and port.cardinality() != "list":
+                return None
+            return self._count(node_id, "input", input_id)
         if not isinstance(node, GraphNode) or (flat := self._flat(node_id, node)) is None:
             return None
         spec = next((item for item in flat.inputs if item.id == input_id), None)
@@ -112,6 +156,8 @@ class ListCounts:
         return self._count(node_id, "input", input_id)
 
     def _count(self, node_id: str, side: str, port: str) -> int | None:
+        if self.parent is not None:
+            return self.parent._count(f"{self.region_id}/{node_id}", side, port)
         key = (node_id, side, port)
         if key in self.counts:
             return self.counts[key]
@@ -135,7 +181,11 @@ class ListCounts:
                 if current[1] == "input":
                     # Membership flattened while this input was pending used
                     # its fallback; rebuild it with the settled count.
-                    self.flat.pop(current[0], None)
+                    owner = self
+                    path = current[0].split("/")
+                    for region_id in path[:-1]:
+                        owner = owner.children[region_id]
+                    owner.flat.pop(path[-1], None)
                 pending.pop()
                 self.reading.remove(current)
             return self.counts[key]
@@ -143,7 +193,38 @@ class ListCounts:
             self.reading.clear()
 
     def _read(self, node_id: str, side: str, port: str) -> int | None:
+        node_id, separator, rest = node_id.partition("/")
         node = self.graph.nodes.get(node_id)
+        if separator:
+            return (
+                self._child(node_id, node)._read(rest, side, port)
+                if isinstance(node, RegionNode)
+                else None
+            )
+        if node_id == PORTS_NODE_ID and self.parent is not None:
+            region = cast("RegionNode", self.parent.graph.nodes[self.region_id])
+            if port in region.state_ports:
+                return None
+            expr = self.output_types.get(PORTS_NODE_ID, {}).get(port)
+            if expr is not None and expr.cardinality() == "scalar":
+                return 1
+            if port in region.element_ports:
+                return None
+            return self.parent.input(self.region_id, port)
+        if isinstance(node, RegionNode):
+            if side == "input":
+                value = node.inputs.get(port)
+                if self.on_input_read is not None:
+                    self.on_input_read(node_id, port)
+                if isinstance(value, Link):
+                    return self._count(value.node_id, "output", value.output_id)
+                value = literal_value(value)
+                return (
+                    len(cast("Sequence[object]", value))
+                    if isinstance(value, (list, tuple))
+                    else None
+                )
+            return self._region_output(node_id, node, port)
         if not isinstance(node, GraphNode):
             return None
         if self.on_input_read is not None and (schema := self.schemas.get(node.node_type)):
@@ -241,6 +322,41 @@ class ListCounts:
         if isinstance(source, Formula):
             return self._formula(node_id, node, flat, port, source)
         return None
+
+    def _region_output(self, node_id: str, node: RegionNode, port: str) -> int | None:
+        output = node.outputs.get(port)
+        if output is None or node.kind == "while" or not node.element_ports:
+            return None
+        lengths = [self.input(node_id, key) for key in node.element_ports]
+        if any(length is None for length in lengths):
+            return None
+        counts = cast("list[int]", lengths)
+        if node.binding == "zip":
+            if len(set(counts)) != 1:
+                return None
+            iterations = counts[0]
+        elif node.binding == "cross":
+            iterations = prod(counts)
+        else:
+            iterations = max(counts)
+            if iterations and 0 in counts:
+                return None
+        if node.max_iterations is not None and iterations > node.max_iterations:
+            return None
+        if output.mode in ("gather", "compact", "flatten") and iterations == 0:
+            return 0
+        if output.mode not in ("gather", "flatten", "last"):
+            return None
+        if output.mode == "last" and iterations == 0:
+            return None
+        child = self._child(node_id, node)
+        source = output.source
+        count = child._count(source.node_id, "output", source.output_id)
+        if output.mode == "gather":
+            return iterations if count is not None else None
+        if count is None:
+            return None
+        return count * iterations if output.mode == "flatten" else count
 
     def _formula(
         self, node_id: str, node: GraphNode, flat: Flattened, port: str, formula: Formula
