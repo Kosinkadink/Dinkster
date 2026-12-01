@@ -233,12 +233,29 @@ def setup_facts(
         None,
     )
     if python and torch:
-        # PyTorch's CUDA wheel version names its bundled runtime, even on Windows.
-        cuda = re.fullmatch(r"cu(\d+)(\d)", Version(torch).local or "")
+        local = Version(torch).local or ""
+        cuda = re.fullmatch(r"cu(\d+)(\d)", local)
+        rocm = re.fullmatch(r"rocm(\d+(?:\.\d+)+)", local)
+        graphics_library = None
+        if cuda:
+            graphics_library = {"name": "CUDA", "version": f"{cuda[1]}.{cuda[2]}"}
+        elif rocm:
+            graphics_library = {"name": "ROCm", "version": rocm[1]}
+        elif local == "xpu":
+            sycl = next(
+                (
+                    cast("str", wheel["version"])
+                    for wheel in cast("list[dict[str, object]]", base.get("wheels", []))
+                    if wheel["name"] == "intel-sycl-rt"
+                ),
+                None,
+            )
+            if sycl:
+                graphics_library = {"name": "Intel oneAPI", "version": sycl}
         facts["buildDetails"] = {
             "python": python,
             "pytorch": torch,
-            "cuda": f"{cuda[1]}.{cuda[2]}" if cuda else None,
+            "graphicsLibrary": graphics_library,
             "dinkster": catalog.engine["version"],
         }
     return facts
