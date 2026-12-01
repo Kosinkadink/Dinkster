@@ -753,7 +753,7 @@ def test_saved_sandbox_refusal_reaches_public_status_without_relabelling_other_f
             assert (await client.post("/supervisor/engine/restart")).status == 200
             status = await wait_for(client, lambda s: s["state"] == "failed")
             assert status["detail"] == "environment channel must be stable or nightly"
-            assert "reason" not in status
+            assert status["reason"] == {"code": "startup-failed"}
 
     run_scenario(scenario())
 
