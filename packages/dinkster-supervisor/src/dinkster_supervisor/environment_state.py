@@ -44,13 +44,20 @@ def journal_paths(root: Path) -> Iterator[Path]:
 class EnvironmentError(ValueError):
     """An environment cannot be safely read or changed."""
 
+    def __init__(self, message: str, *, reason: dict[str, str] | None = None) -> None:
+        self.reason = reason
+        super().__init__(message)
+
 
 class SandboxUnavailable(EnvironmentError):
     """Saved pack sandboxing cannot start with the selected engine's prerequisites."""
 
     def __init__(self, detail: str) -> None:
         self.detail = detail
-        super().__init__(f"pack sandbox unavailable: {detail}")
+        super().__init__(
+            f"pack sandbox unavailable: {detail}",
+            reason={"code": "sandbox-unavailable", "detail": detail},
+        )
 
 
 writer_operation: ContextVar[str] = ContextVar("writer_operation", default="environment")

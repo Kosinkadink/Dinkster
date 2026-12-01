@@ -88,7 +88,6 @@ from .environment_state import (
     EnvironmentError,
     Generation,
     Journal,
-    SandboxUnavailable,
     atomic_write,
     content_digest,
     generation_number,
@@ -3150,8 +3149,8 @@ def _run(args: argparse.Namespace) -> int:
         )
         if isinstance(exc, MoveRefused):
             result["errorCode"] = exc.code
-        if isinstance(exc, SandboxUnavailable):
-            result["reason"] = {"code": "sandbox-unavailable", "detail": exc.detail}
+        if isinstance(exc, EnvironmentError) and exc.reason is not None:
+            result["reason"] = exc.reason
     if args.operation == "security" and args.security_action in {"fix-one", "fix-all"}:
         try:
             result["current"] = read_current(args.root)
