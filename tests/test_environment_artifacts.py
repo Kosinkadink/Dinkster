@@ -1371,6 +1371,61 @@ def test_channel_builder_round_trips_both_channels_without_changing_publisher_in
         assert dict(nightly, channel="stable") == stable
 
 
+def test_channel_builder_binds_source_built_wheel_provenance(tmp_path: Path):
+    mirror = tmp_path / "mirror"
+    base, engine, channel = _mirror(mirror)
+    release = mirror / "engine" / channel["engine"]["release"][7:]
+    base_path = mirror / "base/fixture-cpu" / base["id"][7:] / "manifest.json"
+    wheel = base["wheels"][0]
+    source = {
+        **_artifact("fixture_base-1.0.tar.gz", b"source archive", key="filename"),
+        "url": "https://example.org/fixture_base-1.0.tar.gz",
+        "build-constraints": ["setuptools==82.0.0"],
+        "environment": {"SOURCE_DATE_EPOCH": "315532800"},
+    }
+    wheel.update(source=source, url=source["url"])
+    identity = {key: value for key, value in base.items() if key not in {"id", "signature"}}
+    identity["archive"] = {"format": "tar+zstd"}
+    base["id"] = "sha256:" + hashlib.sha256(_json(identity)).hexdigest()
+    base_path.write_bytes(_json(base))
+    engine["dependencies"] = {
+        "fixture-cpu": {
+            "base": base["id"],
+            "wheels": [
+                {
+                    key: value
+                    for key, value in wheel.items()
+                    if key not in {"lockedVersion", "verification"}
+                }
+            ],
+        }
+    }
+    (release / "release-manifest.json").write_bytes(_json(engine))
+    output = tmp_path / "published"
+    write_channel(
+        release,
+        [base_path],
+        channel="nightly",
+        output_root=output,
+        minimum_desktop_version="0.2.0",
+    )
+    published = (output / "channels/nightly.json").read_bytes()
+    engine["dependencies"]["fixture-cpu"]["wheels"][0]["source"] = {
+        **source,
+        "sha256": "e" * 64,
+    }
+    (release / "release-manifest.json").write_bytes(_json(engine))
+    with pytest.raises(EnvironmentError, match="base wheel differs"):
+        write_channel(
+            release,
+            [base_path],
+            channel="nightly",
+            output_root=output,
+            minimum_desktop_version="0.2.0",
+        )
+    assert (output / "channels/nightly.json").read_bytes() == published
+
+
 @pytest.mark.parametrize("event", ["push", "workflow_dispatch"])
 @pytest.mark.parametrize(
     "previous_day",
