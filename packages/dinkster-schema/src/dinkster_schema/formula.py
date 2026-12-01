@@ -94,8 +94,8 @@ class FormulaScope:
     """What a formula may name, known when the pack loads.
 
     ``names`` maps each visible name (a dotted name is one name) to its kind,
-    one of :data:`NAME_KINDS`. ``inputs`` are the names ``linked`` and
-    ``linked_type`` may ask about; ``assets`` the names the asset facts may.
+    one of :data:`NAME_KINDS`. ``inputs`` are the names ``linked``,
+    ``linked_type`` and ``list_count`` may ask about; ``assets`` the names the asset facts may.
     ``derived`` holds the node's named formulas; ``in_member`` allows
     ``index()`` and ``key()``; ``in_on_edit`` allows ``previous()``, in the
     formulas of steps applied with the user's own change of a field.
@@ -127,6 +127,8 @@ class FormulaValues:
 
     A name missing from ``values``, or bound to :data:`UNKNOWN`, is unknown.
     ``facts`` is keyed by ``(fact, name)``, such as ``("fps", "video")``.
+    ``("list_count", input)`` holds a known count without the list's values;
+    an estimate or an unknown count has no entry.
     ``previous`` is the state before the user's change, for ``previous()``;
     without it ``previous()`` is unknown.
     """
@@ -341,13 +343,14 @@ _ARITY: Final[Mapping[str, tuple[int, int | None]]] = {
     "get": (3, 3),
     "linked": (1, 1),
     "linked_type": (1, 1),
+    "list_count": (1, 1),
     "index": (0, 0),
     "key": (0, 0),
     "known": (1, 1),
     "previous": (1, 1),
     **{fact: (1, 1) for fact in ASSET_FACTS},
 }
-_NAME_ARGUMENT_FACTS: Final = frozenset({"linked", "linked_type", *ASSET_FACTS})
+_NAME_ARGUMENT_FACTS: Final = frozenset({"linked", "linked_type", "list_count", *ASSET_FACTS})
 
 
 def _dotted(node: ast.expr) -> str | None:
@@ -533,7 +536,7 @@ class _Checker:
             target = _dotted(node.args[0])
             allowed = (
                 self.scope.inputs
-                if name in ("linked", "linked_type")
+                if name in ("linked", "linked_type", "list_count")
                 else (self.scope.assets | self.scope.inputs)
             )
             if target is None or target not in allowed:
@@ -561,7 +564,7 @@ class _Checker:
             if not (
                 isinstance(argument, ast.Call)
                 and isinstance(argument.func, ast.Name)
-                and argument.func.id in ASSET_FACTS
+                and argument.func.id in (*ASSET_FACTS, "list_count")
             ):
                 raise _refuse("known() takes a name or a fact")
         for argument in node.args:
