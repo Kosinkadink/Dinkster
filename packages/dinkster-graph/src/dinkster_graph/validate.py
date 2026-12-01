@@ -1100,8 +1100,8 @@ def _validate_region(
     where = level.prefix + node_id
     data = level.regions[node_id]
 
-    def shape_error(message: str, input_id: str | None = None) -> None:
-        diags.append(Diagnostic("error", "region-shape", message, where, input_id))
+    def shape_error(message: str, input_id: str | None = None, code: str = "region-shape") -> None:
+        diags.append(Diagnostic("error", code, message, where, input_id))
 
     if region.kind not in ("map", "fold", "while", "repeat"):
         diags.append(
@@ -1205,12 +1205,12 @@ def _validate_region(
         if region.binding in ("cross", "broadcast"):
             shape_error(f"while region has no element bindings to {region.binding}")
     elif region.kind == "repeat":
-        if not region.element_ports and region.count_port is None and region.until_source is None:
-            shape_error("repeat region requires element ports, a count port, or an until source")
+        if not region.element_ports and region.count_port is None:
+            shape_error("Repeat needs a number of times or each-item lists.", code="limit-missing")
         if region.continue_source is not None:
             shape_error("repeat region uses until_source, not continue_source")
-        if region.until_source is not None and region.max_iterations is None:
-            shape_error("until requires max_iterations")
+        if region.max_iterations is not None:
+            shape_error("Repeat uses its number of times or list length, not a second limit.")
         if region.count_port is not None:
             port = region.count_port
             if region.ports.get(port) != TypeExpr.concrete(CORE_INT):
@@ -1225,7 +1225,11 @@ def _validate_region(
             if not isinstance(raw_count, Link | AbsentInput):
                 count = literal_value(raw_count)
                 if isinstance(count, bool) or not isinstance(count, int) or count < 0:
-                    shape_error("count must be a nonnegative integer", port)
+                    shape_error(
+                        "The number of times must be a nonnegative whole number.", port, "bad-count"
+                    )
+                elif count == 0 and region.until_source is not None:
+                    shape_error("Until needs a number of times of at least 1.", port, "bad-count")
     if region.kind != "repeat" and (
         region.count_port is not None or region.until_source is not None
     ):

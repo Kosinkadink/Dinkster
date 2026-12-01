@@ -253,7 +253,7 @@ from dinkster_engine import (
     ProviderResolutionError,
     RunResult,
 )
-from dinkster_engine.automatic import resolve_run_values
+from dinkster_engine.automatic import AutomaticRecord, resolve_run_values
 from dinkster_graph import (
     Graph,
     GraphNode,
@@ -2142,6 +2142,26 @@ class ServerState:
             if isinstance(key, str):
                 self._run_keys.setdefault(event.run_id, {})[event.node_id] = key
         job = self.queue.job_for_run(event.run_id)
+        if (
+            job is not None
+            and event.node_id is not None
+            and event.kind == "node_event"
+            and event.detail.get("name") == "round_seed"
+        ):
+            data = cast("Mapping[str, object]", event.detail["data"])
+            value = data["value"]
+            if isinstance(value, dict):
+                value = int(cast("dict[str, str]", value)["$int"])
+            job.automatic = (
+                *job.automatic,
+                AutomaticRecord(
+                    event.node_id,
+                    cast(str, data["inputId"]),
+                    value,
+                    True,
+                    round_numbers=tuple(cast("list[int]", data["roundNumbers"])),
+                ),
+            )
         if job is not None and event.node_id is not None:
             disposition = {
                 "node_started": "running",

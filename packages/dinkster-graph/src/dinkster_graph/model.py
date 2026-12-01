@@ -78,6 +78,8 @@ class GraphNode:
     or runtime types (hazard H10)."""
     schema_signature: str = ""
     """Recorded source interface for signature-restricted document replacements."""
+    fixed_seed_inputs: tuple[str, ...] = ()
+    """Seed inputs lowered from outside a frame and not derived per round."""
 
 
 PORTS_NODE_ID = "$region"
@@ -143,6 +145,9 @@ class RegionNode:
     - ``while``: no element ports, >=1 state ports, a ``continue_source``
       (boolean body output checked after each iteration) and a mandatory
       ``max_iterations`` cap.
+    - ``repeat``: element ports or a ``count_port``, with optional state and
+      post-round ``until_source``. Reaching the count with Until still false
+      is a successful limit stop, not a failure.
 
     Ports are the region's declared interface: every key of ``inputs`` must
     be declared in ``ports`` with the type the BODY sees. An element port
@@ -168,10 +173,8 @@ class RegionNode:
     """Body occurrence cache behavior. ``reuse`` preserves ordinary cache and
     single-flight behavior; ``rerun`` invokes every occurrence independently."""
     max_iterations: int | None = None
-    """Iteration cap. Mandatory for ``while`` (engine-enforced - no infinite
-    graphs; reaching the cap with ``continue`` still true is a loud error,
-    "run exactly N times" is a fold over a range list). Optional elsewhere:
-    a safety bound on binding counts (cross products can explode)."""
+    """Mandatory cap for ``while``; still-true continuation at the cap fails.
+    Optional map/fold binding bound. Repeat uses count_port or list length."""
     continue_source: Link | None = None
     """while only: the body's boolean output deciding whether to iterate."""
     count_port: str | None = None
@@ -249,6 +252,7 @@ def snapshot_graph(graph: Graph) -> Graph:
             ),
             slot_variants=MappingProxyType(dict(node.slot_variants)),
             schema_signature=node.schema_signature,
+            fixed_seed_inputs=tuple(node.fixed_seed_inputs),
         )
 
     return Graph(

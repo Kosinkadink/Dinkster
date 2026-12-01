@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 
 from aiohttp import ClientSession, web
-from dinkster_api.v1 import CORE_INT, IMAGE_TYPE, register_media_types
+from dinkster_api.v1 import CORE_BOOLEAN, CORE_INT, IMAGE_TYPE, register_media_types
 from dinkster_caches import MemoryLRUCache
 from dinkster_engine import Engine
 from dinkster_graph import (
@@ -28,7 +28,16 @@ from dinkster_graph import (
     TypedLiteral,
     graph_to_wire,
 )
-from dinkster_schema import TypeExpr, build_node_types, build_schemas
+from dinkster_schema import (
+    Input,
+    Node,
+    NodeSchema,
+    NumberWidget,
+    Output,
+    TypeExpr,
+    build_node_types,
+    build_schemas,
+)
 from dinkster_server import HistoryStore, create_app
 from dinkster_values import TypeRegistry, register_core_types
 from dinkster_workers import InProcessWorker
@@ -54,10 +63,38 @@ size = load(
     "loop_size", PACKS / "dinkster-nodes-image/src/dinkster_image/ported/image_dimensions.py"
 )
 math = load("loop_math", PACKS / "dinkster-nodes-utilities/src/dinkster_utilities/math.py")
-NODES = (image.EmptyImage, image.ImageScaleBy, size.GetImageSize, math.ComfyMathExpression)
-SCHEMAS = build_schemas(NODES)
 INT = TypeExpr.concrete(CORE_INT)
 IMAGE = TypeExpr.concrete(IMAGE_TYPE)
+
+
+class SeedProbe(Node):
+    @classmethod
+    def define_schema(cls):
+        return NodeSchema(
+            node_type="acceptance.seed",
+            body=(
+                Input("value", INT, widget=NumberWidget(min=0, max=65535), seed=True),
+                Input("index", INT, default=0),
+                Input("fail", TypeExpr.concrete(CORE_BOOLEAN), default=False),
+                Output("value", INT),
+            ),
+        )
+
+    @classmethod
+    def execute(cls, *, value, index, fail):
+        if fail and index == 2:
+            raise ValueError("Intentional later-round failure")
+        return cls.outputs(value=value)
+
+
+NODES = (
+    image.EmptyImage,
+    image.ImageScaleBy,
+    size.GetImageSize,
+    math.ComfyMathExpression,
+    SeedProbe,
+)
+SCHEMAS = build_schemas(NODES)
 
 
 def port(name):
@@ -88,6 +125,9 @@ def expression(text, value):
 
 
 def image_graph(factor, *, times=None, until=None, limit=None, wired=False):
+    if limit is not None:
+        assert times is None
+        times = limit
     body = Graph(
         nodes={
             "resize": GraphNode(
@@ -112,7 +152,6 @@ def image_graph(factor, *, times=None, until=None, limit=None, wired=False):
         state_ports=("image",),
         count_port="times" if times is not None else None,
         until_source=Link("stop", "BOOL") if until is not None else None,
-        max_iterations=limit,
         outputs={
             "image": RegionOutput(Link("resize", "IMAGE"), "state"),
             "widths": RegionOutput(Link("size", "width")),
@@ -155,7 +194,6 @@ async def main():
         inputs={"item": [2, 3, 8]},
         element_ports=("item",),
         until_source=Link("stop", "BOOL"),
-        max_iterations=10,
         outputs={"widths": RegionOutput(Link("value", "INT"))},
     )
     cases.append(("until-each-item", Graph(nodes={"loop": each}), [3, 4], False))
@@ -202,6 +240,111 @@ async def main():
                 print(
                     json.dumps({"case": name, "job": job, "regionFinished": finished}), flush=True
                 )
+            for nested, fail in ((False, False), (True, False), (False, True)):
+                inner = RegionNode(
+                    kind="repeat",
+                    body=Graph(
+                        nodes={
+                            "source": GraphNode(
+                                "acceptance.seed",
+                                {"value": 7, "index": port("index"), "fail": fail},
+                            ),
+                            "receiver": GraphNode(
+                                "acceptance.seed", {"value": Link("source", "value")}
+                            ),
+                            "fixed": GraphNode(
+                                "acceptance.seed", {"value": 7}, fixed_seed_inputs=("value",)
+                            ),
+                        }
+                    ),
+                    ports={"times": INT, "state": INT},
+                    inputs={"times": 3 if nested else 4, "state": 0},
+                    count_port="times",
+                    state_ports=("state",),
+                    outputs={
+                        **{
+                            name: RegionOutput(Link(name, "value"))
+                            for name in ("source", "receiver", "fixed")
+                        },
+                        "state": RegionOutput(port("state"), "state"),
+                    },
+                )
+                loop = (
+                    RegionNode(
+                        kind="repeat",
+                        body=Graph(nodes={"inner": inner}),
+                        ports={"times": INT},
+                        inputs={"times": 2},
+                        count_port="times",
+                        outputs={
+                            name: RegionOutput(Link("inner", name), "flatten")
+                            for name in ("source", "receiver", "fixed")
+                        },
+                    )
+                    if nested
+                    else inner
+                )
+                expected = (
+                    [7, 7569, 17525, 19150, 64960, 15374] if nested else [7, 37824, 26238, 20600]
+                )
+                for rerun in range(2 if not fail else 1):
+                    name = f"seed-nested-{nested}-fail-{fail}-run-{rerun}"
+                    async with client.post(
+                        f"{origin}/api/jobs",
+                        json={
+                            "clientId": "loop-1763",
+                            "jobId": name,
+                            "scope": "local",
+                            "graph": graph_to_wire(Graph(nodes={"loop": loop})),
+                            "cacheEnabled": False,
+                            "targets": ["loop"],
+                        },
+                    ) as response:
+                        accepted = await response.json()
+                        assert response.status == 202, accepted
+                    ref = accepted["jobRef"]
+                    async with asyncio.timeout(120):
+                        while True:
+                            async with client.get(f"{origin}/api/jobs/by-ref/{ref}") as response:
+                                job = await response.json()
+                            if job["state"] not in ("queued", "running"):
+                                break
+                            await asyncio.sleep(0.05)
+                    assert job["state"] == ("failed" if fail else "completed"), job
+                    records = [r for r in job["automaticValues"] if r.get("source") == "round-seed"]
+                    paths = (
+                        [(i, j) for i in range(2) for j in range(3)]
+                        if nested
+                        else [(i,) for i in range(3 if fail else 4)]
+                    )
+                    assert sorted((tuple(r["roundNumbers"]), r["value"]) for r in records) == list(
+                        zip(paths, expected[: len(paths)], strict=True)
+                    ), records
+                    if not fail:
+                        for output in ("source", "receiver", "fixed"):
+                            values = [
+                                v["value"] for v in job["outputs"]["loop"][output]["elements"]
+                            ]
+                            assert values == (
+                                [7] * len(expected) if output == "fixed" else expected
+                            ), values
+                    async with client.get(
+                        f"{origin}/api/history/{job['runId']}?scope=local"
+                    ) as response:
+                        detail = await response.json()
+                        assert response.status == 200, detail
+                    assert detail["automaticValues"] == job["automaticValues"], detail
+                    print(
+                        json.dumps(
+                            {
+                                "case": name,
+                                "state": job["state"],
+                                "records": records,
+                                "historyRetained": True,
+                            }
+                        ),
+                        flush=True,
+                    )
     finally:
         await runner.cleanup()
 

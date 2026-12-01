@@ -98,6 +98,7 @@ from dinkster_schema import (
     CurveWidget,
     Input,
     NodeSchema,
+    NumberWidget,
     RunExecutionContext,
     TypeExpr,
     WidgetRepresentations,
@@ -154,6 +155,7 @@ from .compile import (
 from .control import EngineRunContext, RunControlState
 from .events import EngineEvent, EventListener
 from .expansion import admit_expansion, referenced_output
+from .seeds import round_seed
 
 logger = logging.getLogger(__name__)
 
@@ -1784,6 +1786,7 @@ class Engine:
         control_context: Callable[[str, Mapping[str, Value]], RunExecutionContext] | None = None,
         output_declarations: Mapping[str, Mapping[str, TypeExpr]] | None = None,
         region_ports: Mapping[str, TypeExpr] | None = None,
+        round_numbers: tuple[int, ...] = (),
     ) -> None:
         """Produce one node's outputs: coalesce, hit cache, or invoke.
 
@@ -1991,6 +1994,39 @@ class Engine:
                 )
             )
             return
+        if round_numbers:
+            for spec in schema.inputs:
+                if (
+                    not spec.seed
+                    or spec.id in node.fixed_seed_inputs
+                    or spec.id not in node.inputs
+                    or isinstance(node.inputs[spec.id], Link | AbsentInput)
+                    or spec.id not in inputs
+                ):
+                    continue
+                widget = spec.widget
+                assert isinstance(widget, NumberWidget)
+                value = round_seed(
+                    cast(int, inputs[spec.id].resolve()),
+                    round_numbers,
+                    cast(int, widget.min),
+                    cast(int, widget.max),
+                    cast(int, widget.step) if widget.step is not None else 1,
+                    cast("int | None", widget.offset),
+                )
+                inputs[spec.id] = self._registry.wrap(CORE_INT, value)
+                self._emit_node_event(
+                    run_id,
+                    label,
+                    InvocationEvent(
+                        "round_seed",
+                        {
+                            "inputId": spec.id,
+                            "value": {"$int": str(value)} if abs(value) > 2**53 - 1 else value,
+                            "roundNumbers": list(round_numbers),
+                        },
+                    ),
+                )
         # Selectors are engine-owned graph control and never enter a worker
         # residency domain. Other nodes select an implementation before the
         # cache lookup so that identity participates in the key.
@@ -2523,6 +2559,7 @@ class Engine:
         cache_scope: str | None = None,
         run_cache_enabled: bool | None = None,
         region_ports: Mapping[str, TypeExpr] | None = None,
+        round_numbers: tuple[int, ...] = (),
     ) -> None:
         """Ready-set scheduler over one DAG level (hazard H12): dispatch
         every node whose dependencies are satisfied; completions release
@@ -2593,6 +2630,7 @@ class Engine:
                     run_cache_enabled,
                     output_declarations,
                     region_ports,
+                    round_numbers,
                 )
             except BaseException:
                 produced.clear()
@@ -2881,6 +2919,7 @@ class Engine:
                     export_snapshot,
                     prefix,
                     run_cache_enabled and node_id not in rerun_nodes,
+                    round_numbers,
                 )
             else:
                 if declaration_graph is not graph:
@@ -2909,6 +2948,7 @@ class Engine:
                     control_context,
                     output_declarations,
                     region_ports,
+                    round_numbers,
                 )
             # A future fragment may refer to any completed node, including a
             # non-idempotent one. Such values must survive until the run ends.
@@ -2955,6 +2995,7 @@ class Engine:
         run_cache_enabled: bool,
         output_declarations: Mapping[str, Mapping[str, TypeExpr]],
         region_ports: Mapping[str, TypeExpr] | None,
+        round_numbers: tuple[int, ...],
     ) -> None:
         """Original ready-set scheduler for graphs without deferred edges."""
         dependents: dict[str, list[str]] = {node_id: [] for node_id in deps}
@@ -2978,6 +3019,7 @@ class Engine:
                     export_snapshot,
                     prefix,
                     run_cache_enabled,
+                    round_numbers,
                 )
             else:
                 await self._run_node(
@@ -2997,6 +3039,7 @@ class Engine:
                     cache_scope=cache_scope,
                     output_declarations=output_declarations,
                     region_ports=region_ports,
+                    round_numbers=round_numbers,
                 )
             references.finished(node_id)
             for dependent in dependents[node_id]:
@@ -3025,6 +3068,7 @@ class Engine:
         export_snapshot: ExportSnapshot | None,
         prefix: str = "",
         cache_enabled: bool = True,
+        round_numbers: tuple[int, ...] = (),
     ) -> None:
         """Expand one region (DESIGN 3.13): the single repetition primitive
         under the map/fold/while profiles.
@@ -3040,9 +3084,13 @@ class Engine:
         label = prefix + node_id
         region_type = f"region:{region.kind}"
 
-        def region_error(message: str) -> ExecutionError:
-            self._emit(EngineEvent("node_failed", run_id, label, {"message": message}))
-            return ExecutionError(NodeError(label, region_type, message))
+        def region_error(message: str, code: str | None = None) -> ExecutionError:
+            detail: dict[str, object] = {"message": message}
+            if code is not None:
+                detail["code"] = code
+            self._emit(EngineEvent("node_failed", run_id, label, detail))
+            hints = (ErrorHint(code, message),) if code is not None else ()
+            return ExecutionError(NodeError(label, region_type, message, hints=hints))
 
         # Outer inputs resolve with node-input semantics: links read sibling
         # outputs, literals wrap with the declared port type (an element port
@@ -3197,9 +3245,15 @@ class Engine:
                 or isinstance(count, bool)
                 or not isinstance(count, int)
             ):
-                raise region_error("count must be a nonnegative integer")
+                raise region_error(
+                    "The number of times must be a nonnegative whole number.", "bad-count"
+                )
             if count < 0:
-                raise region_error("count must be a nonnegative integer")
+                raise region_error(
+                    "The number of times must be a nonnegative whole number.", "bad-count"
+                )
+            if count == 0 and region.until_source is not None:
+                raise region_error("Until needs a number of times of at least 1.", "bad-count")
             round_count = count
 
         self._emit(
@@ -3258,6 +3312,7 @@ class Engine:
                     cache_scope=f"{label}[{index}]",
                     run_cache_enabled=cache_enabled,
                     region_ports=region.ports,
+                    round_numbers=(*round_numbers, index),
                 )
             except BaseException as exc:
                 self._emit(
@@ -3340,13 +3395,7 @@ class Engine:
                 body_produced.clear()
             iterations_done = len(bindings)
         elif region.kind == "repeat":
-            bounded = bool(region.element_ports) or region.count_port is not None
-            count = round_count if bounded else region.max_iterations
-            assert count is not None
-            for index in range(count):
-                if region.max_iterations is not None and index >= region.max_iterations:
-                    stopped_at_limit = True
-                    break
+            for index in range(round_count):
                 body_produced = await run_iteration(
                     index, bindings[index] if region.element_ports else {}, state
                 )
@@ -3357,7 +3406,7 @@ class Engine:
                     if region.until_source is not None:
                         until_value = source_value(body_produced, region.until_source)
                         if is_absent(until_value):
-                            raise region_error("until source produced no value (absent)")
+                            continue
                         until = until_value.resolve()
                         if not isinstance(until, bool):
                             raise region_error("until source must produce a boolean")
@@ -3366,9 +3415,7 @@ class Engine:
                 finally:
                     body_produced.clear()
             else:
-                stopped_at_limit = (
-                    region.until_source is not None and iterations_done == region.max_iterations
-                )
+                stopped_at_limit = region.until_source is not None and region.count_port is not None
         elif region.kind == "while":
             assert region.continue_source is not None
             assert region.max_iterations is not None

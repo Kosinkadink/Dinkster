@@ -248,6 +248,8 @@ def graph_to_wire(graph: Graph) -> JsonObject:
             entry["slotVariants"] = dict(node.slot_variants)
         if node.schema_signature:
             entry["schemaSignature"] = node.schema_signature
+        if node.fixed_seed_inputs:
+            entry["fixedSeedInputs"] = list(node.fixed_seed_inputs)
         nodes[node_id] = entry
     return {"nodes": nodes}
 
@@ -388,5 +390,8 @@ def graph_from_wire(wire: Any) -> Graph:
             output_members=output_members,
             slot_variants=slot_variants,
             schema_signature=signature,
+            fixed_seed_inputs=_str_list(
+                entry.get("fixedSeedInputs", []), f"node {node_id}: 'fixedSeedInputs'"
+            ),
         )
     return Graph(nodes=nodes)
