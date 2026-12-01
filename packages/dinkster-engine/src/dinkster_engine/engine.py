@@ -3197,9 +3197,7 @@ class Engine:
             if region.binding == "zip":
                 lengths = {port: len(ch) for port, ch in elements.items()}
                 if len(set(lengths.values())) > 1:
-                    raise region_error(
-                        "These lists have different lengths.", "unequal-list-lengths"
-                    )
+                    raise region_error("These lists have different lengths.")
                 count = next(iter(lengths.values()))
                 bindings = [
                     {port: elements[port][i] for port in region.element_ports} for i in range(count)
@@ -3216,7 +3214,6 @@ class Engine:
                 if empty_ports and count:
                     raise region_error(
                         "One list is empty, so there is no last item to repeat.",
-                        "empty-repeat-list",
                     )
                 bindings = [
                     {
