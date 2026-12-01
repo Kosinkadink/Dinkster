@@ -72,7 +72,9 @@ class InstallDef:
     """Engine command override (interpreter first). Empty = the station's
     default engine command. Either way the station appends
     ``--install-root <root>`` (and the supervisor protocol appends
-    ``--host/--port``), so a custom engine must accept all three."""
+    ``--host <host> --port 0 --bound-endpoint <path>``), so a custom engine
+    must accept these arguments and announce its held listener using
+    bound-endpoint/1."""
 
 
 @dataclass(frozen=True)
