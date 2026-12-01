@@ -248,6 +248,7 @@ def work_out_automatic(
     literal: Callable[[object], object] | None = None,
     answers: Mapping[LookupCall, LookupAnswer] | None = None,
     file_facts: Mapping[str, Mapping[str, object]] | None = None,
+    list_count_of: Callable[[str], int | None] | None = None,
 ) -> dict[str, AutomaticOutcome]:
     """The value in use of every automatic field of one node with nothing
     stored and no wire, by flattened id.
@@ -268,6 +269,7 @@ def work_out_automatic(
             linked=linked,
             literal=literal,
             in_use=previous,
+            list_count_of=list_count_of,
         )
         sites = {site.input.id: site for site in flat.automatic}
         working = _WorkingOut(sites, answers)
@@ -282,6 +284,7 @@ def work_out_automatic(
             literal=literal,
             in_use=_InUse(working.in_use, tuple(sites)),
             file_facts=file_facts,
+            list_count_of=list_count_of,
         )
         outcomes = {}
         for flat_id in sites:

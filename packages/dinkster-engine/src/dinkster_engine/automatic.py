@@ -20,6 +20,7 @@ from graphlib import TopologicalSorter
 from typing import cast
 
 from dinkster_graph import Graph, GraphNode, RegionNode
+from dinkster_graph.counts import ListCounts
 from dinkster_graph.model import TypedLiteral, is_link, literal_value
 from dinkster_graph.plan import output_node_targets, reachable_from
 from dinkster_schema import Input, NodeSchema, NumberWidget, WidgetRepresentations, core_logger
@@ -111,7 +112,9 @@ class _Node:
     answers: dict[LookupCall, LookupAnswer]
     outcomes: dict[str, AutomaticOutcome]
 
-    def work_out(self, file_facts: Mapping[str, Mapping[str, object]] | None) -> None:
+    def work_out(
+        self, file_facts: Mapping[str, Mapping[str, object]] | None, counts: ListCounts
+    ) -> None:
         self.outcomes = work_out_automatic(
             self.schema.body,
             self.node.inputs,
@@ -123,6 +126,7 @@ class _Node:
             literal=literal_value,
             answers=self.answers,
             file_facts=file_facts,
+            list_count_of=lambda port: counts.input(self.path, port),
         )
 
 
@@ -197,8 +201,9 @@ async def resolve_automatic(
     if not nodes:
         return graph, ()
     deadline = clock() + time_limit
+    counts = ListCounts(graph, schemas)
     for node in nodes:
-        node.work_out(file_facts)
+        node.work_out(file_facts, counts)
     for round_number in range(MAX_LOOKUP_ROUNDS):
         pending = [
             (node, outcome.call)
@@ -228,7 +233,7 @@ async def resolve_automatic(
                 else Failed("lookup-timeout")
             )
         for node in nodes:
-            node.work_out(file_facts)
+            node.work_out(file_facts, counts)
     values: dict[str, dict[str, object]] = {}
     records: list[AutomaticRecord] = []
     for node in nodes:
@@ -299,6 +304,7 @@ def _correction_order(
     automatic: Sequence[AutomaticRecord],
 ) -> TopologicalSorter[tuple[str, str]]:
     order: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    counts = ListCounts(graph, schemas)
     for node in _nodes(graph, schemas, targets, ""):
         in_use = {
             record.input_id: record.value for record in automatic if record.node_id == node.path
@@ -312,6 +318,7 @@ def _correction_order(
                 node.node.slot_variants,
                 linked=is_link,
                 literal=literal_value,
+                list_count_of=lambda port, path=node.path: counts.input(path, port),
             )
         ):
             continue
@@ -400,6 +407,7 @@ async def _resolve_numeric_corrections(
     failed hard rules still see the submitted values and cannot be repaired away.
     """
     nodes = _nodes(graph, schemas, targets, "")
+    counts = ListCounts(graph, schemas)
     candidates: list[tuple[_Node, InputSite, NumberWidget, dict[str, object]]] = []
     calls: dict[tuple[str, LookupCall], asyncio.Future[LookupAnswer]] = {}
     for node in nodes:
@@ -431,6 +439,7 @@ async def _resolve_numeric_corrections(
             literal=literal_value,
             in_use=in_use,
             file_facts=file_facts,
+            list_count_of=lambda port, path=node.path: counts.input(path, port),
         )
         for site in flat.sites:
             if (node.path, site.input.id) not in ready:

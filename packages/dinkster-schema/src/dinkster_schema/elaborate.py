@@ -137,12 +137,13 @@ def failed_rules(
     *,
     linked: Callable[[object], bool] | None = None,
     literal: Callable[[object], object] | None = None,
+    list_count_of: Callable[[str], int | None] | None = None,
 ) -> list[Rule]:
     """The node's rules whose check is false for these stored inputs.
 
-    A check that reads a wired input, or whose formula fails, has no answer
-    before the run and is not returned. Arguments are as for ``elaborate``;
-    document state that does not elaborate has no failed rules."""
+    A wired value stays unknown, but ``list_count_of`` may supply a known
+    workflow count without reading that value. Unknown or failed checks are
+    not returned. Document state that does not elaborate has no failed rules."""
     if not schema.validate:
         return []
     try:
@@ -156,6 +157,7 @@ def failed_rules(
             linked=linked,
             literal=literal,
             rules=[rule.check for rule in schema.validate],
+            list_count_of=list_count_of,
         )
     except FlattenError:
         return []

@@ -366,6 +366,160 @@ def test_a_value_that_cannot_be_worked_out_runs_with_the_default() -> None:
     run_scenario(scenario())
 
 
+def test_declared_list_counts_drive_rules_and_automatic_values_without_source_execution() -> None:
+    from dinkster_graph import validate
+    from dinkster_schema import Group, Numbered, OutputListCount, Rule
+
+    items = TypeExpr.list_of(INT)
+    schemas = {
+        "counted": NodeSchema(
+            "counted",
+            body=(Input("size", INT, default=3), Output("out", items, list_count=Formula("size"))),
+        ),
+        "unknown": NodeSchema("unknown", body=(Output("out", items),)),
+        "scalar": NodeSchema("scalar", body=(Output("out", INT),)),
+        "join": NodeSchema(
+            "join",
+            body=(
+                Group(
+                    "parts",
+                    value=Input("part", TypeExpr.variable("T"), accepts_list=True),
+                    keys=Numbered("part"),
+                    min_members=1,
+                    optional_after_minimum=True,
+                ),
+                Output("out", items, list_count=OutputListCount("part", group="parts")),
+            ),
+        ),
+        "forward": NodeSchema(
+            "forward",
+            body=(Input("items", items), Output("out", items, list_count=OutputListCount("items"))),
+        ),
+        "formula_forward": NodeSchema(
+            "formula_forward",
+            body=(
+                Input("items", items),
+                Output("out", items, list_count=Formula("list_count(items)")),
+            ),
+        ),
+        "file_estimate": NodeSchema(
+            "file_estimate",
+            body=(
+                Input("video", TypeExpr.asset_of(TypeExpr.concrete("IMAGE")), required=False),
+                Output(
+                    "out", items, list_count=Formula("frames(video) if known(frames(video)) else 0")
+                ),
+            ),
+        ),
+        "member_count": NodeSchema(
+            "member_count",
+            body=(
+                Group(
+                    "entries",
+                    keys=Numbered("entry"),
+                    member=(
+                        Input("size", INT, default=2),
+                        Output("out", items, list_count=Formula("size")),
+                    ),
+                ),
+            ),
+        ),
+        "read": NodeSchema(
+            "read",
+            output_node=True,
+            body=(
+                Input("items", items),
+                Input("count", INT, default=91, automatic=Formula("list_count(items)")),
+                Input(
+                    "index",
+                    INT,
+                    default=0,
+                    widget=NumberWidget(max=Formula("list_count(items) - 1")),
+                ),
+            ),
+            validate=(Rule(Formula("list_count(items) > 0"), "Empty list", severity="warning"),),
+        ),
+    }
+
+    async def scenario() -> None:
+        for size, expected in ((0, 0), (3, 3), (None, 91)):
+            graph = Graph(
+                {
+                    "source": GraphNode("unknown")
+                    if size is None
+                    else GraphNode("counted", {"size": size}),
+                    "forward": GraphNode("forward", {"items": Link("source", "out")}),
+                    "formula": GraphNode("formula_forward", {"items": Link("forward", "out")}),
+                    "read": GraphNode("read", {"items": Link("formula", "out")}),
+                }
+            )
+            assert [
+                (d.node_id, d.message)
+                for d in validate(graph, schemas, ["read"])
+                if d.code == "rule-failed"
+            ] == ([("read", "read: Empty list")] if size == 0 else [])
+            resolved, automatic, _ = await resolve_run_values(graph, ["read"], schemas)
+            assert resolved.nodes["read"].inputs["count"] == expected
+            assert [(record.value, record.worked_out) for record in automatic] == [
+                (expected, size is not None)
+            ]
+
+        for source, expected in (
+            (GraphNode("counted", {"size": 3}), 4),
+            (GraphNode("unknown"), 91),
+        ):
+            graph = Graph(
+                {
+                    "source": source,
+                    "scalar": GraphNode("scalar"),
+                    "join": GraphNode(
+                        "join",
+                        {
+                            "parts.part1": Link("source", "out"),
+                            "parts.part2": Link("scalar", "out"),
+                        },
+                        output_members={"parts": ("part1", "part2", "part3")},
+                    ),
+                    "read": GraphNode("read", {"items": Link("join", "out")}),
+                }
+            )
+            resolved, _, _ = await resolve_run_values(graph, ["read"], schemas)
+            assert resolved.nodes["read"].inputs["count"] == expected
+
+        for value, expected in (([], 0), ([7, 2], 2)):
+            graph = Graph({"read": GraphNode("read", {"items": value})})
+            resolved, _, _ = await resolve_run_values(graph, ["read"], schemas)
+            assert resolved.nodes["read"].inputs["count"] == expected
+
+        for source, port, expected in (
+            (GraphNode("file_estimate"), "out", 91),
+            (GraphNode("member_count", {"entries.entry1.size": 5}), "entries.entry1.out", 5),
+        ):
+            graph = Graph(
+                {
+                    "source": source,
+                    "read": GraphNode("read", {"items": Link("source", port), "index": 8}),
+                }
+            )
+            resolved, _, corrected = await resolve_run_values(graph, ["read"], schemas)
+            assert resolved.nodes["read"].inputs["count"] == expected
+            assert resolved.nodes["read"].inputs["index"] == (4 if expected == 5 else 8)
+            assert [record.value for record in corrected] == ([4] if expected == 5 else [])
+
+        graph = Graph(
+            {
+                "a": GraphNode("forward", {"items": Link("b", "out")}),
+                "b": GraphNode("forward", {"items": Link("a", "out")}),
+                "read": GraphNode("read", {"items": Link("a", "out")}),
+            }
+        )
+        assert not [d for d in validate(graph, schemas, ["read"]) if d.code == "rule-failed"]
+        resolved, _, _ = await resolve_run_values(graph, ["read"], schemas)
+        assert resolved.nodes["read"].inputs["count"] == 91
+
+    run_scenario(scenario())
+
+
 def test_unanswered_numeric_fix_uses_and_keeps_only_the_runs_corrected_value(
     tmp_path: Path,
 ) -> None:

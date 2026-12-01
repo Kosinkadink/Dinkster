@@ -61,6 +61,12 @@ class InputSite:
     frames: tuple[_Frame, ...]
 
 
+@dataclass(frozen=True)
+class OutputSite:
+    output: Output
+    frames: tuple[_Frame, ...]
+
+
 @dataclass
 class Flattened:
     inputs: list[Input]
@@ -71,15 +77,16 @@ class Flattened:
     )
     automatic: list[InputSite] = field(default_factory=list["InputSite"])
     sites: list[InputSite] = field(default_factory=list["InputSite"])
+    output_sites: list[OutputSite] = field(default_factory=list["OutputSite"])
     rules: list[Outcome] = field(default_factory=list[Outcome])
     """The outcome of each of the ``rules`` passed in, in order."""
 
 
 @dataclass(frozen=True)
 class SiteEvaluator:
-    """Works out formulas and file arguments in an input's declaration scope."""
+    """Works out formulas in a row's scope and file arguments at input sites."""
 
-    formula: Callable[[Formula, InputSite], Outcome]
+    formula: Callable[[Formula, InputSite | OutputSite], Outcome]
     file: Callable[[str, InputSite], object]
     """The picked file of the file field a lookup argument names: its stored
     wire form, None when no file is picked, unknown when a wire feeds it or
@@ -103,10 +110,13 @@ def site_evaluator(
     literal: Callable[[object], object] | None,
     in_use: Mapping[str, object],
     file_facts: Mapping[str, Mapping[str, object]] | None = None,
+    list_count_of: Callable[[str], int | None] | None = None,
+    known_only: bool = False,
 ) -> SiteEvaluator:
-    """Evaluates a formula in an input's declaration scope, over the stored
+    """Evaluates a formula in a row's declaration scope, over the stored
     values, the choices ``chosen`` by a walk, and ``in_use`` for unstored
-    automatic fields."""
+    automatic fields. ``known_only`` keeps a formula that reads any missing
+    fact unknown, even when the formula catches it with ``known()``."""
     flattener = _Flattener(
         tuple(stored),
         stored,
@@ -120,6 +130,8 @@ def site_evaluator(
         formulas=True,
         in_use=in_use,
         file_facts=file_facts or {},
+        list_count_of=list_count_of,
+        known_only=known_only,
     )
     flattener.chosen = dict(chosen)
     return SiteEvaluator(
@@ -147,6 +159,7 @@ def flatten_body(
     formulas: bool = True,
     in_use: Mapping[str, object] | None = None,
     rules: Sequence[Formula] = (),
+    list_count_of: Callable[[str], int | None] | None = None,
 ) -> Flattened:
     """Flatten ``body`` against one node's document state.
 
@@ -174,6 +187,7 @@ def flatten_body(
         literal=literal or (lambda value: value),
         formulas=formulas,
         in_use=in_use or {},
+        list_count_of=list_count_of,
     )
     flattener.frames.append(_Frame("", tuple(body)))
     flattener.rows(body, "")
@@ -196,20 +210,32 @@ class _Frame:
 _MISSING = object()
 
 
-class _LazyValues(Mapping[str, object]):
+class _LazyValues[K](Mapping[K, object]):
     """Formula values worked out only when the formula reads them, so an
     automatic value is worked out only for the formulas that read it."""
 
-    def __init__(self, thunks: Mapping[str, Callable[[], object]]) -> None:
+    def __init__(
+        self,
+        thunks: Mapping[K, Callable[[], object]],
+        on_read: Callable[[object], None] | None = None,
+    ) -> None:
         self._thunks = thunks
-        self._found: dict[str, object] = {}
+        self._found: dict[K, object] = {}
+        self._on_read = on_read
 
-    def __getitem__(self, name: str) -> object:
+    def __getitem__(self, name: K) -> object:
+        if name not in self._thunks:
+            if self._on_read is not None:
+                self._on_read(UNKNOWN)
+            raise KeyError(name)
         if name not in self._found:
             self._found[name] = self._thunks[name]()
-        return self._found[name]
+        value = self._found[name]
+        if self._on_read is not None:
+            self._on_read(value)
+        return value
 
-    def __iter__(self) -> Iterator[str]:
+    def __iter__(self) -> Iterator[K]:
         return iter(self._thunks)
 
     def __len__(self) -> int:
@@ -377,6 +403,8 @@ class _Flattener:
         formulas: bool,
         in_use: Mapping[str, object],
         file_facts: Mapping[str, Mapping[str, object]] | None = None,
+        list_count_of: Callable[[str], int | None] | None = None,
+        known_only: bool = False,
     ) -> None:
         self.stored_ids = stored_ids
         self.in_use = in_use
@@ -391,6 +419,8 @@ class _Flattener:
         self.literal = literal
         # Structural walks leave facts unknown; only automatic sites receive them.
         self.file_facts = file_facts
+        self.list_count_of = list_count_of
+        self.known_only = known_only
         self.frames: list[_Frame] = []
         self.chosen: dict[str, str] = {}
 
@@ -630,17 +660,35 @@ class _Flattener:
             derived=self.derived,
             in_member=member is not None,
         )
-        return parse_formula(formula.text, scope).evaluate(
+        fact_reads: dict[tuple[str, str], Callable[[], object]] = {
+            key: lambda value=value: value for key, value in facts.items()
+        }
+        if self.list_count_of is not None:
+            read_count = self.list_count_of
+            for name in inputs - unknown:
+                flat_id = where[name]
+                fact_reads["list_count", name] = lambda flat_id=flat_id: (
+                    UNKNOWN if (count := read_count(flat_id)) is None else count
+                )
+        unresolved = False
+
+        def read(value: object) -> None:
+            nonlocal unresolved
+            if value is UNKNOWN:
+                unresolved = True
+
+        result = parse_formula(formula.text, scope).evaluate(
             FormulaValues(
-                values=_LazyValues(values),
+                values=_LazyValues(values, read if self.known_only else None),
                 linked=wired,
                 group_sizes=sizes,
                 group_keys=keys,
-                facts=facts,
+                facts=_LazyValues(fact_reads, read if self.known_only else None),
                 member_index=None if member is None else member.index,
                 member_key=None if member is None else member.key,
             )
         )
+        return UNKNOWN if self.known_only and unresolved else result
 
     def rows(
         self,
@@ -677,6 +725,7 @@ class _Flattener:
             if member is not None:
                 spec = replace(spec, type=scope_member_type(spec.type, member))
             self.flat.outputs.append(spec)
+            self.flat.output_sites.append(OutputSite(spec, tuple(self.frames)))
         elif isinstance(row, State):
             if row.part_of_run:
                 self.flat.inputs.append(row.as_input(path))

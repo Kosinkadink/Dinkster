@@ -42,6 +42,7 @@ from dinkster_values import (
     parse_list_type_id,
 )
 
+from .counts import ListCounts
 from .model import (
     NODE_ID_FORBIDDEN_CHARS,
     PORTS_NODE_ID,
@@ -524,6 +525,7 @@ class _Level:
     output_types: Mapping[str, Mapping[str, TypeExpr]] = field(
         default_factory=dict[str, Mapping[str, TypeExpr]]
     )
+    counts: ListCounts | None = None
 
 
 def _check_input_value(
@@ -1052,7 +1054,7 @@ def _validate_level(level: _Level, diags: list[Diagnostic]) -> None:
     output_types = _resolve_linked_output_types(
         level.graph, level.ports or {}, level.effective, level.regions, output_diagnostics
     )
-    level = replace(level, output_types=output_types)
+    level = replace(level, output_types=output_types, counts=ListCounts(level.graph, level.schemas))
     diags.extend(_prefixed(diag, level.prefix) for diag in output_diagnostics)
     if PORTS_NODE_ID in level.graph.nodes:
         diags.append(
@@ -1475,6 +1477,8 @@ def _validate_graph_node(
             )
 
     # Without an explicit severity, a fix leaves the run eligible as before.
+    counts = level.counts
+    assert counts is not None
     for rule in failed_rules(
         base_schema,
         node.inputs,
@@ -1482,6 +1486,7 @@ def _validate_graph_node(
         node.slot_variants,
         linked=is_link,
         literal=literal_value,
+        list_count_of=lambda port: counts.input(node_id, port),
     ):
         diags.append(
             Diagnostic(
