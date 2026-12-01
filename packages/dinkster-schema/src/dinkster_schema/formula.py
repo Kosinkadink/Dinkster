@@ -1224,7 +1224,7 @@ class _Evaluator:
 
     def call(self, node: ast.Call, formula: Formula) -> object:
         name = cast(ast.Name, node.func).id
-        if name in ("linked", "linked_type") or name in ASSET_FACTS:
+        if name in _NAME_ARGUMENT_FACTS:
             target = cast(str, _dotted(node.args[0]))
             if name == "linked":
                 return bool(self.values.linked.get(target, False))
