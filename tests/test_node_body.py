@@ -814,7 +814,7 @@ def looks_with_context(context: CallContext, folder: str) -> list[str]:
 
 
 def test_rule_fixes_keep_their_declared_button_label_and_refuse_unlabeled_fixes() -> None:
-    from dinkster_schema.body import Formula, Rule, Set
+    from dinkster_schema.body import Formula, Lookup, Queue, Randomize, Rule, Set
     from dinkster_schema.model import Input, NodeSchema, TypeExpr
     from dinkster_schema.wire import schema_from_wire, schema_to_wire
 
@@ -831,7 +831,49 @@ def test_rule_fixes_keep_their_declared_button_label_and_refuse_unlabeled_fixes(
     wire = schema_to_wire(labeled)
     wire_rule = cast("list[dict[str, Any]]", wire["validate"])[0]
     assert wire_rule["fixLabel"] == "Use three"
+    assert "automaticFix" not in wire_rule
     assert schema_from_wire(wire) == labeled
+
+    automatic = schema(
+        Rule(
+            Formula("count > 0"),
+            "Needs a count",
+            fix=(Set("count", Formula("3")),),
+            fix_label="Use three",
+            automatic_fix="itemOutsideList",
+        )
+    )
+    automatic_wire = schema_to_wire(automatic)
+    assert cast("list[dict[str, Any]]", automatic_wire["validate"])[0]["automaticFix"] == (
+        "itemOutsideList"
+    )
+    assert schema_from_wire(automatic_wire) == automatic
+    for invalid in ("", "numberOutsideLimits", False, 1, []):
+        with pytest.raises(ValueError, match="automatic"):
+            Rule(
+                Formula("count > 0"),
+                "Needs a count",
+                fix,
+                "Use three",
+                automatic_fix=cast("Any", invalid),
+            )
+        cast("list[dict[str, Any]]", automatic_wire["validate"])[0]["automaticFix"] = invalid
+        with pytest.raises(ValueError, match="automatic"):
+            schema_from_wire(automatic_wire)
+    for unsafe in (
+        (),
+        (Randomize("count"),),
+        (Queue(),),
+        (Set("count", Lookup(widest, ("count",))),),
+    ):
+        with pytest.raises(ValueError, match="automatic"):
+            Rule(
+                Formula("count > 0"),
+                "Needs a count",
+                unsafe,
+                "Use three",
+                automatic_fix="itemOutsideList",
+            )
 
     with pytest.raises(ValueError, match="label"):
         Rule(Formula("count > 0"), "Needs a count", fix=fix)
