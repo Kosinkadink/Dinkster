@@ -154,6 +154,16 @@ def test_frame_rendition_selects_real_vfr_pictures_and_presentation_times() -> N
     with pytest.raises(RenditionUnavailable, match="at most 120 seconds"):
         registry.render(too_long, "preview")
 
+    noise = registry.wrap(
+        VIDEO_TYPE,
+        assemble_video(
+            np.random.default_rng(1720).integers(0, 256, (80, 1024, 1024, 3), dtype=np.uint8),
+            fps=Fraction(30),
+        ),
+    )
+    with pytest.raises(RenditionUnavailable, match="exceeds 32 MiB"):
+        registry.render(noise, "preview")
+
 
 def _x264_options(data: bytes) -> bytes:
     payload = b"".join(_packets(data))

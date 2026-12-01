@@ -20,8 +20,11 @@ PREVIEW_BYTES = 32 * 1024 * 1024
 
 
 class _PreviewOutput(io.BytesIO):
+    limit_exceeded = False
+
     def write(self, data: Buffer, /) -> int:
         if self.tell() + memoryview(data).nbytes > PREVIEW_BYTES:
+            self.limit_exceeded = True
             raise RenditionUnavailable("video preview exceeds 32 MiB")
         return super().write(data)
 
@@ -36,16 +39,22 @@ def render_preview(obj: object) -> bytes:
     ratio = min(1, Fraction(FRAME_EDGE, max(width, height)))
     width, height = max(2, int(width * ratio) // 2 * 2), max(2, int(height * ratio) // 2 * 2)
     value = edit_video(value, {"scale": {"width": width, "height": height}})
+    output = _PreviewOutput()
     try:
-        with _PreviewOutput() as output:
+        with output:
             _, mime = save_video_stream(value, output, container="mp4", codec="h264", crf=18)
             if mime != "video/mp4":
                 raise RenditionUnavailable(
                     "video cannot be represented by the browser preview codec"
                 )
             return output.getvalue()
-    except (ImportError, OSError, ValueError) as error:
-        raise RenditionUnavailable(f"video preview could not be encoded: {error}") from error
+    except Exception as error:
+        # PyAV trailer cleanup can replace the exception raised by its write callback.
+        if output.limit_exceeded:
+            raise RenditionUnavailable("video preview exceeds 32 MiB") from error
+        if isinstance(error, (ImportError, OSError, ValueError)):
+            raise RenditionUnavailable(f"video preview could not be encoded: {error}") from error
+        raise
 
 
 def normalize_frame(
