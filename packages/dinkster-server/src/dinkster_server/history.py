@@ -216,15 +216,18 @@ def record_from_job(job: Job) -> HistoryRecord:
         workflow_name=job.workflow_name,
         error=job.error,
         executed=(
-            len(job.result.executed) if job.result is not None
+            len(job.result.executed)
+            if job.result is not None
             else sum(receipt["disposition"] == "executed" for receipt in node_receipts)
         ),
         cached=(
-            len(job.result.cached) if job.result is not None
+            len(job.result.cached)
+            if job.result is not None
             else sum(receipt["disposition"] == "cached" for receipt in node_receipts)
         ),
         skipped=(
-            len(job.result.skipped) if job.result is not None
+            len(job.result.skipped)
+            if job.result is not None
             else sum(receipt["disposition"] == "skipped" for receipt in node_receipts)
         ),
         node_receipts=tuple(node_receipts),

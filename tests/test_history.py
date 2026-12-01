@@ -538,10 +538,12 @@ def test_terminal_jobs_are_recorded_with_source_document(tmp_path: Path) -> None
             body = submit_body(graph, ["e"], sourceDocument=SOURCE_DIGEST)
             assert (await client.post("/api/jobs", json=body)).status == 202
 
-            boom = Graph(nodes={
-                "e": GraphNode("test.echo", {"text": "before failure"}),
-                "b": GraphNode("test.boom", {"tag": Link("e", "out")}),
-            })
+            boom = Graph(
+                nodes={
+                    "e": GraphNode("test.echo", {"text": "before failure"}),
+                    "b": GraphNode("test.boom", {"tag": Link("e", "out")}),
+                }
+            )
             body = submit_body(boom, ["b"], jobId="j2")
             assert (await client.post("/api/jobs", json=body)).status == 202
 

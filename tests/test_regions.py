@@ -1620,11 +1620,13 @@ def test_zip_binding_requires_equal_lengths() -> None:
         )
         assert has_errors(validate(Graph(nodes={"m": region}), build_schemas(NODES), ["m"]))
         region = replace(region, inputs={"xs": Link("xs", "value"), "ys": Link("ys", "value")})
-        graph = Graph(nodes={
-            "xs": GraphNode("test.list_identity", {"value": [1, 2, 3]}),
-            "ys": GraphNode("test.list_identity", {"value": [10, 20]}),
-            "m": region,
-        })
+        graph = Graph(
+            nodes={
+                "xs": GraphNode("test.list_identity", {"value": [1, 2, 3]}),
+                "ys": GraphNode("test.list_identity", {"value": [10, 20]}),
+                "m": region,
+            }
+        )
         with pytest.raises(ExecutionError, match="equal-length"):
             await engine.run(graph, ["m"])
 
@@ -2379,7 +2381,9 @@ def test_repeat_count_feeds_back_state(times: int, wired: bool) -> None:
                 "last": RegionOutput(Link("add", "out"), "last"),
             },
         )
-        graph = Graph(nodes={"source": GraphNode("test.add_one", {"value": times - 1}), "r": repeat})
+        graph = Graph(
+            nodes={"source": GraphNode("test.add_one", {"value": times - 1}), "r": repeat}
+        )
         result = await make_engine().run(graph_from_wire(graph_to_wire(graph)), ["r"])
         assert result.outputs["r"]["value"].resolve() == (13 if times else 10)
         assert result.outputs["r"]["scan"].resolve() == ([11, 12, 13] if times else [])
@@ -2399,10 +2403,12 @@ def test_repeat_until_stops_after_each_item(items: list[int], expected: list[int
             map_region(),
             kind="repeat",
             inputs={"item": items},
-            body=Graph(nodes={
-                "add": GraphNode("test.add_one", {"value": port("item")}),
-                "even": GraphNode("test.is_even", {"value": Link("add", "out")}),
-            }),
+            body=Graph(
+                nodes={
+                    "add": GraphNode("test.add_one", {"value": port("item")}),
+                    "even": GraphNode("test.is_even", {"value": Link("add", "out")}),
+                }
+            ),
             until_source=Link("even", "result"),
             max_iterations=10,
         )
@@ -2422,9 +2428,14 @@ def test_repeat_until_limit_returns_results_to_downstream() -> None:
             inputs={"value": 3},
             until_source=Link("even", "result"),
             max_iterations=2,
-            outputs={"rounds": RegionOutput(port("index")), "last": RegionOutput(port("index"), "last")},
+            outputs={
+                "rounds": RegionOutput(port("index")),
+                "last": RegionOutput(port("index"), "last"),
+            },
         )
-        graph = Graph(nodes={"r": repeat, "after": GraphNode("test.add_one", {"value": Link("r", "last")})})
+        graph = Graph(
+            nodes={"r": repeat, "after": GraphNode("test.add_one", {"value": Link("r", "last")})}
+        )
         result = await make_engine(events).run(graph, ["after", "r"])
         assert result.outputs["r"]["rounds"].resolve() == [0, 1]
         assert result.outputs["after"]["out"].resolve() == 2

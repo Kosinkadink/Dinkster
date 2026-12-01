@@ -3189,7 +3189,11 @@ class Engine:
         elif region.count_port is not None:
             count_value = inputs[region.count_port]
             count = count_value.resolve()
-            if count_value.type_id != "INT" or isinstance(count, bool) or not isinstance(count, int):
+            if (
+                count_value.type_id != "INT"
+                or isinstance(count, bool)
+                or not isinstance(count, int)
+            ):
                 raise region_error("count must be a nonnegative integer")
             if count < 0:
                 raise region_error("count must be a nonnegative integer")
@@ -3260,7 +3264,9 @@ class Engine:
                         label,
                         {
                             "iteration": index,
-                            "status": "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed",
+                            "status": "cancelled"
+                            if isinstance(exc, asyncio.CancelledError)
+                            else "failed",
                         },
                     )
                 )
@@ -3269,7 +3275,9 @@ class Engine:
                 raise
             self._emit(
                 EngineEvent(
-                    "region_iteration_finished", run_id, label,
+                    "region_iteration_finished",
+                    run_id,
+                    label,
                     {"iteration": index, "status": "completed"},
                 )
             )
@@ -3335,7 +3343,9 @@ class Engine:
                 if region.max_iterations is not None and index >= region.max_iterations:
                     stopped_at_limit = True
                     break
-                body_produced = await run_iteration(index, bindings[index] if bounded else {}, state)
+                body_produced = await run_iteration(
+                    index, bindings[index] if bounded else {}, state
+                )
                 try:
                     collect(body_produced)
                     advance_state(body_produced)
@@ -3353,8 +3363,7 @@ class Engine:
                     body_produced.clear()
             else:
                 stopped_at_limit = (
-                    region.until_source is not None
-                    and iterations_done == region.max_iterations
+                    region.until_source is not None and iterations_done == region.max_iterations
                 )
         elif region.kind == "while":
             assert region.continue_source is not None
@@ -3446,7 +3455,9 @@ class Engine:
         produced[node_id] = outputs
         self._emit(
             EngineEvent(
-                "region_finished", run_id, label,
+                "region_finished",
+                run_id,
+                label,
                 {"iterations": iterations_done, "stoppedAtLimit": stopped_at_limit},
             )
         )
