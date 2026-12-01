@@ -71,6 +71,7 @@ def _mirror(
     damaged_archive: bool = False,
     variant: str = "fixture-cpu",
     target: tuple[str, str] | None = None,
+    source_wheel: bool = False,
 ) -> tuple[dict, dict, dict]:
     root.mkdir(parents=True)
     system, arch = target or (
@@ -88,6 +89,14 @@ def _mirror(
         "url": "https://example.org/fixture_base-1.0-py3-none-any.whl",
         "verification": "lock",
     }
+    if source_wheel:
+        wheel["url"] = "https://example.org/fixture_base-1.0.tar.gz"
+        wheel["source"] = {
+            **_artifact("fixture_base-1.0.tar.gz", b"source archive", key="filename"),
+            "url": wheel["url"],
+            "build-constraints": ["setuptools==82.0.0"],
+            "environment": {"SOURCE_DATE_EPOCH": "315532800"},
+        }
     interpreter = {
         **_artifact("interpreter.tar.gz", b"unused source archive", key="filename"),
         "release": "fixture",
@@ -976,12 +985,16 @@ def test_explicit_inference_retains_selected_wheels_for_exact_recovery(
 
 
 @pytest.mark.parametrize("source", ["origin", "index"])
-@pytest.mark.parametrize("failure", [None, "hash", "size", "missing", "base-hash", "dependency"])
+@pytest.mark.parametrize(
+    "failure", [None, "hash", "size", "missing", "base-hash", "base-source", "dependency"]
+)
 def test_locked_dependencies_use_exact_remote_bytes_and_reuse_the_shared_store(
     tmp_path: Path, source: str, failure: str | None
 ):
     mirror, store, packages = tmp_path / "release", tmp_path / "store", tmp_path / "packages"
-    base, engine, channel = _mirror(mirror)
+    base, engine, channel = _mirror(
+        mirror, source_wheel=source == "origin" or failure == "base-source"
+    )
     packages.mkdir()
     filename = "third_party-7.2-py3-none-any.whl"
     payload = _wheel_payload(
@@ -1018,6 +1031,8 @@ def test_locked_dependencies_use_exact_remote_bytes_and_reuse_the_shared_store(
         )
         fields = ("name", "version", "filename", "size", "sha256", "index", "url")
         base_row = {key: base["wheels"][0][key] for key in fields}
+        if "source" in base["wheels"][0]:
+            base_row["source"] = base["wheels"][0]["source"]
         dependency = {
             **_artifact(filename, payload, key="filename"),
             "name": "third-party",
@@ -1029,6 +1044,8 @@ def test_locked_dependencies_use_exact_remote_bytes_and_reuse_the_shared_store(
         }
         if failure == "base-hash":
             base_row["sha256"] = "a" * 64
+        elif failure == "base-source":
+            base_row["source"] = {**base_row["source"], "sha256": "b" * 64}
         engine["dependencies"] = {
             "fixture-cpu": {"base": base["id"], "wheels": [base_row, dependency]}
         }
@@ -1078,7 +1095,7 @@ def test_locked_dependencies_use_exact_remote_bytes_and_reuse_the_shared_store(
             ).exists() == (failure == "dependency")
             assert not list(store.glob("engines/*/constraints-fixture-cpu.txt"))
             assert not any(".tar.gz" in path for path in requests)
-            if failure == "base-hash":
+            if failure in {"base-hash", "base-source"}:
                 assert not store.exists()
             return
         constraints = acquire(catalog, "fixture-cpu", store, package_index=package_index)
