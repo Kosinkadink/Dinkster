@@ -1631,7 +1631,7 @@ def test_zip_binding_requires_equal_lengths() -> None:
                 "m": region,
             }
         )
-        with pytest.raises(ExecutionError, match="equal-length"):
+        with pytest.raises(ExecutionError, match=r"These lists have different lengths\."):
             await engine.run(graph, ["m"])
 
     run_scenario(scenario())
@@ -1660,12 +1660,14 @@ def test_broadcast_binding_promotes_singleton_across_all_iterations() -> None:
     run_scenario(scenario())
 
 
-def test_broadcast_mixed_empty_lists_fail_naming_empty_ports() -> None:
+def test_broadcast_mixed_empty_lists_fail_explaining_missing_last_item() -> None:
     async def scenario() -> None:
         AddPair.calls.clear()
         engine = make_engine()
         region = broadcast_region(inputs={"left": [], "right": [10]})
-        with pytest.raises(ExecutionError, match="empty element ports: left"):
+        with pytest.raises(
+            ExecutionError, match=r"One list is empty, so there is no last item to repeat\."
+        ):
             await engine.run(Graph(nodes={"m": region}), ["m"])
         assert AddPair.calls == []
 
