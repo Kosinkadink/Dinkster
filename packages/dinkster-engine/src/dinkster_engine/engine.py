@@ -3135,6 +3135,7 @@ class Engine:
         # the cartesian product, deterministic in declared element-port order
         # with the last port varying fastest.
         bindings: list[dict[str, Value]] = []
+        round_count = 0
         if region.element_ports:
             elements: dict[str, tuple[Value, ...]] = {}
             for port in region.element_ports:
@@ -3186,6 +3187,7 @@ class Engine:
                 raise region_error(
                     f"{len(bindings)} bindings exceed max_iterations={region.max_iterations}"
                 )
+            round_count = len(bindings)
         elif region.count_port is not None:
             count_value = inputs[region.count_port]
             count = count_value.resolve()
@@ -3197,7 +3199,7 @@ class Engine:
                 raise region_error("count must be a nonnegative integer")
             if count < 0:
                 raise region_error("count must be a nonnegative integer")
-            bindings = [{} for _ in range(count)]
+            round_count = count
 
         self._emit(
             EngineEvent(
@@ -3210,7 +3212,7 @@ class Engine:
                     "iterations": (
                         None
                         if region.kind == "while" or region.until_source is not None
-                        else len(bindings)
+                        else round_count
                     ),
                 },
             )
@@ -3312,14 +3314,15 @@ class Engine:
             # still bound real resource use, and identical bindings coalesce
             # through single-flight. Gather order is index order regardless
             # of completion order.
-            results: list[dict[str, Mapping[str, Value]] | None] = [None] * len(bindings)
+            results: list[dict[str, Mapping[str, Value]] | None] = [None] * round_count
 
             async def map_step(index: int, binding: Mapping[str, Value]) -> None:
                 results[index] = await run_iteration(index, binding, {})
 
             try:
                 async with asyncio.TaskGroup() as tg:
-                    for index, binding in enumerate(bindings):
+                    for index in range(round_count):
+                        binding = bindings[index] if region.element_ports else {}
                         tg.create_task(map_step(index, binding))
             except* ExecutionError as group:
                 raise group.exceptions[0] from None
@@ -3327,7 +3330,7 @@ class Engine:
                 assert body_produced is not None
                 collect(body_produced)
                 body_produced.clear()
-            iterations_done = len(bindings)
+            iterations_done = round_count
         elif region.kind == "fold":
             for index, binding in enumerate(bindings):
                 body_produced = await run_iteration(index, binding, state)
@@ -3337,14 +3340,14 @@ class Engine:
             iterations_done = len(bindings)
         elif region.kind == "repeat":
             bounded = bool(region.element_ports) or region.count_port is not None
-            count = len(bindings) if bounded else region.max_iterations
+            count = round_count if bounded else region.max_iterations
             assert count is not None
             for index in range(count):
                 if region.max_iterations is not None and index >= region.max_iterations:
                     stopped_at_limit = True
                     break
                 body_produced = await run_iteration(
-                    index, bindings[index] if bounded else {}, state
+                    index, bindings[index] if region.element_ports else {}, state
                 )
                 try:
                     collect(body_produced)
