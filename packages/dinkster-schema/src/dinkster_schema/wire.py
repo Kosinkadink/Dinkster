@@ -1145,8 +1145,8 @@ def schema_signature(schema: NodeSchema) -> str:
     per-port doc and displayName) is excluded for the same reason (hazard H15:
     presentation is pixels, never identity) - renaming a badge or rewording
     a tooltip must never invalidate caches or migrate workflows. Explicit
-    dynamicPrompts state is the sole widget exception because it changes
-    client serialization before submission."""
+    dynamicPrompts state and declared seed limits remain because they change
+    submitted values and per-round seed derivation, respectively."""
 
     def strip_editor_widget(entry: Input) -> Input:
         widget = entry.widget
@@ -1205,7 +1205,7 @@ def schema_signature(schema: NodeSchema) -> str:
             entry["widget"] = {
                 key: value
                 for key, value in seed_widget.items()
-                if key in ("kind", "min", "max", "step", "offset")
+                if key in ("type", "min", "max", "step", "offset")
             }
         dynamic_identity = dynamic_prompts_identity(widget)
         if dynamic_identity is not None:

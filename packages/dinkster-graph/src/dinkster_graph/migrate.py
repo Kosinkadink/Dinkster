@@ -149,6 +149,7 @@ def _apply_case(
     }
     for local_id, helper in case.nodes or ():
         inputs[local_id].update(dict(helper.values))
+    fixed_seeds: dict[str, set[str]] = {local_id: set() for local_id in targets}
     consumed_connections: set[str] = set()
 
     def consume(input_id: str, mapping: MappingSource) -> None:
@@ -165,6 +166,8 @@ def _apply_case(
         present, value = _mapped_value(mapping, source)
         if present:
             inputs[local_id][port] = value
+            if mapping.kind != "constant" and mapping.input in source.fixed_seed_inputs:
+                fixed_seeds[local_id].add(port)
             consume(mapping.input, mapping)
     input_membership: dict[str, dict[str, tuple[str, ...]]] = {local_id: {} for local_id in targets}
     for raw, mapping in case.input_families:
@@ -254,7 +257,19 @@ def _apply_case(
                     (
                         target_suffix,
                         mapping.inputs,
-                        replace(source, inputs=source_inputs, slot_variants=source_variants),
+                        replace(
+                            source,
+                            inputs=source_inputs,
+                            slot_variants=source_variants,
+                            fixed_seed_inputs=tuple(
+                                input_id
+                                for input_id in mapping.source_template
+                                if prefix
+                                + suffix
+                                + ("" if len(mapping.source_template) == 1 else "." + input_id)
+                                in source.fixed_seed_inputs
+                            ),
+                        ),
                     )
                 )
         if _stores_members(schemas[targets[local_id][1]], family_id):
@@ -270,9 +285,16 @@ def _apply_case(
                 present, value = _mapped_value(value_mapping, member_source)
                 if present:
                     inputs[local_id][port] = value
+                    if (
+                        value_mapping.kind != "constant"
+                        and value_mapping.input in member_source.fixed_seed_inputs
+                    ):
+                        fixed_seeds[local_id].add(port)
             if suffix in spread_items:
                 port = f"{member_path}.{mapping.member_input}" if family.records else member_path
                 inputs[local_id][port] = spread_items[suffix]
+                if mapping.source_input in source.fixed_seed_inputs:
+                    fixed_seeds[local_id].add(port)
     for input_id, value in source.inputs.items():
         if isinstance(value, Link) and input_id not in consumed_connections:
             raise ValueError(f"replacement would drop incoming connection {input_id!r}")
@@ -284,6 +306,7 @@ def _apply_case(
         from_local, output = address(internal.from_address)
         to_local, port = address(internal.to)
         inputs[to_local][port] = Link(targets[from_local][0], output)
+        fixed_seeds[to_local].discard(port)
 
     outputs: dict[str, Link] = {}
     for target, old_output in case.outputs:
@@ -343,6 +366,7 @@ def _apply_case(
             output_members=membership,
             slot_variants=variants[local_id],
             schema_signature=schema_signature(schemas[target_type]),
+            fixed_seed_inputs=tuple(sorted(fixed_seeds[local_id])),
         )
     target_ids = {target_id for target_id, _ in targets.values()}
     for key, node in tuple(nodes.items()):

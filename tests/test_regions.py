@@ -41,11 +41,14 @@ from dinkster_schema import (
     ComboWidget,
     Group,
     Input,
+    MappingSource,
     Named,
     Node,
     NodeSchema,
     NumberWidget,
     Output,
+    ReplacementCase,
+    ReplacementRule,
     SelectorSpec,
     TypeExpr,
     build_node_types,
@@ -2493,6 +2496,18 @@ def test_repeat_seeds_follow_whole_round_path(nested: bool, sequential: bool) ->
         def define_schema(cls) -> NodeSchema:
             return NodeSchema(
                 node_type="test.seed_value",
+                replacements=(
+                    ReplacementRule(
+                        from_type="test.old_seed",
+                        cases=(
+                            ReplacementCase.build(
+                                "test.seed_value",
+                                inputs={"value": MappingSource.copy("outside")},
+                                outputs={"value": "value"},
+                            ),
+                        ),
+                    ),
+                ),
                 body=(
                     Input("value", INT, widget=NumberWidget(min=0, max=65535), seed=True),
                     Input(
@@ -2518,7 +2533,7 @@ def test_repeat_seeds_follow_whole_round_path(nested: bool, sequential: bool) ->
             nodes={
                 "source": GraphNode("test.seed_value", {"value": 7, "stepped": 9, "seed": 7}),
                 "receiver": GraphNode("test.seed_value", {"value": Link("source", "value")}),
-                "fixed": GraphNode("test.seed_value", {"value": 7}, fixed_seed_inputs=("value",)),
+                "fixed": GraphNode("test.old_seed", {"outside": 7}, fixed_seed_inputs=("outside",)),
             }
         )
         inner = RegionNode(
