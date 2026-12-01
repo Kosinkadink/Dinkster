@@ -617,7 +617,13 @@ def _start_engine(
             )
         time.sleep(_POLL_INTERVAL)
     stop_engine(root, name, generation=generation)
-    raise _startup_failure(f"engine {name} did not become ready", None, log_path, log_offset)
+    raise _startup_failure(
+        f"engine {name} did not become ready",
+        None,
+        log_path,
+        log_offset,
+        reason={"code": "startup-timeout"},
+    )
 
 
 def _startup_failure(
