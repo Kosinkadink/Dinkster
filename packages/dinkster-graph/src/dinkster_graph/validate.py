@@ -1071,8 +1071,13 @@ def _validate_level(level: _Level, diags: list[Diagnostic]) -> None:
     origins: set[tuple[str, str]] = set()
     for key, source in level.graph.seed_fields.items():
         schema = level.schemas.get(source.node_type)
-        spec = None if schema is None else schema.input(source.input_id)
+        try:
+            spec = None if schema is None else source.input(schema)
+        except ElaborationError:
+            spec = None
         node = level.graph.nodes.get(source.node_id)
+        actual_schema = level.effective.get(source.node_id)
+        actual_spec = None if actual_schema is None else actual_schema.input(source.input_id)
         origin = (source.node_id, source.input_id)
         if (
             not key
@@ -1089,6 +1094,9 @@ def _validate_level(level: _Level, diags: list[Diagnostic]) -> None:
                     not isinstance(node, GraphNode)
                     or node.node_type != source.node_type
                     or node.inputs.get(source.input_id) != Link(SEEDS_NODE_ID, key)
+                    or actual_spec is None
+                    or not actual_spec.seed
+                    or actual_spec.widget != spec.widget
                 )
             )
         ):

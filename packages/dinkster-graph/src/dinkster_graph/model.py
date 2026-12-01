@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Literal, cast
 
-from dinkster_schema import TypeExpr
+from dinkster_schema import Input, NodeSchema, TypeExpr, elaborate
 from dinkster_values import CORE_INT
 
 
@@ -195,6 +195,19 @@ class SeedField:
     node_type: str
     input_id: str
     value: int
+    context: GraphNode | None = None
+
+    def input(self, schema: NodeSchema) -> Input | None:
+        """Resolve the declaration using recorded membership, even without execution."""
+        if self.context is None:
+            return schema.input(self.input_id)
+        return elaborate(
+            schema,
+            self.context.inputs,
+            self.context.output_members,
+            self.context.slot_variants,
+            formulas=False,
+        ).input(self.input_id)
 
 
 @dataclass(frozen=True)
@@ -269,5 +282,18 @@ def snapshot_graph(graph: Graph) -> Graph:
 
     return Graph(
         nodes=MappingProxyType({node_id: copy_node(node) for node_id, node in graph.nodes.items()}),
-        seed_fields=MappingProxyType(dict(graph.seed_fields)),
+        seed_fields=MappingProxyType(
+            {
+                key: SeedField(
+                    source.node_id,
+                    source.node_type,
+                    source.input_id,
+                    source.value,
+                    cast(GraphNode, copy_node(source.context))
+                    if source.context is not None
+                    else None,
+                )
+                for key, source in graph.seed_fields.items()
+            }
+        ),
     )

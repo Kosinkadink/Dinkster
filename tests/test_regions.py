@@ -40,6 +40,7 @@ from dinkster_graph.model import BindingMode
 from dinkster_schema import (
     ABSENT,
     AbsentOutput,
+    Choice,
     ComboWidget,
     Group,
     Input,
@@ -48,6 +49,7 @@ from dinkster_schema import (
     Node,
     NodeSchema,
     NumberWidget,
+    Option,
     Output,
     ReplacementCase,
     ReplacementRule,
@@ -2599,15 +2601,44 @@ def test_repeat_seeds_follow_whole_round_path(nested: bool, sequential: bool) ->
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize("source_state", ["running", "skipped", "omitted", "wired", "absent"])
+@pytest.mark.parametrize(
+    "source_state", ["running", "skipped", "omitted", "wired", "absent", "grouped"]
+)
 def test_seed_field_taps_share_round_values_without_source_execution(source_state: str) -> None:
     class SeedSource(Node):
         @classmethod
         def define_schema(cls) -> NodeSchema:
+            seed = Input("seed", INT, seed=True, widget=NumberWidget(min=0, max=65535))
+            if source_state == "grouped":
+                return NodeSchema(
+                    node_type="test.seed_source",
+                    body=(
+                        Choice(
+                            "mode",
+                            (
+                                Option(
+                                    "small",
+                                    (
+                                        Input(
+                                            "seed",
+                                            INT,
+                                            seed=True,
+                                            widget=NumberWidget(min=0, max=15),
+                                        ),
+                                    ),
+                                ),
+                                Option(
+                                    "large", (Group("seeds", value=seed, keys=Named(("first",))),)
+                                ),
+                            ),
+                        ),
+                        Output("value", INT),
+                    ),
+                )
             return NodeSchema(
                 node_type="test.seed_source",
                 body=(
-                    Input("seed", INT, seed=True, widget=NumberWidget(min=0, max=65535)),
+                    seed,
                     Input("required", INT),
                     Output("value", INT),
                 ),
@@ -2645,7 +2676,8 @@ def test_seed_field_taps_share_round_values_without_source_execution(source_stat
             "receiver": GraphNode("test.seed_receiver", {"seed": incoming}),
             "plain": GraphNode("test.add_pair", {"a": incoming, "b": 0}),
         }
-        if source_state != "omitted":
+        omitted = source_state in ("omitted", "grouped")
+        if not omitted:
             nodes["source"] = GraphNode(
                 "test.seed_source",
                 {
@@ -2656,7 +2688,19 @@ def test_seed_field_taps_share_round_values_without_source_execution(source_stat
         body = Graph(
             nodes,
             seed_fields={
-                "source-seed": SeedField("source", "test.seed_source", "seed", 7),
+                "source-seed": SeedField(
+                    "source",
+                    "test.seed_source",
+                    "mode.seeds.first" if source_state == "grouped" else "seed",
+                    7,
+                    GraphNode(
+                        "test.seed_source",
+                        {"mode.seeds.first": None},
+                        slot_variants={"mode": "large"},
+                    )
+                    if source_state == "grouped"
+                    else None,
+                ),
             }
             if source_state not in ("wired", "absent")
             else {},
@@ -2665,7 +2709,7 @@ def test_seed_field_taps_share_round_values_without_source_execution(source_stat
             "seed": RegionOutput(Link("receiver", "value")),
             "plain": RegionOutput(Link("plain", "out")),
         }
-        if source_state != "omitted":
+        if not omitted:
             outputs["source"] = RegionOutput(Link("source", "value"))
         else:
             outputs["source"] = RegionOutput(binding)
@@ -2710,7 +2754,7 @@ def test_seed_field_taps_share_round_values_without_source_execution(source_stat
         )
         if source_state == "skipped":
             assert all(f"loop[{i}]/source" in result.skipped for i in range(3))
-        if source_state == "omitted":
+        if omitted:
             assert result.outputs["loop"]["source"].resolve() == expected
 
     run_scenario(scenario())

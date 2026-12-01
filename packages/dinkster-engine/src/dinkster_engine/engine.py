@@ -2573,7 +2573,7 @@ class Engine:
             fields: dict[str, Value] = {}
             for key, source in graph.seed_fields.items():
                 schema = self._schemas_for(run_id)[source.node_type]
-                spec = schema.input(source.input_id)
+                spec = source.input(schema)
                 assert spec is not None and spec.seed
                 widget = spec.widget
                 assert isinstance(widget, NumberWidget)
