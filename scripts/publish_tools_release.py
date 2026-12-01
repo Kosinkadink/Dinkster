@@ -37,6 +37,9 @@ def publish(release: Path) -> None:
     preview = os.environ.get("GITHUB_REF", "").startswith(
         "refs/tags/tools-node-declaration-preview-"
     )
+    engine_preview = os.environ.get("GITHUB_REF", "") == (
+        f"refs/tags/engine-node-declaration-preview-{manifest['commit']}"
+    )
     if (
         os.environ.get("GITHUB_REPOSITORY") != "Kosinkadink/Dinkster"
         or (
@@ -44,11 +47,23 @@ def publish(release: Path) -> None:
             and re.fullmatch(r"refs/tags/v[0-9]+\.[0-9]+\.[0-9]+", os.environ.get("GITHUB_REF", ""))
             is None
             and not preview
+            and not engine_preview
         )
         or os.environ.get("GITHUB_EVENT_NAME") != "push"
         or os.environ.get("GITHUB_SHA") != manifest["commit"]
     ):
         raise ValueError("tools publication requires the exact repository main or release-tag push")
+    if engine_preview:
+        subprocess.run(
+            [
+                "git",
+                "merge-base",
+                "--is-ancestor",
+                manifest["commit"],
+                "origin/feature/node-declaration",
+            ],
+            check=True,
+        )
     public = os.environ["R2_PUBLIC_BASE_URL"].rstrip("/")
     if preview:
         root = Path(__file__).resolve().parents[1]
@@ -259,8 +274,10 @@ def publish(release: Path) -> None:
         if preview:
             print(f"Published preview tools {label}: {digest}; no channel changed")
             return
-        if os.environ["GITHUB_REF"].startswith("refs/tags/v"):
-            print(f"Published version-tag tools {label}: {digest}; engine publication moves Stable")
+        if os.environ["GITHUB_REF"].startswith("refs/tags/v") or engine_preview:
+            print(
+                f"Published release tools {label}: {digest}; engine publication moves the channel"
+            )
             return
         channel = verify_channel(read_metadata(public, "channels/nightly.json"), "nightly")
         Channel.parse(channel)
