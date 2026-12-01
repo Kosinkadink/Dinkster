@@ -996,12 +996,13 @@ def test_home_shutdown_reaps_pending_setup_plans(
             sys.executable,
             "-I",
             "-c",
-            "import threading; print('ready', flush=True); threading.Event().wait()",
+            "import sys, threading; sys.stdout.buffer.write(b'ready\\n'); "
+            "sys.stdout.buffer.flush(); threading.Event().wait()",
             **kwargs,
         )
+        children.append(child)
         assert child.stdout is not None
         assert await child.stdout.readline() == b"ready\n"
-        children.append(child)
         ready.set()
         return child
 
@@ -1040,7 +1041,7 @@ def test_home_shutdown_reaps_pending_setup_plans(
                 )
             closing = None
             try:
-                await ready.wait()
+                await asyncio.wait_for(ready.wait(), timeout=30)
                 if request_kind == "cancelled-plan":
                     request.cancel()
                 closing = asyncio.ensure_future(client.post("/supervisor/shutdown"))
