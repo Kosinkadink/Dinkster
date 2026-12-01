@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from functools import cached_property
 from math import prod
 from typing import cast
@@ -13,6 +14,7 @@ from dinkster_schema.body import Choice, Count, Formula, Group, scope_rows
 from dinkster_schema.flatten import (
     Flattened,
     FlattenError,
+    InputSite,
     OutputSite,
     flatten_body,
     site_evaluator,
@@ -284,6 +286,9 @@ class ListCounts:
             spec = next((item for item in flat.inputs if item.id == port), None)
             if spec is None:
                 return None
+            site = next(site for site in flat.sites if site.input.id == port)
+            if not self._membership_known(node_id, node, flat, port, site):
+                return None
             if self.on_input_read is not None:
                 self.on_input_read(node_id, port)
             value = node.inputs.get(port, spec.default)
@@ -310,23 +315,8 @@ class ListCounts:
         if output is None or output.optional:
             return None
         site = next(site for site in flat.output_sites if site.output.id == port)
-        for index, frame in enumerate(site.frames[:-1]):
-            for row in scope_rows(frame.rows):
-                if not isinstance(row, (Group, Choice)):
-                    continue
-                path = frame.prefix + row.id
-                if not port.startswith(path + "."):
-                    continue
-                ancestor = OutputSite(output, site.frames[: index + 1])
-                if isinstance(row, Group) and isinstance(row.grows, Count):
-                    size = self._formula(node_id, node, flat, port, row.grows.formula, ancestor)
-                    position = site.frames[index + 1].index
-                    if type(size) is not int or position is None or position >= size:
-                        return None
-                elif isinstance(row, Choice) and row.leader is not None:
-                    chosen = self._formula(node_id, node, flat, port, row.leader, ancestor)
-                    if not isinstance(chosen, str) or chosen != dict(flat.choices).get(path):
-                        return None
+        if not self._membership_known(node_id, node, flat, port, site):
+            return None
         expr = self.output_types.get(node_id, {}).get(port, output.type)
         if expr.cardinality() == "scalar":
             return 1
@@ -377,6 +367,33 @@ class ListCounts:
             return value if type(value) is int else None
         return None
 
+    def _membership_known(
+        self,
+        node_id: str,
+        node: GraphNode,
+        flat: Flattened,
+        port: str,
+        site: InputSite | OutputSite,
+    ) -> bool:
+        for index, frame in enumerate(site.frames[:-1]):
+            for row in scope_rows(frame.rows):
+                if not isinstance(row, (Group, Choice)):
+                    continue
+                path = frame.prefix + row.id
+                if not port.startswith(path + "."):
+                    continue
+                ancestor = replace(site, frames=site.frames[: index + 1])
+                if isinstance(row, Group) and isinstance(row.grows, Count):
+                    size = self._formula(node_id, node, flat, port, row.grows.formula, ancestor)
+                    position = site.frames[index + 1].index
+                    if type(size) is not int or position is None or position >= size:
+                        return False
+                elif isinstance(row, Choice) and row.leader is not None:
+                    chosen = self._formula(node_id, node, flat, port, row.leader, ancestor)
+                    if not isinstance(chosen, str) or chosen != dict(flat.choices).get(path):
+                        return False
+        return True
+
     def _region_output(self, node_id: str, node: RegionNode, port: str) -> int | None:
         output = node.outputs.get(port)
         if output is None or node.kind == "while" or not node.element_ports:
@@ -425,7 +442,7 @@ class ListCounts:
         flat: Flattened,
         port: str,
         formula: Formula,
-        site: OutputSite | None = None,
+        site: InputSite | OutputSite | None = None,
     ) -> object:
         schema = self.schemas[node.node_type]
         if site is None:

@@ -1153,6 +1153,98 @@ def test_run_selected_output_membership_does_not_supply_workflow_counts() -> Non
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize("payload", ([], [2, 5, 9]))
+@pytest.mark.parametrize("authored_size", (None, 0, 1))
+@pytest.mark.parametrize("lookup_size", (False, True))
+def test_choice_input_counts_require_workflow_known_membership(
+    payload: list[int], authored_size: int | None, lookup_size: bool
+) -> None:
+    from dinkster_engine import GraphValidationError
+    from dinkster_graph import graph_from_wire, snapshot_graph, validate
+    from dinkster_graph.counts import ListCounts
+    from dinkster_schema import Choice, Option, Rule
+
+    items = TypeExpr.list_of(INT)
+    schema = NodeSchema(
+        "source",
+        body=(
+            Input(
+                "size",
+                INT,
+                default=0,
+                automatic=Lookup("pack.size") if lookup_size else Formula("0"),
+            ),
+            Choice(
+                "mode",
+                options=(
+                    Option("empty", rows=(Input("payload", items, default=payload),)),
+                    Option("full"),
+                ),
+                leader=Formula("'full' if size else 'empty'"),
+            ),
+            Input("count", INT, default=73, automatic=Formula("list_count(mode.payload)")),
+            Output("out", INT),
+        ),
+        validate=(Rule(Formula("list_count(mode.payload) > 0"), "Empty", severity="error"),),
+    )
+
+    class Source(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return schema
+
+        @classmethod
+        def execute(cls, *, count: int, **_kwargs: object) -> Mapping[str, object]:
+            return {"out": count}
+
+    schemas = {"source": schema}
+    registry = TypeRegistry()
+    register_core_types(registry)
+    engine = Engine(
+        schemas=schemas,
+        registry=registry,
+        worker=InProcessWorker(build_node_types([Source]), registry),
+        cache=MemoryLRUCache(),
+    )
+    expected = None if authored_size == 1 or authored_size is None and lookup_size else len(payload)
+
+    async def lookup(*_args: object) -> object:
+        return 0
+
+    async def scenario() -> None:
+        graph = Graph(
+            {
+                "source": GraphNode(
+                    "source", {} if authored_size is None else {"size": authored_size}
+                )
+            }
+        )
+        before = graph_to_wire(graph)
+        prepared, _, _ = await resolve_run_values(graph, ["source"], schemas, call_lookup=lookup)
+        replays = (
+            prepared,
+            snapshot_graph(prepared),
+            graph_from_wire(graph_to_wire(prepared)),
+        )
+        for replay in (graph, *replays):
+            assert ListCounts(replay, schemas).input("source", "mode.payload") == expected
+            assert [
+                d.message for d in validate(replay, schemas, ["source"]) if d.code == "rule-failed"
+            ] == (["source: Empty"] if expected == 0 else [])
+        for replay in replays:
+            if expected == 0:
+                with pytest.raises(GraphValidationError):
+                    await engine.run(replay, ["source"])
+            else:
+                result = await engine.run(replay, ["source"])
+                assert result.outputs["source"]["out"].resolve() == (
+                    73 if expected is None else expected
+                )
+        assert graph_to_wire(graph) == before
+
+    run_scenario(scenario())
+
+
 def test_choice_led_counts_correct_the_source_before_the_reader_runs() -> None:
     from dinkster_graph import graph_from_wire, snapshot_graph
     from dinkster_graph.counts import ListCounts
