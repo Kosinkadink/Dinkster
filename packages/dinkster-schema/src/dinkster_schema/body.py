@@ -48,7 +48,9 @@ from .model import (
     CompositorWidget,
     CurveWidget,
     Input,
+    MirrorBinding,
     MultiComboWidget,
+    NodeSchema,
     NumberWidget,
     Output,
     OutputProbeSpec,
@@ -178,10 +180,13 @@ class Formula:
     schema is checked as a whole."""
 
     text: str
+    fallback: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(cast("object", self.text), str) or not self.text.strip():
             raise ValueError("a formula is non-empty text")
+        if self.fallback is not None and not isinstance(cast("object", self.fallback), str):
+            raise ValueError("a formula fallback must be text")
 
 
 type TextOrFormula = str | Formula
@@ -869,7 +874,7 @@ class Button:
     """Runs its steps when pressed. In ``NodeSchema.menu`` it is an item of the node's menu."""
 
     id: str
-    label: str
+    label: TextOrFormula
     steps: tuple[Step, ...]
     enabled: FlagOrFormula = True
     disabled_reason: TextOrFormula = ""
@@ -879,7 +884,8 @@ class Button:
 
     def __post_init__(self) -> None:
         check_layout_id(self.id, "button id")
-        if not isinstance(cast("object", self.label), str) or not self.label:
+        check_text_or_formula(self.label, f"button {self.id} label")
+        if self.label == "":
             raise ValueError(f"button {self.id}: a button needs a label, even with an icon")
         if not self.steps:
             raise ValueError(f"button {self.id}: a button needs at least one step")
@@ -1237,7 +1243,9 @@ class Described:
                 raise ValueError(f"described {self.id}: kind {kind.id} is declared twice")
             seen.add(kind.id)
             if isinstance(kind, Output) and (
-                kind.represents is not None or kind.known_value is not None
+                kind.represents is not None
+                or kind.known_value is not None
+                or kind.mirror is not None
             ):
                 raise ValueError(f"described {self.id}: kind {kind.id} cannot carry estimates")
         check_flag_or_formula(self.visible, f"described {self.id} visible")
@@ -1570,6 +1578,48 @@ def declared_calls(body: tuple[BodyRow, ...], menu: tuple[Button, ...] = ()) -> 
                 yield step
 
 
+def declared_calls_with_secrets(
+    body: tuple[BodyRow, ...], menu: tuple[Button, ...] = ()
+) -> Iterator[tuple[Call, frozenset[int]]]:
+    """Calls and their direct secret arguments, respecting each button's field scope."""
+
+    def visit(
+        rows: tuple[BodyRow | Use, ...], inherited: frozenset[str], buttons: tuple[Button, ...] = ()
+    ) -> Iterator[tuple[Call, frozenset[int]]]:
+        scoped = tuple(scope_rows(rows))
+        secrets = (inherited - formula_names(rows).names.keys()) | {
+            row.id for row in scoped if isinstance(row, Input) and row.secret
+        }
+        for row in (*scoped, *buttons):
+            if isinstance(row, Button):
+                for step in row.steps:
+                    if isinstance(step, Call):
+                        yield (
+                            step,
+                            frozenset(
+                                index
+                                for index, argument in enumerate(step.args)
+                                if isinstance(argument, str) and argument in secrets
+                            ),
+                        )
+            elif isinstance(row, Group):
+                yield from visit(
+                    (row.value,) if row.value is not None else row.member or (), secrets
+                )
+            elif isinstance(row, Choice):
+                for option in row.options:
+                    yield from visit(option_rows(row, option.key), secrets)
+            elif isinstance(row, TypeChoice):
+                if row.variants is None:
+                    yield from visit(row.rows, secrets)
+                for variant in row.variants or ():
+                    yield from visit((*row.rows, *variant.rows), secrets)
+            elif isinstance(row, Described):
+                yield from visit(row.kinds, secrets)
+
+    yield from visit(body, frozenset(), menu)
+
+
 def replace_rows[R: BodyRow | Use](
     rows: tuple[R, ...], by_id: Mapping[str, Input]
 ) -> tuple[R, ...]:
@@ -1711,9 +1761,11 @@ ON_EDIT_STEPS: Final = (Set, Reset, Swap, SetEach)
 """The steps a field's change may apply: those that set fields and nothing else."""
 
 
-def _formulas_in(value: object) -> Iterator[Formula | Lookup | _Steps]:
+def _formulas_in(value: object, *, text: bool = False) -> Iterator[Formula | Lookup | _Steps]:
     """Formulas, lookups and step lists in a row's own fields, not in the rows it holds."""
     if isinstance(value, (Formula, Lookup)):
+        if isinstance(value, Formula) and value.fallback is not None and not text:
+            raise ValueError("a formula fallback is allowed only on a text presentation property")
         yield value
     elif isinstance(value, (tuple, list)):
         for item in cast("tuple[object, ...]", value):
@@ -1732,6 +1784,8 @@ def _own_fields(
     for item in dataclasses.fields(cast("Any", row)):
         if (rows_apart and item.name in _CHILD_FIELDS) or item.name in skip:
             continue
+        if isinstance(row, Output) and item.name == "mirror":
+            continue
         inner = getattr(row, item.name)
         if item.name in _STEP_FIELDS:
             yield _Steps(
@@ -1740,7 +1794,11 @@ def _own_fields(
                 owner=cast("str", getattr(row, "id", "")),
             )
         else:
-            yield from _formulas_in(inner)
+            yield from _formulas_in(
+                inner,
+                text=item.name
+                in {"label", "tooltip", "text", "placeholder", "member_label", "disabled_reason"},
+            )
 
 
 def _refuse_outside_run(formula: Formula, scope: FormulaScope, where: str) -> None:
@@ -1780,14 +1838,15 @@ def _refuse_automatic_outside_run(row: Input, scope: FormulaScope) -> None:
                 )
 
 
-def _names_read(formula: Formula, scope: FormulaScope) -> set[str]:
+def formula_reads(formula: Formula, scope: FormulaScope) -> set[str]:
     """The names a formula reads, itself or through a derived formula."""
     names: set[str] = set()
     pending = [parse_formula(formula.text, scope)]
     while pending:
         compiled = pending.pop()
+        functions = {node.func for node in ast.walk(compiled.tree) if isinstance(node, ast.Call)}
         for node in ast.walk(compiled.tree):
-            if isinstance(node, (ast.Name, ast.Attribute)):
+            if isinstance(node, (ast.Name, ast.Attribute)) and node not in functions:
                 names.add(ast.unparse(node))
         pending.extend(compiled.derived.values())
     return names
@@ -1804,13 +1863,13 @@ def _refuse_automatic_circle(rows: tuple[BodyRow | Use, ...], scope: FormulaScop
     reads: dict[str, set[str]] = {}
     for input_id, declared in automatic.items():
         if isinstance(declared, Formula):
-            names = _names_read(declared, scope)
+            names = formula_reads(declared, scope)
         else:
             assert isinstance(declared, Lookup)
             names = set[str]()
             for argument in declared.args:
                 if isinstance(argument, Formula):
-                    names |= _names_read(argument, scope)
+                    names |= formula_reads(argument, scope)
                 else:
                     names.add(argument)
         reads[input_id] = names & automatic.keys()
@@ -1867,9 +1926,16 @@ def _calls_key(formula: CompiledFormula) -> bool:
 class _FormulaCheck:
     """Checks every formula and lookup argument against the scope of its row."""
 
-    def __init__(self, tables: Mapping[str, object], derived: Mapping[str, str]) -> None:
+    def __init__(
+        self,
+        tables: Mapping[str, object],
+        derived: Mapping[str, str],
+        mirror_names: Mapping[str, str] | None = None,
+    ) -> None:
         self.tables = tables
         self.derived = derived
+        self.mirror_names = mirror_names or {}
+        self.mirror_derived: set[str] = set()
         self.members: dict[str, tuple[BodyRow, ...]] = {}
         """The member rows of each group a step may name here, by its id."""
         self.inputs: dict[str, Input] = {}
@@ -1908,6 +1974,9 @@ class _FormulaCheck:
             fields=frozenset(fields | own.fields),
             counted=frozenset(counted | own.counted),
         )
+        for alias in self.mirror_names:
+            if alias in names or alias in self.tables or alias in self.derived:
+                raise ValueError(f"mirror alias {alias!r} collides with a row, table or formula")
         if not check_rows:
             return scope
         _check_curve_histograms(rows)
@@ -1935,6 +2004,15 @@ class _FormulaCheck:
         return scope
 
     def row(self, row: BodyRow, scope: FormulaScope) -> None:
+        if isinstance(row, Output) and row.mirror is not None:
+            compiled = parse_formula(
+                row.mirror.text, replace(scope, mirror_names=self.mirror_names)
+            )
+            pending = [compiled]
+            while pending:
+                item = pending.pop()
+                self.mirror_derived.update(item.derived)
+                pending.extend(item.derived.values())
         if isinstance(row, Group):
             self.check(_own_fields(row, frozenset({"member_label"})), scope)
             if isinstance(row.grows, Count):
@@ -1943,7 +2021,7 @@ class _FormulaCheck:
                 row.member if row.member is not None else (cast("BodyRow", row.value),)
             )
             member_scope = self.scope(member_rows, scope, in_member=True)
-            self.check(_formulas_in(row.member_label), member_scope)
+            self.check(_formulas_in(row.member_label, text=True), member_scope)
             if isinstance(row.keys, Numbered) and isinstance(row.member_label, Formula):
                 if _calls_key(parse_formula(row.member_label.text, member_scope)):
                     raise ValueError(
@@ -1996,6 +2074,10 @@ class _FormulaCheck:
         name = function_name(function)
         for argument in args:
             if isinstance(argument, Formula):
+                if argument.fallback is not None:
+                    raise ValueError(
+                        "a formula fallback is allowed only on a text presentation property"
+                    )
                 _refuse_counted(parse_formula(argument.text, scope), scope)
             elif argument in scope.counted:
                 raise ValueError(
@@ -2294,8 +2376,7 @@ def _parameters(function: Callable[..., object], *, pack: bool) -> list[tuple[st
                 raise ValueError(
                     f"{name}: parameter {parameter.name} ({_annotation_text(annotation)}) is "
                     "not int, float, bool, str, a list of one of those, or AssetRef, "
-                    "after an optional first CallContext. "
-                    "Secrets for pack functions are not built yet"
+                    "after an optional first CallContext"
                 )
             raise ValueError(
                 f"{name}: parameter {parameter.name} ({_annotation_text(annotation)}) is not "
@@ -2368,11 +2449,47 @@ def top_level_rows(
     return inputs, outputs
 
 
+def _check_mirror_bindings(
+    rows: tuple[BodyRow | Use, ...], bindings: Mapping[str, MirrorBinding]
+) -> dict[str, str]:
+    paths: dict[str, int] = {}
+
+    def visit(rows: tuple[BodyRow | Use, ...], prefix: str, groups: int) -> None:
+        for row in scope_rows(rows):
+            if not isinstance(row, (Input, Group, Choice, TypeChoice)):
+                continue
+            path = f"{prefix}{row.id}"
+            if isinstance(row, Input):
+                paths[path] = groups
+            elif isinstance(row, Group):
+                if isinstance(row.value, Input):
+                    paths[path] = groups + 1
+                elif row.member is not None:
+                    visit(row.member, f"{path}.", groups + 1)
+            elif isinstance(row, Choice):
+                visit(choice_scope_rows(row), f"{path}.", groups)
+            else:
+                paths[path] = groups
+                visit(row.rows, f"{path}.", groups)
+                for variant in row.variants or ():
+                    visit(variant.rows, f"{path}.", groups)
+
+    visit(rows, "", 0)
+    for alias, binding in bindings.items():
+        groups = paths.get(binding.input)
+        if groups is None:
+            raise ValueError(f"mirror alias {alias!r} names no declared input path")
+        if binding.members and groups != 1:
+            raise ValueError(f"mirror alias {alias!r} must collect exactly one group")
+    return {alias: binding.shape for alias, binding in bindings.items()}
+
+
 def check_body(
     body: tuple[BodyRow, ...],
     *,
     tables: Mapping[str, object] | None = None,
     derived: Mapping[str, Formula] | None = None,
+    mirror_bindings: Mapping[str, MirrorBinding] | None = None,
     validate: tuple[Rule, ...] = (),
     title_suffix: TextOrFormula = "",
     menu: tuple[Button, ...] = (),
@@ -2389,11 +2506,14 @@ def check_body(
         check_id(name, "derived formula name")
         if not isinstance(cast("object", formula), Formula):
             raise ValueError(f"derived {name}: is a Formula")
+        if formula.fallback is not None:
+            raise ValueError("a formula fallback is allowed only on a text presentation property")
         derived_text[name] = formula.text
     for name in tables:
         check_id(name, "table name")
     top = formula_names(body)
-    check_scope(FormulaScope(names=top.names, tables=tables, derived=derived_text))
+    check_scope(FormulaScope(names=top.names, tables=tables))
+    mirror_names = _check_mirror_bindings(body, mirror_bindings or {})
     for rule in validate:
         if not isinstance(cast("object", rule), Rule):
             raise ValueError("a node's validate holds Rule rows")
@@ -2401,12 +2521,225 @@ def check_body(
     menu_ids = [button.id for button in menu]
     if len(set(menu_ids)) != len(menu_ids):
         raise ValueError("menu: two buttons share an id")
-    check = _FormulaCheck(tables, derived_text)
+    check = _FormulaCheck(tables, derived_text, mirror_names)
     scope = check.scope(body, None, in_member=False)
-    check.check(_formulas_in((validate, title_suffix)), scope)
+    check.check(_formulas_in(validate), scope)
+    check.check(_formulas_in(title_suffix, text=True), scope)
     for rule in validate:
         _refuse_outside_run(rule.check, scope, "validate rule")
     for button in menu:
         if not isinstance(cast("object", button), Button):
             raise ValueError("a node's menu holds Button rows")
         check.row(button, scope)
+    ordinary = FormulaScope(names=top.names, tables=tables, derived=derived_text)
+    for name, text in derived_text.items():
+        if name not in check.mirror_derived:
+            parse_formula(text, ordinary)
+
+
+@dataclass
+class _LimitScope:
+    formula: FormulaScope
+    own_names: set[str]
+    parent: _LimitScope | None
+    bindings: dict[str, list[int]] = field(default_factory=dict[str, list[int]])
+
+    def resolve(self, name: str) -> list[int]:
+        if name in self.own_names:
+            return self.bindings.get(name, [])
+        return [] if self.parent is None else self.parent.resolve(name)
+
+
+def numeric_limit_diagnostics(schema: NodeSchema) -> list[dict[str, object]]:
+    """Advisory declaration cycles, without evaluating values or refusing a node.
+
+    Every group member is checked as a template. Separate variant scopes keep
+    identically named fields in mutually exclusive variants from sharing edges.
+    """
+    from .flatten import apply_use
+
+    check = _FormulaCheck(schema.tables, {key: value.text for key, value in schema.derived.items()})
+    sites: list[tuple[Input | State | Choice, str, _LimitScope]] = []
+    conditions: list[dict[str, str]] = []
+    limits: list[tuple[int, str, Formula | Lookup, dict[str, str]]] = []
+    widgets: list[tuple[int, object, dict[str, str]]] = []
+
+    def placed(rows: tuple[BodyRow | Use, ...], shared: dict[str, BodyRow]) -> tuple[BodyRow, ...]:
+        result: list[BodyRow] = []
+        for row in rows:
+            if isinstance(row, Use):
+                result.append(apply_use(shared[row.id], row))
+            elif isinstance(row, (Section, Row)):
+                result.append(replace(row, rows=placed(row.rows, shared)))
+            else:
+                result.append(row)
+        return tuple(result)
+
+    def collect(
+        rows: tuple[BodyRow | Use, ...],
+        parent: _LimitScope | None,
+        prefix: str,
+        in_member: bool,
+        active: dict[str, str],
+        declared: tuple[BodyRow | Use, ...] | None = None,
+    ) -> _LimitScope:
+        declared = rows if declared is None else declared
+        scope = _LimitScope(
+            check.scope(
+                declared, None if parent is None else parent.formula, in_member, check_rows=False
+            ),
+            set(formula_names(declared).names),
+            parent,
+        )
+        for row in scope_rows(rows):
+            if isinstance(row, (Input, State, Choice)):
+                scope.bindings[row.id] = [len(sites)]
+                sites.append((row, prefix + row.id, scope))
+                conditions.append(active)
+        for row in scope_rows(rows):
+            children: list[_LimitScope] = []
+            if isinstance(row, Group):
+                children.append(
+                    collect(
+                        row.member if row.member is not None else (cast("BodyRow", row.value),),
+                        scope,
+                        f"{prefix}{row.id}.<member>.",
+                        True,
+                        active,
+                    )
+                )
+            elif isinstance(row, Choice):
+                for option in row.options:
+                    children.append(
+                        collect(
+                            placed(option.rows, shared_rows(row)),
+                            scope,
+                            f"{prefix}{row.id}.",
+                            in_member,
+                            {**active, prefix + row.id: option.key},
+                            choice_scope_rows(row),
+                        )
+                    )
+            elif isinstance(row, TypeChoice):
+                if row.variants is None:
+                    children.append(
+                        collect(row.rows, scope, f"{prefix}{row.id}.", in_member, active)
+                    )
+                for variant in row.variants or ():
+                    children.append(
+                        collect(
+                            (*row.rows, *variant.rows),
+                            scope,
+                            f"{prefix}{row.id}.",
+                            in_member,
+                            {**active, prefix + row.id: variant.key},
+                        )
+                    )
+            if isinstance(row, (Group, Choice, TypeChoice)):
+                for inner in children:
+                    for name, bindings in inner.bindings.items():
+                        qualified = f"{row.id}.{name}"
+                        if qualified in scope.own_names:
+                            scope.bindings.setdefault(qualified, []).extend(bindings)
+        return scope
+
+    collect(schema.body, None, "", False, {})
+
+    def reads(value: Formula | Lookup, scope: _LimitScope) -> set[int]:
+        found: set[int] = set()
+
+        def visit(node: ast.AST, compiled: CompiledFormula) -> None:
+            if isinstance(node, (ast.Name, ast.Attribute)):
+                name = ast.unparse(node)
+                if name in compiled.derived:
+                    derived = compiled.derived[name]
+                    visit(derived.tree, derived)
+                elif name not in compiled.scope.tables:
+                    found.update(scope.resolve(name))
+                return
+            if isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name) and node.func.id in {"linked", "linked_type"}:
+                    return
+                for argument in node.args:
+                    visit(argument, compiled)
+                return
+            for child in ast.iter_child_nodes(node):
+                visit(child, compiled)
+
+        if isinstance(value, Formula):
+            compiled = parse_formula(value.text, scope.formula)
+            visit(compiled.tree, compiled)
+        else:
+            for argument in value.args:
+                if isinstance(argument, Formula):
+                    found |= reads(argument, scope)
+                else:
+                    found.update(scope.resolve(argument))
+        return found
+
+    edges: dict[int, list[tuple[int, dict[str, str]]]] = {}
+    for index, (row, _, scope) in enumerate(sites):
+        edges[index] = []
+        automatic = (
+            row.automatic
+            if isinstance(row, Input)
+            else row.leader
+            if isinstance(row, Choice)
+            else None
+        )
+        if automatic is not None:
+            edges[index].extend(
+                (target, conditions[index]) for target in sorted(reads(automatic, scope))
+            )
+        if isinstance(row, Input):
+            widgets.append((index, row.widget, conditions[index]))
+    for index, descriptor, active in widgets:
+        for widget in _shown_widgets(descriptor):
+            if isinstance(widget, NumberWidget):
+                for limit in ("min", "max", "step", "offset"):
+                    value = getattr(widget, limit)
+                    if isinstance(value, (Formula, Lookup)):
+                        limits.append((index, limit, value, active))
+                        edges[index].extend(
+                            (target, active) for target in sorted(reads(value, sites[index][2]))
+                        )
+
+    problems: list[dict[str, object]] = []
+    for index, limit, value, active in limits:
+        pending: list[tuple[int, tuple[int, ...], dict[str, str]]] = [
+            (target, (index, target), active) for target in sorted(reads(value, sites[index][2]))
+        ]
+        visited: set[tuple[int, tuple[tuple[str, str], ...]]] = set()
+        while pending:
+            current, path, chosen = pending.pop()
+            if any(
+                key in chosen and chosen[key] != value for key, value in conditions[current].items()
+            ):
+                continue
+            chosen = {**chosen, **conditions[current]}
+            if current == index:
+                field_id = sites[index][1]
+                cycle = [sites[part][1] for part in path]
+                problem: dict[str, object] = {
+                    "nodeType": schema.node_type,
+                    "field": field_id,
+                    "limit": limit,
+                    "cycle": cycle,
+                    "message": (
+                        f"Node {schema.node_type!r}, field {field_id!r}: {limit} depends on "
+                        f"the value it limits ({' -> '.join(cycle)}). "
+                        "The circular limit is treated as unknown."
+                    ),
+                }
+                if problem not in problems:
+                    problems.append(problem)
+                break
+            state = (current, tuple(sorted(chosen.items())))
+            if state not in visited:
+                visited.add(state)
+                for target, required in edges[current]:
+                    if not any(
+                        key in chosen and chosen[key] != value for key, value in required.items()
+                    ):
+                        pending.append((target, (*path, target), {**chosen, **required}))
+    return problems

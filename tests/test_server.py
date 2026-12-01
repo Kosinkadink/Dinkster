@@ -25,7 +25,7 @@ from dinkster_engine import (
     EventListener,
     ExecutionRuntime,
 )
-from dinkster_graph import Graph, GraphNode, Link, graph_to_wire
+from dinkster_graph import Graph, GraphNode, Link, RegionNode, RegionOutput, graph_to_wire, validate
 from dinkster_memory import (
     ConsumerItem,
     MemoryGovernor,
@@ -37,13 +37,18 @@ from dinkster_protocol import (
     GRAPH_COMPILERS_SURFACE,
     GraphCompilerRegistrySnapshot,
     KeyedContribution,
+    MachineIdentity,
     PackSettingsSchema,
 )
 from dinkster_schema import (
+    Choice,
+    Formula,
     Input,
     MappingSource,
     Node,
     NodeSchema,
+    NumberWidget,
+    Option,
     Output,
     ReplacementCase,
     ReplacementRule,
@@ -61,10 +66,13 @@ from dinkster_server import (
     PackFrontendAsset,
     PackInfo,
     Principal,
+    SecretWorker,
+    WorkerInfo,
     create_app,
     principal_for,
     resolve_scope,
 )
+from dinkster_server.machines import INSTALL_ACCOUNT_KEY
 from dinkster_values import (
     CURVE_TYPE,
     PNG_CONTAINER_VERSION,
@@ -74,6 +82,7 @@ from dinkster_values import (
     register_curve_type,
 )
 from dinkster_workers import InProcessWorker
+from dinkster_workers.catalog import CatalogTypes
 from scaffold_nodes import (
     SCAFFOLD_NODES,
     register_scaffold_types,
@@ -300,6 +309,274 @@ class MappingAuthenticator:
 
     async def authenticate(self, token: str) -> Principal | None:
         return self.principals.get(token)
+
+
+def test_machine_trust_is_account_owned_persistent_and_bound_to_peer_identity(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        peers = [
+            WorkerInfo("local", "connected", (), machine_id="local"),
+            WorkerInfo("render", "connected", (), machine_id="tls-sha256:original"),
+            WorkerInfo("unverified", "connected", ()),
+        ]
+        auth = MappingAuthenticator(
+            {
+                "alice": Principal("alice", {}),
+                "bob": Principal("bob", {}),
+                "agent": Principal("agent", {}, kind="agent"),
+                "delegated": Principal("alice", {}, delegation_id="delegation"),
+            }
+        )
+
+        def app() -> web.Application:
+            return create_app(
+                make_engine,
+                SCHEMAS,
+                authenticator=auth,
+                workers=lambda: tuple(peers),
+                machine_trust_path=tmp_path / "machine-trust.sqlite3",
+            )
+
+        async def list_trust(client: TestClient, token: str) -> list[bool]:
+            response = await client.get(
+                "/api/machines", headers={"Authorization": "Bearer " + token}
+            )
+            assert response.status == 200
+            assert response.headers["Cache-Control"] == "no-store"
+            return [item["trusted"] for item in (await response.json())["machines"]]
+
+        async with TestClient(TestServer(app())) as client:
+            assert (await client.get("/api/machines")).status == 401
+            assert await list_trust(client, "alice") == [True, False, False]
+            for token in ("agent", "delegated"):
+                response = await client.put(
+                    "/api/machines/render/trust",
+                    json={"machineId": "tls-sha256:original", "trusted": True},
+                    headers={"Authorization": "Bearer " + token},
+                )
+                assert response.status == 403
+            response = await client.put(
+                "/api/machines/render/trust",
+                json={"machineId": "tls-sha256:original", "trusted": True},
+                headers={"Authorization": "Bearer alice"},
+            )
+            assert response.status == 200
+            assert (await response.json())["trusted"] is True
+            assert await list_trust(client, "alice") == [True, True, False]
+            assert await list_trust(client, "bob") == [True, False, False]
+            for name, machine_id in (("local", "local"), ("unverified", "claimed")):
+                response = await client.put(
+                    f"/api/machines/{name}/trust",
+                    json={"machineId": machine_id, "trusted": True},
+                    headers={"Authorization": "Bearer alice"},
+                )
+                assert response.status == 409
+
+            # Offline, a marked machine keeps its mark visible to the account that
+            # set it, which can clear it without waiting for it to reconnect.
+            online = peers[1]
+            peers[1] = replace(
+                online, status="disconnected", machine_id=None, last_machine_id=online.machine_id
+            )
+
+            async def offline_change(token: str, trusted: bool) -> int:
+                response = await client.put(
+                    "/api/machines/render/trust",
+                    json={"machineId": "tls-sha256:original", "trusted": trusted},
+                    headers={"Authorization": "Bearer " + token},
+                )
+                return response.status
+
+            assert await list_trust(client, "bob") == [True, False, False]
+            assert await offline_change("bob", False) == 409
+            assert await offline_change("alice", True) == 409
+            assert await list_trust(client, "alice") == [True, True, False]
+            assert await offline_change("alice", False) == 200
+            assert await list_trust(client, "alice") == [True, False, False]
+            peers[1] = online
+            assert await list_trust(client, "alice") == [True, False, False]
+            response = await client.put(
+                "/api/machines/render/trust",
+                json={"machineId": "tls-sha256:original", "trusted": True},
+                headers={"Authorization": "Bearer alice"},
+            )
+            assert response.status == 200
+
+        async with TestClient(TestServer(app())) as client:
+            assert await list_trust(client, "alice") == [True, True, False]
+            peers[1] = replace(peers[1], name="renamed")
+            assert await list_trust(client, "alice") == [True, True, False]
+            peers[1] = replace(peers[1], machine_id="tls-sha256:replacement")
+            assert await list_trust(client, "alice") == [True, False, False]
+            response = await client.put(
+                "/api/machines/renamed/trust",
+                json={"machineId": "tls-sha256:original", "trusted": True},
+                headers={"Authorization": "Bearer alice"},
+            )
+            assert response.status == 409
+            peers[1] = replace(peers[1], machine_id="tls-sha256:original")
+            response = await client.put(
+                "/api/machines/renamed/trust",
+                json={"machineId": "tls-sha256:original", "trusted": False},
+                headers={"Authorization": "Bearer alice"},
+            )
+            assert response.status == 200
+            assert (await response.json())["trusted"] is False
+            assert await list_trust(client, "alice") == [True, False, False]
+
+        async with TestClient(TestServer(app())) as client:
+            assert await list_trust(client, "alice") == [True, False, False]
+
+    run_scenario(scenario())
+
+
+def test_account_holder_stops_trusting_a_machine_signed_in_to_their_account() -> None:
+    enrollment = "0193b2a4-7c1e-7d2f-9a3b-5c6d7e8f9a0b"
+
+    class InstallAccount:
+        issuer = "https://id.invalid"
+
+        def __init__(self) -> None:
+            self.revoked: list[str] = []
+            self.reachable = True
+
+        async def subject(self) -> str | None:
+            return "alice"
+
+        async def revoke_machine(self, enrollment_id: str) -> None:
+            if not self.reachable:
+                raise OSError("identity unreachable")
+            self.revoked.append(enrollment_id)
+            # Identity revokes the enrollment, so its status answers inactive.
+            answer[0] = None
+
+    proof = MachineIdentity(
+        "tls-sha256:ripper", "https://id.invalid", "alice", "account", "synthetic", enrollment
+    )
+    answer: list[MachineIdentity | None] = [proof]
+
+    async def approve() -> MachineIdentity | None:
+        return answer[0]
+
+    async def scenario() -> None:
+        account = InstallAccount()
+        app = create_app(
+            make_engine,
+            SCHEMAS,
+            authenticator=MappingAuthenticator(
+                {
+                    "alice": Principal("alice", {}, issuer="https://id.invalid"),
+                    "bob": Principal("bob", {}, issuer="https://id.invalid"),
+                    # The same subject named by another issuer is another account.
+                    "imposter": Principal("alice", {}, issuer="https://other.invalid"),
+                    "delegated": Principal(
+                        "alice", {}, delegation_id="delegation", issuer="https://id.invalid"
+                    ),
+                }
+            ),
+            workers=lambda: (
+                WorkerInfo("local", "connected", (), machine_id="local"),
+                WorkerInfo(
+                    "RipperPC", "connected", (), machine_id="tls-sha256:ripper", approve=approve
+                ),
+            ),
+        )
+        app[INSTALL_ACCOUNT_KEY] = account
+        async with TestClient(TestServer(app)) as client:
+
+            async def row(who: str) -> dict[str, object]:
+                listed = await client.get(
+                    "/api/machines", headers={"Authorization": "Bearer " + who}
+                )
+                assert listed.status == 200
+                return (await listed.json())["machines"][1]
+
+            async def stop(
+                who: str, machine_id: str = "tls-sha256:ripper"
+            ) -> aiohttp.ClientResponse:
+                return await client.post(
+                    "/api/machines/RipperPC/stop-trust",
+                    json={"machineId": machine_id},
+                    headers={"Authorization": "Bearer " + who},
+                )
+
+            assert (await row("alice"))["canStopTrust"] is True
+            unmarked = await client.put(
+                "/api/machines/RipperPC/trust",
+                json={"machineId": "tls-sha256:ripper", "trusted": False},
+                headers={"Authorization": "Bearer alice"},
+            )
+            assert (await unmarked.json())["canStopTrust"] is True
+            for who in ("bob", "imposter"):
+                assert (await row(who))["canStopTrust"] is False
+            for who in ("bob", "imposter", "delegated"):
+                assert (await stop(who)).status == 403
+            changed = await stop("alice", "tls-sha256:replacement")
+            assert changed.status == 409
+            assert (await changed.json())["error"] == (
+                "The machine changed. Refresh before changing trust"
+            )
+            account.reachable = False
+            unreachable = await stop("alice")
+            assert unreachable.status == 503
+            assert await unreachable.json() == {"error": "Cannot reach your account. Try again"}
+            assert account.revoked == []
+            assert (await row("alice"))["trustSource"] == "account"
+
+            account.reachable = True
+            stopped = await stop("alice")
+            assert stopped.status == 200
+            assert account.revoked == [enrollment]
+            entry = await stopped.json()
+            assert (entry["trusted"], entry["trustSource"], entry["canStopTrust"]) == (
+                False,
+                None,
+                False,
+            )
+            again = await stop("alice")
+            assert again.status == 409
+            assert await again.json() == {
+                "error": "This machine is no longer signed in to your account"
+            }
+            assert account.revoked == [enrollment]
+
+    run_scenario(scenario())
+
+
+def test_numeric_limit_diagnostics_name_cycles_without_rejecting_the_catalog() -> None:
+    async def scenario() -> None:
+        integer = TypeExpr.concrete("INT")
+        limited = NodeSchema(
+            node_type="test.limited",
+            body=(
+                Input("amount", integer, pin=False, widget=NumberWidget(max=Formula("cap"))),
+                Input("cap", integer, pin=False, default=0, automatic=Formula("amount - 1")),
+                Input("other", integer, pin=False, widget=NumberWidget(min=Formula("floor"))),
+                Input("floor", integer, pin=False),
+            ),
+        )
+        client = TestClient(
+            TestServer(create_app(make_engine, {**SCHEMAS, "test.limited": limited}))
+        )
+        await client.start_server()
+        try:
+            response = await client.get("/api/diagnostics")
+            assert response.status == 200
+            problems = (await response.json())["numericLimitProblems"]
+            assert len(problems) == 1
+            assert problems[0]["nodeType"] == "test.limited"
+            assert problems[0]["field"] == "amount"
+            assert problems[0]["limit"] == "max"
+            assert problems[0]["cycle"] == ["amount", "cap", "amount"]
+            assert "treated as unknown" in problems[0]["message"]
+            catalog = await client.get("/api/nodes")
+            assert catalog.status == 200
+            assert "test.limited" in (await catalog.json())["nodes"]
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
 
 
 def test_authentication_failures_are_structured_and_never_echo_tokens() -> None:
@@ -803,6 +1080,130 @@ def submit_body(graph: Graph, targets: list[str], **overrides: object) -> dict[s
     return body
 
 
+@pytest.mark.parametrize("cold", [False, True])
+def test_node_catalog_reports_run_validation_type_acceptance(cold: bool) -> None:
+    from dinkster.lazy_worker import CatalogTypeRegistry
+
+    async def scenario() -> None:
+        registry = TypeRegistry()
+        register_core_types(registry)
+        atoms = ("compat.value", "native.value", "other.value", "incoming.value")
+        registry.claim_types("native-pack~plain", ("native",))
+        pairs = {"compat.value": "native.value", "native.value": "compat.value"}
+        if cold:
+            authority = CatalogTypeRegistry(
+                registry,
+                (
+                    CatalogTypes.from_wire(
+                        {
+                            "typeIds": list(atoms),
+                            "equivalences": pairs,
+                            "assetDecoders": ["native.value", "list<native.value>"],
+                            "batchMerges": ["native.value"],
+                        }
+                    ),
+                    CatalogTypes.from_wire(
+                        {
+                            "typeIds": ["incoming.value", "native.value"],
+                            "equivalences": {
+                                "incoming.value": "native.value",
+                                "native.value": "incoming.value",
+                            },
+                            "assetDecoders": [],
+                            "batchMerges": [],
+                        }
+                    ),
+                ),
+            )
+        else:
+            for type_id in atoms:
+                registry.register(type_id)
+            registry.register_type_equivalence(
+                "compat.value", "native.value", provider_id="test.value@1"
+            )
+            for target in ("native.value", "list<native.value>"):
+                registry.register_asset_decoder(
+                    target, provider_id="test.decode@1", decode=lambda ref: ref
+                )
+            registry.register_batch_merge("native.value", provider_id="test.merge@1", merge=list)
+            authority = registry
+
+        runtime = replace(make_engine().pin_execution(), known_types=authority)
+
+        def factory(on_event: EventListener) -> Engine:
+            return Engine(
+                schemas=SCHEMAS,
+                registry=registry,
+                worker=runtime.worker,
+                cache=MemoryLRUCache(),
+                pin_execution=lambda: runtime,
+                on_event=on_event,
+            )
+
+        async with TestClient(TestServer(create_app(factory, SCHEMAS))) as client:
+            response = await client.get("/api/nodes")
+            assert response.status == 200
+            catalog = await response.json()
+            assert catalog["typeOwners"]["native.value"] == "native-pack"
+            assert catalog["typeOwners"]["other.value"] is None
+            facts = catalog["dinkster"]["typeAcceptance"]
+            assert facts["atoms"]["native.value"] == (
+                ["compat.value", "incoming.value", "native.value"]
+                if cold
+                else ["compat.value", "native.value"]
+            )
+            assert facts["atoms"]["compat.value"] == ["compat.value", "native.value"]
+            assert facts["atoms"]["other.value"] == ["other.value"]
+            assert facts["atoms"]["incoming.value"] == ["incoming.value"]
+            assert facts["assetDecoders"] == ["list<native.value>", "native.value"]
+            assert facts["batchMerges"] == ["native.value"]
+            graph = Graph(
+                {
+                    "source": GraphNode("source", {}),
+                    "sink": GraphNode("sink", {"value": Link("source", "value")}),
+                }
+            )
+            for source, expected, accepted in (
+                (TypeExpr.concrete("native.value"), TypeExpr.concrete("native.value"), True),
+                (TypeExpr.concrete("compat.value"), TypeExpr.concrete("native.value"), True),
+                (TypeExpr.concrete("incoming.value"), TypeExpr.concrete("native.value"), cold),
+                (TypeExpr.concrete("native.value"), TypeExpr.concrete("incoming.value"), False),
+                (TypeExpr.concrete("other.value"), TypeExpr.concrete("native.value"), False),
+                (
+                    TypeExpr.list_of(TypeExpr.concrete("compat.value")),
+                    TypeExpr.list_of(TypeExpr.concrete("native.value")),
+                    False,
+                ),
+                (
+                    TypeExpr.asset_of(TypeExpr.concrete("native.value")),
+                    TypeExpr.concrete("native.value"),
+                    True,
+                ),
+                (
+                    TypeExpr.list_of(TypeExpr.asset_of(TypeExpr.concrete("native.value"))),
+                    TypeExpr.concrete("native.value"),
+                    True,
+                ),
+                (
+                    TypeExpr.asset_of(TypeExpr.concrete("other.value")),
+                    TypeExpr.concrete("other.value"),
+                    False,
+                ),
+            ):
+                schemas = {
+                    "source": NodeSchema("source", body=(Output("value", source),)),
+                    "sink": NodeSchema("sink", body=(Input("value", expected),)),
+                }
+                problems = validate(graph, schemas, ["sink"], known_types=authority)
+                assert (not problems) is accepted, (source, problems)
+
+            runtime = replace(runtime, known_types=frozenset(authority.type_ids()))
+            response = await client.get("/api/nodes")
+            assert "typeAcceptance" not in (await response.json())["dinkster"]
+
+    run_scenario(scenario())
+
+
 def test_host_node_unavailability_is_visible_and_refused_before_queueing() -> None:
     async def scenario() -> None:
         registry = TypeRegistry()
@@ -835,6 +1236,688 @@ def test_host_node_unavailability_is_visible_and_refused_before_queueing() -> No
             assert rejected["message"] == reason
             assert rejected["problems"][0]["nodeId"] == "s"
             assert app[STATE_KEY].queue.get("c1", "j1") is None
+
+    run_scenario(scenario())
+
+
+def test_secret_node_queues_only_to_a_machine_its_account_trusts(tmp_path: Path) -> None:
+    class RemoteSecret(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                node_type="test.remote_secret",
+                body=(
+                    Input("key", STRING, default="image-host", secret=True, pin=False),
+                    Output("out", STRING),
+                ),
+            )
+
+        @classmethod
+        def execute(cls, **kwargs: object) -> Mapping[str, object]:
+            return cls.outputs(out="done")
+
+    async def scenario() -> None:
+        registry = TypeRegistry()
+        register_core_types(registry)
+        schemas = build_schemas([RemoteSecret])
+        submit_scope = {"local": frozenset({"jobs:submit"})}
+        placed = [SecretWorker("RipperPC", "tls-sha256:ripper", True)]
+        peers = [
+            WorkerInfo("local", "connected", (), machine_id="local"),
+            WorkerInfo("RipperPC", "connected", (), machine_id="tls-sha256:ripper"),
+        ]
+        app = create_app(
+            lambda on_event: Engine(
+                schemas=schemas,
+                registry=registry,
+                worker=InProcessWorker(build_node_types([RemoteSecret]), registry),
+                cache=MemoryLRUCache(),
+                on_event=on_event,
+            ),
+            schemas,
+            authenticator=MappingAuthenticator(
+                {
+                    "alice": Principal("alice", submit_scope, issuer="https://id.invalid"),
+                    "bob": Principal("bob", submit_scope, issuer="https://id.invalid"),
+                    # The same subject named by another issuer is another account.
+                    "imposter": Principal("alice", submit_scope, issuer="https://other.invalid"),
+                    "carol": Principal(
+                        "carol",
+                        {"local": frozenset({"jobs:submit", "secrets:use"})},
+                        issuer="https://id.invalid",
+                    ),
+                    "admin": Principal(
+                        "admin",
+                        {"local": frozenset({"jobs:submit", "settings:write"})},
+                        issuer="https://id.invalid",
+                    ),
+                    "admin2": Principal(
+                        "admin2",
+                        {"local": frozenset({"jobs:submit", "settings:write"})},
+                        issuer="https://id.invalid",
+                    ),
+                }
+            ),
+            workers=lambda: tuple(peers),
+            machine_trust_path=tmp_path / "machine-trust.sqlite3",
+            secret_workers=lambda node_type, preferred_worker: placed,
+        )
+        app[STATE_KEY].queue.pause()
+        graph = Graph(nodes={"host": GraphNode("test.remote_secret")})
+        async with TestClient(TestServer(app)) as client:
+            sequence = 0
+
+            async def submit(who: str) -> aiohttp.ClientResponse:
+                nonlocal sequence
+                sequence += 1
+                return await client.post(
+                    "/api/jobs",
+                    json=submit_body(graph, ["host"], jobId=str(sequence)),
+                    headers={"Authorization": "Bearer " + who},
+                )
+
+            async def trust(trusted: bool, who: str = "alice") -> None:
+                response = await client.put(
+                    "/api/machines/RipperPC/trust",
+                    json={"machineId": "tls-sha256:ripper", "trusted": trusted},
+                    headers={"Authorization": "Bearer " + who},
+                )
+                assert response.status == 200
+
+            for who in ("alice", "bob"):
+                saved = await client.put(
+                    "/api/secrets/image-host",
+                    json={"value": f"synthetic-{who}-value"},
+                    headers={"Authorization": "Bearer " + who},
+                )
+                assert saved.status == 200
+            refusal = {
+                "code": "machine-not-trusted",
+                "message": 'RipperPC is not trusted to use the secret "image-host".',
+                "machine": "RipperPC",
+                "action": "Trust this machine",
+                "nodeId": "host",
+                "inputId": "key",
+            }
+            refused = await submit("alice")
+            assert refused.status == 409
+            assert await refused.json() == {"error": "secrets-not-ready", "problems": [refusal]}
+            assert app[STATE_KEY].queue.get("c1", str(sequence)) is None
+            await trust(True)
+            accepted = await submit("alice")
+            assert accepted.status == 202, await accepted.text()
+            # Trust belongs to the account that marked the machine, never to another one.
+            assert (await submit("bob")).status == 409
+            await trust(False)
+            assert (await submit("alice")).status == 409
+            # A peer without authenticated identity cannot be marked, so no action is offered.
+            placed[:] = [SecretWorker("RipperPC", None, False)]
+            unverified = await submit("alice")
+            assert (await unverified.json())["problems"] == [
+                {key: value for key, value in refusal.items() if key != "action"}
+            ]
+            placed[:] = [SecretWorker("local", "local", True)]
+            assert (await submit("alice")).status == 202
+
+            # An account proof the issuer answers active right now trusts the
+            # machine for that account only, with no mark and no control.
+            answer: list[MachineIdentity | None] = [
+                MachineIdentity(
+                    "tls-sha256:ripper",
+                    "https://id.invalid",
+                    "alice",
+                    "account",
+                    "synthetic-assertion",
+                )
+            ]
+
+            async def approve() -> MachineIdentity | None:
+                return answer[0]
+
+            placed[:] = [SecretWorker("RipperPC", "tls-sha256:ripper", True, approve)]
+            peers[1] = replace(peers[1], approve=approve)
+            assert (await submit("alice")).status == 202
+            assert (await submit("bob")).status == 409
+            assert (await submit("imposter")).status == 409
+            listed = await client.get("/api/machines", headers={"Authorization": "Bearer alice"})
+            row = (await listed.json())["machines"][1]
+            assert (row["trusted"], row["trustSource"], row["canChangeTrust"]) == (
+                True,
+                "account",
+                False,
+            )
+            # Revoked at the issuer: the next admission refuses.
+            answer[0] = None
+            assert (await submit("alice")).status == 409
+            # A proof made over another TLS identity approves nothing here.
+            answer[0] = MachineIdentity(
+                "tls-sha256:other", "https://id.invalid", "alice", "account", "synthetic"
+            )
+            assert (await submit("alice")).status == 409
+            answer[0] = MachineIdentity(
+                "tls-sha256:ripper", "https://id.invalid", "u_service", "service", "synthetic"
+            )
+            assert (await submit("bob")).status == 202
+
+            # A deployment value follows only an administrator's mark or a
+            # service proof, never the trust of the account that asks for it.
+            saved = await client.put(
+                "/api/secrets/image-host",
+                json={"scope": "deployment", "value": "synthetic-deployment-value"},
+                headers={"Authorization": "Bearer admin"},
+            )
+            assert saved.status == 200
+            answer[0] = MachineIdentity(
+                "tls-sha256:ripper", "https://id.invalid", "carol", "account", "synthetic"
+            )
+            await trust(True, "carol")
+            refused = await submit("carol")
+            assert refused.status == 409
+            # Carol's mark cannot help with this value, so no action is offered.
+            assert "action" not in (await refused.json())["problems"][0]
+            await trust(True, "admin")
+            assert (await submit("carol")).status == 202
+            # Another administrator sees that deployment mark and can clear it.
+            listed = await client.get("/api/machines", headers={"Authorization": "Bearer admin2"})
+            row = (await listed.json())["machines"][1]
+            assert (row["trusted"], row["trustSource"], row["canChangeTrust"]) == (
+                True,
+                "marked",
+                True,
+            )
+            await trust(False, "admin2")
+            assert (await submit("carol")).status == 409
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize(
+    ("execution_available", "worker_capability"),
+    [(False, True), (True, False), (True, None), (True, True)],
+)
+def test_queue_requires_the_submitters_secret_but_allows_optional_and_inactive_rows(
+    execution_available: bool,
+    worker_capability: bool | None,
+) -> None:
+    class SecretConsumer(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                node_type="test.secret_consumer",
+                body=(
+                    Choice(
+                        "mode",
+                        options=(
+                            Option(
+                                "required",
+                                rows=(
+                                    Input(
+                                        "key", STRING, default="service_key", secret=True, pin=False
+                                    ),
+                                ),
+                            ),
+                            Option(
+                                "optional",
+                                rows=(
+                                    Input(
+                                        "optional_key",
+                                        STRING,
+                                        default="service_key",
+                                        secret=True,
+                                        pin=False,
+                                        required=False,
+                                    ),
+                                ),
+                            ),
+                            Option("plain"),
+                        ),
+                        default="required",
+                    ),
+                    Output("out", STRING),
+                ),
+            )
+
+        @classmethod
+        def execute(cls, **kwargs: object) -> Mapping[str, object]:
+            return cls.outputs(out="done")
+
+    async def scenario() -> None:
+        registry = TypeRegistry()
+        register_core_types(registry)
+        schemas = build_schemas([SecretConsumer])
+
+        def engine(on_event: EventListener) -> Engine:
+            return Engine(
+                schemas=schemas,
+                registry=registry,
+                worker=InProcessWorker(build_node_types([SecretConsumer]), registry),
+                cache=MemoryLRUCache(),
+                on_event=on_event,
+            )
+
+        alice = Principal("alice", {"local": frozenset({"jobs:submit", "secrets:use"})})
+        bob = Principal("bob", {"local": frozenset({"jobs:submit"})})
+        admin = Principal("admin", {"local": frozenset({"settings:write"})})
+        app = create_app(
+            engine,
+            schemas,
+            authenticator=MappingAuthenticator({"alice": alice, "bob": bob, "admin": admin}),
+            secret_execution_available=execution_available,
+            secret_workers=lambda node_type, preferred_worker: [
+                SecretWorker("local", "local", worker_capability)
+            ],
+        )
+        app[STATE_KEY].queue.pause()
+        graph = Graph(
+            nodes={
+                "consumer": GraphNode("test.secret_consumer", slot_variants={"mode": "required"})
+            }
+        )
+        async with TestClient(TestServer(app)) as client:
+            sequence = 0
+
+            async def submit(who: str, document: Graph = graph) -> aiohttp.ClientResponse:
+                nonlocal sequence
+                sequence += 1
+                return await client.post(
+                    "/api/jobs",
+                    json=submit_body(document, list(document.nodes), jobId=str(sequence)),
+                    headers={"Authorization": "Bearer " + who},
+                )
+
+            if not execution_available or worker_capability is False:
+                plain = Graph(
+                    nodes={
+                        "consumer": GraphNode(
+                            "test.secret_consumer", slot_variants={"mode": "plain"}
+                        )
+                    }
+                )
+                assert (await submit("alice", plain)).status == 202
+                optional = Graph(
+                    nodes={
+                        "consumer": GraphNode(
+                            "test.secret_consumer", slot_variants={"mode": "optional"}
+                        )
+                    }
+                )
+                assert (await submit("alice", optional)).status == 202
+                saved = await client.put(
+                    "/api/secrets/service_key",
+                    json={"value": "synthetic-unavailable-base-key"},
+                    headers={"Authorization": "Bearer alice"},
+                )
+                assert saved.status == 200
+                for document in (graph, optional):
+                    refused = await submit("alice", document)
+                    assert refused.status == 409
+                    payload = await refused.json()
+                    assert payload["error"] == "secrets-not-ready"
+                    assert payload["problems"] == [
+                        {
+                            "code": "secret-channel-unavailable",
+                            "message": "This dependency base does not support secret execution"
+                            if not execution_available
+                            else "This worker does not support secret execution",
+                            "nodeId": "consumer",
+                            "inputId": "mode.key" if document is graph else "mode.optional_key",
+                        }
+                    ]
+                    assert app[STATE_KEY].queue.get("c1", str(sequence)) is None
+                presence = await client.get(
+                    "/api/secrets/service_key", headers={"Authorization": "Bearer alice"}
+                )
+                assert (await presence.json())["set"] is True
+                assert (await submit("alice", plain)).status == 202
+                return
+
+            missing = await submit("alice")
+            assert missing.status == 409
+            assert missing.headers["Cache-Control"] == "no-store"
+            absent = await missing.json()
+            assert absent == {
+                "error": "secrets-not-ready",
+                "problems": [
+                    {
+                        "code": "secret-not-set",
+                        "message": "A required secret is not set",
+                        "nodeId": "consumer",
+                        "inputId": "mode.key",
+                        "action": "Set secret",
+                        "name": "service_key",
+                    }
+                ],
+            }
+            assert app[STATE_KEY].queue.get("c1", "1") is None
+            for mode in ("optional", "plain"):
+                response = await submit(
+                    "alice",
+                    Graph(
+                        nodes={
+                            "consumer": GraphNode(
+                                "test.secret_consumer", slot_variants={"mode": mode}
+                            )
+                        }
+                    ),
+                )
+                assert response.status == 202, await response.text()
+            response = await client.put(
+                "/api/secrets/service_key",
+                json={"scope": "deployment", "value": "deployment-credential-not-public"},
+                headers={"Authorization": "Bearer admin"},
+            )
+            assert response.status == 200
+            denied = await submit("bob")
+            assert denied.status == 409
+            assert await denied.json() == absent
+            accepted = await submit("alice")
+            assert accepted.status == 202, await accepted.text()
+            duplicate_from_bob = await client.post(
+                "/api/jobs",
+                json=submit_body(graph, list(graph.nodes), jobId=str(sequence)),
+                headers={"Authorization": "Bearer bob"},
+            )
+            assert duplicate_from_bob.status == 409
+            assert (await duplicate_from_bob.json())["error"] == "job-key-in-use"
+            response = await client.put(
+                "/api/secrets/service_key",
+                json={"value": "bob-private-credential"},
+                headers={"Authorization": "Bearer bob"},
+            )
+            assert response.status == 200
+            accepted = await submit("bob")
+            assert accepted.status == 202, await accepted.text()
+            response = await client.delete(
+                "/api/secrets/service_key", headers={"Authorization": "Bearer bob"}
+            )
+            assert response.status == 200
+            nested = Graph(
+                nodes={
+                    "group": RegionNode(
+                        kind="map",
+                        body=graph,
+                        ports={"index": TypeExpr.concrete("INT")},
+                        inputs={"index": [1]},
+                        element_ports=("index",),
+                        outputs={"result": RegionOutput(Link("consumer", "out"))},
+                    )
+                }
+            )
+            missing = await submit("bob", nested)
+            assert missing.status == 409
+            assert (await missing.json())["problems"][0]["nodeId"] == "group/consumer"
+            invalid = await submit(
+                "alice",
+                Graph(
+                    nodes={
+                        "consumer": GraphNode(
+                            "test.secret_consumer",
+                            {"mode.key": Link("consumer", "out")},
+                            slot_variants={"mode": "required"},
+                        )
+                    }
+                ),
+            )
+            assert invalid.status == 409
+            assert (await invalid.json())["problems"][0]["code"] == "invalid-secret-name"
+
+    run_scenario(scenario())
+
+
+def test_secret_accounts_deployment_fallback_and_private_persistence(tmp_path: Path) -> None:
+    from dinkster_server.secrets import SECRETS_KEY
+
+    alice = Principal("alice", {"local": frozenset({"secrets:use"})})
+    bob = Principal("bob", {"local": frozenset()})
+    administrator = Principal("administrator", {"local": frozenset({"settings:write"})})
+    agent = Principal(
+        "alice", {"local": frozenset({"secrets:use", "settings:write"})}, kind="agent"
+    )
+    authenticator = MappingAuthenticator(
+        {"alice": alice, "bob": bob, "admin": administrator, "agent": agent}
+    )
+    root = tmp_path / "secrets"
+    deployment_value = "test-only-deployment-credential-271"
+    personal_value = "test-only-personal-credential-683"
+    bob_value = "test-only-bob-credential-919"
+    unset = {"name": "service_key", "set": False, "source": None, "fallback": False}
+
+    async def scenario() -> None:
+        app = create_app(make_engine, SCHEMAS, authenticator=authenticator, secrets_root=root)
+        async with TestClient(TestServer(app)) as client:
+
+            async def call(
+                method: str, who: str, path: str = "/api/secrets/service_key", **kwargs: Any
+            ) -> dict[str, Any]:
+                response = await client.request(
+                    method, path, headers={"Authorization": "Bearer " + who}, **kwargs
+                )
+                text = await response.text()
+                assert deployment_value not in text and personal_value not in text
+                assert bob_value not in text
+                assert response.headers.get("Cache-Control") == "no-store"
+                assert response.status == 200, text
+                body = await response.json()
+                assert body.pop("canManageDeployment") is (who == "admin")
+                return body
+
+            assert (await client.get("/api/secrets/service_key")).status == 401
+            for who in ("bob", "agent", "admin"):
+                assert await call("GET", who) == unset
+            await call("PUT", "admin", json={"scope": "deployment", "value": deployment_value})
+            # Existence is indistinguishable from absence without deployment permission.
+            assert await call("GET", "bob") == unset
+            assert await call("GET", "alice") == {
+                "name": "service_key",
+                "set": True,
+                "source": "deployment",
+                "fallback": False,
+            }
+            for who in ("alice", "bob", "agent"):
+                response = await client.put(
+                    "/api/secrets/service_key",
+                    json={"scope": "deployment", "value": "must-not-replace"},
+                    headers={"Authorization": "Bearer " + who},
+                )
+                assert response.status == 403
+            assert await call("PUT", "alice", json={"value": personal_value}) == {
+                "name": "service_key",
+                "set": True,
+                "source": "account",
+                "fallback": True,
+            }
+            await call("PUT", "bob", json={"value": bob_value})
+            await call("PUT", "alice", "/api/secrets/alice_only", json={"value": personal_value})
+            await call("PUT", "bob", "/api/secrets/bob_only", json={"value": bob_value})
+            await call(
+                "PUT",
+                "admin",
+                "/api/secrets/deployment_only",
+                json={"scope": "deployment", "value": deployment_value},
+            )
+            assert await call("GET", "alice", "/api/secrets") == {
+                "names": ["alice_only", "deployment_only", "service_key"]
+            }
+            assert await call("GET", "bob", "/api/secrets") == {
+                "names": ["bob_only", "service_key"]
+            }
+            assert await call("GET", "admin", "/api/secrets") == {
+                "names": ["deployment_only", "service_key"]
+            }
+            store = app[SECRETS_KEY]
+            assert store.resolve(alice, "service_key") == (personal_value, "account", True)
+            assert store.resolve(bob, "service_key") == (bob_value, "account", False)
+            for invalid in ({"value": ""}, {"value": 3}, {"value": "x", "scope": []}):
+                response = await client.put(
+                    "/api/secrets/service_key",
+                    json=invalid,
+                    headers={"Authorization": "Bearer alice"},
+                )
+                assert response.status == 400
+                assert store.resolve(alice, "service_key")[0] == personal_value
+            response = await client.put(
+                "/api/secrets/service_key",
+                json={"value": "must-not-replace"},
+                headers={"Authorization": "Bearer agent"},
+            )
+            assert response.status == 403
+
+        restarted = create_app(make_engine, SCHEMAS, authenticator=authenticator, secrets_root=root)
+        async with TestClient(TestServer(restarted)) as client:
+            store = restarted[SECRETS_KEY]
+            assert store.resolve(alice, "service_key") == (personal_value, "account", True)
+            assert store.resolve(bob, "service_key") == (bob_value, "account", False)
+            response = await client.delete(
+                "/api/secrets/service_key", headers={"Authorization": "Bearer alice"}
+            )
+            assert response.status == 200
+            assert await response.json() == {
+                "name": "service_key",
+                "set": True,
+                "source": "deployment",
+                "fallback": False,
+                "canManageDeployment": False,
+            }
+            assert store.resolve(alice, "service_key")[0] == deployment_value
+            assert store.resolve(bob, "service_key")[0] == bob_value
+            response = await client.delete(
+                "/api/secrets/service_key?scope=deployment",
+                headers={"Authorization": "Bearer admin"},
+            )
+            assert response.status == 200
+            assert store.resolve(alice, "service_key") == (None, None, False)
+            assert store.resolve(bob, "service_key")[0] == bob_value
+
+    run_scenario(scenario())
+    for path in root.iterdir():
+        if path.is_file():
+            data = path.read_bytes()
+            assert deployment_value.encode() not in data
+            assert personal_value.encode() not in data
+            assert bob_value.encode() not in data
+    if os.name != "nt":
+        assert root.stat().st_mode & 0o777 == 0o700
+        assert (root / "master.key").stat().st_mode & 0o777 == 0o600
+        assert (root / "credentials.sqlite3").stat().st_mode & 0o777 == 0o600
+
+
+def test_secret_results_are_reused_only_within_the_paying_account() -> None:
+    calls: list[str] = []
+    keys = {
+        "alice-first-key": "alice result",
+        "alice-rotated-key": "new alice result",
+        "bob-key": "bob result",
+        "deployment-key": "deployment result",
+    }
+
+    class PaidResult(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                node_type="test.paid_result",
+                body=(
+                    Input("key", STRING, required=False, secret=True, pin=False, default="service"),
+                    Output("out", STRING),
+                ),
+            )
+
+        @classmethod
+        def execute(cls, *, key: str | None = None) -> Mapping[str, object]:
+            result = keys[key] if key is not None else "anonymous result"
+            calls.append(result)
+            return cls.outputs(out=result)
+
+    async def scenario() -> None:
+        registry = TypeRegistry()
+        register_core_types(registry)
+        schemas = build_schemas([PaidResult, Echo])
+
+        def engine(on_event: EventListener) -> Engine:
+            return Engine(
+                schemas=schemas,
+                registry=registry,
+                worker=InProcessWorker(build_node_types([PaidResult, Echo]), registry),
+                cache=MemoryLRUCache(),
+                on_event=on_event,
+            )
+
+        authenticator = MappingAuthenticator(
+            {
+                name: Principal(name, {"local": frozenset({"jobs:submit", "jobs:read"})})
+                for name in ("alice", "bob")
+            }
+            | {
+                "authorized": Principal(
+                    "shared", {"local": frozenset({"jobs:submit", "jobs:read", "secrets:use"})}
+                ),
+                "limited": Principal("shared", {"local": frozenset({"jobs:submit", "jobs:read"})}),
+                "admin": Principal("admin", {"local": frozenset({"settings:write"})}),
+            }
+        )
+        app = create_app(engine, schemas, authenticator=authenticator)
+        graph = Graph(
+            nodes={
+                "paid": GraphNode("test.paid_result"),
+                "public": GraphNode("test.echo", {"text": "shared public result"}),
+            }
+        )
+        async with TestClient(TestServer(app)) as client:
+            sequence = 0
+
+            async def save(who: str, value: str) -> None:
+                response = await client.put(
+                    "/api/secrets/service",
+                    json={"value": value},
+                    headers={"Authorization": "Bearer " + who},
+                )
+                assert response.status == 200
+
+            async def run(who: str, cached: tuple[str, ...], expected: str) -> None:
+                nonlocal sequence
+                sequence += 1
+                job_id = str(sequence)
+                headers = {"Authorization": "Bearer " + who}
+                response = await client.post(
+                    "/api/jobs",
+                    json=submit_body(graph, ["paid", "public"], jobId=job_id),
+                    headers=headers,
+                )
+                assert response.status == 202, await response.text()
+                job = app[STATE_KEY].queue.get("c1", job_id)
+                assert job is not None
+                await wait_for_state(job, "completed", "failed")
+                response = await client.get(f"/api/jobs/c1/{job_id}", headers=headers)
+                status = await response.json()
+                assert status["state"] == "completed", status
+                assert job.result is not None
+                assert sorted(job.result.cached) == sorted(cached)
+                assert job.result.outputs["paid"]["out"].resolve() == expected
+                assert job.result.outputs["public"]["out"].resolve() == "shared public result"
+                assert not any(value in json.dumps(status) for value in keys)
+
+            await save("alice", "alice-first-key")
+            await save("bob", "bob-key")
+            await run("alice", (), "alice result")
+            await run("alice", ("paid", "public"), "alice result")
+            await save("alice", "alice-rotated-key")
+            await run("alice", ("paid", "public"), "alice result")
+            await run("bob", ("public",), "bob result")
+            await run("bob", ("paid", "public"), "bob result")
+            response = await client.put(
+                "/api/secrets/service",
+                json={"scope": "deployment", "value": "deployment-key"},
+                headers={"Authorization": "Bearer admin"},
+            )
+            assert response.status == 200
+            await run("authorized", ("public",), "deployment result")
+            response = await client.get(
+                "/api/secrets/service", headers={"Authorization": "Bearer limited"}
+            )
+            assert (await response.json())["set"] is False
+            await run("limited", ("public",), "anonymous result")
+            await run("limited", ("paid", "public"), "anonymous result")
+            await run("authorized", ("paid", "public"), "deployment result")
+            assert calls == ["alice result", "bob result", "deployment result", "anonymous result"]
 
     run_scenario(scenario())
 
@@ -1166,6 +2249,88 @@ def test_invalid_retired_node_value_is_an_admission_error_not_a_server_error() -
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize("terminal", ("completed", "failed", "cancelled"))
+def test_folder_scan_waits_only_during_http_job_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, terminal: str
+) -> None:
+    from dinkster_library import LibraryClient
+
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "home"))
+    root = tmp_path / "models"
+    root.mkdir()
+    (root / "model.bin").write_bytes(b"model bytes")
+    output = tmp_path / "index.json"
+
+    async def scenario() -> None:
+        reset_sleeper()
+        preparing = asyncio.Event()
+        finish_preparing = asyncio.Event()
+
+        async def prepare(_project: str) -> None:
+            preparing.set()
+            await finish_preparing.wait()
+
+        async def scan_state(helper: LibraryClient, identifier: object, expected: str) -> None:
+            async with asyncio.timeout(10):
+                while True:
+                    result = await asyncio.to_thread(helper.call, "index.progress", id=identifier)
+                    if result["state"] == expected:
+                        return
+                    assert result["state"] != "failed", result
+                    await asyncio.sleep(0.01)
+
+        client = TestClient(
+            TestServer(create_app(make_engine, SCHEMAS, prepare_project_run=prepare))
+        )
+        await client.start_server()
+        with LibraryClient(tmp_path / "library") as helper:
+            try:
+                assert (await client.post("/api/queue/pause")).status == 200
+                nodes = {"n": GraphNode("test.sleeper", {"tag": "x"})}
+                target = "n"
+                if terminal == "failed":
+                    nodes["fail"] = GraphNode("test.boom", {"tag": Link("n", "out")})
+                    target = "fail"
+                response = await client.post("/api/jobs", json=submit_body(Graph(nodes), [target]))
+                assert response.status == 202
+                first = await asyncio.to_thread(
+                    helper.call, "index.scan", root=str(root), output=str(output)
+                )
+                await scan_state(helper, first["id"], "complete")
+                assert (await client.post("/api/queue/resume")).status == 200
+                async with asyncio.timeout(10):
+                    await preparing.wait()
+                prerequisite = await asyncio.to_thread(
+                    helper.call, "index.scan", root=str(root), output=str(output)
+                )
+                await scan_state(helper, prerequisite["id"], "complete")
+                finish_preparing.set()
+                async with asyncio.timeout(10):
+                    await Sleeper.entered.wait()
+                second = await asyncio.to_thread(
+                    helper.call, "index.scan", root=str(root), output=str(output)
+                )
+                await scan_state(helper, second["id"], "waiting")
+                if terminal == "cancelled":
+                    assert (await client.delete("/api/jobs/c1/j1")).status == 200
+                else:
+                    Sleeper.gate.set()
+                async with asyncio.timeout(10):
+                    while True:
+                        state = (await (await client.get("/api/jobs/c1/j1")).json())["state"]
+                        if state == terminal:
+                            break
+                        await asyncio.sleep(0.01)
+                await scan_state(helper, second["id"], "complete")
+                assert json.loads(output.read_text())["model.bin"]["size"] == len(b"model bytes")
+            finally:
+                finish_preparing.set()
+                Sleeper.gate.set()
+                await client.close()
+
+    run_scenario(scenario())
+
+
 def test_job_lifecycle_over_http() -> None:
     async def scenario() -> None:
         client = await make_client()
@@ -1206,6 +2371,100 @@ def test_job_lifecycle_over_http() -> None:
             assert resp.status == 202
             # A rerun is a new execution: same (clientId, jobId), new jobRef.
             assert (await resp.json())["jobRef"] != first_ref
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
+def test_native_integer_results_remain_exact_over_http_and_events() -> None:
+    class Integers(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            integer = TypeExpr.concrete("INT")
+            return NodeSchema(
+                node_type="test.integers",
+                body=(
+                    Input("digits", STRING),
+                    Output("integer", integer),
+                    Output("nested", TypeExpr.list_of(integer)),
+                    Output("text", STRING),
+                    Output("float", FLOAT),
+                    Output("boolean", TypeExpr.concrete("BOOLEAN")),
+                ),
+            )
+
+        @classmethod
+        async def execute(cls, *, digits: str) -> Mapping[str, object]:
+            number = int(digits)
+            return cls.outputs(
+                integer=number, nested=[number], text=digits, float=1.25, boolean=True
+            )
+
+    schemas = build_schemas([Integers])
+
+    def factory(on_event: EventListener) -> Engine:
+        registry = TypeRegistry()
+        register_core_types(registry)
+        return Engine(
+            schemas=schemas,
+            registry=registry,
+            worker=InProcessWorker(build_node_types([Integers]), registry),
+            cache=MemoryLRUCache(),
+            on_event=on_event,
+        )
+
+    async def scenario() -> None:
+        client = TestClient(TestServer(create_app(factory, schemas)))
+        await client.start_server()
+        try:
+            ws = await client.ws_connect("/api/events?clientId=c1")
+            for index, expected in enumerate(
+                (
+                    "18446744073709551615",
+                    "-987654321098765432109876543210987654321",
+                    "1234567890" * 30 + "123",
+                    "9007199254740992",
+                    "-9007199254740992",
+                    9007199254740991,
+                    -9007199254740991,
+                    37,
+                )
+            ):
+                digits = str(expected)
+                graph = Graph(nodes={"n": GraphNode("test.integers", {"digits": digits})})
+                for attempt in range(2):
+                    job_id = f"integer-{index}-{attempt}"
+                    status = await finish_job(client, graph, ["n"], job_id=job_id)
+                    outputs = status["outputs"]["n"]
+                    assert outputs["integer"]["value"] == expected
+                    assert outputs["nested"]["elements"][0]["value"] == expected
+                    if len(digits) <= 256:
+                        assert outputs["text"]["value"] == digits
+                    else:
+                        assert "value" not in outputs["text"]
+                    assert outputs["float"]["value"] == 1.25
+                    assert outputs["boolean"]["value"] is True
+                    events = []
+                    async with asyncio.timeout(5):
+                        while True:
+                            event = await ws.receive_json()
+                            if event.get("jobId") != job_id:
+                                continue
+                            events.append(event)
+                            if event["type"] == "job_state" and event["state"] == "completed":
+                                break
+                    result_event = next(
+                        event
+                        for event in events
+                        if event["type"] == ("node_cached" if attempt else "node_finished")
+                    )
+                    assert result_event["detail"]["outputs"]["integer"]["value"] == expected
+                    discovery = await (
+                        await client.get(values_url("n", "integer", job_id=job_id))
+                    ).json()
+                    assert discovery["descriptor"]["value"] == expected
+            await ws.close()
         finally:
             await client.close()
 
@@ -2225,7 +3484,14 @@ def test_values_endpoint_element_traversal() -> None:
 def test_values_endpoint_file3d_manifest_preserves_named_asset_authority(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from dinkster_assets import AssetRef, AssetVault, digest_bytes, register_file3d_types
+    from dinkster_assets import (
+        AssetRef,
+        AssetVault,
+        LibraryStore,
+        digest_bytes,
+        register_file3d_types,
+    )
+    from dinkster_server import ServerLibrary
 
     vault = AssetVault(tmp_path / "vault")
     monkeypatch.setenv("DINKSTER_ASSET_VAULT", str(vault.root))
@@ -2269,7 +3535,10 @@ def test_values_endpoint_file3d_manifest_preserves_named_asset_authority(
         )
 
     async def scenario() -> None:
-        client = TestClient(TestServer(create_app(factory, schemas)))
+        library = ServerLibrary(vault, LibraryStore(tmp_path / "library"))
+        for ref in refs:
+            library.store.grant_asset("local", ref.digest, ref.local_path())
+        client = TestClient(TestServer(create_app(factory, schemas, library=library)))
         await client.start_server()
         try:
             await finish_job(client, Graph(nodes={"model": GraphNode("test.model", {})}), ["model"])

@@ -234,7 +234,7 @@ def install_runtime_network_policy(app: web.Application, *, offline: bool) -> No
             websocket_origin = f"{'wss' if request.secure else 'ws'}://{request.host}"
             response.headers["Content-Security-Policy"] = (
                 "default-src 'self' data: blob:; "
-                f"connect-src 'self' {websocket_origin}; "
+                f"connect-src 'self' {websocket_origin} http://127.0.0.1:*/prove; "
                 "script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; "
                 "style-src 'self' 'unsafe-inline'; "
                 "worker-src 'self' blob:; frame-src 'self'; "
@@ -309,11 +309,14 @@ class EngineLink:
     """Mirrored composition progress from the engine's health body
     ({"done": int, "total": int, "phase"?: str}); None once (or while)
     the engine reports no in-flight composition."""
+    reason: dict[str, str] | None = None
 
     def status_wire(self) -> dict[str, object]:
         wire: dict[str, object] = {"protocol": PROTOCOL_VERSION, "state": self.state}
         if self.detail:
             wire["detail"] = self.detail
+        if self.state == "failed" and self.reason is not None:
+            wire["reason"] = dict(self.reason)
         engine: dict[str, object] = {}
         if self.pid is not None:
             engine["pid"] = self.pid
@@ -367,6 +370,18 @@ def progress_from_health(body: object) -> dict[str, object] | None:
     return wire
 
 
+def _loopback_origin(host: str, listeners: Sequence[socket.socket], port: int) -> str | None:
+    """This plain loopback listener's exact browser origin, or None for any other listener."""
+    try:
+        loopback = host == "localhost" or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return None
+    if not loopback:
+        return None
+    bound = listeners[0].getsockname()[1] if listeners else port
+    return f"http://{f'[{host}]' if ':' in host else host}:{bound}" if bound else None
+
+
 def _free_port(host: str) -> int:
     """Legacy admission for engines without bound-endpoint/1.
 
@@ -408,6 +423,7 @@ class EngineProcess:
         self._lifecycle_lock = asyncio.Lock()
         self._process_family = process_family
         self.bound_endpoint = bound_endpoint
+        self.frontend_listener_origins: tuple[str, ...] = ()
         self._endpoint_directory: tempfile.TemporaryDirectory[str] | None = None
         self._endpoint_file: Path | None = None
 
@@ -439,7 +455,14 @@ class EngineProcess:
             self.link.base_url = f"http://{self.host}:{port}"
             command = [*self.command, "--host", self.host, "--port", str(port)]
         log.info("starting engine: %s", " ".join(command))
-        self._process = await asyncio.create_subprocess_exec(*command)
+        self._process = await asyncio.create_subprocess_exec(
+            *command,
+            env={
+                **os.environ,
+                # The engine admits these only when it actually serves a frontend.
+                "DINKSTER_FRONTEND_LISTENER_ORIGINS": json.dumps(self.frontend_listener_origins),
+            },
+        )
         self.link.pid = self._process.pid
         self.link.instance = uuid4().hex
         self._watch_task = asyncio.create_task(self._watch(self._process))
@@ -913,6 +936,7 @@ def main() -> None:
 
     from .environment_listener import PublicListener, read_runtime_offline
     from .environment_state import read_document
+    from .security.origins import listener_origins
 
     runtime_offline = (
         read_runtime_offline(
@@ -1032,6 +1056,13 @@ def main() -> None:
                 )
             elif public_listener is not None and public_listener != PublicListener():
                 listeners = bind_listeners(args.port)
+            if not listeners:
+                listeners = bind_listeners(args.port)
+            engine.frontend_listener_origins = listener_origins(
+                public_listener.addresses if public_listener else (args.host,),
+                listeners[0].getsockname()[1],
+                secure=bool(public_listener and public_listener.certificate),
+            )
             if public_listener is not None and public_listener != PublicListener():
                 port = listeners[0].getsockname()[1]
                 origins = list(public_listener.allowed_origins)
@@ -1043,6 +1074,10 @@ def main() -> None:
                         origins.append(f"{scheme}://{host}")
                 for origin in origins:
                     engine.command.extend(["--allow-origin", origin])
+            elif (origin := _loopback_origin(args.host, listeners, args.port)) is not None:
+                # The browser's origin is this listener's, which the engine
+                # behind this proxy never sees as its own Host.
+                engine.command.extend(["--allow-origin", origin])
             await runner.setup()
             if listeners:
                 for bound in listeners:

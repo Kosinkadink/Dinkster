@@ -54,13 +54,15 @@ CAPABILITIES = frozenset(
         "cache:read",
         "training:read",
         "principals:manage",
+        "secrets:use",
     }
 )
+_ENGINE_ADMIN_CAPABILITIES = frozenset({"settings:write", "principals:manage", "secrets:use"})
 
 PERMISSION_CATEGORIES: Mapping[str, frozenset[str]] = MappingProxyType(
     {
         "edit": frozenset({"sessions:write"}),
-        "execute": frozenset({"jobs:submit", "jobs:cancel"}),
+        "execute": frozenset({"jobs:submit", "jobs:cancel", "secrets:use"}),
         "read": frozenset(
             {
                 "jobs:read",
@@ -119,6 +121,9 @@ class Principal:
     local: bool = False
     verified_jwt: bool = False
     authorization_error: str | None = None
+    browser_session_id: str | None = None
+    issuer: str | None = None
+    """The identity issuer that verified ``principal_id``; None when an operator named it."""
 
     def __post_init__(self) -> None:
         if not self.principal_id:
@@ -154,6 +159,20 @@ class Authenticator(Protocol):
     """Resolve one opaque bearer credential without framework coupling."""
 
     async def authenticate(self, token: str) -> Principal | None: ...
+
+
+class BrowserAuthenticator(Protocol):
+    """Authenticate an initiating browser and recheck its session on live streams."""
+
+    def authenticate(self, request: web.Request) -> Principal | None: ...
+
+    def current(self, principal: Principal) -> bool: ...
+
+
+BROWSER_AUTH_KEY: web.AppKey[BrowserAuthenticator] = web.AppKey("browser_auth")
+# Exact browser origins the operator allows, never "*". Behind a proxy such as
+# the supervisor, the browser's origin is not this server's own Host.
+BROWSER_ORIGINS_KEY: web.AppKey[frozenset[str]] = web.AppKey("browser_origins")
 
 
 class StaticBearerAuthenticator:
@@ -192,14 +211,24 @@ class StaticBearerAuthenticator:
 
 
 class TokenAuthenticator:
-    """Verify identity-service access tokens against its cached JWKS."""
+    """Verify identity-service access tokens against its cached JWKS.
 
-    def __init__(self, jwks_url: str, issuer: str, audience: str) -> None:
+    Every account administers its own identity projects, so engine
+    administration capabilities count only in ``owner_scope``, the identity
+    scope this engine belongs to. Without one, no identity token administers
+    the engine.
+    """
+
+    def __init__(
+        self, jwks_url: str, issuer: str, audience: str, owner_scope: str | None = None
+    ) -> None:
+        self._issuer = issuer
         self._verifier = TokenVerifier(
             jwks_url=jwks_url,
             issuer=issuer,
             audience=audience,
         )
+        self._owner_scope = owner_scope
 
     async def authenticate(self, token: str) -> Principal | None:
         verified = await self._verifier.verify(token)
@@ -210,10 +239,16 @@ class TokenAuthenticator:
         claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
         return Principal(
             principal_id=verified.principal_id,
-            grants=verified.grants,
+            grants={
+                scope: capabilities
+                if scope == self._owner_scope
+                else frozenset(capabilities) - _ENGINE_ADMIN_CAPABILITIES
+                for scope, capabilities in verified.grants.items()
+            },
             kind=verified.kind,
             expires_at=float(claims["exp"]),
             verified_jwt=True,
+            issuer=self._issuer,
         )
 
 
@@ -393,6 +428,10 @@ def principal_for(request: web.Request) -> Principal:
     if _RAW_PRINCIPAL_KEY not in request:
         return principal
     principal = request[_RAW_PRINCIPAL_KEY]
+    if principal.browser_session_id is not None:
+        browser = request.app.get(BROWSER_AUTH_KEY)
+        if browser is None or not browser.current(principal):
+            return replace(principal, grants={}, authorization_error="account-session-ended")
     if principal.expires_at is not None and principal.expires_at <= time.time():
         return replace(principal, grants={})
     try:
@@ -993,6 +1032,10 @@ def required_capability(method: str, path: str) -> str | object | None:
         return _AUTHENTICATED
     if path == "/api/principals" or path.startswith("/api/principals/"):
         return _AUTHENTICATED
+    if path == "/api/secrets" or path.startswith("/api/secrets/"):
+        return _AUTHENTICATED
+    if path == "/api/machines" or path.startswith("/api/machines/"):
+        return _AUTHENTICATED
     if path == "/api/jobs":
         return "jobs:submit" if method == "POST" else "jobs:read"
     if path.startswith("/api/jobs/"):
@@ -1045,6 +1088,8 @@ def required_capability(method: str, path: str) -> str | object | None:
         return "assets:read" if read else "settings:write"
     if path.startswith("/api/models/hidden/"):
         return "settings:write"
+    if path == "/api/models/settings" or path.startswith("/api/models/locations/"):
+        return "settings:read" if read else "settings:write"
     if path.startswith("/api/models/downloads"):
         return "assets:read" if read or path.endswith("/plan") else "assets:write"
     if path in {
@@ -1095,7 +1140,28 @@ def install_auth(
         resource = route.resource if isinstance(route, ResourceRoute) else None
         canonical = resource.canonical if resource is not None else None
         is_media_ingest = request.method == "POST" and canonical == "/api/assets/media"
-        if authenticator is None:
+        browser = request.app.get(BROWSER_AUTH_KEY)
+        browser_principal = (
+            browser.authenticate(request)
+            if browser is not None and "Authorization" not in request.headers
+            else None
+        )
+        if browser_principal is not None:
+            if (
+                request.headers.get("Upgrade", "").lower() == "websocket"
+                and "ticket" in request.query
+            ):
+                ticket_principal = request.app[WS_TICKETS_KEY].redeem(request.query["ticket"])
+                if ticket_principal is None or (
+                    ticket_principal.principal_id != browser_principal.principal_id
+                    or ticket_principal.browser_session_id != browser_principal.browser_session_id
+                ):
+                    return web.json_response({"error": "account-session-ended"}, status=401)
+            if authenticator is None and request.headers.get("X-Dinkster-Actor-Kind") == "agent":
+                browser_principal = replace(browser_principal, kind="agent")
+            request[_RAW_PRINCIPAL_KEY] = browser_principal
+            request[PRINCIPAL_KEY] = store.apply(browser_principal)
+        elif authenticator is None:
             local = LOCAL_PRINCIPAL
             if request.headers.get("X-Dinkster-Actor-Kind") == "agent":
                 local = replace(LOCAL_PRINCIPAL, kind="agent")
@@ -1158,6 +1224,8 @@ def install_auth(
             request[PRINCIPAL_KEY] = store.apply(principal)
 
         raw = request[_RAW_PRINCIPAL_KEY]
+        if raw.browser_session_id is not None and browser_principal is None:
+            return web.json_response({"error": "account-session-ended"}, status=401)
         if (
             authenticator is not None
             and raw.kind != "agent"

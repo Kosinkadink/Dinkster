@@ -224,6 +224,85 @@ def test_input_and_output_labels_and_visible_take_formulas_outside_the_signature
         Output("y", int_type, label=cast("Any", 3))
 
 
+def test_text_formula_fallbacks_round_trip_without_changing_execution_identity() -> None:
+    from dataclasses import replace
+
+    from dinkster_schema.body import Button, Formula, Note, Reset
+    from dinkster_schema.elaborate import elaborate
+    from dinkster_schema.model import (
+        Input,
+        NodeSchema,
+        NumberWidget,
+        Output,
+        StringWidget,
+        TypeExpr,
+    )
+    from dinkster_schema.wire import schema_from_wire, schema_signature, schema_to_wire
+
+    string = TypeExpr.concrete("STRING")
+    hint = Formula("'Describe the ' + subject", fallback="Describe the picture")
+    subject = Input("subject", string, default="cat")
+    prompt = Input("prompt", string, default="", label=hint, widget=StringWidget(placeholder=hint))
+    schema = NodeSchema(
+        "test.hint",
+        body=(subject, prompt, Note("summary", hint), Button("clear", hint, (Reset("prompt"),))),
+        title_suffix=hint,
+    )
+    wire = schema_to_wire(schema)
+    expected = {"formula": "'Describe the ' + subject", "fallback": "Describe the picture"}
+    rows = cast("list[dict[str, Any]]", wire["body"])
+    assert rows[1]["widget"]["placeholder"] == expected
+    assert (
+        rows[1]["label"] == rows[2]["text"] == rows[3]["label"] == wire["titleSuffix"] == expected
+    )
+    assert schema_from_wire(wire) == schema
+    plain = replace(schema, body=(subject, Input("prompt", string, default="")), title_suffix="")
+    assert schema_signature(schema) == schema_signature(plain)
+    assert schema_signature(elaborate(schema, {"subject": "cat"}, {}, {})) == schema_signature(
+        elaborate(plain, {"subject": "cat"}, {}, {})
+    )
+
+    for fallback in (None, ""):
+        changed = replace(prompt, widget=StringWidget(placeholder=Formula(hint.text, fallback)))
+        changed_schema = replace(schema, body=(subject, changed))
+        encoded = schema_to_wire(changed_schema)
+        descriptor = cast("list[dict[str, Any]]", encoded["body"])[1]["widget"]["placeholder"]
+        assert descriptor == {"formula": hint.text, **({"fallback": ""} if fallback == "" else {})}
+        assert schema_from_wire(encoded) == changed_schema
+
+    for widget in (
+        NumberWidget(min=Formula("1", fallback="one")),
+        NumberWidget(step=2, offset=Formula("1", fallback="one")),
+        StringWidget(completions=Formula("['cat']", fallback="cat")),
+    ):
+        socket = string if isinstance(widget, StringWidget) else TypeExpr.concrete("INT")
+        with pytest.raises(ValueError, match="fallback.*text presentation"):
+            NodeSchema("test.bad_hint", body=(Input("value", socket, widget=widget),))
+    with pytest.raises(ValueError, match="fallback.*text presentation"):
+        replace(schema, body=(subject, replace(prompt, visible=Formula("True", fallback="yes"))))
+    with pytest.raises(ValueError, match="fallback.*text presentation"):
+        Output("result", TypeExpr.concrete("INT"), mirror=Formula("1", fallback="one"))
+    mirrored = NodeSchema(
+        "test.mirrored_hint",
+        body=(Output("result", TypeExpr.concrete("INT"), mirror=Formula("1")),),
+    )
+    bad_mirror = schema_to_wire(mirrored)
+    cast("list[dict[str, Any]]", bad_mirror["body"])[0]["mirror"]["fallback"] = "one"
+    with pytest.raises(ValueError, match="fallback.*text presentation"):
+        schema_from_wire(bad_mirror)
+    with pytest.raises(ValueError, match="fallback must be text"):
+        Formula("subject", fallback=cast("Any", 42))
+    for malformed in (None, 7, {"formula": "subject", "fallback": "hint", "extra": True}):
+        bad = schema_to_wire(schema)
+        cast("list[dict[str, Any]]", bad["body"])[1]["widget"]["placeholder"] = (
+            malformed
+            if isinstance(malformed, dict)
+            else {"formula": "subject", "fallback": malformed}
+        )
+        with pytest.raises(ValueError):
+            schema_from_wire(bad)
+
+
 def test_read_only_and_disabled_inputs_are_layout_and_may_read_editor_only_state() -> None:
     from dinkster_schema.body import Formula, State
     from dinkster_schema.model import Input, NodeSchema, TypeExpr
@@ -677,17 +756,8 @@ def test_lookups_and_pack_functions_are_checked_against_the_fields_they_are_hand
         pack_function(nested)
 
 
-class Secret(str):
-    """Stands for a secret annotation, which pack functions cannot take yet."""
-
-
 @pack_function
 def with_context(context: CallContext, count: int) -> dict[str, object]:
-    return {"note": str(count)}
-
-
-@pack_function
-def with_secret(count: int, key: Secret) -> dict[str, object]:
     return {"note": str(count)}
 
 
@@ -700,7 +770,6 @@ def with_optional_label(count: int, *, label: str = "note") -> dict[str, "object
     ("parameter", "annotation", "message"),
     (
         ("return", "dict[str, 'NotDefined']", "annotations cannot be resolved"),
-        ("label", Secret, "Secrets for pack functions are not built yet"),
         ("label", None, "parameter label has no annotation"),
     ),
 )
@@ -822,8 +891,6 @@ def test_button_steps_are_checked_where_they_run() -> None:
         node(Call(missing_answer, args=("count",), writes=("note",)))
     with pytest.raises(ValueError, match="takes 1 to 1 arguments, given 2"):
         node(Call(with_context, args=("count", "count"), writes=("note",)))
-    with pytest.raises(ValueError, match="Secrets for pack functions are not built yet"):
-        node(Call(with_secret, args=("count", "folder"), writes=("note",)))
     with pytest.raises(ValueError, match="the CallContext parameter is the first one"):
         node(Call(context_second, args=("count",), writes=("note",)))
     with pytest.raises(ValueError, match="a lookup gets no CallContext"):
@@ -1240,3 +1307,78 @@ def test_the_wire_refuses_the_layout_flags_sections_and_rows_replaced(
     cast("list[dict[str, object]]", wire["body"])[row][field] = value
     with pytest.raises(ValueError, match=f"unknown fields: \\['{field}'\\]"):
         schema_from_wire(wire)
+
+
+def test_mirror_only_derived_values_cannot_drive_execution_or_invalidate_caches() -> None:
+    from dataclasses import replace
+
+    from dinkster_schema import (
+        Formula,
+        Group,
+        Input,
+        MirrorBinding,
+        Named,
+        NodeSchema,
+        Output,
+        Rule,
+        TypeChoice,
+        TypeExpr,
+        Variant,
+    )
+    from dinkster_schema.elaborate import elaborate
+    from dinkster_schema.wire import schema_from_wire, schema_signature, schema_to_wire
+
+    integer = TypeExpr.concrete("INT")
+    source = Input("source", integer)
+    output = Output("result", integer, mirror=Formula("computed"))
+    preview = NodeSchema(
+        "test.computed",
+        body=(source, output),
+        derived={"computed": Formula("payload + 1")},
+        mirror_bindings={"payload": MirrorBinding("source")},
+    )
+    plain = NodeSchema("test.computed", body=(source, replace(output, mirror=None)))
+    decoded = schema_from_wire(schema_to_wire(preview))
+    assert schema_signature(decoded) == schema_signature(plain)
+    for outputs in ((output,), (replace(output, mirror=Formula("source + 2")),)):
+        flat = NodeSchema(
+            "test.computed",
+            inputs=(source,),
+            outputs=outputs,
+            effective=True,
+            mirror_bindings=preview.mirror_bindings,
+        )
+        assert schema_signature(flat) == schema_signature(
+            replace(flat, outputs=(replace(output, mirror=None),), mirror_bindings={})
+        )
+    with pytest.raises(ValueError, match="unknown name 'payload'"):
+        replace(preview, validate=(Rule(Formula("computed > 0"), "positive"),))
+    with pytest.raises(ValueError, match="collides"):
+        replace(preview, mirror_bindings={"source": MirrorBinding("source")})
+    with pytest.raises(ValueError, match="no declared input"):
+        replace(preview, mirror_bindings={"payload": MirrorBinding("missing")})
+
+    pin = TypeChoice("source", variants=(Variant("number", integer),))
+    for body, path, values, members, choices, output_id in (
+        ((pin, output), "source", {"source": 7}, {}, {"source": "number"}, "result"),
+        (
+            (Group("items", member=(pin, output), keys=Named(("a", "b"))),),
+            "items.source",
+            {"items.b.source": 7},
+            {"items": ("b",)},
+            {"items.b.source": "number"},
+            "items.b.result",
+        ),
+    ):
+        declared = NodeSchema(
+            "test.pin",
+            body=body,
+            derived=preview.derived,
+            mirror_bindings={"payload": MirrorBinding(path)},
+        )
+        decoded_pin = schema_from_wire(schema_to_wire(declared))
+        effective = elaborate(decoded_pin, values, members, choices)
+        assert next(item for item in effective.outputs if item.id == output_id).mirror == Formula(
+            "computed"
+        )
+        assert effective.inputs[0].id == next(iter(values))

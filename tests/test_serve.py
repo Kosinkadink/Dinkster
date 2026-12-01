@@ -436,7 +436,7 @@ def test_auth_file_malformed_refuses_serve_startup(
 
     path = tmp_path / "auth.toml"
     path.write_text("version = 1\ntokens = []\n", encoding="utf-8")
-    monkeypatch.setattr(sys, "argv", ["dinkster-serve", "--auth", str(path)])
+    monkeypatch.setattr(sys, "argv", ["dinkster-serve", "--library-root", "", "--auth", str(path)])
     with pytest.raises(SystemExit, match="tokens must be a non-empty"):
         serve.main()
 
@@ -447,7 +447,7 @@ def test_non_loopback_bind_without_authentication_refuses_startup(
 ) -> None:
     from dinkster import serve
 
-    monkeypatch.setattr(sys, "argv", ["dinkster-serve", "--host", "0.0.0.0"])
+    monkeypatch.setattr(sys, "argv", ["dinkster-serve", "--library-root", "", "--host", "0.0.0.0"])
 
     with pytest.raises(SystemExit, match="2"):
         serve.main()
@@ -607,6 +607,66 @@ def serve_with_library_command(port: int, library_root: Path, *extra: str) -> li
         str(library_root),
         *extra,
     ]
+
+
+@pytest.mark.parametrize("frontend", ["absent", "bundle", "dev", "explicit"])
+def test_upload_proof_requires_a_served_or_explicitly_trusted_frontend(
+    tmp_path: Path, published_library: Path, frontend: str
+) -> None:
+    port = free_port()
+    origin = f"http://127.0.0.1:{port}"
+    outward_origin = "https://supervisor.example"
+    bundle = tmp_path / "frontend"
+    bundle.mkdir()
+    (bundle / "index.html").write_text("<!doctype html><title>Editor</title>")
+    extra = {
+        "absent": [],
+        "bundle": ["--frontend-root", str(bundle)],
+        "dev": ["--frontend-dev", origin],
+        "explicit": ["--trusted-upload-origin", origin],
+    }[frontend]
+    # Installed/sibling bundles must not mask the deliberately API-only cases.
+    command = [
+        sys.executable,
+        "-c",
+        "from dinkster import serve; serve.discover_frontend_bundle = lambda: None; serve.main()",
+        *serve_with_library_command(port, published_library, "--no-default-packs", *extra)[3:],
+    ]
+    process, log = start_logged_serve(
+        command,
+        tmp_path,
+        env={
+            **os.environ,
+            "DINKSTER_FRONTEND_LISTENER_ORIGINS": json.dumps([outward_origin]),
+        },
+    )
+    error: BaseException | None = None
+    try:
+        wait_for_composition(process, port)
+
+        async def scenario() -> None:
+            async with aiohttp.ClientSession() as session:
+                for candidate, permitted in (
+                    (origin, frontend != "absent"),
+                    (outward_origin, frontend in {"bundle", "dev"}),
+                    ("https://unrelated.example", False),
+                ):
+                    response = await session.post(
+                        origin + "/api/assets/local-upload-challenge",
+                        headers={
+                            "X-Dinkster-Upload-Session": "a" * 64,
+                            "X-Dinkster-Upload-Origin": candidate,
+                        },
+                        json={"origin": candidate},
+                    )
+                    assert response.status == (200 if permitted else 400), await response.text()
+
+        run_scenario(scenario())
+    except BaseException as caught:
+        error = caught
+        raise
+    finally:
+        stop_logged_serve(process, log, error)
 
 
 def test_video_preview_pack_route_event_and_module_end_to_end(tmp_path: Path) -> None:
@@ -3580,7 +3640,10 @@ def test_serve_refuses_session_writes_outside_number_limits(tmp_path: Path) -> N
                 ops = f"{base}/api/sessions/{(await resp.json())['sessionId']}/ops"
             revision = 0
 
-            async def post(patch: list[dict[str, object]]) -> tuple[int, dict[str, object]]:
+            async def post(
+                patch: list[dict[str, object]],
+                corrections: list[dict[str, object]] | None = None,
+            ) -> tuple[int, dict[str, object]]:
                 nonlocal revision
                 body = {
                     "protocolVersion": 1,
@@ -3589,6 +3652,8 @@ def test_serve_refuses_session_writes_outside_number_limits(tmp_path: Path) -> N
                     "baseRevision": revision,
                     "patch": patch,
                 }
+                if corrections is not None:
+                    body["numericCorrections"] = corrections
                 async with session.post(ops, json=body, headers=agent) as resp:
                     answer = await resp.json()
                 if resp.status == 200:
@@ -3617,6 +3682,13 @@ def test_serve_refuses_session_writes_outside_number_limits(tmp_path: Path) -> N
             ]
             assert (await post(write(steps=0)))[0] == 422
             assert (await post(write(cfg=30.5)))[0] == 422
+            owner = {"graphId": "root", "nodeId": "s", "valueKey": "steps"}
+            corrections: list[dict[str, object]] = [
+                {"owner": owner, "causes": [{**owner, "instancePath": [], "stamp": "limits"}]}
+            ]
+            status, annotated_refusal = await post(write(steps=10001, cfg=9.0), corrections)
+            assert status == 422
+            assert annotated_refusal["error"] == "value-outside-limits"
             # Steps count from min: 2, 6, 10, 14 ... and a decimal is not judged on its step.
             status, refusal = await post(write(frames=12))
             assert status == 422
@@ -3690,6 +3762,7 @@ def test_sandboxed_serve_rotates_remote_bearer_without_exposing_private_credenti
     published_library: Path,
     request: pytest.FixtureRequest,
 ) -> None:
+    import hashlib
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -3858,7 +3931,7 @@ def test_sandboxed_serve_rotates_remote_bearer_without_exposing_private_credenti
         )
         for entry in sys.path:
             root = Path(entry)
-            if root.name == "src" and root.is_dir():
+            if root.name in {"src", "shared"} and root.is_dir():
                 shutil.copytree(root, site_packages, dirs_exist_ok=True)
         (site_packages / "runtime-dependencies.pth").write_text(
             str(
@@ -3907,9 +3980,10 @@ def test_sandboxed_serve_rotates_remote_bearer_without_exposing_private_credenti
         base = f"http://127.0.0.1:{port}"
         async with aiohttp.ClientSession() as session:
             serial = 0
+            run_token: Path | None = None
 
             async def read(project: str = "default") -> list[object]:
-                nonlocal serial
+                nonlocal serial, run_token
                 serial += 1
                 job = f"bearer-{serial}"
                 graph = Graph(nodes={"save": GraphNode("credentialprobe.read", {})})
@@ -3924,6 +3998,11 @@ def test_sandboxed_serve_rotates_remote_bearer_without_exposing_private_credenti
                     },
                 ) as response:
                     assert response.status == 202, await response.text()
+                    submitted = await response.json()
+                    run_token = (
+                        account.run_token_directory
+                        / hashlib.sha256(submitted["jobRef"].encode()).hexdigest()
+                    )
                 status = await _job_finish(session, base, job)
                 assert status["state"] == "completed", status
                 value = await _peek_value(session, base, job, "report")
@@ -3938,12 +4017,14 @@ def test_sandboxed_serve_rotates_remote_bearer_without_exposing_private_credenti
             assert first[3:] == ["fake", "slow"]
             if not external:
                 token.write_text("refresh-pending")
+                run_token = None
                 running = asyncio.create_task(read())
                 try:
                     async with asyncio.timeout(10):
-                        while not any(
-                            path.read_text() == "refresh-pending"
-                            for path in account.run_token_directory.iterdir()
+                        while not (
+                            run_token is not None
+                            and run_token.exists()
+                            and run_token.read_text() == "refresh-pending"
                         ):
                             await asyncio.sleep(0.05)
                     token.write_text("refreshed-in-flight")

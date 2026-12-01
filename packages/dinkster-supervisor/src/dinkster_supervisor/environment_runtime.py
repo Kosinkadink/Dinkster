@@ -35,9 +35,15 @@ from .environment_process import (
     process_document,
     process_state,
 )
+from .environment_sandbox import (
+    internet_addresses,
+    read_sandbox_settings,
+    sandbox_command_arguments,
+)
 from .environment_state import (
     EnvironmentError,
     Generation,
+    SandboxUnavailable,
     atomic_write,
     interpreter,
     library_root,
@@ -47,9 +53,11 @@ from .environment_state import (
     write_document,
     writer_lock,
 )
+from .home_context import installation_context
 
 __all__ = [
     "engine_assignments",
+    "engine_connection",
     "engine_provenance",
     "engine_status",
     "generation_runtime_lock",
@@ -82,11 +90,14 @@ def generation_runtime_lock(root: Path) -> Generator[None]:
 
 def run_generation(root: Path, command: list[str]) -> int:
     """Keep the active interpreter protected from collection while a tool uses it."""
+    from .environment_removal import require_complete_installation
+
     if command[:1] == ["--"]:
         command = command[1:]
     if not command:
         raise EnvironmentError("run requires a command after --")
     with writer_lock(root):
+        require_complete_installation(root)
         current = read_current(root)
         if current is None:
             raise EnvironmentError("environment has no active snapshot; run develop or setup first")
@@ -117,44 +128,67 @@ def run_generation(root: Path, command: list[str]) -> int:
 
 def sandbox_readiness(root: Path, generation: int) -> dict[str, object]:
     """Ask the selected engine's worker launcher, not the tools host, about isolation."""
-    with generation_runtime_lock(root):
-        target = root / "builds" / str(generation)
-        Generation.read(target / "build.json")
-        try:
-            completed = subprocess.run(
-                [
-                    str(interpreter(target)),
-                    "-I",
-                    "-m",
-                    "dinkster_workers.doctor",
-                    "--sandbox-readiness",
-                    "--json",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=True,
-            )
-            value: object = json.loads(completed.stdout)
-            if not isinstance(value, dict):
-                raise ValueError("invalid sandbox readiness report")
-            report = cast("dict[str, object]", value)
-            detail = report.get("detail")
-            if (
-                report.get("format") != "dinkster.sandbox-readiness/1"
-                or type(report.get("available")) is not bool
-                or not isinstance(detail, str)
-                or not detail.strip()
-            ):
-                raise ValueError("invalid sandbox readiness report")
-            return report
-        except (OSError, ValueError, subprocess.SubprocessError):
-            return {
-                "format": "dinkster.sandbox-readiness/1",
-                "available": False,
-                "detail": "The selected engine could not report pack sandbox readiness. "
-                "Update or repair the engine, then check again.",
-            }
+    try:
+        if (context := installation_context(root)) is not None:
+            value: object = context.call(root, "readiness", generation)
+        else:
+            with generation_runtime_lock(root):
+                target = root / "builds" / str(generation)
+                Generation.read(target / "build.json")
+                completed = subprocess.run(
+                    [
+                        str(interpreter(target)),
+                        "-I",
+                        "-m",
+                        "dinkster_workers.doctor",
+                        "--sandbox-readiness",
+                        "--json",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=True,
+                )
+                value = json.loads(completed.stdout)
+        if not isinstance(value, dict):
+            raise ValueError("invalid sandbox readiness report")
+        report = cast("dict[str, object]", value)
+        detail = report.get("detail")
+        if (
+            report.get("format") != "dinkster.sandbox-readiness/1"
+            or type(report.get("available")) is not bool
+            or not isinstance(detail, str)
+            or not detail.strip()
+        ):
+            raise ValueError("invalid sandbox readiness report")
+        if not {"platform", "mechanism", "status"} & report.keys():
+            return {**report, "platform": "unknown", "mechanism": "unknown", "status": "unknown"}
+        mechanism = {
+            "linux": "bubblewrap",
+            "linux-wsl": "bubblewrap",
+            "windows": "windows-process-container",
+            "macos": "seatbelt",
+            "unknown": "unknown",
+        }.get(str(report.get("platform")))
+        if (
+            mechanism is None
+            or report.get("mechanism") != mechanism
+            or report.get("status") not in ("ok", "unknown", "failed")
+            or (report.get("status") == "ok") != (report.get("platform") != "unknown")
+            or (report.get("status") != "ok" and report["available"] is not False)
+        ):
+            raise ValueError("invalid sandbox platform report")
+        return report
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {
+            "format": "dinkster.sandbox-readiness/1",
+            "available": False,
+            "detail": "The selected engine could not report pack sandbox readiness. "
+            "Update or repair the engine, then check again.",
+            "platform": "unknown",
+            "mechanism": "unknown",
+            "status": "failed",
+        }
 
 
 def check_library_compatibility(root: Path, generation: int) -> None:
@@ -262,11 +296,16 @@ def start_engine(
 ) -> dict[str, object]:
     """Start one generation through its identity-bound managed supervisor."""
     root = Path(root)
+    if (root / "pack-sandbox.json").exists():
+        sandbox_packs = read_sandbox_settings(root)["sandboxPacks"]
     if sandbox_packs:
         readiness = sandbox_readiness(root, generation)
         if not readiness["available"]:
-            raise EnvironmentError(f"pack sandbox unavailable: {readiness['detail']}")
+            raise SandboxUnavailable(str(readiness["detail"]))
     with generation_runtime_lock(root):
+        from .environment_removal import require_complete_installation
+
+        require_complete_installation(root)
         return _start_engine(
             root,
             generation,
@@ -303,6 +342,9 @@ def _start_engine(
     )
     compression = read_response_compression(settings.get("responseCompression", False))
     runtime_offline = read_runtime_offline(settings.get("runtimeOffline", False))
+    allow_settings_changes = settings.get("allowSettingsChanges", False)
+    if not isinstance(allow_settings_changes, bool):
+        raise EnvironmentError("allowSettingsChanges must be a boolean")
     excluded_nodes = read_node_exclusions(settings.get("excludedNodeTypes", []))
     project_scratch_storage(root)
     project_preview_storage(root)
@@ -332,6 +374,8 @@ def _start_engine(
             if _assignment(existing) == (generation, port, gpus):
                 if runtime_offline != previous.get("runtimeOffline", False):
                     raise EnvironmentError("runtime network policy changed; stop the engine first")
+                if allow_settings_changes != previous.get("allowSettingsChanges", False):
+                    raise EnvironmentError("settings permission changed; stop the engine first")
                 if compression != previous.get("responseCompression", False):
                     raise EnvironmentError("response compression changed; stop the engine first")
                 if pack_selection != previous.get("packSelection"):
@@ -380,6 +424,7 @@ def _start_engine(
         "publicListener": listener.document(),
         "responseCompression": compression,
         "runtimeOffline": runtime_offline,
+        "allowSettingsChanges": allow_settings_changes,
         "environmentId": identity,
         "library": {
             "path": str(library_path),
@@ -406,6 +451,16 @@ def _start_engine(
     }
     environment = dict(os.environ)
     environment["CUDA_VISIBLE_DEVICES"] = ",".join(gpus)
+    base_manifest = target / "base-manifest.json"
+    if (
+        sys.platform == "linux"
+        and base_manifest.is_file()
+        and read_document(base_manifest).get("amd") is not None
+    ):
+        environment["ROCR_VISIBLE_DEVICES"] = ",".join(gpus)
+        environment["HIP_VISIBLE_DEVICES"] = ",".join(str(index) for index in range(len(gpus)))
+        environment["CUDA_VISIBLE_DEVICES"] = environment["HIP_VISIBLE_DEVICES"]
+        environment.pop("GPU_DEVICE_ORDINAL", None)
     environment["DINKSTER_LIBRARY_COMMAND"] = json.dumps(helper)
     environment["DINKSTER_ENGINE_IDENTITY"] = json.dumps(
         {
@@ -463,6 +518,7 @@ def _start_engine(
         library,
         "--prepare-stale-catalogs",
         "--allow-mount-changes",
+        *(["--allow-settings-changes", "all"] if allow_settings_changes else []),
         *(
             ["--node-table-record", str(node_table_record(root, name))]
             if isinstance(capabilities, list) and "node-table-record/1" in capabilities
@@ -470,7 +526,12 @@ def _start_engine(
         ),
     ]
     if sandbox_packs:
-        command.append("--sandbox-packs")
+        metadata = installation_pack_metadata(root, name, snapshot=generation)
+        if not metadata["available"]:
+            raise EnvironmentError(str(metadata.get("message", "pack metadata unavailable")))
+        command.extend(
+            sandbox_command_arguments(cast("list[dict[str, object]]", metadata["packs"]))
+        )
     if selected_packs:
         command.append("--selected-packs")
     if frontend_root is not None:
@@ -580,6 +641,9 @@ def _startup_failure(
 
 def stop_engine(root: Path, name: str, *, generation: int | None = None) -> None:
     """Stop only the supervisor whose live status proves its recorded identity."""
+    if (context := installation_context(root)) is not None:
+        context.call(root, "stop", name, generation)
+        return
     _validate_name(name)
     root = Path(root)
     selected = generation if generation is not None else read_current(root)
@@ -648,6 +712,8 @@ def stop_engine(root: Path, name: str, *, generation: int | None = None) -> None
 
 def engine_status(root: Path) -> tuple[dict[str, object], ...]:
     """Return the selected generation's engines without trusting a reused PID."""
+    if (context := installation_context(root)) is not None:
+        return tuple(cast("list[dict[str, object]]", context.call(root, "status")))
     runtime = Path(root) / "runtime"
     if not runtime.is_dir():
         return ()
@@ -702,6 +768,19 @@ def engine_provenance(root: Path, name: str) -> dict[str, object] | None:
         "library": filesystem,
         "processInstance": inspected["_engineInstance"],
     }
+
+
+def engine_connection(root: Path, name: str) -> dict[str, str]:
+    """The verified supervisor endpoint and public instance identity, never its shutdown token."""
+    _validate_name(name)
+    generation = read_current(root)
+    record = None if generation is None else _load_record(root, name, generation)
+    if record is None:
+        raise EnvironmentError("engine has no supervisor record")
+    inspected = _inspect(record)
+    if not _identity_matches(inspected):
+        raise EnvironmentError("engine supervisor identity is not verified")
+    return {key: cast("str", inspected[key]) for key in ("url", "instance")}
 
 
 def engine_assignments(root: Path, generation: int) -> list[dict[str, object]]:
@@ -851,8 +930,14 @@ def _validate_name(name: str) -> None:
         raise EnvironmentError("engine name must be a portable engine id")
 
 
-def installation_pack_metadata(root: Path, name: str) -> dict[str, object]:
+def installation_pack_metadata(
+    root: Path, name: str, *, snapshot: int | None = None
+) -> dict[str, object]:
     """Ask the selected snapshot for installed requests without starting an engine."""
+    if (context := installation_context(root)) is not None:
+        result = cast("dict[str, object]", context.call(root, "packs", name, snapshot))
+        result["root"] = str(root)
+        return result
     _validate_name(name)
     answer: dict[str, object] = {
         "root": str(root),
@@ -862,7 +947,7 @@ def installation_pack_metadata(root: Path, name: str) -> dict[str, object]:
         "packs": None,
     }
     try:
-        current = read_current(root)
+        current = read_current(root) if snapshot is None else snapshot
         if current is None:
             raise EnvironmentError("no installed snapshot")
         answer["snapshot"] = str(current)
@@ -894,8 +979,28 @@ def installation_pack_metadata(root: Path, name: str) -> dict[str, object]:
         packs = cast("dict[str, object]", metadata).get("packs")
         if not isinstance(packs, list):
             raise EnvironmentError("invalid installed pack metadata")
-        if read_current(root) != current:
+        if snapshot is None and read_current(root) != current:
             raise EnvironmentError("installation changed; read its packs again")
+        settings = read_sandbox_settings(root)
+        for row in cast("list[dict[str, object]]", packs):
+            origins = row.get("networkOrigins")
+            row["internetAddresses"] = (
+                internet_addresses(str(row["pack"]), cast("list[str]", origins), settings)
+                if isinstance(origins, list)
+                else None
+            )
+            graphics_value = row.get("graphicsCard")
+            graphics: dict[str, object] = (
+                cast("dict[str, object]", graphics_value)
+                if isinstance(graphics_value, dict)
+                else {"requested": None, "granted": None}
+            )
+            row["graphicsCard"] = graphics
+            graphics["granted"] = (
+                settings["sandboxPacks"] and graphics["requested"] is True
+                if graphics["requested"] is not None
+                else None
+            )
         answer.update(available=True, packs=cast("list[object]", packs))
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         answer["message"] = str(exc)
@@ -904,6 +1009,8 @@ def installation_pack_metadata(root: Path, name: str) -> dict[str, object]:
 
 def engine_log_tail(root: Path, name: str) -> dict[str, str | bool]:
     """Read at most 64 KiB of the current snapshot's engine output, even after stop."""
+    if (context := installation_context(root)) is not None:
+        return cast("dict[str, str | bool]", context.call(root, "log", name))
     _validate_name(name)
     generation = read_current(root)
     empty: dict[str, str | bool] = {"available": False, "text": "", "truncated": False}

@@ -43,14 +43,29 @@ from dinkster_schema import (
     NodeSchema,
     Output,
     TypeExpr,
+    attach_saved_artifact,
     configure_logging,
     install_stream_capture,
+    publish_image_document,
+    publish_preview_artifact,
+    publish_saved_file_preview,
+    report_event,
     report_log,
+    report_preview,
+    report_progress,
+    report_value_diagnostic,
     use_capture_budget,
     use_reporter,
 )
 from dinkster_schema.capture import MAX_CAPTURED_RECORDS
 from dinkster_schema.log import ROOT_LOGGER_NAME
+from dinkster_schema.reporting import (
+    capture_image_documents,
+    capture_preview_artifacts,
+    capture_saved_artifacts,
+    capture_value_diagnostics,
+    use_saved_file_preview_sink,
+)
 from dinkster_values import CORE_STRING, TypeRegistry, register_core_types
 from dinkster_workers import InProcessWorker, IsolatedWorker
 
@@ -121,6 +136,66 @@ def test_stdout_and_stderr_capture_attributes_and_passes_through() -> None:
         ("info", "plain line", "stdout"),
         ("warning", "worry line", "stderr"),
     ]
+
+
+def test_private_invocation_hides_node_text_but_keeps_numeric_progress() -> None:
+    captured: list[Captured] = []
+    configured_stream = io.StringIO()
+    configure_logging("info", stream=configured_stream)
+    saved_ref = {
+        "digest": "blake3:" + "a" * 64,
+        "name": "private-credential.txt",
+        "size": 18,
+        "mediaType": "text/plain",
+        "virtualPath": "mounts/output/private-credential.txt",
+    }
+    with proxied_streams() as (out, err):
+        with (
+            use_reporter(recorder(captured)),
+            capture_value_diagnostics() as diagnostics,
+            capture_image_documents() as documents,
+            capture_preview_artifacts() as artifacts,
+            capture_saved_artifacts() as saved_claims,
+            use_saved_file_preview_sink(lambda *_: pytest.fail("private preview reached sink")),
+            use_capture_budget(private=True),
+        ):
+            sys.stdout.write("private-")
+            sys.stdout.flush()
+            sys.stdout.write("credential\n")
+            sys.stderr.write("private-credential\n")
+            try:
+                raise ValueError("private-credential")
+            except ValueError:
+                logging.getLogger("dinkster.pack.test").warning("private-credential", exc_info=True)
+            report_log("warning", "private-credential")
+            report_event("test.private-credential", {"value": "private-credential"})
+            report_preview(b"private-credential")
+            report_value_diagnostic("private-credential", {"value": "private-credential"})
+            report_progress(1, 4, text="private-credential")
+            publish_image_document(b"private-credential")
+            publish_preview_artifact(
+                b"private-credential", name="private-credential.txt", media_type="text/plain"
+            )
+            attach_saved_artifact(saved_ref)
+            assert not publish_saved_file_preview(
+                saved_ref,
+                lambda: pytest.fail("private preview encoded"),
+                name="private-credential.txt",
+                media_type="text/plain",
+            )
+            with use_capture_budget():
+                print("nested private-credential")
+            copied = contextvars.copy_context()
+            thread = threading.Thread(target=copied.run, args=(print, "private-credential"))
+            thread.start()
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+            contextvars.Context().run(print, "unrelated invocation")
+        print("ordinary output")
+        assert out.getvalue() == "unrelated invocation\nordinary output\n"
+        assert err.getvalue() == configured_stream.getvalue() == ""
+    assert diagnostics == documents == artifacts == saved_claims == []
+    assert captured == [("progress", {"step": 1, "total": 4}, None)]
 
 
 def test_stream_writes_outside_an_invocation_are_not_captured() -> None:
@@ -312,6 +387,92 @@ def test_engine_surfaces_log_events_with_provenance() -> None:
         kinds = [e.kind for e in events if e.node_id == "c" or e.kind == "node_event"]
         assert kinds[0] == "node_started"
         assert kinds[-1] == "node_finished"
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("ending", ["\n", ""])
+@pytest.mark.parametrize("stream_name", ["stdout", "stderr"])
+def test_console_rewrites_keep_one_admission_and_flush_final_text(
+    monkeypatch: pytest.MonkeyPatch, stream_name: str, ending: str
+) -> None:
+    now = [0.0]
+    monkeypatch.setattr("dinkster_schema.capture.monotonic", lambda: now[0], raising=False)
+
+    class ConsoleRewriter(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                node_type="execlog.console",
+                category="test",
+                body=(Input("value", STRING), Output("value", STRING)),
+            )
+
+        @classmethod
+        def execute(cls, *, value: str) -> Mapping[str, object]:
+            sys.stderr.write("ordinary stderr\r")
+            sys.stderr.write("\n")
+            for i in range(197):
+                print(f"ordinary {i}")
+            stream = getattr(sys, stream_name)
+            other = sys.stdout if stream_name == "stderr" else sys.stderr
+            for i in range(30):
+                now[0] = i / 100
+                stream.write(f"\rprogress {i}/30")
+                stream.flush()
+                if i == 0:
+                    other.write("last admitted\n")
+                if i == 1:
+                    other.write("over the cap\n")
+            stream.write(ending)
+            return cls.outputs(value=value)
+
+    async def scenario() -> None:
+        events: list[EngineEvent] = []
+        registry = TypeRegistry()
+        register_core_types(registry)
+        engine = Engine(
+            schemas={"execlog.console": ConsoleRewriter.schema()},
+            registry=registry,
+            worker=InProcessWorker({"execlog.console": ConsoleRewriter}, registry),
+            cache=MemoryLRUCache(),
+            on_event=events.append,
+        )
+        with proxied_streams() as (out, err):
+            result = await engine.run(
+                Graph(nodes={"c": GraphNode("execlog.console", {"value": "done"})}), ["c"]
+            )
+            ordinary = "".join(f"ordinary {i}\n" for i in range(197))
+            console = "".join(f"\rprogress {i}/30" for i in range(30)) + ending
+            if stream_name == "stderr":
+                assert out.getvalue() == ordinary + "last admitted\nover the cap\n"
+                assert err.getvalue() == "ordinary stderr\r\n" + console
+            else:
+                assert out.getvalue() == ordinary + console
+                assert err.getvalue() == "ordinary stderr\r\nlast admitted\nover the cap\n"
+        assert result.outputs["c"]["value"].resolve() == "done"
+        logs = [
+            cast("Mapping[str, object]", event.detail["data"])
+            for event in events
+            if event.kind == "node_event" and event.detail["name"] == "log"
+        ]
+        rewrites = [log for log in logs if "rewriteId" in log]
+        assert [log["message"] for log in rewrites] == [
+            "progress 0/30",
+            "progress 25/30",
+            "progress 29/30",
+        ]
+        assert len({log["rewriteId"] for log in rewrites}) == 1
+        assert all(log["level"] == "info" and log["origin"] == stream_name for log in rewrites)
+        ordinary_logs = [log for log in logs if "rewriteId" not in log]
+        assert [log["message"] for log in ordinary_logs] == [
+            "ordinary stderr",
+            *(f"ordinary {i}" for i in range(197)),
+            "last admitted",
+            "captured output truncated after 200 records",
+        ]
+        assert ordinary_logs[0]["level"] == "warning"
+        assert ordinary_logs[-1]["origin"] == "capture"
 
     run_scenario(scenario())
 

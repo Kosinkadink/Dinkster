@@ -46,6 +46,8 @@ parser.add_argument('--engine-state-root')
 parser.add_argument('--prepare-stale-catalogs', action='store_true')
 parser.add_argument('--allow-mount-changes', action='store_true')
 parser.add_argument('--sandbox-packs', action='store_true')
+parser.add_argument('--sandbox-grant-gpu', action='append', default=[])
+parser.add_argument('--sandbox-network-policy')
 parser.add_argument('--allow-origin', action='append')
 args = parser.parse_args()
 
@@ -60,12 +62,18 @@ class Handler(BaseHTTPRequestHandler):
             body = {'pid': os.getpid()}
         elif self.path == '/api/cuda':
             body = {'cuda': os.environ.get('CUDA_VISIBLE_DEVICES')}
+        elif self.path == '/api/rocm':
+            body = {key: os.environ.get(key) for key in (
+                'ROCR_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES', 'GPU_DEVICE_ORDINAL',
+            )}
         elif self.path == '/api/environment':
             body = json.loads(os.environ['DINKSTER_ENGINE_IDENTITY'])
         elif self.path == '/api/engine-state':
             body = {'root': args.engine_state_root}
         elif self.path == '/api/sandbox':
             body = {'sandboxPacks': args.sandbox_packs}
+        elif self.path == '/api/gpu-grants':
+            body = args.sandbox_grant_gpu
         elif self.path == '/api/generation':
             body = {'generation': args.generation}
         else:
@@ -194,10 +202,82 @@ def make_generation(root: Path, number: int = 1, *, fake_serve: bool = True) -> 
         package.mkdir(exist_ok=True)
         (package / "__init__.py").write_text("")
         (package / "serve.py").write_text(SERVE)
+        (package / "manager.py").write_text('import json; print(json.dumps({"packs": []}))\n')
         (site / "000-project.pth").write_text(str(root.resolve()) + "\n")
     (root / "queue.json").write_text('{"idle": true}')
     if not (root / "current").exists():
         (root / "current").write_text(f"{number}\n")
+
+
+@pytest.mark.parametrize("grant", [None, False, True])
+def test_managed_settings_permission_persists_with_installation(
+    tmp_path: Path, grant: bool | None
+) -> None:
+    from urllib.error import HTTPError
+
+    from dinkster_registry import LockedPack, Lockfile, build_artifact
+    from dinkster_workers.doctor import prepare_catalog
+    from test_serve import write_shutdown_pack
+
+    from dinkster.generation_packs import stage_generation_packs
+
+    manifest = write_shutdown_pack(tmp_path / "source", 57)
+    archive = tmp_path / "pack.zip"
+    digest = build_artifact(manifest.parent, archive)
+    pack = "shutdown-pack-57"
+    generation = tmp_path / "builds/1"
+    generation.mkdir(parents=True)
+    stage_generation_packs(
+        generation,
+        Lockfile.of([LockedPack(pack, "1.2.3", digest, "dinkster", ("shutdown57",))]),
+        {pack: archive},
+    )
+    source = generation / "pack-sources" / pack
+    assert prepare_catalog(
+        source / "dinkster-pack.toml", environment={"PYTHONPATH": str(source)}
+    ).ok
+    make_generation(tmp_path, fake_serve=False)
+    build = generation / "build.json"
+    build.write_text(json.dumps(json.loads(build.read_text()) | {"inProcessPacks": [pack]}))
+    project = tmp_path / "environment.json"
+    settings = {} if grant is None else {"allowSettingsChanges": grant}
+    project.write_text(json.dumps(settings))
+    library = tmp_path / "dinkster-library"
+    library.mkdir()
+    mapping = tmp_path / "extra_model_paths.yaml"
+    mapping.write_text("desktop:\n  checkpoints: /models/checkpoints\n")
+    arguments = ["--extra-model-paths-config", str(mapping)]
+    (library / "settings.json").write_text(json.dumps({"worker-comfy-args": arguments}))
+    port = free_port()
+    base = f"http://127.0.0.1:{port}/api/settings"
+    try:
+        for _ in range(2):
+            start_engine(tmp_path, 1, "main", port)
+            with urlopen(base, timeout=10) as response:
+                active = json.load(response)
+            assert active["settings"]["worker-comfy-args"]["value"] == arguments
+            request = Request(
+                base + "/jobs",
+                data=b'{"maxRunningJobs": 3}',
+                headers={"Content-Type": "application/json"},
+                method="PUT",
+            )
+            if grant:
+                with urlopen(request, timeout=10) as response:
+                    assert response.status == 200
+                    assert json.load(response)["value"] == {"maxRunningJobs": 3}
+            else:
+                with pytest.raises(HTTPError) as refused:
+                    urlopen(request, timeout=10)
+                assert refused.value.code == 403
+            project.write_text(json.dumps({"allowSettingsChanges": not grant}))
+            with pytest.raises(EnvironmentError, match="settings permission changed"):
+                start_engine(tmp_path, 1, "main", port)
+            project.write_text(json.dumps(settings))
+            stop_engine(tmp_path, "main")
+        assert json.loads(project.read_text()) == settings
+    finally:
+        stop_engine(tmp_path, "main")
 
 
 @pytest.mark.parametrize("helper", [False, True])
@@ -1022,20 +1102,25 @@ def test_managed_public_listener_persists_bindings_tls_and_browser_boundary(
                 text=True,
             )
             assert disabled.returncode == 0, disabled.stdout + disabled.stderr
-            assert json.loads((tmp_path / "environment.json").read_text())["uploadLimits"] is None
+            saved = json.loads((tmp_path / "environment.json").read_text())
+            assert saved["noUploadSizeLimit"] is True
+            assert saved["uploadLimits"] == {"generic": 64, "media/image": image_limit}
             start_engine(tmp_path, 1, "main", port)
 
-            async def probe_unlimited() -> None:
+            async def probe_upload_policy(*, unlimited: bool) -> None:
                 context = ssl.create_default_context(cafile=str(certificate))
                 async with aiohttp.ClientSession(trust_env=False) as client:
                     url = f"https://127.0.0.1:{port}"
                     options = {"ssl": context, "server_hostname": "localhost"}
                     async with client.get(url + "/api/nodes", **options) as response:
                         assert response.status == 200
-                        assert (await response.json())["dinkster"]["uploadLimits"] is None
+                        limits = (await response.json())["dinkster"]["uploadLimits"]
+                        assert (limits is None) is unlimited
+                        if not unlimited:
+                            assert limits["generic"] == 16 * 1024**2
                     async with client.get(url + "/api/assets/upload-limits", **options) as response:
                         assert response.status == 200
-                        assert await response.json() is None
+                        assert await response.json() == limits
                     body = b"z" * 65
                     async with client.post(url + "/api/assets", data=body, **options) as response:
                         assert response.status in (200, 201)
@@ -1044,14 +1129,15 @@ def test_managed_public_listener_persists_bindings_tls_and_browser_boundary(
                     ) as response:
                         assert await response.read() == body
 
-            asyncio.run(probe_unlimited())
+            asyncio.run(probe_upload_policy(unlimited=True))
             stop_engine(tmp_path, "main")
             project = tmp_path / "environment.json"
             unconfigured = json.loads(project.read_text())
             del unconfigured["uploadLimits"]
+            del unconfigured["noUploadSizeLimit"]
             project.write_text(json.dumps(unconfigured))
             start_engine(tmp_path, 1, "main", port)
-            asyncio.run(probe_unlimited())
+            asyncio.run(probe_upload_policy(unlimited=False))
             stop_engine(tmp_path, "main")
             reset = subprocess.run(
                 [
@@ -1976,6 +2062,25 @@ def test_start_status_idempotence_and_stop(
     stopped = engine_status(tmp_path)[0]
     assert stopped["state"] == "stopped"
     assert stopped["gpus"] == ["0", "GPU-aB12"]
+    if sys.platform == "linux" and not redirecting_launcher and not health_body_timeout:
+        (tmp_path / "builds/1/base-manifest.json").write_text(
+            json.dumps({"amd": {"minimumDriver": "6.8"}})
+        )
+        monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "GPU-dead")
+        monkeypatch.setenv("HIP_VISIBLE_DEVICES", "9")
+        monkeypatch.setenv("GPU_DEVICE_ORDINAL", "8")
+        try:
+            start_engine(tmp_path, 1, "amd", port, ("GPU-aB12", "GPU-cD34"))
+            with urlopen(f"http://127.0.0.1:{port}/api/rocm") as response:  # noqa: S310
+                assert json.loads(response.read()) == {
+                    "ROCR_VISIBLE_DEVICES": "GPU-aB12,GPU-cD34",
+                    "HIP_VISIBLE_DEVICES": "0,1",
+                    "GPU_DEVICE_ORDINAL": None,
+                }
+            with urlopen(f"http://127.0.0.1:{port}/api/cuda") as response:  # noqa: S310
+                assert json.loads(response.read()) == {"cuda": "0,1"}
+        finally:
+            stop_engine(tmp_path, "amd")
 
 
 def test_stop_engine_closes_open_http_stream(tmp_path: Path) -> None:
@@ -2084,7 +2189,12 @@ def test_doctor_sandbox_uses_selected_generation_readiness(
         main(["--root", str(tmp_path), "doctor", "--sandbox", "--json"])
     assert exit.value.code == 0
     result = json.loads(capsys.readouterr().out)
-    assert result["sandbox"] == report
+    assert result["sandbox"] == {
+        **report,
+        "platform": "unknown",
+        "mechanism": "unknown",
+        "status": "unknown",
+    }
     assert engine_status(tmp_path) == ()
     (workers / "doctor.py").write_text("raise RuntimeError('unsupported probe')\n")
     with pytest.raises(SystemExit) as exit:
@@ -2098,7 +2208,39 @@ def test_doctor_sandbox_uses_selected_generation_readiness(
 def test_sandbox_selection_reaches_engine_and_cannot_reuse_an_unsandboxed_engine(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from dinkster_registry import LockedPack, Lockfile
+
     make_generation(tmp_path)
+    generation = tmp_path / "builds/1"
+    names = ("generation", "offline", "part-generation")
+    (generation / "dinkster.lock").write_text(
+        Lockfile.of(
+            [LockedPack(name, "1.2", "blake3:" + "a" * 64, "", (name,)) for name in names]
+        ).record_json()
+    )
+    for name in names:
+        source = generation / "pack-sources" / name
+        source.mkdir(parents=True)
+        (source / "dinkster-pack.toml").write_text(
+            f'[pack]\nname="{name}"\nnamespaces=["{name}"]\n'
+            '[pack.entry]\nnodes="nodes:NODES"\n'
+            f"[pack.sandbox]\ngpu={str(name == 'generation').lower()}\n"
+            + (
+                '[[pack.parts]]\nname="extra"\n[pack.parts.entry]\nnodes="nodes:NODES"\n'
+                "[pack.parts.sandbox]\ngpu=true\n"
+                if name == "part-generation"
+                else ""
+            )
+        )
+    (tmp_path / "dinkster/__init__.py").write_text(
+        "from pkgutil import extend_path\n__path__ = extend_path(__path__, __name__)\n"
+        "__version__ = '0.0.20'\n"
+    )
+    (tmp_path / "dinkster/manager.py").write_text(
+        "import json, sys\nfrom pathlib import Path\n"
+        "from dinkster.generation_packs import generation_pack_metadata\n"
+        "print(json.dumps({'packs': generation_pack_metadata(Path(sys.argv[-1]))}))\n"
+    )
     monkeypatch.setattr(
         "dinkster_supervisor.environment_runtime.sandbox_readiness",
         lambda *_: {"available": True, "detail": "available"},
@@ -2109,6 +2251,10 @@ def test_sandbox_selection_reaches_engine_and_cannot_reuse_an_unsandboxed_engine
             start_engine(tmp_path, 1, "main", port, sandbox_packs=sandboxed)
             with urlopen(f"http://127.0.0.1:{port}/api/sandbox") as response:  # noqa: S310
                 assert json.loads(response.read()) == {"sandboxPacks": sandboxed}
+            with urlopen(f"http://127.0.0.1:{port}/api/gpu-grants") as response:  # noqa: S310
+                assert json.loads(response.read()) == (
+                    ["generation", "part-generation"] if sandboxed else []
+                )
             with pytest.raises(EnvironmentError, match="sandbox selection changed"):
                 start_engine(tmp_path, 1, "main", port, sandbox_packs=not sandboxed)
             binding = engine_assignments(tmp_path, 1)[0]
@@ -2454,21 +2600,31 @@ def test_status_reader_does_not_abort_supervisor_state_publication(
     opened, release = Event(), Event()
     original_open = Path.open
 
-    def open_reader(path: Path, *args, **kwargs):
-        handle = original_open(path, *args, **kwargs)
-        if path == lifecycle / "state.json":
-            read = handle.read
+    def pause_reader(handle):
+        read = handle.read
 
-            def paused_read(*args, **kwargs):
-                opened.set()
-                if not release.wait(10):
-                    raise TimeoutError("status reader was not released")
-                return read(*args, **kwargs)
+        def paused_read(*args, **kwargs):
+            opened.set()
+            if not release.wait(10):
+                raise TimeoutError("status reader was not released")
+            return read(*args, **kwargs)
 
-            handle.read = paused_read
+        handle.read = paused_read
         return handle
 
-    monkeypatch.setattr(Path, "open", open_reader)
+    def open_reader(path: Path, *args, **kwargs):
+        handle = original_open(path, *args, **kwargs)
+        return pause_reader(handle) if path == lifecycle / "state.json" else handle
+
+    if os.name == "nt":
+        original_fdopen = os.fdopen
+
+        def open_native_reader(*args, **kwargs):
+            return pause_reader(original_fdopen(*args, **kwargs))
+
+        monkeypatch.setattr(os, "fdopen", open_native_reader)
+    else:
+        monkeypatch.setattr(Path, "open", open_reader)
     command = [
         sys.executable,
         "-c",

@@ -117,6 +117,8 @@ class FormulaScope:
     outside_run: frozenset[str] = frozenset()
     fields: frozenset[str] = frozenset()
     counted: frozenset[str] = frozenset()
+    mirror_names: Mapping[str, str] = field(default_factory=dict[str, str])
+    """Mirror-only scalar/list aliases; never part of ordinary row names."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -382,6 +384,8 @@ class _Checker:
             return
         if name in self.scope.tables:
             return
+        if name in self.scope.mirror_names:
+            return
         kind = self.scope.names.get(name)
         if kind is None:
             raise _refuse(f"unknown name {name!r}")
@@ -394,7 +398,11 @@ class _Checker:
         dotted = _dotted(node)
         if dotted is not None:
             self.count()
-            if isinstance(node, ast.Name) or dotted in self.scope.names:
+            if (
+                isinstance(node, ast.Name)
+                or dotted in self.scope.names
+                or dotted in self.scope.mirror_names
+            ):
                 self.name(dotted)
                 return
             raise _refuse(f"unknown name {dotted!r}")
@@ -469,6 +477,7 @@ class _Checker:
         target = generator.target.id
         if (
             target in self.scope.names
+            or target in self.scope.mirror_names
             or target in self.scope.tables
             or target in self.scope.derived
         ):
@@ -584,7 +593,7 @@ def _compile(
         raise _refuse("a formula cannot be empty")
     if len(text) > MAX_FORMULA_LENGTH:
         raise _refuse(f"formula exceeds {MAX_FORMULA_LENGTH} characters")
-    for name in scope.names:
+    for name in (*scope.names, *scope.mirror_names):
         if not all(_NAME.match(part) and not keyword.iskeyword(part) for part in name.split(".")):
             raise _refuse(f"row id {name!r} cannot be named in a formula")
     _refuse_character(
@@ -612,6 +621,11 @@ def _compile(
 
 def check_scope(scope: FormulaScope) -> None:
     """Refuse a scope whose tables or derived formulas are outside the language."""
+    for name, shape in scope.mirror_names.items():
+        if shape not in ("scalar", "list"):
+            raise _refuse(f"mirror alias {name!r} has unknown shape {shape!r}")
+        if name in scope.names or name in scope.tables or name in scope.derived:
+            raise _refuse(f"mirror alias {name!r} collides with a row, table or formula")
     for name, kind in scope.names.items():
         if kind not in NAME_KINDS:
             raise _refuse(f"{name!r} has unknown kind {kind!r}")
@@ -1109,6 +1123,19 @@ class _Evaluator:
             return result
         if name in self.scope.tables:
             return _from_table(self.scope.tables[name])
+        if name in self.scope.mirror_names:
+            value = self.values.values.get(name, UNKNOWN)
+            if self.scope.mirror_names[name] == "list":
+                if type(value) not in (list, tuple):
+                    raise _Stop(UNKNOWN)
+                items = cast(Sequence[object], value)
+                _check(tuple(items))
+                if any(type(item) not in (int, float, bool, str, type(None)) for item in items):
+                    raise _Stop(UNKNOWN)
+                return tuple(_check(item) for item in items)
+            if type(value) not in (int, float, bool, str, type(None)):
+                raise _Stop(UNKNOWN)
+            return _check(value)
         kind = self.scope.names[name]
         value = _bind(kind, self.values.values.get(name, UNKNOWN))
         if value is UNKNOWN:

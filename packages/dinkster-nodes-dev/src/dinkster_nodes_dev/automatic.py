@@ -170,7 +170,7 @@ class AutomaticLoraStack(Node):
                     "separate_clip",
                     BOOLEAN,
                     default=False,
-                    label="Separate model and clip strength",
+                    label="separate model and clip strength",
                 ),
                 Group(
                     "loras",
@@ -191,7 +191,7 @@ class AutomaticLoraStack(Node):
                                     FLOAT,
                                     default=1.0,
                                     pin=False,
-                                    label=Formula('"Model" if separate_clip else "Strength"'),
+                                    label=Formula('"model" if separate_clip else "strength"'),
                                     widget=NumberWidget(step=0.05, round=0.01),
                                 ),
                                 Input(
@@ -201,7 +201,7 @@ class AutomaticLoraStack(Node):
                                     automatic=Formula("strength"),
                                     pin=False,
                                     visible=Formula("separate_clip"),
-                                    label="Clip",
+                                    label="clip",
                                     widget=NumberWidget(step=0.05, round=0.01),
                                 ),
                             )

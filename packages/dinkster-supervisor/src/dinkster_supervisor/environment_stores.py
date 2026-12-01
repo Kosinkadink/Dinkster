@@ -10,9 +10,11 @@ from typing import cast
 from .environment_state import (
     EnvironmentError,
     atomic_write,
+    dinkster_home,
     durable_unlink,
     read_document,
     write_document,
+    writer_lock,
 )
 
 
@@ -89,7 +91,129 @@ def store_projects(store: Path) -> list[str]:
     return sorted(set(cast("list[str]", values)))
 
 
-def register_project(root: Path, store: Path) -> None:
+def store_installations(store: Path) -> dict[str, list[str]]:
+    """Stable current-environment pointers and all roots retained for each installation."""
+    path = store / "installations.json"
+    if not path.exists():
+        return {}
+    document = read_document(path)
+    entries = document.get("installations")
+    if document.get("format") != "dinkster.installations/1" or not isinstance(entries, dict):
+        raise EnvironmentError("invalid store installations")
+    members: set[str] = set()
+    for pointer, roots in cast("dict[str, object]", entries).items():
+        if (
+            not Path(pointer).is_absolute()
+            or not isinstance(roots, list)
+            or any(
+                not isinstance(root, str) or not Path(root).is_absolute()
+                for root in cast("list[object]", roots)
+            )
+        ):
+            raise EnvironmentError("installation pointers and environments must be absolute")
+        names = cast("list[str]", roots)
+        if members.intersection(names):
+            raise EnvironmentError("environment belongs to more than one installation")
+        members.update(names)
+    return cast("dict[str, list[str]]", entries)
+
+
+def register_installation(store: Path, pointer: Path, roots: list[Path]) -> None:
+    """Caller holds the store lock; the release owner switches the pointer atomically."""
+    if not pointer.is_absolute():
+        raise EnvironmentError("installation pointer must be absolute")
+    # Do not resolve the pointer: its identity must survive update and rollback.
+    pointer = Path(os.path.abspath(pointer))
+    entries = store_installations(store)
+    projects = set(store_projects(store))
+    members = (set(entries.get(str(pointer), ())) & projects) | {
+        str(root.resolve()) for root in roots
+    }
+    if any(members.intersection(others) for key, others in entries.items() if key != str(pointer)):
+        raise EnvironmentError("environment already belongs to another installation")
+    if not members.issubset(projects):
+        raise EnvironmentError("installation environments must be registered in the same store")
+    previous_name = (
+        next((name for root in roots if (name := installation_name(root))), None)
+        if str(pointer) not in entries
+        else None
+    )
+    entries[str(pointer)] = sorted(members)
+    write_document(
+        store / "installations.json",
+        {"format": "dinkster.installations/1", "installations": entries},
+    )
+    if previous_name is not None:
+        installation_name(roots[0], name=previous_name)
+
+
+def installation_roots(store: Path) -> set[Path]:
+    """Unmarked roots stay independent; marked roots follow their active pointer, not age."""
+    projects = {Path(root).resolve() for root in store_projects(store)}
+    entries = store_installations(store)
+    retained = {Path(root).resolve() for roots in entries.values() for root in roots}
+    current = {
+        selected
+        for pointer, roots in entries.items()
+        if (selected := Path(pointer).resolve()) in {Path(root).resolve() for root in roots}
+    }
+    return (projects - retained) | (projects & current)
+
+
+def installation_id(root: Path) -> str:
+    """The stable pointer identifies every retained root of one installation."""
+    from .home_context import installation_context
+
+    if (context := installation_context(root)) is not None:
+        return str(context.windows_path(cast("str", context.call(root, "installation-id"))))
+    key = str(root.resolve())
+    store_path = root / "store"
+    if store_path.is_file():
+        store = Path(store_path.read_text(encoding="utf-8").strip())
+        for pointer, members in store_installations(store).items():
+            if str(Path(os.path.abspath(root))) == pointer or key in members:
+                key = pointer
+                break
+    return key
+
+
+def installation_name(root: Path, *, name: str | None = None) -> str | None:
+    """Home owns names by stable pointer, independently of retained software roots."""
+    from .home_context import installation_context
+
+    if (context := installation_context(root)) is not None:
+        return cast("str | None", context.call(root, "name", name))
+    key = installation_id(root)
+    path = dinkster_home() / "installation-names.json"
+
+    def names() -> dict[str, object]:
+        return read_document(path) if path.exists() else {}
+
+    if name is not None:
+        name = display_name(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with writer_lock(path.parent):
+            entries = names()
+            if name:
+                entries[key] = name
+            else:
+                entries.pop(key, None)
+            write_document(path, entries)
+        return name or None
+    value = names().get(key)
+    if value is not None and not isinstance(value, str):
+        raise EnvironmentError("installation name must be text")
+    return (display_name(value) or None) if isinstance(value, str) else None
+
+
+def display_name(value: str) -> str:
+    """An empty name restores the folder fallback; control characters are not names."""
+    if any(ord(character) < 32 or ord(character) == 127 for character in value):
+        raise EnvironmentError("installation name must not contain control characters")
+    return value.strip()
+
+
+def register_project(root: Path, store: Path, *, installation: Path | None = None) -> None:
     """Caller holds registry, store and project locks, after journal publication."""
     if select_store(root, store) != store:
         raise EnvironmentError("store selection changed after planning")
@@ -98,9 +222,28 @@ def register_project(root: Path, store: Path) -> None:
     write_document(
         store / "projects.json", {"format": "dinkster.store/1", "projects": sorted(set(projects))}
     )
+    if installation is not None:
+        register_installation(store, installation, [root])
     entries = registered_stores()
     entries[volume(root)] = str(store)
     write_document(registry_path(), {"format": "dinkster.stores/1", "volumes": entries})
+
+
+def unregister_project(root: Path, store: Path) -> None:
+    """Caller holds the store lock; a reused path must not inherit release ownership."""
+    projects = [project for project in store_projects(store) if project != str(root)]
+    installations = store_installations(store)
+    changed = {
+        pointer: [member for member in members if member != str(root)]
+        for pointer, members in installations.items()
+    }
+    changed = {pointer: members for pointer, members in changed.items() if members}
+    if changed != installations:
+        write_document(
+            store / "installations.json",
+            {"format": "dinkster.installations/1", "installations": changed},
+        )
+    write_document(store / "projects.json", {"format": "dinkster.store/1", "projects": projects})
 
 
 def setup_registration(root: Path, store: Path) -> dict[str, object]:
@@ -129,12 +272,9 @@ def restore_setup_registration(root: Path, snapshot: dict[str, object]) -> None:
     registry = Path(cast("str", snapshot["registry"]))
     projects = store_projects(store)
     if snapshot["addedProject"]:
-        projects = [project for project in projects if project != str(root)]
-        if projects or snapshot["hadProjects"]:
-            write_document(
-                store / "projects.json", {"format": "dinkster.store/1", "projects": projects}
-            )
-        else:
+        unregister_project(root, store)
+        projects = store_projects(store)
+        if not projects and not snapshot["hadProjects"]:
             durable_unlink(store / "projects.json")
     entries = registered_stores(registry)
     device = volume(root)

@@ -5,7 +5,7 @@ all consume these objects. There is no INPUT_TYPES-style dict anywhere.
 
 The type-expression model is deliberately small and closed (one canonical
 representation, mirroring Dinkster-Frontend's TypeExpr):
-concrete | union | wildcard | variable | list | asset | stream | tuple.
+concrete | union | wildcard | variable | list | asset | stream | tuple | record.
 
 Structured kinds use a recursive ``element`` expression instead of flat
 type ids. Lists (DESIGN 3.13): at runtime a list value's
@@ -80,6 +80,8 @@ TypeExprKind = Literal[
     "stream",
     "tuple",
     "tuple_element",
+    "record",
+    "record_field",
 ]
 
 Cardinality = Literal["scalar", "list", "unknown"]
@@ -88,6 +90,7 @@ _COMBO_CHOICE_MAX_ENTRIES = 10_000
 _COMBO_CHOICE_MAX_VALUE_BYTES = 4_096
 _COMBO_CHOICE_MAX_RESPONSE_BYTES = 2_097_152
 _REMOTE_CHOICE_ROUTE_PREFIX = "/api/choices/"
+SECRET_NAME_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,127}\Z")
 
 
 def _remote_choice_id(route: str) -> str:
@@ -140,6 +143,29 @@ def combo_choices_json_bytes(values: Sequence[object], *, subject: str) -> bytes
 
 
 @dataclass(frozen=True)
+class RecordField:
+    """A stable field identity, independent of its current name and position.
+
+    ``default`` seeds Make inputs only; it never fills absent record fields
+    or changes connection compatibility. None means no declared default.
+    """
+
+    id: str
+    name: str
+    type: TypeExpr
+    optional: bool = False
+    default: object = field(default=None, hash=False)
+
+    def __post_init__(self) -> None:
+        _validate_structural_id(self.id, "record field id")
+        _validate_structural_id(self.name, "record field name")
+        if self.type.runtime_type_id() is None or self.type.requires_elaboration:
+            raise ValueError(f"record field '{self.name}' requires a declared concrete type")
+        if type(self.optional) is not bool:
+            raise ValueError("record field optional must be a boolean")
+
+
+@dataclass(frozen=True)
 class TypeExpr:
     kind: TypeExprKind
     types: tuple[str, ...] = ()
@@ -148,6 +174,8 @@ class TypeExpr:
     elements: tuple[TypeExpr, ...] = ()
     input_id: str = ""
     index: int | str | None = None
+    fields: tuple[RecordField, ...] = ()
+    display_name: str = field(default="", compare=False)
 
     def __post_init__(self) -> None:
         if self.kind not in (
@@ -160,8 +188,29 @@ class TypeExpr:
             "stream",
             "tuple",
             "tuple_element",
+            "record",
+            "record_field",
         ):
             raise ValueError(f"unknown TypeExpr kind: {self.kind!r}")
+        if not isinstance(cast(object, self.display_name), str):
+            raise ValueError("record display_name must be a string")
+        if self.display_name and self.kind != "record":
+            raise ValueError(f"{self.kind} TypeExpr carries no record display name")
+        if self.kind == "record":
+            if len(self.types) != 1 or validate_name(self.types[0]) is not None:
+                raise ValueError("record TypeExpr requires one namespaced record identity")
+            if not isinstance(cast(object, self.fields), tuple):
+                raise ValueError("record TypeExpr requires an immutable fields tuple")
+            if any(
+                not isinstance(item, RecordField) for item in cast(tuple[object, ...], self.fields)
+            ):
+                raise ValueError("record fields must be RecordFields")
+            if len({item.id for item in self.fields}) != len(self.fields):
+                raise ValueError("record field identities must be unique")
+            if len({item.name for item in self.fields}) != len(self.fields):
+                raise ValueError("record field names must be unique")
+        elif self.fields:
+            raise ValueError(f"{self.kind} TypeExpr carries no record fields")
         if self.kind == "concrete":
             if len(self.types) != 1:
                 raise ValueError("concrete TypeExpr requires exactly one type id")
@@ -227,6 +276,11 @@ class TypeExpr:
                 raise ValueError("tuple element requires an integer index or named literal input")
             if self.index == "":
                 raise ValueError("tuple element index input must be nonempty")
+        elif self.kind == "record_field":
+            if not self.input_id or not isinstance(self.index, str) or not self.index:
+                raise ValueError("record field requires record and selector input references")
+            if self.types or self.template_id:
+                raise ValueError("record field carries only input references")
         elif self.input_id or self.index is not None:
             raise ValueError(f"{self.kind} TypeExpr carries no input or index reference")
 
@@ -255,9 +309,69 @@ class TypeExpr:
         return TypeExpr(kind="tuple", elements=elements)
 
     @staticmethod
+    def record_of(type_id: str, *fields: RecordField, display_name: str = "") -> TypeExpr:
+        return TypeExpr(kind="record", types=(type_id,), fields=fields, display_name=display_name)
+
+    @property
+    def record_label(self) -> str:
+        return f"{self.display_name} record" if self.display_name else "record"
+
+    def record_connection_problem(self, source: TypeExpr) -> str | None:
+        """Check declared record fields without consulting or loading a value."""
+        if source.kind == "record" and self.kind not in ("record", "wildcard", "variable", "union"):
+            return f"Expected {self.runtime_type_id() or self.kind}, got a {source.record_label}."
+        if self.kind == "record":
+            if source.kind != "record":
+                return (
+                    f"Expected a {self.record_label}, "
+                    f"got {source.runtime_type_id() or source.kind}."
+                )
+
+            def field_problem(wanted: TypeExpr, found: TypeExpr) -> str | None:
+                if wanted.kind == found.kind == "list":
+                    assert wanted.element is not None and found.element is not None
+                    return field_problem(wanted.element, found.element)
+                if wanted.kind == found.kind == "tuple" and len(wanted.elements) == len(
+                    found.elements
+                ):
+                    for item, supplied in zip(wanted.elements, found.elements, strict=True):
+                        if (problem := field_problem(item, supplied)) is not None:
+                            return problem
+                    return None
+                if (problem := wanted.record_connection_problem(found)) is not None:
+                    return problem
+                if wanted.kind != "record" and wanted != found:
+                    return f"Expected {wanted.runtime_type_id()}, got {found.runtime_type_id()}."
+                return None
+
+            same_record = self.types == source.types
+            supplied = {(item.id if same_record else item.name): item for item in source.fields}
+            for wanted in self.fields:
+                found = supplied.get(wanted.id if same_record else wanted.name)
+                if found is None:
+                    return f"Missing record field: {wanted.name}."
+                nested = field_problem(wanted.type, found.type)
+                if nested is not None:
+                    return f"Record field '{wanted.name}': {nested}"
+            return None
+        if self.kind == source.kind:
+            if self.element is not None and source.element is not None:
+                return self.element.record_connection_problem(source.element)
+            if self.kind == "tuple" and len(self.elements) == len(source.elements):
+                for wanted, found in zip(self.elements, source.elements, strict=True):
+                    if (problem := wanted.record_connection_problem(found)) is not None:
+                        return problem
+        return None
+
+    @staticmethod
     def tuple_element(tuple_input: str, index_input: str) -> TypeExpr:
         """An output position selected by a document-stored integer input."""
         return TypeExpr(kind="tuple_element", input_id=tuple_input, index=index_input)
+
+    @staticmethod
+    def record_field(record_input: str, field_input: str) -> TypeExpr:
+        """An output field selected by a stored JSON array of stable field IDs."""
+        return TypeExpr(kind="record_field", input_id=record_input, index=field_input)
 
     @property
     def requires_elaboration(self) -> bool:
@@ -317,7 +431,7 @@ class TypeExpr:
         fully concrete, else None. This is what workers wrap outputs with and
         what the engine wraps literals with - the single bridge between the
         expression level and runtime value type ids."""
-        if self.kind == "concrete":
+        if self.kind in ("concrete", "record"):
             return self.types[0]
         if self.kind == "tuple":
             positions = tuple(item.runtime_type_id() for item in self.elements)
@@ -369,7 +483,7 @@ class TypeExpr:
         value (scalar) regardless of what it decodes to."""
         if self.kind == "list":
             return "list"
-        if self.kind in ("concrete", "union", "asset", "stream", "tuple"):
+        if self.kind in ("concrete", "union", "asset", "stream", "tuple", "record"):
             return "scalar"
         return "unknown"
 
@@ -656,10 +770,6 @@ class ComboWidget:
             raise ValueError("combo widget options_input requires editable options")
         if self.remote_route:
             _remote_choice_id(self.remote_route)
-        if not self.options and not self.remote_route and not self.editable_options:
-            raise ValueError(
-                "combo widget needs static options, a remote route, or editable options"
-            )
         if self.refresh_button and not self.remote_route:
             raise ValueError(
                 "combo widget refresh button requires a remote route "
@@ -1018,20 +1128,23 @@ class StringWidget:
     the backend receives and executes only the resulting literal string."""
 
     multiline: bool | None = True
-    placeholder: str | None = None
+    placeholder: str | Formula | None = None
     dynamic_prompts: bool | None = None
     completions: TextCompletions | Formula | Lookup | None = None
     """Literal ``TextCompletions``, or a ``Formula`` or ``Lookup`` whose
     list the editor filters while the user types."""
 
     def __post_init__(self) -> None:
+        from .body import Formula, Lookup
+
         if self.multiline is not None and type(self.multiline) is not bool:
             raise ValueError("string widget multiline must be a bool")
-        if self.placeholder is not None and type(self.placeholder) is not str:
-            raise ValueError("string widget placeholder must be a string")
+        if self.placeholder is not None and not isinstance(
+            cast("object", self.placeholder), (str, Formula)
+        ):
+            raise ValueError("string widget placeholder must be text or a Formula")
         if self.dynamic_prompts is not None and type(self.dynamic_prompts) is not bool:
             raise ValueError("string widget dynamic_prompts must be a bool")
-        from .body import Formula, Lookup
 
         if self.completions is not None and not isinstance(
             cast("object", self.completions), (TextCompletions, Formula, Lookup)
@@ -1429,7 +1542,16 @@ class Input:
     disabled_reason: TextOrFormula = ""
     automatic: Formula | Lookup | None = None
     sent: bool = True
-    """``label`` is presentation only, text or a formula; empty means "derive
+    list_count_of: str | None = None
+    """Store a known list input's count with the causing editor command.
+    Both fields belong to the node's top-level scope.
+    Unknown counts leave the stored value alone; runs never update it."""
+    secret: bool = False
+    """``secret=True`` stores only a credential name, never a credential value.
+    It requires a STRING input with pin=False and no ordinary widget. The
+    execution boundary must resolve the name before calling node code.
+
+    ``label`` is presentation only, text or a formula; empty means "derive
     from the id". Like
     ``tooltip`` and ``widget`` it never
     joins schema signatures or execution identity (hazard H15: presentation
@@ -1495,6 +1617,33 @@ class Input:
     None means "use the default for this input's required-ness"."""
 
     def __post_init__(self) -> None:
+        if type(self.secret) is not bool:
+            raise ValueError(f"input {self.id}: secret must be a bool")
+        if self.secret:
+            if (
+                self.type != TypeExpr.concrete(CORE_STRING)
+                or self.pin
+                or self.widget is not None
+                or not self.sent
+                or self.lazy
+                or self.accepts_list
+                or self.automatic is not None
+                or self.on_edit
+                or self.after_run is not None
+            ):
+                raise ValueError(
+                    f"input {self.id}: a secret requires an unwireable STRING name "
+                    "without a widget, formula, steps or lazy/list behavior"
+                )
+            if self.default is not None and (
+                not isinstance(self.default, str)
+                or SECRET_NAME_PATTERN.fullmatch(self.default) is None
+            ):
+                raise ValueError(f"input {self.id}: secret default must be a credential name")
+        if self.list_count_of is not None:
+            _validate_structural_id(self.list_count_of, "input list count source")
+            if self.type != TypeExpr.concrete(CORE_INT) or self.pin:
+                raise ValueError(f"input {self.id}: list_count_of needs an INT field with no pin")
         if type(self.pin) is not bool:
             raise ValueError(f"input {self.id}: pin must be a bool")
         if not self.pin and self.pin_first:
@@ -1682,6 +1831,26 @@ KNOWN_VALUE_LIMITS: Final = ("min", "max", "step", "default")
 
 
 @dataclass(frozen=True)
+class OutputListCount:
+    """An output's item count follows an input, without reading its values.
+
+    The output and its input or group belong to the node's top-level scope.
+    With ``group``, the output joins that group's ``input`` across members:
+    a scalar contributes one and a list contributes its item count. An
+    unknown list count makes the total unknown. Without ``group``, the
+    output preserves the named list input's count.
+    """
+
+    input: str
+    group: str | None = None
+
+    def __post_init__(self) -> None:
+        _validate_structural_id(self.input, "output list count input")
+        if self.group is not None:
+            _validate_structural_id(self.group, "output list count group")
+
+
+@dataclass(frozen=True)
 class OutputKnownValue:
     """An output equal to one typed primitive input before execution.
 
@@ -1757,6 +1926,8 @@ class Output:
     Presentation only: never submitted, hashed, scheduled, or executed."""
     known_value: OutputKnownValue | None = None
     """Optional exact primitive identity sourced from one top-level input."""
+    mirror: Formula | None = None
+    """A presentation-only estimate over held values, never an execution value."""
     label: TextOrFormula = ""
     """Presentation only, text or a formula; empty means "derive from the id"."""
     visible: FlagOrFormula = True
@@ -1765,9 +1936,13 @@ class Output:
     alpha_policy: Literal["preserve", "require", "create_if_missing", "drop"] = "preserve"
     mask_polarity: Literal["coverage", "transparency"] | None = None
     mask_semantic: Literal["alpha", "selection", "other"] | None = None
+    list_count: int | OutputListCount | Formula | None = None
+    """An item count, its input source, or a formula, separate from the type.
+    File-derived formula answers are estimates, not document-known counts.
+    Editor metadata only: never an execution value or part of cache identity."""
 
     def __post_init__(self) -> None:
-        from .body import check_flag_or_formula, check_text_or_formula
+        from .body import Formula, check_flag_or_formula, check_text_or_formula
 
         _validate_media_policy(self.alpha_policy, self.mask_polarity, self.mask_semantic)
         check_text_or_formula(self.label, f"output {self.id} label")
@@ -1782,12 +1957,29 @@ class Output:
             cast("object", self.known_value), OutputKnownValue
         ):
             raise ValueError(f"output {self.id}: known_value must be an OutputKnownValue")
+        if self.mirror is not None:
+            if not isinstance(cast("object", self.mirror), Formula):
+                raise ValueError(f"output {self.id}: mirror must be a Formula")
+            if self.mirror.fallback is not None:
+                raise ValueError("formula fallback is only allowed on text presentation properties")
+            if self.known_value is not None or self.represents is not None:
+                raise ValueError(f"output {self.id}: mirror cannot overlap another estimate")
+        if self.list_count is not None:
+            if self.type.kind != "list":
+                raise ValueError(f"output {self.id}: list_count needs a list output")
+            if not isinstance(self.list_count, (OutputListCount, Formula)) and not (
+                type(self.list_count) is int and 0 <= self.list_count <= 2**53 - 1
+            ):
+                raise ValueError(
+                    f"output {self.id}: list_count needs a safe nonnegative integer "
+                    "or OutputListCount or Formula"
+                )
 
 
-RESERVED_INPUT_IDS = frozenset({"execution_context", "input_values"})
+RESERVED_INPUT_IDS = frozenset({"execution_context", "input_values", "input_types"})
 """Framework-reserved execute() parameter names. ``execution_context`` carries
-live run control; ``input_values`` provides read-only input envelopes. These
-are not row ids."""
+live run control; ``input_values`` and ``input_types`` provide read-only
+envelopes and linked record declarations. These are not row ids."""
 
 SearchVisibility = Literal["normal", "deprecated", "hidden"]
 """How node search lists a type. Presentation/lifecycle metadata, never
@@ -1847,6 +2039,8 @@ exact-string identity - never trimmed, case-folded, or normalized."""
 def _type_variables(expr: TypeExpr) -> Iterable[TypeExpr]:
     if expr.kind == "variable":
         yield expr
+    elif expr.kind == "record" and expr.template_id:
+        yield TypeExpr.variable(expr.template_id)
     elif expr.kind in ("list", "asset", "stream"):
         assert expr.element is not None
         yield from _type_variables(expr.element)
@@ -2119,10 +2313,67 @@ def _validate_applies_against_combos(
             )
 
 
+def schema_type_atoms(schema: NodeSchema) -> set[str]:
+    """Concrete atoms in every body alternative, including constrained variables."""
+    from .body import Described, State, TypeChoice, all_rows
+
+    atoms: set[str] = set()
+
+    def visit(expr: TypeExpr) -> None:
+        atoms.update(expr.types)
+        if expr.element is not None:
+            visit(expr.element)
+        for position in expr.elements:
+            visit(position)
+
+    for spec in (*schema.inputs, *schema.outputs):
+        visit(spec.type)
+    for row in all_rows(schema.body):
+        if isinstance(row, (Input, Output, State)):
+            visit(row.type)
+        elif isinstance(row, TypeChoice):
+            if row.type is not None:
+                visit(row.type)
+            for variant in row.variants or ():
+                visit(variant.type)
+        elif isinstance(row, Described):
+            for kind in row.kinds:
+                visit(kind.type)
+    return atoms
+
+
 class _BodyRows[T](tuple[T, ...]):
     """The top-level rows a NodeSchema derives from its body."""
 
     __slots__ = ()
+
+
+@dataclass(frozen=True)
+class MirrorBinding:
+    """A mirror-only alias of a declared input path.
+
+    ``members`` collects a group's scalar input row in instantiated member
+    order; a value group is named by the group itself. Without it, a path
+    inside a group addresses the output's current member. ``shape`` admits
+    only primitive scalars or flat primitive lists, preserving their kinds.
+    Unavailable, inactive and unsupported values remain unknown.
+    """
+
+    input: str
+    shape: Literal["scalar", "list"] = "scalar"
+    members: bool = False
+
+    def __post_init__(self) -> None:
+        from .body import check_id
+
+        if not isinstance(cast("object", self.input), str) or not self.input:
+            raise ValueError("mirror binding input must name a declared input path")
+        for part in self.input.split("."):
+            check_id(part, "mirror binding input path")
+        if self.shape not in ("scalar", "list"):
+            raise ValueError("mirror binding shape must be scalar or list")
+        if type(self.members) is not bool or (self.members and self.shape != "list"):
+            raise ValueError("mirror binding members needs list shape")
 
 
 @dataclass(frozen=True)
@@ -2198,6 +2449,9 @@ class NodeSchema:
     these nodes. Region bodies also select them each iteration, and may omit
     exported outputs when they contain a declared sink. Not part of the
     schema signature."""
+    preview_section: bool = True
+    """Show a separate canvas Preview section. Presentation only: disabling
+    it leaves output values, mirrors and live-preview capability unchanged."""
     emits_previews: bool = False
     """This node's execution emits live previews (report_preview during
     sampling or other long-running work). One declaration, two consumers:
@@ -2222,12 +2476,19 @@ class NodeSchema:
     """Inject read-only input envelopes without live run-control access.
     Execute may omit decoded input parameters to handle only their envelopes.
     Caching includes metadata throughout each input value tree."""
+    input_types: bool = False
+    """Inject read-only linked record declarations, including absent fields.
+    Declaration identity participates in invocation caching."""
     mirror: MirrorSpec | None = None
     """Optional frontend-renderable mirror of this node's transform (see
     MirrorSpec). Presentation metadata only: the engine never reads it,
     mirrored estimates never become outputs, and ``execute()`` stays the
     sole authoritative implementation. Never part of the schema signature -
     declaring, changing, or removing a mirror must not invalidate caches."""
+    mirror_bindings: Mapping[str, MirrorBinding] = field(
+        default_factory=lambda: MappingProxyType({}), hash=False
+    )
+    """Aliases visible only to output mirrors and their reachable derived formulas."""
     selector: SelectorSpec | None = None
     chunk_safe: tuple[tuple[str, ...], tuple[str, ...]] | None = None
     """Media ranges; ordinary inputs promise independent, cardinality-preserving execution."""
@@ -2275,10 +2536,12 @@ class NodeSchema:
         return {}
 
     def _check_body(self) -> None:
-        from .body import check_body
+        from .body import check_body, check_id
 
         has_body = bool(self.body or self.validate or self.menu or self.title_suffix)
         has_body = has_body or bool(self.tables or self.derived)
+        if not self.effective:
+            has_body = has_body or bool(self.mirror_bindings)
         if type(self.effective) is not bool:
             raise ValueError(f"{self.node_type}: effective must be a bool")
         if not has_body and not self.effective:
@@ -2308,12 +2571,18 @@ class NodeSchema:
             object.__setattr__(self, "outputs", _BodyRows(outputs))
         object.__setattr__(self, "tables", MappingProxyType(dict(self.tables)))
         object.__setattr__(self, "derived", MappingProxyType(dict(self.derived)))
+        object.__setattr__(self, "mirror_bindings", MappingProxyType(dict(self.mirror_bindings)))
+        for alias, binding in self.mirror_bindings.items():
+            check_id(alias, "mirror alias")
+            if not isinstance(cast("object", binding), MirrorBinding):
+                raise ValueError(f"mirror alias {alias!r} needs a MirrorBinding")
         if has_body:
             try:
                 check_body(
                     self.body,
                     tables=self.tables,
                     derived=self.derived,
+                    mirror_bindings=self.mirror_bindings,
                     validate=self.validate,
                     title_suffix=self.title_suffix,
                     menu=self.menu,
@@ -2391,6 +2660,10 @@ class NodeSchema:
             raise ValueError("execution_context must be a bool")
         if type(self.input_values) is not bool:
             raise ValueError("input_values must be a bool")
+        if type(self.input_types) is not bool:
+            raise ValueError("input_types must be a bool")
+        if type(self.preview_section) is not bool:
+            raise ValueError("preview_section must be a bool")
         if self.editor_role is not None and (
             not isinstance(cast("object", self.editor_role), str) or not self.editor_role
         ):
@@ -2424,6 +2697,16 @@ class NodeSchema:
             raise ValueError(f"{self.node_type}: a node cannot replace itself")
         if self.mirror is not None and not isinstance(cast("object", self.mirror), MirrorSpec):
             raise ValueError(f"{self.node_type}: mirror must be a MirrorSpec")
+        from .body import all_rows
+
+        if self.mirror is not None and any(
+            output.mirror is not None
+            for output in (
+                *self.outputs,
+                *(row for row in all_rows(self.body) if isinstance(row, Output)),
+            )
+        ):
+            raise ValueError(f"{self.node_type}: node and output mirrors cannot overlap")
         if self.mirror is not None and self.mirror.applies is not None:
             # A key that names nothing (or covers an option the combo never
             # declared) would make clients gate estimates on a value that can
@@ -2477,6 +2760,16 @@ class NodeSchema:
         inputs_by_id = {spec.id: spec for spec in self.inputs}
 
         def validate_output_type(expr: TypeExpr) -> None:
+            if expr.kind == "record_field":
+                source = inputs_by_id.get(expr.input_id)
+                selector = inputs_by_id.get(str(expr.index))
+                if source is None or source.type.kind != "record":
+                    raise ValueError("record field references an unknown record input")
+                if selector is None or selector.type not in (
+                    TypeExpr.concrete(CORE_STRING),
+                    TypeExpr.concrete(CORE_COMBO),
+                ):
+                    raise ValueError("record field selector must reference a STRING or COMBO input")
             if expr.kind == "tuple_element":
                 if expr.input_id and expr.input_id not in inputs_by_id:
                     raise ValueError("tuple element references an unknown tuple input")
@@ -2491,11 +2784,76 @@ class NodeSchema:
 
         for spec in self.inputs:
             if spec.type.requires_elaboration:
-                raise ValueError("input types cannot reference another input")
+                if spec.type.kind != "record_field":
+                    raise ValueError("input types cannot reference another input")
+                validate_output_type(spec.type)
         for output in self.outputs:
             validate_output_type(output.type)
         self._check_options_inputs(inputs_by_id)
+        count_inputs = self.inputs
+        if not self.effective:
+            from .body import all_rows, scope_rows
+
+            count_inputs = tuple(row for row in scope_rows(self.body) if isinstance(row, Input))
+            for row in scope_rows(self.body):
+                if isinstance(row, (Input, Output)):
+                    continue
+                for nested in all_rows((row,)):
+                    if (isinstance(nested, Input) and nested.list_count_of is not None) or (
+                        isinstance(nested, Output)
+                        and isinstance(nested.list_count, OutputListCount)
+                    ):
+                        raise ValueError(
+                            f"{self.node_type}: count sources require top-level input/output rows"
+                        )
+        for input_spec in count_inputs:
+            if input_spec.list_count_of is not None:
+                source = inputs_by_id.get(input_spec.list_count_of)
+                if source is None or source.type.kind != "list":
+                    raise ValueError(
+                        f"{self.node_type}: input {input_spec.id!r} "
+                        "list_count_of must name a list input"
+                    )
         for output in self.outputs:
+            count = output.list_count
+            if isinstance(count, OutputListCount):
+                if count.group is None:
+                    source = inputs_by_id.get(count.input)
+                    if source is None or source.type.kind != "list":
+                        raise ValueError(
+                            f"{self.node_type}: output {output.id!r} "
+                            "list_count must name a list input"
+                        )
+                elif not self.effective:
+                    from .body import Group, scope_rows
+
+                    group = next(
+                        (
+                            row
+                            for row in scope_rows(self.body)
+                            if isinstance(row, Group) and row.id == count.group
+                        ),
+                        None,
+                    )
+                    source = (
+                        None
+                        if group is None
+                        else next(
+                            (
+                                row
+                                for row in scope_rows(group.member or ())
+                                if isinstance(row, Input) and row.id == count.input
+                            ),
+                            group.value
+                            if isinstance(group.value, Input) and group.value.id == count.input
+                            else None,
+                        )
+                    )
+                    if source is None:
+                        raise ValueError(
+                            f"{self.node_type}: output {output.id!r} "
+                            "list_count must name an input in its group"
+                        )
             known_value = output.known_value
             if known_value is not None:
                 known_input = inputs_by_id.get(known_value.input)
@@ -2610,6 +2968,7 @@ class NodeSchema:
     def is_static(self) -> bool:
         return (
             self.additional_inputs is None
+            and not any(spec.type.requires_elaboration for spec in self.inputs)
             and not any(output.type.requires_elaboration for output in self.outputs)
             and not _body_has_structure(self.body)
         )

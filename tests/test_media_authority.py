@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import sqlite3
 import struct
 import threading
 import wave
 import zlib
-from collections.abc import AsyncIterator, Mapping
-from contextlib import closing, suppress
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import closing, nullcontext, suppress
 from io import BytesIO
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
@@ -18,7 +19,7 @@ from typing import cast
 
 import pytest
 from aiohttp import web
-from aiohttp.test_utils import TestClient, TestServer
+from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 from dinkster_assets import (
     AssetError,
     AssetVault,
@@ -38,7 +39,11 @@ from dinkster_protocol import AssetFolderContext
 from dinkster_schema import Node, NodeSchema, build_node_types, build_schemas
 from dinkster_server import Principal, ServerLibrary, create_app
 from dinkster_server.auth import LOCAL_PRINCIPAL, PRINCIPAL_KEY
-from dinkster_server.library import LIBRARY_KEY, handle_latent_upload, handle_media_upload
+from dinkster_server.library import (
+    LIBRARY_KEY,
+    handle_media_upload,
+    require_asset_read,
+)
 from dinkster_values import TypeRegistry, register_core_types
 from dinkster_workers import InProcessWorker
 from multidict import MultiDict, MultiDictProxy
@@ -340,33 +345,6 @@ def _latent(metadata: dict[str, str] | None = None) -> bytes:
     return struct.pack("<Q", len(header)) + header + body
 
 
-class _LatentContent:
-    def __init__(self, body: bytes) -> None:
-        self.body = body
-        self.consumed = False
-
-    def at_eof(self) -> bool:
-        return self.consumed
-
-    async def read(self, _size: int) -> bytes:
-        self.consumed = True
-        return self.body
-
-
-class _LatentRequest:
-    def __init__(self, library: ServerLibrary, name: str = "sample.latent") -> None:
-        body = _latent()
-        self.app = {LIBRARY_KEY: library}
-        self.content_length = len(body)
-        self.content = _LatentContent(body)
-        self.query = MultiDictProxy(MultiDict({"scope": "local", "name": name}))
-        self.headers = {"Content-Type": "application/x-comfy-latent"}
-
-    def __getitem__(self, key: web.RequestKey[Principal]) -> Principal:
-        assert key is PRINCIPAL_KEY
-        return LOCAL_PRINCIPAL
-
-
 MEDIA_CASES = (
     (_png(), MediaClassification("media/image", "image/png", "png")),
     (_jpeg(), MediaClassification("media/image", "image/jpeg", "jpg")),
@@ -568,12 +546,17 @@ def test_media_grant_concurrent_exact_and_conflicting_writes_are_atomic(
     assert errors and all(isinstance(error, AssetError) for error in errors)
 
 
-def test_helper_media_grants_verify_bytes_before_recording_authority(tmp_path: Path) -> None:
+@pytest.mark.parametrize("backend", ("sqlite", "helper"))
+def test_media_grants_verify_bytes_before_recording_authority(tmp_path: Path, backend: str) -> None:
     from dinkster_library import LibraryClient
 
     root = tmp_path / "library"
-    with LibraryClient(root) as helper:
-        store = LibraryStore(helper)
+    with (
+        LibraryClient(root)
+        if backend == "helper"
+        else nullcontext(tmp_path / "catalog.sqlite") as storage
+    ):
+        store = LibraryStore(storage)
         grant = _grant()
         with pytest.raises(AssetError, match="facts do not match"):
             store.grant_media_result(
@@ -586,6 +569,50 @@ def test_helper_media_grants_verify_bytes_before_recording_authority(tmp_path: P
         assert store.grant_media_result(grant, path) == (grant, False)
         assert store.grant_media(grant, _png()) == grant
         assert store.media_grant("other", grant.digest, grant.kind) is None
+        assert store.has_asset_grant("alice", grant.digest)
+        assert not store.has_asset_grant("other", grant.digest)
+        opaque = b'{"workflow":"not classified media"}'
+        opaque_digest = digest_bytes(opaque)
+        with pytest.raises(AssetError, match="digest"):
+            store.grant_asset("alice", opaque_digest, _png())
+        assert store.media_grant("alice", opaque_digest, "asset/file") is None
+        path.write_bytes(_png())
+        with pytest.raises(AssetError):
+            store.grant_asset("alice", opaque_digest, path)
+        path.write_bytes(opaque)
+        assert store.grant_asset("alice", opaque_digest, path)
+        assert not store.grant_asset("alice", opaque_digest, opaque)
+        assert store.media_grant("other", opaque_digest, "asset/file") is None
+        assert store.grant_asset("other", opaque_digest, opaque)
+        assert store.has_asset_grant("alice", opaque_digest)
+        assert store.has_asset_grant("other", opaque_digest)
+        assert not store.has_asset_grant("absent", opaque_digest)
+        stored = store.media_grant("alice", opaque_digest, "asset/file")
+        assert stored == MediaGrant(
+            "alice", opaque_digest, "asset/file", "application/octet-stream", "bin", len(opaque)
+        )
+        assert store.grant_asset("alice", grant.digest, _png())
+        assert store.media_grant("alice", grant.digest, "media/image") == grant
+        assert store.grant_asset("other", grant.digest, _png())
+        assert store.media_grant("other", grant.digest, "media/image") is None
+        assert store.grant_asset("alice", digest_bytes(b""), b"")
+        empty = store.media_grant("alice", digest_bytes(b""), "asset/file")
+        assert empty is not None and empty.byte_size == 0
+        mounts = MountTable(index_root=tmp_path / "grant-indexes")
+        mount_root = tmp_path / "grant-source"
+        mount_root.mkdir()
+        (mount_root / "source.txt").write_bytes(opaque)
+        mounts.add(MountDef("source", mount_root))
+        mounts.scan("source")
+        ref = mounts.ref("mounts/source/source.txt")
+        with pytest.raises(AssetError, match="digest"):
+            store.grant_asset("bound", grant.digest, ref)
+        assert store.grant_asset("bound", opaque_digest, ref)
+        assert not store.grant_asset("bound", opaque_digest, ref)
+        (mount_root / "source.txt").write_bytes(b"changed")
+        with pytest.raises(AssetError):
+            store.grant_asset("changed", opaque_digest, ref)
+        assert not store.has_asset_grant("changed", opaque_digest)
         store.close()
     assert not (root / "library.sqlite").exists()
 
@@ -635,6 +662,7 @@ async def _media_client(
     upload_limits: Mapping[str, int] | None = MappingProxyType({}),
     authenticator: _Tokens | None = None,
     mounts: MountTable | None = None,
+    collaboration: bool = False,
 ) -> tuple[TestClient, ServerLibrary]:
     library = ServerLibrary(
         vault=AssetVault(tmp_path / "vault"),
@@ -662,8 +690,13 @@ async def _media_client(
         _media_engine,
         _MEDIA_SCHEMAS,
         library=library,
+        asset_export=library.vault,
         authenticator=authenticator,
     )
+    if collaboration:
+        from dinkster.serve import _add_collaboration_routes
+
+        assert _add_collaboration_routes(app, tmp_path / "sessions.sqlite")
     client = TestClient(TestServer(app))
     await client.start_server()
     return client, library
@@ -677,6 +710,76 @@ def _large_wav(byte_count: int) -> bytes:
         writer.setframerate(44_100)
         writer.writeframes(bytes(byte_count // 2 * 2))
     return output.getvalue()
+
+
+def test_verified_mount_sources_grant_only_local_bytes(tmp_path: Path) -> None:
+    from dinkster.mounts_api import MountService, add_mount_routes
+
+    root = tmp_path / "mounted"
+    root.mkdir()
+    scanned = b"verified during the folder scan"
+    selected = b"verified through explicit native selection"
+    (root / "scanned.txt").write_bytes(scanned)
+    mounts = MountTable(index_root=tmp_path / "indexes")
+    mounts.add(MountDef("input", root))
+    service = MountService(mounts)
+
+    async def scenario() -> None:
+        library = ServerLibrary(
+            vault=AssetVault(tmp_path / "vault"),
+            store=LibraryStore(tmp_path / "catalog.sqlite"),
+            resolver=mounts,
+        )
+        app = create_app(_media_engine, _MEDIA_SCHEMAS, library=library)
+        add_mount_routes(app, service)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            assert (await client.get(f"/api/assets/{digest_bytes(scanned)}")).status == 404
+            await service.scan(app, "input")
+            (root / "selected.txt").write_bytes(selected)
+            response = await client.post(
+                "/api/mounts/resolve-path",
+                json={"path": str(root / "selected.txt"), "project": "default", "scope": "local"},
+            )
+            assert response.status == 200
+            assert (await response.json())["status"] == "resolved"
+            foreign = b"native selection is not remote-scope adoption"
+            (root / "foreign.txt").write_bytes(foreign)
+            response = await client.post(
+                "/api/mounts/resolve-path",
+                json={
+                    "path": str(root / "foreign.txt"),
+                    "project": "default",
+                    "scope": "shared:board:film",
+                },
+            )
+            assert response.status == 200
+            assert (await response.json())["status"] == "resolved"
+            for scope in ("local", "shared:board:film"):
+                response = await client.get(f"/api/assets/{digest_bytes(foreign)}?scope={scope}")
+                assert response.status == 404
+            for data in (scanned, selected):
+                digest = digest_bytes(data)
+                response = await client.get(f"/api/assets/{digest}")
+                assert response.status == 200
+                assert await response.read() == data
+                response = await client.get(f"/api/assets/{digest}?scope=shared:board:film")
+                assert response.status == 404
+            replacement = b"changed bytes require a fresh verified scan"
+            (root / "scanned.txt").write_bytes(replacement)
+            await service.scan(app, "input")
+            response = await client.get(f"/api/assets/{digest_bytes(replacement)}")
+            assert response.status == 200
+            assert await response.read() == replacement
+            assert (await client.get(f"/api/assets/{digest_bytes(scanned)}")).status == 404
+            mounts.remove("input")
+            for data in (replacement, selected):
+                assert (await client.get(f"/api/assets/{digest_bytes(data)}")).status == 404
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
 
 
 def test_streaming_media_bypasses_aiohttp_buffer_limit_while_buffered_routes_remain_bounded(
@@ -853,6 +956,123 @@ def test_media_upload_repeated_cancellation_waits_for_spool_write_before_cleanup
                 with suppress(asyncio.CancelledError):
                     await task
             library.store.close()
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("route", ("named", "media", "latent", "digest"))
+def test_byte_upload_disconnect_before_publication_leaves_no_asset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    from aiohttp.web_protocol import RequestHandler
+
+    async def scenario() -> None:
+        queued = asyncio.Event()
+        disconnected = asyncio.Event()
+        completed = asyncio.Event()
+        request_task: asyncio.Task[object] | None = None
+
+        connection_lost = RequestHandler.connection_lost
+
+        def closed(handler: RequestHandler, exc: Exception | None) -> None:
+            connection_lost(handler, exc)
+            disconnected.set()
+
+        monkeypatch.setattr(RequestHandler, "connection_lost", closed)
+
+        @web.middleware
+        async def completion(
+            request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
+        ) -> web.StreamResponse:
+            nonlocal request_task
+            request_task = asyncio.current_task()
+            try:
+                return await handler(request)
+            finally:
+                completed.set()
+
+        imports = tmp_path / "imports"
+        imports.mkdir()
+        staging = tmp_path / "staging"
+        staging.mkdir()
+        mounts = MountTable(index_root=tmp_path / "indexes")
+        mounts.add(MountDef("imports", imports, "readwrite"))
+        mounts.scan("imports")
+        library = ServerLibrary(
+            vault=AssetVault(tmp_path / "vault"),
+            store=LibraryStore(tmp_path / "library.sqlite"),
+            upload_writer=AssetWriter(mounts),
+            project_folders_for=lambda _project: AssetFolderContext(("imports",)),
+            upload_limits=None,
+            upload_staging_root=staging,
+        )
+        acquire = library.media_ingest_lock.acquire
+
+        async def publication_wait() -> bool:
+            if library.media_ingest_lock.locked() and asyncio.current_task() is request_task:
+                queued.set()
+            return await acquire()
+
+        monkeypatch.setattr(library.media_ingest_lock, "acquire", publication_wait)
+        data = _latent() if route == "latent" else _wav() if route == "media" else b"stopped bytes"
+        media_type = (
+            "application/x-comfy-latent"
+            if route == "latent"
+            else "audio/wav"
+            if route == "media"
+            else "application/octet-stream"
+        )
+        path = {
+            "named": "/api/assets?scope=local&name=stopped.bin&mount=imports",
+            "media": _media_path("local", "media/audio", "stopped.wav") + "&mount=imports",
+            "latent": "/api/assets/latent?scope=local&name=stopped.latent",
+            "digest": "/api/assets",
+        }[route]
+        app = create_app(_media_engine, _MEDIA_SCHEMAS, library=library)
+        app.middlewares.append(completion)
+        async with TestClient(TestServer(app)) as client:
+            assert client.server.runner is not None and client.server.runner.server is not None
+            # A complete body does not imply the caller still wants publication.
+            client.server.runner.server.handler_cancellation = False
+            existing_files = set(imports.iterdir())
+            await library.media_ingest_lock.acquire()
+            try:
+                _reader, writer = await asyncio.open_connection(client.host, client.port)
+                try:
+                    writer.write(
+                        (
+                            f"POST {path} HTTP/1.1\r\nHost: {client.host}:{client.port}\r\n"
+                            f"Content-Type: {media_type}\r\nContent-Length: {len(data)}\r\n\r\n"
+                        ).encode()
+                        + data
+                    )
+                    await writer.drain()
+                    await asyncio.wait_for(queued.wait(), timeout=5)
+                    writer.transport.abort()
+                    await asyncio.wait_for(disconnected.wait(), timeout=5)
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+            finally:
+                library.media_ingest_lock.release()
+            await asyncio.wait_for(completed.wait(), timeout=5)
+            assert list(staging.iterdir()) == []
+            assert set(imports.iterdir()) == existing_files
+            assert library.store.query_assets("local", limit=10) == []
+            assert library.vault.resolve(digest_bytes(data)) is None
+            assert library.store.media_grant("local", digest_bytes(data), "media/audio") is None
+            assert library.store.media_grant("local", digest_bytes(data), "data/latent") is None
+            response = await client.post(
+                path.replace("stopped", "kept"), data=data, headers={"Content-Type": media_type}
+            )
+            assert response.status == 201, await response.text()
+            if route in ("named", "media"):
+                assert (
+                    imports / ("kept.wav" if route == "media" else "kept.bin")
+                ).read_bytes() == data
+            else:
+                stored = library.vault.resolve(digest_bytes(data))
+                assert stored is not None and stored.read_bytes() == data
 
     run_scenario(scenario())
 
@@ -1125,6 +1345,691 @@ def test_media_ingest_auth_scope_idempotence_and_canonical_response(
             assert cross_scope.status == 201
             assert library.store.media_grant("a", digest, "media/image") is not None
             assert library.store.media_grant("b", digest, "media/image") is not None
+
+            opaque = b"unclassified scoped bytes"
+            opaque_digest = digest_bytes(opaque)
+            ambiguous = await client.post(
+                "/api/assets", data=opaque, headers=_media_headers("text/plain", "both")
+            )
+            assert ambiguous.status == 400
+            assert (await ambiguous.json())["error"] == "scope-required"
+            forbidden = await client.post(
+                "/api/assets?scope=b", data=opaque, headers=_media_headers("text/plain", "a")
+            )
+            assert forbidden.status == 403
+            assert library.store.media_grant("b", opaque_digest, "asset/file") is None
+            for scope in ("a", "b"):
+                uploaded = await client.post(
+                    f"/api/assets?scope={scope}",
+                    data=opaque,
+                    headers=_media_headers("image/png", "both"),
+                )
+                assert uploaded.status == 201, await uploaded.text()
+                assert await uploaded.json() == {"digest": opaque_digest}
+                grant = library.store.media_grant(scope, opaque_digest, "asset/file")
+                assert grant is not None and grant.byte_size == len(opaque)
+                assert library.store.media_grant(scope, opaque_digest, "media/image") is None
+                repeated = await client.post(
+                    f"/api/assets?scope={scope}",
+                    data=opaque,
+                    headers=_media_headers("text/plain", "both"),
+                )
+                assert repeated.status == 200
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
+def test_digest_reads_require_a_grant_in_the_authorized_scope(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        capabilities = frozenset({"assets:read", "assets:write"})
+        auth = _Tokens(
+            {
+                "a": Principal("alice", {"a": capabilities}),
+                "viewer": Principal("viewer", {"a": frozenset({"assets:read"})}),
+                "b": Principal("bob", {"b": capabilities}),
+                "both": Principal("both", {"a": capabilities, "b": capabilities}),
+            }
+        )
+        client, library = await _media_client(tmp_path, authenticator=auth)
+        image = BytesIO()
+        Image.new("RGB", (2, 3), (47, 91, 133)).save(image, format="PNG")
+        cases = (
+            ("media/image", "image/png", "picture.png", image.getvalue()),
+            ("media/video", "video/mp4", "movie.mp4", _mp4()),
+            ("media/audio", "audio/wav", "sound.wav", _wav()),
+            ("asset/file", "application/octet-stream", "model.bin", b"opaque model bytes"),
+        )
+        try:
+            for kind, media_type, name, data in cases:
+                digest = digest_bytes(data)
+                path = f"/api/assets/{digest}"
+                upload_path = (
+                    "/api/assets?scope=a" if kind == "asset/file" else _media_path("a", kind, name)
+                )
+                uploaded = await client.post(
+                    upload_path, data=data, headers=_media_headers(media_type, "a")
+                )
+                assert uploaded.status == 201, await uploaded.text()
+                headers = {"Authorization": "Bearer viewer"}
+                good = await client.get(path, params={"scope": "a"}, headers=headers)
+                assert good.status == 200
+                assert await good.read() == data
+                metadata = await client.get(path + "/metadata", headers=headers)
+                assert metadata.status == 200
+                answer = (await metadata.json())["metadata"]
+                if kind == "media/image":
+                    assert answer["facts"] == {"width": 2, "height": 3, "frames": 1}
+                    preview = await client.get(path + "/preview", headers=headers)
+                    assert preview.status == 200
+                    assert (await preview.read())[8:12] == b"WEBP"
+                elif kind == "asset/file":
+                    assert answer == {"format": "unknown"}
+                repeated = await client.get(path + "/metadata", headers=headers)
+                assert repeated.status == 200
+                assert (await repeated.json())["metadata"] == answer
+
+                for actor in ("b", "both"):
+                    denied_headers = {"Authorization": f"Bearer {actor}"}
+                    for suffix, extra in (
+                        ("", {}),
+                        ("", {"Range": "bytes=1-7"}),
+                        ("", {"If-None-Match": f'"{digest}"'}),
+                        ("/metadata", {}),
+                        ("/metadata", {"If-None-Match": f'"{digest}"'}),
+                        ("/preview", {}),
+                        ("/preview", {"If-None-Match": f'"{digest}-preview"'}),
+                    ):
+                        denied = await client.get(
+                            path + suffix,
+                            params={"scope": "b"},
+                            headers={**denied_headers, **extra},
+                        )
+                        assert denied.status == 404, (kind, actor, suffix, await denied.read())
+                        assert await denied.json() == {"error": "asset not held here"}
+                        assert "ETag" not in denied.headers
+                    missing = await client.get(
+                        "/api/assets/availability",
+                        params={"scope": "b", "digest": digest},
+                        headers=denied_headers,
+                    )
+                    assert await missing.json() == {
+                        "assets": [{"digest": digest, "status": "missing"}]
+                    }
+                    legacy = await client.get(
+                        f"/assets/{digest}", params={"scope": "b"}, headers=denied_headers
+                    )
+                    assert legacy.status == 404
+                    profile = await client.get(
+                        "/api/output-profiles/model",
+                        params={"scope": "b", "digest": digest, "revision": "1"},
+                        headers=denied_headers,
+                    )
+                    assert profile.status == 404
+                    assert await profile.json() == {"error": "asset not held here"}
+                    listing = await client.get(
+                        "/assets", params={"scope": "b"}, headers=denied_headers
+                    )
+                    assert digest not in (await listing.json())["digests"]
+
+                queue_request = make_mocked_request(
+                    "POST", "/api/jobs?scope=a&scope=a", app=client.app
+                )
+                queue_request[PRINCIPAL_KEY] = Principal(
+                    "both", {"a": capabilities, "b": capabilities}
+                )
+                assert await require_asset_read(queue_request, digest, scope="a") == "a"
+                with pytest.raises(web.HTTPNotFound):
+                    await require_asset_read(queue_request, digest, scope="b")
+                queue_request[PRINCIPAL_KEY] = Principal(
+                    "submitter", {"a": capabilities, "b": frozenset({"jobs:submit"})}
+                )
+                with pytest.raises(web.HTTPForbidden):
+                    await require_asset_read(queue_request, digest, scope="b")
+                with pytest.raises(web.HTTPBadRequest):
+                    await require_asset_read(queue_request, digest, scope="")
+                assert library.store.media_grant("b", digest, kind) is None
+                independent = await client.post(
+                    upload_path.replace("scope=a", "scope=b"),
+                    data=data,
+                    headers=_media_headers(media_type, "b"),
+                )
+                assert independent.status == 201, await independent.text()
+                queue_request[PRINCIPAL_KEY] = Principal(
+                    "both", {"a": capabilities, "b": capabilities}
+                )
+                assert await require_asset_read(queue_request, digest, scope="b") == "b"
+                for actor, scope in (("viewer", "a"), ("b", "b")):
+                    for route in (path, f"/assets/{digest}"):
+                        partial = await client.get(
+                            route,
+                            params={"scope": scope},
+                            headers={"Authorization": f"Bearer {actor}", "Range": "bytes=1-7"},
+                        )
+                        assert partial.status == 206
+                        assert await partial.read() == data[1:8]
+                        assert partial.headers["Content-Range"] == f"bytes 1-7/{len(data)}"
+                ambiguous = await client.get(path, headers={"Authorization": "Bearer both"})
+                assert ambiguous.status == 400
+                assert (await ambiguous.json())["error"] == "scope-required"
+                repeated = await client.get(
+                    path,
+                    params=[("scope", "a"), ("scope", "b")],
+                    headers={"Authorization": "Bearer both"},
+                )
+                assert repeated.status == 400
+                assert library.vault.delete(digest)
+                for suffix, validator in (
+                    ("", digest),
+                    ("/metadata", digest),
+                    ("/preview", f"{digest}-preview"),
+                ):
+                    absent = await client.get(
+                        path + suffix,
+                        headers={**headers, "If-None-Match": f'"{validator}"'},
+                    )
+                    assert absent.status == 404
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
+def test_project_facts_require_scopes_and_skip_unreadable_workflows(tmp_path: Path) -> None:
+    from dinkster_library import AsyncLibraryClient
+    from dinkster_library._records import Records
+    from dinkster_server.projects import PROJECTS_KEY, project_request
+
+    async def scenario() -> None:
+        capabilities = frozenset({"assets:read", "assets:write"})
+        library = ServerLibrary(
+            AssetVault(tmp_path / "vault"), LibraryStore(tmp_path / "library.sqlite")
+        )
+        data = json.dumps(
+            {
+                "format": "dinkster-workflow",
+                "formatVersion": 1,
+                "graphs": {"root": {"nodes": {"one": {"type": "test.media_noop"}}}},
+                "environment": {
+                    "nodes": {"test.media_noop": {"pack": "private-tools"}},
+                    "packs": {"private-tools": {"version": "1.2.3"}},
+                },
+            }
+        ).encode()
+        digest = digest_bytes(data)
+        with library.vault.writer(digest) as writer:
+            writer.write(data)
+            writer.commit()
+        library.store.grant_asset("a", digest, data)
+        media_type = "application/x-dinkster-workflow+json"
+        private = library.store.create("a", "Private A", digest, media_type)
+        record = library.store.create("b", "Legacy B", digest, media_type)
+        records = Records(tmp_path)
+
+        class InProcessProjects:
+            async def call(self, operation: str, **arguments: object) -> dict[str, object]:
+                return records.dispatch(operation, arguments)
+
+        app = create_app(
+            _media_engine,
+            _MEDIA_SCHEMAS,
+            library=library,
+            authenticator=_Tokens(
+                {
+                    "b": Principal("b", {"b": capabilities}),
+                    "both": Principal("both", {"a": capabilities, "b": capabilities}),
+                }
+            ),
+        )
+        app[PROJECTS_KEY] = cast("AsyncLibraryClient", InProcessProjects())
+        app.router.add_get("/api/projects/{project}/needs", project_request)
+        b = {"Authorization": "Bearer b"}
+        both = {"Authorization": "Bearer both"}
+        try:
+            async with TestClient(TestServer(app)) as client:
+                before = records.dispatch("workflows.get", {"scope": "b", "id": record.id})
+                denied = await client.get("/api/projects/default/needs", headers=b)
+                denied_wire = await denied.json()
+                ungranted = await client.get("/api/library/" + record.id + "?scope=b", headers=b)
+                assert denied.status == 403, denied_wire
+                assert "private-tools" not in json.dumps(denied_wire)
+                assert "scope" not in denied_wire and "unknown" not in denied_wire
+                assert ungranted.status == 404, await ungranted.text()
+                refused = await client.patch(
+                    "/api/library/" + record.id,
+                    json={"scope": "b", "revision": record.revision, "name": "Changed"},
+                    headers=b,
+                )
+                assert refused.status == 404, await refused.text()
+                assert library.store.get("b", record.id) == record
+                assert records.dispatch("workflows.get", {"scope": "b", "id": record.id}) == before
+                catalog = await client.get("/api/nodes?project=default", headers=both)
+                assert catalog.status == 200, await catalog.text()
+                assert "test.media_noop" in (await catalog.json())["nodes"]
+                denied = await client.get("/api/projects/default/needs", headers=both)
+                assert denied.status == 200, await denied.text()
+                needs = await denied.json()
+                assert [pack["pack"] for pack in needs["packs"]] == ["private-tools"]
+                assert needs["unknown"] == [{"scope": "b", "id": record.id}]
+                assert not library.store.has_asset_grant("b", digest)
+                uploaded = await client.post("/api/assets?scope=b", data=data, headers=both)
+                assert uploaded.status == 201, await uploaded.text()
+                authorized = await client.get("/api/projects/default/needs", headers=both)
+                assert authorized.status == 200, await authorized.text()
+                needs = await authorized.json()
+                assert [pack["pack"] for pack in needs["packs"]] == ["private-tools"]
+                assert needs["unknown"] == []
+                assert (
+                    await client.get("/api/library/" + record.id + "?scope=b", headers=b)
+                ).status == 200
+                cached = records.dispatch("workflows.get", {"scope": "b", "id": record.id})
+                assert cached["facts"] is not None
+                with sqlite3.connect(tmp_path / "library.sqlite") as connection:
+                    connection.execute(
+                        "DELETE FROM media_grants WHERE scope = ? AND digest = ?", ("b", digest)
+                    )
+                refused = await client.get("/api/library/" + record.id + "?scope=b", headers=b)
+                assert refused.status == 404, await refused.text()
+                assert records.dispatch("workflows.get", {"scope": "b", "id": record.id}) == cached
+                assert (
+                    await client.post("/api/assets?scope=b", data=data, headers=b)
+                ).status == 201
+                malformed = b"not a workflow"
+                uploaded = await client.post("/api/assets?scope=b", data=malformed, headers=b)
+                assert uploaded.status == 201
+                malformed_digest = (await uploaded.json())["digest"]
+                invalid = library.store.create("b", "Malformed", malformed_digest, media_type)
+                needs = await (await client.get("/api/projects/default/needs", headers=both)).json()
+                assert [pack["pack"] for pack in needs["packs"]] == ["private-tools"]
+                assert needs["unknown"] == [{"scope": "b", "id": invalid.id}]
+                library.vault.delete(digest)
+                needs = await (await client.get("/api/projects/default/needs", headers=both)).json()
+                assert needs["packs"] == []
+                assert {(entry["scope"], entry["id"]) for entry in needs["unknown"]} == {
+                    ("a", private.id),
+                    ("b", record.id),
+                    ("b", invalid.id),
+                }
+                catalog = await client.get("/api/nodes?project=default", headers=both)
+                assert catalog.status == 200, await catalog.text()
+                assert "test.media_noop" in (await catalog.json())["nodes"]
+        finally:
+            records.close()
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("helper_list", (False, True))
+def test_library_metadata_reads_require_the_record_scope(tmp_path: Path, helper_list: bool) -> None:
+    from dinkster_library import AsyncLibraryClient
+    from dinkster_library._records import Records
+    from dinkster_server.projects import PROJECTS_KEY
+
+    async def scenario() -> None:
+        capabilities = frozenset({"assets:read", "assets:write"})
+        library = ServerLibrary(
+            AssetVault(tmp_path / "vault"), LibraryStore(tmp_path / "library.sqlite")
+        )
+        records = Records(tmp_path)
+
+        class InProcessProjects:
+            async def call(self, operation: str, **arguments: object) -> dict[str, object]:
+                return records.dispatch(operation, arguments)
+
+        app = create_app(
+            _media_engine,
+            _MEDIA_SCHEMAS,
+            library=library,
+            authenticator=_Tokens(
+                {
+                    "a": Principal("alice", {"a": capabilities}),
+                    "viewer": Principal("viewer", {"a": frozenset({"assets:read"})}),
+                    "b": Principal("bob", {"b": capabilities}),
+                    "both": Principal("both", {"a": capabilities, "b": capabilities}),
+                    "local": LOCAL_PRINCIPAL,
+                }
+            ),
+        )
+        if helper_list:
+            app[PROJECTS_KEY] = cast("AsyncLibraryClient", InProcessProjects())
+        headers = {
+            token: {"Authorization": "Bearer " + token}
+            for token in ("a", "viewer", "b", "both", "local")
+        }
+        try:
+            async with TestClient(TestServer(app)) as client:
+                image = BytesIO()
+                Image.new("RGB", (3, 5), (19, 73, 151)).save(image, format="PNG")
+                uploaded = await client.post(
+                    "/api/assets?scope=a", data=image.getvalue(), headers=headers["a"]
+                )
+                assert uploaded.status == 201, await uploaded.text()
+                digest = (await uploaded.json())["digest"]
+                created = await client.post(
+                    "/api/library",
+                    json={
+                        "scope": "a",
+                        "name": "Private picture",
+                        "digest": digest,
+                        "mediaType": "image/png",
+                    },
+                    headers=headers["a"],
+                )
+                assert created.status == 201, await created.text()
+                record = await created.json()
+                detail = "/api/library/" + record["id"]
+                for token in ("a", "viewer", "both", "local"):
+                    listed = await client.get("/api/library?scope=a", headers=headers[token])
+                    assert listed.status == 200, await listed.text()
+                    assert await listed.json() == {"records": [record]}
+                    fetched = await client.get(detail + "?scope=a", headers=headers[token])
+                    assert fetched.status == 200, await fetched.text()
+                    assert await fetched.json() == record
+                for scope in ("a", "absent"):
+                    listed = await client.get(
+                        "/api/library",
+                        params={"scope": scope, "limit": "1", "q": "Private"},
+                        headers=headers["b"],
+                    )
+                    assert listed.status == 200, await listed.text()
+                    assert await listed.json() == {"records": []}
+                missing = await client.get("/api/library/absent?scope=b", headers=headers["b"])
+                assert missing.status == 404
+                for path in (
+                    detail + "?scope=a",
+                    "/api/library/absent?scope=a",
+                    detail + "?scope=b",
+                ):
+                    refused = await client.get(path, headers=headers["b"])
+                    assert refused.status == 404, await refused.text()
+                    assert await refused.json() == await missing.json()
+        finally:
+            records.close()
+
+    run_scenario(scenario())
+
+
+def test_library_references_require_independently_granted_bytes(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        capabilities = frozenset({"assets:read", "assets:write"})
+        client, library = await _media_client(
+            tmp_path,
+            authenticator=_Tokens(
+                {scope: Principal(scope, {scope: capabilities}) for scope in ("a", "b")}
+            ),
+        )
+        a = {"Authorization": "Bearer a"}
+        b = {"Authorization": "Bearer b"}
+        try:
+            for media_type in (
+                "application/x-dinkster-board+json",
+                "application/x-dinkster-workflow+json",
+                "application/octet-stream",
+            ):
+                private_bytes = ("private " + media_type).encode()
+                digest = digest_bytes(private_bytes)
+                uploaded = await client.post("/api/assets?scope=a", data=private_bytes, headers=a)
+                assert uploaded.status == 201
+                body = {"scope": "b", "name": "Document", "digest": digest, "mediaType": media_type}
+                before = await (await client.get("/api/library?scope=b", headers=b)).json()
+                refused = await client.post("/api/library", json=body, headers=b)
+                assert refused.status == 404, await refused.text()
+                missing = await client.post(
+                    "/api/library", json=body | {"digest": digest_bytes(b"absent")}, headers=b
+                )
+                assert missing.status == 404
+                assert await missing.json() == await refused.json()
+                assert await (await client.get("/api/library?scope=b", headers=b)).json() == before
+                assert not library.store.has_asset_grant("b", digest)
+
+                own_bytes = ("own " + media_type).encode()
+                own_digest = digest_bytes(own_bytes)
+                uploaded = await client.post("/api/assets?scope=b", data=own_bytes, headers=b)
+                assert uploaded.status == 201
+                created = await client.post(
+                    "/api/library", json=body | {"digest": own_digest}, headers=b
+                )
+                assert created.status == 201, await created.text()
+                record = await created.json()
+                path = "/api/library/" + record["id"]
+                patch = {"scope": "b", "revision": record["revision"], "digest": digest}
+                refused = await client.patch(path, json=patch, headers=b)
+                assert refused.status == 404, await refused.text()
+                assert await (await client.get(path + "?scope=b", headers=b)).json() == record
+                assert not library.store.has_asset_grant("b", digest)
+
+                uploaded = await client.post("/api/assets?scope=b", data=private_bytes, headers=b)
+                assert uploaded.status == 201
+                updated = await client.patch(path, json=patch, headers=b)
+                assert updated.status == 200, await updated.text()
+                updated_record = await updated.json()
+                assert updated_record["digest"] == digest
+                assert updated_record["revision"] == record["revision"] + 1
+                created = await client.post("/api/library", json=body, headers=b)
+                assert created.status == 201
+                for reader in (a, b):
+                    fetched = await client.get("/api/assets/" + digest, headers=reader)
+                    assert fetched.status == 200
+                    assert await fetched.read() == private_bytes
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize(
+    "document_kind", ("board", "board card value", "image", "workflow", "workflow value source")
+)
+def test_shared_documents_admit_only_exact_scope_asset_grants(
+    tmp_path: Path, document_kind: str
+) -> None:
+    from copy import deepcopy
+
+    from tests.test_collab import board_snapshot
+    from tests.test_image_document_adoption import _document
+
+    async def scenario() -> None:
+        capabilities = frozenset({"assets:read", "assets:write", "sessions:read", "sessions:write"})
+        auth = _Tokens(
+            {
+                "a": Principal("alice", {"a": capabilities}),
+                "b": Principal("bob", {"b": capabilities}),
+                "both": Principal("both", {"a": capabilities, "b": capabilities}),
+                "writer": Principal("writer", {"a": frozenset({"sessions:write"})}),
+            }
+        )
+        client, _library = await _media_client(tmp_path, authenticator=auth, collaboration=True)
+        image = BytesIO()
+        Image.new("RGBA", (2, 1), (11, 57, 133, 255)).save(image, "PNG")
+        data = image.getvalue()
+        digest = digest_bytes(data)
+        media = {"picture": data, "video": _mp4(), "sound": _wav()}
+        board = board_snapshot()
+        for item in board["items"].values():
+            if "asset" in item:
+                item["asset"]["digest"] = digest_bytes(media[item["kind"]])
+        image_document = _document(data, digest)
+        empty_image = {**image_document, "layers": {}, "rootLayerIds": [], "resources": {}}
+        metadata = {"digest": digest_bytes(b"opaque metadata, not an asset reference")}
+        board["items"]["picture"]["asset"]["origin"] = metadata
+        image_document["extensions"] = {"example": metadata}
+        empty_workflow = {
+            "format": "dinkster-workflow",
+            "formatVersion": 1,
+            "metadata": metadata,
+            "environment": {"packs": {"example": metadata}},
+            "graphs": {
+                "main": {
+                    "nodes": {
+                        "source": {
+                            "type": "example",
+                            "metadata": metadata,
+                            "values": {"digest": metadata["digest"]},
+                        }
+                    }
+                }
+            },
+        }
+        workflow = deepcopy(empty_workflow)
+        workflow["graphs"]["main"]["nodes"]["source"]["values"].update(
+            {"images": [{"nested": {"digest": digest, "name": "image.png"}}]}
+        )
+        source_workflow = deepcopy(empty_workflow)
+        source_workflow["graphs"]["main"]["valueSources"] = {
+            "shared": {"value": [{"nested": {"digest": digest, "name": "image.png"}}]}
+        }
+        card_board = {
+            **board,
+            "items": {
+                "card": {
+                    "id": "card",
+                    "kind": "workflow",
+                    "name": "Card",
+                    "source": {"kind": "library", "recordId": "saved-workflow"},
+                    "values": {"image": {"nested": [{"digest": digest, "name": "image.png"}]}},
+                    "rect": {"x": 0, "y": 0, "width": 340, "height": 240},
+                }
+            },
+            "order": ["card"],
+        }
+        empty_board = {**board, "items": {}, "order": []}
+        cases = (
+            ("board", "board", "board-one", board, empty_board),
+            ("board card value", "board", "board-one", card_board, empty_board),
+            ("image", "image", "lineage-1", image_document, empty_image),
+            ("workflow", "workflow", "workflow-one", workflow, empty_workflow),
+            ("workflow value source", "workflow", "workflow-two", source_workflow, empty_workflow),
+        )
+
+        def headers(token: str) -> dict[str, str]:
+            return {"Authorization": f"Bearer {token}"}
+
+        try:
+            if document_kind == "image":
+                inline = deepcopy(image_document)
+                inline["formatVersion"] = 2
+                resources = cast("dict[str, dict[str, object]]", inline["resources"])
+                resources["r0"]["inline"] = base64.b64encode(data).decode("ascii")
+                created = await client.post(
+                    "/api/sessions",
+                    json={
+                        "scope": "a",
+                        "documentKind": "image",
+                        "documentId": "lineage-1",
+                        "snapshot": inline,
+                    },
+                    headers=headers("writer"),
+                )
+                assert created.status == 201, await created.text()
+            for payload in media.values():
+                upload = await client.post(
+                    "/api/assets?scope=a", data=payload, headers=headers("a")
+                )
+                assert upload.status == 201
+            if document_kind == "board":
+                for payload in (data, media["video"]):
+                    upload = await client.post(
+                        "/api/assets?scope=b", data=payload, headers=headers("b")
+                    )
+                    assert upload.status == 201
+            for case, kind, identity, document, empty in cases:
+                if case != document_kind:
+                    continue
+                body = {
+                    "scope": "b",
+                    "documentKind": kind,
+                    "documentId": identity,
+                    "snapshot": document,
+                }
+                denied = await client.post(
+                    "/api/sessions?scope=a", json=body, headers=headers("both")
+                )
+                assert denied.status == 404, await denied.text()
+                assert await denied.json() == {"error": "asset not held here"}
+                listed = await client.get("/api/sessions?scope=b", headers=headers("b"))
+                assert await listed.json() == {"sessions": []}
+                no_read = await client.post(
+                    "/api/sessions", json={**body, "scope": "a"}, headers=headers("writer")
+                )
+                assert no_read.status == 403
+                accepted = await client.post(
+                    "/api/sessions", json={**body, "scope": "a"}, headers=headers("a")
+                )
+                assert accepted.status == 201, await accepted.text()
+                created = await client.post(
+                    "/api/sessions", json={**body, "snapshot": empty}, headers=headers("b")
+                )
+                assert created.status == 201, await created.text()
+                session_id = (await created.json())["sessionId"]
+                path = f"/api/sessions/{session_id}"
+                op = {
+                    "protocolVersion": 1,
+                    "opId": "media",
+                    "actorId": "actor",
+                    "baseRevision": 0,
+                    "patch": [{"op": "replace", "path": [], "value": document}],
+                }
+                denied = await client.post(path + "/ops?scope=a", json=op, headers=headers("b"))
+                assert denied.status == 404, await denied.text()
+                snapshot = await client.get(path + "/snapshot", headers=headers("b"))
+                assert await snapshot.json() == {"revision": 0, "document": empty}
+                operations = await client.get(path + "/ops?after=0", headers=headers("b"))
+                assert (await operations.json())["ops"] == []
+                clean_op = deepcopy(op)
+                clean_op["patch"][0]["value"] = empty
+                clean = await client.post(path + "/ops", json=clean_op, headers=headers("b"))
+                assert clean.status == 200, await clean.text()
+                checkpoint = await client.put(
+                    path + "/snapshot",
+                    json={"revision": 1, "document": document},
+                    headers=headers("b"),
+                )
+                assert checkpoint.status == (400 if kind == "board" else 404), (
+                    await checkpoint.text()
+                )
+                snapshot = await client.get(path + "/snapshot", headers=headers("b"))
+                assert await snapshot.json() == {"revision": 0, "document": empty}
+                # Independently supplied bytes authorize the same reference in B, not A's identity.
+                payload = media["sound"] if document_kind == "board" else data
+                upload = await client.post(
+                    "/api/assets?scope=b", data=payload, headers=headers("b")
+                )
+                assert upload.status == 201
+                op["baseRevision"] = 1
+                op["opId"] = "granted"
+                accepted = await client.post(path + "/ops", json=op, headers=headers("b"))
+                assert accepted.status == 200, await accepted.text()
+                # Remove authority out of band so even a matching Board checkpoint
+                # must recheck the grant rather than rely on append admission.
+                with sqlite3.connect(tmp_path / "library.sqlite") as connection:
+                    connection.execute(
+                        "DELETE FROM media_grants WHERE scope = ? AND digest = ?",
+                        ("b", digest_bytes(payload)),
+                    )
+                checkpoint = await client.put(
+                    path + "/snapshot",
+                    json={"revision": 2, "document": document},
+                    headers=headers("b"),
+                )
+                assert checkpoint.status == 404, await checkpoint.text()
+                assert await checkpoint.json() == {"error": "asset not held here"}
+                snapshot = await client.get(path + "/snapshot", headers=headers("b"))
+                assert await snapshot.json() == {"revision": 0, "document": empty}
+                operations = await client.get(path + "/ops?after=0", headers=headers("b"))
+                assert [item["revision"] for item in (await operations.json())["ops"]] == [1, 2]
+                upload = await client.post(
+                    "/api/assets?scope=b", data=payload, headers=headers("b")
+                )
+                assert upload.status == 201
+                checkpoint = await client.put(
+                    path + "/snapshot",
+                    json={"revision": 2, "document": document},
+                    headers=headers("b"),
+                )
+                assert checkpoint.status == 200, await checkpoint.text()
+                snapshot = await client.get(path + "/snapshot", headers=headers("b"))
+                assert await snapshot.json() == {"revision": 2, "document": document}
         finally:
             await client.close()
 
@@ -1306,27 +2211,30 @@ def test_latent_grant_failure_rolls_back_new_bytes_and_admission(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async def scenario() -> None:
-        library = ServerLibrary(
-            vault=AssetVault(tmp_path / "vault"),
-            store=LibraryStore(tmp_path / "library.sqlite"),
-        )
+        client, library = await _media_client(tmp_path)
 
         def fail(_grant: MediaGrant) -> tuple[MediaGrant, bool]:
             raise sqlite3.OperationalError("injected grant failure")
 
         monkeypatch.setattr(library.store, "grant_latent_result", fail)
-        response = await handle_latent_upload(cast(web.Request, _LatentRequest(library)))
-        assert response.status == 503
-        digest = digest_bytes(_latent())
-        assert library.vault.resolve(digest) is None
-        assert library.store.media_grant("local", digest, "data/latent") is None
-        assert library.latent_reserved_bytes == [0]
-        assert list(library.vault.root.glob(".latent-upload-*")) == []
-        await asyncio.wait_for(library.latent_ingest_slots.acquire(), timeout=1)
-        await asyncio.wait_for(library.latent_ingest_slots.acquire(), timeout=1)
-        library.latent_ingest_slots.release()
-        library.latent_ingest_slots.release()
-        library.store.close()
+        try:
+            response = await client.post(
+                "/api/assets/latent?scope=local&name=sample.latent",
+                data=_latent(),
+                headers={"Content-Type": "application/x-comfy-latent"},
+            )
+            assert response.status == 503
+            digest = digest_bytes(_latent())
+            assert library.vault.resolve(digest) is None
+            assert library.store.media_grant("local", digest, "data/latent") is None
+            assert library.latent_reserved_bytes == [0]
+            assert list(library.vault.root.glob(".latent-upload-*")) == []
+            await asyncio.wait_for(library.latent_ingest_slots.acquire(), timeout=1)
+            await asyncio.wait_for(library.latent_ingest_slots.acquire(), timeout=1)
+            library.latent_ingest_slots.release()
+            library.latent_ingest_slots.release()
+        finally:
+            await client.close()
 
     run_scenario(scenario())
 
@@ -1683,8 +2591,10 @@ def test_media_ingest_interruption_and_store_failure_are_atomic(tmp_path: Path) 
             assert library.vault.resolve(digest) is not None
             assert library.store.media_grant("local", digest, "media/image") is None
             generic = await client.post("/api/assets", data=_png())
-            assert generic.status == 200
+            assert generic.status == 201
             assert await generic.json() == {"digest": digest}
+            assert library.store.media_grant("local", digest, "asset/file") is not None
+            assert library.store.media_grant("local", digest, "media/image") is None
         finally:
             library.store.grant_media_result = original  # type: ignore[method-assign]
             await client.close()

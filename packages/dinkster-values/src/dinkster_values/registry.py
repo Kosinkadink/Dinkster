@@ -44,6 +44,7 @@ from .model import (
     stable_hash,
 )
 from .names import canonical_name, claim_covers, claims_conflict
+from .records import RecordPayload
 from .streams import MediaStream, make_stream_value, parse_stream_type_id
 from .tuples import make_tuple_value, parse_tuple_type_id
 
@@ -1052,6 +1053,8 @@ class TypeRegistry:
         Policy (DESIGN 3.5): only types with a declared inline fn, never
         lists (children inline individually through descriptor recursion),
         only JSON-native scalars out, strings capped at INLINE_STRING_CAP.
+        Integers outside JavaScript's safe range use exact decimal strings
+        without the text cap, so JSON clients never round recorded values.
         None always means "not inline" - absence has its own channel, and
         core types never produce None."""
         spec = self._types.get(value.type_id)
@@ -1064,6 +1067,8 @@ class TypeRegistry:
             # serialization paths; a buggy pack inline fn must degrade to
             # "not inline", never fail the run or the wire encoding.
             return None
+        if type(scalar) is int and not -(2**53 - 1) <= scalar <= 2**53 - 1:
+            return str(scalar)
         if isinstance(scalar, bool | int | float):
             return scalar
         if isinstance(scalar, str) and len(scalar) <= INLINE_STRING_CAP:
@@ -1137,6 +1142,11 @@ class TypeRegistry:
                 converted = [
                     self.input_object(child.type_id, child, producer=producer) for child in children
                 ]
+                if isinstance(obj.payload, RecordPayload):
+                    return {
+                        name: item
+                        for (_, name), item in zip(obj.payload.fields, converted, strict=True)
+                    }
                 return tuple(converted) if parse_tuple_type_id(type_id) is not None else converted
             try:
                 obj = obj.resolve()

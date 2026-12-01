@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import Any, Protocol, cast
 
 from dinkster_assets import AssetError, digest_bytes
+from dinkster_assets.privacy import check_secret_data, secret_output_protection_active
 from dinkster_protocol import (
     AssetFolderContext,
     ErrorHint,
@@ -57,7 +58,12 @@ from dinkster_protocol import (
     validate_preview_animation,
     validate_preview_mode,
 )
-from dinkster_schema import schema_from_wire, schema_to_wire
+from dinkster_schema import (
+    schema_from_wire,
+    schema_to_wire,
+    type_expr_from_wire,
+    type_expr_to_wire,
+)
 from dinkster_schema.reporting import EncodedPreviewArtifact, ImageDocumentArtifact
 from dinkster_values import (
     CONVERSATION_CAS_BUDGET_BYTES,
@@ -65,6 +71,7 @@ from dinkster_values import (
     BufferEncoding,
     EncodedPayload,
     ListPayload,
+    RecordPayload,
     TuplePayload,
     TypeRegistry,
     Value,
@@ -76,6 +83,7 @@ from dinkster_values import (
     stable_hash,
     value_children,
 )
+from dinkster_values.records import record_fields
 from dinkster_values.storage import encoded_storage_meta
 
 #: Windows and macOS report shared-memory mappings rounded up to a page
@@ -98,12 +106,14 @@ Once a codec's retained bytes reach this budget, further first-crossings
 still work - they just carry their bytes every time instead of becoming
 digest-only. Bounds the RAM a long-lived connection can pin."""
 
-PROTOCOL_VERSION = 14
+PROTOCOL_VERSION = 15
 """The boundary protocol version. Carried in the remote hello exchange
 (clientHello/hello) so peers built against different wire contracts refuse
 each other explicitly instead of corrupting frames. Local parent/child pairs
 ship together and do not negotiate.
 
+v15: linked record declarations accompany generic input envelopes, and
+invocation-bound credential requests use a non-retained secret channel;
 v14: device unloading uses the gated release protocol instead of memoryShed;
 v13: original image document attachments and source closure in successful results;
 v12: explicit mounted saved-file attachments in successful invocation results;
@@ -242,6 +252,7 @@ def _create_empty_segment(size: int) -> SharedMemory:
 
 
 def _create_segment(data: bytes | memoryview) -> SharedMemory:
+    check_secret_data(data)
     segment = _create_empty_segment(len(data))
     buffer = segment.buf
     assert buffer is not None  # always set on a live segment
@@ -255,6 +266,14 @@ def _create_segment(data: bytes | memoryview) -> SharedMemory:
 
 
 def _create_segment_from_encoding(encoding: BufferEncoding) -> SharedMemory:
+    if secret_output_protection_active():
+        # Private encoders must finish inspection before allocating shared storage.
+        data = bytearray(encoding.size)
+        with memoryview(data) as target:
+            written = encoding.write(target)
+            if written != encoding.size:
+                raise ValueError(f"buffer encoder wrote {written} bytes, expected {encoding.size}")
+            return _create_segment(target)
     segment = _create_empty_segment(encoding.size)
     buffer = segment.buf
     assert buffer is not None  # always set on a live segment
@@ -450,6 +469,9 @@ class ValueCodec:
     def encode(
         self, value: Value, blobs: list[bytes], segments: list[SharedMemory]
     ) -> tuple[dict[str, object], TransferStat]:
+        check_secret_data((value.type_id, value.fingerprint, value.meta.entries))
+        meta_data = default_encode(dict(value.meta.entries))
+        check_secret_data(meta_data)
         children = value_children(value)
         if children is not None:
             # Containers cross as recursive descriptors: each child is a full
@@ -480,7 +502,9 @@ class ValueCodec:
                 "metaBlob": len(blobs),
                 "elements": element_wires,
             }
-            blobs.append(default_encode(dict(value.meta.entries)))
+            if isinstance(value.payload, RecordPayload):
+                wire["recordFields"] = [list(field) for field in value.payload.fields]
+            blobs.append(meta_data)
             return wire, TransferStat(
                 value.payload.transport, total_size, total_ms, all_declared, all_reused
             )
@@ -489,9 +513,11 @@ class ValueCodec:
         reused = isinstance(payload, EncodedPayload) and payload.type_id == value.type_id
         if reused:
             encoded = cast(EncodedPayload, payload)
+            check_secret_data(encoded.storing)
+            if secret_output_protection_active() and encoded.decoder is not None:
+                check_secret_data(encoded.load())
             if self._use_shm and self._shm_threshold <= encoded.size:
                 codec_ms = (time.perf_counter() - started) * 1000.0
-                meta_data = default_encode(dict(value.meta.entries))
                 with encoded.borrow_data() as data:
                     segment = _create_segment(data)
                 segments.append(segment)
@@ -524,10 +550,10 @@ class ValueCodec:
                     "registered in this process and the payload is not already encoded"
                 ) from exc
             obj = payload.load()
+            check_secret_data(obj)
             if self._use_shm and spec.prepare_buffer_encoding is not None:
                 encoding = spec.prepare_buffer_encoding(obj)
                 if self._shm_threshold <= encoding.size:
-                    meta_data = default_encode(dict(value.meta.entries))
                     segment = _create_segment_from_encoding(encoding)
                     segments.append(segment)
                     codec_ms = (time.perf_counter() - started) * 1000.0
@@ -548,6 +574,7 @@ class ValueCodec:
                         "shm", encoding.size, codec_ms, spec.declared_codec, False
                     )
             data = spec.encode(obj)
+        check_secret_data(data)
         codec_ms = (time.perf_counter() - started) * 1000.0
         declared = (
             self._registry.spec(value.type_id).declared_codec
@@ -564,7 +591,7 @@ class ValueCodec:
         )
         if stored_by is not None:
             wire["storing"] = stored_by
-        blobs.append(default_encode(dict(value.meta.entries)))
+        blobs.append(meta_data)
         if self._use_shm and 0 < self._shm_threshold <= len(data):
             segment = _create_segment(data)
             segments.append(segment)
@@ -631,7 +658,12 @@ class ValueCodec:
             # and their positional or homogeneous parent. Identity crosses
             # verbatim like every fingerprint does (hazard H4).
             positions = parse_tuple_type_id(type_id)
-            if parse_list_type_id(type_id) is None and positions is None:
+            fields = record_fields(wire["recordFields"]) if "recordFields" in wire else None
+            if fields is not None and (
+                parse_list_type_id(type_id) is not None or positions is not None
+            ):
+                raise BoundaryError("record fields on a list or tuple envelope")
+            if parse_list_type_id(type_id) is None and positions is None and fields is None:
                 raise BoundaryError(f"elements on a non-container type id: {type_id!r}")
             child_values: list[Value] = []
             total_size = 0
@@ -649,7 +681,9 @@ class ValueCodec:
             ):
                 raise BoundaryError("tuple child types do not match their envelope positions")
             payload = (
-                ListPayload(tuple(child_values))
+                RecordPayload(fields, tuple(child_values))
+                if fields is not None
+                else ListPayload(tuple(child_values))
                 if positions is None
                 else TuplePayload(tuple(child_values))
             )
@@ -869,6 +903,11 @@ def encode_invocation(
         ],
         "inputs": inputs_wire,
     }
+    if invocation.input_types:
+        header["inputTypes"] = {
+            name: type_expr_to_wire(declaration)
+            for name, declaration in invocation.input_types.items()
+        }
     if invocation.arm is not None:
         header["arm"] = invocation.arm
     if invocation.expected_execution_identity is not None:
@@ -1110,6 +1149,14 @@ def decode_invocation(
         except (TypeError, ValueError) as exc:
             raise BoundaryError(f"invalid invocation mediaSources entry: {exc}") from exc
     try:
+        input_types_raw = header.get("inputTypes", {})
+        if not isinstance(input_types_raw, Mapping):
+            raise ValueError("inputTypes must be an object")
+        input_types = {}
+        for name, raw in input_types_raw.items():
+            if not isinstance(name, str) or not isinstance(raw, Mapping):
+                raise ValueError("inputTypes must map input names to type declarations")
+            input_types[name] = type_expr_from_wire(dict(raw))
         return Invocation(
             invocation_id=str(header["invocationId"]),
             node_id=str(header["nodeId"]),
@@ -1118,6 +1165,7 @@ def decode_invocation(
             effective_schema=schema_from_wire(
                 dict(cast("Mapping[str, Any]", header["effectiveSchema"]))
             ),
+            input_types=input_types,
             job_ref=job_ref_raw,
             attempt_id=attempt_id_raw,
             output_members=output_members,
@@ -1153,6 +1201,7 @@ def encode_result(
 ) -> tuple[dict[str, object], list[bytes], list[SharedMemory]]:
     from .saved_artifacts import MAX_SAVED_ARTIFACTS, validate_candidate
 
+    check_secret_data(result)
     if len(result.artifact_candidates) > MAX_SAVED_ARTIFACTS:
         raise BoundaryError(f"result artifactCandidates exceeds {MAX_SAVED_ARTIFACTS} entries")
     try:
@@ -1221,6 +1270,7 @@ def encode_result(
                     "code": hint.code,
                     "message": hint.message,
                     **({"suggestion": hint.suggestion} if hint.suggestion is not None else {}),
+                    **({"inputId": hint.input_id} if hint.input_id is not None else {}),
                 }
                 for hint in result.error.hints
             ],
@@ -1429,6 +1479,7 @@ def encode_invocation_outcome(
         RESULT_ALGEBRA_MAX_DOCUMENT_BYTES,
     )
 
+    check_secret_data(outcome)
     if type(invocation_id) is not str:
         raise BoundaryError("typed result invocation id must be a string")
     _finite_number(execute_ms, "typed result executeMs")
@@ -1493,7 +1544,12 @@ def _outcome_to_document(
             "kind": "error",
             "error": {
                 "hints": [
-                    {"code": h.code, "message": h.message, "suggestion": h.suggestion}
+                    {
+                        "code": h.code,
+                        "message": h.message,
+                        "suggestion": h.suggestion,
+                        **({"input_id": h.input_id} if h.input_id is not None else {}),
+                    }
                     for h in error.hints
                 ],
                 "message": error.message,
@@ -1530,7 +1586,10 @@ def _preflight_value_tree(root: Value, budget: list[int]) -> None:
         children = value_children(value)
         element_type = parse_list_type_id(value.type_id)
         positions = parse_tuple_type_id(value.type_id)
-        if (children is None) != (element_type is None and positions is None):
+        record = isinstance(value.payload, RecordPayload)
+        if record and (element_type is not None or positions is not None):
+            raise BoundaryError("result algebra record has a list or tuple type")
+        if (children is None) != (element_type is None and positions is None and not record):
             raise BoundaryError("result algebra value has a noncanonical container envelope")
         if children is not None:
             if positions is not None:
@@ -1538,8 +1597,9 @@ def _preflight_value_tree(root: Value, budget: list[int]) -> None:
                     child.type_id for child in children
                 ):
                     raise BoundaryError("result algebra tuple child types do not match positions")
-            elif not isinstance(value.payload, ListPayload) or any(
-                element_type != "*" and child.type_id != element_type for child in children
+            elif not record and (
+                not isinstance(value.payload, ListPayload)
+                or any(element_type != "*" and child.type_id != element_type for child in children)
             ):
                 raise BoundaryError("result algebra list child type does not match its envelope")
             pending.extend((child, depth + 1) for child in children)
@@ -1748,16 +1808,31 @@ def _validate_value_descriptor(
     element_type = parse_list_type_id(wire["typeId"])
     positions = parse_tuple_type_id(wire["typeId"])
     if "elements" in wire:
-        if (element_type is None and positions is None) or set(wire) != {
+        fields = None
+        if "recordFields" in wire:
+            try:
+                fields = record_fields(wire["recordFields"])
+            except ValueError as exc:
+                raise BoundaryError(str(exc)) from exc
+            if element_type is not None or positions is not None:
+                raise BoundaryError("record fields on a list or tuple envelope")
+        expected_keys = {
             "typeId",
             "fingerprint",
             "metaBlob",
             "elements",
-        }:
+        }
+        if fields is not None:
+            expected_keys.add("recordFields")
+        if (element_type is None and positions is None and fields is None) or set(
+            wire
+        ) != expected_keys:
             raise BoundaryError("invalid list value descriptor fields")
         elements = wire["elements"]
         if type(elements) is not list or len(elements) > RESULT_ALGEBRA_MAX_COUNT:
             raise BoundaryError("invalid list value descriptor elements")
+        if fields is not None and len(fields) != len(elements):
+            raise BoundaryError("record fields and children must have equal lengths")
         if positions is not None and len(elements) != len(positions):
             raise BoundaryError("tuple value descriptor arity does not match its envelope")
         for index, child in enumerate(elements):
@@ -1875,12 +1950,20 @@ def _document_to_outcome(
         ):
             raise ValueError("invalid error primitives")
         hints = tuple(
-            ErrorHint(**_exact(item, {"code", "message", "suggestion"})) for item in error["hints"]
+            ErrorHint(
+                **_exact(
+                    item,
+                    {"code", "message", "suggestion"}
+                    | ({"input_id"} if isinstance(item, dict) and "input_id" in item else set()),
+                )
+            )
+            for item in error["hints"]
         )
         if not all(
             type(h.code) is str
             and type(h.message) is str
             and (h.suggestion is None or type(h.suggestion) is str)
+            and (h.input_id is None or type(h.input_id) is str)
             for h in hints
         ):
             raise ValueError("invalid hints")
@@ -2016,6 +2099,7 @@ def error_from_wire(wire: Mapping[str, Any]) -> NodeError:
             code=str(hint.get("code", "")),
             message=str(hint.get("message", "")),
             suggestion=(str(hint["suggestion"]) if hint.get("suggestion") is not None else None),
+            input_id=(str(hint["inputId"]) if hint.get("inputId") is not None else None),
         )
         for hint in cast("Sequence[Mapping[str, Any]]", wire.get("hints", ()))
     )

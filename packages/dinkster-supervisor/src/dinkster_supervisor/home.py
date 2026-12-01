@@ -30,8 +30,8 @@ Routing, in order:
   packs (``/needs``) and recording an opening (``POST /opened``) answer here
   through the library helper on the shared library, in the engine's shapes,
   and so do the bytes of a listed project's saved workflow
-  (``GET /api/assets/{digest}``) and the preview of its output
-  (``GET /api/assets/{digest}/preview``);
+  (``GET /api/assets/{digest}``) and the shared thumbnail of its output
+  (``GET /api/assets/{digest}/thumbnail``, or its fixed-size ``/preview`` image);
 - everything else passes to the open engine when it is ready, else 503
   ``engine-not-ready``. The events socket is refused the same way, and every
   proxied socket closes with 1012 when the open engine changes or stops, so
@@ -46,7 +46,9 @@ so a client can tell whether it is the one it would have served),
 ``"installationFrontend"`` (the installation frontend address, while it
 listens), ``"installationFrontendWarning"`` (why that address is not one below
 the process's own port, or why there is none) and ``"open": {"root",
-"engine"}`` while an installation is open. Top-level ``state`` is the open
+"engine", "installationId"?, "name"?}`` while an installation is open.
+Optional ``installationId`` identifies a registered installation across retained release roots;
+``root`` remains the actual engine root. Top-level ``state`` is the open
 engine's, ``stopped`` when none is open or the open engine was stopped on
 purpose. Restart with nothing open opens the default installation, or refuses
 with a ``message`` saying why.
@@ -66,7 +68,9 @@ revalidates it before forwarding any path bytes; missing/invalid snapshots
 return 400 and changed/unverified bindings return 409
 ``execution-binding-mismatch``. This check does not grant file access.
 
-``GET /supervisor/installations`` lists each installation's root with its
+``PUT /supervisor/installations/name`` sets a registered root's nonempty name.
+``GET /supervisor/installations`` lists each installation's current root,
+optional stable ``installationId`` and name with its
 frontend facts (``home_frontend.InstallationFrontend``): ``wire``,
 ``selected`` and ``available``. ``GET /supervisor/installations/packs`` takes
 an absolute registered ``root`` and optional ``engine`` (default ``main``).
@@ -76,6 +80,62 @@ current snapshot without starting an engine. ``available: false`` with
 list, an unreadable manifest retains its locked identity with
 ``networkOrigins: null``; an empty list means known empty requests, not
 unknown requests. Origins include execution parts, not operator grants.
+``GET /supervisor/installations/history`` takes an absolute registered ``root``
+and returns ``root``, ``current`` and the recorded ``history``, including entries
+whose build trees were collected. Unreadable history answers 503, not an empty list.
+History entries with ``buildKind: development`` identify builds from selected sources.
+``GET /supervisor/installations/facts`` returns the registered root's selected
+``current`` generation, recorded ``build`` identity with its friendly ``label``,
+observed ``engines`` and ``host`` (``kind: local`` or configured ``kind: wsl``
+with ``distribution``). Guest facts are read inside the configured host.
+No selected generation means ``build: null``. Unreadable or changing selected
+metadata answers 503; this read never migrates or starts the installation.
+``GET /supervisor/installations/space`` separately returns ``{root, space}``
+with the existing read-only managed-software physical allocation report.
+Its scope includes shared stores, excludes user data and preserves unknown
+allocation as null; a report that cannot be read answers 503.
+``GET /supervisor/installations/usage`` returns ``{root, projects}`` for the
+installation's effective project bindings in its library, excluding deleted projects.
+No recorded identity means ``projects: null``; unreadable usage answers 503.
+``GET /supervisor/projects/{id}/installation`` returns ``{root, project}`` using
+the saved environment, or the open/first installation in that library when unbound.
+``PUT`` accepts ``{root, revision}`` and saves the project's environment selection.
+``internetAddresses`` lists effective exact HTTPS origins with ``source`` of
+``pack`` or ``user``; ``graphicsCard`` reports nullable ``requested`` and
+``granted`` booleans. These describe next-start sandbox policy, not live devices.
+``GET/PUT /supervisor/installations/sandbox`` reads/sets ``{root, sandboxPacks}``;
+new installations default off. ``GET`` on its ``/readiness`` subpath reports
+the selected engine's sandbox prerequisites as ``format``, ``available`` and
+``detail``, plus ``platform`` (``windows``, ``linux``, ``macos``, ``linux-wsl``
+or ``unknown``), ``mechanism`` (``windows-process-container``, ``bubblewrap``,
+``seatbelt`` or ``unknown``) and ``status`` (``ok``, ``unknown`` or ``failed``).
+``ok`` means the check completed, not that the sandbox is available or enabled.
+The worker interpreter supplies the platform, including the Linux guest in WSL;
+neither the browser nor the Home host determines it. An older engine without
+these fields or no installed engine reports unknown; an unreadable, malformed
+or failed check reports failed with unknown platform/mechanism and unavailable.
+Existing availability/detail fields retain their meaning on older engines.
+``GET/POST/DELETE`` on
+``/supervisor/installations/packs/internet`` reads/adds/removes a pack's
+effective addresses, including manifest requests. Reads take registered ``root``,
+``pack`` and optional ``engine``; writes take those fields plus ``address``.
+Mutations persist without restarting; Home restart rebuilds engine authority.
+
+``GET /supervisor/installations/update`` reviews a registered root's channel
+update without changing the installation. ``POST`` accepts only its retained
+``planId`` and refuses a changed selection or target. ``GET`` on
+``/supervisor/installations/check`` retains a registered target; its ``POST``
+accepts only that ``planId`` and checks the current selection without opening
+or restarting its engine. Clean and drift reports are completed job ``result``
+values; diagnostic drift is not a failed job. ``GET/POST`` on
+``/supervisor/installations/cleanup`` reviews/runs narrow old-version cleanup by
+the same retained-target contract. Completed ``result`` preserves complete,
+deferred and disabled outcomes. Cancellation rolls back quarantine before commit;
+after commit it finishes deletion rather than claiming rollback. It does not edit
+retention policy, collect shared caches or stop engines. These operations share
+one process-owned job slot. ``GET/DELETE /supervisor/installations/jobs/{id}``
+observes or cooperatively cancels that job, including its cleanup. Update
+preserves engine assignments and never opens a stopped installation.
 
 ``POST /supervisor/engine/stop`` stops the open engine and keeps its
 installation open. ``GET /supervisor/engine/log`` reads the last 64 KiB of
@@ -121,10 +181,21 @@ from dinkster_library.http_routes import (
     project_call,
     restore_call,
 )
-from dinkster_library.previews import PREVIEW_MEDIA_TYPE, ContentMismatch, file_preview
+from dinkster_library.previews import (
+    PREVIEW_EDGE,
+    PREVIEW_MEDIA_TYPE,
+    THUMBNAIL_SIZES,
+    ContentMismatch,
+    ThumbnailUnavailable,
+    file_thumbnail,
+    thumbnail_etag,
+)
+from filelock import FileLock
 from yarl import URL
 
-from .environment_state import dinkster_home, shared_library
+from .environment_state import dinkster_home, shared_library, write_document
+from .home_context import configured_wsl, installation_context, resolve_installation_root
+from .home_folders import handle_create_folder, handle_folders, handle_places
 from .home_frontend import (
     FrontendSource,
     dev_session,
@@ -136,11 +207,15 @@ from .home_frontend import (
 from .home_setup import (
     SETUP_KEY,
     SetupJobs,
-    handle_active_job,
+    SetupRefused,
+    handle_active,
     handle_job,
     handle_plan,
+    handle_sources_plan,
     handle_start,
 )
+from .home_sources import destination_space, handle_git_refs
+from .security.origins import listener_origins
 from .supervisor import (
     CORS_KEY,
     HTTP_TASKS_KEY,
@@ -194,13 +269,20 @@ def discover_frontend() -> Path | None:
 
 def known_installations() -> frozenset[Path]:
     """Every managed installation Dinkster's store registry lists."""
-    from .environment_stores import registered_stores, store_projects
+    from .environment_stores import installation_roots, registered_stores
 
     roots: set[Path] = set()
     for store in registered_stores().values():
         if Path(store).is_dir():
-            roots.update(Path(project).resolve() for project in store_projects(Path(store)))
-    return frozenset(root for root in roots if (root / "environment.json").is_file())
+            roots.update(installation_roots(Path(store)))
+    roots = {root for root in roots if (root / "environment.json").is_file()}
+    if (context := configured_wsl()) is not None:
+        anchor = context.windows_path("/")
+        roots.update(
+            context.windows_path(path)
+            for path in cast("list[str]", context.call(anchor, "installations"))
+        )
+    return frozenset(roots)
 
 
 def engine_ports() -> dict[int, Path]:
@@ -209,6 +291,12 @@ def engine_ports() -> dict[int, Path]:
 
     ports: dict[int, Path] = {}
     for root in sorted(known_installations()):
+        if (context := installation_context(root)) is not None:
+            for row in cast("list[dict[str, object]]", context.call(root, "status")):
+                url = row.get("url")
+                if isinstance(url, str) and URL(url).port is not None:
+                    ports.setdefault(cast("int", URL(url).port), root)
+            continue
         records = [root / "environment.json"]
         with contextlib.suppress(OSError, ValueError):
             current = read_current(root)
@@ -248,6 +336,10 @@ def recorded_node_table(target: OpenTarget) -> dict[str, object] | None:
     from .environment_runtime import node_table_record
     from .environment_state import EnvironmentError, read_current
 
+    if (context := installation_context(target.root)) is not None:
+        return cast(
+            "dict[str, object] | None", context.call(target.root, "node-table", target.engine)
+        )
     try:
         record: object = json.loads(
             node_table_record(target.root, target.engine).read_text(encoding="utf-8")
@@ -351,7 +443,21 @@ def project_installation(project: str, known: frozenset[Path]) -> Path | None:
 
     by_identity: dict[str, Path] = {}
     libraries: set[str] = set()
+    guest_roots = [root for root in known if installation_context(root) is not None]
+    if guest_roots:
+        context = installation_context(guest_roots[0])
+        assert context is not None
+        found = context.call(
+            guest_roots[0],
+            "project-installation",
+            project,
+            [context.guest_path(str(root)) for root in guest_roots],
+        )
+        if isinstance(found, str):
+            return context.windows_path(found)
     for root in sorted(known):
+        if installation_context(root) is not None:
+            continue
         with contextlib.suppress(OSError, EnvironmentError):
             if (identity := read_environment_identity(root)) is not None:
                 by_identity[identity] = root
@@ -394,6 +500,7 @@ async def start_managed_engine(target: OpenTarget, found: Callable[[str], None])
     names it, so startup progress can be read while the start is running.
     """
     from .environment_runtime import engine_status
+    from .environment_state import SandboxUnavailable
 
     def address() -> str | None:
         for row in engine_status(target.root):
@@ -418,20 +525,25 @@ async def start_managed_engine(target: OpenTarget, found: Callable[[str], None])
         ),
         (),
     )
+    arguments = [
+        "--root",
+        str(target.root),
+        "start",
+        "--engine",
+        target.engine,
+        *(argument for gpu in gpus for argument in ("--gpu", gpu)),
+        "--yes",
+        "--json",
+    ]
+    context = installation_context(target.root)
+    command = (
+        [sys.executable, "-I", "-m", "dinkster_supervisor.environment", *arguments]
+        if context is None
+        else context.environment_command(*arguments)
+    )
     launching = asyncio.create_task(
         asyncio.create_subprocess_exec(
-            sys.executable,
-            "-I",
-            "-m",
-            "dinkster_supervisor.environment",
-            "--root",
-            str(target.root),
-            "start",
-            "--engine",
-            target.engine,
-            *(argument for gpu in gpus for argument in ("--gpu", gpu)),
-            "--yes",
-            "--json",
+            *command,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
         )
@@ -450,7 +562,7 @@ async def start_managed_engine(target: OpenTarget, found: Callable[[str], None])
         stdout, _ = output.result()
     except asyncio.CancelledError:
         process = await launching
-        if process.returncode is None:
+        if process.returncode is None and context is None:
             with contextlib.suppress(ProcessLookupError):
                 process.terminate()
         # Reap the writer before stop can trust an absent or previous runtime record.
@@ -458,12 +570,20 @@ async def start_managed_engine(target: OpenTarget, found: Callable[[str], None])
             await process.communicate()
         else:
             await output
+        if context is not None:
+            await asyncio.to_thread(stop_managed_engine, target)
         raise
     try:
         result = cast("dict[str, object]", json.loads(stdout))
     except ValueError:
         result = {}
     if process.returncode != 0 or not isinstance(result.get("url"), str):
+        reason = result.get("reason")
+        if isinstance(reason, dict):
+            failure = cast("dict[str, object]", reason)
+            detail = failure.get("detail")
+            if failure.get("code") == "sandbox-unavailable" and isinstance(detail, str):
+                raise SandboxUnavailable(detail)
         raise RuntimeError(str(result.get("error") or f"engine start exited {process.returncode}"))
     return cast(str, result["url"])
 
@@ -488,7 +608,7 @@ class Home:
         self.opened: list[OpenTarget] = []
         """Every engine this process opened, in order; shutdown stops them all."""
         self._installations = installations
-        self._default_root = (default_root or dinkster_home() / "project").resolve()
+        self.default_root = (default_root or dinkster_home() / "project").resolve()
         self._start = start
         self._stop = stop
         self._stopped = stopped
@@ -496,7 +616,65 @@ class Home:
         self._task: asyncio.Task[None] | None = None
         self._on_change: list[Callable[[], Awaitable[None]]] = []
         self._changing = asyncio.Lock()
-        self.setup = SetupJobs(lambda root: self.open(root, "main"), prepare=self._prepare_setup)
+        self.setup = SetupJobs(
+            lambda root: self.open(root, "main"),
+            prepare=self._prepare_setup,
+            installations=self._installations,
+            updated=self._updated,
+            moving=self._moving,
+            moved=self._moved,
+            removed=self._removed,
+        )
+
+    async def _removed(self, root: Path) -> None:
+        async with self._changing:
+            self.opened = [target for target in self.opened if target.root != root]
+            if self.target is not None and self.target.root == root:
+                await self._cancel()
+                self.target = None
+                self._set(state="stopped", base_url="")
+
+    async def _moving(self, root: Path) -> None:
+        async with self._changing:
+            if self.target is not None and self.target.root == root:
+                await self._cancel()
+                self._set(state="stopped", base_url="")
+
+    async def _moved(self, source: Path, destination: Path) -> None:
+        from .environment_runtime import engine_status
+
+        async with self._changing:
+            if self.default_root == source:
+                self.default_root = destination
+            self.opened = [
+                OpenTarget(destination, target.engine) if target.root == source else target
+                for target in self.opened
+            ]
+            if self.target is not None and self.target.root == source:
+                self.target = OpenTarget(destination, self.target.engine)
+                engines = await asyncio.to_thread(engine_status, destination)
+                if any(
+                    row["name"] == self.target.engine and row["state"] == "ready" for row in engines
+                ):
+                    await self._replace_locked(self.target)
+                else:
+                    await self._cancel()
+                    self._set(state="stopped", base_url="")
+
+    async def _updated(self, root: Path) -> None:
+        from .environment_runtime import engine_status
+
+        async with self._changing:
+            if self.target is None or self.target.root != root:
+                return
+            engines = await asyncio.to_thread(engine_status, root)
+            if any(
+                row["name"] == self.target.engine and row["state"] == "ready" for row in engines
+            ):
+                await self._replace_locked(self.target)
+            else:
+                await self._cancel()
+                self._set(state="stopped", base_url="")
 
     def on_change(self, callback: Callable[[], Awaitable[None]]) -> None:
         self._on_change.append(callback)
@@ -512,7 +690,7 @@ class Home:
         return self.link.state != "starting" and (self._task is None or self._task.done())
 
     async def open(self, root: Path, engine: str) -> None:
-        resolved = root.resolve()
+        resolved = await asyncio.to_thread(resolve_installation_root, root)
         if not root.is_absolute() or resolved not in await asyncio.to_thread(self._installations):
             raise LookupError("not an installation Dinkster knows")
         await self._replace(OpenTarget(resolved, engine))
@@ -537,6 +715,13 @@ class Home:
             known = await asyncio.to_thread(self._installations)
             await self._replace(OpenTarget(self._default_installation(known), "main"))
             return
+        if installation_context(self.target.root) is not None or await asyncio.to_thread(
+            (self.target.root / "pack-sandbox.json").exists
+        ):
+            target = self.target
+            await self.stop_open()
+            await self._replace(target)
+            return
         if self._task is not None and not self._task.done() and self.link.state != "starting":
             timeout = aiohttp.ClientTimeout(total=10)
             with contextlib.suppress(aiohttp.ClientError, TimeoutError):
@@ -550,8 +735,8 @@ class Home:
         await self._replace(self.target)
 
     def _default_installation(self, known: frozenset[Path]) -> Path:
-        if self._default_root in known:
-            return self._default_root
+        if self.default_root in known:
+            return self.default_root
         if len(known) == 1:
             (root,) = known
             return root
@@ -628,19 +813,38 @@ class Home:
 
     async def _replace(self, target: OpenTarget) -> None:
         async with self._changing:
-            self.selection_epoch += 1
-            await self._cancel()
-            self.target = target
-            if target not in self.opened:
-                self.opened.append(target)
-            self._set(state="starting", base_url="")
-            for callback in self._on_change:
-                await callback()
-            self._task = asyncio.create_task(self._run(target))
+            await self._replace_locked(target)
 
-    def _set(self, *, state: str, base_url: str | None = None, detail: str = "") -> None:
+    async def _replace_locked(self, target: OpenTarget) -> None:
+        job = self.setup.active_job
+        if (
+            job is not None
+            and job.get("operation") == "remove"
+            and job.get("root") == str(target.root)
+            and (self.setup.busy or job.get("state") == "completed")
+        ):
+            raise ValueError("The installation is being removed.")
+        self.selection_epoch += 1
+        await self._cancel()
+        self.target = target
+        if target not in self.opened:
+            self.opened.append(target)
+        self._set(state="starting", base_url="")
+        for callback in self._on_change:
+            await callback()
+        self._task = asyncio.create_task(self._run(target))
+
+    def _set(
+        self,
+        *,
+        state: str,
+        base_url: str | None = None,
+        detail: str = "",
+        reason: dict[str, str] | None = None,
+    ) -> None:
         self.link.state = state
         self.link.detail = detail
+        self.link.reason = reason
         if base_url is not None:
             self.link.base_url = base_url
         if state != "ready":
@@ -648,6 +852,7 @@ class Home:
 
     async def _run(self, target: OpenTarget) -> None:
         timeout = aiohttp.ClientTimeout(total=5)
+        expected_instance: str | None = None
         async with aiohttp.ClientSession(timeout=timeout) as session:
 
             async def engine_status() -> dict[str, object] | None:
@@ -660,6 +865,8 @@ class Home:
                 if not isinstance(status, dict):
                     return None
                 body = cast("dict[str, object]", status)
+                if expected_instance is not None and body.get("instance") != expected_instance:
+                    return None
                 return body if body.get("state") in {"starting", "ready", "failed"} else None
 
             starting = asyncio.create_task(self._start(target, self._found))
@@ -672,9 +879,34 @@ class Home:
                         )
                     await asyncio.wait((starting,), timeout=self._watch_interval)
                 url = starting.result()
+                if (context := installation_context(target.root)) is not None:
+                    connection = cast(
+                        "dict[str, str]",
+                        await asyncio.to_thread(
+                            context.call, target.root, "connection", target.engine
+                        ),
+                    )
+                    expected_instance = connection["instance"]
+                    self.link.base_url = url.rstrip("/")
+                    if (
+                        connection["url"].rstrip("/") != self.link.base_url
+                        or await engine_status() is None
+                    ):
+                        raise RuntimeError(
+                            "The WSL engine is not reachable at its Windows address. "
+                            "Another Windows process may be using its port."
+                        )
             except Exception as error:  # noqa: BLE001 - every start failure is reported in status
+                from .environment_state import SandboxUnavailable
+
                 log.warning("opening %s failed: %s", target.root, error)
-                self._set(state="failed", detail=str(error))
+                self._set(
+                    state="failed",
+                    detail=str(error),
+                    reason={"code": "sandbox-unavailable", "detail": error.detail}
+                    if isinstance(error, SandboxUnavailable)
+                    else None,
+                )
                 return
             finally:
                 if not starting.done():
@@ -728,8 +960,15 @@ class HomeLibrary:
     starting either one.
     """
 
-    def __init__(self, root: Path, usable: Callable[[], bool]) -> None:
+    def __init__(
+        self,
+        root: Path,
+        usable: Callable[[], bool],
+        target: Callable[[], OpenTarget | None] = lambda: None,
+    ) -> None:
         self.root = root
+        self._native_root = root
+        self._target = target
         self._usable = usable
         self._client: AsyncLibraryClient | None = None
         self._lock = asyncio.Lock()
@@ -740,8 +979,23 @@ class HomeLibrary:
             if not self._usable():
                 raise _EngineOpening
             if self._client is None:
-                await asyncio.to_thread(self.root.mkdir, parents=True, exist_ok=True)
-                self._client = await AsyncLibraryClient.start(self.root)
+                target = self._target()
+                context = None if target is None else installation_context(target.root)
+                if context is not None and target is not None:
+                    guest = await asyncio.to_thread(context.call, target.root, "library-root")
+                    self.root = context.windows_path(cast("str", guest))
+                    self._client = await AsyncLibraryClient.start(
+                        self.root,
+                        command=context.command(
+                            "dinkster_supervisor.home_context",
+                            "--library-owner",
+                            context.distribution,
+                        ),
+                    )
+                else:
+                    self.root = self._native_root
+                    await asyncio.to_thread(self.root.mkdir, parents=True, exist_ok=True)
+                    self._client = await AsyncLibraryClient.start(self.root)
             return await self._client.call(operation, **arguments)
 
     async def close(self) -> None:
@@ -758,10 +1012,16 @@ async def _served_bytes(
     served = await library.call("assets.served", digest=digest)
     if served["role"] != role:
         raise LibraryError("missing", f"asset is not a listed project's {role}")
-    etag = f'"{digest}"' if role == "workflow" else f'"{digest}-preview"'
+    preview = request.path.endswith("/preview")
+    size = PREVIEW_EDGE
+    if role == "output":
+        if set(request.query) - {"size"} or len(request.query.getall("size", [])) > 1:
+            raise ValueError("thumbnail accepts only one optional size")
+        size = PREVIEW_EDGE if preview else int(request.query.get("size", "256"))
+        if size not in THUMBNAIL_SIZES:
+            raise ValueError("thumbnail size must be 128, 256 or 512")
+    etag = f'"{digest}"' if role == "workflow" else thumbnail_etag(digest, size, preview=preview)
     headers = {"ETag": etag, "Cache-Control": "private, max-age=31536000, immutable"}
-    if any(tag.value in (etag.strip('"'), "*") for tag in (request.if_none_match or ())):
-        return web.Response(status=304, headers=headers)
     held = library.root / "vault" / digest[7:9] / digest[7:]
     try:
         if role == "workflow":
@@ -770,10 +1030,13 @@ async def _served_bytes(
                 raise ContentMismatch(digest)
             media_type = cast(str, served["mediaType"])
         else:
-            preview = await asyncio.to_thread(file_preview, held, digest)
-            if preview is None:
-                raise LibraryError("missing", "this output has no preview")
-            data, media_type = preview, PREVIEW_MEDIA_TYPE
+            result = await asyncio.to_thread(file_thumbnail, held, digest, size)
+            data = result.image if preview else result.body
+            media_type = PREVIEW_MEDIA_TYPE if preview else result.media_type
+            if result.duration is not None:
+                headers["Duration"] = str(result.duration)
+    except ThumbnailUnavailable as error:
+        raise LibraryError("missing", str(error)) from None
     except OSError:
         raise LibraryError("missing", "asset not held here") from None
     except ContentMismatch:
@@ -782,6 +1045,8 @@ async def _served_bytes(
             status=409,
             headers={"Cache-Control": "no-store"},
         )
+    if any(tag.value in (etag.strip('"'), "*") for tag in (request.if_none_match or ())):
+        return web.Response(status=304, headers=headers)
     return web.Response(body=data, content_type=media_type, headers=headers)
 
 
@@ -799,7 +1064,11 @@ async def _answer_from_library(request: web.Request) -> web.Response | None:
     statuses = ERROR_STATUS
     try:
         if parts[1] == "assets":
-            if method != "GET" or len(parts) not in (3, 4) or parts[3:] not in ([], ["preview"]):
+            if (
+                method != "GET"
+                or len(parts) not in (3, 4)
+                or parts[3:] not in ([], ["preview"], ["thumbnail"])
+            ):
                 return None
             role = "output" if len(parts) == 4 else "workflow"
             return await _served_bytes(library, request, parts[2], role)
@@ -1061,6 +1330,8 @@ async def _check_execution_binding(request: web.Request) -> web.Response | None:
 
 
 async def _handle_status(request: web.Request) -> web.Response:
+    from .environment_stores import installation_id, installation_name
+
     home = request.app[HOME_KEY]
     count = await home.installation_count()
     execution = await _execution_status(request)
@@ -1070,7 +1341,14 @@ async def _handle_status(request: web.Request) -> web.Response:
     status["homeId"] = home.home_id
     status["execution"] = execution
     if home.target is not None:
-        status["open"] = home.target.wire()
+        opened = home.target.wire()
+        with contextlib.suppress(OSError, ValueError):
+            identity = await asyncio.to_thread(installation_id, home.target.root)
+            if identity != str(home.target.root):
+                opened["installationId"] = identity
+            if name := await asyncio.to_thread(installation_name, home.target.root):
+                opened["name"] = name
+        status["open"] = opened
     frontends = request.app[FRONTENDS_KEY]
     if frontends.shared is not None:
         status["frontend"] = frontends.shared.location
@@ -1170,27 +1448,417 @@ async def _handle_open_folder(request: web.Request) -> web.Response:
 
 
 async def _handle_installations(request: web.Request) -> web.Response:
+    from .environment_stores import installation_id, installation_name
+
     try:
         roots = await request.app[HOME_KEY].installations()
-    except ValueError as error:
+        rows: list[dict[str, object]] = []
+        for root in sorted(roots):
+            found = await asyncio.to_thread(installation_frontend, root)
+            name = await asyncio.to_thread(installation_name, root)
+            identity = await asyncio.to_thread(installation_id, root)
+            rows.append(
+                {
+                    "root": str(root),
+                    **({"installationId": identity} if identity != str(root) else {}),
+                    "frontend": found.facts(),
+                    **({"name": name} if name else {}),
+                }
+            )
+    except (OSError, ValueError) as error:
         return web.json_response(
             {"error": "installations-unavailable", "message": str(error)}, status=503
         )
-    rows: list[dict[str, object]] = []
-    for root in sorted(roots):
-        found = await asyncio.to_thread(installation_frontend, root)
-        rows.append({"root": str(root), "frontend": found.facts()})
     return web.json_response({"installations": rows})
 
 
-async def _handle_installation_packs(request: web.Request) -> web.Response:
-    from .environment_runtime import installation_pack_metadata
+async def _handle_installation_name(request: web.Request) -> web.Response:
+    from .environment_stores import display_name, installation_name
+
+    root, fields = await _installation_fields(request, {"root", "name"})
+    try:
+        name = fields.get("name")
+        if not isinstance(name, str) or not display_name(name):
+            raise ValueError("Enter a name.")
+    except ValueError as error:
+        return web.json_response({"error": "invalid-name", "message": str(error)}, status=400)
+    try:
+        saved = await asyncio.to_thread(installation_name, root, name=name)
+    except (OSError, ValueError) as error:
+        return web.json_response({"error": "name-unavailable", "message": str(error)}, status=503)
+    return web.json_response({"root": str(root), "name": saved})
+
+
+async def _handle_update_plan(request: web.Request) -> web.Response:
+    root, _ = await _installation_fields(request, {"root"})
+    try:
+        jobs = request.app[SETUP_KEY]
+        plan = await jobs.plan_update(root)
+        return web.json_response({"plan": plan, "activeJob": jobs.active_job})
+    except (OSError, ValueError) as error:
+        return web.json_response(
+            {"error": getattr(error, "code", "update-unavailable"), "message": str(error)},
+            status=409 if isinstance(error, SetupRefused) else 503,
+        )
+
+
+async def _handle_maintenance_plan(request: web.Request) -> web.Response:
+    root, _ = await _installation_fields(request, {"root"})
+    operation = "cleanup" if request.path.endswith("/cleanup") else "check"
+    try:
+        jobs = request.app[SETUP_KEY]
+        plan = await jobs.plan_maintenance(root, operation=operation)
+        return web.json_response({"plan": plan, "activeJob": jobs.active_job})
+    except (OSError, ValueError) as error:
+        return web.json_response(
+            {"error": getattr(error, "code", f"{operation}-unavailable"), "message": str(error)},
+            status=409 if isinstance(error, SetupRefused) else 503,
+        )
+
+
+async def _handle_restore_plan(request: web.Request) -> web.Response:
+    root, fields = await _installation_fields(request, {"root", "entry"})
+    try:
+        entry = int(cast("str", fields.get("entry", "")))
+        if entry < 1:
+            raise ValueError("Choose a positive history entry.")
+    except ValueError as error:
+        return web.json_response({"error": "invalid-entry", "message": str(error)}, status=400)
+    try:
+        jobs = request.app[SETUP_KEY]
+        plan = await jobs.plan_restore(root, entry)
+        return web.json_response({"plan": plan, "activeJob": jobs.active_job})
+    except (OSError, ValueError) as error:
+        return web.json_response(
+            {"error": getattr(error, "code", "restore-unavailable"), "message": str(error)},
+            status=409 if isinstance(error, SetupRefused) else 503,
+        )
+
+
+def installation_facts(root: Path) -> dict[str, object]:
+    from .environment_hardware import build_label
+    from .environment_runtime import engine_status
+    from .environment_state import EnvironmentError, Generation, read_current
+
+    context = installation_context(root)
+    if context is not None:
+        result = cast("dict[str, object]", context.call(root, "installation-facts"))
+        return {
+            **result,
+            "root": str(root),
+            "host": {"kind": "wsl", "distribution": context.distribution},
+        }
+    if not root.is_dir():
+        raise FileNotFoundError("the installation folder is missing")
+    current = read_current(root)
+    build = None
+    if current is not None:
+        recorded = Generation.read(root / "builds" / str(current) / "build.json")
+        if recorded.number != current:
+            raise EnvironmentError("snapshot directory and recorded number disagree")
+        build = {
+            "version": recorded.engine_version,
+            "release": recorded.engine_release,
+            "variant": recorded.variant,
+            "label": build_label(recorded.variant),
+            "baseId": recorded.base,
+            "source": recorded.source,
+        }
+    engines = list(engine_status(root))
+    if read_current(root) != current:
+        raise EnvironmentError("the selected snapshot changed while reading installation facts")
+    return {
+        "root": str(root),
+        "host": {"kind": "local"},
+        "current": current,
+        "build": build,
+        "engines": engines,
+    }
+
+
+async def _handle_installation_facts(request: web.Request) -> web.Response:
+    root, _ = await _installation_fields(request, {"root"})
+
+    try:
+        return web.json_response(await asyncio.to_thread(installation_facts, root))
+    except (OSError, ValueError) as error:
+        return web.json_response({"error": "facts-unavailable", "message": str(error)}, status=503)
+
+
+async def _handle_installation_space(request: web.Request) -> web.Response:
+    from .environment_space import space_report
+
+    if "destination" in request.query:
+        if set(request.query) != {"destination"}:
+            return web.json_response({"error": "invalid-fields"}, status=400)
+        return web.json_response(
+            await asyncio.to_thread(destination_space, request.query["destination"])
+        )
+    root, _ = await _installation_fields(request, {"root"})
+
+    def observe() -> object:
+        context = installation_context(root)
+        return context.call(root, "space") if context is not None else space_report(root)
+
+    try:
+        return web.json_response({"root": str(root), "space": await asyncio.to_thread(observe)})
+    except (OSError, ValueError) as error:
+        return web.json_response({"error": "space-unavailable", "message": str(error)}, status=503)
+
+
+def project_installation_roots(
+    root: Path, known: frozenset[Path], preferred: Path | None
+) -> tuple[dict[str, Path], Path | None]:
+    """Resolve saved identities and the unbound-project default in one library."""
+    from .environment_state import library_root, read_environment_identity
+
+    library = Path(library_root(root)).resolve()
+    identities: dict[str, Path] = {}
+    for candidate in sorted(known):
+        if installation_context(candidate) is not None:
+            continue
+        if Path(library_root(candidate)).resolve() == library:
+            identity = read_environment_identity(candidate)
+            if identity is not None:
+                identities[identity] = candidate
+    roots = list(identities.values())
+    fallback = preferred if preferred in roots else next(iter(roots), None)
+    return identities, fallback
+
+
+def effective_project_installation(
+    project: dict[str, object], identities: dict[str, Path], fallback: Path | None
+) -> Path | None:
+    environment = project.get("environment")
+    if environment is None:
+        return fallback
+    return identities.get(str(cast("dict[str, object]", environment)["id"]))
+
+
+def installation_project_usage(
+    root: Path, known: frozenset[Path] | None = None, preferred: Path | None = None
+) -> dict[str, object]:
+    from dinkster_library import LibraryClient
+
+    from .environment_state import EnvironmentError, library_root, read_environment_identity
+
+    context = installation_context(root)
+    if context is not None:
+        return {
+            **cast(
+                "dict[str, object]",
+                context.call(
+                    root,
+                    "project-usage",
+                    [
+                        context.guest_path(str(path))
+                        for path in known or {root}
+                        if installation_context(path) == context
+                    ],
+                    context.guest_path(str(preferred))
+                    if preferred is not None and installation_context(preferred) == context
+                    else None,
+                ),
+            ),
+            "root": str(root),
+        }
+    if not root.is_dir():
+        raise FileNotFoundError("the installation folder is missing")
+    identity = read_environment_identity(root)
+    if identity is None:
+        return {"root": str(root), "projects": None}
+    library = Path(library_root(root)).resolve()
+    if not (library / "records.sqlite").is_file():
+        raise FileNotFoundError("the installation's project library is missing")
+    identities, fallback = project_installation_roots(root, known or frozenset({root}), preferred)
+    count = 0
+    cursor = ""
+    with LibraryClient(library) as helper:
+        while True:
+            page = helper.call("projects.list", cursor=cursor, limit=1000)
+            count += sum(
+                effective_project_installation(project, identities, fallback) == root
+                for project in cast("list[dict[str, object]]", page["items"])
+            )
+            if page["cursor"] is None:
+                break
+            cursor = cast("str", page["cursor"])
+    if read_environment_identity(root) != identity or Path(library_root(root)).resolve() != library:
+        raise EnvironmentError("the installation's project library binding changed while reading")
+    return {"root": str(root), "projects": count}
+
+
+async def _handle_installation_usage(request: web.Request) -> web.Response:
+    root, _ = await _installation_fields(request, {"root"})
+    try:
+        home = request.app[HOME_KEY]
+        known = await home.installations()
+        preferred = home.target.root if home.target is not None else home.default_root
+        return web.json_response(
+            await asyncio.to_thread(installation_project_usage, root, known, preferred)
+        )
+    except (LibraryError, OSError, ValueError) as error:
+        return web.json_response({"error": "usage-unavailable", "message": str(error)}, status=503)
+
+
+def project_installation_choice(
+    root: Path,
+    project: str,
+    known: frozenset[Path],
+    preferred: Path | None,
+    revision: int | None = None,
+) -> dict[str, object]:
+    """Read a project's effective installation, or save an observed-revision selection."""
+    from dinkster_library import LibraryClient
+
+    from .environment_state import library_root, read_environment_identity
+
+    context = installation_context(root)
+    if context is not None:
+        result = cast(
+            "dict[str, object]",
+            context.call(
+                root,
+                "project-choice",
+                project,
+                [
+                    context.guest_path(str(path))
+                    for path in known
+                    if installation_context(path) == context
+                ],
+                context.guest_path(str(preferred))
+                if preferred is not None and installation_context(preferred) == context
+                else None,
+                revision,
+            ),
+        )
+        if "errorCode" in result:
+            raise LibraryError(str(result["errorCode"]), str(result["message"]))
+        if isinstance(result.get("root"), str):
+            result["root"] = str(context.windows_path(cast("str", result["root"])))
+        return result
+    library = Path(library_root(root)).resolve()
+    if not (library / "records.sqlite").is_file():
+        raise FileNotFoundError("the installation's project library is missing")
+    identities, fallback = project_installation_roots(root, known, preferred)
+    with LibraryClient(library) as helper:
+        selected = cast(
+            "dict[str, object] | None", helper.call("projects.get", id=project)["project"]
+        )
+        if selected is None or selected["deleted"]:
+            raise LibraryError("missing", "project is unavailable")
+        if revision is not None:
+            identity = read_environment_identity(root)
+            if identity is None:
+                raise ValueError("the installation has no recorded identity")
+            selected = cast(
+                "dict[str, object]",
+                helper.call(
+                    "projects.patch",
+                    id=project,
+                    revision=revision,
+                    patch={"environment": {"id": identity}},
+                )["project"],
+            )
+    resolved = effective_project_installation(selected, identities, fallback)
+    return {"project": selected, "root": str(resolved) if resolved is not None else None}
+
+
+def installation_library(root: Path) -> Path:
+    """The installation's library in this process's filesystem namespace."""
+    from .environment_state import library_root
+
+    if (context := installation_context(root)) is not None:
+        return context.windows_path(cast("str", context.call(root, "library-root")))
+    return Path(library_root(root)).resolve()
+
+
+async def _handle_project_installation(request: web.Request) -> web.Response:
+    home = request.app[HOME_KEY]
+    try:
+        known = await home.installations()
+        preferred = home.target.root if home.target is not None else home.default_root
+        shared = request.app[LIBRARY_KEY]
+        source = home.target.root if home.target is not None else None
+        if source is None:
+            for candidate in sorted(known):
+                if shared is None or (
+                    await asyncio.to_thread(installation_library, candidate)
+                    == shared.root.resolve()
+                ):
+                    source = candidate
+                    break
+        revision = None
+        if request.method == "PUT":
+            raw: object = await request.json()
+            body = cast("dict[str, object]", raw) if isinstance(raw, dict) else {}
+            if (
+                set(body) != {"root", "revision"}
+                or not isinstance(body["root"], str)
+                or type(body["revision"]) is not int
+                or body["revision"] < 1
+                or not Path(body["root"]).is_absolute()
+            ):
+                raise ValueError("supply an installation root and positive project revision")
+            root = await asyncio.to_thread(resolve_installation_root, Path(body["root"]))
+            if root not in known:
+                raise LibraryError("missing", "not an installation Dinkster knows")
+            if source is None or await asyncio.to_thread(
+                installation_library, root
+            ) != await asyncio.to_thread(installation_library, source):
+                raise ValueError("choose an installation that uses this project's library")
+            revision = body["revision"]
+        else:
+            root = source
+            if root is None:
+                return web.json_response({"root": None})
+        result = await asyncio.to_thread(
+            project_installation_choice,
+            root,
+            request.match_info["project"],
+            known,
+            preferred,
+            revision,
+        )
+        return web.json_response(result, headers={"Cache-Control": "no-store"})
+    except LibraryError as error:
+        return web.json_response({"error": str(error)}, status=ERROR_STATUS.get(error.code, 503))
+    except (OSError, ValueError) as error:
+        return web.json_response(
+            {"error": str(error)}, status=400 if isinstance(error, ValueError) else 503
+        )
+
+
+async def _handle_installation_folder(request: web.Request) -> web.Response:
+    opener = request.app[OPEN_FOLDER_KEY]
+    if opener is None or not _can_open_folder(request):
+        return web.json_response(
+            {"error": "no-file-manager", "message": "no file manager on this machine"}, status=404
+        )
+    root, _ = await _installation_fields(request, {"root"})
+    if not await asyncio.to_thread(root.is_dir):
+        return web.json_response(
+            {"error": "no-folder", "message": "the installation folder does not exist"}, status=404
+        )
+    try:
+        await opener(root)
+    except OSError as error:
+        return web.json_response({"error": "folder-unavailable", "message": str(error)}, status=503)
+    return web.json_response({"folder": str(root)})
+
+
+async def _handle_installation_history(request: web.Request) -> web.Response:
+    from .environment_history import history
+    from .environment_state import read_current
 
     root = Path(request.query.get("root", ""))
-    engine = request.query.get("engine", "main")
-    if not root.is_absolute():
+    if (
+        set(request.query) != {"root"}
+        or len(request.query.getall("root")) != 1
+        or not root.is_absolute()
+    ):
         return web.json_response(
-            {"error": "invalid-request", "message": "root must be an absolute path"}, status=400
+            {"error": "invalid-request", "message": "provide one absolute root"}, status=400
         )
     try:
         roots = await request.app[HOME_KEY].installations()
@@ -1202,10 +1870,169 @@ async def _handle_installation_packs(request: web.Request) -> web.Response:
     if root not in roots:
         return web.json_response({"error": "unknown-installation"}, status=404)
     try:
+        if not await asyncio.to_thread(root.is_dir):
+            raise FileNotFoundError("the installation folder is missing")
+        entries = await asyncio.to_thread(history, root)
+        entries = [
+            {
+                **entry,
+                **(
+                    {"buildKind": "development"}
+                    if "development-sources.json"
+                    in cast(
+                        "dict[str, object]",
+                        cast("dict[str, object]", entry["snapshot"])["metadata"],
+                    )
+                    else {}
+                ),
+            }
+            for entry in entries
+        ]
+        current = await asyncio.to_thread(read_current, root)
+    except (OSError, ValueError) as error:
+        return web.json_response(
+            {"error": "history-unavailable", "message": str(error)}, status=503
+        )
+    return web.json_response({"root": str(root), "current": current, "history": entries})
+
+
+async def _handle_installation_packs(request: web.Request) -> web.Response:
+    from .environment_runtime import installation_pack_metadata
+
+    root, fields = await _installation_fields(request, {"root", "engine"})
+    engine = fields.get("engine", "main")
+    if not isinstance(engine, str):
+        return web.json_response({"error": "invalid-request"}, status=400)
+    try:
         metadata = await asyncio.to_thread(installation_pack_metadata, root, engine)
     except ValueError as error:
         return web.json_response({"error": "invalid-request", "message": str(error)}, status=400)
     return web.json_response(metadata)
+
+
+async def _installation_fields(
+    request: web.Request, allowed: set[str]
+) -> tuple[Path, dict[str, object]]:
+    if request.method == "GET":
+        fields: dict[str, object] = dict(request.query)
+        valid = len(request.query) == len(fields)
+    else:
+        try:
+            body: object = await request.json()
+        except ValueError:
+            body = None
+        fields = cast("dict[str, object]", body) if isinstance(body, dict) else {}
+        valid = isinstance(body, dict) and not request.query
+    root_value = fields.get("root")
+    if (
+        not valid
+        or set(fields) - allowed
+        or not isinstance(root_value, str)
+        or not Path(root_value).is_absolute()
+    ):
+        raise web.HTTPBadRequest(
+            text=json.dumps({"error": "invalid-request", "message": "invalid installation fields"}),
+            content_type="application/json",
+        )
+    try:
+        roots = await request.app[HOME_KEY].installations()
+    except ValueError as error:
+        raise web.HTTPServiceUnavailable(
+            text=json.dumps({"error": "installations-unavailable", "message": str(error)}),
+            content_type="application/json",
+        ) from error
+    root = await asyncio.to_thread(resolve_installation_root, Path(root_value))
+    if root not in roots:
+        raise web.HTTPNotFound(
+            text=json.dumps({"error": "unknown-installation"}), content_type="application/json"
+        )
+    return root, fields
+
+
+async def _handle_installation_sandbox(request: web.Request) -> web.Response:
+    from .environment_runtime import sandbox_readiness
+    from .environment_sandbox import read_sandbox_settings, set_sandbox_switch
+    from .environment_state import read_current
+
+    allowed = {"root", "sandboxPacks"} if request.method == "PUT" else {"root"}
+    root, fields = await _installation_fields(request, allowed)
+    try:
+        if request.method == "PUT":
+            enabled = fields.get("sandboxPacks")
+            if type(enabled) is not bool:
+                raise ValueError("sandboxPacks must be a boolean")
+            return web.json_response(await asyncio.to_thread(set_sandbox_switch, root, enabled))
+        settings = await asyncio.to_thread(read_sandbox_settings, root)
+        answer: dict[str, object] = {"root": str(root), "sandboxPacks": settings["sandboxPacks"]}
+        if request.path.endswith("/readiness"):
+            context = installation_context(root)
+            current = (
+                await asyncio.to_thread(read_current, root)
+                if context is None
+                else cast("int | None", await asyncio.to_thread(context.call, root, "current"))
+            )
+            report = (
+                await asyncio.to_thread(sandbox_readiness, root, current)
+                if current is not None
+                else {
+                    "format": "dinkster.sandbox-readiness/1",
+                    "available": False,
+                    "detail": "Install an engine before enabling pack sandboxing.",
+                    "platform": "unknown",
+                    "mechanism": "unknown",
+                    "status": "unknown",
+                }
+            )
+            answer.update(report)
+        return web.json_response(answer)
+    except (OSError, ValueError) as error:
+        return web.json_response({"error": "invalid-request", "message": str(error)}, status=400)
+
+
+async def _handle_pack_internet(request: web.Request) -> web.Response:
+    from .environment_runtime import installation_pack_metadata
+    from .environment_sandbox import change_internet_address
+
+    allowed = {"root", "engine", "pack"}
+    if request.method != "GET":
+        allowed.add("address")
+    root, fields = await _installation_fields(request, allowed)
+    engine, pack = fields.get("engine", "main"), fields.get("pack")
+    if not isinstance(engine, str) or not isinstance(pack, str) or not pack:
+        return web.json_response({"error": "invalid-request"}, status=400)
+    try:
+        metadata = await asyncio.to_thread(installation_pack_metadata, root, engine)
+        if not metadata["available"]:
+            return web.json_response(metadata, status=503)
+        rows = cast("list[dict[str, object]]", metadata["packs"])
+        row = next((row for row in rows if row["pack"] == pack), None)
+        if row is None:
+            return web.json_response({"error": "unknown-pack"}, status=404)
+        if row["internetAddresses"] is None:
+            return web.json_response({"error": "pack-metadata-unavailable"}, status=503)
+        if request.method != "GET":
+            address = fields.get("address")
+            if not isinstance(address, str):
+                raise ValueError("address must be an exact HTTPS origin")
+            row["internetAddresses"] = await asyncio.to_thread(
+                change_internet_address,
+                root,
+                pack,
+                address,
+                cast("list[str]", row["networkOrigins"]),
+                str(metadata["snapshot"]),
+                allow=request.method == "POST",
+            )
+        return web.json_response(
+            {
+                "root": str(root),
+                "engine": engine,
+                "pack": pack,
+                "internetAddresses": row["internetAddresses"],
+            }
+        )
+    except (OSError, ValueError) as error:
+        return web.json_response({"error": "invalid-request", "message": str(error)}, status=400)
 
 
 async def _handle_open(request: web.Request) -> web.Response:
@@ -1337,7 +2164,7 @@ def create_home_app(
     app[LIBRARY_KEY] = None
     if library is not None:
         app[LIBRARY_KEY] = shared = HomeLibrary(
-            library, lambda: home.engine_absent and not home.setup.busy
+            library, lambda: home.engine_absent and not home.setup.busy, lambda: home.target
         )
         home.on_change(shared.close)
     app[LINK_KEY] = home.link
@@ -1405,19 +2232,53 @@ def create_home_app(
     app.on_shutdown.append(close)
     app.on_cleanup.append(close_session)
     app.router.add_get(STATUS_PATH, _handle_status)
+    app.router.add_get("/supervisor/folders/places", handle_places)
+    app.router.add_get("/supervisor/folders", handle_folders)
+    app.router.add_post("/supervisor/folders/create", handle_create_folder)
     app.router.add_get("/supervisor/installations", _handle_installations)
+    app.router.add_put("/supervisor/installations/name", _handle_installation_name)
+    app.router.add_get("/supervisor/installations/facts", _handle_installation_facts)
+    app.router.add_get("/supervisor/installations/space", _handle_installation_space)
+    app.router.add_get("/supervisor/installations/git-refs", handle_git_refs)
+    app.router.add_post("/supervisor/installations/move/plan", handle_sources_plan)
+    app.router.add_post("/supervisor/installations/move", handle_start)
+    app.router.add_post("/supervisor/installations/remove/plan", handle_sources_plan)
+    app.router.add_post("/supervisor/installations/remove", handle_start)
+    app.router.add_post("/supervisor/installations/development/plan", handle_sources_plan)
+    app.router.add_post("/supervisor/installations/development", handle_start)
+    app.router.add_get("/supervisor/installations/usage", _handle_installation_usage)
+    app.router.add_post("/supervisor/installations/folder", _handle_installation_folder)
+    app.router.add_get("/supervisor/installations/history", _handle_installation_history)
     app.router.add_get("/supervisor/installations/packs", _handle_installation_packs)
+    app.router.add_get("/supervisor/installations/sandbox", _handle_installation_sandbox)
+    app.router.add_put("/supervisor/installations/sandbox", _handle_installation_sandbox)
+    app.router.add_get("/supervisor/installations/sandbox/readiness", _handle_installation_sandbox)
+    app.router.add_get("/supervisor/installations/packs/internet", _handle_pack_internet)
+    app.router.add_post("/supervisor/installations/packs/internet", _handle_pack_internet)
+    app.router.add_delete("/supervisor/installations/packs/internet", _handle_pack_internet)
     app.router.add_post("/supervisor/engine", _handle_open)
     app.router.add_post("/supervisor/engine/restart", _handle_restart)
     app.router.add_post("/supervisor/engine/stop", _handle_stop_engine)
     app.router.add_get("/supervisor/engine/log", _handle_engine_log)
     app.router.add_get("/supervisor/setup", handle_plan)
+    app.router.add_get("/supervisor/installations/update", _handle_update_plan)
+    app.router.add_post("/supervisor/installations/update", handle_start)
+    app.router.add_get("/supervisor/installations/check", _handle_maintenance_plan)
+    app.router.add_post("/supervisor/installations/check", handle_start)
+    app.router.add_get("/supervisor/installations/cleanup", _handle_maintenance_plan)
+    app.router.add_post("/supervisor/installations/cleanup", handle_start)
+    app.router.add_get("/supervisor/installations/restore", _handle_restore_plan)
+    app.router.add_post("/supervisor/installations/restore", handle_start)
     app.router.add_post("/supervisor/setup", handle_start)
-    app.router.add_get("/supervisor/setup/active", handle_active_job)
+    app.router.add_get("/supervisor/setup/active", handle_active)
     app.router.add_get("/supervisor/setup/{id}", handle_job)
     app.router.add_delete("/supervisor/setup/{id}", handle_job)
+    app.router.add_get("/supervisor/installations/jobs/{id}", handle_job)
+    app.router.add_delete("/supervisor/installations/jobs/{id}", handle_job)
     app.router.add_post("/supervisor/shutdown", _handle_shutdown)
     app.router.add_post("/supervisor/projects/{project}/folder", _handle_open_folder)
+    app.router.add_get("/supervisor/projects/{project}/installation", _handle_project_installation)
+    app.router.add_put("/supervisor/projects/{project}/installation", _handle_project_installation)
     app.router.add_route("*", "/supervisor/{tail:.*}", _handle_unknown)
     app.router.add_get("/api/nodes/provisional", _handle_provisional_nodes)
     app.router.add_route("*", "/{tail:.*}", _route)
@@ -1665,7 +2526,39 @@ def main(argv: Sequence[str] | None = None) -> None:
             runners.append(runner)
         main_runner, installation_runner = runners
         record = dinkster_home() / "home.json"
+        upload_guard = FileLock(dinkster_home() / ".upload-proof.lock", timeout=0)
         connect = "127.0.0.1" if args.host in {"", "0.0.0.0", "::"} else args.host
+
+        async def record_listeners() -> None:
+            target = home.target
+            installation_source = (
+                await asyncio.to_thread(installation_frontend, target.root, target.engine)
+                if target is not None
+                else None
+            )
+            origins = tuple(
+                origin
+                for runner, available in (
+                    (main_runner, frontends.shared is not None),
+                    (
+                        installation_runner,
+                        installation_source is not None and installation_source.source is not None,
+                    ),
+                )
+                if available
+                for address in runner.addresses
+                for origin in listener_origins((args.host,), address[1])
+            )
+            write_document(
+                record,
+                {
+                    "url": f"http://{connect}:{main_runner.addresses[0][1]}",
+                    "pid": os.getpid(),
+                    "uploadOrigins": list(origins),
+                    "uploadInstallation": str(target.root.resolve()) if target else None,
+                },
+            )
+
         try:
             await web.TCPSite(main_runner, args.host, args.port).start()
             log.info("serving on http://%s:%d", args.host, args.port)
@@ -1693,17 +2586,16 @@ def main(argv: Sequence[str] | None = None) -> None:
                     f"need their own frontend cannot open: {reasons}"
                 )
                 log.warning("%s", frontends.installation_warning)
-            record.parent.mkdir(parents=True, exist_ok=True)
-            record.write_text(
-                json.dumps({"url": f"http://{connect}:{args.port}", "pid": os.getpid()}),
-                encoding="utf-8",
-            )
+            home.on_change(record_listeners)
+            upload_guard.acquire()
+            await record_listeners()
             await stopped.wait()
         finally:
             # Unfindable first, so nothing finds a process that is going away.
             with contextlib.suppress(OSError, ValueError):
                 if json.loads(record.read_text(encoding="utf-8")).get("pid") == os.getpid():
                     record.unlink()
+            upload_guard.release()
             for runner in runners:
                 await runner.cleanup()
 

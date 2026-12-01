@@ -141,7 +141,7 @@ class GalleryWidgets(Node):
                     "count",
                     INT,
                     default=50,
-                    label="Item Count",
+                    label="item count",
                     widget=NumberWidget(min=1, max=100, step=1),
                     tooltip="bounded int + a per-input display name",
                 ),

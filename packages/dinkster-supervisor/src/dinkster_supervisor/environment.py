@@ -66,7 +66,7 @@ from .environment_hardware import detect_graphics_cards, hardware_selection
 from .environment_history import activation_entries, attempts, history, import_generation
 from .environment_library import library_api_impact, library_list, library_plan, project_environment
 from .environment_listener import PublicListener, read_response_compression, read_runtime_offline
-from .environment_move import execute_move, moved_to, plan_move, recover_moves
+from .environment_move import MoveRefused, execute_move, moved_to, plan_move, recover_moves
 from .environment_nodes import read_node_exclusions
 from .environment_pack_install import apply_pack_install, inspect_pack_install, plan_pack_install
 from .environment_packs import read_pack_selection
@@ -88,6 +88,7 @@ from .environment_state import (
     EnvironmentError,
     Generation,
     Journal,
+    SandboxUnavailable,
     atomic_write,
     content_digest,
     generation_number,
@@ -98,11 +99,13 @@ from .environment_state import (
     read_current,
     read_document,
     shared_library,
+    update_selection_identity,
     write_document,
     writer_lock,
     writer_operation,
 )
 from .environment_stores import (
+    register_installation,
     register_project,
     registry_path,
     select_store,
@@ -146,7 +149,10 @@ def _settings(root: Path) -> dict[str, object] | None:
     PublicListener.read(document.get("publicListener", {}))
     read_response_compression(document.get("responseCompression", False))
     read_runtime_offline(document.get("runtimeOffline", False))
-    read_upload_limits(document.get("uploadLimits"))
+    read_upload_limits(
+        document.get("uploadLimits"),
+        no_upload_size_limit=document.get("noUploadSizeLimit", False),
+    )
     read_pack_selection(document.get("packSelection", {}))
     read_node_exclusions(document.get("excludedNodeTypes", []))
     read_scratch_storage(document.get("scratchStorage", {}))
@@ -499,6 +505,9 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
         _recover_pending(root)
     settings = _settings(root)
     current = read_current(root)
+    selection_approval = getattr(args, "selection_approval", None)
+    if selection_approval is not None and update_selection_identity(root) != selection_approval:
+        raise EnvironmentError("update selection changed; review a new plan")
     if args.operation == "setup" and current is not None:
         raise EnvironmentError("environment already has an active snapshot")
     if args.operation == "setup" and settings is None and not args.plan:
@@ -678,7 +687,12 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
             local["inference"] = inference
             local["packageIndex"] = package_index
         if developing:
-            from .environment_development import development_selection, frontend_development_url
+            from .environment_development import (
+                development_selection,
+                frontend_development_url,
+                source_files,
+                source_identity,
+            )
 
             development = development_selection(
                 args.source,
@@ -696,6 +710,7 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
                 if not (frontend / "index.html").is_file():
                     raise EnvironmentError("development frontend bundle requires index.html")
                 development["frontendRoot"] = str(frontend)
+                development["frontendDigest"] = source_identity(source_files(frontend))
             if args.frontend_dev is not None:
                 development["frontendDev"] = frontend_development_url(
                     args.frontend_dev, allow_remote=args.allow_frontend_dev_remote
@@ -1064,8 +1079,10 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
         workflow_catalog_digest, workflow_target = digest, engine
 
     def revalidate() -> None:
-        if args.operation == "setup":
-            preparation_progress("checking-setup")
+        if args.operation in {"setup", "update", "develop"}:
+            preparation_progress(f"checking-{args.operation}")
+        if selection_approval is not None and update_selection_identity(root) != selection_approval:
+            raise EnvironmentError("update selection changed; review a new plan")
         changed_inputs = [
             path
             for path, identity in supplied_inputs.items()
@@ -1295,7 +1312,7 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
                 else begin_activation(root, target, "update", project_settings=project_settings)
             )
             try:
-                register_project(root, store)
+                register_project(root, store, installation=getattr(args, "installation", None))
                 if settings is None:
                     write_document(
                         root / "environment.json",
@@ -1378,10 +1395,11 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
                     constraints = published_constraints
                     engine_version = cast("str", catalog.engine["version"])
                     engine_release = catalog.channel.engine_release
-                    worker_protocol = cast("int", base["workerProtocol"])
+                    worker_protocol = cast("int", catalog.engine["workerProtocol"])
                     if source_inputs is not None:
                         engine_version = source_inputs["engine_version"]
                         engine_release = source_inputs["engine_release"]
+                        worker_protocol = source_inputs["worker_protocol"]
                 retained_sources = {}
                 if local is None and previous_root is not None and catalog_lock is not None:
                     provenance = previous_root / "artifact-sources.json"
@@ -1412,7 +1430,7 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
                     for path in (object_path(store / "bases", base_id) / "python").rglob("*")
                     if path.is_file()
                 )
-                if args.operation == "setup":
+                if args.operation in {"setup", "update", "develop"}:
                     preparation_progress("building-installation")
                 build_generation(
                     root=root,
@@ -1476,7 +1494,7 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
                     if any(cast("dict[str, object]", applied["plan"]).values()):
                         raise EnvironmentError("workflow execution left unsatisfied requirements")
                     workflow_applied = True
-                if args.operation == "setup":
+                if args.operation in {"setup", "update", "develop"}:
                     preparation_progress("starting-engine")
                 activate(root, journal, revalidate=revalidate)
             except Exception as exc:
@@ -1700,10 +1718,13 @@ def _cleanup(args: argparse.Namespace, result: dict[str, object]) -> int:
     if args.keep_previous is not None and not 1 <= args.keep_previous <= 100:
         raise EnvironmentError("previous snapshot count must be an integer from 1 to 100")
     changing_policy = args.automatic is not None or args.keep_previous is not None
+    if changing_policy and args.progress is not None:
+        raise EnvironmentError("cleanup progress cannot change retention policy")
     if not changing_policy and args.yes:
         attempt = retry_generation_collection(root)
         result.update(cleanupAttempt=attempt, status=attempt["status"], current=read_current(root))
         result["cleanup"] = collection_preview(root)
+        preparation_progress("cleaned-old-versions", 1, 1)
         return 0
     preview = collection_preview(root)
     plan = [
@@ -1872,9 +1893,9 @@ def _configure_uploads(args: argparse.Namespace, result: dict[str, object]) -> i
     settings = _settings(root)
     if settings is None:
         raise EnvironmentError("environment has no configuration; run setup first")
-    selected = read_upload_limits(
-        None
-        if args.off
+    overrides = (
+        settings.get("uploadLimits")
+        if args.no_upload_size_limit
         else {
             kind: limit
             for kind, limit in (
@@ -1887,11 +1908,14 @@ def _configure_uploads(args: argparse.Namespace, result: dict[str, object]) -> i
             if limit is not None
         }
     )
-    if args.off and any(
+    selected = read_upload_limits(overrides, no_upload_size_limit=args.no_upload_size_limit)
+    if args.no_upload_size_limit and any(
         limit is not None
         for limit in (args.generic, args.image, args.audio, args.video, args.model3d)
     ):
-        raise EnvironmentError("uploadLimits: --off cannot be combined with per-kind limits")
+        raise EnvironmentError(
+            "uploadLimits: --no-upload-size-limit cannot be combined with per-kind limits"
+        )
     plan = [f"save upload byte limits {selected}; all engines must be stopped"]
     result.update(plan=plan, uploadLimits=selected, status="planned")
     if not _confirmed(args, plan):
@@ -1901,7 +1925,10 @@ def _configure_uploads(args: argparse.Namespace, result: dict[str, object]) -> i
             raise EnvironmentError("environment changed after planning; request a new plan")
         if any(row["state"] != "stopped" for row in engine_status(root)):
             raise EnvironmentError("stop all environment engines before changing upload limits")
-        write_document(root / "environment.json", settings | {"uploadLimits": selected})
+        write_document(
+            root / "environment.json",
+            settings | {"uploadLimits": overrides, "noUploadSizeLimit": args.no_upload_size_limit},
+        )
     result["status"] = "applied"
     return 0
 
@@ -2147,8 +2174,14 @@ def _move(args: argparse.Namespace, result: dict[str, object]) -> int:
     if not _confirmed(args, plan):
         return 0
     _recover_pending(root)
-    execute_move(selected)
-    result.update(status="applied", engines=list(engine_status(selected.target)))
+    try:
+        execute_move(selected)
+        result["engines"] = list(engine_status(selected.target))
+    except (OSError, ValueError) as error:
+        if moved_to(root) != selected.target:
+            raise
+        result["warning"] = {"code": "move-cleanup-failed", "detail": str(error)}
+    result["status"] = "applied"
     return 0
 
 
@@ -2422,6 +2455,12 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
         "--root", type=Path, required=True, help="absolute prospective environment root"
     )
     commands = parser.add_subparsers(dest="operation", required=True)
+    installation = commands.add_parser(
+        "installation", help="associate retained environments with a stable current pointer"
+    )
+    installation.add_argument("--current", type=Path, required=True)
+    installation.add_argument("--retain", type=Path, action="append", default=[])
+    installation.add_argument("--name", help="Home installation display name; empty clears it")
     security = commands.add_parser(
         "security", help="inspect notices, change answers/policy or import signed evidence"
     )
@@ -2574,6 +2613,7 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
     doctor_mode.add_argument(
         "--sandbox", action="store_true", help="query the selected engine's pack sandbox readiness"
     )
+    doctor_mode.add_argument("--progress", type=Path, help="atomically publish check observations")
     setup = commands.add_parser("setup", help="build and activate a first offline snapshot")
     setup.add_argument("--offline", action="store_true", help="use cached published inputs only")
     setup.add_argument(
@@ -2591,15 +2631,17 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
     )
     setup.add_argument("--python", type=Path, help="explicit host interpreter override")
     setup.add_argument(
-        "--progress", type=Path, help="observe progress; sibling .cancel requests cancellation"
-    )
-    setup.add_argument(
         "--adopt-from", type=Path, help="standalone pack-only root to leave untouched"
     )
     develop = commands.add_parser(
         "develop", help="capture and build explicit local or public git sources"
     )
+    for command in (setup, develop):
+        command.add_argument("--name", help="Home installation display name; empty clears it")
     develop.add_argument("--source", required=True, help="engine folder or HTTPS git URL")
+    develop.add_argument(
+        "--installation", type=Path, help="stable current-environment pointer for this release"
+    )
     develop.add_argument("--pack-source", action="append", default=[])
     develop.add_argument("--git-mirror", help="explicit GitHub mirror base URL")
     develop.add_argument(
@@ -2636,10 +2678,19 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
         help="explicitly allow a non-loopback frontend dev server",
     )
     develop.add_argument("--approve", help="require the source digest from a previous plan")
+    develop.add_argument(
+        "--progress", type=Path, help="observe progress; sibling .cancel requests cancellation"
+    )
     develop.add_argument("--python", type=Path, help="explicit host interpreter override")
     develop.set_defaults(from_scratch=True, engine_release=None, base_id=None)
     update = commands.add_parser("update", help="build and activate a channel's next snapshot")
+    update.add_argument(
+        "--selection-approval", help="require the reviewed current selection digest"
+    )
     for command in (setup, update):
+        command.add_argument(
+            "--progress", type=Path, help="observe progress; sibling .cancel requests cancellation"
+        )
         command.add_argument("--engine-source", help="explicit public Git engine URL and ref")
         command.add_argument("--source-approval", help="require the managed source plan digest")
         command.add_argument("--git-mirror", help="explicit GitHub mirror base URL")
@@ -2692,7 +2743,13 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
     compression = commands.add_parser("compression", help="save HTTP response compression policy")
     compression.add_argument("mode", choices=("on", "off"))
     uploads = commands.add_parser("uploads", help="replace the saved upload byte limits")
-    uploads.add_argument("--off", action="store_true", help="disable upload size limits")
+    uploads.add_argument(
+        "--no-upload-size-limit",
+        "--off",
+        dest="no_upload_size_limit",
+        action="store_true",
+        help="No upload size limit (off by default); retains saved lower limits",
+    )
     for kind in ("generic", "image", "audio", "video", "model3d"):
         uploads.add_argument(f"--{kind}", type=int, metavar="BYTES")
     packs = commands.add_parser("packs", help="replace the optional saved launch pack selection")
@@ -2755,6 +2812,10 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
     )
     restore = commands.add_parser("restore", help="rebuild a recorded software snapshot")
     restore.add_argument("entry", type=int)
+    for command in (rollback, restore):
+        command.add_argument(
+            "--progress", type=Path, help="observe progress; sibling .cancel requests cancellation"
+        )
     fork = commands.add_parser("fork", help="rebuild a snapshot in a new stopped environment")
     fork.add_argument("entry", type=int)
     fork.add_argument("destination", type=Path)
@@ -2777,16 +2838,25 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
         type=int,
         help="keep 1-100 previous snapshots besides current (default 1)",
     )
+    cleanup.add_argument(
+        "--progress",
+        type=Path,
+        help="observe progress; sibling .cancel cancels before deletion commits",
+    )
     move = commands.add_parser(
         "move", help="relocate an environment and validate retained snapshots"
     )
     move.add_argument("destination", type=Path)
     move.add_argument("--data", type=Path)
+    move.add_argument(
+        "--progress", type=Path, help="observe progress; sibling .cancel requests cancellation"
+    )
     for command in (start, stop):
         command.add_argument("--engine", default="main")
     for command in (
         tools,
         doctor,
+        installation,
         setup,
         update,
         develop,
@@ -2814,6 +2884,7 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
     for command in (
         tools,
         catalog,
+        installation,
         status,
         space,
         library_impact,
@@ -2868,6 +2939,10 @@ def _run(args: argparse.Namespace) -> int:
         "status": "clean",
     }
     try:
+        if getattr(args, "name", None) is not None:
+            from .environment_stores import display_name
+
+            args.name = display_name(args.name)
         current = read_current(args.root)
         if (
             args.operation not in {"library-list", "project-get", "project-check", "project-select"}
@@ -2899,8 +2974,20 @@ def _run(args: argparse.Namespace) -> int:
             from .environment_runtime import run_generation
 
             return run_generation(args.root, args.command)
-        if args.operation in {"packs-plan", "setup"} or (
-            args.operation == "security" and args.security_action in {"fix-one", "fix-all"}
+        if (
+            args.operation
+            in {
+                "packs-plan",
+                "setup",
+                "update",
+                "develop",
+                "move",
+                "restore",
+                "restore-previous",
+                "rollback",
+            }
+            or (args.operation in {"doctor", "cleanup"} and args.progress is not None)
+            or (args.operation == "security" and args.security_action in {"fix-one", "fix-all"})
         ):
             sequence = 0
             last_write = 0.0
@@ -2910,10 +2997,18 @@ def _run(args: argparse.Namespace) -> int:
                 nonlocal sequence, last_write, last_stage
                 sequence += 1
                 if args.progress is not None:
-                    if args.progress.with_name(args.progress.name + ".cancel").exists():
-                        if args.operation == "setup":
-                            raise PreparationCancelled("setup cancelled")
-                        raise EnvironmentError("pack preparation cancelled")
+                    # Committed cleanup cannot restore disposable trees once deletion starts.
+                    cancellable = args.operation != "cleanup" or stage not in {
+                        "deleting-old-versions",
+                        "cleaned-old-versions",
+                    }
+                    if (
+                        cancellable
+                        and args.progress.with_name(args.progress.name + ".cancel").exists()
+                    ):
+                        if args.operation in {"packs-plan", "security"}:
+                            raise EnvironmentError("pack preparation cancelled")
+                        raise PreparationCancelled(f"{args.operation} cancelled")
                     now = monotonic()
                     if stage == last_stage and now - last_write < 0.25 and completed != total:
                         return
@@ -2929,14 +3024,37 @@ def _run(args: argparse.Namespace) -> int:
                     last_write, last_stage = now, stage
 
             with observe_preparation(progress):
-                if args.operation == "setup":
+                if args.operation in {"setup", "update"}:
                     from .environment_sources import acquired_source_engine
 
-                    preparation_progress("planning-setup")
+                    preparation_progress(f"planning-{args.operation}")
                     with acquired_source_engine(args) as selected:
                         code = _install(selected, result)
+                elif args.operation in {"restore", "restore-previous", "rollback"}:
+                    preparation_progress(f"planning-{args.operation}")
+                    code = (
+                        _restore(args, result, args.entry)
+                        if args.operation == "restore"
+                        else _rollback(args, result)
+                    )
                 elif args.operation == "security":
                     code = _security(args, result)
+                elif args.operation == "doctor":
+                    preparation_progress("planning-doctor")
+                    code = _query(args, result)
+                    preparation_progress("checked-software", 1, 1)
+                elif args.operation == "cleanup":
+                    preparation_progress("planning-cleanup")
+                    code = _cleanup(args, result)
+                elif args.operation == "move":
+                    preparation_progress("planning-move")
+                    code = _move(args, result)
+                elif args.operation == "develop":
+                    from .environment_development import acquired_development_sources
+
+                    preparation_progress("planning-develop")
+                    with acquired_development_sources(args) as selected:
+                        code = _install(selected, result)
                 else:
                     result.update(
                         plan_pack_install(
@@ -2949,6 +3067,19 @@ def _run(args: argparse.Namespace) -> int:
                         )
                     )
                     code = 0
+        elif args.operation == "installation":
+            root = args.root.resolve()
+            store = Path((root / "store").read_text(encoding="utf-8").strip())
+            if not store.is_absolute():
+                raise EnvironmentError("environment store must be absolute")
+            result.update(
+                plan=[f"associate retained environments with {args.current}"], status="planned"
+            )
+            if args.yes:
+                with writer_lock(store):
+                    register_installation(store, args.current, [root, *args.retain])
+                result["status"] = "applied"
+            code = 0
         elif args.operation == "security":
             code = _security(args, result)
         elif args.operation == "packs-apply":
@@ -2968,19 +3099,7 @@ def _run(args: argparse.Namespace) -> int:
             code = 0
         elif args.operation == "doctor" and args.repair:
             code = _repair(args, result)
-        elif args.operation == "develop":
-            from .environment_development import acquired_development_sources
-
-            with acquired_development_sources(args) as selected:
-                code = _install(selected, result)
-        elif args.operation in {"setup", "update"}:
-            from .environment_sources import acquired_source_engine
-
-            with acquired_source_engine(args) as selected:
-                code = _install(selected, result)
-        elif args.operation in {"restore-previous", "rollback"}:
-            code = _rollback(args, result)
-        elif args.operation in {"restore", "fork"}:
+        elif args.operation == "fork":
             code = _restore(args, result, args.entry)
         elif args.operation == "import":
             code = _import(args, result)
@@ -3010,6 +3129,10 @@ def _run(args: argparse.Namespace) -> int:
             code = _runtime(args, result)
         else:
             code = _query(args, result)
+        if code == 0 and result["status"] == "applied" and getattr(args, "name", None) is not None:
+            from .environment_stores import installation_name
+
+            result["name"] = installation_name(args.root, name=args.name)
         if code == 0 and result["status"] == "applied" and result["current"] is not None:
             applied_root = (
                 Path(cast("str", result["destination"]))
@@ -3025,6 +3148,10 @@ def _run(args: argparse.Namespace) -> int:
             status="cancelled" if isinstance(exc, PreparationCancelled) else "error",
             error=str(exc),
         )
+        if isinstance(exc, MoveRefused):
+            result["errorCode"] = exc.code
+        if isinstance(exc, SandboxUnavailable):
+            result["reason"] = {"code": "sandbox-unavailable", "detail": exc.detail}
     if args.operation == "security" and args.security_action in {"fix-one", "fix-all"}:
         try:
             result["current"] = read_current(args.root)

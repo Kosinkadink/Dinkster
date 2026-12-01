@@ -49,8 +49,9 @@ from dinkster_engine import (
     GraphValidationError,
     RunResult,
 )
-from dinkster_engine.automatic import AutomaticRecord
+from dinkster_engine.automatic import AutomaticRecord, CorrectedRecord
 from dinkster_graph import Graph, graph_to_wire, lower_selectors
+from dinkster_library.reading import executing_workflow
 from dinkster_protocol import (
     AttentionPolicyConfig,
     ExportSnapshot,
@@ -136,6 +137,8 @@ class Job:
     automatic: tuple[AutomaticRecord, ...] = ()
     """Each automatic field the run uses: the value written into ``graph`` and
     whether it was worked out or was the field's default."""
+    corrected: tuple[CorrectedRecord, ...] = ()
+    """Stored numeric fields corrected in the run, not in its source document."""
     attempt: int = 1
     """Engine-side execution attempt for this jobRef. Retry plumbing is not
     implemented yet, so every current job has exactly one attempt."""
@@ -151,6 +154,9 @@ class Job:
     node_receipts: dict[str, dict[str, str]] = field(default_factory=lambda: {})
     result_offers: dict[str, dict[str, dict[str, object]]] = field(default_factory=lambda: {})
     artifact_offers: list[dict[str, object]] = field(default_factory=lambda: [])
+    artifacts: tuple[SavedArtifact, ...] = ()
+    artifacts_publication_started: bool = False
+    artifacts_published: bool = False
     task: asyncio.Task[None] | None = None
 
 
@@ -199,7 +205,7 @@ class JobQueue:
             Callable[[str, Sequence[ImageDocumentArtifact]], Awaitable[tuple[SavedArtifact, ...]]]
             | None
         ) = None,
-        cache_hit_valid: Callable[[Mapping[str, Value]], bool] | None = None,
+        cache_hit_valid: Callable[[str, Mapping[str, Value]], bool] | None = None,
     ) -> None:
         if max_running_jobs < 1:
             raise ValueError("max_running_jobs must be >= 1")
@@ -291,19 +297,25 @@ class JobQueue:
         single_job_multi_gpu: SingleJobMultiGpuConfig | None = None,
         cache_enabled: bool = True,
         automatic: tuple[AutomaticRecord, ...] = (),
+        corrected: tuple[CorrectedRecord, ...] = (),
     ) -> Job:
         """Queue a lowered graph under an optional pre-pinned execution."""
         if self._closed:
             raise RuntimeError("queue is closed")
         execution = execution or self._engine.pin_execution()
-        if self._cache_hit_valid is not None:
-            execution = replace(execution, cache_hit_valid=self._cache_hit_valid)
+        if (validate_cached := self._cache_hit_valid) is not None:
+
+            def cache_hit_valid(outputs: Mapping[str, Value]) -> bool:
+                return validate_cached(scope, outputs)
+
+            execution = replace(execution, cache_hit_valid=cache_hit_valid)
         if self._publish_outputs is not None:
             execution = replace(execution, publish_outputs=self._publish_outputs)
         execution = replace(
             execution,
             publish_image_documents=self._publish_image_documents,
             require_image_document_publication=True,
+            secret_account_id=principal_id,
         )
         assert execution.schemas is not None
         schemas = execution.schemas
@@ -366,7 +378,7 @@ class JobQueue:
         key = JobKey(client_id, job_id)
         existing = self._jobs.get(key)
         if existing is not None and existing.state not in TERMINAL_STATES:
-            if existing.fingerprint == fingerprint:
+            if existing.principal_id == principal_id and existing.fingerprint == fingerprint:
                 return existing
             raise ValueError(
                 f"job key {key} is in use by {existing.state} job with different content"
@@ -392,6 +404,7 @@ class JobQueue:
             single_job_multi_gpu=single_job_multi_gpu,
             cache_enabled=cache_enabled,
             automatic=automatic,
+            corrected=corrected,
         )
         if self._store is not None:
             # Durability before acknowledgment: if the accepted-job record
@@ -580,34 +593,50 @@ class JobQueue:
                 await self._prepare_job(job)
             if self._job_context is not None:
                 ownership.enter_context(self._job_context(job))
+            if job.execution is not None:
+
+                def receive_artifacts(artifacts: tuple[SavedArtifact, ...]) -> None:
+                    job.artifacts = artifacts
+
+                job.execution = replace(job.execution, on_artifacts=receive_artifacts)
             job.execution_started_at = time.time()
-            if job.compiled_graph is not None:
-                result = await self._engine.run_compiled(
-                    job.compiled_graph,
-                    run_id=job.run_id,
-                    attempt_id=job.attempt,
-                    execution=job.execution,
-                    export_snapshot=job.export_snapshot,
-                    preview_policy=job.preview_policy,
-                    attention_config=job.attention_config,
-                    single_job_multi_gpu=job.single_job_multi_gpu,
-                    cache_enabled=job.cache_enabled,
-                )
-            else:
-                result = await self._engine.run(
-                    job.graph,
-                    job.targets,
-                    run_id=job.run_id,
-                    attempt_id=job.attempt,
-                    execution=job.execution,
-                    export_snapshot=job.export_snapshot,
-                    preview_policy=job.preview_policy,
-                    attention_config=job.attention_config,
-                    single_job_multi_gpu=job.single_job_multi_gpu,
-                    cache_enabled=job.cache_enabled,
-                )
+            with executing_workflow():
+                if job.compiled_graph is not None:
+                    result = await self._engine.run_compiled(
+                        job.compiled_graph,
+                        run_id=job.run_id,
+                        attempt_id=job.attempt,
+                        execution=job.execution,
+                        export_snapshot=job.export_snapshot,
+                        preview_policy=job.preview_policy,
+                        attention_config=job.attention_config,
+                        single_job_multi_gpu=job.single_job_multi_gpu,
+                        cache_enabled=job.cache_enabled,
+                    )
+                else:
+                    result = await self._engine.run(
+                        job.graph,
+                        job.targets,
+                        run_id=job.run_id,
+                        attempt_id=job.attempt,
+                        execution=job.execution,
+                        export_snapshot=job.export_snapshot,
+                        preview_policy=job.preview_policy,
+                        attention_config=job.attention_config,
+                        single_job_multi_gpu=job.single_job_multi_gpu,
+                        cache_enabled=job.cache_enabled,
+                    )
             if self._complete_result is not None:
-                result = await self._complete_result(job, result)
+                completion = asyncio.ensure_future(self._complete_result(job, result))
+                cancelled = False
+                while not completion.done():
+                    try:
+                        await asyncio.shield(completion)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                result = completion.result()
+                if cancelled:
+                    raise asyncio.CancelledError
             job.result = result
         except asyncio.CancelledError:
             terminal_state = "cancelled"
@@ -654,6 +683,7 @@ class JobQueue:
                     {
                         "code": hint.code,
                         "message": self._clean(hint.message),
+                        **({"inputId": hint.input_id} if hint.input_id is not None else {}),
                         **(
                             {"suggestion": self._clean(hint.suggestion)}
                             if hint.suggestion is not None

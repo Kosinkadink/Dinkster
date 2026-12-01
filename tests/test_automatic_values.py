@@ -6,16 +6,23 @@ from __future__ import annotations
 
 import asyncio
 import time
+import wave
 from collections.abc import Mapping, Sequence
+from fractions import Fraction
+from io import BytesIO
 from pathlib import Path
+from typing import Any, cast
 
+import av
+import numpy as np
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from dinkster_assets import AssetVault, LibraryStore
 from dinkster_assets.model import AssetRef
-from dinkster_assets.value import ASSET_TYPE
+from dinkster_assets.value import ASSET_TYPE, register_asset_type
 from dinkster_caches import MemoryLRUCache
 from dinkster_engine import Engine
-from dinkster_engine.automatic import resolve_automatic
+from dinkster_engine.automatic import resolve_automatic, resolve_run_values
 from dinkster_graph import Graph, GraphNode, Link, graph_to_wire
 from dinkster_schema import (
     Input,
@@ -27,11 +34,13 @@ from dinkster_schema import (
     build_schemas,
 )
 from dinkster_schema.body import Formula, Lookup, State, lookup
-from dinkster_schema.model import AssetWidget
-from dinkster_server import STATE_KEY, create_app
+from dinkster_schema.model import AssetWidget, NumberWidget
+from dinkster_server import STATE_KEY, Principal, ServerLibrary, create_app
+from dinkster_server.auth import StaticBearerAuthenticator
 from dinkster_server.history import HistoryStore, record_from_job
 from dinkster_values import TypeRegistry, register_core_types
 from dinkster_workers import InProcessWorker
+from PIL import Image
 
 import dinkster.compose
 from dinkster.compose import PackSpec, ServingComposer
@@ -156,13 +165,37 @@ class Unreadable(Node):
         return cls.outputs(fps_out=fps)
 
 
-NODES = [FrameRate, Number, LookedUp, FromFile, Unreadable]
+class FileFacts(Node):
+    @classmethod
+    def define_schema(cls) -> NodeSchema:
+        return NodeSchema(
+            node_type="test.file_facts",
+            output_node=True,
+            body=(
+                Input("file", TypeExpr.concrete(ASSET_TYPE), widget=AssetWidget()),
+                Input("width", INT, default=-1, automatic=Formula("width(file)")),
+                Input("frames", INT, default=-1, automatic=Formula("frames(file)")),
+                Input("fps", FLOAT, default=-1.0, automatic=Formula("fps(file)")),
+                Input("duration", FLOAT, default=-1.0, automatic=Formula("duration(file)")),
+                Output("width_out", INT),
+            ),
+        )
+
+    @classmethod
+    def execute(
+        cls, *, file: AssetRef, width: int, frames: int, fps: float, duration: float
+    ) -> Mapping[str, object]:
+        return cls.outputs(width_out=width)
+
+
+NODES = [FrameRate, Number, LookedUp, FromFile, Unreadable, FileFacts]
 SCHEMAS = build_schemas(NODES)
 
 
 def make_engine(on_event: object = None) -> Engine:
     registry = TypeRegistry()
     register_core_types(registry)
+    register_asset_type(registry)
     return Engine(
         schemas=SCHEMAS,
         registry=registry,
@@ -224,6 +257,10 @@ def make_engine(on_event: object = None) -> Engine:
         (
             lambda: (Input("a", FLOAT, default=1.0, automatic=Formula("a + 1")),),
             r"automatic fields read each other \(a -> a\)",
+        ),
+        (
+            lambda: (Input("min", FLOAT, default=1.0, automatic=Formula("min(min, 1)")),),
+            r"automatic fields read each other \(min -> min\)",
         ),
     ],
 )
@@ -329,6 +366,172 @@ def test_a_value_that_cannot_be_worked_out_runs_with_the_default() -> None:
     run_scenario(scenario())
 
 
+def test_unanswered_numeric_fix_uses_and_keeps_only_the_runs_corrected_value(
+    tmp_path: Path,
+) -> None:
+    received: list[tuple[int, int, int, int]] = []
+
+    class Limited(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                "test.limited",
+                output_node=True,
+                body=(
+                    Input("cap", INT, default=2, automatic=Formula("4")),
+                    Input("amount", INT, default=1, widget=NumberWidget(min=1, max=Formula("cap"))),
+                    Input(
+                        "grid",
+                        INT,
+                        default=1,
+                        widget=NumberWidget(min=-5, max=12, step=4, offset=-3),
+                    ),
+                    Input("double", INT, default=0, automatic=Formula("amount * 2")),
+                    Output("out", INT),
+                ),
+            )
+
+        @classmethod
+        def execute(cls, *, amount: int, grid: int, cap: int, double: int) -> Mapping[str, object]:
+            received.append((amount, grid, cap, double))
+            return cls.outputs(out=amount)
+
+    schemas = build_schemas([Limited])
+
+    def engine(on_event: object = None) -> Engine:
+        registry = TypeRegistry()
+        register_core_types(registry)
+        return Engine(
+            schemas=schemas,
+            registry=registry,
+            worker=InProcessWorker(build_node_types([Limited]), registry),
+            cache=MemoryLRUCache(),
+            on_event=on_event,  # type: ignore[arg-type]
+        )
+
+    async def scenario() -> None:
+        store = HistoryStore(tmp_path / "numeric-history.sqlite")
+        original = Graph({"n": GraphNode("test.limited", {"amount": 7, "grid": 3})})
+        submitted = _submit(original, "corrected")
+        expected = [
+            {"nodeId": "n", "inputId": "amount", "value": 4, "source": "number-outside-limits"},
+            {"nodeId": "n", "inputId": "grid", "value": 1, "source": "number-outside-limits"},
+        ]
+        async with TestClient(TestServer(create_app(engine, schemas, history=store))) as client:
+            response = await client.post("/api/jobs", json=submitted)
+            assert response.status == 202, await response.text()
+            accepted = await response.json()
+            assert accepted["correctedValues"] == expected
+            job = await _finished(client, "corrected")
+            assert job["state"] == "completed", job
+            assert received == [(4, 1, 4, 8)]
+            assert job["correctedValues"] == expected
+            assert job["automaticValues"] == [
+                {"nodeId": "n", "inputId": "cap", "value": 4, "source": "worked-out"},
+                {"nodeId": "n", "inputId": "double", "value": 8, "source": "worked-out"},
+            ]
+            by_ref = await (await client.get(f"/api/jobs/by-ref/{job['jobRef']}")).json()
+            assert by_ref["correctedValues"] == expected
+            assert original.nodes["n"].inputs == {"amount": 7, "grid": 3}  # type: ignore[union-attr]
+            assert submitted == _submit(original, "corrected")
+
+            # Equivalent valid input reuses the effective value's cache entry,
+            # without claiming a correction that did not occur in this run.
+            await client.post(
+                "/api/jobs",
+                json=_submit(Graph({"n": GraphNode("test.limited", {"amount": 4})}), "valid"),
+            )
+            valid = await _finished(client, "valid")
+            assert valid["state"] == "completed", valid
+            assert "correctedValues" not in valid
+            assert received == [(4, 1, 4, 8)]
+
+            await client.post(
+                "/api/jobs",
+                json=_submit(Graph({"n": GraphNode("test.limited", {"amount": -2})}), "lower"),
+            )
+            lower = await _finished(client, "lower")
+            assert lower["state"] == "completed", lower
+            assert received == [(4, 1, 4, 8), (1, 1, 4, 2)]
+            assert lower["correctedValues"] == [{**expected[0], "value": 1}]
+            run_id = job["jobRef"]
+            assert isinstance(run_id, str)
+
+        reopened = HistoryStore(tmp_path / "numeric-history.sqlite")
+        try:
+            record = reopened.get("local", run_id)
+            assert record is not None
+            assert record.to_wire()["correctedValues"] == expected
+        finally:
+            reopened.close()
+
+    run_scenario(scenario())
+
+
+def test_circular_numeric_limit_is_unknown_and_other_limits_settle_first() -> None:
+    received: list[tuple[int, int, int, int]] = []
+
+    class DependentLimits(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                "test.dependent_limits",
+                output_node=True,
+                body=(
+                    Input("amount", INT, default=1, widget=NumberWidget(max=Formula("cap"))),
+                    Input("cap", INT, default=2, automatic=Formula("amount - 1")),
+                    Input("dependent", INT, default=1, widget=NumberWidget(max=Formula("other"))),
+                    Input("other", INT, default=1, widget=NumberWidget(max=4)),
+                    Output("out", INT),
+                ),
+            )
+
+        @classmethod
+        def execute(
+            cls, *, amount: int, cap: int, dependent: int, other: int
+        ) -> Mapping[str, object]:
+            received.append((amount, cap, dependent, other))
+            return cls.outputs(out=amount)
+
+    schemas = build_schemas([DependentLimits])
+
+    def engine(on_event: object = None) -> Engine:
+        registry = TypeRegistry()
+        register_core_types(registry)
+        return Engine(
+            schemas=schemas,
+            registry=registry,
+            worker=InProcessWorker(build_node_types([DependentLimits]), registry),
+            cache=MemoryLRUCache(),
+            on_event=on_event,  # type: ignore[arg-type]
+        )
+
+    async def scenario() -> None:
+        original = Graph(
+            {"n": GraphNode("test.dependent_limits", {"amount": 7, "dependent": 6, "other": 7})}
+        )
+        async with TestClient(TestServer(create_app(engine, schemas))) as client:
+            response = await client.post("/api/jobs", json=_submit(original, "circular"))
+            assert response.status == 202, await response.text()
+            job = await _finished(client, "circular")
+            assert job["state"] == "completed", job
+            assert received == [(7, 6, 4, 4)]
+            assert job["automaticValues"] == [
+                {"nodeId": "n", "inputId": "cap", "value": 6, "source": "worked-out"}
+            ]
+            assert job["correctedValues"] == [
+                {"nodeId": "n", "inputId": name, "value": 4, "source": "number-outside-limits"}
+                for name in ("dependent", "other")
+            ]
+            assert original.nodes["n"].inputs == {  # type: ignore[union-attr]
+                "amount": 7,
+                "dependent": 6,
+                "other": 7,
+            }
+
+    run_scenario(scenario())
+
+
 def test_only_nodes_of_the_requested_run_are_worked_out() -> None:
     graph = Graph(
         {
@@ -415,6 +618,7 @@ def test_the_lookups_of_a_run_are_called_side_by_side_within_the_limit() -> None
 
 def test_a_queued_run_asks_the_packs_lookup_and_records_its_answer(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     monkeypatch.setattr(dinkster.compose, "LOOKUP_TIME_LIMIT", 1.0)
@@ -435,11 +639,21 @@ def test_a_queued_run_asks_the_packs_lookup_and_records_its_answer(
                 choice_owners=composition.choice_owners,
                 lookup_dispatch=composer.call_lookup,
                 lookup_marks=composer.lookup_marks,
+                library=ServerLibrary(
+                    AssetVault(tmp_path / "vault"), LibraryStore(tmp_path / "library.sqlite")
+                ),
             )
             async with TestClient(TestServer(app)) as client:
                 rate = "dev.automatic.lookup_rate"
                 video_rate = "dev.automatic.video_rate"
-                clip = {**VIDEO, "name": "clip_25fps.mp4"}
+                uploaded = await client.post("/api/assets", data=b"video lookup input")
+                assert uploaded.status == 201, await uploaded.text()
+                clip = {
+                    **VIDEO,
+                    "digest": (await uploaded.json())["digest"],
+                    "name": "clip_25fps.mp4",
+                    "size": len(b"video lookup input"),
+                }
                 graph = Graph(
                     {
                         "answered": GraphNode(rate, {"rate": 100.0, "delay": 0.0}),
@@ -567,5 +781,170 @@ def test_a_formula_refused_while_working_out_gives_the_default_and_the_run_goes_
                     "reason": "failed",
                 }
             ]
+
+    run_scenario(scenario())
+
+
+def test_automatic_formulas_and_lookups_use_the_picked_files_facts() -> None:
+    schema = NodeSchema(
+        node_type="test.file_facts",
+        output_node=True,
+        body=(
+            Input("file", TypeExpr.concrete(ASSET_TYPE), required=False, widget=AssetWidget()),
+            Input("width", INT, default=-1, automatic=Formula("width(file)")),
+            Input("fps", FLOAT, default=-1.0, automatic=Formula("fps(file)")),
+            Input(
+                "quarter",
+                FLOAT,
+                default=-1.0,
+                automatic=Lookup(source_rate, args=(Formula("frames(file)"),)),
+            ),
+            Input("filename", STRING, default="unknown", automatic=Formula("filename(file)")),
+            Input("kind", STRING, default="unknown", automatic=Formula("kind(file)")),
+            Output("out", FLOAT),
+        ),
+    )
+    image = {**VIDEO, "digest": "blake3:" + "b" * 64, "name": "two.png", "mediaType": "image/png"}
+    unavailable = {**VIDEO, "digest": "blake3:" + "c" * 64}
+    graph = Graph(
+        {
+            "video": GraphNode(schema.node_type, {"file": {**VIDEO, "name": "folder/one.mp4"}}),
+            "renamed": GraphNode(
+                schema.node_type, {"file": {**VIDEO, "name": "C:\\files\\other.mp4"}}
+            ),
+            "image": GraphNode(schema.node_type, {"file": image}),
+            "unavailable": GraphNode(schema.node_type, {"file": unavailable}),
+            "wired": GraphNode(schema.node_type, {"file": Link("video", "out")}),
+        }
+    )
+
+    async def answer(_node_type: str, _function: str, args: Sequence[object]) -> object:
+        value = args[0]
+        assert isinstance(value, (int, float))
+        return source_rate(value)
+
+    resolved, records, _ = asyncio.run(
+        resolve_run_values(
+            graph,
+            list(graph.nodes),
+            {schema.node_type: schema},
+            call_lookup=answer,
+            file_facts={
+                str(VIDEO["digest"]): {"width": 16, "frames": 7, "fps": 25.0, "filename": "wrong"},
+                str(image["digest"]): {"width": 13, "frames": 1},
+            },
+        )
+    )
+    expected = {
+        "video": (16, 25.0, 1.75, "one.mp4", "video"),
+        "renamed": (16, 25.0, 1.75, "other.mp4", "video"),
+        "image": (13, -1.0, 0.25, "two.png", "image"),
+        "unavailable": (-1, -1.0, -1.0, "clip.mp4", "video"),
+        "wired": (-1, -1.0, -1.0, "unknown", "unknown"),
+    }
+    fields = ("width", "fps", "quarter", "filename", "kind")
+    used = {(record.node_id, record.input_id): record.value for record in records}
+    for node_id, values in expected.items():
+        assert tuple(used[node_id, field] for field in fields) == values
+        node = resolved.nodes[node_id]
+        assert isinstance(node, GraphNode)
+        assert tuple(node.inputs[field] for field in fields) == values
+
+
+@pytest.mark.parametrize("kind", ["image", "video", "audio", "text"])
+def test_queue_uses_the_same_source_facts_as_asset_metadata(tmp_path: Path, kind: str) -> None:
+    async def scenario() -> None:
+        library = ServerLibrary(
+            vault=AssetVault(tmp_path / "vault"), store=LibraryStore(tmp_path / "library.sqlite")
+        )
+        authenticator = StaticBearerAuthenticator(
+            {
+                "test-token": Principal(
+                    "reader",
+                    {
+                        "a": frozenset({"assets:read", "assets:write", "jobs:submit", "jobs:read"}),
+                        "b": frozenset({"assets:read", "jobs:submit"}),
+                    },
+                )
+            }
+        )
+        async with TestClient(
+            TestServer(
+                create_app(make_engine, SCHEMAS, library=library, authenticator=authenticator)
+            ),
+            headers={"Authorization": "Bearer test-token"},
+        ) as client:
+            source = BytesIO()
+            if kind == "image":
+                Image.new("RGB", (13, 7), "red").save(source, format="PNG")
+                expected = {"width": 13, "height": 7, "frames": 1}
+            elif kind == "video":
+                with av.open(source, "w", format="mp4") as opened:
+                    output = cast(Any, opened)
+                    stream = output.add_stream("libx264", rate=Fraction(25))
+                    stream.width, stream.height = 32, 16
+                    stream.pix_fmt = "yuv420p"
+                    for index in range(7):
+                        frame = av.VideoFrame.from_ndarray(
+                            np.full((16, 32, 3), index * 20, dtype=np.uint8), format="rgb24"
+                        )
+                        for packet in stream.encode(frame):
+                            output.mux(packet)
+                    for packet in stream.encode():
+                        output.mux(packet)
+                expected = {"width": 32, "height": 16, "frames": 7, "fps": 25.0, "duration": 0.28}
+            elif kind == "audio":
+                with wave.open(source, "wb") as audio:
+                    audio.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+                    audio.writeframes(b"\0\0" * 2400)
+                expected = {"duration": 0.3}
+            else:
+                source.write(b"not media")
+                expected = {}
+            data = source.getvalue()
+            uploaded = await client.post("/api/assets?scope=a", data=data)
+            assert uploaded.status == 201
+            digest = (await uploaded.json())["digest"]
+            reference = {
+                "digest": digest,
+                "name": "wrong.txt",
+                "size": len(data),
+                "mediaType": "application/octet-stream",
+            }
+            graph = Graph({"n": GraphNode("test.file_facts", {"file": reference})})
+            for warm in (False, True):
+                if warm:
+                    metadata = await client.get(f"/api/assets/{digest}/metadata?scope=a")
+                    assert metadata.status == 200
+                    assert (await metadata.json())["metadata"].get("facts", {}) == expected
+                denied = await client.post(
+                    "/api/jobs?scope=a",
+                    json={**_submit(graph, "denied"), "scope": "b"},
+                )
+                assert denied.status == 409, await denied.text()
+                assert (await denied.json())["error"] == "assets-missing"
+            metadata = await client.get(f"/api/assets/{digest}/metadata?scope=a")
+            assert metadata.status == 200
+            assert (await metadata.json())["metadata"].get("facts", {}) == expected
+            submitted = await client.post(
+                "/api/jobs", json={**_submit(graph, "facts"), "scope": "a"}
+            )
+            assert submitted.status == 202, await submitted.text()
+            job = await _finished(client, "facts")
+            assert job["state"] == "completed", job
+            records = {
+                row["inputId"]: row for row in cast(list[dict[str, object]], job["automaticValues"])
+            }
+            for fact in ("width", "frames", "fps", "duration"):
+                if fact in expected:
+                    assert records[fact] == {
+                        "nodeId": "n",
+                        "inputId": fact,
+                        "value": expected[fact],
+                        "source": "worked-out",
+                    }
+                else:
+                    assert records[fact]["value"] == -1
+                    assert records[fact]["reason"] == "unknown"
 
     run_scenario(scenario())

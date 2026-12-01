@@ -9,6 +9,7 @@ dependencies = [
     "comfy-angle==0.1.1; sys_platform != 'darwin' or platform_machine == 'arm64'",
     "comfy-aimdo==0.6.0",
     "comfy-kitchen==0.2.41",
+    "cryptography>=44",
     "dinkster-api==0.0.18",
     "dinkster-engine==0.0.18",
     "dinkster-token-verifier==0.1.2",
@@ -54,6 +55,7 @@ angle = [
 release-publication = ["boto3>=1.40,<2", "dinkster-supervisor"]
 dev = [
     "boto3>=1.40,<2",
+    "dinkster-frontend==0.1.1.dev916",
     "dinkster-supervisor",
     "hypothesis>=6",
     "onnxruntime==1.29.0",
@@ -107,6 +109,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.dinkster]
+base-worker-protocols = [14, 15]
 engine-capabilities = ["bound-endpoint/1", "build-metadata/1", "library-helper/1", "library-overlap/1", "node-table-record/1"]
 library-api = 1
 library-capabilities = ["projects", "changes", "changes.head", "index.scan", "index.progress", "index.scan.selected", "records.list", "records.migrate", "projects.needs.workflows", "projects.pack-selection"]

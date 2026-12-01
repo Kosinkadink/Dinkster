@@ -38,6 +38,16 @@ _SETTING_FIELDS = {
     "jobs": {"maxRunningJobs"},
     "logging": {"level", "overrides"},
 }
+SETTING_DEFAULTS: dict[str, object] = {
+    "memory-budgets": {},
+    "memory-headroom": 256 * 1024**2,
+    "aimdo-policy": "auto",
+    "dtype-policy": {"diffusion": "auto", "textEncoder": "auto", "vae": "auto"},
+    "fp8-matmul": False,
+    "worker-comfy-args": (),
+    "jobs": {"maxRunningJobs": 1},
+    "logging": {"level": "info", "overrides": {}},
+}
 _MUTABILITY = {
     "memory-budgets": "live",
     "memory-headroom": "live",
@@ -274,6 +284,22 @@ def normalize_features(value: object) -> dict[str, dict[str, bool]]:
     return features
 
 
+def _normalize_override(category: str, value: object) -> object:
+    if category in _SETTING_FIELDS:
+        body = _object(value, category)
+        unknown = set(body) - _SETTING_FIELDS[category]
+        if unknown:
+            raise SettingsError(f"unknown {category} fields: {sorted(unknown)}")
+        normalized = cast(
+            "dict[str, object]",
+            normalize_setting(
+                category, {**cast("dict[str, object]", SETTING_DEFAULTS[category]), **body}
+            ),
+        )
+        return {key: normalized[key] for key in body}
+    return normalize_setting(category, value)
+
+
 def load_settings(
     path: Path | LibraryClient, *, environment: str | None = None
 ) -> dict[str, object]:
@@ -299,7 +325,15 @@ def load_settings(
         return {
             category: normalize_features(value)
             if category == "features"
-            else normalize_setting(category, value)
+            else normalize_setting(
+                category,
+                {
+                    **cast("dict[str, object]", SETTING_DEFAULTS[category]),
+                    **_object(value, category),
+                }
+                if category in _SETTING_FIELDS
+                else value,
+            )
             for category, value in body.items()
         }
     except SettingsError as exc:
@@ -332,6 +366,11 @@ def _shared_settings(document: Mapping[str, object]) -> dict[str, object]:
                         for name, level in _object(value["overrides"], "logging.overrides").items()
                         if name == "dinkster" or name.startswith("dinkster.")
                     }
+                    if not value["overrides"]:
+                        value.pop("overrides")
+                if not value:
+                    continue
+                value = {**cast("dict[str, object]", SETTING_DEFAULTS[category]), **value}
             values[category] = normalize_setting(category, value)
     return values
 
@@ -349,12 +388,17 @@ class RuntimeSettings:
         persisted_values: Mapping[str, object] | None = None,
         features: object = None,
         environment: str | None = None,
+        defaults: Mapping[str, object] | None = None,
     ) -> None:
         category_set = set(SETTINGS_CATEGORIES)
         if set(values) != category_set or set(sources) != category_set:
             raise ValueError("runtime settings must initialize every category")
         self._values = {
             category: normalize_setting(category, value) for category, value in values.items()
+        }
+        self._defaults = {
+            category: normalize_setting(category, value)
+            for category, value in {**SETTING_DEFAULTS, **(defaults or {})}.items()
         }
         self._sources = dict(sources)
         self._granted = frozenset(granted)
@@ -391,7 +435,7 @@ class RuntimeSettings:
         self._runtime_values = {
             category: normalize_features(value)
             if category == "features"
-            else normalize_setting(category, value)
+            else _normalize_override(category, value)
             for category, value in (persisted_values or {}).items()
         }
         self._governor: MemoryGovernor | None = None
@@ -486,6 +530,7 @@ class RuntimeSettings:
         persistent = self._path is not None or self._helper is not None
         return {
             "value": deepcopy(self._values[category]),
+            "default": deepcopy(self._defaults[category]),
             "source": source,
             "mutability": _MUTABILITY[category],
             "writable": category in self._granted,
@@ -522,9 +567,79 @@ class RuntimeSettings:
         elif self._path is not None:
             self._write(staged)
 
+        self._apply(category, value)
+        self._sources[category] = "runtime"
+        self._runtime_values = staged
+        return self.section(category)
+
+    def clear(self, category: str, field: str | None = None) -> dict[str, object]:
+        if category not in _CATEGORY_SET:
+            raise SettingsError(f"unknown settings category: {category!r}")
+        if field is not None and field not in _SETTING_FIELDS.get(category, set()):
+            raise SettingsError(f"unknown {category} field: {field!r}")
+        value = deepcopy(self._defaults[category])
+        staged = dict(self._runtime_values)
+        if field is not None:
+            remaining = {
+                key: item
+                for key, item in cast("dict[str, object]", self._values[category]).items()
+                if key != field and item != cast("dict[str, object]", value)[key]
+            }
+            value = {**cast("dict[str, object]", value), **remaining}
+            if remaining:
+                staged[category] = remaining
+            else:
+                staged.pop(category, None)
+        else:
+            staged.pop(category, None)
+        if self._helper is not None:
+            # Remove only this engine's fields, preserving extensions owned by other clients.
+            if category in _SETTING_FIELDS:
+                previous = _object(self._shared_values.get(category, {}), category)
+                fields = {field} if field is not None else _SETTING_FIELDS[category]
+                remove = [
+                    [category, key] for key in fields if key != "overrides" and key in previous
+                ]
+                if "overrides" in fields:
+                    remove.extend(
+                        [category, "overrides", name]
+                        for name in _object(previous.get("overrides", {}), "logging.overrides")
+                        if name == "dinkster" or name.startswith("dinkster.")
+                    )
+            else:
+                remove = [[category]]
+            record = cast(
+                "dict[str, object]",
+                self._helper.call(
+                    "settings.patch",
+                    environment=self._environment,
+                    revision=self._shared_revision,
+                    patch={category: staged[category]} if category in staged else {},
+                    remove=remove,
+                )["settings"],
+            )
+            self._shared_values = cast("dict[str, object]", record["values"])
+            self._shared_revision = cast(int, record["revision"])
+        elif self._path is not None:
+            self._write(staged)
+        self._apply(category, value)
+        self._sources[category] = (
+            "runtime"
+            if category in staged
+            else "config"
+            if self._defaults[category] != SETTING_DEFAULTS[category]
+            else "default"
+        )
+        self._runtime_values = staged
+        return self.section(category)
+
+    def _apply(self, category: str, value: object) -> None:
         if category == "memory-budgets":
             if self._governor is None:
                 raise RuntimeError("memory-budgets require a memory governor")
+            for device in cast("dict[str, int]", self._values[category]):
+                if device not in cast("dict[str, int]", value):
+                    self._governor.clear_budget(device)
             for device, nbytes in cast("dict[str, int]", value).items():
                 self._governor.set_budget(device, nbytes)
         elif category == "jobs":
@@ -545,11 +660,8 @@ class RuntimeSettings:
                 os.environ.pop(LOG_OVERRIDES_ENV, None)
 
         self._values[category] = value
-        self._sources[category] = "runtime"
-        self._runtime_values = staged
         if category == "memory-headroom" and self._memory_headroom_changed is not None:
             self._memory_headroom_changed(cast("int", value))
-        return self.section(category)
 
     def _write(self, values: Mapping[str, object]) -> None:
         assert self._path is not None
@@ -600,18 +712,14 @@ async def handle_settings_update(request: web.Request) -> web.Response:
             status=403,
         )
     try:
-        body = await request.json()
-    except json.JSONDecodeError as exc:
-        return web.json_response(
-            {
-                "error": "invalid-settings",
-                "category": category,
-                "message": f"invalid JSON: {exc}",
-            },
-            status=400,
-        )
-    try:
-        section = settings.update(category, body)
+        if request.method == "DELETE":
+            section = settings.clear(category, request.query.get("field"))
+        else:
+            try:
+                body = await request.json()
+            except json.JSONDecodeError as exc:
+                raise SettingsError(f"invalid JSON: {exc}") from exc
+            section = settings.update(category, body)
     except LibraryError as exc:
         return web.json_response({"error": str(exc)}, status=409 if exc.code == "stale" else 503)
     except SettingsError as exc:
@@ -633,3 +741,4 @@ def add_settings_routes(app: web.Application, settings: RuntimeSettings) -> None
     app[SETTINGS_KEY] = settings
     app.router.add_get("/api/settings", handle_settings)
     app.router.add_put("/api/settings/{category}", handle_settings_update)
+    app.router.add_delete("/api/settings/{category}", handle_settings_update)
