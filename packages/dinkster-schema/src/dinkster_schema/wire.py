@@ -1452,6 +1452,8 @@ def _signature_row(
         entry["rows"] = _signature_rows(row.rows, schema, strip)
         if row.type_variable:
             entry["typeVariable"] = row.type_variable
+        if row.default is not None:
+            entry["default"] = row.default
         return entry
     assert isinstance(row, body.Described)
     entry = {
@@ -2434,6 +2436,8 @@ def body_row_to_wire(row: body.BodyRow | body.Use, wire_version: int) -> dict[st
         wire["required"] = bool(row.required)
         if row.type_variable:
             wire["typeVariable"] = row.type_variable
+        if row.default is not None:
+            wire["default"] = row.default
         return wire
     assert isinstance(row, body.Described)
     wire = _common_to_wire(row, {"kind": "described", "id": row.id})
@@ -2612,7 +2616,15 @@ def body_row_from_wire(data: dict[str, Any], wire_version: int) -> body.BodyRow 
             **cast("Any", _common_from_wire(rest, "choice")),
         )
     if kind == "typeChoice":
-        allowed = _COMMON | {"id", "variants", "type", "rows", "required", "typeVariable"}
+        allowed = _COMMON | {
+            "id",
+            "variants",
+            "type",
+            "rows",
+            "required",
+            "typeVariable",
+            "default",
+        }
         _reject_unknown_fields(rest, frozenset(allowed), "typeChoice")
         variants: list[body.Variant] | None = None
         if "variants" in rest:
@@ -2644,6 +2656,9 @@ def body_row_from_wire(data: dict[str, Any], wire_version: int) -> body.BodyRow 
             rows=_rows_from_wire(rest.get("rows", []), "typeChoice.rows", wire_version),
             required=_expect_bool(rest.get("required"), "typeChoice.required"),
             type_variable=_expect_str(rest.get("typeVariable", ""), "typeChoice.typeVariable"),
+            default=None
+            if "default" not in rest
+            else _expect_str(rest["default"], "typeChoice.default"),
             **cast("Any", _common_from_wire(rest, "typeChoice")),
         )
     if kind == "described":

@@ -252,6 +252,66 @@ def test_slot_variant_switch_is_a_cache_miss_even_with_same_shape() -> None:
     run_scenario(scenario())
 
 
+def test_type_choice_passes_through_a_scalar_or_whole_list() -> None:
+    class PassThrough(Node):
+        calls: list[object] = []
+
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                node_type="test.shape-pass",
+                body=(
+                    TypeChoice(
+                        "source",
+                        variants=(
+                            Variant("one", STRING),
+                            Variant("many", TypeExpr.list_of(STRING)),
+                        ),
+                        type_variable="T",
+                        default="one",
+                    ),
+                    Output("out", TypeExpr.variable("T")),
+                ),
+            )
+
+        @classmethod
+        def execute(cls, *, source: SlotValue) -> Mapping[str, object]:
+            cls.calls.append(source.value)
+            return cls.outputs(out=source.value)
+
+    async def scenario() -> None:
+        registry = TypeRegistry()
+        register_core_types(registry)
+        engine = Engine(
+            schemas=build_schemas([PassThrough]),
+            registry=registry,
+            worker=InProcessWorker(build_node_types([PassThrough]), registry),
+            cache=MemoryLRUCache(),
+        )
+        for variant, value, type_id in (
+            (None, "default scalar", "STRING"),
+            ("one", "single", "STRING"),
+            ("many", ["first", "middle", "last"], "list<STRING>"),
+            ("many", [], "list<STRING>"),
+        ):
+            graph = Graph(
+                nodes={
+                    "n": GraphNode(
+                        "test.shape-pass",
+                        {"source": value},
+                        slot_variants={} if variant is None else {"source": variant},
+                    )
+                }
+            )
+            result = await engine.run(graph_from_wire(graph_to_wire(graph)), ["n"])
+            output = result.outputs["n"]["out"]
+            assert output.type_id == type_id
+            assert output.resolve() == value
+        assert PassThrough.calls == ["default scalar", "single", ["first", "middle", "last"], []]
+
+    run_scenario(scenario())
+
+
 def test_connected_type_mismatch_is_diagnosed_never_redispatched() -> None:
     # The stored choice is authoritative for the interface: a producer whose
     # type disagrees gets the SAME advisory type-mismatch diagnostic as any

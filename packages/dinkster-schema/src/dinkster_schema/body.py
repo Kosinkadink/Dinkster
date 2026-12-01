@@ -1168,7 +1168,10 @@ class TypeChoice:
 
     Exactly one of ``variants`` (a closed list of types, the document stores
     the chosen key) and ``type`` (an open pin of that type). ``rows`` are
-    present under every variant."""
+    present under every variant. ``type_variable`` binds the whole chosen
+    type, including list/asset/stream structure. ``default`` names a required
+    choice's variant while no selection or input is present; it supplies a
+    type, not a value for the required input."""
 
     id: str
     variants: tuple[Variant, ...] | None = None
@@ -1179,6 +1182,7 @@ class TypeChoice:
     label: str = ""
     tooltip: str = ""
     visible: FlagOrFormula = True
+    default: str | None = None
 
     def __post_init__(self) -> None:
         check_id(self.id, "type choice id")
@@ -1197,10 +1201,16 @@ class TypeChoice:
             keys = [variant.key for variant in self.variants]
             if len(set(keys)) != len(keys):
                 raise ValueError(f"type choice {self.id}: duplicate variant keys")
+            if self.default is not None and self.default not in keys:
+                raise ValueError(f"type choice {self.id}: default must name one of its variants")
+            if self.default is not None and not self.required:
+                raise ValueError(f"type choice {self.id}: default needs a required choice")
             if self.type_variable and not self.required:
                 raise ValueError(f"type choice {self.id}: type_variable needs a required choice")
         else:
             assert self.type is not None
+            if self.default is not None:
+                raise ValueError(f"type choice {self.id}: default needs variants")
             if self.type_variable:
                 raise ValueError(f"type choice {self.id}: type_variable needs variants")
             if self.required:

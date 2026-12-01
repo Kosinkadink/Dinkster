@@ -48,9 +48,12 @@ from dinkster_api.v1 import (
     Output,
     Rule,
     SaveTargetWidget,
+    SlotValue,
     StringWidget,
+    TypeChoice,
     TypeExpr,
     TypeRegistry,
+    Variant,
     register_asset_type,
     register_save_target_type,
     resolver_from_env,
@@ -411,6 +414,29 @@ class GalleryLists(Node):
         return cls.outputs(list_out=list(list_req))
 
 
+class GalleryImagePass(Node):
+    @classmethod
+    def define_schema(cls) -> NodeSchema:
+        return NodeSchema(
+            node_type="dev.gallery.image_pass",
+            display_name="Test node: Image pass through",
+            category="dev/gallery",
+            body=(
+                TypeChoice(
+                    "source",
+                    variants=(Variant("one", IMAGE), Variant("many", TypeExpr.list_of(IMAGE))),
+                    type_variable="T",
+                    default="one",
+                ),
+                Output("image", TypeExpr.variable("T"), preview=True),
+            ),
+        )
+
+    @classmethod
+    def execute(cls, *, source: SlotValue) -> Mapping[str, object]:
+        return cls.outputs(image=source.value)
+
+
 class GalleryPairLists(Node):
     @classmethod
     def define_schema(cls) -> NodeSchema:
@@ -500,6 +526,7 @@ GALLERY_NODES: list[type[Node]] = [
     GallerySource,
     GallerySockets,
     GalleryLists,
+    GalleryImagePass,
     GalleryPairLists,
     GalleryMatch,
     GalleryExoticOut,
