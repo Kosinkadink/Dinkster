@@ -136,12 +136,17 @@ def inventory(client, scope: str = "engine") -> tuple[dict[str, int], list[tuple
             continue
         data = client.get_object(Bucket=os.environ["R2_BUCKET"], Key=key)["Body"].read()
         identity = "sha256:" + hashlib.sha256(data).hexdigest()
-        if scope == "tools":
-            manifest = validate_tools_manifest(data, identity[7:])
-            name = f"{manifest['label']}-{identity[7:15]}"
-        else:
-            manifest = validate_manifest(data, identity, None)
-            name, _ = engine_publication_names(manifest, identity, "nightly")
+        try:
+            if scope == "tools":
+                manifest = validate_tools_manifest(data, identity[7:])
+                name = f"{manifest['label']}-{identity[7:15]}"
+            else:
+                manifest = validate_manifest(data, identity, None)
+                name, _ = engine_publication_names(manifest, identity, "nightly")
+        except ValueError as error:
+            raise ValueError(
+                f"invalid {scope} inventory manifest {key} ({identity}): {error}"
+            ) from error
         if key != f"{scope}/{name}/{manifest_name}":
             raise ValueError(f"{scope} directory differs from its manifest identity: {key}")
         manifests.append((key, identity, manifest))
