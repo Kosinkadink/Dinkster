@@ -18,7 +18,7 @@ this module without numpy installed is fine; calling into it is not.
 
 Array layout contract: channels last, float values in [0, 1] -
 ``[H, W]``, ``[H, W, C]`` or batched ``[B, H, W, C]`` with C in {1, 2, 3, 4}.
-The PNG renderer draws the FIRST batch element: a peek shows one frame;
+The PNG renderer draws the selected batch element, defaulting to the first;
 grids and filmstrips are presentation policy, a client concern.
 Mask values reuse the array bytes with ``[H, W]`` or ``[B, H, W]`` layout
 and a renderer that treats the first axis as the batch.
@@ -36,7 +36,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any, cast
 
 from .model import stable_hash
-from .registry import BufferEncoding
+from .registry import BufferEncoding, InvalidRenditionRequest
 from .storage import array_storage_meta, image_input, storage_array, storage_dtype
 
 __all__ = [
@@ -640,9 +640,30 @@ def encode_canonical_png(pixels: bytes, *, width: int, height: int, color_type: 
     )
 
 
-def render_image_png(obj: object) -> bytes:
+def normalize_image_png_request(
+    parameters: Mapping[str, str], meta: Mapping[str, object]
+) -> Mapping[str, str]:
+    shape = meta.get("shape")
+    if not isinstance(shape, (tuple, list)):
+        raise InvalidRenditionRequest("image shape is unavailable for batch selection")
+    shape = cast("Sequence[object]", shape)
+    if len(shape) not in (2, 3, 4):
+        raise InvalidRenditionRequest("image shape is unavailable for batch selection")
+    batch = shape[0] if len(shape) == 4 else 1
+    if type(batch) is not int or batch < 1:
+        raise InvalidRenditionRequest("image batch must be nonempty")
+    raw = parameters.get("batch", "0")
+    if len(raw) > 20 or not raw.isascii() or not raw.isdecimal():
+        raise InvalidRenditionRequest("batch must be an unsigned decimal integer")
+    selected = int(raw)
+    if selected >= batch:
+        raise InvalidRenditionRequest(f"batch {selected} is out of range for batch size {batch}")
+    return {"batch": str(selected)}
+
+
+def render_image_png(obj: object, parameters: Mapping[str, str] | None = None) -> bytes:
     """Encode an image array ([0,1] floats; HxW, HxWxC or BxHxWxC with C in
-    {1, 2, 3, 4}) as PNG bytes. Batched input renders its first element.
+    {1, 2, 3, 4}) as PNG bytes. Batched input defaults to its first element.
 
     Hand-rolled (zlib + struct) so the rendition costs no dependency
     beyond numpy: the browser-renderable form of an image is core
@@ -652,7 +673,7 @@ def render_image_png(obj: object) -> bytes:
     if array.ndim == 4:
         if array.shape[0] < 1:
             raise ValueError("cannot render an empty image batch as PNG")
-        array = array[0]
+        array = array[int(parameters.get("batch", "0")) if parameters else 0]
     array = np.asarray(image_input(array))
     if media_semantics(obj).get("alpha") == "premultiplied":
         array = array.copy()
