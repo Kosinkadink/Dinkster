@@ -623,7 +623,13 @@ def dependency_wheels(selection: object) -> tuple[dict[str, object], ...]:
                 or parsed.fragment
             ):
                 raise EnvironmentError("dependency source must be an uncredentialed HTTP(S) URL")
-        if unquote(urlparse(cast("str", row["url"])).path.rsplit("/", 1)[-1]) != row["filename"]:
+        filename = row["filename"]
+        if "source" in row:
+            source = artifact_rows([row["source"]], "filename")[0]
+            if source.get("url") != row["url"]:
+                raise EnvironmentError("built dependency must record its exact source URL")
+            filename = source["filename"]
+        if unquote(urlparse(cast("str", row["url"])).path.rsplit("/", 1)[-1]) != filename:
             raise EnvironmentError("dependency URL differs from the locked filename")
     return rows
 
@@ -637,8 +643,16 @@ def validate_dependency_base(selection: object, base: dict[str, object]) -> None
     fields = ("name", "version", "filename", "size", "sha256", "index", "url")
     wheels = artifact_rows(base["wheels"], "filename")
     for row in wheels:
-        if locked.get(row["name"]) != {key: row[key] for key in fields}:
+        expected = {key: row[key] for key in fields}
+        if "source" in row:
+            expected["source"] = row["source"]
+        if locked.get(row["name"]) != expected:
             raise EnvironmentError("base wheel differs from the engine dependency lock")
+    if any(
+        "source" in row and row["name"] not in cast("list[str]", base["replaces"])
+        for row in selected
+    ):
+        raise EnvironmentError("source-built dependencies must be supplied by the base archive")
     if {row["name"] for row in selected if row["name"] in cast("list[str]", base["replaces"])} != {
         row["name"] for row in wheels
     }:
