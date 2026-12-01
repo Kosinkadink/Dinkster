@@ -3702,6 +3702,111 @@ def test_values_endpoint_image_png_rendition() -> None:
     run_scenario(scenario())
 
 
+def test_values_endpoint_image_batch_selects_exact_pixels_without_changing_source() -> None:
+    import io
+
+    import numpy as np
+    from dinkster_inference_wire import register_inference_types
+    from dinkster_values import IMAGE_TYPE, encode_image_array
+    from PIL import Image
+
+    colors = ((17, 34, 51), (68, 85, 102), (119, 136, 153))
+    pixels = np.zeros((3, 2, 4, 3), dtype=np.float32)
+    for index, color in enumerate(colors):
+        pixels[index] = np.array(color, dtype=np.float32) / 255
+    source = encode_image_array(pixels)
+
+    class Pictures(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                node_type="test.pictures",
+                body=(
+                    Output("batch", TypeExpr.concrete(IMAGE_TYPE)),
+                    Output("single", TypeExpr.concrete(IMAGE_TYPE)),
+                ),
+            )
+
+        @classmethod
+        def execute(cls) -> Mapping[str, object]:
+            return cls.outputs(batch=pixels, single=pixels[1])
+
+    nodes: list[type[Node]] = [Pictures]
+    schemas = build_schemas(nodes)
+
+    def factory(on_event: EventListener) -> Engine:
+        registry = TypeRegistry()
+        register_core_types(registry)
+        register_inference_types(registry)
+        return Engine(
+            schemas=schemas,
+            registry=registry,
+            worker=InProcessWorker(build_node_types(nodes), registry),
+            cache=MemoryLRUCache(),
+            on_event=on_event,
+        )
+
+    async def scenario() -> None:
+        client = TestClient(TestServer(create_app(factory, schemas)))
+        await client.start_server()
+        try:
+            await finish_job(
+                client, Graph(nodes={"pictures": GraphNode("test.pictures", {})}), ["pictures"]
+            )
+            url = values_url("pictures", output_id="batch")
+            discovery = await (await client.get(url)).json()
+            png = next(item for item in discovery["renditions"] if item["kind"] == "png")
+            assert "batch" in png["parameters"]
+            rendition_url = url + "&rendition=" + png["cacheKey"]
+            bodies: list[bytes] = []
+            etags: list[str] = []
+            for index, color in enumerate(colors):
+                response = await client.get(rendition_url + f"&batch={index}")
+                assert response.status == 200
+                body = await response.read()
+                with Image.open(io.BytesIO(body)) as image:
+                    assert image.size == (4, 2)
+                    assert image.convert("RGB").tobytes() == bytes(color) * 8
+                bodies.append(body)
+                etags.append(response.headers["ETag"])
+            assert len(set(etags)) == 3
+            response = await client.get(rendition_url)
+            assert await response.read() == bodies[0]
+            response = await client.get(rendition_url + "&batch=02")
+            assert response.headers["ETag"] == etags[2]
+            assert await response.read() == bodies[2]
+            response = await client.get(
+                rendition_url + "&batch=1", headers={"If-None-Match": etags[0]}
+            )
+            assert response.status == 200
+            assert await response.read() == bodies[1]
+            response = await client.get(
+                rendition_url + "&batch=1", headers={"If-None-Match": etags[1]}
+            )
+            assert response.status == 304
+            single_url = values_url("pictures", output_id="single") + "&rendition=png"
+            response = await client.get(single_url)
+            assert response.status == 200
+            assert await response.read() == bodies[1]
+            for invalid in ("-1", "3", "1.5", "x", "1" * 5000):
+                response = await client.get(rendition_url + "&batch=" + invalid)
+                assert response.status == 400
+                assert (await response.json())["reason"] == "invalid_rendition_request"
+            response = await client.get(single_url + "&batch=1")
+            assert response.status == 400
+            response = await client.get(
+                values_url("pictures", output_id="missing") + "&rendition=png&batch=0"
+            )
+            assert response.status == 404
+            assert (await response.json())["reason"] == "unknown-output"
+            assert encode_image_array(pixels) == source
+            assert (await (await client.get(url)).json())["descriptor"] == discovery["descriptor"]
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
 def test_values_endpoint_av_renditions_share_discovery_and_response_mime(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

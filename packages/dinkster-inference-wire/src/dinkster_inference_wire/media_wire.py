@@ -43,6 +43,7 @@ from dinkster_values import (
 )
 from dinkster_values.audio_codec import audio_window, effective_audio_facts
 from dinkster_values.audio_lazy import AUDIO_WINDOW_LIMIT
+from dinkster_values.image_codec import normalize_image_png_request
 
 from .latents import MultiStreamLatent
 
@@ -134,7 +135,14 @@ def register_media_types(registry: TypeRegistry) -> tuple[TypeSpec, ...]:
         registered.append(registry.spec(type_id))
         if not any(item.kind == "png" for item in registry.renditions_of(type_id)):
             registry.register_rendition(
-                type_id, "png", mime="image/png", render=render, version=PNG_CONTAINER_VERSION
+                type_id,
+                "png",
+                mime="image/png",
+                render=render,
+                version=PNG_CONTAINER_VERSION,
+                parameters=("batch",) if type_id == IMAGE_TYPE else (),
+                defaults={"batch": "0"} if type_id == IMAGE_TYPE else None,
+                normalize=normalize_image_png_request if type_id == IMAGE_TYPE else None,
             )
     if registry.asset_decoder_for(IMAGE_TYPE) is None:
         registry.register_asset_decoder(
