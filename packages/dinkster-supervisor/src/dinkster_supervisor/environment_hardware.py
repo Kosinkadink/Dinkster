@@ -133,9 +133,7 @@ def card_inventory() -> list[GraphicsCard] | None:
                             ):
                                 continue
                             # Inbox amdgpu follows the kernel, as reported by AMD SMI.
-                            card.update(
-                                id=f"GPU-{identifier}", name="AMD graphics", driver=kernel[1]
-                            )
+                            card.update(id=f"GPU-{identifier}", driver=kernel[1])
                         except OSError:
                             continue
                         try:

@@ -2530,6 +2530,7 @@ def test_catalog_recommends_only_the_matching_graphics_build(
     ]
     pci = tmp_path / "pci"
     sysfs_amd = False
+    product_name = "Radeon test board"
     vendor_ids = {"nvidia": "10de", "amd": "1002", "intel": "8086", "unknown": "9999"}
 
     def card_address(card: dict) -> str:
@@ -2684,7 +2685,8 @@ def test_catalog_recommends_only_the_matching_graphics_build(
                     driver.mkdir(exist_ok=True)
                     (device / "driver").symlink_to(driver, target_is_directory=True)
                     (device / "unique_id").write_text("6c366b7d79f7989f")
-                    (device / "product_name").write_text("Radeon test board")
+                    if product_name is not None:
+                        (device / "product_name").write_text(product_name)
                     (device / "mem_info_vram_total").write_text(str(12 * 1024**3))
         assert environment.run(args) == 0
         return json.loads(capsys.readouterr().out)["hardware"]
@@ -2728,10 +2730,17 @@ def test_catalog_recommends_only_the_matching_graphics_build(
             assert result["detectedCards"][0]["driver"] == "31.2.0"
             assert result["detectedCards"][0]["memoryMiB"] == 12288
             assert result["unusableCards"] == []
+        for missing_name in (None, ""):
+            product_name = missing_name
+            result = catalog()
+            assert result["variant"] == "fixture-amd"
+            assert result["buildLabel"] == "AMD graphics"
+            assert result["detectedCards"][0]["name"] == ""
         monkeypatch.setattr(environment_hardware.platform, "release", lambda: "31.1.9-42-generic")
         result = catalog()
         assert [choice["variant"] for choice in result["choices"]] == ["fixture-cpu"]
         assert result["unusableCards"][0]["reason"] == "driver-too-old"
+        assert result["unusableCards"][0]["name"] is None
         sysfs_amd = False
         del cards[0]["detectionError"]
     cards[0]["driver"] = "31.1"
