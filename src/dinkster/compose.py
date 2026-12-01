@@ -3717,7 +3717,7 @@ class ServingComposer:
                 except ValueError as exc:
                     raise unavailable(stable_node_id, node.node_type) from exc
                 nodes[node_id] = replace(node, inputs={**node.inputs, "provider": provider})
-            return Graph(nodes=nodes)
+            return Graph(nodes=nodes, seed_fields=current.seed_fields)
 
         return resolve(graph)
 

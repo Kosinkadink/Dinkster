@@ -48,6 +48,7 @@ from .model import (
     PORTS_NODE_ID,
     REGION_INDEX_PORT_ID,
     REGION_INDEX_PORT_TYPE,
+    SEEDS_NODE_ID,
     AbsentInput,
     Graph,
     GraphNode,
@@ -279,6 +280,8 @@ def _region_port_type(ports: Mapping[str, TypeExpr], output_id: str) -> TypeExpr
 
 def _body_output_type(region: RegionNode, data: _RegionData, source: Link) -> TypeExpr | None:
     """The type of a body output referenced by a region declaration."""
+    if source.node_id == SEEDS_NODE_ID:
+        return REGION_INDEX_PORT_TYPE if source.output_id in region.body.seed_fields else None
     if source.node_id == PORTS_NODE_ID:
         return _region_port_type(region.ports, source.output_id)
     nested = data.body_regions.get(source.node_id)
@@ -295,6 +298,8 @@ def _body_output_type(region: RegionNode, data: _RegionData, source: Link) -> Ty
 
 
 def _body_output_exists(region: RegionNode, data: _RegionData, source: Link) -> bool:
+    if source.node_id == SEEDS_NODE_ID:
+        return source.output_id in region.body.seed_fields
     if source.node_id == PORTS_NODE_ID:
         return _region_port_type(region.ports, source.output_id) is not None
     nested = data.body_regions.get(source.node_id)
@@ -376,6 +381,8 @@ def _resolve_linked_output_types(
         )
 
     def source_type(link: Link) -> TypeExpr | None:
+        if link.node_id == SEEDS_NODE_ID:
+            return REGION_INDEX_PORT_TYPE if link.output_id in graph.seed_fields else None
         if link.node_id == PORTS_NODE_ID:
             return _region_port_type(ports, link.output_id)
         nested = regions.get(link.node_id)
@@ -563,7 +570,20 @@ def _check_input_value(
         out_type: TypeExpr | None
         out_optional = False
         producer_desc = f"'{value.node_id}'"
-        if value.node_id == PORTS_NODE_ID and level.ports is not None:
+        if value.node_id == SEEDS_NODE_ID:
+            if value.output_id not in level.graph.seed_fields:
+                diags.append(
+                    Diagnostic(
+                        "error",
+                        "dangling-seed-field",
+                        f"input '{input_id}' reads missing seed field '{value.output_id}'",
+                        where,
+                        input_id,
+                    )
+                )
+                return
+            out_type = REGION_INDEX_PORT_TYPE
+        elif value.node_id == PORTS_NODE_ID and level.ports is not None:
             out_type = _region_port_type(level.ports, value.output_id)
             if out_type is None:
                 diags.append(
@@ -688,9 +708,8 @@ def _check_input_value(
                         "error",
                         "list-into-scalar",
                         f"input '{input_id}' expects one value but is "
-                        f"driven by a list; apply the node per element "
-                        "with a Map region, reduce the list with a "
-                        "Gather/Fold, or pick one element explicitly",
+                        "wired to a list; repeat the node for each item "
+                        "or choose one item explicitly",
                         where,
                         input_id,
                     )
@@ -701,8 +720,7 @@ def _check_input_value(
                         "error",
                         "scalar-into-list",
                         f"input '{input_id}' expects a list but is "
-                        "driven by one value; collect values into a "
-                        "list explicitly (a MakeList/Collect node)",
+                        "wired to one value; put the value in a list explicitly",
                         where,
                         input_id,
                     )
@@ -1050,6 +1068,48 @@ def validate(
 
 
 def _validate_level(level: _Level, diags: list[Diagnostic]) -> None:
+    origins: set[tuple[str, str]] = set()
+    for key, source in level.graph.seed_fields.items():
+        schema = level.schemas.get(source.node_type)
+        try:
+            spec = None if schema is None else source.input(schema)
+        except ElaborationError:
+            spec = None
+        node = level.graph.nodes.get(source.node_id)
+        actual_schema = level.effective.get(source.node_id)
+        actual_spec = None if actual_schema is None else actual_schema.input(source.input_id)
+        origin = (source.node_id, source.input_id)
+        if (
+            not key
+            or not source.node_id
+            or source.node_id in (PORTS_NODE_ID, SEEDS_NODE_ID)
+            or any(ch in source.node_id for ch in NODE_ID_FORBIDDEN_CHARS)
+            or origin in origins
+            or spec is None
+            or not spec.seed
+            or type(source.value) is not int
+            or (
+                node is not None
+                and (
+                    not isinstance(node, GraphNode)
+                    or node.node_type != source.node_type
+                    or node.inputs.get(source.input_id) != Link(SEEDS_NODE_ID, key)
+                    or actual_spec is None
+                    or not actual_spec.seed
+                    or actual_spec.widget != spec.widget
+                )
+            )
+        ):
+            diags.append(
+                Diagnostic(
+                    "error",
+                    "seed-field",
+                    f"seed field '{key}' must bind one declared seed origin and its source input",
+                    level.prefix + source.node_id,
+                    source.input_id,
+                )
+            )
+        origins.add(origin)
     output_diagnostics: list[Diagnostic] = []
     output_types = _resolve_linked_output_types(
         level.graph, level.ports or {}, level.effective, level.regions, output_diagnostics
@@ -1060,13 +1120,15 @@ def _validate_level(level: _Level, diags: list[Diagnostic]) -> None:
         counts=level.counts or ListCounts(level.graph, level.schemas),
     )
     diags.extend(_prefixed(diag, level.prefix) for diag in output_diagnostics)
-    if PORTS_NODE_ID in level.graph.nodes:
+    for reserved in (PORTS_NODE_ID, SEEDS_NODE_ID):
+        if reserved not in level.graph.nodes:
+            continue
         diags.append(
             Diagnostic(
                 "error",
                 "reserved-node-id",
-                f"'{PORTS_NODE_ID}' is reserved for region port references",
-                level.prefix + PORTS_NODE_ID,
+                f"'{reserved}' is reserved for engine-owned field references",
+                level.prefix + reserved,
             )
         )
     for node_id in level.graph.nodes:
@@ -1106,15 +1168,15 @@ def _validate_region(
     where = level.prefix + node_id
     data = level.regions[node_id]
 
-    def shape_error(message: str, input_id: str | None = None) -> None:
-        diags.append(Diagnostic("error", "region-shape", message, where, input_id))
+    def shape_error(message: str, input_id: str | None = None, code: str = "region-shape") -> None:
+        diags.append(Diagnostic("error", code, message, where, input_id))
 
-    if region.kind not in ("map", "fold", "while"):
+    if region.kind not in ("map", "fold", "while", "repeat"):
         diags.append(
             Diagnostic(
                 "error",
                 "unknown-region-kind",
-                f"unknown region kind {region.kind!r}; expected map, fold, or while",
+                f"unknown region kind {region.kind!r}; expected map, fold, while, or repeat",
                 where,
             )
         )
@@ -1210,8 +1272,47 @@ def _validate_region(
             shape_error("while region requires max_iterations (no infinite graphs)")
         if region.binding in ("cross", "broadcast"):
             shape_error(f"while region has no element bindings to {region.binding}")
+    elif region.kind == "repeat":
+        if not region.element_ports and region.count_port is None:
+            shape_error("Repeat needs a number of times or each-item lists.", code="limit-missing")
+        if region.continue_source is not None:
+            shape_error("repeat region uses until_source, not continue_source")
+        if region.max_iterations is not None:
+            shape_error("Repeat uses its number of times or list length, not a second limit.")
+        if region.count_port is not None:
+            port = region.count_port
+            if region.ports.get(port) != TypeExpr.concrete(CORE_INT):
+                shape_error("count port must be declared INT", port)
+            if port not in region.inputs:
+                shape_error("count port requires an input", port)
+            if port in (*region.element_ports, *region.state_ports):
+                shape_error("count port cannot be an element or state port", port)
+            if region.element_ports:
+                shape_error("repeat uses either a count or element lists, not both", port)
+            raw_count = region.inputs.get(port)
+            if not isinstance(raw_count, Link | AbsentInput):
+                count = literal_value(raw_count)
+                if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+                    shape_error(
+                        "The number of times must be a nonnegative whole number.", port, "bad-count"
+                    )
+                elif count == 0 and region.until_source is not None:
+                    shape_error("Until needs a number of times of at least 1.", port, "bad-count")
+    if region.kind != "repeat" and (
+        region.count_port is not None or region.until_source is not None
+    ):
+        shape_error("count and until are only supported by repeat regions")
     if region.max_iterations is not None and region.max_iterations < 1:
         shape_error("max_iterations must be >= 1")
+
+    if region.binding == "zip":
+        lengths = {
+            port: len(cast(list[object], value))
+            for port in region.element_ports
+            if isinstance(value := literal_value(region.inputs.get(port)), list)
+        }
+        if len(set(lengths.values())) > 1:
+            shape_error("zip binding requires equal-length element lists")
 
     if not region.outputs and not output_node_targets(region.body, level.schemas):
         shape_error("region declares no outputs, so nothing in it can execute")
@@ -1331,20 +1432,21 @@ def _validate_region(
                     )
                 )
 
-    if region.continue_source is not None:
-        if not _body_output_exists(region, data, region.continue_source):
+    condition_source = region.until_source or region.continue_source
+    condition_name = "until" if region.until_source is not None else "continue"
+    if condition_source is not None:
+        if not _body_output_exists(region, data, condition_source):
             diags.append(
                 Diagnostic(
                     "error",
                     "dangling-output",
-                    "continue source references missing body output "
-                    f"'{region.continue_source.node_id}/"
-                    f"{region.continue_source.output_id}'",
+                    f"{condition_name} source references missing body output "
+                    f"'{condition_source.node_id}/{condition_source.output_id}'",
                     where,
                 )
             )
         else:
-            cont_type = _body_output_type(region, data, region.continue_source)
+            cont_type = _body_output_type(region, data, condition_source)
             cont_runtime = None if cont_type is None else cont_type.runtime_type_id()
             if cont_runtime is not None and cont_runtime != CORE_BOOLEAN:
                 expected_boolean = TypeExpr.concrete(CORE_BOOLEAN)
@@ -1356,7 +1458,7 @@ def _validate_region(
                             else "warning"
                         ),
                         "type-mismatch",
-                        f"continue source produces {cont_runtime}, expected BOOLEAN",
+                        f"{condition_name} source produces {cont_runtime}, expected BOOLEAN",
                         where,
                     )
                 )
@@ -1391,6 +1493,8 @@ def _validate_region(
         targets.extend(output_node_targets(region.body, level.schemas))
         if region.continue_source is not None:
             targets.append(region.continue_source.node_id)
+        if region.until_source is not None:
+            targets.append(region.until_source.node_id)
         _, loop_diags = validate_loops(region.body, targets)
         diags.extend(
             replace(diag, node_id=body_level.prefix + diag.node_id)

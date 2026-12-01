@@ -915,6 +915,8 @@ def _input_entry_to_wire(spec: Input, wire_version: int) -> dict[str, object]:
         entry["sent"] = False
     if spec.secret:
         entry["secret"] = True
+    if spec.seed:
+        entry["seed"] = True
     if spec.after_run is not None:
         entry["afterRun"] = spec.after_run
     if spec.visible is not True:
@@ -1143,8 +1145,8 @@ def schema_signature(schema: NodeSchema) -> str:
     per-port doc and displayName) is excluded for the same reason (hazard H15:
     presentation is pixels, never identity) - renaming a badge or rewording
     a tooltip must never invalidate caches or migrate workflows. Explicit
-    dynamicPrompts state is the sole widget exception because it changes
-    client serialization before submission."""
+    dynamicPrompts state and declared seed limits remain because they change
+    submitted values and per-round seed derivation, respectively."""
 
     def strip_editor_widget(entry: Input) -> Input:
         widget = entry.widget
@@ -1198,6 +1200,13 @@ def schema_signature(schema: NodeSchema) -> str:
         ):
             entry.pop("onAbsent")
         widget = entry.pop("widget", None)
+        if entry.get("seed"):
+            seed_widget = cast("dict[str, object]", widget)
+            entry["widget"] = {
+                key: value
+                for key, value in seed_widget.items()
+                if key in ("type", "min", "max", "step", "offset")
+            }
         dynamic_identity = dynamic_prompts_identity(widget)
         if dynamic_identity is not None:
             entry["dynamicPrompts"] = dynamic_identity
@@ -1576,6 +1585,7 @@ _INPUT_FIELDS = _MEDIA_POLICY_FIELDS | {
     "pin",
     "sent",
     "secret",
+    "seed",
     "afterRun",
     "visible",
     "readOnly",
@@ -1637,6 +1647,7 @@ def _input_entry_from_wire(entry: dict[str, Any], wire_version: int) -> Input:
         pin=_expect_bool(entry.get("pin", True), "input.pin"),
         sent=_expect_bool(entry.get("sent", True), "input.sent"),
         secret=_expect_bool(entry.get("secret", False), "input.secret"),
+        seed=_expect_bool(entry.get("seed", False), "input.seed"),
         on_edit=_steps_from_wire(entry.get("onEdit", []), "input.onEdit", wire_version),
         visible=True
         if "visible" not in entry

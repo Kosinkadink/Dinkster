@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Literal, cast
 
-from dinkster_schema import TypeExpr
+from dinkster_schema import Input, NodeSchema, TypeExpr, elaborate
 from dinkster_values import CORE_INT
 
 
@@ -80,9 +80,12 @@ class GraphNode:
     """Recorded source interface for signature-restricted document replacements."""
     automatic_inputs: frozenset[str] = frozenset()
     """Materialized run inputs that were automatic, rather than authored values."""
+    fixed_seed_inputs: tuple[str, ...] = ()
+    """Seed inputs lowered from outside a frame and not derived per round."""
 
 
 PORTS_NODE_ID = "$region"
+SEEDS_NODE_ID = "$seeds"
 REGION_INDEX_PORT_ID = "index"
 REGION_INDEX_PORT_TYPE = TypeExpr.concrete(CORE_INT)
 """Inside a region body, ``$region`` reads declared ports and the implicit
@@ -106,7 +109,7 @@ def top_level_node_id(runtime_node_id: str) -> str:
     return runtime_node_id.partition("/")[0].partition("[")[0]
 
 
-RegionKind = Literal["map", "fold", "while"]
+RegionKind = Literal["map", "fold", "while", "repeat"]
 
 BindingMode = Literal["zip", "cross", "broadcast"]
 
@@ -145,6 +148,9 @@ class RegionNode:
     - ``while``: no element ports, >=1 state ports, a ``continue_source``
       (boolean body output checked after each iteration) and a mandatory
       ``max_iterations`` cap.
+    - ``repeat``: element ports or a ``count_port``, with optional state and
+      post-round ``until_source``. Reaching the count with Until still false
+      is a successful limit stop, not a failure.
 
     Ports are the region's declared interface: every key of ``inputs`` must
     be declared in ``ports`` with the type the BODY sees. An element port
@@ -170,20 +176,46 @@ class RegionNode:
     """Body occurrence cache behavior. ``reuse`` preserves ordinary cache and
     single-flight behavior; ``rerun`` invokes every occurrence independently."""
     max_iterations: int | None = None
-    """Iteration cap. Mandatory for ``while`` (engine-enforced - no infinite
-    graphs; reaching the cap with ``continue`` still true is a loud error,
-    "run exactly N times" is a fold over a range list). Optional elsewhere:
-    a safety bound on binding counts (cross products can explode)."""
+    """Mandatory cap for ``while``; still-true continuation at the cap fails.
+    Optional map/fold binding bound. Repeat uses count_port or list length."""
     continue_source: Link | None = None
     """while only: the body's boolean output deciding whether to iterate."""
+    count_port: str | None = None
+    """Repeat's INT input giving its number of rounds instead of element lists."""
+    until_source: Link | None = None
+    """Repeat's boolean body output; true stops after the completed round."""
 
 
 AnyNode = GraphNode | RegionNode
 
 
 @dataclass(frozen=True)
+class SeedField:
+    """A stored seed field whose value is shared independently of node execution."""
+
+    node_id: str
+    node_type: str
+    input_id: str
+    value: int
+    context: GraphNode | None = None
+
+    def input(self, schema: NodeSchema) -> Input | None:
+        """Resolve the declaration using recorded membership, even without execution."""
+        if self.context is None:
+            return schema.input(self.input_id)
+        return elaborate(
+            schema,
+            self.context.inputs,
+            self.context.output_members,
+            self.context.slot_variants,
+            formulas=False,
+        ).input(self.input_id)
+
+
+@dataclass(frozen=True)
 class Graph:
     nodes: Mapping[str, AnyNode]
+    seed_fields: Mapping[str, SeedField] = field(default_factory=dict[str, SeedField])
 
 
 def snapshot_graph(graph: Graph) -> Graph:
@@ -234,6 +266,8 @@ def snapshot_graph(graph: Graph) -> Graph:
                 cache_policy=node.cache_policy,
                 max_iterations=node.max_iterations,
                 continue_source=node.continue_source,
+                count_port=node.count_port,
+                until_source=node.until_source,
             )
         return GraphNode(
             node_type=node.node_type,
@@ -246,8 +280,23 @@ def snapshot_graph(graph: Graph) -> Graph:
             slot_variants=MappingProxyType(dict(node.slot_variants)),
             schema_signature=node.schema_signature,
             automatic_inputs=frozenset(node.automatic_inputs),
+            fixed_seed_inputs=tuple(node.fixed_seed_inputs),
         )
 
     return Graph(
-        nodes=MappingProxyType({node_id: copy_node(node) for node_id, node in graph.nodes.items()})
+        nodes=MappingProxyType({node_id: copy_node(node) for node_id, node in graph.nodes.items()}),
+        seed_fields=MappingProxyType(
+            {
+                key: SeedField(
+                    source.node_id,
+                    source.node_type,
+                    source.input_id,
+                    source.value,
+                    cast(GraphNode, copy_node(source.context))
+                    if source.context is not None
+                    else None,
+                )
+                for key, source in graph.seed_fields.items()
+            }
+        ),
     )

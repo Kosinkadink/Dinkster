@@ -418,7 +418,14 @@ or publish artifacts itself.
 `stable` is written when a `vX.Y.Z` tag's release workflow finishes. `nightly`
 names the first successfully published public development engine per UTC day
 from the Git `main` branch. Later builds publish to PyPI without advancing the
-channel again that day. Its development number counts all reachable commits; tags never reset the
+channel again that day. An explicit `engine-node-declaration-preview-COMMIT`
+tag publishes Nightly from that full feature-branch commit through the same
+release workflow, including native tools from the same source. The commit
+must be reachable from `feature/node-declaration`; the tag can replace the
+API 1 main selection with API 2 and bypasses the once-per-day limit.
+A `vX.Y.Z` tag at the same source subsequently promotes Stable with its own
+versioned engine and tools. Feature-branch pushes alone never publish channels.
+Its development number counts all reachable commits; tags never reset the
 counter. Release checkouts fetch full history and tags. Both channels are served by the same client code path
 and differ only in the channel file. Published-base installs do not resolve on the user's machine:
 base wheels come from the base bundle, Dinkster wheels from the engine
@@ -456,7 +463,8 @@ The serialized Nightly-channel job compares the published engine commit with the
 candidate through GitHub's compare API, not with the live main head. An absent
 channel or an ancestor engine permits publication; the same commit verifies the
 existing channel bytes without an upload. A descendant or diverged published
-engine retains its channel, and the candidate keeps its immutable payloads.
+engine retains its channel, except the explicit declaration preview tag may
+replace a signed API 1 engine with API 2. The candidate keeps its immutable payloads.
 
 `signature` is reserved. Mirrors Dinkster operates serve documents with a
 null signature, checked only by the sha256 digests they carry and by the

@@ -15,6 +15,7 @@ on:
     branches: [main]
     tags:
       - "v*.*.*"
+      - "engine-node-declaration-preview-*"
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
@@ -70,6 +71,11 @@ jobs:
         with:
           node-version: 26
       - run: node --test scripts/test-release-provenance.mjs
+      - name: Require feature Nightly source on the declaration branch
+        if: startsWith(github.ref, 'refs/tags/engine-node-declaration-preview-')
+        run: |
+          test "$GITHUB_REF" = "refs/tags/engine-node-declaration-preview-$GITHUB_SHA"
+          git merge-base --is-ancestor HEAD origin/feature/node-declaration
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
@@ -102,7 +108,7 @@ jobs:
         id: inputs
         env:
           BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
-          VERSION_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          VERSION_TAG: ${{ startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/engine-node-declaration-preview-') }}
         run: |
           uv run --no-project --python 3.12 python - <<'PY' >> "$GITHUB_OUTPUT"
           import os
@@ -114,7 +120,7 @@ jobs:
 
   validation:
     needs: changes
-    if: needs.changes.outputs.engine == 'true' && startsWith(github.ref, 'refs/tags/v')
+    if: needs.changes.outputs.engine == 'true' && (startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/engine-node-declaration-preview-'))
     uses: ./.github/workflows/ci.yml
     secrets: inherit
 
@@ -405,7 +411,7 @@ jobs:
                 }
               }
             }
-            if (context.ref === 'refs/heads/main') {
+            if (!context.ref.startsWith('refs/tags/v')) {
               if (object.type !== 'tag') throw new Error('Development release tag must be annotated');
               const annotation = (await github.rest.git.getTag({ ...context.repo, tag_sha: object.sha })).data;
               const provenance = JSON.parse(annotation.message);
@@ -427,15 +433,15 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.identity.outputs.tag }}
-          prerelease: ${{ github.ref == 'refs/heads/main' }}
-          make_latest: ${{ github.ref != 'refs/heads/main' }}
+          prerelease: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+          make_latest: ${{ startsWith(github.ref, 'refs/tags/v') }}
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: dist/*
 
   tools:
     needs: release
-    if: ${{ !cancelled() && needs.release.result == 'success' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    if: ${{ !cancelled() && needs.release.result == 'success' && github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/engine-node-declaration-preview-')) }}
     permissions:
       contents: write
     uses: ./.github/workflows/release-tools.yml
@@ -455,11 +461,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || env.DINKSTER_RELEASE_COMMIT }}
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: Kosinkadink/Dinkster-Environments
-          ref: 68aa76e6dcde14ab26c958c260b89e4e2bb9bc94
+          ref: a1410777f3c586265648cf5f2f744c1728b7e30c
           path: .release/retention
           persist-credentials: false
       - uses: actions/download-artifact@v4
@@ -476,7 +483,7 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
       - uses: actions/download-artifact@v4
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/engine-node-declaration-preview-')
         with:
           name: supervisor-tools-release
           path: .release/tools
@@ -494,7 +501,7 @@ jobs:
         run: |
           uv sync --locked --only-group release-publication
           arguments=()
-          if [ "$CHANNEL" = stable ]; then arguments+=(--tools .release/tools); fi
+          if [ -d .release/tools ]; then arguments+=(--tools .release/tools); fi
           for manifest in .release/bases/*/manifest.json; do arguments+=(--base-manifest "$manifest"); done
           if [ "$CHANNEL" = stable ]; then
             uv run --no-project --python .venv python - "${arguments[@]}" <<'PY'
@@ -567,7 +574,7 @@ jobs:
             --inventory pypi-cleanup-inventory.json --output pypi-cleanup-report.json \
             --markdown-output pypi-cleanup-report.md
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         with:
           name: release-retention
           path: |

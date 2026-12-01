@@ -1536,6 +1536,8 @@ class Input:
     pin: bool = True
     on_edit: tuple[Step, ...] = ()
     after_run: AfterRunMode | None = None
+    seed: bool = False
+    """An integer seed derived from its stored value and enclosing loop rounds."""
     visible: FlagOrFormula = True
     read_only: FlagOrFormula = False
     disabled: FlagOrFormula = False
@@ -1689,6 +1691,24 @@ class Input:
                 raise ValueError(f"input {self.id}: after_run needs a number or combo field")
         if type(self.lazy) is not bool:
             raise ValueError(f"input {self.id}: lazy must be a bool")
+        if type(self.seed) is not bool:
+            raise ValueError(f"input {self.id}: seed must be a bool")
+        if self.seed:
+            widget = self.widget
+            if (
+                self.type != TypeExpr.concrete(CORE_INT)
+                or not isinstance(widget, NumberWidget)
+                or type(widget.min) is not int
+                or type(widget.max) is not int
+                or (widget.step is not None and type(widget.step) is not int)
+                or (widget.offset is not None and type(widget.offset) is not int)
+            ):
+                raise ValueError(f"input {self.id}: seed needs INT and bounded integer limits")
+            minimum, maximum = widget.min, widget.max
+            step = widget.step if widget.step is not None else 1
+            offset = widget.offset if widget.offset is not None else minimum
+            if minimum + (offset - minimum) % step > maximum:
+                raise ValueError(f"input {self.id}: seed limits contain no step-grid value")
         if type(self.accepts_storage) is not bool:
             raise ValueError(f"input {self.id}: accepts_storage must be a bool")
         if type(self.accepts_stream) is not bool:

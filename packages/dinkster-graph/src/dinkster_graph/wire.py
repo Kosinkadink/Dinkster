@@ -54,6 +54,7 @@ from .model import (
     RegionKind,
     RegionNode,
     RegionOutput,
+    SeedField,
     TypedLiteral,
 )
 
@@ -69,7 +70,7 @@ _DECIMAL_WIRE_INT_MIN = -(2**63)
 _DECIMAL_WIRE_INT_MAX = 2**64 - 1
 _CANONICAL_DECIMAL_INT = re.compile(r"^-?(?:0|[1-9][0-9]*)$")
 
-REGION_KINDS: frozenset[str] = frozenset({"map", "fold", "while"})
+REGION_KINDS: frozenset[str] = frozenset({"map", "fold", "while", "repeat"})
 BINDING_MODES: frozenset[str] = frozenset({"zip", "cross", "broadcast"})
 OUTPUT_MODES: frozenset[str] = frozenset({"gather", "compact", "state", "flatten", "last"})
 CACHE_POLICIES: frozenset[str] = frozenset({"reuse", "rerun"})
@@ -223,6 +224,10 @@ def _region_to_wire(node: RegionNode) -> JsonObject:
         region["maxIterations"] = node.max_iterations
     if node.continue_source is not None:
         region["continueSource"] = _link_to_wire(node.continue_source)
+    if node.count_port is not None:
+        region["countPort"] = node.count_port
+    if node.until_source is not None:
+        region["untilSource"] = _link_to_wire(node.until_source)
     return {"region": region}
 
 
@@ -246,8 +251,26 @@ def graph_to_wire(graph: Graph) -> JsonObject:
             entry["schemaSignature"] = node.schema_signature
         if node.automatic_inputs:
             entry["automaticInputs"] = sorted(node.automatic_inputs)
+        if node.fixed_seed_inputs:
+            entry["fixedSeedInputs"] = list(node.fixed_seed_inputs)
         nodes[node_id] = entry
-    return {"nodes": nodes}
+    document: JsonObject = {"nodes": nodes}
+    if graph.seed_fields:
+        document["seedFields"] = {
+            key: {
+                "node": source.node_id,
+                "nodeType": source.node_type,
+                "input": source.input_id,
+                "value": _input_to_wire(source.value),
+                **(
+                    {"context": graph_to_wire(Graph({source.node_id: source.context}))["nodes"]}
+                    if source.context is not None
+                    else {}
+                ),
+            }
+            for key, source in graph.seed_fields.items()
+        }
+    return document
 
 
 def _link_from_wire(value: Any, what: str) -> Link:
@@ -305,6 +328,10 @@ def _region_from_wire(node_id: str, wire: JsonObject) -> RegionNode:
     ):
         raise GraphWireError(f"{where}: maxIterations must be an integer")
     continue_wire = wire.get("continueSource")
+    until_wire = wire.get("untilSource")
+    count_port = wire.get("countPort")
+    if count_port is not None and not isinstance(count_port, str):
+        raise GraphWireError(f"{where}: countPort must be a string")
     return RegionNode(
         kind=cast(RegionKind, kind),
         body=graph_from_wire(wire.get("body")),
@@ -320,6 +347,10 @@ def _region_from_wire(node_id: str, wire: JsonObject) -> RegionNode:
             None
             if continue_wire is None
             else _link_from_wire(continue_wire, f"{where}: 'continueSource'")
+        ),
+        count_port=count_port,
+        until_source=(
+            None if until_wire is None else _link_from_wire(until_wire, f"{where}: 'untilSource'")
         ),
     )
 
@@ -386,5 +417,34 @@ def graph_from_wire(wire: Any) -> Graph:
             slot_variants=slot_variants,
             schema_signature=signature,
             automatic_inputs=frozenset(cast(list[str], automatic_wire)),
+            fixed_seed_inputs=_str_list(
+                entry.get("fixedSeedInputs", []), f"node {node_id}: 'fixedSeedInputs'"
+            ),
         )
-    return Graph(nodes=nodes)
+    fields: dict[str, SeedField] = {}
+    for key, raw in _as_object(document.get("seedFields", {}), "'seedFields'").items():
+        source = _as_object(raw, f"seed field {key!r}")
+        if (
+            not key
+            or set(source) - {"context"} != {"node", "nodeType", "input", "value"}
+            or any(
+                not isinstance(source[name], str) or not source[name]
+                for name in ("node", "nodeType", "input")
+            )
+        ):
+            raise GraphWireError(f"malformed seed field {key!r}")
+        value = _input_from_wire(source["value"])
+        if type(value) is not int:
+            raise GraphWireError(f"seed field {key!r}: value must be an integer literal")
+        context = None
+        if "context" in source:
+            context_nodes = graph_from_wire({"nodes": source["context"]}).nodes
+            context = context_nodes.get(source["node"])
+            if (
+                len(context_nodes) != 1
+                or not isinstance(context, GraphNode)
+                or context.node_type != source["nodeType"]
+            ):
+                raise GraphWireError(f"seed field {key!r}: context must describe its source node")
+        fields[key] = SeedField(source["node"], source["nodeType"], source["input"], value, context)
+    return Graph(nodes=nodes, seed_fields=fields)

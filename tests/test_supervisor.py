@@ -757,6 +757,7 @@ def test_engine_process_startup_failure(tmp_path: Path) -> None:
         await wait_for(lambda: link.state == "failed")
         assert link.exit_code == 3
         assert "exit code 3" in link.detail
+        assert link.status_wire()["reason"] == {"code": "engine-exited-during-startup"}
         await engine.close()
 
     run_scenario(scenario())

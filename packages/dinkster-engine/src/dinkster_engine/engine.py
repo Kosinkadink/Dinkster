@@ -37,6 +37,7 @@ from dinkster_graph import (
     PORTS_NODE_ID,
     REGION_INDEX_PORT_ID,
     REGION_INDEX_PORT_TYPE,
+    SEEDS_NODE_ID,
     AbsentInput,
     Diagnostic,
     Graph,
@@ -98,6 +99,7 @@ from dinkster_schema import (
     CurveWidget,
     Input,
     NodeSchema,
+    NumberWidget,
     RunExecutionContext,
     TypeExpr,
     WidgetRepresentations,
@@ -122,6 +124,7 @@ from dinkster_values import (
     ABSENT_REASON_META_KEY,
     ABSENT_STANDS_FOR_META_KEY,
     ASSET_BASE_TYPE,
+    CORE_INT,
     HISTOGRAM_TYPE,
     LENGTH_META_KEY,
     RESOURCES_META_KEY,
@@ -153,6 +156,7 @@ from .compile import (
 from .control import EngineRunContext, RunControlState
 from .events import EngineEvent, EventListener
 from .expansion import admit_expansion, referenced_output
+from .seeds import round_seed
 
 logger = logging.getLogger(__name__)
 
@@ -1783,6 +1787,7 @@ class Engine:
         control_context: Callable[[str, Mapping[str, Value]], RunExecutionContext] | None = None,
         output_declarations: Mapping[str, Mapping[str, TypeExpr]] | None = None,
         region_ports: Mapping[str, TypeExpr] | None = None,
+        round_numbers: tuple[int, ...] = (),
     ) -> None:
         """Produce one node's outputs: coalesce, hit cache, or invoke.
 
@@ -1990,6 +1995,39 @@ class Engine:
                 )
             )
             return
+        if round_numbers:
+            for spec in schema.inputs:
+                if (
+                    not spec.seed
+                    or spec.id in node.fixed_seed_inputs
+                    or spec.id not in node.inputs
+                    or isinstance(node.inputs[spec.id], Link | AbsentInput)
+                    or spec.id not in inputs
+                ):
+                    continue
+                widget = spec.widget
+                assert isinstance(widget, NumberWidget)
+                value = round_seed(
+                    cast(int, inputs[spec.id].resolve()),
+                    round_numbers,
+                    cast(int, widget.min),
+                    cast(int, widget.max),
+                    cast(int, widget.step) if widget.step is not None else 1,
+                    cast("int | None", widget.offset),
+                )
+                inputs[spec.id] = self._registry.wrap(CORE_INT, value)
+                self._emit_node_event(
+                    run_id,
+                    label,
+                    InvocationEvent(
+                        "round_seed",
+                        {
+                            "inputId": spec.id,
+                            "value": {"$int": str(value)} if abs(value) > 2**53 - 1 else value,
+                            "roundNumbers": list(round_numbers),
+                        },
+                    ),
+                )
         # Selectors are engine-owned graph control and never enter a worker
         # residency domain. Other nodes select an implementation before the
         # cache lookup so that identity participates in the key.
@@ -2522,6 +2560,7 @@ class Engine:
         cache_scope: str | None = None,
         run_cache_enabled: bool | None = None,
         region_ports: Mapping[str, TypeExpr] | None = None,
+        round_numbers: tuple[int, ...] = (),
     ) -> None:
         """Ready-set scheduler over one DAG level (hazard H12): dispatch
         every node whose dependencies are satisfied; completions release
@@ -2530,6 +2569,37 @@ class Engine:
         table, admission lanes, and pin list govern both."""
         if run_cache_enabled is None:
             run_cache_enabled = cache_enabled
+        if graph.seed_fields:
+            fields: dict[str, Value] = {}
+            for key, source in graph.seed_fields.items():
+                schema = self._schemas_for(run_id)[source.node_type]
+                spec = source.input(schema)
+                assert spec is not None and spec.seed
+                widget = spec.widget
+                assert isinstance(widget, NumberWidget)
+                value = round_seed(
+                    source.value,
+                    round_numbers,
+                    cast(int, widget.min),
+                    cast(int, widget.max),
+                    cast(int, widget.step) if widget.step is not None else 1,
+                    cast("int | None", widget.offset),
+                )
+                fields[key] = self._registry.wrap(CORE_INT, value)
+                if round_numbers:
+                    self._emit_node_event(
+                        run_id,
+                        prefix + source.node_id,
+                        InvocationEvent(
+                            "round_seed",
+                            {
+                                "inputId": source.input_id,
+                                "value": {"$int": str(value)} if abs(value) > 2**53 - 1 else value,
+                                "roundNumbers": list(round_numbers),
+                            },
+                        ),
+                    )
+            produced[SEEDS_NODE_ID] = fields
         initial_targets = (
             list(targets)
             if targets is not None
@@ -2592,6 +2662,7 @@ class Engine:
                     run_cache_enabled,
                     output_declarations,
                     region_ports,
+                    round_numbers,
                 )
             except BaseException:
                 produced.clear()
@@ -2650,7 +2721,10 @@ class Engine:
                 ).nodes[target]
                 assert isinstance(replacement, GraphNode)
                 overlay = snapshot_graph(
-                    Graph({**graph.nodes, target: replace(original, inputs=replacement.inputs)})
+                    Graph(
+                        {**graph.nodes, target: replace(original, inputs=replacement.inputs)},
+                        graph.seed_fields,
+                    )
                 )
                 admitted, diagnostics = elaborate_graph(overlay, self._schemas_for(run_id))
                 diagnostics += validate(
@@ -2880,6 +2954,7 @@ class Engine:
                     export_snapshot,
                     prefix,
                     run_cache_enabled and node_id not in rerun_nodes,
+                    round_numbers,
                 )
             else:
                 if declaration_graph is not graph:
@@ -2908,6 +2983,7 @@ class Engine:
                     control_context,
                     output_declarations,
                     region_ports,
+                    round_numbers,
                 )
             # A future fragment may refer to any completed node, including a
             # non-idempotent one. Such values must survive until the run ends.
@@ -2954,6 +3030,7 @@ class Engine:
         run_cache_enabled: bool,
         output_declarations: Mapping[str, Mapping[str, TypeExpr]],
         region_ports: Mapping[str, TypeExpr] | None,
+        round_numbers: tuple[int, ...],
     ) -> None:
         """Original ready-set scheduler for graphs without deferred edges."""
         dependents: dict[str, list[str]] = {node_id: [] for node_id in deps}
@@ -2977,6 +3054,7 @@ class Engine:
                     export_snapshot,
                     prefix,
                     run_cache_enabled,
+                    round_numbers,
                 )
             else:
                 await self._run_node(
@@ -2996,6 +3074,7 @@ class Engine:
                     cache_scope=cache_scope,
                     output_declarations=output_declarations,
                     region_ports=region_ports,
+                    round_numbers=round_numbers,
                 )
             references.finished(node_id)
             for dependent in dependents[node_id]:
@@ -3024,6 +3103,7 @@ class Engine:
         export_snapshot: ExportSnapshot | None,
         prefix: str = "",
         cache_enabled: bool = True,
+        round_numbers: tuple[int, ...] = (),
     ) -> None:
         """Expand one region (DESIGN 3.13): the single repetition primitive
         under the map/fold/while profiles.
@@ -3039,9 +3119,13 @@ class Engine:
         label = prefix + node_id
         region_type = f"region:{region.kind}"
 
-        def region_error(message: str) -> ExecutionError:
-            self._emit(EngineEvent("node_failed", run_id, label, {"message": message}))
-            return ExecutionError(NodeError(label, region_type, message))
+        def region_error(message: str, code: str | None = None) -> ExecutionError:
+            detail: dict[str, object] = {"message": message}
+            if code is not None:
+                detail["code"] = code
+            self._emit(EngineEvent("node_failed", run_id, label, detail))
+            hints = (ErrorHint(code, message),) if code is not None else ()
+            return ExecutionError(NodeError(label, region_type, message, hints=hints))
 
         # Outer inputs resolve with node-input semantics: links read sibling
         # outputs, literals wrap with the declared port type (an element port
@@ -3114,8 +3198,10 @@ class Engine:
         sources = [out.source for out in region.outputs.values()]
         if region.continue_source is not None:
             sources.append(region.continue_source)
+        if region.until_source is not None:
+            sources.append(region.until_source)
         body_targets = sorted(
-            {src.node_id for src in sources if src.node_id != PORTS_NODE_ID}
+            {src.node_id for src in sources if src.node_id not in (PORTS_NODE_ID, SEEDS_NODE_ID)}
             | set(output_node_targets(region.body, self._schemas_for(run_id)))
         )
         body_order, body_deps = self._strong_plan(region.body, body_targets, body_effective)
@@ -3133,6 +3219,7 @@ class Engine:
         # the cartesian product, deterministic in declared element-port order
         # with the last port varying fastest.
         bindings: list[dict[str, Value]] = []
+        round_count = 0
         if region.element_ports:
             elements: dict[str, tuple[Value, ...]] = {}
             for port in region.element_ports:
@@ -3176,10 +3263,33 @@ class Engine:
                 ]
             else:  # pragma: no cover - validation rejects this
                 raise region_error(f"unknown binding mode {region.binding!r}")
-            if region.max_iterations is not None and len(bindings) > region.max_iterations:
+            if (
+                region.until_source is None
+                and region.max_iterations is not None
+                and len(bindings) > region.max_iterations
+            ):
                 raise region_error(
                     f"{len(bindings)} bindings exceed max_iterations={region.max_iterations}"
                 )
+            round_count = len(bindings)
+        elif region.count_port is not None:
+            count_value = inputs[region.count_port]
+            count = count_value.resolve()
+            if (
+                count_value.type_id != CORE_INT
+                or isinstance(count, bool)
+                or not isinstance(count, int)
+            ):
+                raise region_error(
+                    "The number of times must be a nonnegative whole number.", "bad-count"
+                )
+            if count < 0:
+                raise region_error(
+                    "The number of times must be a nonnegative whole number.", "bad-count"
+                )
+            if count == 0 and region.until_source is not None:
+                raise region_error("Until needs a number of times of at least 1.", "bad-count")
+            round_count = count
 
         self._emit(
             EngineEvent(
@@ -3189,7 +3299,11 @@ class Engine:
                 {
                     "kind": region.kind,
                     "binding": region.binding,
-                    "iterations": None if region.kind == "while" else len(bindings),
+                    "iterations": (
+                        None
+                        if region.kind == "while" or region.until_source is not None
+                        else round_count
+                    ),
                 },
             )
         )
@@ -3233,13 +3347,32 @@ class Engine:
                     cache_scope=f"{label}[{index}]",
                     run_cache_enabled=cache_enabled,
                     region_ports=region.ports,
+                    round_numbers=(*round_numbers, index),
                 )
-            except BaseException:
+            except BaseException as exc:
+                self._emit(
+                    EngineEvent(
+                        "region_iteration_finished",
+                        run_id,
+                        label,
+                        {
+                            "iteration": index,
+                            "status": "cancelled"
+                            if isinstance(exc, asyncio.CancelledError)
+                            else "failed",
+                        },
+                    )
+                )
                 body_produced.clear()
                 body_ports.clear()
                 raise
             self._emit(
-                EngineEvent("region_iteration_finished", run_id, label, {"iteration": index})
+                EngineEvent(
+                    "region_iteration_finished",
+                    run_id,
+                    label,
+                    {"iteration": index, "status": "completed"},
+                )
             )
             return body_produced
 
@@ -3264,19 +3397,23 @@ class Engine:
                         raise region_error(f"state port '{out_id}': {exc}") from exc
 
         iterations_done = 0
-        if region.kind == "map":
+        stopped_at_limit = False
+        if region.kind == "map" or (
+            region.kind == "repeat" and not region.state_ports and region.until_source is None
+        ):
             # Independent iterations dispatch concurrently; admission lanes
             # still bound real resource use, and identical bindings coalesce
             # through single-flight. Gather order is index order regardless
             # of completion order.
-            results: list[dict[str, Mapping[str, Value]] | None] = [None] * len(bindings)
+            results: list[dict[str, Mapping[str, Value]] | None] = [None] * round_count
 
             async def map_step(index: int, binding: Mapping[str, Value]) -> None:
                 results[index] = await run_iteration(index, binding, {})
 
             try:
                 async with asyncio.TaskGroup() as tg:
-                    for index, binding in enumerate(bindings):
+                    for index in range(round_count):
+                        binding = bindings[index] if region.element_ports else {}
                         tg.create_task(map_step(index, binding))
             except* ExecutionError as group:
                 raise group.exceptions[0] from None
@@ -3284,7 +3421,7 @@ class Engine:
                 assert body_produced is not None
                 collect(body_produced)
                 body_produced.clear()
-            iterations_done = len(bindings)
+            iterations_done = round_count
         elif region.kind == "fold":
             for index, binding in enumerate(bindings):
                 body_produced = await run_iteration(index, binding, state)
@@ -3292,6 +3429,28 @@ class Engine:
                 advance_state(body_produced)
                 body_produced.clear()
             iterations_done = len(bindings)
+        elif region.kind == "repeat":
+            for index in range(round_count):
+                body_produced = await run_iteration(
+                    index, bindings[index] if region.element_ports else {}, state
+                )
+                try:
+                    collect(body_produced)
+                    advance_state(body_produced)
+                    iterations_done += 1
+                    if region.until_source is not None:
+                        until_value = source_value(body_produced, region.until_source)
+                        if is_absent(until_value):
+                            continue
+                        until = until_value.resolve()
+                        if not isinstance(until, bool):
+                            raise region_error("until source must produce a boolean")
+                        if until:
+                            break
+                finally:
+                    body_produced.clear()
+            else:
+                stopped_at_limit = region.until_source is not None and region.count_port is not None
         elif region.kind == "while":
             assert region.continue_source is not None
             assert region.max_iterations is not None
@@ -3380,7 +3539,14 @@ class Engine:
                         collected_children.extend(iteration_children)
                 outputs[out_id] = make_list_value(element_type, collected_children)
         produced[node_id] = outputs
-        self._emit(EngineEvent("region_finished", run_id, label, {"iterations": iterations_done}))
+        self._emit(
+            EngineEvent(
+                "region_finished",
+                run_id,
+                label,
+                {"iterations": iterations_done, "stoppedAtLimit": stopped_at_limit},
+            )
+        )
 
     @staticmethod
     def _strong_plan(

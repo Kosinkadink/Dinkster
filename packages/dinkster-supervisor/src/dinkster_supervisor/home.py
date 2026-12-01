@@ -500,7 +500,7 @@ async def start_managed_engine(target: OpenTarget, found: Callable[[str], None])
     names it, so startup progress can be read while the start is running.
     """
     from .environment_runtime import engine_status
-    from .environment_state import SandboxUnavailable
+    from .environment_state import EnvironmentError
 
     def address() -> str | None:
         for row in engine_status(target.root):
@@ -579,12 +579,10 @@ async def start_managed_engine(target: OpenTarget, found: Callable[[str], None])
         result = {}
     if process.returncode != 0 or not isinstance(result.get("url"), str):
         reason = result.get("reason")
-        if isinstance(reason, dict):
-            failure = cast("dict[str, object]", reason)
-            detail = failure.get("detail")
-            if failure.get("code") == "sandbox-unavailable" and isinstance(detail, str):
-                raise SandboxUnavailable(detail)
-        raise RuntimeError(str(result.get("error") or f"engine start exited {process.returncode}"))
+        raise EnvironmentError(
+            str(result.get("error") or f"engine start exited {process.returncode}"),
+            reason=cast(dict[str, str], reason) if isinstance(reason, dict) else None,
+        )
     return cast(str, result["url"])
 
 
@@ -897,15 +895,14 @@ class Home:
                             "Another Windows process may be using its port."
                         )
             except Exception as error:  # noqa: BLE001 - every start failure is reported in status
-                from .environment_state import SandboxUnavailable
+                from .environment_state import EnvironmentError
 
                 log.warning("opening %s failed: %s", target.root, error)
                 self._set(
                     state="failed",
                     detail=str(error),
-                    reason={"code": "sandbox-unavailable", "detail": error.detail}
-                    if isinstance(error, SandboxUnavailable)
-                    else None,
+                    reason=(error.reason if isinstance(error, EnvironmentError) else None)
+                    or {"code": "startup-failed"},
                 )
                 return
             finally:
@@ -919,9 +916,18 @@ class Home:
             while (status := await engine_status()) is not None:
                 self.link.state = cast(str, status["state"])
                 self.link.detail = str(status.get("detail", ""))
+                self.link.reason = (
+                    cast(dict[str, str], status["reason"])
+                    if isinstance(status.get("reason"), dict)
+                    else None
+                )
                 self.link.progress = progress_from_health({"composition": status.get("progress")})
                 await asyncio.sleep(self._watch_interval)
-            self._set(state="failed", detail="the engine stopped answering")
+            self._set(
+                state="failed",
+                detail="the engine stopped answering",
+                reason={"code": "engine-unresponsive"},
+            )
             for callback in self._on_change:
                 await callback()
             # A deliberate stop closes the engine's listener before its record

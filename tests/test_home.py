@@ -339,6 +339,8 @@ def make_engine(
         body = {"protocol": 1, "state": state["state"]}
         if "detail" in state:
             body["detail"] = state["detail"]
+        if "reason" in state:
+            body["reason"] = state["reason"]
         return web.json_response(body)
 
     async def restart(request: web.Request) -> web.Response:
@@ -751,7 +753,7 @@ def test_saved_sandbox_refusal_reaches_public_status_without_relabelling_other_f
             assert (await client.post("/supervisor/engine/restart")).status == 200
             status = await wait_for(client, lambda s: s["state"] == "failed")
             assert status["detail"] == "environment channel must be stable or nightly"
-            assert "reason" not in status
+            assert status["reason"] == {"code": "startup-failed"}
 
     run_scenario(scenario())
 
@@ -779,6 +781,7 @@ def test_failed_start_is_reported_and_restart_opens_it_again(tmp_path: Path) -> 
             await client.post("/supervisor/engine", json={"root": str(root), "engine": "main"})
             status = await wait_for(client, lambda s: s["state"] == "failed")
             assert status["detail"] == "engine main failed before becoming ready"
+            assert status["reason"] == {"code": "startup-failed"}
             assert status["open"]["root"] == str(root.resolve())
             assert (await (await client.get("/api/nodes")).json())["state"] == "failed"
 
@@ -787,16 +790,23 @@ def test_failed_start_is_reported_and_restart_opens_it_again(tmp_path: Path) -> 
             assert await (await client.get("/api/nodes")).json() == {"engine": "main"}
 
             # An engine that fails under its live supervisor restarts there, not anew.
-            supervisor.update(state="failed", detail="engine exited (exit code 9)")
+            supervisor.update(
+                state="failed",
+                detail="engine exited (exit code 9)",
+                reason={"code": "engine-exited"},
+            )
             status = await wait_for(client, lambda s: s["state"] == "failed")
             assert status["detail"] == "engine exited (exit code 9)"
+            assert status["reason"] == {"code": "engine-exited"}
             assert (await client.post("/supervisor/engine/restart")).status == 200
-            await wait_for(client, lambda s: s["state"] == "ready")
+            status = await wait_for(client, lambda s: s["state"] == "ready")
+            assert "reason" not in status
             assert supervisor["restarts"] == 1 and len(attempts) == 2
 
             await engine.close()
             status = await wait_for(client, lambda s: s["state"] == "failed")
             assert status["detail"] == "the engine stopped answering"
+            assert status["reason"] == {"code": "engine-unresponsive"}
             assert (await client.get("/api/nodes")).status == 503
         finally:
             await client.close()

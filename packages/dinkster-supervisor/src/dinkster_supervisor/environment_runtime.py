@@ -600,6 +600,7 @@ def _start_engine(
                 else exit_code,
                 log_path,
                 log_offset,
+                reason=cast("dict[str, str] | None", inspected.get("_engineReason")),
             )
             stop_engine(root, name, generation=generation)
             raise failure
@@ -616,11 +617,22 @@ def _start_engine(
             )
         time.sleep(_POLL_INTERVAL)
     stop_engine(root, name, generation=generation)
-    raise _startup_failure(f"engine {name} did not become ready", None, log_path, log_offset)
+    raise _startup_failure(
+        f"engine {name} did not become ready",
+        None,
+        log_path,
+        log_offset,
+        reason={"code": "startup-timeout"},
+    )
 
 
 def _startup_failure(
-    message: str, exit_code: object, log_path: Path, log_offset: int
+    message: str,
+    exit_code: object,
+    log_path: Path,
+    log_offset: int,
+    *,
+    reason: dict[str, str] | None = None,
 ) -> EnvironmentError:
     code = str(exit_code) if type(exit_code) is int else "unavailable"
     try:
@@ -635,7 +647,8 @@ def _startup_failure(
     except OSError as exc:
         output = f"[cannot read captured output: {exc}]"
     return EnvironmentError(
-        f"{message}; exit code {code}\nCaptured output ({log_path}):\n" + (output or "[no output]")
+        f"{message}; exit code {code}\nCaptured output ({log_path}):\n" + (output or "[no output]"),
+        reason=reason or {"code": "startup-failed"},
     )
 
 
@@ -1176,6 +1189,8 @@ def _inspect(record: dict[str, object]) -> dict[str, object]:
         return inspected
     inspected["state"] = state
     inspected["_verifiedIdentity"] = True
+    reason = status_document.get("reason")
+    inspected["_engineReason"] = reason if isinstance(reason, dict) else None
     engine = status_document.get("engine")
     if isinstance(engine, dict):
         inspected["_engineExitCode"] = cast("dict[str, object]", engine).get("exitCode")

@@ -1704,6 +1704,9 @@ def test_start_failure_preserves_exit_code_and_current_output(
         start_engine(tmp_path, 1, "main", free_port())
     message = str(raised.value)
     assert "exit code 37" in message
+    assert raised.value.reason == {
+        "code": "startup-failed" if supervisor_exit else "engine-exited-during-startup"
+    }
     assert "startup diagnostic" in message
     assert "startup stderr" in message
     assert "old launch output" not in message

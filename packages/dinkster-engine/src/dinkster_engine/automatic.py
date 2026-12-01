@@ -16,7 +16,7 @@ import asyncio
 import math
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from graphlib import TopologicalSorter
 from typing import cast
 
@@ -64,6 +64,7 @@ class AutomaticRecord:
     value: object
     worked_out: bool
     reason: AutomaticReason | None = None
+    round_numbers: tuple[int, ...] | None = field(default=None, kw_only=True)
 
     def to_wire(self) -> dict[str, object]:
         wire: dict[str, object] = {
@@ -74,6 +75,11 @@ class AutomaticRecord:
         }
         if self.reason is not None:
             wire["reason"] = self.reason
+        if self.round_numbers is not None:
+            wire["source"] = "round-seed"
+            wire["roundNumbers"] = list(self.round_numbers)
+            if isinstance(self.value, int) and abs(self.value) > 2**53 - 1:
+                wire["value"] = {"$int": str(self.value)}
         return wire
 
 

@@ -2763,13 +2763,28 @@ def test_catalog_recommends_only_the_matching_graphics_build(
         module.mkdir()
         for release in ["1.0", "999.0"]:
             (module / "version").write_text(release)
-            result = catalog()
-            assert [choice["variant"] for choice in result["choices"]] == ["fixture-cpu"]
-            assert result["detectedCards"][0]["driver"] == release
-            assert result["detectedCards"][0]["driverSource"] == "module"
-            assert result["unusableCards"][0]["reason"] == "driver-too-old"
-            assert "minimumDriver" not in result["unusableCards"][0]
+            for failure in [None, "detection-tool-missing", "malformed"]:
+                if failure is None:
+                    cards[0].pop("detectionError", None)
+                else:
+                    cards[0]["detectionError"] = failure
+                result = catalog()
+                assert result["variant"] == "fixture-amd"
+                assert result["gpus"] == ["GPU-6c366b7d79f7989f"]
+                assert [choice["variant"] for choice in result["choices"]] == [
+                    "fixture-amd",
+                    "fixture-cpu",
+                ]
+                assert result["detectedCards"][0]["driver"] == release
+                assert result["detectedCards"][0]["driverSource"] == "module"
+                assert result["detectedCards"][0]["driverChecked"] is False
+                assert result["buildReason"] == result["choices"][0]["reason"] == ""
+                assert result["unusableCards"] == []
         (module / "version").unlink()
+        monkeypatch.setattr(environment_hardware.platform, "release", lambda: "unreadable")
+        result = catalog()
+        assert [choice["variant"] for choice in result["choices"]] == ["fixture-cpu"]
+        del cards[0]["detectionError"]
         sysfs_amd = False
     cards[0]["driver"] = "31.1"
     result = catalog()
