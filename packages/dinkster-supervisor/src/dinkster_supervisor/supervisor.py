@@ -434,6 +434,7 @@ class EngineProcess:
     async def _start(self) -> None:
         self.link.state = "starting"
         self.link.detail = ""
+        self.link.reason = None
         self.link.exit_code = None
         self.link.progress = None
         if self.bound_endpoint:
@@ -487,7 +488,13 @@ class EngineProcess:
                         if self.link.state == "ready"
                         else "engine exited during startup"
                     )
-                    self._mark_dead(process.returncode, label)
+                    self._mark_dead(
+                        process.returncode,
+                        label,
+                        "engine-exited"
+                        if self.link.state == "ready"
+                        else "engine-exited-during-startup",
+                    )
                     return
                 remaining = deadline - time.monotonic()
                 if self.link.state != "ready" and remaining <= 0:
@@ -500,6 +507,7 @@ class EngineProcess:
                     self._mark_dead(
                         exit_code,
                         f"engine did not become healthy within {self.startup_timeout}s",
+                        "startup-timeout",
                     )
                     return
                 if not self.link.base_url:
@@ -516,7 +524,9 @@ class EngineProcess:
                         continue
                     except (OSError, ValueError, KeyError, TypeError, AttributeError):
                         process.kill()
-                        self._mark_dead(await process.wait(), "invalid engine bound endpoint")
+                        self._mark_dead(
+                            await process.wait(), "invalid engine bound endpoint", "startup-failed"
+                        )
                         return
                     self.link.base_url = f"http://{self.host}:{port}"
                 probe_url = self.link.base_url + HEALTH_PATH
@@ -550,12 +560,13 @@ class EngineProcess:
                 await asyncio.sleep(self.probe_interval)
         exit_code = await process.wait()
         if not self._closing:
-            self._mark_dead(exit_code, "engine exited")
+            self._mark_dead(exit_code, "engine exited", "engine-exited")
 
-    def _mark_dead(self, exit_code: int, detail: str) -> None:
+    def _mark_dead(self, exit_code: int, detail: str, reason: str) -> None:
         self.link.state = "failed"
         self.link.exit_code = exit_code
         self.link.detail = f"{detail} (exit code {exit_code})"
+        self.link.reason = {"code": reason}
         self.link.progress = None
         log.error("%s (exit code %d)", detail, exit_code)
 
