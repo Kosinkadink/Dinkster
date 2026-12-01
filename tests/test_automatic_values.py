@@ -888,7 +888,7 @@ def test_declared_list_counts_drive_rules_and_automatic_values_without_source_ex
                     99 if expected == 91 else expected - 1
                 ), (binding, mode)
 
-        for source_type, expected in (("counted", 3), ("unknown", 91)):
+        for source_type, expected in (("counted", 3), ("counted", 0), ("unknown", 91)):
             inner = RegionNode(
                 "map",
                 Graph({"read": GraphNode("read", {"items": Link("$region", "items")})}),
@@ -898,7 +898,9 @@ def test_declared_list_counts_drive_rules_and_automatic_values_without_source_ex
             )
             graph = Graph(
                 {
-                    "source": GraphNode(source_type),
+                    "source": GraphNode(
+                        source_type, {"size": expected} if source_type == "counted" else {}
+                    ),
                     "region": RegionNode(
                         "map",
                         Graph({"inner": inner}),
@@ -907,6 +909,9 @@ def test_declared_list_counts_drive_rules_and_automatic_values_without_source_ex
                         element_ports=("value",),
                     ),
                 }
+            )
+            assert [(d.severity, d.message) for d in validate(graph, schemas, ["region"])] == (
+                [("warning", "read: Empty list")] if expected == 0 else []
             )
             resolved, _, _ = await resolve_run_values(graph, ["region"], schemas)
             region = cast("RegionNode", resolved.nodes["region"])

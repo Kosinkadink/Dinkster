@@ -1054,7 +1054,11 @@ def _validate_level(level: _Level, diags: list[Diagnostic]) -> None:
     output_types = _resolve_linked_output_types(
         level.graph, level.ports or {}, level.effective, level.regions, output_diagnostics
     )
-    level = replace(level, output_types=output_types, counts=ListCounts(level.graph, level.schemas))
+    level = replace(
+        level,
+        output_types=output_types,
+        counts=level.counts or ListCounts(level.graph, level.schemas),
+    )
     diags.extend(_prefixed(diag, level.prefix) for diag in output_diagnostics)
     if PORTS_NODE_ID in level.graph.nodes:
         diags.append(
@@ -1379,6 +1383,7 @@ def _validate_region(
         ports=region.ports,
         prefix=f"{level.prefix}{node_id}/",
         known_types=level.known_types,
+        counts=level.counts,
     )
     _validate_level(body_level, diags)
     if not find_cycle(region.body):
@@ -1486,7 +1491,7 @@ def _validate_graph_node(
         node.slot_variants,
         linked=is_link,
         literal=literal_value,
-        list_count_of=lambda port: counts.input(node_id, port),
+        list_count_of=lambda port: counts.input(f"{level.prefix}{node_id}", port),
     ):
         diags.append(
             Diagnostic(
