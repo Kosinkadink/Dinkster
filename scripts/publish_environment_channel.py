@@ -540,7 +540,7 @@ def publish(
             else:
                 published_document = verify_channel(published_bytes, channel)
                 published = Channel.parse(published_document)
-                if frontend is None and "frontend" in published_document:
+                if frontend is None and not feature_nightly and "frontend" in published_document:
                     document = parse_metadata(path.read_bytes())
                     document["frontend"] = published_document["frontend"]
                     select_frontend(engine, document)
@@ -665,7 +665,7 @@ if __name__ == "__main__":
     parser.add_argument("--channel", choices=("nightly", "stable"))
     parser.add_argument("--minimum-desktop-version")
     parser.add_argument("--frontend", type=Path, help="optional published frontend reference JSON")
-    parser.add_argument("--tools", type=Path, help="same-source published tools release for Stable")
+    parser.add_argument("--tools", type=Path, help="same-source published tools release")
     args = parser.parse_args()
     if args.recover_engine_mirrors is not None:
         if (
