@@ -47,6 +47,7 @@ from .model import (
     PORTS_NODE_ID,
     REGION_INDEX_PORT_ID,
     REGION_INDEX_PORT_TYPE,
+    SEEDS_NODE_ID,
     AbsentInput,
     Graph,
     GraphNode,
@@ -278,6 +279,8 @@ def _region_port_type(ports: Mapping[str, TypeExpr], output_id: str) -> TypeExpr
 
 def _body_output_type(region: RegionNode, data: _RegionData, source: Link) -> TypeExpr | None:
     """The type of a body output referenced by a region declaration."""
+    if source.node_id == SEEDS_NODE_ID:
+        return REGION_INDEX_PORT_TYPE if source.output_id in region.body.seed_fields else None
     if source.node_id == PORTS_NODE_ID:
         return _region_port_type(region.ports, source.output_id)
     nested = data.body_regions.get(source.node_id)
@@ -294,6 +297,8 @@ def _body_output_type(region: RegionNode, data: _RegionData, source: Link) -> Ty
 
 
 def _body_output_exists(region: RegionNode, data: _RegionData, source: Link) -> bool:
+    if source.node_id == SEEDS_NODE_ID:
+        return source.output_id in region.body.seed_fields
     if source.node_id == PORTS_NODE_ID:
         return _region_port_type(region.ports, source.output_id) is not None
     nested = data.body_regions.get(source.node_id)
@@ -375,6 +380,8 @@ def _resolve_linked_output_types(
         )
 
     def source_type(link: Link) -> TypeExpr | None:
+        if link.node_id == SEEDS_NODE_ID:
+            return REGION_INDEX_PORT_TYPE if link.output_id in graph.seed_fields else None
         if link.node_id == PORTS_NODE_ID:
             return _region_port_type(ports, link.output_id)
         nested = regions.get(link.node_id)
@@ -561,7 +568,20 @@ def _check_input_value(
         out_type: TypeExpr | None
         out_optional = False
         producer_desc = f"'{value.node_id}'"
-        if value.node_id == PORTS_NODE_ID and level.ports is not None:
+        if value.node_id == SEEDS_NODE_ID:
+            if value.output_id not in level.graph.seed_fields:
+                diags.append(
+                    Diagnostic(
+                        "error",
+                        "dangling-seed-field",
+                        f"input '{input_id}' reads missing seed field '{value.output_id}'",
+                        where,
+                        input_id,
+                    )
+                )
+                return
+            out_type = REGION_INDEX_PORT_TYPE
+        elif value.node_id == PORTS_NODE_ID and level.ports is not None:
             out_type = _region_port_type(level.ports, value.output_id)
             if out_type is None:
                 diags.append(
@@ -1048,19 +1068,55 @@ def validate(
 
 
 def _validate_level(level: _Level, diags: list[Diagnostic]) -> None:
+    origins: set[tuple[str, str]] = set()
+    for key, source in level.graph.seed_fields.items():
+        schema = level.schemas.get(source.node_type)
+        spec = None if schema is None else schema.input(source.input_id)
+        node = level.graph.nodes.get(source.node_id)
+        origin = (source.node_id, source.input_id)
+        if (
+            not key
+            or not source.node_id
+            or source.node_id in (PORTS_NODE_ID, SEEDS_NODE_ID)
+            or any(ch in source.node_id for ch in NODE_ID_FORBIDDEN_CHARS)
+            or origin in origins
+            or spec is None
+            or not spec.seed
+            or type(source.value) is not int
+            or (
+                node is not None
+                and (
+                    not isinstance(node, GraphNode)
+                    or node.node_type != source.node_type
+                    or node.inputs.get(source.input_id) != Link(SEEDS_NODE_ID, key)
+                )
+            )
+        ):
+            diags.append(
+                Diagnostic(
+                    "error",
+                    "seed-field",
+                    f"seed field '{key}' must bind one declared seed origin and its source input",
+                    level.prefix + source.node_id,
+                    source.input_id,
+                )
+            )
+        origins.add(origin)
     output_diagnostics: list[Diagnostic] = []
     output_types = _resolve_linked_output_types(
         level.graph, level.ports or {}, level.effective, level.regions, output_diagnostics
     )
     level = replace(level, output_types=output_types)
     diags.extend(_prefixed(diag, level.prefix) for diag in output_diagnostics)
-    if PORTS_NODE_ID in level.graph.nodes:
+    for reserved in (PORTS_NODE_ID, SEEDS_NODE_ID):
+        if reserved not in level.graph.nodes:
+            continue
         diags.append(
             Diagnostic(
                 "error",
                 "reserved-node-id",
-                f"'{PORTS_NODE_ID}' is reserved for region port references",
-                level.prefix + PORTS_NODE_ID,
+                f"'{reserved}' is reserved for engine-owned field references",
+                level.prefix + reserved,
             )
         )
     for node_id in level.graph.nodes:

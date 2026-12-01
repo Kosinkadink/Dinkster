@@ -2691,6 +2691,7 @@ def nodes_wire(state: ServerState, enabled: set[str] | None = None) -> dict[str,
                 "regions",
                 "placement",
                 "absentInput",
+                "seedFields",
             ],
             "mergeableTypes": sorted(
                 type_id

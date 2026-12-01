@@ -397,7 +397,7 @@ def _with_virtual_joins(
         inputs = dict(target.inputs)
         inputs[join.input_id] = Link(join.source_node_id, join.output_id)
         nodes[join.target_node_id] = replace(target, inputs=inputs)
-    return Graph(nodes)
+    return Graph(nodes, delta.seed_fields)
 
 
 def admit_parent_graph(
@@ -505,8 +505,18 @@ def admit_parent_graph(
         generated_leaves.add(leaf)
 
     joined_delta = _with_virtual_joins(parsed_delta, parent_snapshot, join_values)
+    if any(
+        key in parent_snapshot.seed_fields and parent_snapshot.seed_fields[key] != value
+        for key, value in joined_delta.seed_fields.items()
+    ):
+        _admission_refuse("id-collision", "delta replaces an existing seed field")
     try:
-        candidate = snapshot_graph(Graph(nodes={**parent_snapshot.nodes, **joined_delta.nodes}))
+        candidate = snapshot_graph(
+            Graph(
+                nodes={**parent_snapshot.nodes, **joined_delta.nodes},
+                seed_fields={**parent_snapshot.seed_fields, **joined_delta.seed_fields},
+            )
+        )
     except RecursionError as exc:
         _admission_refuse("malformed-delta", f"delta literal recursion is malformed: {exc}")
     _, nodes, edges, depth = _paths_and_counts(candidate)

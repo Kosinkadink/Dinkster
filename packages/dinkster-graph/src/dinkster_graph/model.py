@@ -83,6 +83,7 @@ class GraphNode:
 
 
 PORTS_NODE_ID = "$region"
+SEEDS_NODE_ID = "$seeds"
 REGION_INDEX_PORT_ID = "index"
 REGION_INDEX_PORT_TYPE = TypeExpr.concrete(CORE_INT)
 """Inside a region body, ``$region`` reads declared ports and the implicit
@@ -187,8 +188,19 @@ AnyNode = GraphNode | RegionNode
 
 
 @dataclass(frozen=True)
+class SeedField:
+    """A stored seed field whose value is shared independently of node execution."""
+
+    node_id: str
+    node_type: str
+    input_id: str
+    value: int
+
+
+@dataclass(frozen=True)
 class Graph:
     nodes: Mapping[str, AnyNode]
+    seed_fields: Mapping[str, SeedField] = field(default_factory=dict[str, SeedField])
 
 
 def snapshot_graph(graph: Graph) -> Graph:
@@ -256,5 +268,6 @@ def snapshot_graph(graph: Graph) -> Graph:
         )
 
     return Graph(
-        nodes=MappingProxyType({node_id: copy_node(node) for node_id, node in graph.nodes.items()})
+        nodes=MappingProxyType({node_id: copy_node(node) for node_id, node in graph.nodes.items()}),
+        seed_fields=MappingProxyType(dict(graph.seed_fields)),
     )
