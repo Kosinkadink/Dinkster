@@ -7,11 +7,16 @@ from functools import cached_property
 from typing import cast
 
 from dinkster_schema import NodeSchema, OutputListCount, TypeExpr
-from dinkster_schema.body import Formula, Group, scope_rows
+from dinkster_schema.body import Count, Formula, Group, scope_rows
 from dinkster_schema.flatten import Flattened, FlattenError, flatten_body, site_evaluator
 from dinkster_schema.formula import UNKNOWN, FormulaRefused
 
 from .model import Graph, GraphNode, Link, RegionNode, TypedLiteral, is_link, literal_value
+
+
+class _CountDependency(Exception):
+    def __init__(self, key: tuple[str, str, str]) -> None:
+        self.key = key
 
 
 class ListCounts:
@@ -45,8 +50,24 @@ class ListCounts:
                         linked=is_link,
                         literal=literal_value,
                     )
+                    # Keep the declared inputs available while group counts read
+                    # this same node's incoming wires.
+                    self.flat[node_id] = flatten_body(
+                        schema.body or schema.inputs,
+                        node.inputs,
+                        node.output_members,
+                        node.slot_variants,
+                        tables=schema.tables,
+                        derived=schema.derived,
+                        linked=is_link,
+                        literal=literal_value,
+                        list_count_of=lambda path: self.input(node_id, path),
+                    )
                 except FlattenError:
-                    pass
+                    self.flat[node_id] = None
+                except _CountDependency:
+                    del self.flat[node_id]
+                    raise
         return self.flat[node_id]
 
     def input(self, path: str, input_id: str) -> int | None:
@@ -77,18 +98,34 @@ class ListCounts:
 
     def _count(self, node_id: str, side: str, port: str) -> int | None:
         key = (node_id, side, port)
-        if key in self.reading:
-            return None
         if key in self.counts:
             return self.counts[key]
-        self.reading.add(key)
+        if key in self.reading:
+            return None
+        if self.reading:
+            raise _CountDependency(key)
+        pending = [key]
         try:
-            count = self._read(node_id, side, port)
-            result = count if type(count) is int and 0 <= count <= 2**53 - 1 else None
-            self.counts[key] = result
-            return result
+            while pending:
+                current = pending[-1]
+                self.reading.add(current)
+                try:
+                    count = self._read(*current)
+                except _CountDependency as dependency:
+                    pending.append(dependency.key)
+                    continue
+                self.counts[current] = (
+                    count if type(count) is int and 0 <= count <= 2**53 - 1 else None
+                )
+                if current[1] == "input":
+                    # Membership flattened while this input was pending used
+                    # its fallback; rebuild it with the settled count.
+                    self.flat.pop(current[0], None)
+                pending.pop()
+                self.reading.remove(current)
+            return self.counts[key]
         finally:
-            self.reading.remove(key)
+            self.reading.clear()
 
     def _read(self, node_id: str, side: str, port: str) -> int | None:
         node = self.graph.nodes.get(node_id)
@@ -146,6 +183,10 @@ class ListCounts:
             )
             if group is None:
                 return None
+            if isinstance(group.grows, Count):
+                size = self._formula(node_id, node, flat, port, group.grows.formula)
+                if type(size) is not int or size < 0:
+                    return None
             members = dict(flat.members).get(source.group, ())
             total = 0
             for member in members:
@@ -166,26 +207,31 @@ class ListCounts:
                 total += count
             return total if len(members) >= group.min_members else None
         if isinstance(source, Formula):
-            schema = self.schemas[node.node_type]
-            site = next((site for site in flat.output_sites if site.output.id == port), None)
-            if site is None:
-                return None
-            try:
-                evaluator = site_evaluator(
-                    node.inputs,
-                    node.output_members,
-                    node.slot_variants,
-                    dict(flat.choices),
-                    tables=schema.tables,
-                    derived=schema.derived,
-                    linked=is_link,
-                    literal=literal_value,
-                    in_use={site.input.id: UNKNOWN for site in flat.automatic},
-                    list_count_of=lambda path: self.input(node_id, path),
-                    known_only=True,
-                )
-                evaluated = evaluator.formula(source, site)
-                return evaluated if type(evaluated) is int else None
-            except (FlattenError, FormulaRefused):
-                return None
+            return self._formula(node_id, node, flat, port, source)
         return None
+
+    def _formula(
+        self, node_id: str, node: GraphNode, flat: Flattened, port: str, formula: Formula
+    ) -> int | None:
+        schema = self.schemas[node.node_type]
+        site = next((site for site in flat.output_sites if site.output.id == port), None)
+        if site is None:
+            return None
+        try:
+            evaluator = site_evaluator(
+                node.inputs,
+                node.output_members,
+                node.slot_variants,
+                dict(flat.choices),
+                tables=schema.tables,
+                derived=schema.derived,
+                linked=is_link,
+                literal=literal_value,
+                in_use={site.input.id: UNKNOWN for site in flat.automatic},
+                list_count_of=lambda path: self.input(node_id, path),
+                known_only=True,
+            )
+            evaluated = evaluator.formula(formula, site)
+            return evaluated if type(evaluated) is int else None
+        except (FlattenError, FormulaRefused):
+            return None

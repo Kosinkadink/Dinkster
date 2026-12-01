@@ -368,7 +368,7 @@ def test_a_value_that_cannot_be_worked_out_runs_with_the_default() -> None:
 
 def test_declared_list_counts_drive_rules_and_automatic_values_without_source_execution() -> None:
     from dinkster_graph import validate
-    from dinkster_schema import Group, Numbered, OutputListCount, Rule
+    from dinkster_schema import Count, Group, Numbered, OutputListCount, Rule
 
     items = TypeExpr.list_of(INT)
     schemas = {
@@ -378,6 +378,19 @@ def test_declared_list_counts_drive_rules_and_automatic_values_without_source_ex
         ),
         "unknown": NodeSchema("unknown", body=(Output("out", items),)),
         "scalar": NodeSchema("scalar", body=(Output("out", INT),)),
+        "grown": NodeSchema(
+            "grown",
+            body=(
+                Input("items", items),
+                Group(
+                    "parts",
+                    value=Input("part", INT, default=1),
+                    keys=Numbered("part"),
+                    grows=Count(Formula("list_count(items)")),
+                ),
+                Output("out", items, list_count=OutputListCount("part", group="parts")),
+            ),
+        ),
         "join": NodeSchema(
             "join",
             body=(
@@ -464,6 +477,20 @@ def test_declared_list_counts_drive_rules_and_automatic_values_without_source_ex
                 (expected, size is not None)
             ]
 
+        for size, expected in ((0, 0), (3, 3), (None, 91)):
+            graph = Graph(
+                {
+                    "source": GraphNode("unknown")
+                    if size is None
+                    else GraphNode("counted", {"size": size}),
+                    "grown": GraphNode("grown", {"items": Link("source", "out")}),
+                    "read": GraphNode("read", {"items": Link("grown", "out"), "index": 9}),
+                }
+            )
+            resolved, _, _ = await resolve_run_values(graph, ["read"], schemas)
+            assert resolved.nodes["read"].inputs["count"] == expected
+            assert resolved.nodes["read"].inputs["index"] == (9 if size is None else size - 1)
+
         for source, expected in (
             (GraphNode("counted", {"size": 3}), 4),
             (GraphNode("unknown"), 91),
@@ -505,6 +532,17 @@ def test_declared_list_counts_drive_rules_and_automatic_values_without_source_ex
             assert resolved.nodes["read"].inputs["count"] == expected
             assert resolved.nodes["read"].inputs["index"] == (4 if expected == 5 else 8)
             assert [record.value for record in corrected] == ([4] if expected == 5 else [])
+
+        chain = {"source": GraphNode("counted", {"size": 3})}
+        previous = "source"
+        for index in range(150):
+            name = f"forward{index}"
+            chain[name] = GraphNode("formula_forward", {"items": Link(previous, "out")})
+            previous = name
+        chain["read"] = GraphNode("read", {"items": Link(previous, "out"), "index": 9})
+        resolved, _, _ = await resolve_run_values(Graph(chain), ["read"], schemas)
+        assert resolved.nodes["read"].inputs["count"] == 3
+        assert resolved.nodes["read"].inputs["index"] == 2
 
         graph = Graph(
             {
