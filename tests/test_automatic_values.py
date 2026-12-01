@@ -1092,6 +1092,229 @@ def test_run_selected_output_membership_does_not_supply_workflow_counts() -> Non
     run_scenario(scenario())
 
 
+def test_described_list_counts_prepare_and_run_without_changing_the_source() -> None:
+    import json
+
+    from dinkster_schema import Described, Rule
+
+    items = TypeExpr.list_of(INT)
+
+    class Source(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                "source",
+                body=(Described("entries", (Output("ints", items, list_count=3),), 8),),
+            )
+
+        @classmethod
+        def execute(cls, *, entries: Mapping[str, object]) -> Mapping[str, object]:
+            return {"entries": {key: [2, 5, 9] for key in entries}}
+
+    class Reader(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                "reader",
+                body=(
+                    Input("items", items),
+                    Input("count", INT, default=91, automatic=Formula("list_count(items)")),
+                    Input("index", INT, widget=NumberWidget(max=Formula("list_count(items) - 1"))),
+                    Output("out", INT),
+                ),
+                validate=(
+                    Rule(Formula("list_count(items) > 0"), "Empty list", severity="warning"),
+                ),
+            )
+
+        @classmethod
+        def execute(cls, *, items: Sequence[int], count: int, index: int) -> Mapping[str, object]:
+            assert count == 3
+            return cls.outputs(out=items[index])
+
+    async def scenario() -> None:
+        schemas = build_schemas([Source, Reader])
+        registry = TypeRegistry()
+        register_core_types(registry)
+        engine = Engine(
+            schemas=schemas,
+            registry=registry,
+            worker=InProcessWorker(build_node_types([Source, Reader]), registry),
+            cache=MemoryLRUCache(),
+        )
+        graph = Graph(
+            {
+                "source": GraphNode(
+                    "source",
+                    {
+                        "entries": json.dumps(
+                            {
+                                "entries": [
+                                    {"id": "stable", "label": "Items", "kind": "ints"},
+                                ]
+                            }
+                        )
+                    },
+                ),
+                "read": GraphNode(
+                    "reader", {"items": Link("source", "entries.stable"), "index": 9}
+                ),
+            }
+        )
+        before = graph_to_wire(graph)
+        prepared, _, _ = await resolve_run_values(graph, ["read"], schemas)
+        assert prepared.nodes["read"].inputs["count"] == 3
+        assert prepared.nodes["read"].inputs["index"] == 2
+        result = await engine.run(prepared, ["read"])
+        assert result.outputs["read"]["out"].resolve() == 9
+        assert graph_to_wire(graph) == before
+
+    run_scenario(scenario())
+
+
+def test_projected_automatic_values_do_not_supply_known_list_counts() -> None:
+    from dinkster_graph import graph_from_wire, snapshot_graph, validate
+    from dinkster_graph.counts import ListCounts
+    from dinkster_schema import Group, Numbered, Rule
+
+    items = TypeExpr.list_of(INT)
+    schemas = {
+        "source": NodeSchema(
+            "source",
+            body=(
+                Group(
+                    "parts",
+                    keys=Numbered("part"),
+                    member=(Input("size", INT, default=1, automatic=Lookup("pack.size")),),
+                ),
+                Output("out", items, list_count=Formula("3 if known(parts.size) else 0")),
+            ),
+        ),
+        "reader": NodeSchema(
+            "reader",
+            body=(
+                Input("items", items),
+                Input("count", INT, default=91, automatic=Formula("list_count(items)")),
+                Input("index", INT, widget=NumberWidget(max=Formula("list_count(items) - 1"))),
+            ),
+            validate=(Rule(Formula("list_count(items) > 0"), "Empty list"),),
+        ),
+    }
+
+    async def lookup(*_args: object) -> object:
+        return 1
+
+    async def scenario() -> None:
+        for authored in (False, True):
+            graph = Graph(
+                {
+                    "source": GraphNode(
+                        "source",
+                        {"parts.part1.size": 1} if authored else {},
+                        output_members={"parts": ("part1",)},
+                    ),
+                    "read": GraphNode("reader", {"items": Link("source", "out"), "index": 9}),
+                }
+            )
+            before = graph_to_wire(graph)
+            assert ListCounts(graph, schemas).input("read", "items") == (3 if authored else None)
+            prepared, _, _ = await resolve_run_values(graph, ["read"], schemas, call_lookup=lookup)
+            assert prepared.nodes["read"].inputs["count"] == (3 if authored else 91)
+            assert prepared.nodes["read"].inputs["index"] == (2 if authored else 9)
+            for replay in (
+                prepared,
+                snapshot_graph(prepared),
+                graph_from_wire(graph_to_wire(prepared)),
+            ):
+                assert ListCounts(replay, schemas).input("read", "items") == (
+                    3 if authored else None
+                )
+                assert not [
+                    d for d in validate(replay, schemas, ["read"]) if d.code == "rule-failed"
+                ]
+            assert graph_to_wire(graph) == before
+
+    run_scenario(scenario())
+
+
+def test_numeric_run_fact_corrections_do_not_supply_workflow_list_counts() -> None:
+    from dinkster_graph import graph_from_wire, snapshot_graph
+    from dinkster_graph.counts import ListCounts
+
+    items = TypeExpr.list_of(INT)
+
+    async def lookup(*_args: object) -> object:
+        return 2
+
+    async def scenario() -> None:
+        for maximum, known in (
+            (2, True),
+            (Lookup("pack.limit"), False),
+            (Formula("frames(file)"), False),
+        ):
+            schemas = {
+                "source": NodeSchema(
+                    "source",
+                    body=(
+                        Input(
+                            "file", TypeExpr.asset_of(TypeExpr.concrete("IMAGE")), required=False
+                        ),
+                        Input("size", INT, widget=NumberWidget(max=maximum)),
+                        Input("width", INT, widget=NumberWidget(max=Formula("size"))),
+                        Output("out", items, list_count=Formula("width")),
+                    ),
+                ),
+                "reader": NodeSchema(
+                    "reader",
+                    body=(
+                        Input("items", items),
+                        Input("count", INT, default=91, automatic=Formula("list_count(items)")),
+                        Input(
+                            "index", INT, widget=NumberWidget(max=Formula("list_count(items) - 1"))
+                        ),
+                    ),
+                ),
+            }
+            graph = Graph(
+                {
+                    "source": GraphNode(
+                        "source",
+                        {
+                            "size": 9,
+                            "width": 8,
+                            "file": {
+                                "digest": "video",
+                                "name": "clip.mp4",
+                                "mediaType": "video/mp4",
+                            },
+                        },
+                    ),
+                    "read": GraphNode("reader", {"items": Link("source", "out"), "index": 9}),
+                }
+            )
+            before = graph_to_wire(graph)
+            prepared, _, _ = await resolve_run_values(
+                graph,
+                ["read"],
+                schemas,
+                call_lookup=lookup,
+                file_facts={"video": {"frames": 2}},
+            )
+            assert prepared.nodes["source"].inputs["size"] == 2
+            assert prepared.nodes["source"].inputs["width"] == 2
+            assert prepared.nodes["read"].inputs["count"] == (2 if known else 91)
+            assert prepared.nodes["read"].inputs["index"] == (1 if known else 9)
+            for replay in (
+                prepared,
+                snapshot_graph(prepared),
+                graph_from_wire(graph_to_wire(prepared)),
+            ):
+                assert ListCounts(replay, schemas).input("read", "items") == (2 if known else None)
+            assert graph_to_wire(graph) == before
+
+    run_scenario(scenario())
+
+
 def test_early_stop_count_does_not_correct_a_reader_using_the_iteration_limit() -> None:
     from dataclasses import replace
 

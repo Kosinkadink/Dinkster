@@ -440,7 +440,7 @@ async def _resolve_numeric_corrections(
     """
     nodes = _nodes(graph, schemas, targets, "")
     counts = ListCounts(graph, schemas)
-    candidates: list[tuple[_Node, InputSite, NumberWidget, dict[str, object]]] = []
+    candidates: list[tuple[_Node, InputSite, NumberWidget, dict[str, object], bool]] = []
     calls: dict[tuple[str, LookupCall], asyncio.Future[LookupAnswer]] = {}
     for node in nodes:
         in_use = {
@@ -473,6 +473,43 @@ async def _resolve_numeric_corrections(
             file_facts=file_facts,
             list_count_of=lambda port, path=node.path: counts.input(path, port),
         )
+        known_inputs = dict(node.node.inputs)
+        declared_automatic = {
+            site.input.id for site in flat.sites if site.input.automatic is not None
+        }
+        for key in node.node.automatic_inputs:
+            if key in declared_automatic:
+                known_inputs.pop(key, None)
+            else:
+                known_inputs[key] = UNKNOWN
+        known_outcomes = work_out_automatic(
+            node.schema.body or node.schema.inputs,
+            known_inputs,
+            node.node.output_members,
+            node.node.slot_variants,
+            tables=node.schema.tables,
+            derived=node.schema.derived,
+            linked=is_link,
+            literal=literal_value,
+            list_count_of=lambda port, path=node.path: counts.input(path, port),
+            known_only=True,
+        )
+        known_evaluator = site_evaluator(
+            known_inputs,
+            node.node.output_members,
+            node.node.slot_variants,
+            dict(flat.choices),
+            tables=node.schema.tables,
+            derived=node.schema.derived,
+            linked=is_link,
+            literal=literal_value,
+            in_use={
+                key: outcome.value if outcome.worked_out else UNKNOWN
+                for key, outcome in known_outcomes.items()
+            },
+            list_count_of=lambda port, path=node.path: counts.input(path, port),
+            known_only=True,
+        )
         for site in flat.sites:
             if (node.path, site.input.id) not in ready:
                 continue
@@ -483,12 +520,16 @@ async def _resolve_numeric_corrections(
             if widget is None:
                 continue
             bounds: dict[str, object] = {}
+            run_derived = False
             for name in ("min", "max", "step", "offset"):
                 bound = getattr(widget, name)
                 try:
                     if isinstance(bound, Formula):
+                        known = known_evaluator.formula(bound, site)
                         bound = evaluator.formula(bound, site)
+                        run_derived |= known is UNKNOWN or known != bound
                     elif isinstance(bound, Lookup):
+                        run_derived = True
                         arguments: list[object] = []
                         for argument in bound.args:
                             found = (
@@ -519,14 +560,15 @@ async def _resolve_numeric_corrections(
                 except FormulaRefused:
                     bound = UNKNOWN
                 bounds[name] = bound
-            candidates.append((node, site, widget, bounds))
+            candidates.append((node, site, widget, bounds, run_derived))
     if calls:
         _, late = await asyncio.wait(calls.values(), timeout=LOOKUP_TIME_LIMIT)
         for task in late:
             task.cancel()
     values: dict[str, dict[str, object]] = {}
+    run_values: dict[str, dict[str, object]] = {}
     records: list[CorrectedRecord] = []
-    for node, site, widget, bounds in candidates:
+    for node, site, widget, bounds, run_derived in candidates:
         for name, bound in bounds.items():
             if isinstance(bound, asyncio.Future):
                 bounds[name] = bound.result() if bound.done() and not bound.cancelled() else UNKNOWN
@@ -558,8 +600,12 @@ async def _resolve_numeric_corrections(
             values.setdefault(node.path, {})[site.input.id] = (
                 replace(stored, value=corrected) if isinstance(stored, TypedLiteral) else corrected
             )
+            if run_derived:
+                run_values.setdefault(node.path, {})[site.input.id] = values[node.path][
+                    site.input.id
+                ]
             records.append(CorrectedRecord(node.path, site.input.id, corrected))
-    return _with_values(graph, values), tuple(records)
+    return _with_values(_with_values(graph, values), run_values, automatic=True), tuple(records)
 
 
 async def resolve_run_values(

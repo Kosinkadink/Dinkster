@@ -756,6 +756,9 @@ class _Flattener:
             nonlocal unresolved
             if value is UNKNOWN:
                 unresolved = True
+            elif isinstance(value, tuple):
+                for item in cast("tuple[object, ...]", value):
+                    read(item)
 
         result = parse_formula(formula.text, scope).evaluate(
             FormulaValues(
@@ -974,7 +977,9 @@ class _Flattener:
                     raise FlattenError(
                         f"described '{path}': output entry {entry_id} takes no fields"
                     )
-                self.flat.outputs.append(replace(kind, id=flat_id, label=label))
+                spec = replace(kind, id=flat_id, label=label)
+                self.flat.outputs.append(spec)
+                self.flat.output_sites.append(OutputSite(spec, tuple(self.frames)))
                 continue
             changes: dict[str, object] = {"id": flat_id, "label": label}
             if "default" in extra:
