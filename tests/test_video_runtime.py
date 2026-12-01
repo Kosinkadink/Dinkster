@@ -73,6 +73,104 @@ def _packets(data: bytes) -> list[bytes]:
     return packets
 
 
+def test_frame_rendition_selects_real_vfr_pictures_and_presentation_times() -> None:
+    from PIL import Image
+
+    encoded = io.BytesIO()
+    ticks = (0, 80, 310, 360, 920)
+    colors = ((230, 20, 40), (20, 210, 60), (30, 50, 240), (220, 190, 10), (160, 30, 180))
+    with av.open(encoded, "w", format="matroska") as opened:
+        output = cast(Any, opened)
+        stream = output.add_stream("ffv1", rate=25)
+        stream.width, stream.height, stream.pix_fmt = 1056, 32, "bgr0"
+        stream.time_base = stream.codec_context.time_base = Fraction(1, 1000)
+        stream.codec_context.thread_count = 1
+        for tick, color in zip(ticks, colors, strict=True):
+            frame = av.VideoFrame.from_ndarray(
+                np.full((32, 1056, 3), color, np.uint8), format="rgb24"
+            )
+            frame.pts, frame.time_base = tick, Fraction(1, 1000)
+            for packet in stream.encode(frame):
+                output.mux(packet)
+        for packet in stream.encode():
+            output.mux(packet)
+
+    registry = TypeRegistry()
+    register_video_value_type(registry, VIDEO_TYPE)
+    value = registry.wrap(VIDEO_TYPE, video_from_source(encoded.getvalue()))
+    spec = next(item for item in registry.renditions_of(VIDEO_TYPE) if item.kind == "frame")
+    # These fall on both sides of irregular frame boundaries; average FPS is not an oracle.
+    for selector, expected in (
+        ("0s", 0),
+        ("0.079s", 0),
+        ("0.08s", 1),
+        ("0.30s", 1),
+        ("0.31s", 2),
+        ("0.7s", 3),
+        ("4", 4),
+        ("5", 4),
+        ("5s", 4),
+    ):
+        rendition = registry.render(
+            value, "frame", spec.normalize_parameters({"frame": selector}, value.meta.entries)
+        )
+        assert rendition.frame_index == expected
+        assert rendition.frame_time == ticks[expected] / 1000
+        with Image.open(io.BytesIO(rendition.data)) as image:
+            assert image.size == (1024, 31)
+            assert image.getpixel((512, 15)) == colors[expected]
+
+    edited = registry.wrap(
+        VIDEO_TYPE,
+        edit_video(value.payload.load(), {"trim": {"start_time": 0.08, "duration": 0.5}}),
+    )
+    selected = registry.render(edited, "frame", {"frame": "1"})
+    assert (selected.frame_index, selected.frame_time) == (1, 0.23)
+    with Image.open(io.BytesIO(selected.data)) as image:
+        assert image.getpixel((512, 15)) == colors[2]
+
+    between_frames = registry.wrap(
+        VIDEO_TYPE,
+        edit_video(value.payload.load(), {"trim": {"start_time": 0.15, "duration": 0.5}}),
+    )
+    assert registry.render(between_frames, "frame", {"frame": "0"}).frame_time == 0.16
+    for clip, expected_ticks, expected_colors in (
+        (value, ticks, colors),
+        (edited, (0, 230, 280), colors[1:4]),
+        (between_frames, (0, 210), colors[2:4]),
+    ):
+        preview = registry.render(clip, "preview")
+        assert preview.mime == "video/mp4"
+        with av.open(io.BytesIO(preview.data), mode="r") as opened:
+            decoded = list(opened.decode(video=0))
+        assert [
+            float(cast(int, frame.pts) * cast(Fraction, frame.time_base)) for frame in decoded
+        ] == [tick / 1000 for tick in expected_ticks]
+        for frame, color in zip(decoded, expected_colors, strict=True):
+            assert max(frame.width, frame.height) <= 1024
+            assert (
+                np.max(np.abs(frame.to_ndarray(format="rgb24")[15, 512].astype(int) - color)) <= 8
+            )
+
+    from dinkster_values.registry import RenditionUnavailable
+
+    too_long = registry.wrap(
+        VIDEO_TYPE, assemble_video(np.zeros((1, 16, 16, 3), np.uint8), fps=Fraction(1, 121))
+    )
+    with pytest.raises(RenditionUnavailable, match="at most 120 seconds"):
+        registry.render(too_long, "preview")
+
+    noise = registry.wrap(
+        VIDEO_TYPE,
+        assemble_video(
+            np.random.default_rng(1720).integers(0, 256, (80, 1024, 1024, 3), dtype=np.uint8),
+            fps=Fraction(30),
+        ),
+    )
+    with pytest.raises(RenditionUnavailable, match="exceeds 32 MiB"):
+        registry.render(noise, "preview")
+
+
 def _x264_options(data: bytes) -> bytes:
     payload = b"".join(_packets(data))
     start = payload.index(b"x264 -")

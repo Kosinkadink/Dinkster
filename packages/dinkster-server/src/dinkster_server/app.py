@@ -2485,9 +2485,10 @@ def install_cors(app: web.Application, allow_origins: Sequence[str]) -> None:
         if origin is None:
             return
         response.headers["Access-Control-Allow-Origin"] = origin
-        # ETag drives the immutable icon/blueprint/value caching contract;
-        # cross-origin scripts must be able to read it.
-        response.headers["Access-Control-Expose-Headers"] = "ETag"
+        response.headers["Access-Control-Expose-Headers"] = (
+            "ETag, X-Dinkster-Type-Id, X-Dinkster-Fingerprint, X-Dinkster-Rendition, "
+            "X-Dinkster-Frame-Index, X-Dinkster-Frame-Time"
+        )
         if origin != "*" and not any(
             "origin" in value.lower() for value in response.headers.getall("Vary", [])
         ):
@@ -4259,6 +4260,14 @@ async def handle_value(request: web.Request) -> web.Response:
             "X-Dinkster-Type-Id": value.type_id,
             "X-Dinkster-Fingerprint": value.fingerprint,
             "X-Dinkster-Rendition": rendition.kind,
+            **(
+                {
+                    "X-Dinkster-Frame-Index": str(rendition.frame_index),
+                    "X-Dinkster-Frame-Time": str(rendition.frame_time),
+                }
+                if rendition.frame_index is not None
+                else {}
+            ),
         },
     )
 

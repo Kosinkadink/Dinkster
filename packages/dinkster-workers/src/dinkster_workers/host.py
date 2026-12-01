@@ -2940,6 +2940,9 @@ async def serve_connection(
                     worker.registry.render, value, spec.kind, parameters or None
                 )
                 reply["mime"] = rendition.mime
+                if rendition.frame_index is not None:
+                    reply["frameIndex"] = rendition.frame_index
+                    reply["frameTime"] = rendition.frame_time
                 reply["dataBlob"] = 0
                 result_blobs.append(rendition.data)
                 outputs = await run_sync_resource(rendition_values, worker.registry, rendition)

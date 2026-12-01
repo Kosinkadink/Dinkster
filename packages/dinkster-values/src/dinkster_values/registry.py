@@ -57,7 +57,10 @@ FingerprintFn = Callable[[object], str]
 MetaFn = Callable[[object], Mapping[str, object]]
 CoerceFn = Callable[[object], object]
 InlineFn = Callable[[object], object]
-RenderFn = Callable[[object], bytes] | Callable[[object, Mapping[str, str]], bytes]
+RenderFn = (
+    Callable[[object], "bytes | Rendition"]
+    | Callable[[object, Mapping[str, str]], "bytes | Rendition"]
+)
 RenditionMimeFn = Callable[[Mapping[str, object]], str]
 RenditionNormalizeFn = Callable[[Mapping[str, str], Mapping[str, object]], Mapping[str, str]]
 RenditionResolveAsyncFn = Callable[
@@ -257,6 +260,8 @@ class Rendition:
     kind: str
     mime: str
     data: bytes
+    frame_index: int | None = None
+    frame_time: float | None = None
 
 
 @dataclass(frozen=True)
@@ -1020,12 +1025,16 @@ class TypeRegistry:
             if spec.parameters:
                 raise InvalidRenditionRequest(f"{spec.kind} rendition requires parameters")
             raise InvalidRenditionRequest(f"{spec.kind} rendition accepts no parameters")
-        renderer = cast(Callable[[object, Mapping[str, str]], bytes], spec.render)
+        renderer = cast(Callable[[object, Mapping[str, str]], bytes | Rendition], spec.render)
         data = (
             renderer(value.payload.load(), normalized)
             if spec.parameters
-            else cast(Callable[[object], bytes], spec.render)(value.payload.load())
+            else cast(Callable[[object], bytes | Rendition], spec.render)(value.payload.load())
         )
+        if isinstance(data, Rendition):
+            if data.kind != spec.kind or data.mime != spec.mime_for(value.meta.entries):
+                raise ValueError("rendered rendition does not match its declaration")
+            return data
         return Rendition(
             kind=spec.kind,
             mime=spec.mime_for(value.meta.entries),

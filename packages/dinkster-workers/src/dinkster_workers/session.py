@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
 import os
 import time
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -1462,7 +1463,23 @@ class BoundarySession:
             or not 0 <= blob < len(result_blobs)
         ):
             raise BoundaryError("worker returned malformed rendition bytes")
-        return Rendition(kind=kind, mime=mime, data=result_blobs[blob])
+        frame_index, frame_time = reply.get("frameIndex"), reply.get("frameTime")
+        if frame_index is not None or frame_time is not None:
+            if (
+                type(frame_index) is not int
+                or frame_index < 0
+                or isinstance(frame_time, bool)
+                or not isinstance(frame_time, int | float)
+                or not math.isfinite(frame_time)
+            ):
+                raise BoundaryError("worker returned malformed frame position")
+        return Rendition(
+            kind=kind,
+            mime=mime,
+            data=result_blobs[blob],
+            frame_index=frame_index,
+            frame_time=frame_time,
+        )
 
     async def _call_rendition(
         self,

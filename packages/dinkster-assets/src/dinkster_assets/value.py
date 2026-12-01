@@ -318,3 +318,45 @@ def register_video_value_type(
     registry.register_rendition(
         type_id, "original", mime=video_rendition_mime, render=render_video_original
     )
+
+    from dinkster_video_runtime.renditions import (
+        FRAME_EDGE,
+        PREVIEW_BYTES,
+        PREVIEW_SECONDS,
+        normalize_frame,
+        render_frame,
+        render_poster,
+        render_preview,
+    )
+
+    registry.register_rendition(
+        type_id,
+        "preview",
+        mime="video/mp4",
+        render=render_preview,
+        version="pts-v1",
+        limits={
+            "maxEdge": FRAME_EDGE,
+            "maxDuration": PREVIEW_SECONDS,
+            "maxBytes": PREVIEW_BYTES,
+        },
+    )
+    registry.register_rendition(
+        type_id,
+        "frame",
+        mime="image/png",
+        render=render_frame,
+        version="pts-v1",
+        parameters=("frame",),
+        defaults={"frame": "0"},
+        limits={"maxEdge": FRAME_EDGE, "maxOutputFrames": 1},
+        normalize=normalize_frame,
+    )
+    registry.register_rendition(
+        type_id,
+        "poster",
+        mime="image/png",
+        render=render_poster,
+        version="pts-v1",
+        limits={"maxEdge": FRAME_EDGE, "maxOutputFrames": 1},
+    )
