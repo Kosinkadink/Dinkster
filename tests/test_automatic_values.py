@@ -1014,9 +1014,9 @@ def test_declared_list_counts_drive_rules_and_automatic_values_without_source_ex
 
 
 def test_run_selected_output_membership_does_not_supply_workflow_counts() -> None:
-    from dinkster_graph import graph_from_wire, snapshot_graph
+    from dinkster_graph import graph_from_wire, snapshot_graph, validate
     from dinkster_graph.counts import ListCounts
-    from dinkster_schema import Choice, Count, Group, Numbered, Option
+    from dinkster_schema import Choice, Count, Group, Numbered, Option, Rule
 
     items = TypeExpr.list_of(INT)
 
@@ -1048,6 +1048,8 @@ def test_run_selected_output_membership_does_not_supply_workflow_counts() -> Non
                             options=(Option("on", rows=(Output("out", items, list_count=3),)),),
                             leader=Formula("'on' if size else 'off'"),
                         ),
+                        Output("selected", items, list_count=Formula("3 if mode == 'on' else 2")),
+                        Output("empty", items, list_count=Formula("0 if mode == 'on' else 3")),
                     ),
                 ),
                 "reader": NodeSchema(
@@ -1059,13 +1061,15 @@ def test_run_selected_output_membership_does_not_supply_workflow_counts() -> Non
                             "index", INT, widget=NumberWidget(max=Formula("list_count(items) - 1"))
                         ),
                     ),
+                    validate=(Rule(Formula("list_count(items) > 0"), "Empty list"),),
                 ),
             }
 
             async def lookup(*_args: object) -> object:
                 return 1
 
-            for port in ("parts.part1.out", "values.part1", "mode.out"):
+            for port in ("parts.part1.out", "values.part1", "mode.out", "selected", "empty"):
+                count = 0 if port == "empty" and expected != 91 else expected
                 graph = Graph(
                     {
                         "source": GraphNode("source", {"size": 1} if authored else {}),
@@ -1074,20 +1078,105 @@ def test_run_selected_output_membership_does_not_supply_workflow_counts() -> Non
                 )
                 for final in (graph, snapshot_graph(graph), graph_from_wire(graph_to_wire(graph))):
                     assert ListCounts(final, schemas).input("read", "items") == (
-                        None if expected == 91 else expected
+                        None if count == 91 else count
                     )
+                    assert bool(
+                        [d for d in validate(final, schemas, ["read"]) if d.code == "rule-failed"]
+                    ) == (count == 0)
                     resolved, _, _ = await resolve_run_values(
                         final, ["read"], schemas, call_lookup=lookup
                     )
-                    assert resolved.nodes["read"].inputs["count"] == expected
-                    assert resolved.nodes["read"].inputs["index"] == (9 if expected == 91 else 2)
+                    assert resolved.nodes["read"].inputs["count"] == count
+                    assert resolved.nodes["read"].inputs["index"] == (2 if count == 3 else 9)
                     for replay in (
                         snapshot_graph(resolved),
                         graph_from_wire(graph_to_wire(resolved)),
                     ):
                         prepared, _, _ = await resolve_run_values(replay, ["read"], schemas)
-                        assert prepared.nodes["read"].inputs["count"] == expected
+                        assert prepared.nodes["read"].inputs["count"] == count
                     assert final == graph
+
+    run_scenario(scenario())
+
+
+def test_choice_led_counts_correct_the_source_before_the_reader_runs() -> None:
+    from dinkster_graph import graph_from_wire, snapshot_graph
+    from dinkster_graph.counts import ListCounts
+    from dinkster_schema import Choice, Option
+
+    items = TypeExpr.list_of(INT)
+
+    class Source(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                "source",
+                body=(
+                    Input("size", INT, widget=NumberWidget(max=0)),
+                    Choice(
+                        "mode",
+                        options=(Option("on"), Option("off")),
+                        leader=Formula("'on' if size else 'off'"),
+                    ),
+                    Choice(
+                        "selected",
+                        options=(Option("on"), Option("off")),
+                        leader=Formula("'on' if mode == 'on' else 'off'"),
+                    ),
+                    Output("out", items, list_count=Formula("3 if selected == 'on' else 2")),
+                ),
+            )
+
+        @classmethod
+        def execute(cls, *, size: int, **_kwargs: object) -> Mapping[str, object]:
+            return {"out": [2, 5, 9] if size else [2, 5]}
+
+    class Reader(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                "reader",
+                body=(
+                    Input("items", items),
+                    Input("index", INT, widget=NumberWidget(max=Formula("list_count(items) - 1"))),
+                    Output("out", INT),
+                ),
+            )
+
+        @classmethod
+        def execute(cls, *, items: Sequence[int], index: int) -> Mapping[str, object]:
+            return {"out": items[index]}
+
+    schemas = build_schemas([Source, Reader])
+    registry = TypeRegistry()
+    register_core_types(registry)
+    engine = Engine(
+        schemas=schemas,
+        registry=registry,
+        worker=InProcessWorker(build_node_types([Source, Reader]), registry),
+        cache=MemoryLRUCache(),
+    )
+
+    async def scenario() -> None:
+        graph = Graph(
+            {
+                "source": GraphNode("source", {"size": 1}),
+                "read": GraphNode("reader", {"items": Link("source", "out"), "index": 9}),
+            }
+        )
+        before = graph_to_wire(graph)
+        prepared, _, _ = await resolve_run_values(graph, ["read"], schemas)
+        assert prepared.nodes["source"].inputs["size"] == 0
+        assert prepared.nodes["read"].inputs["index"] == 1
+        for replay in (
+            prepared,
+            snapshot_graph(prepared),
+            graph_from_wire(graph_to_wire(prepared)),
+        ):
+            assert ListCounts(replay, schemas).input("read", "items") == 2
+            result = await engine.run(replay, ["read"])
+            assert result.outputs["read"]["out"].resolve() == 5
+        assert graph_to_wire(graph) == before
 
     run_scenario(scenario())
 

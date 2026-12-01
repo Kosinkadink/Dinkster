@@ -426,6 +426,7 @@ class _Flattener:
         self.known_only = known_only
         self.frames: list[_Frame] = []
         self.chosen: dict[str, str] = {}
+        self.reading_choices: set[str] = set()
 
     def discovered(self, path: str) -> list[str]:
         """Member keys the document names under a group, in its order.
@@ -442,8 +443,23 @@ class _Flattener:
                     found.append(key)
         return found
 
-    def value(self, flat_id: str, defaults: Mapping[str, object]) -> tuple[object, bool]:
+    def value(
+        self,
+        flat_id: str,
+        defaults: Mapping[str, object],
+        frames: Sequence[_Frame] = (),
+    ) -> tuple[object, bool]:
         """A stored value as a formula reads it, and whether a wire feeds it."""
+        if self.known_only and (leader := self.choice_leader(flat_id, frames)) is not None:
+            if flat_id in self.reading_choices:
+                return UNKNOWN, False
+            self.reading_choices.add(flat_id)
+            try:
+                value = self.evaluate(*leader)
+            finally:
+                self.reading_choices.remove(flat_id)
+            chosen = self.chosen.get(flat_id, self.choices.get(flat_id))
+            return (value if isinstance(value, str) and value == chosen else UNKNOWN), False
         if flat_id in self.chosen:
             return self.chosen[flat_id], False
         if flat_id in self.choices:
@@ -555,7 +571,55 @@ class _Flattener:
                         held.discard(name)
         return names, where, inputs, unknown, files
 
-    def dependencies(self, formula: Formula | str, frames: Sequence[_Frame]) -> set[str]:
+    def choice_leader(
+        self, path: str, frames: Sequence[_Frame]
+    ) -> tuple[Formula, tuple[_Frame, ...]] | None:
+        """A choice's leader and its declaration scope, not its selected key."""
+        if not frames:
+            return None
+
+        def walk(
+            parts: list[str], scopes: tuple[_Frame, ...], rows: tuple[BodyRow | Use, ...]
+        ) -> tuple[Formula, tuple[_Frame, ...]] | None:
+            for row in scope_rows(rows):
+                if _row_id(row) != parts[0]:
+                    continue
+                here = scopes[-1].prefix + parts[0]
+                if isinstance(row, Choice):
+                    if len(parts) == 1:
+                        return None if row.leader is None else (row.leader, scopes)
+                    every = choice_scope_rows(row)
+                    key = self.chosen.get(here, self.choices.get(here))
+                    live = option_rows(row, key) if key is not None else every
+                    hidden = frozenset(
+                        formula_names(every).names.keys() - formula_names(live).names.keys()
+                    )
+                    return walk(
+                        parts[1:], (*scopes, _Frame(f"{here}.", every, hidden=hidden)), live
+                    )
+                if isinstance(row, Group) and row.member is not None and len(parts) > 2:
+                    assert row.keys is not None
+                    position = _key_position(row.keys, parts[1])
+                    return walk(
+                        parts[2:],
+                        (*scopes, _Frame(f"{here}.{parts[1]}.", row.member, position, parts[1])),
+                        row.member,
+                    )
+                if isinstance(row, TypeChoice) and len(parts) > 1:
+                    key = self.choices.get(here)
+                    variant = None if key is None else row.variant(key)
+                    rows = (*row.rows, *(variant.rows if variant is not None else ()))
+                    return walk(parts[1:], (*scopes, _Frame(f"{here}.", rows)), rows)
+            return None
+
+        return walk(path.split("."), (frames[0],), frames[0].rows)
+
+    def dependencies(
+        self,
+        formula: Formula | str,
+        frames: Sequence[_Frame],
+        seen_choices: frozenset[str] = frozenset(),
+    ) -> set[str]:
         names, where, inputs, unknown, files = self.names_at(frames)
         if isinstance(formula, str) and formula in files:
             return {where[formula]} if formula not in unknown else set()
@@ -576,6 +640,9 @@ class _Flattener:
                 reads.update(f"{group}.{key}.{row}" for key in self.discovered(group))
             else:
                 reads.add(flat_id)
+        for flat_id in tuple(reads):
+            if flat_id not in seen_choices and (leader := self.choice_leader(flat_id, frames)):
+                reads.update(self.dependencies(*leader, seen_choices | {flat_id}))
         return reads
 
     def port_dependencies(self, body: Sequence[BodyRow], port: str) -> set[str]:
@@ -725,12 +792,12 @@ class _Flattener:
             elif kind.endswith("[]"):
                 group_path, row_id = flat_id.rsplit(".", 1)
                 values[name] = lambda group_path=group_path, row_id=row_id: tuple(
-                    self.value(f"{group_path}.{key}.{row_id}", defaults)[0]
+                    self.value(f"{group_path}.{key}.{row_id}", defaults, frames)[0]
                     for key in self.discovered(group_path)
                 )
             else:
                 if kind != "opaque":
-                    values[name] = lambda flat_id=flat_id: self.value(flat_id, defaults)[0]
+                    values[name] = lambda flat_id=flat_id: self.value(flat_id, defaults, frames)[0]
                 if name in inputs:
                     wired[name] = self.wired(flat_id)
         scope = FormulaScope(
