@@ -1984,7 +1984,8 @@ async def handle_library_create(request: web.Request) -> web.Response:
 
     project = (
         await workflow_project(request, body | {"scope": scope})
-        if media_type == "application/x-dinkster-workflow+json"
+        if media_type
+        in {"application/x-dinkster-workflow+json", "application/x-dinkster-board+json"}
         else None
     )
     if project is None and "project" in body:
