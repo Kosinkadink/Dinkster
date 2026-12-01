@@ -235,9 +235,16 @@ class ListCounts:
         if site is None:
             return None
         try:
-            stored = {
-                key: value for key, value in node.inputs.items() if key not in node.automatic_inputs
+            declared_automatic = {
+                site.input.id for site in flat.sites if site.input.automatic is not None
             }
+            stored = dict(node.inputs)
+            for key in node.automatic_inputs:
+                if key in declared_automatic:
+                    stored.pop(key, None)
+                else:
+                    # A replacement can copy a run value to a non-automatic field.
+                    stored[key] = UNKNOWN
             in_use: dict[str, object] = {}
             evaluator = site_evaluator(
                 stored,

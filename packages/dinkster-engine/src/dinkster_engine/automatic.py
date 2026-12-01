@@ -179,7 +179,7 @@ def _with_values(
             nodes[node_id] = replace(
                 node,
                 inputs={**node.inputs, **values[path]},
-                automatic_inputs=node.automatic_inputs | values[path].keys()
+                automatic_inputs=node.automatic_inputs.union(values[path])
                 if automatic
                 else node.automatic_inputs,
             )

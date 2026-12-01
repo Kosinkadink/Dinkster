@@ -367,9 +367,23 @@ def test_a_value_that_cannot_be_worked_out_runs_with_the_default() -> None:
 
 
 def test_declared_list_counts_drive_rules_and_automatic_values_without_source_execution() -> None:
-    from dinkster_graph import graph_from_wire, snapshot_graph, validate
+    from dinkster_graph import (
+        graph_from_wire,
+        migrate_node_replacements,
+        snapshot_graph,
+        validate,
+    )
     from dinkster_graph.counts import ListCounts
-    from dinkster_schema import Count, Group, Numbered, OutputListCount, Rule
+    from dinkster_schema import (
+        Count,
+        Group,
+        MappingSource,
+        Numbered,
+        OutputListCount,
+        ReplacementCase,
+        ReplacementRule,
+        Rule,
+    )
 
     items = TypeExpr.list_of(INT)
     schemas = {
@@ -675,6 +689,39 @@ def test_declared_list_counts_drive_rules_and_automatic_values_without_source_ex
                         for d in validate(final, final_schemas, ["read"])
                         if d.code == "rule-failed"
                     ] == (["read: Empty list"] if expected == 0 else [])
+                for keep_automatic in (True, False):
+                    successor = NodeSchema(
+                        "successor",
+                        body=schema.body
+                        if keep_automatic
+                        else (
+                            Input("amount", INT, default=2),
+                            Input("derived", INT, default=4, automatic=Formula("amount + 1")),
+                            Output("out", items, list_count=Formula("derived")),
+                        ),
+                        replacements=(
+                            ReplacementRule(
+                                from_type="automatic_count",
+                                cases=(
+                                    ReplacementCase.build(
+                                        "successor",
+                                        inputs={
+                                            key: MappingSource.copy(key)
+                                            for key in ("seed", "missing", "video", "size")
+                                        }
+                                        if keep_automatic
+                                        else {"amount": MappingSource.copy("size")},
+                                        outputs={"out": "out"},
+                                    ),
+                                ),
+                            ),
+                        ),
+                    )
+                    final_schemas = schemas | {"successor": successor}
+                    migrated = migrate_node_replacements(resolved, final_schemas)
+                    assert ListCounts(migrated, final_schemas).input("read", "items") == (
+                        expected if keep_automatic else None
+                    )
 
         chain = {"source": GraphNode("counted", {"size": 3})}
         previous = "source"
