@@ -122,6 +122,7 @@ from dinkster_values import (
     ABSENT_REASON_META_KEY,
     ABSENT_STANDS_FOR_META_KEY,
     ASSET_BASE_TYPE,
+    CORE_INT,
     HISTOGRAM_TYPE,
     LENGTH_META_KEY,
     RESOURCES_META_KEY,
@@ -3192,7 +3193,7 @@ class Engine:
             count_value = inputs[region.count_port]
             count = count_value.resolve()
             if (
-                count_value.type_id != "INT"
+                count_value.type_id != CORE_INT
                 or isinstance(count, bool)
                 or not isinstance(count, int)
             ):

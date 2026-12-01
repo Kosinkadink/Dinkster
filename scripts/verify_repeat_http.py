@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 
 from aiohttp import ClientSession, web
-from dinkster_api.v1 import IMAGE_TYPE, register_media_types
+from dinkster_api.v1 import CORE_INT, IMAGE_TYPE, register_media_types
 from dinkster_caches import MemoryLRUCache
 from dinkster_engine import Engine
 from dinkster_graph import (
@@ -56,7 +56,7 @@ size = load(
 math = load("loop_math", PACKS / "dinkster-nodes-utilities/src/dinkster_utilities/math.py")
 NODES = (image.EmptyImage, image.ImageScaleBy, size.GetImageSize, math.ComfyMathExpression)
 SCHEMAS = build_schemas(NODES)
-INT = TypeExpr.concrete("INT")
+INT = TypeExpr.concrete(CORE_INT)
 IMAGE = TypeExpr.concrete(IMAGE_TYPE)
 
 
@@ -82,7 +82,7 @@ def expression(text, value):
         "dinkster.utilities.comfy_math_expression",
         {
             "expression": text,
-            "values.a": TypedLiteral("INT", value) if isinstance(value, int) else value,
+            "values.a": TypedLiteral(CORE_INT, value) if isinstance(value, int) else value,
         },
     )
 
