@@ -38,6 +38,18 @@ class _CountDependency(Exception):
         self.key = key
 
 
+def _authored_inputs(node: GraphNode, flat: Flattened) -> dict[str, object]:
+    declared_automatic = {site.input.id for site in flat.sites if site.input.automatic is not None}
+    stored = dict(node.inputs)
+    for key in node.automatic_inputs:
+        if key in declared_automatic:
+            stored.pop(key, None)
+        else:
+            # A replacement can copy a run value to a non-automatic field.
+            stored[key] = UNKNOWN
+    return stored
+
+
 class ListCounts:
     def __init__(
         self,
@@ -102,7 +114,7 @@ class ListCounts:
             self.flat[node_id] = None
             if schema is not None:
                 try:
-                    self.flat[node_id] = flatten_body(
+                    flat = flatten_body(
                         schema.body or schema.inputs,
                         node.inputs,
                         node.output_members,
@@ -111,6 +123,19 @@ class ListCounts:
                         derived=schema.derived,
                         linked=is_link,
                         literal=literal_value,
+                    )
+                    self.flat[node_id] = flat
+                    outcomes = work_out_automatic(
+                        schema.body or schema.inputs,
+                        _authored_inputs(node, flat),
+                        node.output_members,
+                        node.slot_variants,
+                        tables=schema.tables,
+                        derived=schema.derived,
+                        linked=is_link,
+                        literal=literal_value,
+                        list_count_of=lambda path: self.structure_counts.input(node_id, path),
+                        known_only=True,
                     )
                     # Keep the declared inputs available while group counts read
                     # this same node's incoming wires.
@@ -123,6 +148,10 @@ class ListCounts:
                         derived=schema.derived,
                         linked=is_link,
                         literal=literal_value,
+                        in_use={
+                            key: outcome.value if outcome.worked_out else UNKNOWN
+                            for key, outcome in outcomes.items()
+                        },
                         list_count_of=lambda path: self.structure_counts.input(node_id, path),
                     )
                 except FlattenError:
@@ -404,16 +433,7 @@ class ListCounts:
         if site is None:
             return None
         try:
-            declared_automatic = {
-                site.input.id for site in flat.sites if site.input.automatic is not None
-            }
-            stored = dict(node.inputs)
-            for key in node.automatic_inputs:
-                if key in declared_automatic:
-                    stored.pop(key, None)
-                else:
-                    # A replacement can copy a run value to a non-automatic field.
-                    stored[key] = UNKNOWN
+            stored = _authored_inputs(node, flat)
             in_use: dict[str, object] = {}
             evaluator = site_evaluator(
                 stored,

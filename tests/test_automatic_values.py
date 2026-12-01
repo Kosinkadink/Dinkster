@@ -1235,6 +1235,106 @@ def test_choice_led_counts_correct_the_source_before_the_reader_runs() -> None:
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize("default", (0, 1, 5))
+@pytest.mark.parametrize("lookup_size", (False, True))
+@pytest.mark.parametrize("authored", (False, True))
+def test_automatic_group_counts_prepare_readers_without_using_fallback_members(
+    default: int, lookup_size: bool, authored: bool
+) -> None:
+    from dinkster_graph import graph_from_wire, snapshot_graph, validate
+    from dinkster_graph.counts import ListCounts
+    from dinkster_schema import Count, Group, Numbered, OutputListCount, Rule
+
+    items = TypeExpr.list_of(INT)
+
+    class Source(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                "source",
+                body=(
+                    Input(
+                        "size",
+                        INT,
+                        default=default,
+                        automatic=Lookup("pack.size") if lookup_size else Formula("3"),
+                    ),
+                    Group(
+                        "parts",
+                        keys=Numbered("part"),
+                        grows=Count(Formula("size")),
+                        value=Input("value", INT, default=7),
+                    ),
+                    Output("out", items, list_count=OutputListCount("value", group="parts")),
+                ),
+            )
+
+        @classmethod
+        def execute(cls, *, size: int, parts: Sequence[object]) -> Mapping[str, object]:
+            assert size == len(parts)
+            return {"out": list(range(size))}
+
+    class Reader(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                "reader",
+                body=(
+                    Input("items", items),
+                    Input("count", INT, default=73, automatic=Formula("list_count(items)")),
+                    Input("index", INT, widget=NumberWidget(max=Formula("list_count(items) - 1"))),
+                    Output("out", INT),
+                    Output("count", INT),
+                ),
+                validate=(Rule(Formula("list_count(items) > 0"), "Empty"),),
+            )
+
+        @classmethod
+        def execute(cls, *, items: Sequence[int], count: int, index: int) -> Mapping[str, object]:
+            return {"out": items[index], "count": count}
+
+    schemas = build_schemas([Source, Reader])
+    registry = TypeRegistry()
+    register_core_types(registry)
+    engine = Engine(
+        schemas=schemas,
+        registry=registry,
+        worker=InProcessWorker(build_node_types([Source, Reader]), registry),
+        cache=MemoryLRUCache(),
+    )
+    known = authored or not lookup_size
+
+    async def lookup(_node_type: str, _function: str, _args: Sequence[object]) -> object:
+        return 3
+
+    async def scenario() -> None:
+        graph = Graph(
+            {
+                "source": GraphNode("source", {"size": 3} if authored else {}),
+                "read": GraphNode(
+                    "reader", {"items": Link("source", "out"), "index": 9 if known else 1}
+                ),
+            }
+        )
+        before = graph_to_wire(graph)
+        assert ListCounts(graph, schemas).input("read", "items") == (3 if known else None)
+        assert not [d for d in validate(graph, schemas, ["read"]) if d.code == "rule-failed"]
+        prepared, _, _ = await resolve_run_values(graph, ["read"], schemas, call_lookup=lookup)
+        assert prepared.nodes["read"].inputs["index"] == (2 if known else 1)
+        for replay in (
+            prepared,
+            snapshot_graph(prepared),
+            graph_from_wire(graph_to_wire(prepared)),
+        ):
+            assert ListCounts(replay, schemas).input("read", "items") == (3 if known else None)
+            result = await engine.run(replay, ["read"])
+            assert result.outputs["read"]["out"].resolve() == (2 if known else 1)
+            assert result.outputs["read"]["count"].resolve() == (3 if known else 73)
+        assert graph_to_wire(graph) == before
+
+    run_scenario(scenario())
+
+
 def test_described_list_counts_prepare_and_run_without_changing_the_source() -> None:
     import json
 
