@@ -595,6 +595,17 @@ class _Flattener:
                         continue
                     if row.value is not None:
                         present, reads = len(parts) == 2, set[str]()
+                        if (
+                            present
+                            and isinstance(row.value, Output)
+                            and isinstance(row.value.list_count, Formula)
+                        ):
+                            reads.update(
+                                self.dependencies(
+                                    row.value.list_count,
+                                    (*frames, _Frame(f"{path}.", (), position, parts[1])),
+                                )
+                            )
                     else:
                         member_rows = row.member or ()
                         present, reads = walk(

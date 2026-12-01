@@ -579,17 +579,32 @@ def test_declared_list_counts_drive_rules_and_automatic_values_without_source_ex
                     ("read", "index", expected - 1),
                 }
 
-        for initial, settled in ((0, 1), (1, 0), (1, 1)):
-            for count in (3, Formula("3"), Formula("width")):
-                for nested in (False, True):
+        for initial, settled in ((0, 1), (1, 0), (1, 1), (0, 2), (2, 0), (2, 2)):
+            part = 2 if 2 in (initial, settled) else 1
+            for count, offset in (
+                (3, 0),
+                (Formula("3"), 0),
+                (Formula("width"), 0),
+                (Formula("width + index()"), part - 1),
+            ):
+                for nested, value_group in (
+                    (False, False),
+                    (False, True),
+                    (True, False),
+                    (True, True),
+                ):
                     body = (
                         Input("size", INT, widget=NumberWidget(min=settled, max=settled)),
-                        Input("width", INT, widget=NumberWidget(max=3)),
+                        Input("limit", INT, widget=NumberWidget(max=3)),
+                        Input("width", INT, widget=NumberWidget(max=Formula("limit"))),
                         Group(
                             "parts",
                             keys=Numbered("part"),
                             grows=Count(Formula("size")),
-                            member=(Output("out", items, list_count=count),),
+                            value=Output("out", items, list_count=count) if value_group else None,
+                            member=None
+                            if value_group
+                            else (Output("out", items, list_count=count),),
                         ),
                     )
                     prefix = "outer.part2." if nested else ""
@@ -603,12 +618,22 @@ def test_declared_list_counts_drive_rules_and_automatic_values_without_source_ex
                         Graph(
                             {
                                 "source": GraphNode(
-                                    "membership", {prefix + "size": initial, prefix + "width": 10}
+                                    "membership",
+                                    {
+                                        prefix + "size": initial,
+                                        prefix + "limit": 10,
+                                        prefix + "width": 10,
+                                    },
                                 ),
                                 "read": GraphNode(
                                     "read",
                                     {
-                                        "items": Link("source", prefix + "parts.part1.out"),
+                                        "items": Link(
+                                            "source",
+                                            prefix
+                                            + f"parts.part{part}"
+                                            + ("" if value_group else ".out"),
+                                        ),
                                         "index": 9,
                                     },
                                 ),
@@ -618,10 +643,10 @@ def test_declared_list_counts_drive_rules_and_automatic_values_without_source_ex
                         schemas | {"membership": schema},
                     )
                     assert resolved.nodes["source"].inputs[prefix + "size"] == settled
-                    assert resolved.nodes["read"].inputs["count"] == (3 if settled else 91)
-                    assert resolved.nodes["read"].inputs["index"] == (2 if settled else 9)
+                    assert resolved.nodes["read"].inputs["count"] == (3 + offset if settled else 91)
+                    assert resolved.nodes["read"].inputs["index"] == (2 + offset if settled else 9)
                     assert [record.value for record in corrected if record.node_id == "read"] == (
-                        [2] if settled else []
+                        [2 + offset] if settled else []
                     )
 
         conditional = NodeSchema(
