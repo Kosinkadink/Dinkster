@@ -249,6 +249,8 @@ def graph_to_wire(graph: Graph) -> JsonObject:
             entry["slotVariants"] = dict(node.slot_variants)
         if node.schema_signature:
             entry["schemaSignature"] = node.schema_signature
+        if node.automatic_inputs:
+            entry["automaticInputs"] = sorted(node.automatic_inputs)
         if node.fixed_seed_inputs:
             entry["fixedSeedInputs"] = list(node.fixed_seed_inputs)
         nodes[node_id] = entry
@@ -379,6 +381,13 @@ def graph_from_wire(wire: Any) -> Graph:
         if not isinstance(signature, str) or ("schemaSignature" in entry and not signature):
             raise GraphWireError(f"node {node_id}: 'schemaSignature' must be a non-empty string")
         inputs_wire = _as_object(entry.get("inputs", {}), f"node {node_id}: 'inputs'")
+        automatic_wire = entry.get("automaticInputs", [])
+        if not isinstance(automatic_wire, list) or not all(
+            isinstance(key, str) and key in inputs_wire for key in cast(list[Any], automatic_wire)
+        ):
+            raise GraphWireError(
+                f"node {node_id}: 'automaticInputs' must list materialized input ids"
+            )
         members_wire = _as_object(
             entry.get("outputMembers", {}), f"node {node_id}: 'outputMembers'"
         )
@@ -407,6 +416,7 @@ def graph_from_wire(wire: Any) -> Graph:
             output_members=output_members,
             slot_variants=slot_variants,
             schema_signature=signature,
+            automatic_inputs=frozenset(cast(list[str], automatic_wire)),
             fixed_seed_inputs=_str_list(
                 entry.get("fixedSeedInputs", []), f"node {node_id}: 'fixedSeedInputs'"
             ),

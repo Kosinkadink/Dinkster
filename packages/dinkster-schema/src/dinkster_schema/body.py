@@ -812,12 +812,23 @@ class Rule:
     message: str
     fix: tuple[Step, ...] = ()
     fix_label: str = ""
+    severity: Literal["error", "warning"] | None = None
+    automatic_fix: Literal["itemOutsideList"] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(cast("object", self.check), Formula):
             raise ValueError("a Rule's check is a Formula")
         if not isinstance(cast("object", self.message), str) or not self.message:
             raise ValueError("a Rule needs a message")
+        if self.severity is not None and self.severity not in ("error", "warning"):
+            raise ValueError("a Rule's severity is error or warning")
+        if self.automatic_fix is not None:
+            if self.automatic_fix != "itemOutsideList":
+                raise ValueError("a Rule's automatic_fix is itemOutsideList")
+            if not self.fix or any(
+                not isinstance(step, Set) or isinstance(step.value, Lookup) for step in self.fix
+            ):
+                raise ValueError("an automatic Rule fix needs locally evaluated Set steps")
         _check_steps(self.fix, "rule fix")
         if self.fix and (
             not isinstance(cast("object", self.fix_label), str) or not self.fix_label.strip()
