@@ -9,8 +9,14 @@ from typing import cast
 
 from dinkster_schema import NodeSchema, OutputListCount, TypeExpr
 from dinkster_schema.automatic import work_out_automatic
-from dinkster_schema.body import Count, Formula, Group, scope_rows
-from dinkster_schema.flatten import Flattened, FlattenError, flatten_body, site_evaluator
+from dinkster_schema.body import Choice, Count, Formula, Group, scope_rows
+from dinkster_schema.flatten import (
+    Flattened,
+    FlattenError,
+    OutputSite,
+    flatten_body,
+    site_evaluator,
+)
 from dinkster_schema.formula import UNKNOWN, FormulaRefused
 
 from .model import (
@@ -274,6 +280,24 @@ class ListCounts:
         output = next((item for item in flat.outputs if item.id == port), None)
         if output is None or output.optional:
             return None
+        site = next(site for site in flat.output_sites if site.output.id == port)
+        for index, frame in enumerate(site.frames[:-1]):
+            for row in scope_rows(frame.rows):
+                if not isinstance(row, (Group, Choice)):
+                    continue
+                path = frame.prefix + row.id
+                if not port.startswith(path + "."):
+                    continue
+                ancestor = OutputSite(output, site.frames[: index + 1])
+                if isinstance(row, Group) and isinstance(row.grows, Count):
+                    size = self._formula(node_id, node, flat, port, row.grows.formula, ancestor)
+                    position = site.frames[index + 1].index
+                    if type(size) is not int or position is None or position >= size:
+                        return None
+                elif isinstance(row, Choice) and row.leader is not None:
+                    chosen = self._formula(node_id, node, flat, port, row.leader, ancestor)
+                    if not isinstance(chosen, str) or chosen != dict(flat.choices).get(path):
+                        return None
         expr = self.output_types.get(node_id, {}).get(port, output.type)
         if expr.cardinality() == "scalar":
             return 1
@@ -320,7 +344,8 @@ class ListCounts:
                 total += count
             return total if len(members) >= group.min_members else None
         if isinstance(source, Formula):
-            return self._formula(node_id, node, flat, port, source)
+            value = self._formula(node_id, node, flat, port, source)
+            return value if type(value) is int else None
         return None
 
     def _region_output(self, node_id: str, node: RegionNode, port: str) -> int | None:
@@ -345,6 +370,12 @@ class ListCounts:
             return None
         if output.mode in ("gather", "compact", "flatten") and iterations == 0:
             return 0
+        if (
+            node.until_source is not None
+            and iterations > 1
+            and output.mode in ("gather", "flatten")
+        ):
+            return None
         if output.mode not in ("gather", "flatten", "last"):
             return None
         if output.mode == "last" and iterations == 0:
@@ -359,10 +390,17 @@ class ListCounts:
         return count * iterations if output.mode == "flatten" else count
 
     def _formula(
-        self, node_id: str, node: GraphNode, flat: Flattened, port: str, formula: Formula
-    ) -> int | None:
+        self,
+        node_id: str,
+        node: GraphNode,
+        flat: Flattened,
+        port: str,
+        formula: Formula,
+        site: OutputSite | None = None,
+    ) -> object:
         schema = self.schemas[node.node_type]
-        site = next((site for site in flat.output_sites if site.output.id == port), None)
+        if site is None:
+            site = next((site for site in flat.output_sites if site.output.id == port), None)
         if site is None:
             return None
         try:
@@ -422,7 +460,6 @@ class ListCounts:
                 for dependency in dependencies:
                     self.on_input_read(node_id, dependency)
                     self.input(node_id, dependency)
-            evaluated = evaluator.formula(formula, site)
-            return evaluated if type(evaluated) is int else None
+            return evaluator.formula(formula, site)
         except (FlattenError, FormulaRefused):
             return None

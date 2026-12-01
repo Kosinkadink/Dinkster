@@ -1013,6 +1013,137 @@ def test_declared_list_counts_drive_rules_and_automatic_values_without_source_ex
     run_scenario(scenario())
 
 
+def test_run_selected_output_membership_does_not_supply_workflow_counts() -> None:
+    from dinkster_graph import graph_from_wire, snapshot_graph
+    from dinkster_graph.counts import ListCounts
+    from dinkster_schema import Choice, Count, Group, Numbered, Option
+
+    items = TypeExpr.list_of(INT)
+
+    async def scenario() -> None:
+        for automatic, authored, expected in (
+            (Lookup("pack.size"), False, 91),
+            (Lookup("pack.size"), True, 3),
+            (Formula("1"), False, 3),
+        ):
+            schemas = {
+                "source": NodeSchema(
+                    "source",
+                    body=(
+                        Input("size", INT, default=1, automatic=automatic),
+                        Group(
+                            "parts",
+                            keys=Numbered("part"),
+                            grows=Count(Formula("size")),
+                            member=(Output("out", items, list_count=3),),
+                        ),
+                        Group(
+                            "values",
+                            keys=Numbered("part"),
+                            grows=Count(Formula("size")),
+                            value=Output("out", items, list_count=3),
+                        ),
+                        Choice(
+                            "mode",
+                            options=(Option("on", rows=(Output("out", items, list_count=3),)),),
+                            leader=Formula("'on' if size else 'off'"),
+                        ),
+                    ),
+                ),
+                "reader": NodeSchema(
+                    "reader",
+                    body=(
+                        Input("items", items),
+                        Input("count", INT, default=91, automatic=Formula("list_count(items)")),
+                        Input(
+                            "index", INT, widget=NumberWidget(max=Formula("list_count(items) - 1"))
+                        ),
+                    ),
+                ),
+            }
+
+            async def lookup(*_args: object) -> object:
+                return 1
+
+            for port in ("parts.part1.out", "values.part1", "mode.out"):
+                graph = Graph(
+                    {
+                        "source": GraphNode("source", {"size": 1} if authored else {}),
+                        "read": GraphNode("reader", {"items": Link("source", port), "index": 9}),
+                    }
+                )
+                for final in (graph, snapshot_graph(graph), graph_from_wire(graph_to_wire(graph))):
+                    assert ListCounts(final, schemas).input("read", "items") == (
+                        None if expected == 91 else expected
+                    )
+                    resolved, _, _ = await resolve_run_values(
+                        final, ["read"], schemas, call_lookup=lookup
+                    )
+                    assert resolved.nodes["read"].inputs["count"] == expected
+                    assert resolved.nodes["read"].inputs["index"] == (9 if expected == 91 else 2)
+                    for replay in (
+                        snapshot_graph(resolved),
+                        graph_from_wire(graph_to_wire(resolved)),
+                    ):
+                        prepared, _, _ = await resolve_run_values(replay, ["read"], schemas)
+                        assert prepared.nodes["read"].inputs["count"] == expected
+                    assert final == graph
+
+    run_scenario(scenario())
+
+
+def test_early_stop_count_does_not_correct_a_reader_using_the_iteration_limit() -> None:
+    from dataclasses import replace
+
+    from tests.test_regions import NODES, make_engine, map_region, port
+
+    items = TypeExpr.list_of(INT)
+    schemas = build_schemas(NODES) | {
+        "reader": NodeSchema(
+            "reader",
+            body=(
+                Input("items", items),
+                Input("count", INT, default=91, automatic=Formula("list_count(items)")),
+                Input("index", INT, widget=NumberWidget(max=Formula("list_count(items) - 1"))),
+            ),
+        )
+    }
+
+    async def scenario() -> None:
+        for values, until, actual, count in (
+            ([2, 3, 8], True, [3, 4], 91),
+            ([2, 3, 8], False, [3, 4, 9], 3),
+            ([3], True, [4], 1),
+            ([], True, [], 0),
+        ):
+            repeat = replace(
+                map_region(),
+                kind="repeat",
+                inputs={"item": values},
+                body=Graph(
+                    {
+                        "add": GraphNode("test.add_one", {"value": port("item")}),
+                        "even": GraphNode("test.is_even", {"value": Link("add", "out")}),
+                    }
+                ),
+                until_source=Link("even", "result") if until else None,
+            )
+            graph = Graph(
+                {
+                    "r": repeat,
+                    "read": GraphNode("reader", {"items": Link("r", "results"), "index": 9}),
+                }
+            )
+            prepared, _, _ = await resolve_run_values(graph, ["read"], schemas)
+            assert prepared.nodes["read"].inputs["count"] == count
+            assert prepared.nodes["read"].inputs["index"] == (9 if count == 91 else count - 1)
+            result = await make_engine().run(Graph({"r": repeat}), ["r"])
+            assert result.outputs["r"]["results"].resolve() == actual
+            assert graph.nodes["read"].inputs["index"] == 9
+
+    run_scenario(scenario())
+
+
 def test_unanswered_numeric_fix_uses_and_keeps_only_the_runs_corrected_value(
     tmp_path: Path,
 ) -> None:
