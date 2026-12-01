@@ -627,7 +627,7 @@ def dependency_wheels(selection: object) -> tuple[dict[str, object], ...]:
         if "source" in row:
             source = artifact_rows([row["source"]], "filename")[0]
             if source.get("url") != row["url"]:
-                raise EnvironmentError("source-built dependency URL differs from its source")
+                raise EnvironmentError("built dependency must record its exact source URL")
             filename = source["filename"]
         if unquote(urlparse(cast("str", row["url"])).path.rsplit("/", 1)[-1]) != filename:
             raise EnvironmentError("dependency URL differs from the locked filename")
@@ -648,6 +648,11 @@ def validate_dependency_base(selection: object, base: dict[str, object]) -> None
             expected["source"] = row["source"]
         if locked.get(row["name"]) != expected:
             raise EnvironmentError("base wheel differs from the engine dependency lock")
+    if any(
+        "source" in row and row["name"] not in cast("list[str]", base["replaces"])
+        for row in selected
+    ):
+        raise EnvironmentError("source-built dependencies must be supplied by the base archive")
     if {row["name"] for row in selected if row["name"] in cast("list[str]", base["replaces"])} != {
         row["name"] for row in wheels
     }:

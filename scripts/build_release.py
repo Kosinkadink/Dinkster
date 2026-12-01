@@ -391,9 +391,11 @@ def select_dependency_wheels(root: Path, uv: str, base_manifests: list[Path]) ->
         owned = set(manifest["replaces"])
         selected = {
             wheel["name"]: {
-                key: wheel[key]
-                for key in ("name", "version", "filename", "size", "sha256", "index", "url")
-                + (("source",) if "source" in wheel else ())
+                **{
+                    key: wheel[key]
+                    for key in ("name", "version", "filename", "size", "sha256", "index", "url")
+                },
+                **({"source": wheel["source"]} if "source" in wheel else {}),
             }
             for wheel in manifest["wheels"]
         }
