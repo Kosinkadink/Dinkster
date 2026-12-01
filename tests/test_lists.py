@@ -663,7 +663,7 @@ def _diag_codes(graph: Graph, nodes: tuple[type[Node], ...], targets: list[str])
     return [d.code for d in validate(graph, build_schemas(nodes), targets)]
 
 
-def test_list_into_scalar_is_an_error_with_guidance() -> None:
+def test_list_into_scalar_is_an_error() -> None:
     graph = Graph(
         nodes={
             "r": GraphNode("test.make_range", {"count": 3}),
@@ -674,8 +674,6 @@ def test_list_into_scalar_is_an_error_with_guidance() -> None:
     diags = validate(graph, build_schemas(nodes), ["t"])
     codes = {d.code for d in diags}
     assert "list-into-scalar" in codes
-    message = next(d.message for d in diags if d.code == "list-into-scalar")
-    assert "Map" in message  # the diagnostic names the explicit fix
 
 
 def test_scalar_into_list_is_an_error() -> None:

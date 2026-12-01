@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Literal, cast
 
-from dinkster_schema import TypeExpr
+from dinkster_schema import Input, NodeSchema, TypeExpr, elaborate
 from dinkster_values import CORE_INT
 
 
@@ -83,6 +83,7 @@ class GraphNode:
 
 
 PORTS_NODE_ID = "$region"
+SEEDS_NODE_ID = "$seeds"
 REGION_INDEX_PORT_ID = "index"
 REGION_INDEX_PORT_TYPE = TypeExpr.concrete(CORE_INT)
 """Inside a region body, ``$region`` reads declared ports and the implicit
@@ -187,8 +188,32 @@ AnyNode = GraphNode | RegionNode
 
 
 @dataclass(frozen=True)
+class SeedField:
+    """A stored seed field whose value is shared independently of node execution."""
+
+    node_id: str
+    node_type: str
+    input_id: str
+    value: int
+    context: GraphNode | None = None
+
+    def input(self, schema: NodeSchema) -> Input | None:
+        """Resolve the declaration using recorded membership, even without execution."""
+        if self.context is None:
+            return schema.input(self.input_id)
+        return elaborate(
+            schema,
+            self.context.inputs,
+            self.context.output_members,
+            self.context.slot_variants,
+            formulas=False,
+        ).input(self.input_id)
+
+
+@dataclass(frozen=True)
 class Graph:
     nodes: Mapping[str, AnyNode]
+    seed_fields: Mapping[str, SeedField] = field(default_factory=dict[str, SeedField])
 
 
 def snapshot_graph(graph: Graph) -> Graph:
@@ -256,5 +281,19 @@ def snapshot_graph(graph: Graph) -> Graph:
         )
 
     return Graph(
-        nodes=MappingProxyType({node_id: copy_node(node) for node_id, node in graph.nodes.items()})
+        nodes=MappingProxyType({node_id: copy_node(node) for node_id, node in graph.nodes.items()}),
+        seed_fields=MappingProxyType(
+            {
+                key: SeedField(
+                    source.node_id,
+                    source.node_type,
+                    source.input_id,
+                    source.value,
+                    cast(GraphNode, copy_node(source.context))
+                    if source.context is not None
+                    else None,
+                )
+                for key, source in graph.seed_fields.items()
+            }
+        ),
     )

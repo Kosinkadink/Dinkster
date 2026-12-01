@@ -20,6 +20,7 @@ from dinkster_engine import Engine, EngineEvent, ExecutionError
 from dinkster_graph import (
     PORTS_NODE_ID,
     REGION_INDEX_PORT_ID,
+    SEEDS_NODE_ID,
     AbsentInput,
     Graph,
     GraphNode,
@@ -27,6 +28,7 @@ from dinkster_graph import (
     Link,
     RegionNode,
     RegionOutput,
+    SeedField,
     graph_from_wire,
     graph_to_wire,
     has_errors,
@@ -38,6 +40,7 @@ from dinkster_graph.model import BindingMode
 from dinkster_schema import (
     ABSENT,
     AbsentOutput,
+    Choice,
     ComboWidget,
     Group,
     Input,
@@ -46,6 +49,7 @@ from dinkster_schema import (
     Node,
     NodeSchema,
     NumberWidget,
+    Option,
     Output,
     ReplacementCase,
     ReplacementRule,
@@ -2595,5 +2599,164 @@ def test_repeat_seeds_follow_whole_round_path(nested: bool, sequential: bool) ->
                 for record in records
                 if record["inputId"] == "value"
             ) == list(zip(paths, expected, strict=True))
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize(
+    "source_state", ["running", "skipped", "omitted", "wired", "absent", "grouped"]
+)
+def test_seed_field_taps_share_round_values_without_source_execution(source_state: str) -> None:
+    class SeedSource(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            seed = Input("seed", INT, seed=True, widget=NumberWidget(min=0, max=65535))
+            if source_state == "grouped":
+                return NodeSchema(
+                    node_type="test.seed_source",
+                    body=(
+                        Choice(
+                            "mode",
+                            (
+                                Option(
+                                    "small",
+                                    (
+                                        Input(
+                                            "seed",
+                                            INT,
+                                            seed=True,
+                                            widget=NumberWidget(min=0, max=15),
+                                        ),
+                                    ),
+                                ),
+                                Option(
+                                    "large", (Group("seeds", value=seed, keys=Named(("first",))),)
+                                ),
+                            ),
+                        ),
+                        Output("value", INT),
+                    ),
+                )
+            return NodeSchema(
+                node_type="test.seed_source",
+                body=(
+                    seed,
+                    Input("required", INT),
+                    Output("value", INT),
+                ),
+            )
+
+        @classmethod
+        def execute(cls, *, seed: int, required: int) -> Mapping[str, object]:
+            return cls.outputs(value=seed)
+
+    class SeedReceiver(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                node_type="test.seed_receiver",
+                body=(
+                    Input("seed", INT, seed=True, widget=NumberWidget(min=0, max=15)),
+                    Output("value", INT),
+                ),
+            )
+
+        @classmethod
+        def execute(cls, *, seed: int) -> Mapping[str, object]:
+            return cls.outputs(value=seed)
+
+    async def scenario() -> None:
+        events: list[EngineEvent] = []
+        engine = make_engine(events, extra_nodes=(SeedSource, SeedReceiver))
+        binding = Link(SEEDS_NODE_ID, "source-seed")
+        incoming: object = binding
+        if source_state == "wired":
+            incoming = port("index")
+        elif source_state == "absent":
+            incoming = AbsentInput("upstream gave nothing")
+        nodes = {
+            "receiver": GraphNode("test.seed_receiver", {"seed": incoming}),
+            "plain": GraphNode("test.add_pair", {"a": incoming, "b": 0}),
+        }
+        omitted = source_state in ("omitted", "grouped")
+        if not omitted:
+            nodes["source"] = GraphNode(
+                "test.seed_source",
+                {
+                    "seed": incoming,
+                    "required": AbsentInput("source skipped") if source_state == "skipped" else 1,
+                },
+            )
+        body = Graph(
+            nodes,
+            seed_fields={
+                "source-seed": SeedField(
+                    "source",
+                    "test.seed_source",
+                    "mode.seeds.first" if source_state == "grouped" else "seed",
+                    7,
+                    GraphNode(
+                        "test.seed_source",
+                        {"mode.seeds.first": None},
+                        slot_variants={"mode": "large"},
+                    )
+                    if source_state == "grouped"
+                    else None,
+                ),
+            }
+            if source_state not in ("wired", "absent")
+            else {},
+        )
+        outputs = {
+            "seed": RegionOutput(Link("receiver", "value")),
+            "plain": RegionOutput(Link("plain", "out")),
+        }
+        if not omitted:
+            outputs["source"] = RegionOutput(Link("source", "value"))
+        else:
+            outputs["source"] = RegionOutput(binding)
+        graph = graph_from_wire(
+            graph_to_wire(
+                Graph(
+                    {
+                        "loop": RegionNode(
+                            kind="repeat",
+                            body=body,
+                            ports={"times": INT},
+                            inputs={"times": 3},
+                            count_port="times",
+                            outputs=outputs,
+                        )
+                    }
+                )
+            )
+        )
+        result = await engine.run(graph, ["loop"], cache_enabled=False)
+        expected = [0, 1, 2] if source_state == "wired" else [7, 37824, 26238]
+        for name in ("seed", "plain"):
+            if source_state == "absent":
+                assert is_absent(result.outputs["loop"][name])
+                assert all(
+                    f"loop[{i}]/{node}" in result.skipped
+                    for i in range(3)
+                    for node in ("source", "receiver", "plain")
+                )
+            else:
+                assert result.outputs["loop"][name].resolve() == expected
+        records = [
+            event
+            for event in events
+            if event.kind == "node_event" and event.detail.get("name") == "round_seed"
+        ]
+        assert len(records) == (0 if source_state in ("wired", "absent") else 3)
+        assert {event.node_id for event in records} == (
+            set()
+            if source_state in ("wired", "absent")
+            else {f"loop[{i}]/source" for i in range(3)}
+        )
+        if source_state == "skipped":
+            assert all(f"loop[{i}]/source" in result.skipped for i in range(3))
+        if omitted:
+            assert result.outputs["loop"]["source"].resolve() == expected
 
     run_scenario(scenario())

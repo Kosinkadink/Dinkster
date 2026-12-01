@@ -265,7 +265,7 @@ def bind_model_names(
                     replace(raw, value=wire) if isinstance(raw, TypedLiteral) else wire
                 )
         nodes[node_id] = replace(node, inputs=inputs)
-    return Graph(nodes), missing
+    return Graph(nodes, graph.seed_fields), missing
 
 
 def graph_asset_names(
