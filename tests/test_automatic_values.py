@@ -367,7 +367,8 @@ def test_a_value_that_cannot_be_worked_out_runs_with_the_default() -> None:
 
 
 def test_declared_list_counts_drive_rules_and_automatic_values_without_source_execution() -> None:
-    from dinkster_graph import validate
+    from dinkster_graph import graph_from_wire, snapshot_graph, validate
+    from dinkster_graph.counts import ListCounts
     from dinkster_schema import Count, Group, Numbered, OutputListCount, Rule
 
     items = TypeExpr.list_of(INT)
@@ -615,6 +616,65 @@ def test_declared_list_counts_drive_rules_and_automatic_values_without_source_ex
             )
             assert resolved.nodes["n"].inputs["size"] == 2
             assert [record.value for record in corrected] == [2]
+
+        for automatic, expected, fallback_value, lookup_value in (
+            (Formula("0"), 0, 0, 0),
+            (Formula("3"), 3, 3, 3),
+            (Formula("seed + 1"), 3, 3, 3),
+            (Formula("missing if known(missing) else 3"), None, 7, 0),
+            (Formula("frames(video)"), None, 5, 5),
+            (Lookup("pack.count_items"), None, 7, 0),
+        ):
+            schema = NodeSchema(
+                "automatic_count",
+                body=(
+                    Input("seed", INT, default=2, widget=NumberWidget(max=2)),
+                    Input("missing", INT, default=7, automatic=Lookup("pack.count_items")),
+                    Input("video", TypeExpr.asset_of(TypeExpr.concrete("IMAGE")), required=False),
+                    Input("size", INT, default=7, automatic=automatic),
+                    Output("out", items, list_count=Formula("size")),
+                ),
+            )
+
+            async def lookup(_node_type: str, _function: str, _args: Sequence[object]) -> object:
+                return 0
+
+            for call in (None, lookup):
+                resolved, _, corrected = await resolve_run_values(
+                    Graph(
+                        {
+                            "source": GraphNode(
+                                "automatic_count",
+                                {"seed": 10, "video": {"digest": "counted-file", "name": "a.mp4"}},
+                            ),
+                            "read": GraphNode("read", {"items": Link("source", "out"), "index": 9}),
+                        }
+                    ),
+                    ["read"],
+                    schemas | {"automatic_count": schema},
+                    call_lookup=call,
+                    file_facts={"counted-file": {"frames": 5}},
+                )
+                assert resolved.nodes["source"].inputs["size"] == (
+                    fallback_value if call is None else lookup_value
+                )
+                assert resolved.nodes["read"].inputs["index"] == (
+                    9 if expected is None else expected - 1
+                )
+                assert resolved.nodes["read"].inputs["count"] == (
+                    91 if expected is None else expected
+                )
+                assert [record.value for record in corrected if record.node_id == "read"] == (
+                    [] if expected is None else [expected - 1]
+                )
+                for final in (snapshot_graph(resolved), graph_from_wire(graph_to_wire(resolved))):
+                    final_schemas = schemas | {"automatic_count": schema}
+                    assert ListCounts(final, final_schemas).input("read", "items") == expected
+                    assert [
+                        d.message
+                        for d in validate(final, final_schemas, ["read"])
+                        if d.code == "rule-failed"
+                    ] == (["read: Empty list"] if expected == 0 else [])
 
         chain = {"source": GraphNode("counted", {"size": 3})}
         previous = "source"

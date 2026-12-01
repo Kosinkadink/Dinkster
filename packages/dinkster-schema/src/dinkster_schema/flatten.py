@@ -129,7 +129,7 @@ def site_evaluator(
         literal=literal or (lambda value: value),
         formulas=True,
         in_use=in_use,
-        file_facts=file_facts or {},
+        file_facts=None if known_only else file_facts or {},
         list_count_of=list_count_of,
         known_only=known_only,
     )

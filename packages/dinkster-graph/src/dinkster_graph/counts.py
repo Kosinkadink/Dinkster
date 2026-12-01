@@ -7,6 +7,7 @@ from functools import cached_property
 from typing import cast
 
 from dinkster_schema import NodeSchema, OutputListCount, TypeExpr
+from dinkster_schema.automatic import work_out_automatic
 from dinkster_schema.body import Count, Formula, Group, scope_rows
 from dinkster_schema.flatten import Flattened, FlattenError, flatten_body, site_evaluator
 from dinkster_schema.formula import UNKNOWN, FormulaRefused
@@ -234,8 +235,12 @@ class ListCounts:
         if site is None:
             return None
         try:
+            stored = {
+                key: value for key, value in node.inputs.items() if key not in node.automatic_inputs
+            }
+            in_use: dict[str, object] = {}
             evaluator = site_evaluator(
-                node.inputs,
+                stored,
                 node.output_members,
                 node.slot_variants,
                 dict(flat.choices),
@@ -243,13 +248,40 @@ class ListCounts:
                 derived=schema.derived,
                 linked=is_link,
                 literal=literal_value,
-                in_use={site.input.id: UNKNOWN for site in flat.automatic},
+                in_use=in_use,
                 list_count_of=lambda path: self.input(node_id, path),
                 known_only=True,
             )
+            dependencies = evaluator.dependencies(formula, site)
+            outcomes = work_out_automatic(
+                schema.body or schema.inputs,
+                stored,
+                node.output_members,
+                node.slot_variants,
+                tables=schema.tables,
+                derived=schema.derived,
+                linked=is_link,
+                literal=literal_value,
+                list_count_of=lambda path: self.input(node_id, path),
+                known_only=True,
+                input_ids=dependencies,
+            )
+            in_use.update(
+                (
+                    key,
+                    outcome.value
+                    if outcome.worked_out
+                    and (
+                        key not in node.automatic_inputs
+                        or outcome.value == literal_value(node.inputs.get(key))
+                    )
+                    else UNKNOWN,
+                )
+                for key, outcome in outcomes.items()
+            )
             if self.on_input_read is not None:
                 # A correction can select another branch before this count is used.
-                for dependency in evaluator.dependencies(formula, site):
+                for dependency in dependencies:
                     self.on_input_read(node_id, dependency)
                     self.input(node_id, dependency)
             evaluated = evaluator.formula(formula, site)

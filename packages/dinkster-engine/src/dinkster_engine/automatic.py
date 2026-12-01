@@ -3,8 +3,9 @@
 Before a run is compiled, admitted or looked up in any cache, every field in
 the run that declares ``automatic`` and has nothing stored and no wire is
 worked out again here, and the value used is written into the run's graph as
-an ordinary stored value. From then on the run treats it like any value the
-user typed, so it is in the cache key as any field value is. The record says
+an ordinary stored value. It is in the cache key as any field value is;
+automatic provenance is retained so list counts do not treat a lookup or
+fallback as an authored workflow fact. The record says
 for each such field which value was used and whether it was worked out or
 was the field's default. An automatic value never blocks a run.
 """
@@ -162,16 +163,26 @@ async def _answer(call_lookup: CallLookup | None, node_type: str, call: LookupCa
 
 
 def _with_values(
-    graph: Graph, values: Mapping[str, Mapping[str, object]], prefix: str = ""
+    graph: Graph,
+    values: Mapping[str, Mapping[str, object]],
+    prefix: str = "",
+    *,
+    automatic: bool = False,
 ) -> Graph:
     nodes: dict[str, GraphNode | RegionNode] = {}
     for node_id, node in graph.nodes.items():
         path = f"{prefix}{node_id}"
         if isinstance(node, RegionNode):
-            body = _with_values(node.body, values, f"{path}/")
+            body = _with_values(node.body, values, f"{path}/", automatic=automatic)
             nodes[node_id] = node if body is node.body else replace(node, body=body)
         elif path in values:
-            nodes[node_id] = replace(node, inputs={**node.inputs, **values[path]})
+            nodes[node_id] = replace(
+                node,
+                inputs={**node.inputs, **values[path]},
+                automatic_inputs=node.automatic_inputs | values[path].keys()
+                if automatic
+                else node.automatic_inputs,
+            )
         else:
             nodes[node_id] = node
     if all(nodes[node_id] is node for node_id, node in graph.nodes.items()):
@@ -252,7 +263,7 @@ async def resolve_automatic(
             records.append(
                 AutomaticRecord(node.path, input_id, outcome.value, outcome.worked_out, reason)
             )
-    return _with_values(graph, values), tuple(records)
+    return _with_values(graph, values, automatic=True), tuple(records)
 
 
 def _correct_number(
