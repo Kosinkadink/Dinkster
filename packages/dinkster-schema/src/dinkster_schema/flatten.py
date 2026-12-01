@@ -573,6 +573,7 @@ class _Flattener:
         values: dict[str, Callable[[], object]] = {}
         wired: dict[str, bool] = {}
         sizes: dict[str, int] = {}
+        keys: dict[str, Sequence[str]] = {}
         facts: dict[tuple[str, str], object] = {}
         for name in files - unknown if self.file_facts is not None else ():
             value = self.value(where[name], defaults)[0]
@@ -609,7 +610,8 @@ class _Flattener:
                 if name in inputs:
                     wired[name] = False
             elif kind == "group":
-                sizes[name] = len(self.discovered(flat_id))
+                keys[name] = tuple(self.discovered(flat_id))
+                sizes[name] = len(keys[name])
             elif kind.endswith("[]"):
                 group_path, row_id = flat_id.rsplit(".", 1)
                 values[name] = lambda group_path=group_path, row_id=row_id: tuple(
@@ -633,6 +635,7 @@ class _Flattener:
                 values=_LazyValues(values),
                 linked=wired,
                 group_sizes=sizes,
+                group_keys=keys,
                 facts=facts,
                 member_index=None if member is None else member.index,
                 member_key=None if member is None else member.key,
