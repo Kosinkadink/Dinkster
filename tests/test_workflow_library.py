@@ -2443,7 +2443,7 @@ def test_project_runs_record_managed_snapshot_without_reassigning(
                     )
                     if index != 5:
                         assert job["error"]["kind"] == "project-environment"
-                        assert 'Open Projects, then open "Default"' in job["error"]["message"]
+                        assert "Open it from Projects to run it there." in job["error"]["message"]
                     assert job["nodeStates"] == {}
                     assert "outputs" not in job
                     assert after == before

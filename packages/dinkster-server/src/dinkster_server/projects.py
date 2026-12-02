@@ -49,7 +49,7 @@ async def project_for_run(app: web.Application, identifier: str) -> dict[str, ob
     ):
         raise ProjectEnvironmentError(
             f'Project "{project["name"]}" runs on another installation. '
-            f'Open Projects, then open "{project["name"]}" to run it there.'
+            "Open it from Projects to run it there."
         )
     return project
 
