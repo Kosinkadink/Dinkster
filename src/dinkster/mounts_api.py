@@ -1078,13 +1078,6 @@ def _entry_kind(entry: AssetEntry, mount_kind: str) -> str:
     return ""
 
 
-def _kind_matches(actual: str, requested: str) -> bool:
-    """An exact kind, or every kind under a namespace with ``namespace/*``."""
-    if requested.endswith("/*"):
-        return actual.startswith(requested[:-1])
-    return actual == requested
-
-
 def _entry_wire(entry: AssetEntry, mount_kind: str = "") -> dict[str, object]:
     """The browse row a client turns into an AssetRef literal: the same
     fields the upload path returns, plus the virtual path for display."""
@@ -1108,7 +1101,6 @@ async def handle_mount_entries(request: web.Request) -> web.Response:
     Cursors bind scope and ordering, with the virtual path breaking ties.
     ``path`` and ``recursive`` optionally scope a single mount's traversal.
     Repeated ``mount`` values restrict the all-mount route to enabled mounts.
-    ``kind`` is exact, or ``namespace/*`` for every kind under a namespace.
     A single mount's first page names each immediate folder with its
     descendant file count, using the same kind and project visibility as the
     entries. Without ``folders=true`` only a shallow page does. With it and
@@ -1143,7 +1135,7 @@ async def handle_mount_entries(request: web.Request) -> web.Response:
         mount_ids = tuple(item for item in context.mounts if item in requested_mounts)
     query = request.query.get("q", "").strip()
     kind = request.query.get("kind", "").strip()
-    if kind and not is_asset_kind(kind[:-1] + "any" if kind.endswith("/*") else kind):
+    if kind and not is_asset_kind(kind):
         return _json_error(400, "kind must be a namespaced asset kind")
     sort = request.query.get("sort", "path")
     if sort not in ("path", "name", "newest"):
@@ -1221,7 +1213,7 @@ async def handle_mount_entries(request: web.Request) -> web.Response:
                 if (
                     not entry.virtual_path.startswith(scope)
                     or (needle and needle not in entry.virtual_path.lower())
-                    or (kind and not _kind_matches(_entry_kind(entry, mount_kind), kind))
+                    or (kind and _entry_kind(entry, mount_kind) != kind)
                     or model_ref_is_hidden(replace(entry.ref(), resolver=service.table))
                 ):
                     continue

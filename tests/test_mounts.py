@@ -1561,18 +1561,11 @@ def test_generic_mount_entries_read_kinds_from_files_and_folders(tmp_path: Path)
         }
         models = await (
             await client.get(
-                "/api/mounts/library/entries", params={"kind": "model/*", "folders": "true"}
+                "/api/mounts/library/entries", params={"kind": "model/lora", "folders": "true"}
             )
         ).json()
-        assert sorted(row["name"] for row in models["entries"]) == [
-            "base.safetensors",
-            "flux.gguf",
-            "loose.ckpt",
-            "style.safetensors",
-        ]
-        assert models["folderCounts"] == {"checkpoints": 1, "loras": 1, "unet": 1}
-        refused = await client.get("/api/mounts/library/entries", params={"kind": "*"})
-        assert refused.status == 400
+        assert [row["name"] for row in models["entries"]] == ["style.safetensors"]
+        assert models["folderCounts"] == {"checkpoints": 0, "loras": 1, "unet": 0}
         listed = await (await client.get("/api/mounts")).json()
         (row,) = listed["mounts"]
         assert row["kinds"] == [
