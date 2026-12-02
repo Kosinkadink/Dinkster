@@ -235,6 +235,15 @@ def _elaborate_body(
                 stored if isinstance(stored, tuple) else tuple(stored),
             )
         )
+    if flat.type_bindings:
+        flat.inputs = [
+            replace(spec, type=_bind_choice_type(spec.type, flat.type_bindings))
+            for spec in flat.inputs
+        ]
+        flat.outputs = [
+            replace(spec, type=_bind_choice_type(spec.type, flat.type_bindings))
+            for spec in flat.outputs
+        ]
     _validate_projected_namespace(schema, flat.inputs)
     values = stored if isinstance(stored, Mapping) else None
     projected_inputs = [
@@ -281,6 +290,21 @@ def _elaborate_body(
         slot_choices=tuple(flat.choices),
         effective=True,
         **scoped,
+    )
+
+
+def _bind_choice_type(expr: TypeExpr, bindings: Mapping[str, TypeExpr]) -> TypeExpr:
+    if expr.kind == "variable" and expr.template_id in bindings:
+        bound = bindings[expr.template_id]
+        if expr.types and bound.runtime_type_id() not in expr.types:
+            raise ElaborationError(
+                f"type choice binds variable '{expr.template_id}' outside its allowlist"
+            )
+        return bound
+    return replace(
+        expr,
+        element=None if expr.element is None else _bind_choice_type(expr.element, bindings),
+        elements=tuple(_bind_choice_type(item, bindings) for item in expr.elements),
     )
 
 

@@ -78,6 +78,7 @@ class Flattened:
     automatic: list[InputSite] = field(default_factory=list["InputSite"])
     sites: list[InputSite] = field(default_factory=list["InputSite"])
     output_sites: list[OutputSite] = field(default_factory=list["OutputSite"])
+    type_bindings: dict[str, TypeExpr] = field(default_factory=dict[str, TypeExpr])
     rules: list[Outcome] = field(default_factory=list[Outcome])
     """The outcome of each of the ``rules`` passed in, in order."""
 
@@ -1132,7 +1133,11 @@ class _Flattener:
                 self.rows(choice.rows, f"{path}.", member=member, required=required)
                 self.frames.pop()
             return
-        key = self.choices.get(path)
+        key = (
+            choice.default
+            if self.formulas and choice.default is not None and path not in self.stored_ids
+            else self.choices.get(path, choice.default)
+        )
         if key is None:
             if choice.required:
                 raise FlattenError(f"required type choice '{path}' has no stored variant")
@@ -1140,6 +1145,18 @@ class _Flattener:
         variant = choice.variant(key)
         if variant is None:
             raise FlattenError(f"type choice '{path}' has unknown variant {key!r}")
+        if choice.type_variable:
+            variable = (
+                scope_member_type(TypeExpr.variable(choice.type_variable), member)
+                if member
+                else TypeExpr.variable(choice.type_variable)
+            )
+            previous = self.flat.type_bindings.get(variable.template_id)
+            if previous is not None and previous != variant.type:
+                raise FlattenError(
+                    f"type choice '{path}' conflicts with variable '{variable.template_id}'"
+                )
+            self.flat.type_bindings[variable.template_id] = variant.type
         self.flat.choices.append((path, key))
         spec = Input(path, variant.type, required=True, tooltip=choice.tooltip, label=choice.label)
         self.flat.inputs.append(spec)
