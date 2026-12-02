@@ -39,6 +39,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 if TYPE_CHECKING:
+    from .body import BodyRow, Use
     from .model import NodeSchema
 
 PredicateKind = Literal[
@@ -664,6 +665,7 @@ class ReplacementRule:
     migration: ReplacementMigration | None = None
     from_signature: str = ""
     from_version: str = ""
+    source_body: tuple[BodyRow | Use, ...] | None = None
 
     def __post_init__(self) -> None:
         for field_name, value in (
@@ -674,6 +676,12 @@ class ReplacementRule:
                 raise ValueError(f"replacement rule {field_name} must be a string")
         if not self.from_type:
             raise ValueError("replacement rule requires a source node type")
+        if self.source_body is not None:
+            from .model import NodeSchema
+
+            if not isinstance(self.source_body, tuple):
+                raise ValueError("replacement rule source_body must be a tuple of schema rows")
+            NodeSchema(self.from_type, body=self.source_body)
         if not self.cases:
             raise ValueError(f"rule for {self.from_type}: at least one case required")
         if self.migration is not None and not isinstance(  # pyright: ignore[reportUnnecessaryIsInstance]
@@ -811,6 +819,12 @@ def rule_to_wire(rule: ReplacementRule) -> dict[str, object]:
         wire["fromVersion"] = rule.from_version
     if rule.migration is not None:
         wire["migration"] = {"historicalInputs": list(rule.migration.historical_inputs)}
+    if rule.source_body is not None:
+        from .wire import SCHEMA_WIRE_VERSION, body_row_to_wire
+
+        wire["sourceBody"] = [
+            body_row_to_wire(row, SCHEMA_WIRE_VERSION) for row in rule.source_body
+        ]
     wire["cases"] = [case_to_wire(case) for case in rule.cases]
     return wire
 
@@ -1035,6 +1049,14 @@ def case_from_wire(wire: Any) -> ReplacementCase:
 
 
 def rule_from_wire(wire: Any) -> ReplacementRule:
+    source_body = None
+    if "sourceBody" in wire:
+        from .wire import SCHEMA_WIRE_VERSION, body_row_from_wire
+
+        rows = wire["sourceBody"]
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise ValueError("replacement rule sourceBody must be an array of schema rows")
+        source_body = tuple(body_row_from_wire(row, SCHEMA_WIRE_VERSION) for row in rows)
     for name in ("fromSignature", "fromVersion"):
         if name in wire and (not isinstance(wire[name], str) or not wire[name]):
             raise ValueError(f"replacement rule {name} must be a non-empty string")
@@ -1059,6 +1081,7 @@ def rule_from_wire(wire: Any) -> ReplacementRule:
         migration=migration,
         from_signature=wire.get("fromSignature", ""),
         from_version=wire.get("fromVersion", ""),
+        source_body=source_body,
     )
 
 
