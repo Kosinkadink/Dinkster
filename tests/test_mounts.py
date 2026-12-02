@@ -321,6 +321,81 @@ runpy.run_module("dinkster_library", run_name="__main__")
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize("index_location", ("external", "default", "inside", "linked"))
+@pytest.mark.parametrize("sidecar", ("absent", "covered", "pending"))
+def test_read_grant_leaves_writable_root_unchanged(
+    tmp_path: Path, index_location: str, sidecar: str
+) -> None:
+    from dinkster_assets.library import WRITES_SIDECAR_NAME
+
+    root = tmp_path / "models"
+    seed(root, {"weights.bin": b"original weights"})
+    if sidecar != "absent":
+        observed = (root / "weights.bin").stat()
+        (root / WRITES_SIDECAR_NAME).write_text(
+            json.dumps(
+                {
+                    "path": "weights.bin" if sidecar == "covered" else "pending.bin",
+                    "digest": digest_bytes(b"original weights"),
+                    "size": observed.st_size,
+                    "mtimeNs": observed.st_mtime_ns,
+                }
+            )
+            + "\n",
+            "utf-8",
+        )
+    index_root = tmp_path / "indexes"
+    if index_location == "inside":
+        index_root = root / ".indexes"
+    elif index_location == "linked":
+        symlink_or_skip(index_root, root, target_is_directory=True)
+    table = MountTable(index_root=None if index_location == "default" else index_root)
+    table.add(MountDef("models", root, mode="read"))
+
+    def snapshot() -> dict[str, tuple[int, int, bytes | None]]:
+        return {
+            path.relative_to(root).as_posix(): (
+                path.stat().st_mtime_ns,
+                path.stat().st_ctime_ns,
+                path.read_bytes() if path.is_file() else None,
+            )
+            for path in (root, *root.rglob("*"))
+        }
+
+    before = snapshot()
+    assert table.scan("models") == 1
+    assert table.ref("mounts/models/weights.bin").read_bytes() == b"original weights"
+    assert snapshot() == before
+    table.refresh_publication("models")
+    service = MountService(table, tmp_path / "mounts.toml")
+    with LibraryClient(tmp_path / "library") as helper:
+        assert (
+            table.scan(
+                "models",
+                scan_index=lambda root, output, report: service._scan_index(
+                    helper, root, output, report
+                ),
+            )
+            == 1
+        )
+        selected = table.ref_path(
+            root / "weights.bin",
+            ("models",),
+            index_file=lambda root, output, relative: service._scan_index(
+                helper, root, output, relative=relative
+            ),
+        )
+    assert selected is not None and selected.read_bytes() == b"original weights"
+    writer = AssetWriter(table)
+    with pytest.raises(AssetError, match="read-only"):
+        writer.save_bytes({"mount": "models", "prefix": "nested/new"}, b"no write", suffix=".bin")
+    with pytest.raises(AssetError, match="read-only"):
+        writer.recover_named_asset(selected)
+    assert snapshot() == before
+    if index_location == "external":
+        assert (index_root / "models.json").is_file()
+
+
 def test_publication_before_scan_preserves_worker_index(tmp_path: Path) -> None:
     root = tmp_path / "models"
     seed(root, {"weights.bin": b"original weights"})
