@@ -1986,6 +1986,33 @@ def test_direct_local_wheel_wins_over_same_version_retained_wheel(tmp_path: Path
         plan.require_layering()
 
 
+def test_direct_remote_wheel_is_locked_and_verified(tmp_path: Path) -> None:
+    wheel = _wheel(tmp_path, "fixture-extra", "1.2", "fixture_extra", "VALUE = 29\n")
+    constraints = tmp_path / "constraints.txt"
+    constraints.write_text("")
+    with _wheel_server(wheel, (tmp_path / wheel.filename).read_bytes(), "ok") as (remote, _):
+        requirement = f"fixture-extra @ {remote.url}#sha256={remote.sha256}"
+        lock = resolve_pack_lock(
+            pack="example",
+            variant="linux-cpu",
+            requirements=[requirement],
+            python=Path(sys.executable),
+            constraints=constraints,
+        )
+        assert lock.packages == (LockedDistribution("fixture-extra", "1.2", (remote,)),)
+        artifact = fetch_wheel(lock.packages[0].wheels[0], tmp_path / "store")
+        assert artifact.read_bytes() == (tmp_path / wheel.filename).read_bytes()
+        with pytest.raises(ProvisionError, match="offline resolution requires a local wheel"):
+            resolve_pack_lock(
+                pack="example",
+                variant="linux-cpu",
+                requirements=[requirement],
+                python=Path(sys.executable),
+                constraints=constraints,
+                offline=True,
+            )
+
+
 def test_publisher_resolution_rejects_source_only_packages(tmp_path: Path) -> None:
     archive = tmp_path / "source_only_fixture-1.0.zip"
     with zipfile.ZipFile(archive, "w") as source:
