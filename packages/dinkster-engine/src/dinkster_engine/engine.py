@@ -1440,12 +1440,13 @@ class Engine:
                 # Literals are wrapped by the engine using the declared
                 # runtime-resolvable input type - concrete or list-of-concrete
                 # (validated); node authors and frontends send plain values.
-                runtime = spec.type.runtime_type_id()
+                literal_type = spec.file_literal_type()
+                runtime = literal_type.runtime_type_id()
                 if runtime is None:  # pragma: no cover - validation rejects this
                     raise ValueError(
                         f"{node_id}: literal on non-runtime-resolvable input {spec.id}"
                     )
-                resolved[spec.id] = wrap_declared_value(spec.type, raw, self._registry)
+                resolved[spec.id] = wrap_declared_value(literal_type, raw, self._registry)
             resolved[spec.id] = self._fit_color(spec, resolved[spec.id])
         return resolved
 

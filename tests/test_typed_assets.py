@@ -17,13 +17,16 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+import numpy as np
 import pytest
 from dinkster_assets import AssetRef, digest_bytes, register_asset_type
 from dinkster_caches import MemoryLRUCache
 from dinkster_engine import Engine, ExecutionError, GraphValidationError
-from dinkster_graph import Graph, GraphNode, TypedLiteral
+from dinkster_graph import Graph, GraphNode, Link, TypedLiteral
+from dinkster_inference_wire.media_wire import register_media_types
 from dinkster_schema import (
     AssetWidget,
+    FileReader,
     Input,
     Node,
     NodeSchema,
@@ -39,9 +42,11 @@ from dinkster_schema import (
 from dinkster_values import (
     CORE_STRING,
     TypeRegistry,
+    decode_image_file,
     register_core_types,
 )
 from dinkster_workers import InProcessWorker
+from PIL import Image
 
 from tests.async_scenarios import run_scenario
 
@@ -268,6 +273,82 @@ def test_asset_widget_scalar_unstamped_literal_fails_structurally(tmp_path: Path
         with pytest.raises(GraphValidationError) as err:
             await make_engine(resolver).run(graph, ["u"])
         assert [d.code for d in err.value.diagnostics] == ["unstamped-asset-widget-literal"]
+
+    run_scenario(scenario())
+
+
+def test_media_file_row_keeps_plain_files_and_accepts_made_content(tmp_path: Path) -> None:
+    class ReadFile(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                "test.read_file",
+                body=(
+                    Input(
+                        "image",
+                        TypeExpr.union("ASSET", "IMAGE"),
+                        widget=AssetWidget(kind="media/image"),
+                        file_reader=FileReader("test.read_file", "image", "image"),
+                    ),
+                    Output("image", IMAGE),
+                ),
+            )
+
+        @classmethod
+        def execute(cls, *, image: object) -> Mapping[str, object]:
+            return cls.outputs(
+                image=decode_image_file(image) if isinstance(image, AssetRef) else image
+            )
+
+    class MadeImage(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema("test.made_image", body=(Output("image", IMAGE),))
+
+        @classmethod
+        def execute(cls) -> Mapping[str, object]:
+            return cls.outputs(image=np.array([[[[0.125, 0.25, 0.75]]]], dtype=np.float32))
+
+    async def scenario() -> None:
+        path = tmp_path / "picked.png"
+        Image.new("RGB", (2, 1), (17, 63, 201)).save(path)
+        data = path.read_bytes()
+        digest = digest_bytes(data)
+        resolver = DirResolver({digest: path})
+        wire = {"digest": digest, "name": path.name, "size": len(data)}
+        registry = TypeRegistry()
+        register_core_types(registry)
+        register_asset_type(registry, resolver)
+        register_media_types(registry)
+        nodes = (ReadFile, MadeImage)
+        schemas = {
+            name: schema_from_wire(schema_to_wire(schema))
+            for name, schema in build_schemas(nodes).items()
+        }
+        engine = Engine(
+            schemas=schemas,
+            registry=registry,
+            worker=InProcessWorker(build_node_types(nodes), registry),
+            cache=MemoryLRUCache(),
+        )
+        picked = await engine.run(
+            Graph(nodes={"read": GraphNode("test.read_file", {"image": wire})}), ["read"]
+        )
+        np.testing.assert_array_equal(
+            picked.outputs["read"]["image"].resolve(), [[[[17, 63, 201], [17, 63, 201]]]]
+        )
+        made = await engine.run(
+            Graph(
+                nodes={
+                    "made": GraphNode("test.made_image"),
+                    "read": GraphNode("test.read_file", {"image": Link("made", "image")}),
+                }
+            ),
+            ["read"],
+        )
+        np.testing.assert_array_equal(
+            made.outputs["read"]["image"].resolve(), [[[[0.125, 0.25, 0.75]]]]
+        )
 
     run_scenario(scenario())
 

@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Final, Literal, cast
 # runtime type ids can never drift apart.
 from dinkster_values import (
     ASSET_TYPE,
+    AUDIO_TYPE,
     COLOR_TYPE,
     COMPOSITOR_TYPE,
     CORE_BOOLEAN,
@@ -40,8 +41,10 @@ from dinkster_values import (
     CORE_INT,
     CORE_STRING,
     CURVE_TYPE,
+    IMAGE_TYPE,
     MOUNT_TYPE,
     SAVE_TARGET_TYPE,
+    VIDEO_TYPE,
     CustomWidgetDescriptor,
     asset_type_id,
     list_type_id,
@@ -524,6 +527,27 @@ class SourceFilenameSpec:
                 "source filename category must be one of "
                 f"{sorted(SOURCE_FILENAME_CATEGORIES)}, got {self.category!r}"
             )
+
+
+@dataclass(frozen=True)
+class FileReader:
+    """Read a file row through an ordinary declared node.
+
+    File-to-file wires retain the row's file value. Other wires run this
+    reader, selecting an output by the receiving type, or ``output`` when
+    the receiver accepts any value. Reader nodes receive the file or made
+    media unchanged, so their own decoding semantics remain authoritative.
+    """
+
+    node_type: str
+    input: str
+    output: str
+
+    def __post_init__(self) -> None:
+        for name in ("node_type", "input", "output"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"file reader {name} must be a non-empty string")
 
 
 @dataclass(frozen=True)
@@ -1527,6 +1551,7 @@ class Input:
     hidden: bool = False
     lazy: bool = False
     source_filename: SourceFilenameSpec | None = None
+    file_reader: FileReader | None = None
     accepts_storage: bool = False
     accepts_stream: bool = False
     accepts_list: bool = False
@@ -1721,10 +1746,37 @@ class Input:
             if isinstance(self.widget, WidgetRepresentations)
             else (self.widget,)
         )
+        if self.file_reader is not None:
+            content = self.type.element if self.type.kind == "list" else self.type
+            if (
+                not isinstance(cast("object", self.file_reader), FileReader)
+                or not isinstance(self.widget, AssetWidget)
+                or self.widget.kind not in {"media/image", "media/video", "media/audio"}
+                or content is None
+                or content.kind != "union"
+                or len(content.types) != 2
+                or set(content.types)
+                != {
+                    ASSET_TYPE,
+                    {
+                        "media/image": IMAGE_TYPE,
+                        "media/video": VIDEO_TYPE,
+                        "media/audio": AUDIO_TYPE,
+                    }.get(self.widget.kind),
+                }
+            ):
+                raise ValueError(
+                    f"input {self.id}: file reader requires a media asset widget and "
+                    "a file/content union, or a list of that union"
+                )
         if self.source_filename is not None:
             source_type = TypeExpr.concrete(ASSET_TYPE)
             typed_asset = self.type.kind == "asset" and self.type.runtime_type_id() is not None
-            if not typed_asset and self.type not in (source_type, TypeExpr.list_of(source_type)):
+            if (
+                self.file_reader is None
+                and not typed_asset
+                and self.type not in (source_type, TypeExpr.list_of(source_type))
+            ):
                 raise ValueError(
                     f"input {self.id}: source filename requires a scalar asset or list of assets"
                 )
@@ -1757,7 +1809,7 @@ class Input:
             for representation in self.widget.representations:
                 _validate_widget_binding(self.id, self.type, representation.widget)
         elif self.widget is not None:
-            _validate_widget_binding(self.id, self.type, self.widget)
+            _validate_widget_binding(self.id, self.file_literal_type(), self.widget)
         default: object = self.default
         if (
             self.type == TypeExpr.concrete(CORE_COMBO)
@@ -1781,6 +1833,13 @@ class Input:
             and default is not None
         ):
             raise ValueError(f"input {self.id}: multi combo default must be an array of strings")
+
+    def file_literal_type(self) -> TypeExpr:
+        """Picked files retain their reference type, including old plain literals."""
+        if self.file_reader is None:
+            return self.type
+        asset = TypeExpr.concrete(ASSET_TYPE)
+        return TypeExpr.list_of(asset) if self.type.kind == "list" else asset
 
     def absent_policy(self) -> AbsentPolicy:
         """The effective policy: the declaration, or the sane default -

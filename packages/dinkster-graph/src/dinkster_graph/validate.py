@@ -1546,7 +1546,9 @@ def _validate_graph_node(
             node_id,
             input_id,
             value,
-            spec.type,
+            spec.type
+            if isinstance(value, (Link, TypedLiteral, AbsentInput))
+            else spec.file_literal_type(),
             spec.absent_policy(),
             diags,
             accepts_list=spec.accepts_list,
