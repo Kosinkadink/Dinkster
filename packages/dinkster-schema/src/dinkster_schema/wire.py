@@ -32,6 +32,7 @@ from .model import (
     CompositorWidget,
     CurveWidget,
     Deprecation,
+    FileReader,
     Input,
     MirrorBinding,
     MirrorSpec,
@@ -943,6 +944,12 @@ def _input_entry_to_wire(spec: Input, wire_version: int) -> dict[str, object]:
         entry["acceptsList"] = True
     if spec.list_count_of is not None:
         entry["listCountOf"] = spec.list_count_of
+    if spec.file_reader is not None:
+        entry["fileReader"] = {
+            "nodeType": spec.file_reader.node_type,
+            "input": spec.file_reader.input,
+            "output": spec.file_reader.output,
+        }
     if spec.source_filename is not None:
         entry["sourceFilename"] = {
             "kind": spec.source_filename.kind,
@@ -1601,6 +1608,7 @@ _INPUT_FIELDS = _MEDIA_POLICY_FIELDS | {
     "acceptsStream",
     "acceptsList",
     "sourceFilename",
+    "fileReader",
     "listCountOf",
 }
 _OUTPUT_FIELDS = _MEDIA_POLICY_FIELDS | {
@@ -1623,6 +1631,17 @@ def _input_entry_from_wire(entry: dict[str, Any], wire_version: int) -> Input:
     on_absent = entry.get("onAbsent")
     widget_wire = entry.get("widget")
     widget = None if widget_wire is None else _widget_from_wire(widget_wire, wire_version)
+    file_reader = None
+    if "fileReader" in entry:
+        reader = _expect_object(entry["fileReader"], "input.fileReader")
+        _reject_unknown_fields(
+            reader, frozenset({"nodeType", "input", "output"}), "input.fileReader"
+        )
+        file_reader = FileReader(
+            node_type=_expect_str(reader.get("nodeType"), "input.fileReader.nodeType"),
+            input=_expect_str(reader.get("input"), "input.fileReader.input"),
+            output=_expect_str(reader.get("output"), "input.fileReader.output"),
+        )
     source_wire = entry.get("sourceFilename")
     source_filename = None
     if source_wire is not None:
@@ -1666,6 +1685,7 @@ def _input_entry_from_wire(entry: dict[str, Any], wire_version: int) -> Input:
         hidden=_expect_bool(entry.get("hidden", False), "input.hidden"),
         lazy=_expect_bool(entry.get("lazy", False), "input.lazy"),
         source_filename=source_filename,
+        file_reader=file_reader,
         accepts_storage=_expect_bool(entry.get("acceptsStorage", False), "input.acceptsStorage"),
         accepts_stream=_expect_bool(entry.get("acceptsStream", False), "input.acceptsStream"),
         accepts_list=_expect_bool(entry.get("acceptsList", False), "input.acceptsList"),
