@@ -27,6 +27,18 @@ from dinkster_workers import InProcessWorker, IsolatedWorker, RemoteWorker
 from tests.async_scenarios import run_scenario
 
 
+class NestedValue(Node):
+    @classmethod
+    def define_schema(cls) -> NodeSchema:
+        return NodeSchema(
+            node_type="demand.nested", body=(Output("whole", TypeExpr.concrete(CORE_INT)),)
+        )
+
+    @classmethod
+    def execute(cls) -> Mapping[str, object]:
+        return cls.outputs(whole=17)
+
+
 class Components(Node):
     @classmethod
     def define_schema(cls) -> NodeSchema:
@@ -42,7 +54,10 @@ class Components(Node):
         return cls.outputs(
             **{
                 name: value
-                for name, value in {"cheap": 17, "expensive": 83}.items()
+                for name, value in {
+                    "cheap": NestedValue.execute()["whole"],
+                    "expensive": 83,
+                }.items()
                 if needed is None or name in needed
             }
         )
