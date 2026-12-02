@@ -659,6 +659,7 @@ def job_to_wire(
         "startedAt": job.started_at,
         "finishedAt": job.finished_at,
         "nodeStates": dict(node_states or {}),
+        "unmadeOutputs": {node: list(outputs) for node, outputs in job.unmade_outputs.items()},
         "latestSeq": job.latest_seq,
         "cacheEnabled": job.cache_enabled,
     }
@@ -2142,6 +2143,16 @@ class ServerState:
             if isinstance(key, str):
                 self._run_keys.setdefault(event.run_id, {})[event.node_id] = key
         job = self.queue.job_for_run(event.run_id)
+        if (
+            job is not None
+            and event.node_id is not None
+            and event.kind in ("node_finished", "node_cached")
+        ):
+            unmade = event.detail.get("unmadeOutputs")
+            if isinstance(unmade, list) and all(
+                isinstance(output, str) for output in cast("list[object]", unmade)
+            ):
+                job.unmade_outputs[event.node_id] = list(cast("list[str]", unmade))
         if (
             job is not None
             and event.node_id is not None
