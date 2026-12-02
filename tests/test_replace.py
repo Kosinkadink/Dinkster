@@ -94,6 +94,18 @@ def test_rule_wire_roundtrip_full() -> None:
         from_type="old.sampler",
         from_signature="old-interface",
         from_version="1.2.3",
+        source_body=(
+            Input("model", INT),
+            Choice(
+                "scheduler",
+                options=(
+                    Option("karras", rows=(Input("steps", INT),)),
+                    Option("normal"),
+                ),
+                default="normal",
+            ),
+            Output("latent", INT),
+        ),
         cases=(
             ReplacementCase.build(
                 "new.sampler",
@@ -118,6 +130,10 @@ def test_rule_wire_roundtrip_full() -> None:
     assert rule_from_wire(wire) == rule
     assert wire["fromSignature"] == "old-interface"
     assert wire["fromVersion"] == "1.2.3"
+    for invalid in (None, {}, "body", [None], [{"kind": "unknown"}]):
+        with pytest.raises((ValueError, TypeError)):
+            rule_from_wire({**wire, "sourceBody": invalid})
+    assert "sourceBody" not in rule_to_wire(_rule(FALLBACK))
     for field in ("fromSignature", "fromVersion"):
         for invalid in (None, "", 3, False):
             with pytest.raises(ValueError, match=field):
