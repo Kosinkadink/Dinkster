@@ -1280,6 +1280,8 @@ def test_mount_entries_emit_and_filter_semantic_model_kind(tmp_path: Path) -> No
         {
             "a.safetensors": b"first",
             "b.safetensors": b"second",
+            "notes.md": b"not model weights",
+            "preview.png": b"a model preview",
         },
     )
     table = MountTable(tmp_path / "snap.json")
@@ -1290,6 +1292,29 @@ def test_mount_entries_emit_and_filter_semantic_model_kind(tmp_path: Path) -> No
         kind="model/checkpoint",
     )
     table.scan(mount_id)
+    upscale = tmp_path / "upscale_models"
+    seed(upscale, {"upscale.PTH": b"upscale weights"})
+    table.add(MountDef("upscaler", upscale, kind="model/upscale"), kind="model/upscaler")
+    table.scan("upscaler")
+    table.write_snapshot()
+    for kind in ("model/upscale", "model/upscaler"):
+        assert table.roots_for_kind(kind) == (upscale,)
+        worker = MountSnapshotResolver(tmp_path / "snap.json")
+        assert worker.roots_for_kind(kind) == (upscale,)
+        assert (
+            worker.resolve_for_kind(digest_bytes(b"upscale weights"), kind)
+            == upscale / "upscale.PTH"
+        )
+    seed(root, {"same.PTH": b"upscale weights", "nested/deep.safetensors": b"nested weights"})
+    table.scan(mount_id)
+    table.add(MountDef("nested", root / "nested", kind="model/diffusion"))
+    table.scan("nested")
+    for mount, kind in (("z-first", "model/vae"), ("a-second", "model/lora")):
+        seed(tmp_path / mount, {"tie.safetensors": b"same sibling weights"})
+        table.add(
+            MountDef(mount, tmp_path / mount, kind=kind, priority=3 if mount == "z-first" else 4)
+        )
+        table.scan(mount)
 
     async def scenario() -> None:
         client = await make_client(MountService(table))
@@ -1301,6 +1326,36 @@ def test_mount_entries_emit_and_filter_semantic_model_kind(tmp_path: Path) -> No
         body = await response.json()
         assert body["entries"][0]["kind"] == "model/checkpoint"
         assert "cursor" in body
+        models = await client.get(
+            f"/api/mounts/{mount_id}/entries", params={"kind": "model/checkpoint"}
+        )
+        assert [entry["name"] for entry in (await models.json())["entries"]] == [
+            "a.safetensors",
+            "b.safetensors",
+        ]
+        inventory = await client.get("/api/mounts/entries")
+        entries = (await inventory.json())["entries"]
+        for payload, expected_kind, paths in (
+            (b"upscale weights", "model/upscaler", 2),
+            (b"nested weights", "model/diffusion", 2),
+            (b"same sibling weights", "model/vae", 2),
+        ):
+            found = [entry for entry in entries if entry["digest"] == digest_bytes(payload)]
+            assert len(found) == paths
+            assert {entry["kind"] for entry in found} == {expected_kind}
+        # Filtering one source must not change its model's inventory classification.
+        single = await client.get(f"/api/mounts/{mount_id}/entries", params={"q": "same.PTH"})
+        assert (await single.json())["entries"][0]["kind"] == "model/upscaler"
+        all_files = await client.get(f"/api/mounts/{mount_id}/entries")
+        kinds = {entry["name"]: entry.get("kind") for entry in (await all_files.json())["entries"]}
+        assert kinds["notes.md"] is None
+        assert kinds["preview.png"] == "media/image"
+        for kind in ("model/upscale", "model/upscaler"):
+            response = await client.get("/api/mounts/upscaler/entries", params={"kind": kind})
+            entries = (await response.json())["entries"]
+            assert [(entry["name"], entry["kind"]) for entry in entries] == [
+                ("upscale.PTH", "model/upscaler")
+            ]
 
         mismatch = await client.get(
             f"/api/mounts/{mount_id}/entries",
