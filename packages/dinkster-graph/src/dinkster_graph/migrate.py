@@ -100,6 +100,8 @@ def _mapped_value(mapping: MappingSource, node: GraphNode) -> tuple[bool, object
     if not present or mapping.transform is None:
         return present, value
     transform = mapping.transform
+    if transform.kind == "field":
+        return transform.pick(value)
     if transform.kind == "enumRename":
         names = dict(transform.map)
         if not isinstance(value, str) or value not in names:
