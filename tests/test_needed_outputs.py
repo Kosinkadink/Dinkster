@@ -117,6 +117,28 @@ class LazyBoth(Node):
         return cls.outputs(result=first + second)
 
 
+class IgnoreLazy(Node):
+    @classmethod
+    def define_schema(cls) -> NodeSchema:
+        integer = TypeExpr.concrete(CORE_INT)
+        return NodeSchema(
+            node_type="demand.ignore_lazy",
+            body=(
+                Input("first", integer),
+                Input("second", integer, lazy=True, optional=True),
+                Output("result", integer),
+            ),
+        )
+
+    @classmethod
+    def check_lazy_status(cls, **inputs: object) -> list[str]:
+        return []
+
+    @classmethod
+    def execute(cls, first: int, second: int | None = None) -> Mapping[str, object]:
+        return cls.outputs(result=first * 3)
+
+
 class ExpandSecond(Node):
     @classmethod
     def define_schema(cls) -> NodeSchema:
@@ -134,7 +156,7 @@ class ExpandSecond(Node):
         return graph.finalize(result=child.out("result"))
 
 
-NODES = [Components, Consume, InvalidComponents, CountingComponents, LazyBoth, ExpandSecond]
+NODES = [Components, Consume, InvalidComponents, CountingComponents, LazyBoth, IgnoreLazy, ExpandSecond]
 
 
 @pytest.mark.parametrize("worker_kind", ["in-process", "isolated", "remote"])
@@ -211,6 +233,35 @@ def test_later_run_makes_previously_unneeded_output(tmp_path: Path, worker_kind:
             smaller = await engine.run(graph, ["cheap"])
             assert smaller.outputs["cheap"]["result"].resolve() == 51
             assert set(smaller.cached) == {"source", "cheap"}
+            for same_producer in (False, True):
+                events.clear()
+                ignored = await engine.run(
+                    Graph(
+                        {
+                            "source": GraphNode("demand.components"),
+                            "other": GraphNode("demand.components"),
+                            "sink": GraphNode(
+                                "demand.ignore_lazy",
+                                {
+                                    "first": Link("source", "cheap"),
+                                    "second": Link(
+                                        "source" if same_producer else "other", "expensive"
+                                    ),
+                                },
+                            ),
+                        }
+                    ),
+                    ["sink"],
+                    cache_enabled=False,
+                )
+                assert ignored.outputs["sink"]["result"].resolve() == 51
+                assert "other" not in ignored.executed
+                source_event = next(
+                    event
+                    for event in events
+                    if event.node_id == "source" and event.kind == "node_finished"
+                )
+                assert source_event.detail["unmadeOutputs"] == ["expensive"]
             for extra, message in ((0, "missing outputs: cheap"), (1, "unknown outputs:.*typo")):
                 with pytest.raises(ExecutionError, match=message):
                     await engine.run(

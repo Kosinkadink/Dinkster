@@ -2935,25 +2935,29 @@ class Engine:
                 )
             return outputs
 
-        def ordinary_dependencies(node_id: str) -> set[str]:
+        def ordinary_links(node_id: str) -> tuple[Link, ...]:
             node = graph.nodes[node_id]
-            if not isinstance(node, GraphNode):
-                return {
-                    value.node_id
-                    for value in node.inputs.values()
-                    if isinstance(value, Link) and value.node_id in graph.nodes
-                }
-            lazy = {spec.id for spec in effective[node_id].inputs if spec.lazy}
-            return {
-                value.node_id
+            lazy = (
+                {spec.id for spec in effective[node_id].inputs if spec.lazy}
+                if isinstance(node, GraphNode)
+                else set()
+            )
+            return tuple(
+                value
                 for name, value in node.inputs.items()
                 if (
                     isinstance(value, Link)
                     and name not in lazy
                     and value.node_id in graph.nodes
-                    and value.node_id not in current_dependencies.get(node_id, set())
+                    and (
+                        isinstance(node, RegionNode)
+                        or value.node_id not in current_dependencies.get(node_id, set())
+                    )
                 )
-            }
+            )
+
+        def ordinary_dependencies(node_id: str) -> set[str]:
+            return {link.node_id for link in ordinary_links(node_id)}
 
         def repeatable_region(region: RegionNode) -> bool:
             schemas, _ = elaborate_graph(region.body, self._schemas_for(run_id))
@@ -2980,10 +2984,10 @@ class Engine:
                 await self._prepare_node_types(run_id, (node.node_type,))
             while True:
                 snapshot = graph
-                dependencies = ordinary_dependencies(node_id)
-                for value in graph.nodes[node_id].inputs.values():
-                    if isinstance(value, Link) and value.node_id in dependencies:
-                        activate(value.node_id, (value.output_id,))
+                links = ordinary_links(node_id)
+                dependencies = {link.node_id for link in links}
+                for link in links:
+                    activate(link.node_id, (link.output_id,))
                 await asyncio.gather(*(ensure_node(dep) for dep in sorted(dependencies)))
                 if graph is snapshot:
                     break
@@ -3069,11 +3073,8 @@ class Engine:
             active.add(node_id)
             if node_id in effective:
                 demands[node_id].update(out.id for out in effective[node_id].outputs if out.preview)
-            node = graph.nodes[node_id]
-            dependencies = ordinary_dependencies(node_id)
-            for value in node.inputs.values():
-                if isinstance(value, Link) and value.node_id in dependencies:
-                    activate(value.node_id, (value.output_id,))
+            for link in ordinary_links(node_id):
+                activate(link.node_id, (link.output_id,))
 
         async def ensure_node(node_id: str, outputs: Sequence[str] = ()) -> None:
             activate(node_id, outputs)
