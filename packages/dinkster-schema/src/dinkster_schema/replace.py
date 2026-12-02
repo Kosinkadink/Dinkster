@@ -501,10 +501,13 @@ class ReplacementCase:
     links: tuple[ReplacementLink, ...] = ()
     outputs: tuple[tuple[str, str], ...] = ()
     slot_variants: tuple[tuple[str, str], ...] = ()
+    warning: str = ""
 
     def __post_init__(self) -> None:
         if not self.to:
             raise ValueError("replacement case requires a target node type")
+        if not isinstance(self.warning, str):
+            raise ValueError("replacement case warning must be a string")
         local_id_list = [local_id for local_id, _ in self.nodes or ()]
         if len(set(local_id_list)) != len(local_id_list):
             raise ValueError(f"case -> {self.to}: duplicate helper local id")
@@ -611,6 +614,7 @@ class ReplacementCase:
         output_families: Mapping[str, OutputFamilyMapping] | None = None,
         links: Sequence[ReplacementLink] = (),
         outputs: Mapping[str, str] | None = None,
+        warning: str = "",
     ) -> ReplacementCase:
         """Ergonomic constructor: plain dicts in, canonical tuples stored."""
         return cls(
@@ -623,6 +627,7 @@ class ReplacementCase:
             output_families=tuple((output_families or {}).items()),
             links=tuple(links),
             outputs=tuple((outputs or {}).items()),
+            warning=warning,
         )
 
     @property
@@ -785,6 +790,8 @@ def link_to_wire(link: ReplacementLink) -> dict[str, object]:
 
 def case_to_wire(case: ReplacementCase) -> dict[str, object]:
     wire: dict[str, object] = {"to": case.to}
+    if case.warning:
+        wire["warning"] = case.warning
     if case.when is not None:
         wire["when"] = predicate_to_wire(case.when)
     if case.nodes is not None:
@@ -994,6 +1001,7 @@ def case_from_wire(wire: Any) -> ReplacementCase:
     expected = {
         "to",
         "when",
+        "warning",
         "nodes",
         "slotVariants",
         "inputs",
@@ -1020,6 +1028,7 @@ def case_from_wire(wire: Any) -> ReplacementCase:
         )
     return ReplacementCase(
         to=str(wire["to"]),
+        warning=wire.get("warning", ""),
         when=None if when_wire is None else predicate_from_wire(when_wire),
         nodes=(
             tuple((str(local_id), node_from_wire(node)) for local_id, node in wire["nodes"].items())
