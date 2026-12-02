@@ -42,6 +42,7 @@ from .identity import (
     new_hasher,
     require_digest,
 )
+from .image_places import image_place_files
 from .integrity import (
     AssetIntegrityError,
     clear_verified_cache,
@@ -268,6 +269,7 @@ __all__ = [
     "asset_selection_names",
     "asset_selection_options",
     "resolve_asset_selection",
+    "image_place_files",
     "KnownTransports",
     "PackAssetCatalog",
     "PackagedSource",

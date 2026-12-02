@@ -135,6 +135,8 @@ def _widget_descriptor_to_wire(
             asset_wire["allowUpload"] = True
         if widget.selection:
             asset_wire["selection"] = True
+        if widget.place:
+            asset_wire["place"] = True
         return asset_wire
     if isinstance(widget, ComboWidget):
         combo_wire: dict[str, object] = {"type": "COMBO"}
@@ -345,6 +347,7 @@ def _widget_descriptor_from_wire(
             allowed = {"type", "accept", "kind"}
             allowed.add("allowUpload")
             allowed.add("selection")
+            allowed.add("place")
             _reject_unknown_fields(widget_data, frozenset(allowed), "ASSET widget")
         accept = widget_data.get("accept", ())
         if not isinstance(accept, list):
@@ -363,6 +366,7 @@ def _widget_descriptor_from_wire(
             kind=asset_kind,
             allow_upload=allow_upload,
             selection=cast("bool", widget_data.get("selection", False)),
+            place=cast("bool", widget_data.get("place", False)),
         )
     if kind == "MOUNT":
         _reject_unknown_fields(widget_data, frozenset({"type"}), "MOUNT widget")

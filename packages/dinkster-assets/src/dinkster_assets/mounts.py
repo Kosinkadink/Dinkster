@@ -1678,9 +1678,11 @@ class MountSnapshotResolver:
         """Authorized directory roots in priority then mount-id order.
 
         Directory grants do not require a readable file index. Only exact
-        kind matches in the current snapshot participate; nothing is discovered.
+        kind matches in the current snapshot participate; an empty kind selects
+        general-purpose mounts. Nothing is discovered.
         """
-        require_asset_kind(kind)
+        if kind:
+            require_asset_kind(kind)
         kind = canonical_asset_kind(kind)
         with self._lock:
             self._refresh_locked()

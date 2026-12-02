@@ -253,8 +253,14 @@ class AssetWriter:
         suffix: str,
         media_type: str = "application/octet-stream",
         limit: int,
+        counter_position: str = "after the name",
+        counter_digits: int = 5,
     ) -> AssetRef:
         """Boundedly copy a held seekable source and atomically publish it."""
+        if counter_position not in {"after the name", "before the name"}:
+            raise AssetError("counter position must be before or after the name")
+        if type(counter_digits) is not int or not 1 <= counter_digits <= 12:
+            raise AssetError("counter digits must be between 1 and 12")
         parsed = self._validated_target(target, suffix, limit)
         _, folder = self._writable_folder(parsed)
         with self._directory_claim(folder):
@@ -264,6 +270,8 @@ class AssetWriter:
                 suffix=suffix,
                 media_type=media_type,
                 limit=limit,
+                counter_position=counter_position,
+                counter_digits=counter_digits,
             )
         return ref
 
@@ -708,6 +716,8 @@ class AssetWriter:
         expected_sha256: str = "",
         expected_digest: str = "",
         progress: Callable[[str, int], None] | None = None,
+        counter_position: str = "after the name",
+        counter_digits: int = 5,
     ) -> tuple[AssetRef, int]:
         stem = parsed.stem if stem is None else stem
         for text in (parsed.prefix, parsed.mount or "", stem, suffix, media_type):
@@ -791,6 +801,8 @@ class AssetWriter:
                 prefer_exact_name=prefer_exact_name,
                 before_publish=prepare if before_publish is not None or expected_sha256 else None,
                 model_sha256=expected_sha256,
+                counter_position=counter_position,
+                counter_digits=counter_digits,
             )
         finally:
             tmp.unlink(missing_ok=True)
@@ -1055,6 +1067,8 @@ class AssetWriter:
         prefer_exact_name: bool = False,
         before_publish: Callable[[Path], None] | None = None,
         model_sha256: str = "",
+        counter_position: str = "after the name",
+        counter_digits: int = 5,
     ) -> tuple[Path, int]:
         """Publish the temp file under the next free counter name.
 
@@ -1118,7 +1132,13 @@ class AssetWriter:
         if counter is None:
             counter = AssetWriter._next_counter_for_suffix(folder, stem, suffix)
         while True:
-            final = folder / f"{stem}_{counter:05d}{suffix}"
+            number = f"{counter:0{counter_digits}d}"
+            name = (
+                f"{number}_{stem}{suffix}"
+                if counter_position == "before the name"
+                else f"{stem}_{number}{suffix}"
+            )
+            final = folder / name
             if before_publish is not None:
                 before_publish(final)
             try:
