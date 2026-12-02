@@ -149,11 +149,11 @@ def test_timeline_window_preserves_selected_pixels_and_lazy_metadata(bound_video
         assert (metadata["fps"], metadata["frame_count"]) == (float(rate), 3)
         restored = bind_video_sources(restored, factory)
         np.testing.assert_allclose(
-            disassemble_video(restored)["images"], expected[indices, 4:20, 2:34]
+            cast(np.ndarray, disassemble_video(restored)["images"]), expected[indices, 4:20, 2:34]
         )
         one = edit_video(restored, {"trim": {"start_time": 1 / rate, "duration": 1 / rate}})
         np.testing.assert_allclose(
-            disassemble_video(one)["images"], expected[indices[1:2], 4:20, 2:34]
+            cast(np.ndarray, disassemble_video(one)["images"]), expected[indices[1:2], 4:20, 2:34]
         )
         assert effective_video_facts(restored)["width"] == 32
         output = io.BytesIO()

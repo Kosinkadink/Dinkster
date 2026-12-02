@@ -103,6 +103,23 @@ def test_frame_window_keeps_selected_pictures_and_lazy_timing() -> None:
         )
     resampled = edit_video(source, {"frames": {"fps": 5, "start_frame": 1, "frame_count": 3}})
     np.testing.assert_array_equal(disassemble_video(resampled)["images"], pixels[[2, 4, 6]])
+    second = assemble_video(pixels, fps=10, audio={"waveform": -waveform, "sample_rate": 100})
+    joined = edit_video(source, {"concat": [second]})
+    sampled = edit_video(
+        joined,
+        {
+            "frames": {
+                "start_frame": 5,
+                "frame_count": 30,
+                "pick": {"kind": "evenly-spaced", "count": 1},
+            }
+        },
+    )
+    result = disassemble_video(sampled, images=False)
+    np.testing.assert_array_equal(
+        audio_window(result["audio"], 0, 300)["waveform"],
+        np.concatenate((waveform[..., 50:], -waveform[..., :150]), axis=-1),
+    )
     encoded = _source()
     with av.open(io.BytesIO(encoded), mode="r") as opened:
         expected = np.stack([frame.to_ndarray(format="rgb24") for frame in opened.decode(video=0)])

@@ -185,7 +185,7 @@ class _Segment:
     audio_duration: Fraction | None = None
 
 
-def _plan(value: Mapping[str, object]) -> list[_Segment]:
+def _plan(value: Mapping[str, object], *, audio: bool = False) -> list[_Segment]:
     if "timeline" in value:
         from dinkster_values.timeline_video import timeline_plan
 
@@ -198,7 +198,7 @@ def _plan(value: Mapping[str, object]) -> list[_Segment]:
         edit = mapping(raw, "edit")
         if "concat" in edit:
             for child in cast("list[object]", edit["concat"]):
-                segments.extend(_plan(mapping(child, "concat clip")))
+                segments.extend(_plan(mapping(child, "concat clip"), audio=audio))
         elif "trim" in edit:
             params = mapping(edit["trim"], "trim")
             length = cast("Fraction | None", effective_video_facts(current)["duration"])
@@ -260,6 +260,13 @@ def _plan(value: Mapping[str, object]) -> list[_Segment]:
             indices, selected_rate, start, length = frame_window(
                 cast(int, facts["frame_count"]), rate, mapping(edit["frames"], "frames")
             )
+            presentation_duration = Fraction(len(indices)) / selected_rate
+            if audio:
+                indices, selected_rate, start, length = frame_window(
+                    cast(int, facts["frame_count"]),
+                    rate,
+                    {**mapping(edit["frames"], "frames"), "pick": {"kind": "every-nth", "nth": 1}},
+                )
             offset = Fraction(0)
             kept = []
             cursor = 0
@@ -306,6 +313,13 @@ def _plan(value: Mapping[str, object]) -> list[_Segment]:
                         )
                     )
                 offset += duration
+            if audio and kept:
+                kept[-1] = replace(
+                    kept[-1],
+                    duration=cast(Fraction, kept[-1].duration)
+                    + presentation_duration
+                    - sum(cast(Fraction, segment.duration) for segment in kept),
+                )
             segments = kept
         else:
             facts = effective_video_facts(current)
@@ -864,7 +878,7 @@ def iter_video_audio(obj: object, index: int = 0) -> Generator[tuple[Fraction, A
                 frames, cast(Fraction | None, effective_video_facts(value)["duration"]), pad=False
             )
         return
-    with closing(_audio_frames(_plan(value), index)) as frames:
+    with closing(_audio_frames(_plan(value, audio=True), index)) as frames:
         yield from frames
 
 
@@ -881,7 +895,9 @@ def disassemble_video(obj: object, *, images: bool = True) -> dict[str, object]:
             raise ValueError("decode-free extraction requires recorded timing and frame count")
         return {
             "audio": _extract_audio(
-                plan, cast(Fraction, facts["duration"]), value.get("complete_audio")
+                _plan(value, audio=True),
+                cast(Fraction, facts["duration"]),
+                value.get("complete_audio"),
             ),
             "frame_count": facts["frame_count"],
             "fps": float(cast(Fraction, facts["fps"])),
@@ -927,7 +943,7 @@ def disassemble_video(obj: object, *, images: bool = True) -> dict[str, object]:
         color["bit_depth"] = probe["bit_depth"]
     return {
         "images": annotate_image(pixels, color=color),
-        "audio": _extract_audio(plan, duration, value.get("complete_audio")),
+        "audio": _extract_audio(_plan(value, audio=True), duration, value.get("complete_audio")),
         "frame_count": len(arrays),
         "fps": float(rate),
         "duration": float(duration),
@@ -1229,7 +1245,7 @@ def save_video_stream(
         timeline_stream = (
             timeline_facts,
             _video_frames(timeline_plan),
-            _audio_frames(timeline_plan, 0),
+            _audio_frames(_plan(value, audio=True), 0),
         )
         probe = {**timeline_stream[0], "container": None, "video_codec": None, "pix_fmt": None}
     else:
@@ -1488,7 +1504,7 @@ def save_video_stream(
         raise ValueError("encoding requires a known frame rate")
     if source_components:
         rate = Fraction(round(rate * 1000), 1000)
-    audio_plan = plan
+    audio_plan = [] if timeline_stream is not None else _plan(value, audio=True)
     audio_duration = cast("Fraction | None", facts["duration"])
     if source_components:
         components = mapping(value["components"], "components")
