@@ -154,6 +154,54 @@ def test_identity_replacement_migrates_into_a_body_with_groups_and_choices() -> 
     ]
 
 
+def test_identity_replacement_migrates_a_fixed_input_to_the_default_type_choice() -> None:
+    from dinkster_graph import Graph, GraphNode, Link
+    from dinkster_graph.migrate import migrate_node_replacements
+    from dinkster_schema import elaborate
+    from dinkster_schema.body import TypeChoice, Variant
+    from dinkster_schema.identity import with_identity_replacement
+    from dinkster_schema.model import Input, NodeSchema, Output, TypeExpr
+
+    image = TypeExpr.concrete("IMAGE")
+    integer = TypeExpr.concrete("INT")
+    schema = with_identity_replacement(
+        NodeSchema(
+            "new.save",
+            body=(
+                TypeChoice(
+                    "images",
+                    variants=(
+                        Variant("many", TypeExpr.list_of(image)),
+                        Variant("one", image, rows=(Input("quality", integer, default=73),)),
+                    ),
+                    type_variable="T",
+                    default="one",
+                ),
+                Input("prefix", TypeExpr.concrete("STRING"), default="image"),
+                Output("images", TypeExpr.variable("T")),
+            ),
+        ),
+        "Old.Save",
+    )
+    source = Link("load", "image")
+    graph = Graph(
+        {
+            "save": GraphNode("Old.Save", {"images": source, "prefix": "holiday"}),
+            "sink": GraphNode("sink", {"image": Link("save", "images")}),
+        }
+    )
+    migrated = migrate_node_replacements(graph, {schema.node_type: schema})
+    saved = migrated.nodes["save"]
+    assert isinstance(saved, GraphNode)
+    assert saved.node_type == "new.save"
+    assert dict(saved.inputs) == {"images": source, "prefix": "holiday", "images.quality": 73}
+    assert dict(saved.slot_variants) == {"images": "one"}
+    assert migrated.nodes["sink"].inputs["image"] == Link("save", "images")
+    effective = elaborate(schema, saved.inputs, slot_variants=saved.slot_variants)
+    assert effective.inputs[0].type == image
+    assert effective.outputs[0].type == image
+
+
 def test_identity_replacement_offers_only_the_options_a_use_names() -> None:
     from dinkster_schema.body import Choice, Option, Use
     from dinkster_schema.identity import with_identity_replacement
