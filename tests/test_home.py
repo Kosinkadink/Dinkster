@@ -3679,27 +3679,37 @@ def test_provisional_nodes_for_a_project_come_from_its_installation(tmp_path: Pa
     library = tmp_path / "library"
     library.mkdir()
     roots = {}
-    for name, environment in (("default", "a" * 32), ("film", "b" * 32)):
+    for name, environment in (
+        ("default", "a" * 32),
+        ("film", "b" * 32),
+        ("foreign", "c" * 32),
+    ):
         root = make_installation(tmp_path / name, 1, {**recorded_table("1"), "nodes": {name: {}}})
         (root / "environment-id").write_text(environment + "\n")
-        (root / "environment.json").write_text(json.dumps({"libraryRoot": str(library)}))
+        selected_library = library if name != "foreign" else tmp_path / "foreign-library"
+        (root / "environment.json").write_text(json.dumps({"libraryRoot": str(selected_library)}))
         roots[name] = root
     with LibraryClient(library) as helper:
-        helper.call("projects.register", id="film")
-        helper.call(
-            "projects.patch", id="film", revision=1, patch={"environment": {"id": "b" * 32}}
-        )
+        for project, identity in (("film", "b" * 32), ("foreign", "c" * 32)):
+            helper.call("projects.register", id=project)
+            helper.call(
+                "projects.patch", id=project, revision=1, patch={"environment": {"id": identity}}
+            )
 
     async def scenario() -> list[object]:
         home = Home(installations=lambda: frozenset(roots.values()), default_root=roots["default"])
-        client = TestClient(TestServer(create_home_app(home, frontend=None)))
+        client = TestClient(TestServer(create_home_app(home, frontend=None, library=library)))
         await client.start_server()
         try:
+            choice = await client.get("/supervisor/projects/foreign/installation")
+            assert choice.status == 200
+            assert (await choice.json())["root"] is None
             return [
                 (await (await client.get(path)).json())["nodes"]
                 for path in (
                     "/api/nodes/provisional?project=film",
                     "/api/nodes/provisional?project=unknown",
+                    "/api/nodes/provisional?project=foreign",
                     "/api/nodes/provisional",
                 )
             ]
@@ -3707,4 +3717,9 @@ def test_provisional_nodes_for_a_project_come_from_its_installation(tmp_path: Pa
             await client.close()
 
     # A project not in the library falls back to the default installation.
-    assert run_scenario(scenario()) == [{"film": {}}, {"default": {}}, {"default": {}}]
+    assert run_scenario(scenario()) == [
+        {"film": {}},
+        {"default": {}},
+        {"default": {}},
+        {"default": {}},
+    ]

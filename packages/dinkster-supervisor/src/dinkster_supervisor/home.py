@@ -441,8 +441,7 @@ def project_installation(project: str, known: frozenset[Path]) -> Path | None:
 
     from .environment_state import EnvironmentError, library_root
 
-    by_identity: dict[str, Path] = {}
-    libraries: set[str] = set()
+    libraries: dict[str, dict[str, Path]] = {}
     guest_roots = [root for root in known if installation_context(root) is not None]
     if guest_roots:
         context = installation_context(guest_roots[0])
@@ -461,8 +460,7 @@ def project_installation(project: str, known: frozenset[Path]) -> Path | None:
         with contextlib.suppress(OSError, EnvironmentError):
             library = library_root(root)
             if library not in libraries:
-                by_identity.update(project_installation_roots(root, known, None)[0])
-                libraries.add(library)
+                libraries[library] = project_installation_roots(root, known, None)[0]
     for library in sorted(libraries):
         with contextlib.suppress(LibraryError, OSError, ValueError, KeyError, TypeError):
             with LibraryClient(Path(library)) as helper:
@@ -471,7 +469,9 @@ def project_installation(project: str, known: frozenset[Path]) -> Path | None:
                 )
             environment = selected.get("environment") if selected is not None else None
             if isinstance(environment, dict):
-                found = by_identity.get(str(cast("dict[str, object]", environment).get("id")))
+                found = libraries[library].get(
+                    str(cast("dict[str, object]", environment).get("id"))
+                )
                 if found is not None:
                     return found
     return None
