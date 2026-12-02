@@ -14,7 +14,7 @@ from functools import partial
 from typing import cast
 
 from .builtin_types import BOUNDING_BOX_TYPE, COMFY_ARRAY_TYPE
-from .registry import TypeRegistry, TypeSpec
+from .registry import RenditionUnavailable, TypeRegistry, TypeSpec
 
 
 def _number(value: object) -> int | float:
@@ -156,6 +156,26 @@ def validate_placement_array_encoded(data: bytes, _metadata: Mapping[str, object
     _decode_boxes(data, normalized=True)
 
 
+MAX_RENDERED_BOXES = 65536
+"""The most pixel boxes a browser reads as JSON, one per frame of a long video."""
+
+_BOXES_RENDITION = "boxes"
+
+
+def _render_boxes(value: object) -> bytes:
+    """Pixel boxes as plain JSON: one box, a flat list, or one list per frame."""
+    try:
+        boxes = _coerce_boxes(value, normalized=False)
+    except ValueError as error:
+        raise RenditionUnavailable(str(error)) from error
+    if isinstance(boxes, list):
+        rows = cast("list[object]", boxes)
+        count = sum(len(cast("list[object]", row)) if type(row) is list else 1 for row in rows)
+        if count > MAX_RENDERED_BOXES:
+            raise RenditionUnavailable(f"more than {MAX_RENDERED_BOXES} boxes")
+    return json.dumps(boxes, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
 def register_box_types(registry: TypeRegistry) -> tuple[TypeSpec, ...]:
     """Register JSON-only boxes and placements without replacing first authority."""
     specs: list[TypeSpec] = []
@@ -174,5 +194,13 @@ def register_box_types(registry: TypeRegistry) -> tuple[TypeSpec, ...]:
                 validate_encoded=validator,
                 asset_references_complete=True,
             )
+        )
+    if not any(spec.kind == _BOXES_RENDITION for spec in registry.renditions_of(BOUNDING_BOX_TYPE)):
+        registry.register_rendition(
+            BOUNDING_BOX_TYPE,
+            _BOXES_RENDITION,
+            mime="application/json",
+            render=_render_boxes,
+            limits={"boxes": MAX_RENDERED_BOXES},
         )
     return tuple(specs)

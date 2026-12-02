@@ -82,6 +82,11 @@ def test_box_contract_preserves_values_nesting_numeric_kinds_and_canonical_ident
         == {}
     )
     assert value == before
+    if type_id == BOUNDING_BOX_TYPE:
+        # A browser reads pixel boxes as plain JSON, without the codec's framing.
+        rendition = registry.render(registry.wrap(type_id, value))
+        assert (rendition.kind, rendition.mime) == ("boxes", "application/json")
+        assert json.loads(rendition.data) == before
 
 
 def _reconstruct(marker: str) -> list[object]:
