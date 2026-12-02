@@ -81,6 +81,7 @@ from dinkster_assets import (
 )
 from dinkster_assets.identity import require_digest
 from dinkster_assets.integrity import verified_local_path
+from dinkster_assets.kind import canonical_asset_kind, file_asset_kind
 from dinkster_assets.model import AssetRef, model_ref_is_hidden
 from dinkster_assets.resolution import MountMaterialization, ResolutionStore
 from dinkster_library import LibraryClient, LibraryError
@@ -739,6 +740,9 @@ async def handle_mounts_list(request: web.Request) -> web.Response:
         if library is not None and library.upload_writer is not None:
             body["importMount"] = library.import_mount_for(project)
         rows = cast(list[dict[str, object]], body["mounts"])
+        kinds = service.table.entry_kinds(
+            [str(row["id"]) for row in rows if row["state"] == "ready"], _plain_entry_kind
+        )
         for row in rows:
             mount_id = str(row["id"])
             row["folderSize"] = (
@@ -747,13 +751,9 @@ async def handle_mounts_list(request: web.Request) -> web.Response:
                 else {"status": "unavailable"}
             )
             if row["state"] == "ready":
-                mount_kind = service.table.kind(mount_id)
+                prefix = f"mounts/{mount_id}/"
                 row["kinds"] = sorted(
-                    {
-                        kind
-                        for entry in service.table.entries(mount_id)
-                        if (kind := _entry_kind(entry, mount_kind))
-                    }
+                    {kind for path, kind in kinds.items() if kind and path.startswith(prefix)}
                 )
         for mount_id in service.table.pending():
             source = service.table.source(mount_id)
@@ -1009,8 +1009,9 @@ async def handle_mount_folder(request: web.Request) -> web.Response:
     except (AssetError, MountsError) as exc:
         return _json_error(400, str(exc))
     with use_asset_folders(context):
+        kinds = service.table.entry_kinds(context.mounts, _plain_entry_kind)
         entries = [
-            _entry_wire(entry, service.table.kind(mount_id))
+            _entry_wire(entry, kinds.get(entry.virtual_path, ""))
             for entry in listing.entries
             if not model_ref_is_hidden(replace(entry.ref(), resolver=service.table))
         ]
@@ -1030,8 +1031,10 @@ _MODEL_SUFFIXES = frozenset(
 )
 _MODEL_FOLDER_KINDS: dict[str, str] = {}
 for _kind, _folder in MODEL_FOLDERS.items():
-    _MODEL_FOLDER_KINDS.setdefault(_folder, _kind)
-_MODEL_FOLDER_KINDS.update(MODEL_FOLDER_ALIASES)
+    _MODEL_FOLDER_KINDS.setdefault(_folder, canonical_asset_kind(_kind))
+_MODEL_FOLDER_KINDS.update(
+    {folder: canonical_asset_kind(kind) for folder, kind in MODEL_FOLDER_ALIASES.items()}
+)
 # Every kind an entry of a mount without its own kind can have.
 GENERIC_MOUNT_KINDS = tuple(
     sorted(
@@ -1052,13 +1055,11 @@ def mount_asset_kinds(mount_kind: str) -> tuple[str, ...]:
     return (mount_kind,) if mount_kind else GENERIC_MOUNT_KINDS
 
 
-def _entry_kind(entry: AssetEntry, mount_kind: str) -> str:
-    """A mount's own kind, or one read from the file's media type, suffix and folders.
+def _plain_entry_kind(entry: AssetEntry) -> str:
+    """The kind of a file on a mount without a kind, read from its media type, suffix and folders.
 
-    A model file on a mount without a kind takes its type from the first
-    ComfyUI model folder name on its path, such as ``checkpoints``."""
-    if mount_kind:
-        return mount_kind
+    A model file takes its type from the first ComfyUI model folder name on
+    its path, such as ``checkpoints``."""
     major, _, minor = entry.media_type.partition("/")
     if major in {"audio", "image", "video"}:
         return f"media/{major}"
@@ -1089,7 +1090,7 @@ def _entry_wire(entry: AssetEntry, mount_kind: str = "") -> dict[str, object]:
         "mediaType": entry.media_type,
         "modifiedAt": entry.modified_at,
     }
-    kind = _entry_kind(entry, mount_kind)
+    kind = file_asset_kind(entry.name, entry.media_type, mount_kind)
     if kind:
         wire["kind"] = kind
     return wire
@@ -1134,7 +1135,7 @@ async def handle_mount_entries(request: web.Request) -> web.Response:
                 return _json_error(403, "folder-not-enabled")
         mount_ids = tuple(item for item in context.mounts if item in requested_mounts)
     query = request.query.get("q", "").strip()
-    kind = request.query.get("kind", "").strip()
+    kind = canonical_asset_kind(request.query.get("kind", "").strip())
     if kind and not is_asset_kind(kind):
         return _json_error(400, "kind must be a namespaced asset kind")
     sort = request.query.get("sort", "path")
@@ -1201,8 +1202,8 @@ async def handle_mount_entries(request: web.Request) -> web.Response:
         else {}
     )
     with use_asset_folders(context):
+        kinds = service.table.entry_kinds(context.mounts, _plain_entry_kind)
         for item in mount_ids:
-            mount_kind = service.table.kind(item)
             scope = f"mounts/{item}/" + (f"{path}/" if path else "")
             entries = (
                 service.table.entries(item)
@@ -1210,10 +1211,11 @@ async def handle_mount_entries(request: web.Request) -> web.Response:
                 else listings[item].entries
             )
             for entry in entries:
+                entry_kind = kinds.get(entry.virtual_path, "")
                 if (
                     not entry.virtual_path.startswith(scope)
                     or (needle and needle not in entry.virtual_path.lower())
-                    or (kind and _entry_kind(entry, mount_kind) != kind)
+                    or (kind and entry_kind != kind)
                     or model_ref_is_hidden(replace(entry.ref(), resolver=service.table))
                 ):
                     continue
@@ -1230,7 +1232,7 @@ async def handle_mount_entries(request: web.Request) -> web.Response:
                                 folder_counts[matched] = folder_counts.get(matched, 0) + 1
                 if not recursive and folders:
                     continue
-                rows.append((entry, mount_kind))
+                rows.append((entry, entry_kind))
     total = len(rows)
     rows.sort(key=lambda row: order_key(row[0]))
     if after is not None:

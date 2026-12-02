@@ -64,6 +64,7 @@ from dinkster_protocol import (
 from dinkster_schema.reporting import ImageDocumentArtifact
 from dinkster_values import Value
 
+from .projects import ProjectEnvironmentError
 from .redaction import PathRedactor
 
 JobState = Literal["queued", "running", "completed", "failed", "cancelled"]
@@ -692,6 +693,9 @@ class JobQueue:
                     }
                     for hint in exc.error.hints
                 ]
+        except ProjectEnvironmentError as exc:
+            terminal_state = "failed"
+            error = {"kind": "project-environment", "message": self._clean(str(exc))}
         except Exception as exc:  # noqa: BLE001 - a job must never kill the server
             terminal_state = "failed"
             log.exception("job %s failed with %s", job.key, type(exc).__name__)

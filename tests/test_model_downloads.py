@@ -2154,7 +2154,6 @@ def test_model_folder_modes_persist_project_choices_and_follow_shared_changes(
         "text-encoder",
         "diffusion",
         "controlnet",
-        "upscale",
         "upscaler",
         "embedding",
         "clip-vision",
@@ -2923,7 +2922,7 @@ def test_model_child_discovery_is_authorized_bounded_and_revision_checked(
                 ("clip", ["model/text-encoder"], "available"),
                 ("linked", [], "symlink"),
                 ("not_a_known_kind", [], "available"),
-                ("upscale_models", ["model/upscale", "model/upscaler"], "available"),
+                ("upscale_models", ["model/upscaler"], "available"),
             ):
                 assert entries[name] == {"name": name, "kinds": kinds, "state": status}
             assert "plain.bin" not in entries and "nested" not in entries
