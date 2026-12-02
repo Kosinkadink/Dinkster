@@ -186,6 +186,10 @@ class _Segment:
 
 
 def _plan(value: Mapping[str, object]) -> list[_Segment]:
+    if "timeline" in value:
+        from dinkster_values.timeline_video import timeline_plan
+
+        value = {**timeline_plan(value), "timeline_value": value}
     probe = mapping(value["probe"], "probe")
     duration = probe["duration"]
     segments = [_Segment(value, Fraction(0), cast("Fraction | None", duration))]
@@ -527,7 +531,25 @@ def _video_frames(segments: list[_Segment]) -> Generator[tuple[Fraction, Any]]:
             offset += cast(Fraction, segment.duration)
             continue
         end = segment.start + segment.duration if segment.duration is not None else None
-        if "components" in value:
+        if "timeline_value" in value:
+            from dinkster_values.timeline_video import TimelineVideo
+
+            from .timeline import iter_timeline_frames
+            from .timeline_runtime import CPUKernels, SourceMedia
+
+            timeline = cast(TimelineVideo, value["timeline_value"])
+            with closing(
+                iter_timeline_frames(
+                    timeline["timeline"],
+                    SourceMedia(timeline.factory),
+                    CPUKernels(),
+                    start=segment.start,
+                    end=end,
+                )
+            ) as frames:
+                for time, pixels in frames:
+                    yield offset + time - segment.start, _transform(pixels, segment, depth)
+        elif "components" in value:
             components = mapping(value["components"], "components")
             rate = cast(Fraction, components["fps"])
             images = cast("np.ndarray", components["images"])
@@ -584,7 +606,32 @@ def _audio_frames(segments: list[_Segment], index: int) -> Generator[tuple[Fract
             segment.audio_duration if segment.audio_duration is not None else segment.duration
         )
         end = segment.start + duration if duration is not None else None
-        if "components" in value:
+        if "timeline_value" in value:
+            from dinkster_values.timeline_video import TimelineVideo
+
+            from .timeline import iter_timeline_audio
+            from .timeline_runtime import CPUKernels, SourceMedia
+
+            timeline = cast(TimelineVideo, value["timeline_value"])
+            with closing(
+                iter_timeline_audio(
+                    timeline["timeline"],
+                    SourceMedia(timeline.factory),
+                    CPUKernels(),
+                    start=segment.start,
+                    end=end,
+                )
+            ) as frames:
+                for time, samples in frames:
+                    layout = {1: "mono", 2: "stereo"}.get(samples.shape[0])
+                    if layout is None:
+                        raise ValueError("timeline audio requires mono or stereo channels")
+                    frame = av.AudioFrame.from_ndarray(
+                        np.ascontiguousarray(samples), format="fltp", layout=layout
+                    )
+                    frame.sample_rate = 48000
+                    yield offset + time - segment.start, frame
+        elif "components" in value:
             audio = mapping(mapping(value["components"], "components")["audio"], "audio")
             facts = effective_audio_facts(audio)
             rate = facts["sample_rate"]
@@ -673,6 +720,11 @@ def _complete_audio_frames(audio: object) -> Generator[tuple[Fraction, Any]]:
 
 
 def _audio_count(value: Mapping[str, object]) -> int:
+    if "timeline_value" in value:
+        from .timeline import compile_timeline
+
+        _, placements, _ = compile_timeline(mapping(value["timeline_value"], "VIDEO")["timeline"])
+        return int(any(p.tracks and p.tracks[-1]["kind"] == "Audio" for p in placements))
     if "components" in value:
         return int(mapping(value["components"], "components").get("audio") is not None)
     return len(cast(list[object], mapping(value["probe"], "probe")["audio"]))
@@ -696,7 +748,25 @@ def _extract_audio(
         if not _audio_count(value):
             continue
         shift = Fraction(0)
-        if "components" in value:
+        if "timeline_value" in value:
+            import numpy as np
+            from dinkster_values.limits import VIDEO_AUDIO_COMPONENT_LIMIT_BYTES
+
+            chunks: list[np.ndarray] = []
+            size = 0
+            with closing(_audio_frames([segment], 0)) as frames:
+                for _, frame in frames:
+                    samples = frame.to_ndarray()
+                    size += samples.nbytes
+                    if size > VIDEO_AUDIO_COMPONENT_LIMIT_BYTES:
+                        raise ValueError("timeline audio exceeds the 256 MiB component limit")
+                    chunks.append(samples)
+            if chunks:
+                selected.append(
+                    {"waveform": np.concatenate(chunks, axis=1)[None], "sample_rate": 48000}
+                )
+            continue
+        elif "components" in value:
             audio = mapping(value["components"], "components")["audio"]
         else:
             probe = mapping(value["probe"], "probe")
@@ -767,8 +837,9 @@ def iter_video_pixels(obj: object) -> Generator[tuple[Fraction, Any]]:
     import numpy as np
 
     value = coerce_video(obj)
-    probe = mapping(value["probe"], "probe")
-    with closing(_video_frames(_plan(value))) as frames:
+    plan = _plan(value)
+    probe = mapping(plan[0].value["probe"], "probe")
+    with closing(_video_frames(plan)) as frames:
         for time, frame in frames:
             pixels = cast(
                 np.ndarray,
@@ -801,8 +872,8 @@ def disassemble_video(obj: object, *, images: bool = True) -> dict[str, object]:
     import numpy as np
 
     value = coerce_video(obj)
-    probe = mapping(value["probe"], "probe")
     plan = _plan(value)
+    probe = mapping(plan[0].value["probe"], "probe")
     _validate_concat(plan, video_only=value.get("complete_audio") is not None)
     facts = effective_video_facts(value)
     if not images:
@@ -1149,11 +1220,17 @@ def save_video_stream(
         raise ValueError("preset requires source component encoding")
     timeline_stream: tuple[dict[str, object], Iterator[Any], Iterator[Any]] | None = None
     if "timeline" in value:
-        from dinkster_values.timeline_video import TimelineVideo
-
-        from .timeline_runtime import timeline_streams
-
-        timeline_stream = timeline_streams(cast(TimelineVideo, value))
+        timeline_plan = _plan(value)
+        timeline_facts = {
+            **mapping(timeline_plan[0].value["probe"], "probe"),
+            **effective_video_facts(value),
+            "audio": bool(_audio_count(timeline_plan[0].value)),
+        }
+        timeline_stream = (
+            timeline_facts,
+            _video_frames(timeline_plan),
+            _audio_frames(timeline_plan, 0),
+        )
         probe = {**timeline_stream[0], "container": None, "video_codec": None, "pix_fmt": None}
     else:
         probe = mapping(value["probe"], "probe")

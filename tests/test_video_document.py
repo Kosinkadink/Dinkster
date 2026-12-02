@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import wave
 from fractions import Fraction
 from pathlib import Path
 from typing import cast
@@ -16,7 +17,10 @@ from dinkster_schema import elaborate
 from dinkster_values import (
     TypeRegistry,
     annotate_image,
+    bind_video_sources,
     decode_video,
+    edit_video,
+    effective_video_facts,
     encode_video,
     video_from_source,
 )
@@ -35,7 +39,12 @@ from dinkster_values.video_document import (
     set_extension,
     video_reference,
 )
-from dinkster_video_runtime import assemble_video, save_video_stream
+from dinkster_video_runtime import (
+    assemble_video,
+    disassemble_video,
+    iter_video_pixels,
+    save_video_stream,
+)
 from dinkster_video_runtime.document import clip, export_otio, import_otio, make, mutate
 from dinkster_video_runtime.image_math import masked_transition
 from dinkster_video_runtime.timeline import (
@@ -119,6 +128,67 @@ def bound_video(media_assets):
 def timeline_for(value, **kwargs):
     result = make(width=64, height=32, rate=10, clips=[clip("video", duration=2, **kwargs)])
     return mutate(result, "bind_source", {"source": "video", "reference": video_reference(value)})
+
+
+def test_timeline_window_preserves_selected_pixels_and_lazy_metadata(bound_video, media_assets):
+    value, factory, _ = bound_video
+    expected = np.stack([pixels for _, pixels in iter_video_pixels(value)])
+    source = TimelineVideo(timeline_for(value), factory)
+    for pick, indices, rate in (
+        ({"kind": "every-nth", "nth": 3}, [2, 5, 8], Fraction(10, 3)),
+        ({"kind": "evenly-spaced", "count": 3}, [2, 5, 9], Fraction(15, 4)),
+        ({"kind": "random", "count": 3, "seed": 13}, [3, 6, 8], Fraction(15, 4)),
+    ):
+        selected = edit_video(
+            source, {"frames": {"start_frame": 2, "frame_count": 8, "pick": pick}}
+        )
+        selected = edit_video(selected, {"crop": {"x": 2, "y": 4, "width": 32, "height": 16}})
+        restored = decode_video(encode_video(selected))
+        metadata = disassemble_video(restored, images=False)
+        assert "images" not in metadata and metadata["audio"] is None
+        assert (metadata["fps"], metadata["frame_count"]) == (float(rate), 3)
+        restored = bind_video_sources(restored, factory)
+        np.testing.assert_allclose(
+            disassemble_video(restored)["images"], expected[indices, 4:20, 2:34]
+        )
+        one = edit_video(restored, {"trim": {"start_time": 1 / rate, "duration": 1 / rate}})
+        np.testing.assert_allclose(
+            disassemble_video(one)["images"], expected[indices[1:2], 4:20, 2:34]
+        )
+        assert effective_video_facts(restored)["width"] == 32
+        output = io.BytesIO()
+        save_video_stream(restored, output, container="mkv", codec="ffv1")
+        saved = disassemble_video(video_from_source(output.getvalue()))
+        assert (saved["frame_count"], saved["fps"]) == (3, float(rate))
+        assert cast(np.ndarray, saved["images"]).shape == (3, 16, 32, 3)
+    from dinkster_values import AUDIO_TYPE
+    from dinkster_values.audio_codec import audio_window
+
+    samples = np.arange(96000, dtype=np.int32) % 30000 - 15000
+    encoded = io.BytesIO()
+    with wave.open(encoded, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(48000)
+        wav.writeframes(samples.astype("<i2").tobytes())
+    publish, _ = media_assets
+    audio_ref = publish(encoded.getvalue(), "source.wav")
+    doc = mutate(timeline_for(value), "add_track", {"kind": "Audio"})
+    doc = mutate(doc, "add_clip", {"track": 1, "item": clip("audio", duration=2)})
+    doc = mutate(
+        doc,
+        "bind_source",
+        {"source": "audio", "reference": {"type": AUDIO_TYPE, "asset": audio_ref.to_wire()}},
+    )
+    selected = edit_video(
+        TimelineVideo(doc, factory),
+        {"frames": {"start_frame": 2, "frame_count": 8, "pick": {"kind": "every-nth", "nth": 3}}},
+    )
+    audio = disassemble_video(selected, images=False)["audio"]
+    np.testing.assert_array_equal(
+        audio_window(audio, 0, 38400)["waveform"][0, 0],
+        samples[9600:48000].astype(np.float32) / 32768,
+    )
 
 
 @pytest.mark.parametrize("name", ["effects", "clip_example", "nested_example", "multiple_track"])

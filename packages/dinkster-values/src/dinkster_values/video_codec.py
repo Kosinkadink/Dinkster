@@ -420,7 +420,30 @@ def bind_video_sources(
 def edit_video(obj: object, edit: Mapping[str, object]) -> dict[str, object]:
     value = coerce_video(obj)
     if "timeline" in value:
-        raise ValueError("VIDEO v3 edits must use video_document nodes")
+        from .timeline_video import TimelineVideo
+        from .video_document import document, extension, rational_time, set_extension
+
+        timeline = document(value["timeline"])
+        normalized = dict(edit)
+        if "trim" in normalized:
+            normalized["trim"] = {
+                key: rational_time(item.numerator, item.denominator)
+                if isinstance(item, Fraction)
+                else item
+                for key, item in mapping(normalized["trim"], "trim").items()
+            }
+        elif "frames" in normalized:
+            frames = dict(mapping(normalized["frames"], "frames"))
+            frames["fps"] = float(seconds(frames.get("fps", 0), "fps"))
+            normalized["frames"] = frames
+        set_extension(
+            timeline["timeline"],
+            presentation_edits=[
+                *extension(timeline["timeline"]).get("presentation_edits", []),
+                normalized,
+            ],
+        )
+        return TimelineVideo(timeline, cast(TimelineVideo, value).factory)
     if "complete_audio" in value and ("trim" in edit or "frames" in edit):
         if "frames" in edit:
             video_facts = effective_video_facts(value)

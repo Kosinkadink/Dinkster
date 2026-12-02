@@ -22,7 +22,6 @@ from dinkster_values import (
     video_from_source,
 )
 from dinkster_values.curve import coerce_curve
-from dinkster_values.timeline_video import TimelineVideo
 from dinkster_values.video_document import TimelineError, json_bytes, source_video
 from dinkster_values.video_edits import seconds
 from PIL import Image
@@ -36,7 +35,7 @@ from .image_math import (
     source_over,
     text_coverage,
 )
-from .timeline import Pixels, compile_timeline, iter_timeline_audio, iter_timeline_frames
+from .timeline import Pixels
 
 
 def _straight_pixels(frame: Pixels) -> Pixels:
@@ -265,41 +264,3 @@ class CPUKernels:
         for window, gain in zip(windows, gains, strict=True):
             result += window * gain
         return result
-
-
-def timeline_streams(
-    value: TimelineVideo,
-) -> tuple[dict[str, object], Generator[Any, None, None], Generator[Any, None, None]]:
-    """Admit output facts and return iterators for the existing container sink."""
-    import av
-
-    obj, placements, total = compile_timeline(value["timeline"])
-    media, kernels = SourceMedia(value.factory), CPUKernels()
-    audio = any(p.tracks and p.tracks[-1]["kind"] == "Audio" for p in placements)
-    rate = seconds(obj["settings"]["rate"], "rate")
-    facts: dict[str, object] = {
-        "width": obj["settings"]["width"],
-        "height": obj["settings"]["height"],
-        "fps": rate,
-        "duration": total,
-        "bit_depth": 8,
-        "alpha": False,
-        "primaries": 1,
-        "transfer": 13,
-        "matrix": 1,
-        "range": 1,
-        "audio": audio,
-    }
-
-    def audio_frames() -> Generator[Any, None, None]:
-        for time, samples in iter_timeline_audio(obj, media, kernels):
-            layout = {1: "mono", 2: "stereo"}.get(samples.shape[0])
-            if layout is None:
-                raise TimelineError("audio_layout_mismatch", "$", "channel layout required")
-            frame = av.AudioFrame.from_ndarray(
-                np.ascontiguousarray(samples), format="fltp", layout=layout
-            )
-            frame.sample_rate = 48000
-            yield time, frame
-
-    return facts, iter_timeline_frames(obj, media, kernels), audio_frames()
