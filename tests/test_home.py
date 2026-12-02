@@ -3248,6 +3248,8 @@ def test_project_installation_choice_and_usage_share_saved_and_unbound_projects(
 def test_saved_projects_follow_their_installation_through_update_and_rollback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import shutil
+
     from dinkster_library import LibraryClient
     from dinkster_supervisor.environment_stores import installation_roots, register_installation
 
@@ -3261,32 +3263,41 @@ def test_saved_projects_follow_their_installation_through_update_and_rollback(
         (root / "store").write_text(str(store))
     store.mkdir()
     (store / "projects.json").write_text(
-        json.dumps({"format": "dinkster.store/1", "projects": list(map(str, (old, new, independent)))})
+        json.dumps(
+            {"format": "dinkster.store/1", "projects": list(map(str, (old, new, independent)))}
+        )
     )
     pointer = tmp_path / "current"
     symlink_or_skip(pointer, old, target_is_directory=True)
     register_installation(store, pointer, [old, new])
     with LibraryClient(library) as helper:
         for project, identity in (
-            ("old-project", "a" * 32),
+            ("default", "a" * 32),
             ("new-project", "b" * 32),
             ("independent-project", "c" * 32),
             ("missing-project", "d" * 32),
         ):
             helper.call("projects.register", id=project)
-            helper.call("projects.patch", id=project, revision=1, patch={"environment": {"id": identity}})
+            helper.call(
+                "projects.patch", id=project, revision=1, patch={"environment": {"id": identity}}
+            )
 
     async def scenario() -> None:
         home = Home(installations=lambda: frozenset(installation_roots(store)))
-        async with TestClient(TestServer(create_home_app(home, frontend=None, library=library))) as client:
+        async with TestClient(
+            TestServer(create_home_app(home, frontend=None, library=library))
+        ) as client:
             for active in (old, new, old):
                 replacement = tmp_path / "next"
                 symlink_or_skip(replacement, active, target_is_directory=True)
                 replacement.replace(pointer)
                 listed = await (await client.get("/supervisor/installations")).json()
-                assert {row["root"] for row in listed["installations"]} == {str(active), str(independent)}
+                assert {row["root"] for row in listed["installations"]} == {
+                    str(active),
+                    str(independent),
+                }
                 for project, expected, identity in (
-                    ("old-project", active, "a" * 32),
+                    ("default", active, "a" * 32),
                     ("new-project", active, "b" * 32),
                     ("independent-project", independent, "c" * 32),
                     ("missing-project", None, "d" * 32),
@@ -3298,9 +3309,16 @@ def test_saved_projects_follow_their_installation_through_update_and_rollback(
                     assert choice["project"]["environment"]["id"] == identity
                     assert choice["project"]["revision"] == 2
                 for root, count in ((active, 2), (independent, 1)):
-                    response = await client.get("/supervisor/installations/usage", params={"root": str(root)})
+                    response = await client.get(
+                        "/supervisor/installations/usage", params={"root": str(root)}
+                    )
                     assert response.status == 200
                     assert (await response.json())["projects"] == count
+            shutil.rmtree(new)
+            register_installation(store, pointer, [old])
+            response = await client.get("/supervisor/projects/new-project/installation")
+            assert response.status == 200
+            assert (await response.json())["root"] == str(old)
 
     run_scenario(scenario())
 

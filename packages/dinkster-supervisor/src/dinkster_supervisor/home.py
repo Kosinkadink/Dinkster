@@ -1618,7 +1618,11 @@ def project_installation_roots(
 ) -> tuple[dict[str, Path], Path | None]:
     """Resolve saved identities and the unbound-project default in one library."""
     from .environment_state import library_root, read_environment_identity
-    from .environment_stores import installation_id, store_installations
+    from .environment_stores import (
+        installation_id,
+        store_environment_identities,
+        store_installations,
+    )
 
     library = Path(library_root(root)).resolve()
     identities: dict[str, Path] = {}
@@ -1633,12 +1637,16 @@ def project_installation_roots(
             if store_path.is_file():
                 store = Path(store_path.read_text(encoding="utf-8").strip())
                 retained = store_installations(store).get(installation_id(candidate), ())
+                recorded = store_environment_identities(store)
                 for member in retained:
                     previous = Path(member)
                     if previous.is_dir() and Path(library_root(previous)).resolve() == library:
                         identity = read_environment_identity(previous)
                         if identity is not None:
                             identities[identity] = candidate
+                    elif not previous.exists() and (entry := recorded.get(member)) is not None:
+                        if Path(entry["library"]).resolve() == library:
+                            identities[entry["id"]] = candidate
     roots = list(identities.values())
     fallback = preferred if preferred in roots else next(iter(roots), None)
     return identities, fallback

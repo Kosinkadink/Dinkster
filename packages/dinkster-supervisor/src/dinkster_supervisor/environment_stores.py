@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 from pathlib import Path
 from typing import cast
@@ -12,7 +13,9 @@ from .environment_state import (
     atomic_write,
     dinkster_home,
     durable_unlink,
+    library_root,
     read_document,
+    read_environment_identity,
     write_document,
     writer_lock,
 )
@@ -118,6 +121,28 @@ def store_installations(store: Path) -> dict[str, list[str]]:
     return cast("dict[str, list[str]]", entries)
 
 
+def store_environment_identities(store: Path) -> dict[str, dict[str, str]]:
+    path = store / "installations.json"
+    document = read_document(path) if path.exists() else {}
+    raw = document.get("environmentIdentities", {})
+    if not isinstance(raw, dict):
+        raise EnvironmentError("invalid installation environment identities")
+    entries = cast("dict[str, object]", raw)
+    for root, value in entries.items():
+        if not Path(root).is_absolute() or not isinstance(value, dict):
+            raise EnvironmentError("invalid installation environment identities")
+        record = cast("dict[str, object]", value)
+        if (
+            set(record) != {"id", "library"}
+            or not isinstance(record["id"], str)
+            or re.fullmatch(r"[0-9a-f]{32}", record["id"]) is None
+            or not isinstance(record["library"], str)
+            or not Path(record["library"]).is_absolute()
+        ):
+            raise EnvironmentError("invalid installation environment identities")
+    return cast("dict[str, dict[str, str]]", entries)
+
+
 def register_installation(store: Path, pointer: Path, roots: list[Path]) -> None:
     """Caller holds the store lock; the release owner switches the pointer atomically."""
     if not pointer.is_absolute():
@@ -139,9 +164,24 @@ def register_installation(store: Path, pointer: Path, roots: list[Path]) -> None
         else None
     )
     entries[str(pointer)] = sorted(members)
+    # Projects must still find their installation after old release folders are pruned.
+    identities = store_environment_identities(store)
+    for member in members:
+        root = Path(member)
+        if (identity := read_environment_identity(root)) is not None:
+            identities[member] = {
+                "id": identity,
+                "library": str(Path(library_root(root)).resolve()),
+            }
+        elif root.exists():
+            identities.pop(member, None)
     write_document(
         store / "installations.json",
-        {"format": "dinkster.installations/1", "installations": entries},
+        {
+            "format": "dinkster.installations/1",
+            "installations": entries,
+            "environmentIdentities": identities,
+        },
     )
     if previous_name is not None:
         installation_name(roots[0], name=previous_name)
@@ -239,9 +279,15 @@ def unregister_project(root: Path, store: Path) -> None:
     }
     changed = {pointer: members for pointer, members in changed.items() if members}
     if changed != installations:
+        identities = store_environment_identities(store)
+        identities.pop(str(root), None)
         write_document(
             store / "installations.json",
-            {"format": "dinkster.installations/1", "installations": changed},
+            {
+                "format": "dinkster.installations/1",
+                "installations": changed,
+                "environmentIdentities": identities,
+            },
         )
     write_document(store / "projects.json", {"format": "dinkster.store/1", "projects": projects})
 
