@@ -61,13 +61,13 @@ class Consume(Node):
         return cls.outputs(result=value * 3)
 
 
-class InvalidComponents(Components):
+class InvalidComponents(Node):
     @classmethod
     def define_schema(cls) -> NodeSchema:
         return replace(
-            super().define_schema(),
+            Components.define_schema(),
             node_type="demand.invalid",
-            body=(Input("extra", TypeExpr.concrete(CORE_INT)), *super().define_schema().body),
+            body=(Input("extra", TypeExpr.concrete(CORE_INT)), *Components.define_schema().body),
         )
 
     @classmethod
