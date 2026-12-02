@@ -828,6 +828,8 @@ def _bind(kind: str, value: object) -> object:
         items = cast(Sequence[object], value)
         bound = tuple(_bind(item_kind, item) for item in items)
         return UNKNOWN if any(item is UNKNOWN for item in bound) else bound
+    if type(value) is list:
+        return tuple(cast(list[object], value))
     if kind == "float" and type(value) in (int, bool):
         return float(cast(int, value))
     if kind == "int" and type(value) is bool:
