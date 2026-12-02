@@ -1089,7 +1089,7 @@ class Group:
     reorderable: bool = False
     add_label: str = ""
     member_label: TextOrFormula = ""
-    label: str = ""
+    label: TextOrFormula = ""
     tooltip: str = ""
     visible: FlagOrFormula = True
     open_name: bool = True
