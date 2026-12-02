@@ -44,6 +44,9 @@ def image_place_files(
     row = next((row for row in rows if row.get("id") == mount), None)
     if row is None:
         raise AssetError("image place is unavailable")
+    kind = str(row.get("kind", ""))
+    if kind not in {"", "media/image"}:
+        raise AssetError("place is not an image folder")
     root = Path(row["root"]).resolve(strict=True)
     folder = (root / relative).resolve(strict=True)
     if not folder.is_relative_to(root) or not folder.is_dir():
@@ -73,7 +76,7 @@ def image_place_files(
     return [
         (
             path.name,
-            resolver.bind_relative_file(str(row["kind"]), root, path.relative_to(root).as_posix()),
+            resolver.bind_relative_file(kind, root, path.relative_to(root).as_posix()),
         )
         for path in selected
     ]
