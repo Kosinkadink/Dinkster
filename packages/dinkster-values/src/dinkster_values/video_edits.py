@@ -179,17 +179,17 @@ def frame_window(
             raise ValueError("pick contains unknown fields")
         size = min(integer(pick.get("count", 1), "pick count", 1), length)
         if kind == "evenly-spaced":
-            indices = [i * (length - 1) // (size - 1) if size > 1 else 0 for i in range(size)]
+            indices = [
+                round(i * (length - 1) / (size - 1)) if size > 1 else length // 2
+                for i in range(size)
+            ]
         else:
-            state = integer(pick.get("seed", 0), "seed", 0) & 0xFFFFFFFF
-            swaps: dict[int, int] = {}
-            chosen: list[int] = []
-            for i in range(size):
-                state = (1664525 * state + 1013904223) & 0xFFFFFFFF
-                j = i + state * (length - i) // 0x100000000
-                chosen.append(swaps.get(j, j))
-                swaps[j] = swaps.get(i, i)
-            indices = sorted(chosen)
+            import numpy as np
+
+            seed = integer(pick.get("seed", 0), "seed", 0) % (2**32 - 1)
+            indices = sorted(
+                np.random.RandomState(seed).choice(length, size=size, replace=False).tolist()
+            )
         selected_rate = target * size / length
     else:
         raise ValueError("pick must be every-nth, evenly-spaced or random")

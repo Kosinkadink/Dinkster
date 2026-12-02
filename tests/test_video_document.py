@@ -136,8 +136,8 @@ def test_timeline_window_preserves_selected_pixels_and_lazy_metadata(bound_video
     source = TimelineVideo(timeline_for(value), factory)
     for pick, indices, rate in (
         ({"kind": "every-nth", "nth": 3}, [2, 5, 8], Fraction(10, 3)),
-        ({"kind": "evenly-spaced", "count": 3}, [2, 5, 9], Fraction(15, 4)),
-        ({"kind": "random", "count": 3, "seed": 13}, [3, 6, 8], Fraction(15, 4)),
+        ({"kind": "evenly-spaced", "count": 3}, [2, 6, 9], Fraction(15, 4)),
+        ({"kind": "random", "count": 3, "seed": 13}, [3, 5, 6], Fraction(15, 4)),
     ):
         selected = edit_video(
             source, {"frames": {"start_frame": 2, "frame_count": 8, "pick": pick}}

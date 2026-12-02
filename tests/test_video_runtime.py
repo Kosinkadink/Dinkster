@@ -83,8 +83,8 @@ def test_frame_window_keeps_selected_pictures_and_lazy_timing() -> None:
     source = assemble_video(pixels, fps=10, audio={"waveform": waveform, "sample_rate": 100})
     for pick, expected, fps in (
         ({"kind": "every-nth", "nth": 3}, [2, 5, 8], Fraction(10, 3)),
-        ({"kind": "evenly-spaced", "count": 3}, [2, 5, 9], Fraction(15, 4)),
-        ({"kind": "random", "count": 3, "seed": 13}, [3, 6, 8], Fraction(15, 4)),
+        ({"kind": "evenly-spaced", "count": 3}, [2, 6, 9], Fraction(15, 4)),
+        ({"kind": "random", "count": 3, "seed": 13}, [3, 5, 6], Fraction(15, 4)),
     ):
         video = edit_video(source, {"frames": {"start_frame": 2, "frame_count": 8, "pick": pick}})
         restored = decode_video(encode_video(video))
