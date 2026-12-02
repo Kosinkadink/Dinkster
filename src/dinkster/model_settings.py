@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from dinkster_assets import AssetError, MountDef, MountsError
-from dinkster_assets.kind import is_asset_kind
+from dinkster_assets.kind import canonical_asset_kind, is_asset_kind
 from dinkster_assets.mounts import ModelFileSelection
 from dinkster_library import LibraryClient, LibraryError
 
@@ -29,7 +29,6 @@ MODEL_FOLDERS = {
     "model/text-encoder": "text_encoders",
     "model/diffusion": "diffusion_models",
     "model/controlnet": "controlnet",
-    "model/upscale": "upscale_models",
     "model/upscaler": "upscale_models",
     "model/embedding": "embeddings",
     "model/clip-vision": "clip_vision",
@@ -280,13 +279,14 @@ class ModelLocation:
 
     def mounts(self, priority: int, *, include_absent: bool = False) -> tuple[MountDef, ...]:
         if self.kind:
+            kind = canonical_asset_kind(self.kind)
             return (
                 MountDef(
-                    f"{self.id}-{self.kind.split('/')[1]}",
+                    f"{self.id}-{kind.split('/')[1]}",
                     self.path,
                     self.mode,
                     priority=priority,
-                    kind=self.kind,
+                    kind=kind,
                 ),
             )
         folders = dict(MODEL_FOLDERS)
