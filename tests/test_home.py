@@ -3245,6 +3245,66 @@ def test_project_installation_choice_and_usage_share_saved_and_unbound_projects(
     run_scenario(scenario())
 
 
+def test_saved_projects_follow_their_installation_through_update_and_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster_library import LibraryClient
+    from dinkster_supervisor.environment_stores import installation_roots, register_installation
+
+    monkeypatch.delenv("DINKSTER_LIBRARY_ROOT", raising=False)
+    library, store = tmp_path / "library", tmp_path / "store"
+    old, new, independent = (tmp_path / name for name in ("old", "new", "independent"))
+    for root, identity in ((old, "a" * 32), (new, "b" * 32), (independent, "c" * 32)):
+        root.mkdir()
+        (root / "environment-id").write_text(identity)
+        (root / "environment.json").write_text(json.dumps({"libraryRoot": str(library)}))
+        (root / "store").write_text(str(store))
+    store.mkdir()
+    (store / "projects.json").write_text(
+        json.dumps({"format": "dinkster.store/1", "projects": list(map(str, (old, new, independent)))})
+    )
+    pointer = tmp_path / "current"
+    symlink_or_skip(pointer, old, target_is_directory=True)
+    register_installation(store, pointer, [old, new])
+    with LibraryClient(library) as helper:
+        for project, identity in (
+            ("old-project", "a" * 32),
+            ("new-project", "b" * 32),
+            ("independent-project", "c" * 32),
+            ("missing-project", "d" * 32),
+        ):
+            helper.call("projects.register", id=project)
+            helper.call("projects.patch", id=project, revision=1, patch={"environment": {"id": identity}})
+
+    async def scenario() -> None:
+        home = Home(installations=lambda: frozenset(installation_roots(store)))
+        async with TestClient(TestServer(create_home_app(home, frontend=None, library=library))) as client:
+            for active in (old, new, old):
+                replacement = tmp_path / "next"
+                symlink_or_skip(replacement, active, target_is_directory=True)
+                replacement.replace(pointer)
+                listed = await (await client.get("/supervisor/installations")).json()
+                assert {row["root"] for row in listed["installations"]} == {str(active), str(independent)}
+                for project, expected, identity in (
+                    ("old-project", active, "a" * 32),
+                    ("new-project", active, "b" * 32),
+                    ("independent-project", independent, "c" * 32),
+                    ("missing-project", None, "d" * 32),
+                ):
+                    response = await client.get(f"/supervisor/projects/{project}/installation")
+                    assert response.status == 200
+                    choice = await response.json()
+                    assert choice["root"] == (str(expected) if expected is not None else None)
+                    assert choice["project"]["environment"]["id"] == identity
+                    assert choice["project"]["revision"] == 2
+                for root, count in ((active, 2), (independent, 1)):
+                    response = await client.get("/supervisor/installations/usage", params={"root": str(root)})
+                    assert response.status == 200
+                    assert (await response.json())["projects"] == count
+
+    run_scenario(scenario())
+
+
 def test_installation_history_reads_recorded_entries_without_retained_builds(
     tmp_path: Path,
 ) -> None:

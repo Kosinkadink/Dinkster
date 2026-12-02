@@ -439,7 +439,7 @@ def project_installation(project: str, known: frozenset[Path]) -> Path | None:
     """The installation whose environment the library names for ``project``."""
     from dinkster_library import LibraryClient, LibraryError
 
-    from .environment_state import EnvironmentError, library_root, read_environment_identity
+    from .environment_state import EnvironmentError, library_root
 
     by_identity: dict[str, Path] = {}
     libraries: set[str] = set()
@@ -459,9 +459,10 @@ def project_installation(project: str, known: frozenset[Path]) -> Path | None:
         if installation_context(root) is not None:
             continue
         with contextlib.suppress(OSError, EnvironmentError):
-            if (identity := read_environment_identity(root)) is not None:
-                by_identity[identity] = root
-            libraries.add(library_root(root))
+            library = library_root(root)
+            if library not in libraries:
+                by_identity.update(project_installation_roots(root, known, None)[0])
+                libraries.add(library)
     for library in sorted(libraries):
         with contextlib.suppress(LibraryError, OSError, ValueError, KeyError, TypeError):
             with LibraryClient(Path(library)) as helper:
@@ -1617,6 +1618,7 @@ def project_installation_roots(
 ) -> tuple[dict[str, Path], Path | None]:
     """Resolve saved identities and the unbound-project default in one library."""
     from .environment_state import library_root, read_environment_identity
+    from .environment_stores import installation_id, store_installations
 
     library = Path(library_root(root)).resolve()
     identities: dict[str, Path] = {}
@@ -1627,6 +1629,16 @@ def project_installation_roots(
             identity = read_environment_identity(candidate)
             if identity is not None:
                 identities[identity] = candidate
+            store_path = candidate / "store"
+            if store_path.is_file():
+                store = Path(store_path.read_text(encoding="utf-8").strip())
+                retained = store_installations(store).get(installation_id(candidate), ())
+                for member in retained:
+                    previous = Path(member)
+                    if previous.is_dir() and Path(library_root(previous)).resolve() == library:
+                        identity = read_environment_identity(previous)
+                        if identity is not None:
+                            identities[identity] = candidate
     roots = list(identities.values())
     fallback = preferred if preferred in roots else next(iter(roots), None)
     return identities, fallback
