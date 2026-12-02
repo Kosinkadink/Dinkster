@@ -39,7 +39,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 if TYPE_CHECKING:
-    from .body import BodyRow, Use
+    from .body import BodyRow
     from .model import NodeSchema
 
 PredicateKind = Literal[
@@ -665,7 +665,7 @@ class ReplacementRule:
     migration: ReplacementMigration | None = None
     from_signature: str = ""
     from_version: str = ""
-    source_body: tuple[BodyRow | Use, ...] | None = None
+    source_body: tuple[BodyRow, ...] | None = None
 
     def __post_init__(self) -> None:
         for field_name, value in (
@@ -679,7 +679,7 @@ class ReplacementRule:
         if self.source_body is not None:
             from .model import NodeSchema
 
-            if not isinstance(self.source_body, tuple):
+            if not isinstance(self.source_body, tuple):  # pyright: ignore[reportUnnecessaryIsInstance]
                 raise ValueError("replacement rule source_body must be a tuple of schema rows")
             NodeSchema(self.from_type, body=self.source_body)
         if not self.cases:
@@ -1054,9 +1054,14 @@ def rule_from_wire(wire: Any) -> ReplacementRule:
         from .wire import SCHEMA_WIRE_VERSION, body_row_from_wire
 
         rows = wire["sourceBody"]
-        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        if not isinstance(rows, list) or not all(
+            isinstance(row, dict) for row in cast("list[object]", rows)
+        ):
             raise ValueError("replacement rule sourceBody must be an array of schema rows")
-        source_body = tuple(body_row_from_wire(row, SCHEMA_WIRE_VERSION) for row in rows)
+        source_body = tuple(
+            cast("BodyRow", body_row_from_wire(row, SCHEMA_WIRE_VERSION))
+            for row in cast("list[dict[str, Any]]", rows)
+        )
     for name in ("fromSignature", "fromVersion"):
         if name in wire and (not isinstance(wire[name], str) or not wire[name]):
             raise ValueError(f"replacement rule {name} must be a non-empty string")
