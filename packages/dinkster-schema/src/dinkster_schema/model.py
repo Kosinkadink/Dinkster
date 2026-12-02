@@ -749,6 +749,8 @@ class ComboWidget:
     input that the editor fills with the authored options, in order, on every
     submission, so the node can read them. Empty means the options stay in the
     editor."""
+    fit_options: bool = False
+    """Reserve the longest static option label in the node's automatic width."""
 
     @property
     def static_options(self) -> tuple[str | bool | int | float | ComboOption, ...]:
@@ -758,6 +760,8 @@ class ComboWidget:
     def __post_init__(self) -> None:
         from .body import Formula, Lookup
 
+        if type(self.fit_options) is not bool:
+            raise ValueError("combo widget fit_options must be a bool")
         if isinstance(self.options, (Formula, Lookup)):
             remote_policy = (
                 self.control_after_refresh,
