@@ -568,6 +568,7 @@ class AssetWidget:
     kind: str = ""
     allow_upload: bool = False
     selection: bool = False
+    place: bool = False
 
     def __post_init__(self) -> None:
         if any(not media_type for media_type in self.accept):
@@ -581,6 +582,8 @@ class AssetWidget:
             raise ValueError("asset widget allow_upload must be a bool")
         if type(self.selection) is not bool:
             raise ValueError("asset widget selection must be a bool")
+        if type(self.place) is not bool or self.place and (self.selection or self.allow_upload):
+            raise ValueError("asset place selection forbids file selection and upload")
         if self.selection and (
             self.kind
             not in {"model/vae", "model/diffusers", "directory/input", "directory/dataset"}
