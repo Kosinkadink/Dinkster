@@ -19,6 +19,34 @@ resources it needs, but that declaration grants nothing by itself. Dinkster-owne
 packs may run in-process in the same environment, where sandbox declarations
 do not apply and updating one may require restarting the inference process.
 
+## Making only needed outputs
+
+Inside `execute()`, `needed_outputs()` from `dinkster_api.v1` returns a
+frozen set of the elaborated output ids needed by the invocation. `None`
+means all outputs are needed, including ordinary calls outside an engine.
+Existing nodes can ignore the query and keep returning every output.
+
+```python
+needed = needed_outputs()
+outputs = {"fps": read_fps(video)}
+if needed is None or "images" in needed:
+    outputs["images"] = decode_frames(video)
+return cls.outputs(**outputs)
+```
+
+Omit an unneeded output from the returned mapping. Do not return `None` or
+`ABSENT` to mean unmade: those retain their value and deliberate-absence
+semantics. Omitting a needed output or returning an undeclared output is an
+error. Dotted ids identify nested outputs and dynamic members; return their
+normal nested mappings, with only unneeded leaves omitted.
+
+Demand is invocation-local and crosses isolated and remote worker boundaries.
+It includes participating consumers and preview-marked outputs; a direct node
+target requests all its outputs. A cached result is reusable only when it
+contains every output the new invocation needs. Otherwise the node executes
+again. The value of an output that is made must not depend on which other
+outputs were requested, so complete cached results can serve smaller requests.
+
 Start from [dinkster-pack-template](https://github.com/Kosinkadink/dinkster-pack-template).
 Click **Use this template**, clone your new repository, and follow its README.
 It includes a node, tests, a wheel build and guarded registry publication,

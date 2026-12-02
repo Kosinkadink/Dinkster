@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .body import declared_calls
+from .execution import needed_outputs
 from .expansion import Expansion
 from .model import NodeSchema
 from .nest import OutputShapeError, flatten_outputs
@@ -104,7 +105,7 @@ class Node:
     def outputs(cls, **values: object) -> Mapping[str, object]:
         """Return helper: build the output mapping, validated against the
         schema at the return site. ``return cls.outputs(sum=a + b)`` fails
-        here, on the offending line, if an output id is missing or typo'd -
+        here, on the offending line, if a needed output id is missing or typo'd -
         not later at the worker shim. Sugar only: returning a plain mapping
         stays equally valid (the mapping is the canonical representation).
 
@@ -114,13 +115,19 @@ class Node:
         (the declaration cannot know them)."""
         schema = cls.schema()
         problems: list[str] = []
-        missing = {out.id for out in schema.outputs} - set(values)
-        if missing:
-            problems.append("missing outputs: " + ", ".join(sorted(missing)))
         try:
-            flatten_outputs(schema.body, values)
+            flat = flatten_outputs(schema.body, values)
         except OutputShapeError as exc:
             problems.append(str(exc))
+        else:
+            needed = needed_outputs()
+            missing = (
+                {out.id for out in schema.outputs} - set(values)
+                if needed is None
+                else needed - flat.keys()
+            )
+            if missing:
+                problems.append("missing outputs: " + ", ".join(sorted(missing)))
         if problems:
             raise NodeOutputError(f"{schema.node_type}: " + "; ".join(problems))
         return values

@@ -1604,16 +1604,16 @@ class Engine:
         schema: NodeSchema,
         hit: Mapping[str, Value],
         output_types: Mapping[str, TypeExpr] | None = None,
+        needed_outputs: tuple[str, ...] | None = None,
     ) -> bool:
-        """Cache hits honor the same output contract as worker results: exact
-        elaborated output ids, and concrete declared types match the stored
-        Value's type_id. An invalid entry (corrupt/foreign cache) is treated
-        as a miss and overwritten, never handed downstream."""
+        """A hit must cover this invocation's demand with declared, correctly typed outputs."""
         expansion = hit.expansion if isinstance(hit, CachedResult) else None
         names = {name for name, _ in expansion.bindings} if expansion is not None else set(hit)
         if expansion is not None and not schema.may_expand_graph:
             return False
-        if names != {out.id for out in schema.outputs}:
+        declared = {out.id for out in schema.outputs}
+        needed = declared if needed_outputs is None else set(needed_outputs)
+        if not needed <= names or not names <= declared:
             return False
         for out in schema.outputs:
             if out.id not in hit:
@@ -1637,8 +1637,9 @@ class Engine:
         schema: NodeSchema,
         hit: Mapping[str, Value],
         output_types: Mapping[str, TypeExpr] | None = None,
+        needed_outputs: tuple[str, ...] | None = None,
     ) -> bool:
-        if not self._cache_entry_valid(schema, hit, output_types):
+        if not self._cache_entry_valid(schema, hit, output_types, needed_outputs):
             return False
         validator = self._runtime().cache_hit_valid
         return validator is None or validator(hit)
@@ -1789,6 +1790,7 @@ class Engine:
         output_declarations: Mapping[str, Mapping[str, TypeExpr]] | None = None,
         region_ports: Mapping[str, TypeExpr] | None = None,
         round_numbers: tuple[int, ...] = (),
+        needed_outputs: tuple[str, ...] | None = None,
     ) -> None:
         """Produce one node's outputs: coalesce, hit cache, or invoke.
 
@@ -2098,7 +2100,7 @@ class Engine:
                 selection.pack if selection is not None else None,
                 output_types,
             )
-            if not self._cache_hit_valid(schema, outputs, output_types):
+            if not self._cache_hit_valid(schema, outputs, output_types, needed_outputs):
                 break
             # Dead-owner check FIRST: a known-unresolvable result must not
             # take pins it would only hold until run cleanup.
@@ -2132,6 +2134,9 @@ class Engine:
                         cache_key=key,
                         coalesced=True,
                         outputs=output_summary(produced[node_id], self._registry),
+                        unmadeOutputs=[
+                            out.id for out in schema.outputs if out.id not in produced[node_id]
+                        ],
                     ),
                 )
             )
@@ -2150,7 +2155,9 @@ class Engine:
                     if isinstance(reported_layer, str):
                         cache_layer = reported_layer
             entry_problem: str | None = None
-            if hit is not None and not self._cache_hit_valid(schema, hit, output_types):
+            if hit is not None and not self._cache_hit_valid(
+                schema, hit, output_types, needed_outputs
+            ):
                 entry_problem = "invalid-entry"
                 hit = None
             # A hit referencing a dead worker lifetime can never resolve
@@ -2202,6 +2209,9 @@ class Engine:
                             **cache_detail,
                             cache_key=key,
                             outputs=output_summary(produced[node_id], self._registry),
+                            unmadeOutputs=[
+                                out.id for out in schema.outputs if out.id not in produced[node_id]
+                            ],
                         ),
                     )
                 )
@@ -2238,6 +2248,7 @@ class Engine:
                 node_type=node.node_type,
                 inputs=inputs,
                 effective_schema=schema,
+                needed_outputs=needed_outputs,
                 resolve_secret=self._runtime().resolve_secret,
                 input_types={
                     name: declaration
@@ -2524,6 +2535,9 @@ class Engine:
                         duration_ms=round(duration_ms, 3),
                         cache_key=key,
                         outputs=output_summary(produced[node_id], self._registry),
+                        unmadeOutputs=[
+                            out.id for out in schema.outputs if out.id not in produced[node_id]
+                        ],
                     ),
                 )
             )
@@ -2658,6 +2672,7 @@ class Engine:
                     export_snapshot,
                     prefix,
                     _ProducedReferences(deps, initial_targets, produced),
+                    initial_targets,
                     cache_enabled,
                     cache_scope,
                     run_cache_enabled,
@@ -3026,6 +3041,7 @@ class Engine:
         export_snapshot: ExportSnapshot | None,
         prefix: str,
         references: _ProducedReferences,
+        targets: Sequence[str],
         cache_enabled: bool,
         cache_scope: str | None,
         run_cache_enabled: bool,
@@ -3034,6 +3050,18 @@ class Engine:
         round_numbers: tuple[int, ...],
     ) -> None:
         """Original ready-set scheduler for graphs without deferred edges."""
+        demands: dict[str, set[str]] = {
+            node_id: {out.id for out in effective[node_id].outputs if out.preview}
+            for node_id in order
+            if node_id in effective
+        }
+        for node_id in order:
+            for value in graph.nodes[node_id].inputs.values():
+                if isinstance(value, Link) and value.node_id in demands:
+                    demands[value.node_id].add(value.output_id)
+        for node_id in targets:
+            if node_id in demands:
+                demands[node_id].update(out.id for out in effective[node_id].outputs)
         dependents: dict[str, list[str]] = {node_id: [] for node_id in deps}
         for node_id, node_deps in deps.items():
             for dependency in node_deps:
@@ -3076,6 +3104,7 @@ class Engine:
                     output_declarations=output_declarations,
                     region_ports=region_ports,
                     round_numbers=round_numbers,
+                    needed_outputs=tuple(sorted(demands[node_id])),
                 )
             references.finished(node_id)
             for dependent in dependents[node_id]:
