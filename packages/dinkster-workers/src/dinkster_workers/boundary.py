@@ -918,6 +918,8 @@ def encode_invocation(
         header["assetFolders"] = invocation.asset_folders.to_wire()
     if invocation.connected_undemanded_inputs:
         header["connectedUndemandedInputs"] = list(invocation.connected_undemanded_inputs)
+    if invocation.needed_outputs is not None:
+        header["neededOutputs"] = list(invocation.needed_outputs)
     if invocation.export_snapshot is not None:
         snapshot_wire: dict[str, object] = {}
         if invocation.export_snapshot.prompt is not None:
@@ -1110,6 +1112,12 @@ def decode_invocation(
     except ValueError as exc:
         raise BoundaryError(f"malformed invocation preview animation: {exc}") from exc
     undemanded_raw = cast("object", header.get("connectedUndemandedInputs", ()))
+    needed_raw = cast("object", header.get("neededOutputs"))
+    if needed_raw is not None and (
+        not isinstance(needed_raw, list)
+        or not all(isinstance(item, str) for item in cast("list[object]", needed_raw))
+    ):
+        raise BoundaryError("invocation neededOutputs must be a list of output ids")
     saved_file_previews_enabled = header.get("savedFilePreviewsEnabled", False)
     if type(saved_file_previews_enabled) is not bool:
         raise BoundaryError("savedFilePreviewsEnabled must be boolean")
@@ -1170,6 +1178,7 @@ def decode_invocation(
             attempt_id=attempt_id_raw,
             output_members=output_members,
             connected_undemanded_inputs=tuple(cast("Sequence[str]", undemanded_raw)),
+            needed_outputs=None if needed_raw is None else tuple(cast("list[str]", needed_raw)),
             arm=arm_raw,
             expected_execution_identity=identity_raw,
             extension_snapshot_digest=extension_digest_raw,

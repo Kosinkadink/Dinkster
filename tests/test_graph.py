@@ -38,6 +38,7 @@ from dinkster_schema import (
     ReplacementNode,
     ReplacementPredicate,
     ReplacementRule,
+    SelectorSpec,
     TypeExpr,
     build_schemas,
     schema_from_wire,
@@ -204,8 +205,9 @@ def test_replacement_guards_and_values_read_stored_slot_choices_alongside_connec
 
 
 @pytest.mark.parametrize(("stored", "pick"), [(True, "b2"), (False, "b1")])
+@pytest.mark.parametrize("selected_by_link_growth", [False, True])
 def test_a_rule_naming_a_foreign_nodes_inputs_renames_them_and_moves_its_stored_value(
-    stored: bool, pick: str
+    stored: bool, pick: str, selected_by_link_growth: bool
 ) -> None:
     from dinkster_schema import ReplacementMigration
     from dinkster_schema.replace import rule_from_wire, rule_to_wire
@@ -236,20 +238,37 @@ def test_a_rule_naming_a_foreign_nodes_inputs_renames_them_and_moves_its_stored_
         migration=ReplacementMigration(("switch", "on_false", "on_true")),
     )
     assert rule_from_wire(json.loads(json.dumps(rule_to_wire(rule)))) == rule
+    pick_types = (
+        ("INT", "BOOLEAN", "STRING", "COMBO") if selected_by_link_growth else ("BOOLEAN", "STRING")
+    )
+    names = (
+        (
+            Input(
+                "names", TypeExpr.list_of(TypeExpr.concrete("STRING")), required=False, hidden=True
+            ),
+        )
+        if selected_by_link_growth
+        else ()
+    )
     schemas = {
         "test.switch": NodeSchema(
             "test.switch",
             body=(
-                Input("pick", TypeExpr.union("BOOLEAN", "STRING"), required=False),
+                Input("pick", TypeExpr.union(*pick_types), required=False),
+                *names,
                 Group(
                     "branch",
-                    value=Input("value", integer, required=False),
+                    value=Input("value", integer, required=False, lazy=selected_by_link_growth),
                     keys=Named(("b1", "b2")),
-                    grows="button",
+                    grows="link" if selected_by_link_growth else "button",
+                    min_members=1 if selected_by_link_growth else 0,
                 ),
                 Output("result", integer),
             ),
             replacements=(rule,),
+            selector=SelectorSpec("pick", "branch", names="names")
+            if selected_by_link_growth
+            else None,
         ),
         "source": NodeSchema("source", body=(Output("value", integer),)),
         "sink": NodeSchema("sink", body=(Input("value", integer),)),
@@ -260,7 +279,11 @@ def test_a_rule_naming_a_foreign_nodes_inputs_renames_them_and_moves_its_stored_
             "b": GraphNode("source"),
             "old": GraphNode(
                 "ForeignSwitch",
-                {"switch": stored, "on_false": Link("a", "value"), "on_true": Link("b", "value")},
+                {
+                    "switch": stored,
+                    "on_false": Link("a", "value"),
+                    **({} if selected_by_link_growth else {"on_true": Link("b", "value")}),
+                },
             ),
             "use": GraphNode("sink", {"value": Link("old", "output")}),
         }
@@ -268,11 +291,13 @@ def test_a_rule_naming_a_foreign_nodes_inputs_renames_them_and_moves_its_stored_
     migrated = migrate_node_replacements(graph, schemas)
     node = migrated.nodes["old"]
     assert isinstance(node, GraphNode) and node.node_type == "test.switch"
-    # A plain pick on a union input carries its type; a button group keeps its members.
+    # A plain pick on a union input carries its type. A button group keeps its
+    # members, and so does a selector's group grown by links, unwired ones too:
+    # the pick names them by key and position.
     assert node.inputs == {
         "pick": TypedLiteral("STRING", pick),
         "branch.b1": Link("a", "value"),
-        "branch.b2": Link("b", "value"),
+        **({} if selected_by_link_growth else {"branch.b2": Link("b", "value")}),
     }
     assert node.output_members == {"branch": ("b1", "b2")}
     assert migrated.nodes["use"].inputs["value"] == Link("old", "result")

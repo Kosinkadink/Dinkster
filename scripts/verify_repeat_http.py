@@ -116,7 +116,7 @@ def make_engine(on_event):
 
 def expression(text, value):
     return GraphNode(
-        "dinkster.utilities.comfy_math_expression",
+        "dinkster.utilities.math_expression",
         {
             "expression": text,
             "values.a": TypedLiteral(CORE_INT, value) if isinstance(value, int) else value,

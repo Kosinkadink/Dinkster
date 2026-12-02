@@ -32,7 +32,8 @@ Surface (present only when create_app got a ServerLibrary):
                                          304, forever cache lifetime (the
                                          icon/blueprint contract)
 - GET    /api/assets/{digest}/preview    shared media thumbnail image, edge 512
-- GET    /api/assets/{digest}/thumbnail  WebP image/video with Duration for video,
+- GET    /api/assets/{digest}/thumbnail  WebP image/video with Duration for video
+                                         and X-Dinkster-Source-Size (WxH) for both,
                                          JSON peaks/duration for audio;
                                          fixed size 128/256/512, default 256
 - GET    /api/assets/{digest}/metadata   digest-keyed probe facts (probe.py:
@@ -1794,6 +1795,8 @@ async def handle_asset_thumbnail(request: web.Request) -> web.Response:
     }
     if result.duration is not None:
         headers["Duration"] = str(result.duration)
+    if result.source_size is not None:
+        headers["X-Dinkster-Source-Size"] = "{}x{}".format(*result.source_size)
     if any(tag.value in (etag.strip('"'), "*") for tag in (request.if_none_match or ())):
         return web.Response(status=304, headers=headers)
     return web.Response(

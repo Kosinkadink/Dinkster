@@ -274,6 +274,34 @@ def test_asset_widget_scalar_unstamped_literal_fails_structurally(tmp_path: Path
             await make_engine(resolver).run(graph, ["u"])
         assert [d.code for d in err.value.diagnostics] == ["unstamped-asset-widget-literal"]
 
+        class Place(Node):
+            @classmethod
+            def define_schema(cls) -> NodeSchema:
+                return NodeSchema(
+                    "ta.place",
+                    body=(
+                        Input("text", STRING, widget=AssetWidget(place=True)),
+                        Output("text", STRING),
+                    ),
+                )
+
+            @classmethod
+            def execute(cls, *, text: str) -> Mapping[str, object]:
+                return cls.outputs(text=text)
+
+        registry = TypeRegistry()
+        register_core_types(registry)
+        engine = Engine(
+            schemas=build_schemas([Place]),
+            worker=InProcessWorker(build_node_types([Place]), registry),
+            registry=registry,
+            cache=MemoryLRUCache(),
+        )
+        result = await engine.run(
+            Graph(nodes={"p": GraphNode("ta.place", {"text": "mounts/output/portraits"})}), ["p"]
+        )
+        assert result.outputs["p"]["text"].resolve() == "mounts/output/portraits"
+
     run_scenario(scenario())
 
 

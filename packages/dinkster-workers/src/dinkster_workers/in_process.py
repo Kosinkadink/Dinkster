@@ -84,6 +84,7 @@ from dinkster_schema import (
     use_reporter,
 )
 from dinkster_schema.body import all_rows
+from dinkster_schema.execution import use_needed_outputs
 from dinkster_schema.flatten import described_ids, flatten_body
 from dinkster_schema.media import media_diagnostics
 from dinkster_schema.model import SECRET_NAME_PATTERN, Input, Output, TypeExpr
@@ -856,6 +857,7 @@ class InProcessWorker:
                 )
             with (
                 use_execution_context(execution),
+                use_needed_outputs(invocation.needed_outputs),
                 reporter,
                 capture,
                 capture_value_diagnostics() as pack_diagnostics,
@@ -1302,8 +1304,9 @@ class InProcessWorker:
 
         declared = {out.id for out in schema.outputs}
         returned = set(raw.keys())
-        if declared != returned:
-            missing = declared - returned
+        needed = declared if invocation.needed_outputs is None else set(invocation.needed_outputs)
+        if not needed <= returned or not returned <= declared:
+            missing = needed - returned
             extra = returned - declared
             problems: list[str] = []
             if missing:
@@ -1315,6 +1318,8 @@ class InProcessWorker:
         outputs: dict[str, Value] = {}
         bindings: Mapping[str, TypeExpr] | None = None
         for out in schema.outputs:
+            if out.id not in raw:
+                continue
             expected = out.type.runtime_type_id()
             if expected is None:
                 # Generic interface (DESIGN 3.13): solve template variables

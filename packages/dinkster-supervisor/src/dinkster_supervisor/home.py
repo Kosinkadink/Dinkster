@@ -1053,6 +1053,8 @@ async def _served_bytes(
             media_type = PREVIEW_MEDIA_TYPE if preview else result.media_type
             if result.duration is not None:
                 headers["Duration"] = str(result.duration)
+            if result.source_size is not None:
+                headers["X-Dinkster-Source-Size"] = "{}x{}".format(*result.source_size)
     except ThumbnailUnavailable as error:
         raise LibraryError("missing", str(error)) from None
     except OSError:

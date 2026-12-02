@@ -32,7 +32,10 @@ def _input_family(schema: NodeSchema, family_id: str) -> InputGroupView | None:
 
 def _stores_members(schema: NodeSchema, family_id: str) -> bool:
     """Whether a node stores this group's members: a group grown by a button
-    has no wires or count to derive them from."""
+    has no wires or count to derive them from, and a selector's pick names its
+    group's members by key and position, so an unwired one must stay."""
+    if schema.selector is not None and schema.selector.group == family_id:
+        return True
     return any(
         isinstance(row, Group) and row.id == family_id and row.grows == "button"
         for row in scope_rows(schema.body)

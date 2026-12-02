@@ -568,6 +568,7 @@ class AssetWidget:
     kind: str = ""
     allow_upload: bool = False
     selection: bool = False
+    place: bool = False
 
     def __post_init__(self) -> None:
         if any(not media_type for media_type in self.accept):
@@ -581,6 +582,8 @@ class AssetWidget:
             raise ValueError("asset widget allow_upload must be a bool")
         if type(self.selection) is not bool:
             raise ValueError("asset widget selection must be a bool")
+        if type(self.place) is not bool or self.place and (self.selection or self.allow_upload):
+            raise ValueError("asset place selection forbids file selection and upload")
         if self.selection and (
             self.kind
             not in {"model/vae", "model/diffusers", "directory/input", "directory/dataset"}
@@ -749,6 +752,8 @@ class ComboWidget:
     input that the editor fills with the authored options, in order, on every
     submission, so the node can read them. Empty means the options stay in the
     editor."""
+    fit_options: bool = False
+    """Reserve the longest static option label in the node's automatic width."""
 
     @property
     def static_options(self) -> tuple[str | bool | int | float | ComboOption, ...]:
@@ -758,6 +763,8 @@ class ComboWidget:
     def __post_init__(self) -> None:
         from .body import Formula, Lookup
 
+        if type(self.fit_options) is not bool:
+            raise ValueError("combo widget fit_options must be a bool")
         if isinstance(self.options, (Formula, Lookup)):
             remote_policy = (
                 self.control_after_refresh,

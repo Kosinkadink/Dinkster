@@ -70,7 +70,7 @@ from .elaborate import (
     elaborate,
     failed_rules,
 )
-from .execution import RunExecutionContext
+from .execution import RunExecutionContext, needed_outputs
 from .expansion import Expansion, ExpansionBuilder, ExpansionNode, ExpansionOutput
 from .flatten import member_id
 from .log import (
@@ -356,6 +356,7 @@ __all__ = [
     "elaborate",
     "failed_rules",
     "install_stream_capture",
+    "needed_outputs",
     "output_descriptor_entries",
     "pack_logger",
     "plan_asset_coercion",

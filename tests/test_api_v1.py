@@ -243,6 +243,7 @@ GOLDEN_V1_SURFACE = (
     "LOG_EVENT",
     "PREVIEW_EVENT",
     "PROGRESS_EVENT",
+    "needed_outputs",
     "pack_logger",
     "attach_saved_artifact",
     "publish_image_document",
