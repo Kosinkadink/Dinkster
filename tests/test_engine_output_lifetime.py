@@ -211,6 +211,69 @@ def test_lazy_possible_consumers_keep_shared_ancestor_until_decision(demand, cac
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize("demand", [False, True])
+def test_partial_producer_keeps_inputs_only_until_consumers_finish(demand) -> None:
+    async def scenario() -> None:
+        async def inspect(invocation) -> None:
+            if invocation.node_id == "tail":
+                assert worker.refs["source"]() is None
+                assert worker.refs["partial"]() is None
+
+        class PartialWorker(LifetimeWorker):
+            async def invoke(self, invocation, on_event=None) -> InvocationResult:
+                if invocation.node_id != "partial":
+                    return await super().invoke(invocation, on_event)
+                self.calls.append(invocation.node_id)
+                assert invocation.inputs["a"] is self.refs["source"]()
+                value = cast(int, invocation.inputs["a"].resolve())
+                outputs = {
+                    name: self.registry.wrap("INT", value + offset)
+                    for name, offset in (("out", 1), ("extra", 20))
+                    if invocation.needed_outputs is None or name in invocation.needed_outputs
+                }
+                self.refs["partial"] = weakref.ref(outputs["out"])
+                return InvocationResult(outputs=outputs)
+
+        registry = TypeRegistry()
+        register_core_types(registry)
+        worker = PartialWorker(registry, inspect)
+        engine = Engine(
+            schemas={
+                **SCHEMAS,
+                "partial": NodeSchema(
+                    node_type="partial",
+                    body=(Input("a", INT), Output("out", INT), Output("extra", INT)),
+                ),
+            },
+            registry=registry,
+            worker=worker,
+            cache=NoCache(),
+        )
+        result = await engine.run(
+            Graph(
+                nodes={
+                    "source": GraphNode("step", {"a": 10}),
+                    "partial": GraphNode("partial", {"a": Link("source", "out")}),
+                    "choose": GraphNode(
+                        "lazy",
+                        {
+                            "a": Link("partial", "out"),
+                            "b": Link("partial", "extra"),
+                            "demand": demand,
+                        },
+                    ),
+                    "tail": GraphNode("step", {"a": Link("choose", "out")}),
+                }
+            ),
+            ["tail"],
+        )
+        assert result.outputs["tail"]["out"].resolve() == (45 if demand else 14)
+        assert worker.calls.count("source") == 1
+        assert worker.calls.count("partial") == (2 if demand else 1)
+
+    run_scenario(scenario())
+
+
 @pytest.mark.parametrize("kind", ["map", "fold"])
 def test_regions_release_intermediates_but_keep_exports_and_state(kind) -> None:
     async def scenario() -> None:

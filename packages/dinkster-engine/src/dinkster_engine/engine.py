@@ -55,7 +55,7 @@ from dinkster_graph import (
     validate,
     validate_loops,
 )
-from dinkster_graph.plan import output_node_targets
+from dinkster_graph.plan import dependency_map, output_node_targets
 from dinkster_graph.residency import ResidentTopology
 from dinkster_protocol import (
     GRAPH_COMPILE_ERROR_GENERATION_MISMATCH,
@@ -473,7 +473,9 @@ class _ProducedReferences:
             for dependency in dependencies:
                 self._uses[dependency] += 1
 
-    def finished(self, node_id: str) -> None:
+    def finished(self, node_id: str, *, retain_inputs: bool = False) -> None:
+        if retain_inputs and self._uses[node_id] > 0:
+            return
         retired = [node_id]
         while retired:
             current = retired.pop()
@@ -2714,6 +2716,13 @@ class Engine:
         tasks: dict[str, asyncio.Task[None]] = {}
         demands: dict[str, set[str]] = {}
         active: set[str] = set()
+        references = (
+            None
+            if has_expansion
+            else _ProducedReferences(
+                dependency_map(graph, initial_targets), initial_targets, produced
+            )
+        )
         expansion_calls: dict[str, int] = {}
         expansion_scopes: dict[str, str] = {}
         rerun_nodes: set[str] = set()
@@ -3066,6 +3075,18 @@ class Engine:
                     ),
                 )
 
+            if references is not None:
+                declared = (
+                    region_interface(node, self._schemas_for(run_id))
+                    if isinstance(node, RegionNode)
+                    else {output.id for output in effective[node_id].outputs}
+                )
+                # Partial producers may run again while a lazy consumer is
+                # deciding. Retire their inputs when no consumer can ask more.
+                references.finished(
+                    node_id, retain_inputs=any(key not in produced[node_id] for key in declared)
+                )
+
         def activate(node_id: str, outputs: Sequence[str] = ()) -> None:
             demands.setdefault(node_id, set()).update(outputs)
             if node_id in active:
@@ -3087,8 +3108,8 @@ class Engine:
                 if demands[node_id] <= produced[node_id].keys():
                     return
                 # Another lazy round or fragment can grow demand while the
-                # first invocation is in flight. Its inputs stay live until
-                # the run ends so an idempotent producer can make the union.
+                # first invocation is in flight. Retained inputs let an
+                # idempotent producer make the union.
                 if tasks.get(node_id) is task:
                     del tasks[node_id]
 
