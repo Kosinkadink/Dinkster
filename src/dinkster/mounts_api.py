@@ -80,6 +80,7 @@ from dinkster_assets import (
 )
 from dinkster_assets.identity import require_digest
 from dinkster_assets.integrity import verified_local_path
+from dinkster_assets.kind import canonical_asset_kind, file_asset_kind
 from dinkster_assets.model import AssetRef, model_ref_is_hidden
 from dinkster_assets.resolution import MountMaterialization, ResolutionStore
 from dinkster_library import LibraryClient, LibraryError
@@ -994,8 +995,9 @@ async def handle_mount_folder(request: web.Request) -> web.Response:
     except (AssetError, MountsError) as exc:
         return _json_error(400, str(exc))
     with use_asset_folders(context):
+        kinds = service.table.entry_kinds(context.mounts)
         entries = [
-            _entry_wire(entry, service.table.kind(mount_id))
+            _entry_wire(entry, kinds.get(entry.virtual_path, ""))
             for entry in listing.entries
             if not model_ref_is_hidden(replace(entry.ref(), resolver=service.table))
         ]
@@ -1010,13 +1012,6 @@ def mount_asset_kinds(mount_kind: str) -> tuple[str, ...]:
     return (mount_kind,) if mount_kind else MEDIA_KINDS
 
 
-def _entry_kind(entry: AssetEntry, mount_kind: str) -> str:
-    if mount_kind:
-        return mount_kind
-    major = entry.media_type.partition("/")[0]
-    return f"media/{major}" if major in {"audio", "image", "video"} else ""
-
-
 def _entry_wire(entry: AssetEntry, mount_kind: str = "") -> dict[str, object]:
     """The browse row a client turns into an AssetRef literal: the same
     fields the upload path returns, plus the virtual path for display."""
@@ -1028,7 +1023,7 @@ def _entry_wire(entry: AssetEntry, mount_kind: str = "") -> dict[str, object]:
         "mediaType": entry.media_type,
         "modifiedAt": entry.modified_at,
     }
-    kind = _entry_kind(entry, mount_kind)
+    kind = file_asset_kind(entry.name, entry.media_type, mount_kind)
     if kind:
         wire["kind"] = kind
     return wire
@@ -1069,7 +1064,7 @@ async def handle_mount_entries(request: web.Request) -> web.Response:
                 return _json_error(403, "folder-not-enabled")
         mount_ids = tuple(item for item in context.mounts if item in requested_mounts)
     query = request.query.get("q", "").strip()
-    kind = request.query.get("kind", "").strip()
+    kind = canonical_asset_kind(request.query.get("kind", "").strip())
     if kind and not is_asset_kind(kind):
         return _json_error(400, "kind must be a namespaced asset kind")
     sort = request.query.get("sort", "path")
@@ -1126,8 +1121,8 @@ async def handle_mount_entries(request: web.Request) -> web.Response:
         else {}
     )
     with use_asset_folders(context):
+        kinds = service.table.entry_kinds(context.mounts)
         for item in mount_ids:
-            mount_kind = service.table.kind(item)
             scope = f"mounts/{item}/" + (f"{path}/" if path else "")
             entries = (
                 service.table.entries(item)
@@ -1135,10 +1130,11 @@ async def handle_mount_entries(request: web.Request) -> web.Response:
                 else listings[item].entries
             )
             for entry in entries:
+                entry_kind = kinds.get(entry.virtual_path, "")
                 if (
                     not entry.virtual_path.startswith(scope)
                     or (needle and needle not in entry.virtual_path.lower())
-                    or (kind and _entry_kind(entry, mount_kind) != kind)
+                    or (kind and entry_kind != kind)
                     or model_ref_is_hidden(replace(entry.ref(), resolver=service.table))
                 ):
                     continue
@@ -1147,7 +1143,7 @@ async def handle_mount_entries(request: web.Request) -> web.Response:
                     if include_folders:
                         folder_counts[folder] = folder_counts.get(folder, 0) + 1
                     continue
-                rows.append((entry, mount_kind))
+                rows.append((entry, entry_kind))
     total = len(rows)
     rows.sort(key=lambda row: order_key(row[0]))
     if after is not None:
