@@ -6,6 +6,7 @@ module is the seam.
 
 - GET    /api/mounts                     every mount: id, mode, source,
                                          state, entryCount, folderSize, scanProgress,
+                                         kinds (the entry kinds a ready mount holds),
                                          error/saveError; operator mounts include real path,
                                          semantic model mounts include kind instead
 - GET    /api/mounts/{id}/list?path=     one level of a mount's virtual
@@ -92,7 +93,12 @@ from dinkster_server.lookups import announce_asset_kinds
 from dinkster_server.projects import PROJECTS_KEY, validate_project
 from dinkster_values.asset_folders import use_asset_folders
 
-from .model_settings import ModelSettings, ModelSettingsConflict
+from .model_settings import (
+    MODEL_FOLDER_ALIASES,
+    MODEL_FOLDERS,
+    ModelSettings,
+    ModelSettingsConflict,
+)
 from .model_settings_api import add_model_settings_routes
 from .project_folders import ProjectFolders
 from .storelock import StoreLockTimeout, hold_lock
@@ -740,6 +746,15 @@ async def handle_mounts_list(request: web.Request) -> web.Response:
                 if row["state"] == "ready" and service.table.get(mount_id) == grants.get(mount_id)
                 else {"status": "unavailable"}
             )
+            if row["state"] == "ready":
+                mount_kind = service.table.kind(mount_id)
+                row["kinds"] = sorted(
+                    {
+                        kind
+                        for entry in service.table.entries(mount_id)
+                        if (kind := _entry_kind(entry, mount_kind))
+                    }
+                )
         for mount_id in service.table.pending():
             source = service.table.source(mount_id)
             if source == "shared-models" or (service.library is not None and source == "config"):
@@ -1003,18 +1018,71 @@ async def handle_mount_folder(request: web.Request) -> web.Response:
 
 
 MEDIA_KINDS = ("media/audio", "media/image", "media/video")
+TEXT_KIND = "document/text"
+LATENT_KIND = "data/latent"
+MODEL3D_KIND = "media/model3d"
+OTHER_MODEL_KIND = "model/other"
+# The 3D formats ComfyUI's Load3D reads, whose media type is often unknown.
+_MODEL3D_SUFFIXES = frozenset({".glb", ".gltf", ".obj", ".fbx", ".stl", ".ply", ".spz", ".splat"})
+# ComfyUI's model file suffixes, plus GGUF and ONNX weights.
+_MODEL_SUFFIXES = frozenset(
+    {".ckpt", ".pt", ".pt2", ".bin", ".pth", ".safetensors", ".pkl", ".sft", ".gguf", ".onnx"}
+)
+_MODEL_FOLDER_KINDS: dict[str, str] = {}
+for _kind, _folder in MODEL_FOLDERS.items():
+    _MODEL_FOLDER_KINDS.setdefault(_folder, _kind)
+_MODEL_FOLDER_KINDS.update(MODEL_FOLDER_ALIASES)
+# Every kind an entry of a mount without its own kind can have.
+GENERIC_MOUNT_KINDS = tuple(
+    sorted(
+        {
+            *MEDIA_KINDS,
+            TEXT_KIND,
+            LATENT_KIND,
+            MODEL3D_KIND,
+            OTHER_MODEL_KIND,
+            *_MODEL_FOLDER_KINDS.values(),
+        }
+    )
+)
 
 
 def mount_asset_kinds(mount_kind: str) -> tuple[str, ...]:
-    """The kinds a mount's entries can have: its own, or the media kinds when it has none."""
-    return (mount_kind,) if mount_kind else MEDIA_KINDS
+    """The kinds a mount's entries can have: its own, or every generic kind when it has none."""
+    return (mount_kind,) if mount_kind else GENERIC_MOUNT_KINDS
 
 
 def _entry_kind(entry: AssetEntry, mount_kind: str) -> str:
+    """A mount's own kind, or one read from the file's media type, suffix and folders.
+
+    A model file on a mount without a kind takes its type from the first
+    ComfyUI model folder name on its path, such as ``checkpoints``."""
     if mount_kind:
         return mount_kind
-    major = entry.media_type.partition("/")[0]
-    return f"media/{major}" if major in {"audio", "image", "video"} else ""
+    major, _, minor = entry.media_type.partition("/")
+    if major in {"audio", "image", "video"}:
+        return f"media/{major}"
+    suffix = PurePosixPath(entry.name).suffix.lower()
+    if major == "model" or suffix in _MODEL3D_SUFFIXES:
+        return MODEL3D_KIND
+    if minor == "x-comfy-latent" or suffix == ".latent":
+        return LATENT_KIND
+    if major == "text" or entry.media_type == "application/json":
+        return TEXT_KIND
+    if suffix in _MODEL_SUFFIXES:
+        folders = entry.virtual_path.split("/")[2:-1]
+        return next(
+            (_MODEL_FOLDER_KINDS[name] for name in folders if name in _MODEL_FOLDER_KINDS),
+            OTHER_MODEL_KIND,
+        )
+    return ""
+
+
+def _kind_matches(actual: str, requested: str) -> bool:
+    """An exact kind, or every kind under a namespace with ``namespace/*``."""
+    if requested.endswith("/*"):
+        return actual.startswith(requested[:-1])
+    return actual == requested
 
 
 def _entry_wire(entry: AssetEntry, mount_kind: str = "") -> dict[str, object]:
@@ -1040,8 +1108,13 @@ async def handle_mount_entries(request: web.Request) -> web.Response:
     Cursors bind scope and ordering, with the virtual path breaking ties.
     ``path`` and ``recursive`` optionally scope a single mount's traversal.
     Repeated ``mount`` values restrict the all-mount route to enabled mounts.
-    A shallow first page includes descendant file counts for each immediate
-    folder, using the same query, kind and project visibility as the entries.
+    ``kind`` is exact, or ``namespace/*`` for every kind under a namespace.
+    A single mount's first page names each immediate folder with its
+    descendant file count, using the same kind and project visibility as the
+    entries. Without ``folders=true`` only a shallow page does. With it and
+    ``q``, a first page instead names the folders whose own name matches,
+    relative to ``path`` (prefixed by the mount id on the all-mount route),
+    at any depth when recursive.
     """
     service = request.app[MOUNTS_KEY]
     mount_id = request.match_info.get("mountId")
@@ -1070,7 +1143,7 @@ async def handle_mount_entries(request: web.Request) -> web.Response:
         mount_ids = tuple(item for item in context.mounts if item in requested_mounts)
     query = request.query.get("q", "").strip()
     kind = request.query.get("kind", "").strip()
-    if kind and not is_asset_kind(kind):
+    if kind and not is_asset_kind(kind[:-1] + "any" if kind.endswith("/*") else kind):
         return _json_error(400, "kind must be a namespaced asset kind")
     sort = request.query.get("sort", "path")
     if sort not in ("path", "name", "newest"):
@@ -1119,10 +1192,20 @@ async def handle_mount_entries(request: web.Request) -> web.Response:
 
     needle = query.lower()
     rows: list[tuple[AssetEntry, str]] = []
-    include_folders = mount_id is not None and not recursive and "cursor" not in request.query
-    folder_counts = (
+    # A shallow first page of one mount always names its immediate folders.
+    # With folders=true any first page does: without a search, a single
+    # mount's immediate folders; with one, the folders whose own name
+    # matches, at any depth the entries reach, across every listed mount.
+    first_page = "cursor" not in request.query
+    shallow = mount_id is not None and not recursive
+    matched_folders = request.query.get("folders") == "true" and bool(needle)
+    include_folders = first_page and (
+        shallow
+        or (request.query.get("folders") == "true" and (mount_id is not None or matched_folders))
+    )
+    folder_counts: dict[str, int] = (
         {name: 0 for name in listings[mount_id].folders}
-        if include_folders and mount_id is not None
+        if include_folders and mount_id is not None and not matched_folders
         else {}
     )
     with use_asset_folders(context):
@@ -1138,14 +1221,22 @@ async def handle_mount_entries(request: web.Request) -> web.Response:
                 if (
                     not entry.virtual_path.startswith(scope)
                     or (needle and needle not in entry.virtual_path.lower())
-                    or (kind and _entry_kind(entry, mount_kind) != kind)
+                    or (kind and not _kind_matches(_entry_kind(entry, mount_kind), kind))
                     or model_ref_is_hidden(replace(entry.ref(), resolver=service.table))
                 ):
                     continue
-                folder, separator, _ = entry.virtual_path[len(scope) :].partition("/")
-                if not recursive and separator:
-                    if include_folders:
-                        folder_counts[folder] = folder_counts.get(folder, 0) + 1
+                folders = entry.virtual_path[len(scope) :].split("/")[:-1]
+                if include_folders:
+                    if not matched_folders:
+                        if folders:
+                            folder_counts[folders[0]] = folder_counts.get(folders[0], 0) + 1
+                    else:
+                        prefix = "" if mount_id is not None else f"{item}/"
+                        for depth, name in enumerate(folders[: None if recursive else 1]):
+                            if needle in name.lower():
+                                matched = prefix + "/".join(folders[: depth + 1])
+                                folder_counts[matched] = folder_counts.get(matched, 0) + 1
+                if not recursive and folders:
                     continue
                 rows.append((entry, mount_kind))
     total = len(rows)
@@ -1157,8 +1248,10 @@ async def handle_mount_entries(request: web.Request) -> web.Response:
         "entries": [_entry_wire(entry, mount_kind) for entry, mount_kind in page],
         "total": total,
     }
-    if include_folders and mount_id is not None:
-        body["folders"] = list(listings[mount_id].folders)
+    if include_folders:
+        body["folders"] = (
+            sorted(folder_counts) if matched_folders else list(listings[mount_id or ""].folders)
+        )
         body["folderCounts"] = folder_counts
     if remainder:
         body["cursor"] = encode_cursor(bound, order_key(page[-1][0]))

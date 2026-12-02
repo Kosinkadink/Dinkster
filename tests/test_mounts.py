@@ -1478,6 +1478,114 @@ def test_mount_entries_immediate_children_include_first_page_folders(
         filtered = await resp.json()
         assert filtered["folderCounts"] == {"deep": 1, "other": 0}
         assert [row["name"] for row in filtered["entries"]] == ["a-cat.safetensors"]
+
+        resp = await client.get("/api/mounts/mixed/entries", params={"recursive": "true"})
+        assert "folders" not in await resp.json()
+        resp = await client.get(
+            "/api/mounts/mixed/entries",
+            params={"recursive": "true", "limit": "1", "folders": "true"},
+        )
+        recursive = await resp.json()
+        assert recursive["folders"] == ["models", "notes"]
+        assert recursive["folderCounts"] == {"models": 5, "notes": 1}
+        assert recursive["total"] == 8
+        await client.close()
+
+    run_scenario(scenario())
+
+
+def test_mount_entries_search_names_matching_folders_at_any_depth(tmp_path: Path) -> None:
+    table = _folder_paging_table(tmp_path)
+
+    async def scenario() -> None:
+        client = await make_client(MountService(table))
+        resp = await client.get("/api/mounts/mixed/entries", params={"q": "e", "folders": "true"})
+        body = await resp.json()
+        # "deep" and "other" match by their own names; "models" and "notes" too.
+        assert body["folders"] == ["models", "models/deep", "models/other", "notes"]
+        assert body["folderCounts"]["models/deep"] == 2
+        resp = await client.get(
+            "/api/mounts/mixed/entries",
+            params={"q": "deep", "recursive": "false", "folders": "true"},
+        )
+        assert (await resp.json())["folders"] == []
+        resp = await client.get("/api/mounts/entries", params={"q": "other", "folders": "true"})
+        across = await resp.json()
+        assert across["folders"] == ["mixed/models/other"]
+        assert across["folderCounts"] == {"mixed/models/other": 1}
+        resp = await client.get("/api/mounts/entries", params={"folders": "true"})
+        assert "folders" not in await resp.json()
+        await client.close()
+
+    run_scenario(scenario())
+
+
+def test_generic_mount_entries_read_kinds_from_files_and_folders(tmp_path: Path) -> None:
+    root = tmp_path / "library"
+    seed(
+        root,
+        {
+            "photo.png": b"png",
+            "voice.wav": b"wav",
+            "chair.glb": b"glb",
+            "points.ply": b"ply",
+            "notes.txt": b"one\ntwo\n",
+            "saved.latent": b"latent",
+            "checkpoints/sdxl/base.safetensors": b"checkpoint",
+            "loras/style.safetensors": b"lora",
+            "unet/flux.gguf": b"diffusion",
+            "loose.ckpt": b"unknown",
+            "archive.zip": b"zip",
+        },
+    )
+    table = MountTable(tmp_path / "snap.json")
+    table.add(MountDef(id="library", path=root))
+    table.scan("library")
+
+    async def scenario() -> None:
+        client = await make_client(MountService(table))
+        body = await (await client.get("/api/mounts/library/entries")).json()
+        kinds = {row["name"]: row.get("kind") for row in body["entries"]}
+        assert kinds == {
+            "photo.png": "media/image",
+            "voice.wav": "media/audio",
+            "chair.glb": "media/model3d",
+            "points.ply": "media/model3d",
+            "notes.txt": "document/text",
+            "saved.latent": "data/latent",
+            "base.safetensors": "model/checkpoint",
+            "style.safetensors": "model/lora",
+            "flux.gguf": "model/diffusion",
+            "loose.ckpt": "model/other",
+            "archive.zip": None,
+        }
+        models = await (
+            await client.get(
+                "/api/mounts/library/entries", params={"kind": "model/*", "folders": "true"}
+            )
+        ).json()
+        assert sorted(row["name"] for row in models["entries"]) == [
+            "base.safetensors",
+            "flux.gguf",
+            "loose.ckpt",
+            "style.safetensors",
+        ]
+        assert models["folderCounts"] == {"checkpoints": 1, "loras": 1, "unet": 1}
+        refused = await client.get("/api/mounts/library/entries", params={"kind": "*"})
+        assert refused.status == 400
+        listed = await (await client.get("/api/mounts")).json()
+        (row,) = listed["mounts"]
+        assert row["kinds"] == [
+            "data/latent",
+            "document/text",
+            "media/audio",
+            "media/image",
+            "media/model3d",
+            "model/checkpoint",
+            "model/diffusion",
+            "model/lora",
+            "model/other",
+        ]
         await client.close()
 
     run_scenario(scenario())
