@@ -2576,6 +2576,7 @@ class Engine:
         run_cache_enabled: bool | None = None,
         region_ports: Mapping[str, TypeExpr] | None = None,
         round_numbers: tuple[int, ...] = (),
+        requested_outputs: Mapping[str, Sequence[str]] | None = None,
     ) -> None:
         """Ready-set scheduler over one DAG level (hazard H12): dispatch
         every node whose dependencies are satisfied; completions release
@@ -2679,6 +2680,7 @@ class Engine:
                     output_declarations,
                     region_ports,
                     round_numbers,
+                    requested_outputs,
                 )
             except BaseException:
                 produced.clear()
@@ -3048,12 +3050,14 @@ class Engine:
         output_declarations: Mapping[str, Mapping[str, TypeExpr]],
         region_ports: Mapping[str, TypeExpr] | None,
         round_numbers: tuple[int, ...],
+        requested_outputs: Mapping[str, Sequence[str]] | None,
     ) -> None:
         """Original ready-set scheduler for graphs without deferred edges."""
         demands: dict[str, set[str]] = {
             node_id: {out.id for out in effective[node_id].outputs if out.preview}
-            for node_id in order
             if node_id in effective
+            else set()
+            for node_id in order
         }
         for node_id in order:
             for value in graph.nodes[node_id].inputs.values():
@@ -3061,7 +3065,17 @@ class Engine:
                     demands[value.node_id].add(value.output_id)
         for node_id in targets:
             if node_id in demands:
-                demands[node_id].update(out.id for out in effective[node_id].outputs)
+                selected = (requested_outputs or {}).get(node_id)
+                node = graph.nodes[node_id]
+                demands[node_id].update(
+                    (
+                        region_interface(node, self._schemas_for(run_id))
+                        if isinstance(node, RegionNode)
+                        else (out.id for out in effective[node_id].outputs)
+                    )
+                    if selected is None
+                    else selected
+                )
         dependents: dict[str, list[str]] = {node_id: [] for node_id in deps}
         for node_id, node_deps in deps.items():
             for dependency in node_deps:
@@ -3084,6 +3098,7 @@ class Engine:
                     prefix,
                     run_cache_enabled,
                     round_numbers,
+                    needed_outputs=tuple(sorted(demands[node_id])),
                 )
             else:
                 await self._run_node(
@@ -3134,6 +3149,7 @@ class Engine:
         prefix: str = "",
         cache_enabled: bool = True,
         round_numbers: tuple[int, ...] = (),
+        needed_outputs: tuple[str, ...] | None = None,
     ) -> None:
         """Expand one region (DESIGN 3.13): the single repetition primitive
         under the map/fold/while profiles.
@@ -3225,7 +3241,12 @@ class Engine:
         if has_errors(body_diags):  # pragma: no cover - validated before run
             raise region_error("region body failed elaboration")
         body_signatures = {nid: schema_signature(s) for nid, s in body_effective.items()}
-        sources = [out.source for out in region.outputs.values()]
+        selected_outputs = {
+            name: output
+            for name, output in region.outputs.items()
+            if needed_outputs is None or name in needed_outputs or output.mode == "state"
+        }
+        sources = [out.source for out in selected_outputs.values()]
         if region.continue_source is not None:
             sources.append(region.continue_source)
         if region.until_source is not None:
@@ -3234,6 +3255,10 @@ class Engine:
             {src.node_id for src in sources if src.node_id not in (PORTS_NODE_ID, SEEDS_NODE_ID)}
             | set(output_node_targets(region.body, self._schemas_for(run_id)))
         )
+        body_requested: dict[str, list[str]] = {node_id: [] for node_id in body_targets}
+        for source in sources:
+            if source.node_id in body_requested:
+                body_requested[source.node_id].append(source.output_id)
         body_order, body_deps = self._strong_plan(region.body, body_targets, body_effective)
 
         broadcast = {
@@ -3336,7 +3361,7 @@ class Engine:
 
         gathered: dict[str, list[Value]] = {
             out_id: []
-            for out_id, out in region.outputs.items()
+            for out_id, out in selected_outputs.items()
             if out.mode in ("gather", "compact", "flatten")
         }
         last_values: dict[str, Value] = {}
@@ -3374,6 +3399,7 @@ class Engine:
                     run_cache_enabled=cache_enabled,
                     region_ports=region.ports,
                     round_numbers=(*round_numbers, index),
+                    requested_outputs=body_requested,
                 )
             except BaseException as exc:
                 self._emit(
@@ -3406,7 +3432,7 @@ class Engine:
             return body_produced[source.node_id][source.output_id]
 
         def collect(body_produced: Mapping[str, Mapping[str, Value]]) -> None:
-            for out_id, out in region.outputs.items():
+            for out_id, out in selected_outputs.items():
                 if out.mode in ("gather", "compact", "flatten"):
                     gathered[out_id].append(source_value(body_produced, out.source))
                 elif out.mode == "last":
@@ -3519,7 +3545,7 @@ class Engine:
         # makes the WHOLE collection absent with the child's root provenance.
         # Compact is the explicit opt-in that omits typed-absent children.
         outputs: dict[str, Value] = {}
-        for out_id, out in region.outputs.items():
+        for out_id, out in selected_outputs.items():
             if out.mode == "state":
                 outputs[out_id] = state[out_id]
                 continue
@@ -3670,6 +3696,7 @@ class Engine:
         graph: Graph,
         targets: Sequence[str],
         *,
+        requested_outputs: Mapping[str, Sequence[str]] | None = None,
         run_id: str | None = None,
         attempt_id: int = 1,
         execution: ExecutionRuntime | None = None,
@@ -3703,6 +3730,7 @@ class Engine:
             return await self._run_graph(
                 graph,
                 targets,
+                requested_outputs=requested_outputs,
                 run_id=run_id,
                 attempt_id=attempt_id,
                 execution=runtime,
@@ -3720,6 +3748,7 @@ class Engine:
             self._compiling_run_ids.remove(run_id)
         return await self.run_compiled(
             compiled,
+            requested_outputs=requested_outputs,
             run_id=run_id,
             attempt_id=attempt_id,
             execution=runtime,
@@ -3735,6 +3764,7 @@ class Engine:
         self,
         compiled: CompiledGraph,
         *,
+        requested_outputs: Mapping[str, Sequence[str]] | None = None,
         run_id: str | None = None,
         attempt_id: int = 1,
         execution: ExecutionRuntime | None = None,
@@ -3761,6 +3791,7 @@ class Engine:
         return await self._run_graph(
             compiled.graph,
             compiled.targets,
+            requested_outputs=requested_outputs,
             run_id=run_id,
             attempt_id=attempt_id,
             execution=runtime,
@@ -3777,6 +3808,7 @@ class Engine:
         graph: Graph,
         targets: Sequence[str],
         *,
+        requested_outputs: Mapping[str, Sequence[str]] | None = None,
         run_id: str | None = None,
         attempt_id: int = 1,
         execution: ExecutionRuntime | None = None,
@@ -3811,6 +3843,11 @@ class Engine:
         # mid-run.
         graph = snapshot_graph(graph)
         targets = tuple(targets)
+        requested_outputs = (
+            None
+            if requested_outputs is None
+            else {node_id: tuple(ids) for node_id, ids in requested_outputs.items()}
+        )
         # Pin the schema mapping alongside the graph snapshot: every mid-run
         # lookup goes through _schemas_for(run_id), so a hot reload swapping
         # self._schemas mid-run changes nothing this run can see.
@@ -3865,6 +3902,17 @@ class Engine:
             )
             if has_errors(diagnostics):
                 raise GraphValidationError(diagnostics)
+            for node_id, output_ids in (requested_outputs or {}).items():
+                if node_id not in targets:
+                    raise ValueError("requested_outputs keys must be run targets")
+                node = graph.nodes[node_id]
+                declared = (
+                    set(region_interface(node, schemas))
+                    if isinstance(node, RegionNode)
+                    else {output.id for output in effective[node_id].outputs}
+                )
+                if len(set(output_ids)) != len(output_ids) or not set(output_ids) <= declared:
+                    raise ValueError(f"requested_outputs for {node_id!r} must be unique output ids")
             for diagnostic in diagnostics:
                 if diagnostic.code == "rule-failed":
                     self._emit(
@@ -3921,6 +3969,7 @@ class Engine:
                     targets=targets,
                     cache_enabled=cache_enabled,
                     run_cache_enabled=cache_enabled,
+                    requested_outputs=requested_outputs,
                 )
                 outputs = {t: produced[t] for t in targets}
             finally:

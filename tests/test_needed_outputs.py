@@ -7,9 +7,9 @@ import pytest
 from dinkster_api.v1 import CORE_INT, Input, Node, NodeSchema, Output, TypeExpr, needed_outputs
 from dinkster_caches import MemoryLRUCache
 from dinkster_engine import Engine, EngineEvent
-from dinkster_graph import Graph, GraphNode, Link
+from dinkster_graph import Graph, GraphNode, Link, RegionNode, RegionOutput
 from dinkster_schema import build_node_types, build_schemas
-from dinkster_values import TypeRegistry, register_core_types
+from dinkster_values import TypeRegistry, list_children, register_core_types
 from dinkster_workers import InProcessWorker, IsolatedWorker, RemoteWorker
 
 from tests.async_scenarios import run_scenario
@@ -122,5 +122,56 @@ def test_later_run_makes_previously_unneeded_output(tmp_path: Path, worker_kind:
             await worker.close()
             if service is not None:
                 await stop_service(service)
+
+    run_scenario(scenario())
+
+
+def test_caller_and_region_bindings_select_only_needed_outputs() -> None:
+    async def scenario() -> None:
+        registry = TypeRegistry()
+        register_core_types(registry)
+        worker = InProcessWorker(build_node_types(NODES), registry)
+        events: list[EngineEvent] = []
+        engine = Engine(
+            schemas=build_schemas(NODES),
+            worker=worker,
+            registry=registry,
+            cache=MemoryLRUCache(),
+            on_event=events.append,
+        )
+        direct = await engine.run(
+            Graph({"source": GraphNode("demand.components")}),
+            ["source"],
+            requested_outputs={"source": ["cheap"]},
+        )
+        assert {name: value.resolve() for name, value in direct.outputs["source"].items()} == {
+            "cheap": 17
+        }
+        region = RegionNode(
+            kind="map",
+            body=Graph({"source": GraphNode("demand.components")}),
+            ports={"item": TypeExpr.concrete(CORE_INT)},
+            inputs={"item": [3, 5]},
+            element_ports=("item",),
+            outputs={
+                "rates": RegionOutput(Link("source", "cheap")),
+                "frames": RegionOutput(Link("source", "expensive")),
+            },
+        )
+        result = await engine.run(
+            Graph({"region": region}), ["region"], requested_outputs={"region": ["rates"]}
+        )
+        assert set(result.outputs["region"]) == {"rates"}
+        children = list_children(result.outputs["region"]["rates"])
+        assert children is not None
+        assert [child.resolve() for child in children] == [17, 17]
+        observations = [
+            event.detail["unmadeOutputs"]
+            for event in events
+            if event.kind == "node_finished"
+            and event.node_id is not None
+            and event.node_id.startswith("region[")
+        ]
+        assert observations == [["expensive"], ["expensive"]]
 
     run_scenario(scenario())

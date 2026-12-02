@@ -42,7 +42,11 @@ normal nested mappings, with only unneeded leaves omitted.
 
 Demand is invocation-local and crosses isolated and remote worker boundaries.
 It includes participating consumers and preview-marked outputs; a direct node
-target requests all its outputs. A cached result is reusable only when it
+target requests all its outputs unless `Engine.run()` or `run_compiled()`
+receives `requested_outputs={"node_id": ["output_id"]}`. Selection keys must
+be target node ids; each selection contains unique declared output ids.
+Region output bindings request only their corresponding body outputs, with
+state and loop conditions retained for iteration. A cached result is reusable only when it
 contains every output the new invocation needs. Otherwise the node executes
 again. The value of an output that is made must not depend on which other
 outputs were requested, so complete cached results can serve smaller requests.
