@@ -439,10 +439,9 @@ def project_installation(project: str, known: frozenset[Path]) -> Path | None:
     """The installation whose environment the library names for ``project``."""
     from dinkster_library import LibraryClient, LibraryError
 
-    from .environment_state import EnvironmentError, library_root, read_environment_identity
+    from .environment_state import EnvironmentError, library_root
 
-    by_identity: dict[str, Path] = {}
-    libraries: set[str] = set()
+    libraries: dict[str, dict[str, Path]] = {}
     guest_roots = [root for root in known if installation_context(root) is not None]
     if guest_roots:
         context = installation_context(guest_roots[0])
@@ -459,9 +458,9 @@ def project_installation(project: str, known: frozenset[Path]) -> Path | None:
         if installation_context(root) is not None:
             continue
         with contextlib.suppress(OSError, EnvironmentError):
-            if (identity := read_environment_identity(root)) is not None:
-                by_identity[identity] = root
-            libraries.add(library_root(root))
+            library = library_root(root)
+            if library not in libraries:
+                libraries[library] = project_installation_roots(root, known, None)[0]
     for library in sorted(libraries):
         with contextlib.suppress(LibraryError, OSError, ValueError, KeyError, TypeError):
             with LibraryClient(Path(library)) as helper:
@@ -470,7 +469,9 @@ def project_installation(project: str, known: frozenset[Path]) -> Path | None:
                 )
             environment = selected.get("environment") if selected is not None else None
             if isinstance(environment, dict):
-                found = by_identity.get(str(cast("dict[str, object]", environment).get("id")))
+                found = libraries[library].get(
+                    str(cast("dict[str, object]", environment).get("id"))
+                )
                 if found is not None:
                     return found
     return None
@@ -745,7 +746,9 @@ class Home:
             "Open one with dinkster --root."
         )
 
-    async def provisional_nodes(self, project: str | None) -> dict[str, object] | None:
+    async def provisional_nodes(
+        self, project: str | None, library: Path | None = None
+    ) -> dict[str, object] | None:
         """The node table recorded by the engine an editor of ``project`` would reach.
 
         That is the open engine; with none open, the main engine of the
@@ -755,6 +758,15 @@ class Home:
         if target is None:
             try:
                 known = await asyncio.to_thread(self._installations)
+                if library is not None:
+                    known = frozenset(
+                        [
+                            root
+                            for root in known
+                            if await asyncio.to_thread(installation_library, root)
+                            == library.resolve()
+                        ]
+                    )
                 root = (
                     await asyncio.to_thread(project_installation, project, known)
                     if project is not None
@@ -1617,6 +1629,11 @@ def project_installation_roots(
 ) -> tuple[dict[str, Path], Path | None]:
     """Resolve saved identities and the unbound-project default in one library."""
     from .environment_state import library_root, read_environment_identity
+    from .environment_stores import (
+        installation_id,
+        store_environment_identities,
+        store_installations,
+    )
 
     library = Path(library_root(root)).resolve()
     identities: dict[str, Path] = {}
@@ -1627,6 +1644,20 @@ def project_installation_roots(
             identity = read_environment_identity(candidate)
             if identity is not None:
                 identities[identity] = candidate
+            store_path = candidate / "store"
+            if store_path.is_file():
+                store = Path(store_path.read_text(encoding="utf-8").strip())
+                retained = store_installations(store).get(installation_id(candidate), ())
+                recorded = store_environment_identities(store)
+                for member in retained:
+                    previous = Path(member)
+                    if previous.is_dir() and Path(library_root(previous)).resolve() == library:
+                        identity = read_environment_identity(previous)
+                        if identity is not None:
+                            identities[identity] = candidate
+                    elif not previous.exists() and (entry := recorded.get(member)) is not None:
+                        if Path(entry["library"]).resolve() == library:
+                            identities[entry["id"]] = candidate
     roots = list(identities.values())
     fallback = preferred if preferred in roots else next(iter(roots), None)
     return identities, fallback
@@ -2119,7 +2150,10 @@ async def _handle_shutdown(request: web.Request) -> web.Response:
 
 
 async def _handle_provisional_nodes(request: web.Request) -> web.Response:
-    table = await request.app[HOME_KEY].provisional_nodes(request.query.get("project"))
+    shared = request.app[LIBRARY_KEY]
+    table = await request.app[HOME_KEY].provisional_nodes(
+        request.query.get("project"), shared.root if shared is not None else None
+    )
     if table is None:
         return web.json_response({"error": "no-node-table"}, status=404)
     return web.json_response(table)
