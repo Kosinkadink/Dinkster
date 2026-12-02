@@ -138,6 +138,8 @@ def _widget_descriptor_to_wire(
         return asset_wire
     if isinstance(widget, ComboWidget):
         combo_wire: dict[str, object] = {"type": "COMBO"}
+        if widget.fit_options:
+            combo_wire["fitOptions"] = True
         if widget.editable_options:
             combo_wire["editableOptions"] = True
         if widget.options_input:
@@ -379,7 +381,7 @@ def _widget_descriptor_from_wire(
     if kind == "COMBO":
         if strict:
             allowed = {"type", "options", "remote"}
-            allowed.update({"editableOptions", "optionsInput"})
+            allowed.update({"editableOptions", "optionsInput", "fitOptions"})
             _reject_unknown_fields(widget_data, frozenset(allowed), "COMBO widget")
         options = widget_data.get("options", [])
         decoded_options: Any
@@ -445,6 +447,9 @@ def _widget_descriptor_from_wire(
             remote_refresh_ms = remote_data.get("refreshMs")
         return ComboWidget(
             options=decoded_options,
+            fit_options=_expect_bool(
+                widget_data.get("fitOptions", False), "COMBO widget fitOptions"
+            ),
             editable_options=_expect_bool(
                 widget_data.get("editableOptions", False), "COMBO widget editableOptions"
             ),
