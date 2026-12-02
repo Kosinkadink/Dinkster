@@ -186,7 +186,6 @@ def shared_model_folders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dic
         "shared-text-encoder": models / "text_encoders",
         "shared-diffusion": models / "diffusion_models",
         "shared-controlnet": models / "controlnet",
-        "shared-upscale": models / "upscale_models",
         "shared-upscaler": models / "upscale_models",
         "shared-embedding": models / "embeddings",
         "shared-clip-vision": models / "clip_vision",
