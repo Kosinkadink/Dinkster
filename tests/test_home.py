@@ -2538,12 +2538,16 @@ def test_digest_thumbnails_draw_media_without_an_engine(
             for digest, data in zip(digests, payloads, strict=True):
                 engine_library.store.grant_asset("local", digest, data)
             for client in (engine, process):
-                for digest, expected_size in ((digests[0], (256, 85)), (digests[1], (96, 48))):
+                for digest, expected_size, source_size in (
+                    (digests[0], (256, 85), "900x300"),
+                    (digests[1], (96, 48), "96x48"),
+                ):
                     response = await client.get(f"/api/assets/{digest}/thumbnail")
                     assert response.status == 200, (
                         await response.text() if response.status != 200 else ""
                     )
                     assert response.content_type == "image/webp"
+                    assert response.headers["X-Dinkster-Source-Size"] == source_size
                     with Image.open(io.BytesIO(await response.read())) as picture:
                         assert picture.size == expected_size
                         red, _, blue = cast(
