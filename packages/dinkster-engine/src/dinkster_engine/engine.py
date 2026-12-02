@@ -2955,6 +2955,17 @@ class Engine:
                 )
             }
 
+        def repeatable_region(region: RegionNode) -> bool:
+            schemas, _ = elaborate_graph(region.body, self._schemas_for(run_id))
+            return all(
+                repeatable_region(child)
+                if isinstance(child, RegionNode)
+                else schemas[child_id].idempotent
+                and not schemas[child_id].execution_context
+                and not schemas[child_id].may_expand_graph
+                for child_id, child in region.body.nodes.items()
+            )
+
         async def run_one(node_id: str) -> None:
             nonlocal declaration_graph, output_declarations
             node = graph.nodes[node_id]
@@ -3010,6 +3021,9 @@ class Engine:
                     prefix,
                     run_cache_enabled and node_id not in rerun_nodes,
                     round_numbers,
+                    needed_outputs=(
+                        tuple(sorted(demands[node_id])) if repeatable_region(node) else None
+                    ),
                 )
             else:
                 if declaration_graph is not graph:
@@ -3671,7 +3685,12 @@ class Engine:
                 "region_finished",
                 run_id,
                 label,
-                {"iterations": iterations_done, "stoppedAtLimit": stopped_at_limit},
+                {
+                    "iterations": iterations_done,
+                    "stoppedAtLimit": stopped_at_limit,
+                    "outputs": output_summary(outputs, self._registry),
+                    "unmadeOutputs": [name for name in region.outputs if name not in outputs],
+                },
             )
         )
 

@@ -312,7 +312,8 @@ def test_dynamic_demand_grows_without_repeating_side_effects(
     run_scenario(scenario())
 
 
-def test_caller_and_region_bindings_select_only_needed_outputs() -> None:
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_caller_and_region_bindings_select_only_needed_outputs(dynamic: bool) -> None:
     async def scenario() -> None:
         registry = TypeRegistry()
         register_core_types(registry)
@@ -344,9 +345,10 @@ def test_caller_and_region_bindings_select_only_needed_outputs() -> None:
                 "frames": RegionOutput(Link("source", "expensive")),
             },
         )
-        result = await engine.run(
-            Graph({"region": region}), ["region"], requested_outputs={"region": ["rates"]}
-        )
+        nodes: dict[str, GraphNode | RegionNode] = {"region": region}
+        if dynamic:
+            nodes["expansion"] = GraphNode("demand.expand", {"first": 1})
+        result = await engine.run(Graph(nodes), ["region"], requested_outputs={"region": ["rates"]})
         assert set(result.outputs["region"]) == {"rates"}
         children = list_children(result.outputs["region"]["rates"])
         assert children is not None
@@ -359,6 +361,45 @@ def test_caller_and_region_bindings_select_only_needed_outputs() -> None:
             and event.node_id.startswith("region[")
         ]
         assert observations == [["expensive"], ["expensive"]]
+        finished = next(event for event in events if event.kind == "region_finished")
+        assert finished.detail["unmadeOutputs"] == ["frames"]
+        if dynamic:
+            for idempotent in (True, False):
+                CountingComponents.calls = 0
+                repeated = replace(
+                    region,
+                    body=Graph(
+                        {
+                            "source": GraphNode(
+                                "demand.components" if idempotent else "demand.counting"
+                            )
+                        }
+                    ),
+                    outputs={
+                        "rates": RegionOutput(Link("source", "cheap"), "last"),
+                        "frames": RegionOutput(Link("source", "expensive"), "last"),
+                    },
+                )
+                grown = await engine.run(
+                    Graph(
+                        {
+                            "region": repeated,
+                            "lazy": GraphNode(
+                                "demand.lazy",
+                                {
+                                    "first": Link("region", "rates"),
+                                    "second": Link("region", "frames"),
+                                },
+                            ),
+                        }
+                    ),
+                    ["lazy"],
+                    cache_enabled=False,
+                )
+                assert grown.outputs["lazy"]["result"].resolve() == (100 if idempotent else 168)
+                assert grown.executed.count("region[0]/source") == (2 if idempotent else 1)
+                assert grown.executed.count("region[1]/source") == (2 if idempotent else 1)
+        await worker.close()
 
     run_scenario(scenario())
 

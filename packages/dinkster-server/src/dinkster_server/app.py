@@ -569,6 +569,7 @@ _NODE_STATE_FOR_KIND = {
     "node_started": "running",
     "node_cached": "cached",
     "node_finished": "completed",
+    "region_finished": "completed",
     "node_failed": "failed",
     "node_skipped": "skipped",
 }
@@ -2146,7 +2147,7 @@ class ServerState:
         if (
             job is not None
             and event.node_id is not None
-            and event.kind in ("node_finished", "node_cached")
+            and event.kind in ("node_finished", "node_cached", "region_finished")
         ):
             unmade = event.detail.get("unmadeOutputs")
             if isinstance(unmade, list) and all(

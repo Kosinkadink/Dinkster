@@ -2433,9 +2433,11 @@ def test_repeat_until_stops_after_each_item(
         )
         actual = [item + 1 for item in items] if skipped else expected
         assert result.outputs["r"]["results"].resolve() == actual
-        assert [e.detail for e in events if e.kind == "region_finished"] == [
-            {"iterations": len(actual), "stoppedAtLimit": False}
-        ]
+        assert [
+            {key: e.detail[key] for key in ("iterations", "stoppedAtLimit")}
+            for e in events
+            if e.kind == "region_finished"
+        ] == [{"iterations": len(actual), "stoppedAtLimit": False}]
 
     run_scenario(scenario())
 
@@ -2461,7 +2463,11 @@ def test_repeat_until_limit_returns_results_to_downstream() -> None:
         result = await make_engine(events).run(graph, ["after", "r"])
         assert result.outputs["r"]["rounds"].resolve() == [0, 1]
         assert result.outputs["after"]["out"].resolve() == 2
-        finished = [event.detail for event in events if event.kind == "region_finished"]
+        finished = [
+            {key: event.detail[key] for key in ("iterations", "stoppedAtLimit")}
+            for event in events
+            if event.kind == "region_finished"
+        ]
         assert finished == [{"iterations": 2, "stoppedAtLimit": True}]
 
     run_scenario(scenario())
