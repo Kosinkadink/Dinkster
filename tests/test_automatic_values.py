@@ -2137,12 +2137,17 @@ def test_a_formula_refused_while_working_out_gives_the_default_and_the_run_goes_
     run_scenario(scenario())
 
 
-def test_automatic_formulas_and_lookups_use_the_picked_files_facts() -> None:
+@pytest.mark.parametrize(
+    "source_type", [TypeExpr.concrete(ASSET_TYPE), TypeExpr.union(ASSET_TYPE, "VIDEO")]
+)
+def test_automatic_formulas_and_lookups_use_the_picked_files_facts(source_type: TypeExpr) -> None:
+    from dinkster_api.v1 import assemble_video, edit_video
+
     schema = NodeSchema(
         node_type="test.file_facts",
         output_node=True,
         body=(
-            Input("file", TypeExpr.concrete(ASSET_TYPE), required=False, widget=AssetWidget()),
+            Input("file", source_type, required=False),
             Input("width", INT, default=-1, automatic=Formula("width(file)")),
             Input("fps", FLOAT, default=-1.0, automatic=Formula("fps(file)")),
             Input(
@@ -2169,6 +2174,28 @@ def test_automatic_formulas_and_lookups_use_the_picked_files_facts() -> None:
             "wired": GraphNode(schema.node_type, {"file": Link("video", "out")}),
         }
     )
+    if source_type.kind == "union":
+        generated = assemble_video(np.zeros((12, 10, 20, 3), dtype=np.float32), fps=6)
+        graph = Graph(
+            {
+                **graph.nodes,
+                "generated": GraphNode(
+                    schema.node_type,
+                    {
+                        "file": edit_video(
+                            generated,
+                            {
+                                "frames": {
+                                    "start_frame": 2,
+                                    "frame_count": 6,
+                                    "pick": {"kind": "every-nth", "nth": 2},
+                                }
+                            },
+                        )
+                    },
+                ),
+            }
+        )
 
     async def answer(_node_type: str, _function: str, args: Sequence[object]) -> object:
         value = args[0]
@@ -2194,6 +2221,8 @@ def test_automatic_formulas_and_lookups_use_the_picked_files_facts() -> None:
         "unavailable": (-1, -1.0, -1.0, "clip.mp4", "video"),
         "wired": (-1, -1.0, -1.0, "unknown", "unknown"),
     }
+    if source_type.kind == "union":
+        expected["generated"] = (20, 3.0, 0.75, "unknown", "video")
     fields = ("width", "fps", "quarter", "filename", "kind")
     used = {(record.node_id, record.input_id): record.value for record in records}
     for node_id, values in expected.items():
