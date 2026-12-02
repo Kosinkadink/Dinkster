@@ -253,6 +253,11 @@ def _wheel_server(
     requests: list[int] = []
 
     class Handler(BaseHTTPRequestHandler):
+        def do_HEAD(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+
         def do_GET(self) -> None:
             requests.append(1)
             if outcome == "exhausted" or outcome == "disconnect" and len(requests) == 1:
