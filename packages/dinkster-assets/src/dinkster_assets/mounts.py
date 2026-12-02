@@ -1067,20 +1067,34 @@ class MountTable:
             library = row.library
         return library.missing_entries() if library is not None else ()
 
-    def entry_kinds(self, mount_ids: Sequence[str]) -> dict[str, str]:
+    def entry_kinds(
+        self,
+        mount_ids: Sequence[str],
+        plain_kind: Callable[[AssetEntry], str] | None = None,
+    ) -> dict[str, str]:
         """Classify the enabled inventory once per content identity, retaining every path.
 
         A nested typed root owns its contained files. Across sibling roots a
         specialized kind wins over a generic model kind, then grant order wins.
+        ``plain_kind`` reads an entry of a mount without a kind; such an
+        entry takes the typed winner's kind when the same file is in a typed
+        model folder, and never decides it.
         This changes browse metadata, never the authority of an execution grant.
         """
         with self._lock:
             rows = [self._rows[item] for item in mount_ids if item in self._rows]
         kinds: dict[str, str] = {}
         models: dict[str, list[tuple[AssetEntry, Path, Path, str, int]]] = {}
+        plain_models: dict[str, list[AssetEntry]] = {}
         for order, row in enumerate(rows):
             root = row.mount.path.resolve()
             for entry in row.library.entries() if row.library is not None else ():
+                if not row.kind and plain_kind is not None:
+                    kind = plain_kind(entry)
+                    kinds[entry.virtual_path] = kind
+                    if kind.startswith("model/"):
+                        plain_models.setdefault(entry.digest, []).append(entry)
+                    continue
                 kind = file_asset_kind(entry.name, entry.media_type, row.kind)
                 kinds[entry.virtual_path] = kind
                 if kind.startswith("model/"):
@@ -1102,6 +1116,8 @@ class MountTable:
             ]
             winner = min(owners, key=lambda item: (item[3] in generic, item[4]))
             for entry, _root, _path, _kind, _order in candidates:
+                kinds[entry.virtual_path] = winner[3]
+            for entry in plain_models.get(winner[0].digest, ()):
                 kinds[entry.virtual_path] = winner[3]
         return kinds
 

@@ -14,14 +14,14 @@ from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 from threading import Lock
-from typing import BinaryIO, cast
+from typing import Any, BinaryIO, cast
 
 from .asset_identity import new_hasher
 
 PREVIEW_EDGE = 512
 PREVIEW_MEDIA_TYPE = "image/webp"
 THUMBNAIL_SIZES = (128, 256, 512)
-THUMBNAIL_VERSION = "media-v1"
+THUMBNAIL_VERSION = "media-v2"
 
 
 class ContentMismatch(Exception):
@@ -37,6 +37,8 @@ class Thumbnail:
     image: bytes
     duration: float | None = None
     peaks: tuple[tuple[float, float], ...] | None = None
+    #: The drawn source's width and height in pixels, for an image or video.
+    source_size: tuple[int, int] | None = None
 
     @property
     def media_type(self) -> str:
@@ -97,7 +99,11 @@ def _render(source: _VerifiedSource, size: int) -> Thumbnail:
         pass
     else:
         try:
-            return Thumbnail(_webp(render_image_png(decode_image_file(source)), size))
+            pixels = cast("Any", decode_image_file(source))
+            return Thumbnail(
+                _webp(render_image_png(pixels), size),
+                source_size=(int(pixels.shape[-2]), int(pixels.shape[-3])),
+            )
         except (OSError, ValueError, Image.DecompressionBombError) as error:
             raise ThumbnailUnavailable("this image cannot be drawn") from error
 
@@ -114,13 +120,16 @@ def _render(source: _VerifiedSource, size: int) -> Thumbnail:
             from dinkster_values.video_edits import effective_video_facts
             from dinkster_video_runtime import iter_video_pixels
 
-            duration = effective_video_facts(video)["duration"]
+            facts = effective_video_facts(video)
+            duration = facts["duration"]
             if duration is None:
                 raise ThumbnailUnavailable("this video's duration is unavailable")
             with closing(iter_video_pixels(video)) as frames:
                 _, frame = next(frames)
                 return Thumbnail(
-                    _webp(render_image_png(frame), size), float(cast(Fraction, duration))
+                    _webp(render_image_png(frame), size),
+                    float(cast(Fraction, duration)),
+                    source_size=(cast(int, facts["width"]), cast(int, facts["height"])),
                 )
         except ImportError as error:
             raise ThumbnailUnavailable("the video thumbnail runtime is unavailable") from error
