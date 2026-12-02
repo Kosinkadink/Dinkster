@@ -55,7 +55,7 @@ from dinkster_values.asset_folders import current_asset_folders, use_asset_folde
 from .catalog import AssetEntry, FolderListing, validate_virtual_path
 from .identity import AssetError, require_digest
 from .integrity import AssetVerificationRecord, verified_local_path
-from .kind import KIND_MODEL_EMBEDDING, require_asset_kind
+from .kind import KIND_MODEL_EMBEDDING, canonical_asset_kind, file_asset_kind, require_asset_kind
 from .library import INDEX_NAME, AssetScanProgress, IndexedAssetResolver, LocalAssetLibrary
 from .model import (
     AssetRef,
@@ -305,6 +305,7 @@ class MountDef:
                 require_asset_kind(kind)
             except AssetError as exc:
                 raise MountsError(f"mount {self.id!r}: {exc}") from exc
+        object.__setattr__(self, "kind", canonical_asset_kind(self.kind))
 
     def require_writable(self) -> None:
         """Test actual create/write/remove access, including ACLs and read-only filesystems."""
@@ -331,6 +332,7 @@ class ModelFileSelection:
 
     def __post_init__(self) -> None:
         require_asset_kind(self.kind)
+        object.__setattr__(self, "kind", canonical_asset_kind(self.kind))
         validate_virtual_path(self.relative)
         for alias in self.aliases:
             validate_virtual_path(alias)
@@ -660,7 +662,13 @@ class MountTable:
         self._rows: dict[str, _MountRow] = {}
         self._lock = threading.RLock()
         self._snapshot_path = Path(snapshot_path) if snapshot_path is not None else None
-        self._index_root = Path(index_root) if index_root is not None else None
+        self._index_root = (
+            Path(index_root)
+            if index_root is not None
+            else self._snapshot_path.parent / "asset-indexes"
+            if self._snapshot_path is not None
+            else None
+        )
         self._output_mount = output_mount
         self._local_bindings: dict[str, tuple[MountDef, str, LocalFileSignature]] = {}
         self._model_files: tuple[ModelFileSelection, ...] = ()
@@ -687,6 +695,7 @@ class MountTable:
         A missing directory is not an add-time error - a config mount whose
         drive is unplugged should surface as a failed row, not take the
         whole server down - but a duplicate id is always a refusal."""
+        kind = canonical_asset_kind(kind)
         if kind and mount.kind and kind != mount.kind:
             raise MountsError(f"mount {mount.id!r}: conflicting purpose kinds")
         kind = kind or mount.kind
@@ -765,6 +774,7 @@ class MountTable:
 
     def mounts_for_kind(self, kind: str) -> tuple[str, ...]:
         """Mount ids for a semantic kind in authoritative priority order."""
+        kind = canonical_asset_kind(kind)
         with self._lock:
             return tuple(
                 row.mount.id
@@ -975,7 +985,7 @@ class MountTable:
                 if on_progress is not None:
                     on_progress(update)
 
-            if scan_index is None:
+            if scan_index is None or not library.can_persist_index:
                 count = library.scan(
                     on_progress=progress,
                     progress_interval=progress_interval,
@@ -1023,6 +1033,7 @@ class MountTable:
                 namespace=f"{MOUNT_NAMESPACE}/{row.mount.id}",
                 index_path=index_path,
                 legacy_index_path=row.mount.path / INDEX_NAME if index_path is not None else None,
+                root_writable=row.mount.mode == "readwrite",
             )
         return row.library
 
@@ -1055,6 +1066,60 @@ class MountTable:
                 raise MountsError(f"unknown mount: {mount_id!r}")
             library = row.library
         return library.missing_entries() if library is not None else ()
+
+    def entry_kinds(
+        self,
+        mount_ids: Sequence[str],
+        plain_kind: Callable[[AssetEntry], str] | None = None,
+    ) -> dict[str, str]:
+        """Classify the enabled inventory once per content identity, retaining every path.
+
+        A nested typed root owns its contained files. Across sibling roots a
+        specialized kind wins over a generic model kind, then grant order wins.
+        ``plain_kind`` reads an entry of a mount without a kind; such an
+        entry takes the typed winner's kind when the same file is in a typed
+        model folder, and never decides it.
+        This changes browse metadata, never the authority of an execution grant.
+        """
+        with self._lock:
+            rows = [self._rows[item] for item in mount_ids if item in self._rows]
+        kinds: dict[str, str] = {}
+        models: dict[str, list[tuple[AssetEntry, Path, Path, str, int]]] = {}
+        plain_models: dict[str, list[AssetEntry]] = {}
+        for order, row in enumerate(rows):
+            root = row.mount.path.resolve()
+            for entry in row.library.entries() if row.library is not None else ():
+                if not row.kind and plain_kind is not None:
+                    kind = plain_kind(entry)
+                    kinds[entry.virtual_path] = kind
+                    if kind.startswith("model/"):
+                        plain_models.setdefault(entry.digest, []).append(entry)
+                    continue
+                kind = file_asset_kind(entry.name, entry.media_type, row.kind)
+                kinds[entry.virtual_path] = kind
+                if kind.startswith("model/"):
+                    relative = entry.virtual_path.split("/", 2)[2]
+                    models.setdefault(entry.digest, []).append(
+                        (entry, root, root / relative, kind, order)
+                    )
+        generic = {"model/diffusion", "model/checkpoint", "model/diffusers"}
+        for candidates in models.values():
+            owners = [
+                candidate
+                for candidate in candidates
+                if not any(
+                    other[1] != candidate[1]
+                    and other[1].is_relative_to(candidate[1])
+                    and candidate[2].is_relative_to(other[1])
+                    for other in candidates
+                )
+            ]
+            winner = min(owners, key=lambda item: (item[3] in generic, item[4]))
+            for entry, _root, _path, _kind, _order in candidates:
+                kinds[entry.virtual_path] = winner[3]
+            for entry in plain_models.get(winner[0].digest, ()):
+                kinds[entry.virtual_path] = winner[3]
+        return kinds
 
     def ready_snapshot(self) -> tuple[ReadyMountSnapshot, ...]:
         """Capture indexed mount rows and their exact catalog generation."""
@@ -1134,6 +1199,7 @@ class MountTable:
 
     def _rows_for_kind(self, kind: str) -> list[_MountRow]:
         require_asset_kind(kind)
+        kind = canonical_asset_kind(kind)
         with self._lock:
             rows = sorted(
                 (row for row in self._rows.values() if row.kind == kind),
@@ -1160,6 +1226,7 @@ class MountTable:
     def model_file_refs(
         self, kind: str, *, include_unavailable: bool = False
     ) -> tuple[AssetRef, ...]:
+        kind = canonical_asset_kind(kind)
         rows = {row.mount.id: row for row in self._rows_for_kind(kind)}
         with self._lock:
             selections = self._model_files
@@ -1614,6 +1681,7 @@ class MountSnapshotResolver:
         kind matches in the current snapshot participate; nothing is discovered.
         """
         require_asset_kind(kind)
+        kind = canonical_asset_kind(kind)
         with self._lock:
             self._refresh_locked()
             roots = [
@@ -1629,6 +1697,7 @@ class MountSnapshotResolver:
         self, kind: str, *, include_unavailable: bool = False
     ) -> tuple[AssetRef, ...]:
         require_asset_kind(kind)
+        kind = canonical_asset_kind(kind)
         self._refresh()
         with self._lock:
             selections = self._model_files
@@ -1720,6 +1789,7 @@ class MountSnapshotResolver:
         Reusing an engine-issued revision grant lets unindexed files return to
         that engine. Newly selected files without such a grant stay invocation-local.
         """
+        kind = canonical_asset_kind(kind)
         if (
             not relative
             or "\\" in relative
@@ -1892,6 +1962,7 @@ class MountSnapshotResolver:
         snapshot's authoritative priority and mount-id order.
         """
         require_asset_kind(kind)
+        kind = canonical_asset_kind(kind)
         for _mount_id, row_kind, _root, resolver in self._refresh():
             if row_kind != kind:
                 continue
@@ -1903,6 +1974,7 @@ class MountSnapshotResolver:
 
     def resolve_asset_for_kind(self, digest: str, kind: str) -> AssetResolution | None:
         require_asset_kind(kind)
+        kind = canonical_asset_kind(kind)
         for _mount_id, row_kind, _root, resolver in self._refresh():
             if row_kind != kind:
                 continue
@@ -1966,6 +2038,7 @@ class MountSnapshotResolver:
                 continue
             if not isinstance(kind, str):
                 kind = ""
+            kind = canonical_asset_kind(kind)
             capability = entry.get("localBindingCapability")
             self._mount_status[Path(root).resolve()] = {
                 **entry,

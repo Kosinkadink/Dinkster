@@ -1053,6 +1053,8 @@ async def _served_bytes(
             media_type = PREVIEW_MEDIA_TYPE if preview else result.media_type
             if result.duration is not None:
                 headers["Duration"] = str(result.duration)
+            if result.source_size is not None:
+                headers["X-Dinkster-Source-Size"] = "{}x{}".format(*result.source_size)
     except ThumbnailUnavailable as error:
         raise LibraryError("missing", str(error)) from None
     except OSError:
@@ -1628,12 +1630,8 @@ def project_installation_roots(
     root: Path, known: frozenset[Path], preferred: Path | None
 ) -> tuple[dict[str, Path], Path | None]:
     """Resolve saved identities and the unbound-project default in one library."""
-    from .environment_state import library_root, read_environment_identity
-    from .environment_stores import (
-        installation_id,
-        store_environment_identities,
-        store_installations,
-    )
+    from .environment_state import library_root
+    from .environment_stores import installation_environment_ids
 
     library = Path(library_root(root)).resolve()
     identities: dict[str, Path] = {}
@@ -1641,23 +1639,8 @@ def project_installation_roots(
         if installation_context(candidate) is not None:
             continue
         if Path(library_root(candidate)).resolve() == library:
-            identity = read_environment_identity(candidate)
-            if identity is not None:
+            for identity in installation_environment_ids(candidate):
                 identities[identity] = candidate
-            store_path = candidate / "store"
-            if store_path.is_file():
-                store = Path(store_path.read_text(encoding="utf-8").strip())
-                retained = store_installations(store).get(installation_id(candidate), ())
-                recorded = store_environment_identities(store)
-                for member in retained:
-                    previous = Path(member)
-                    if previous.is_dir() and Path(library_root(previous)).resolve() == library:
-                        identity = read_environment_identity(previous)
-                        if identity is not None:
-                            identities[identity] = candidate
-                    elif not previous.exists() and (entry := recorded.get(member)) is not None:
-                        if Path(entry["library"]).resolve() == library:
-                            identities[entry["id"]] = candidate
     roots = list(identities.values())
     fallback = preferred if preferred in roots else next(iter(roots), None)
     return identities, fallback

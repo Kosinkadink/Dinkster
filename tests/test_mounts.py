@@ -321,6 +321,81 @@ runpy.run_module("dinkster_library", run_name="__main__")
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize("index_location", ("external", "default", "inside", "linked"))
+@pytest.mark.parametrize("sidecar", ("absent", "covered", "pending"))
+def test_read_grant_leaves_writable_root_unchanged(
+    tmp_path: Path, index_location: str, sidecar: str
+) -> None:
+    from dinkster_assets.library import WRITES_SIDECAR_NAME
+
+    root = tmp_path / "models"
+    seed(root, {"weights.bin": b"original weights"})
+    if sidecar != "absent":
+        observed = (root / "weights.bin").stat()
+        (root / WRITES_SIDECAR_NAME).write_text(
+            json.dumps(
+                {
+                    "path": "weights.bin" if sidecar == "covered" else "pending.bin",
+                    "digest": digest_bytes(b"original weights"),
+                    "size": observed.st_size,
+                    "mtimeNs": observed.st_mtime_ns,
+                }
+            )
+            + "\n",
+            "utf-8",
+        )
+    index_root = tmp_path / "indexes"
+    if index_location == "inside":
+        index_root = root / ".indexes"
+    elif index_location == "linked":
+        symlink_or_skip(index_root, root, target_is_directory=True)
+    table = MountTable(index_root=None if index_location == "default" else index_root)
+    table.add(MountDef("models", root, mode="read"))
+
+    def snapshot() -> dict[str, tuple[int, int, bytes | None]]:
+        return {
+            path.relative_to(root).as_posix(): (
+                path.stat().st_mtime_ns,
+                path.stat().st_ctime_ns,
+                path.read_bytes() if path.is_file() else None,
+            )
+            for path in (root, *root.rglob("*"))
+        }
+
+    before = snapshot()
+    assert table.scan("models") == 1
+    assert table.ref("mounts/models/weights.bin").read_bytes() == b"original weights"
+    assert snapshot() == before
+    table.refresh_publication("models")
+    service = MountService(table, tmp_path / "mounts.toml")
+    with LibraryClient(tmp_path / "library") as helper:
+        assert (
+            table.scan(
+                "models",
+                scan_index=lambda root, output, report: service._scan_index(
+                    helper, root, output, report
+                ),
+            )
+            == 1
+        )
+        selected = table.ref_path(
+            root / "weights.bin",
+            ("models",),
+            index_file=lambda root, output, relative: service._scan_index(
+                helper, root, output, relative=relative
+            ),
+        )
+    assert selected is not None and selected.read_bytes() == b"original weights"
+    writer = AssetWriter(table)
+    with pytest.raises(AssetError, match="read-only"):
+        writer.save_bytes({"mount": "models", "prefix": "nested/new"}, b"no write", suffix=".bin")
+    with pytest.raises(AssetError, match="read-only"):
+        writer.recover_named_asset(selected)
+    assert snapshot() == before
+    if index_location == "external":
+        assert (index_root / "models.json").is_file()
+
+
 def test_publication_before_scan_preserves_worker_index(tmp_path: Path) -> None:
     root = tmp_path / "models"
     seed(root, {"weights.bin": b"original weights"})
@@ -1205,6 +1280,8 @@ def test_mount_entries_emit_and_filter_semantic_model_kind(tmp_path: Path) -> No
         {
             "a.safetensors": b"first",
             "b.safetensors": b"second",
+            "notes.md": b"not model weights",
+            "preview.png": b"a model preview",
         },
     )
     table = MountTable(tmp_path / "snap.json")
@@ -1215,6 +1292,29 @@ def test_mount_entries_emit_and_filter_semantic_model_kind(tmp_path: Path) -> No
         kind="model/checkpoint",
     )
     table.scan(mount_id)
+    upscale = tmp_path / "upscale_models"
+    seed(upscale, {"upscale.PTH": b"upscale weights"})
+    table.add(MountDef("upscaler", upscale, kind="model/upscale"), kind="model/upscaler")
+    table.scan("upscaler")
+    table.write_snapshot()
+    for kind in ("model/upscale", "model/upscaler"):
+        assert table.roots_for_kind(kind) == (upscale,)
+        worker = MountSnapshotResolver(tmp_path / "snap.json")
+        assert worker.roots_for_kind(kind) == (upscale,)
+        assert (
+            worker.resolve_for_kind(digest_bytes(b"upscale weights"), kind)
+            == upscale / "upscale.PTH"
+        )
+    seed(root, {"same.PTH": b"upscale weights", "nested/deep.safetensors": b"nested weights"})
+    table.scan(mount_id)
+    table.add(MountDef("nested", root / "nested", kind="model/diffusion"))
+    table.scan("nested")
+    for mount, kind in (("z-first", "model/vae"), ("a-second", "model/lora")):
+        seed(tmp_path / mount, {"tie.safetensors": b"same sibling weights"})
+        table.add(
+            MountDef(mount, tmp_path / mount, kind=kind, priority=3 if mount == "z-first" else 4)
+        )
+        table.scan(mount)
 
     async def scenario() -> None:
         client = await make_client(MountService(table))
@@ -1226,6 +1326,36 @@ def test_mount_entries_emit_and_filter_semantic_model_kind(tmp_path: Path) -> No
         body = await response.json()
         assert body["entries"][0]["kind"] == "model/checkpoint"
         assert "cursor" in body
+        models = await client.get(
+            f"/api/mounts/{mount_id}/entries", params={"kind": "model/checkpoint"}
+        )
+        assert [entry["name"] for entry in (await models.json())["entries"]] == [
+            "a.safetensors",
+            "b.safetensors",
+        ]
+        inventory = await client.get("/api/mounts/entries")
+        entries = (await inventory.json())["entries"]
+        for payload, expected_kind, paths in (
+            (b"upscale weights", "model/upscaler", 2),
+            (b"nested weights", "model/diffusion", 2),
+            (b"same sibling weights", "model/vae", 2),
+        ):
+            found = [entry for entry in entries if entry["digest"] == digest_bytes(payload)]
+            assert len(found) == paths
+            assert {entry["kind"] for entry in found} == {expected_kind}
+        # Filtering one source must not change its model's inventory classification.
+        single = await client.get(f"/api/mounts/{mount_id}/entries", params={"q": "same.PTH"})
+        assert (await single.json())["entries"][0]["kind"] == "model/upscaler"
+        all_files = await client.get(f"/api/mounts/{mount_id}/entries")
+        kinds = {entry["name"]: entry.get("kind") for entry in (await all_files.json())["entries"]}
+        assert kinds["notes.md"] is None
+        assert kinds["preview.png"] == "media/image"
+        for kind in ("model/upscale", "model/upscaler"):
+            response = await client.get("/api/mounts/upscaler/entries", params={"kind": kind})
+            entries = (await response.json())["entries"]
+            assert [(entry["name"], entry["kind"]) for entry in entries] == [
+                ("upscale.PTH", "model/upscaler")
+            ]
 
         mismatch = await client.get(
             f"/api/mounts/{mount_id}/entries",
@@ -1478,6 +1608,122 @@ def test_mount_entries_immediate_children_include_first_page_folders(
         filtered = await resp.json()
         assert filtered["folderCounts"] == {"deep": 1, "other": 0}
         assert [row["name"] for row in filtered["entries"]] == ["a-cat.safetensors"]
+
+        resp = await client.get("/api/mounts/mixed/entries", params={"recursive": "true"})
+        assert "folders" not in await resp.json()
+        resp = await client.get(
+            "/api/mounts/mixed/entries",
+            params={"recursive": "true", "limit": "1", "folders": "true"},
+        )
+        recursive = await resp.json()
+        assert recursive["folders"] == ["models", "notes"]
+        assert recursive["folderCounts"] == {"models": 5, "notes": 1}
+        assert recursive["total"] == 8
+        await client.close()
+
+    run_scenario(scenario())
+
+
+def test_mount_entries_search_names_matching_folders_at_any_depth(tmp_path: Path) -> None:
+    table = _folder_paging_table(tmp_path)
+
+    async def scenario() -> None:
+        client = await make_client(MountService(table))
+        resp = await client.get("/api/mounts/mixed/entries", params={"q": "e", "folders": "true"})
+        body = await resp.json()
+        # "deep" and "other" match by their own names; "models" and "notes" too.
+        assert body["folders"] == ["models", "models/deep", "models/other", "notes"]
+        assert body["folderCounts"]["models/deep"] == 2
+        resp = await client.get(
+            "/api/mounts/mixed/entries",
+            params={"q": "deep", "recursive": "false", "folders": "true"},
+        )
+        assert (await resp.json())["folders"] == []
+        resp = await client.get("/api/mounts/entries", params={"q": "other", "folders": "true"})
+        across = await resp.json()
+        assert across["folders"] == ["mixed/models/other"]
+        assert across["folderCounts"] == {"mixed/models/other": 1}
+        resp = await client.get("/api/mounts/entries", params={"folders": "true"})
+        assert "folders" not in await resp.json()
+        await client.close()
+
+    run_scenario(scenario())
+
+
+def test_generic_mount_entries_read_kinds_from_files_and_folders(tmp_path: Path) -> None:
+    root = tmp_path / "library"
+    seed(
+        root,
+        {
+            "photo.png": b"png",
+            "voice.wav": b"wav",
+            "chair.glb": b"glb",
+            "points.ply": b"ply",
+            "notes.txt": b"one\ntwo\n",
+            "saved.latent": b"latent",
+            "checkpoints/sdxl/base.safetensors": b"checkpoint",
+            "loras/style.safetensors": b"lora",
+            "unet/flux.gguf": b"diffusion",
+            "loose.ckpt": b"unknown",
+            "upscale_models/x4.pth": b"upscaler",
+            "decoder.safetensors": b"vae",
+            "archive.zip": b"zip",
+        },
+    )
+    seed(tmp_path / "vae", {"decoder.safetensors": b"vae"})
+    table = MountTable(tmp_path / "snap.json")
+    table.add(MountDef(id="library", path=root))
+    table.add(MountDef(id="vae", path=tmp_path / "vae", kind="model/vae"))
+    table.scan("library")
+    table.scan("vae")
+
+    async def scenario() -> None:
+        client = await make_client(MountService(table))
+        body = await (await client.get("/api/mounts/library/entries")).json()
+        kinds = {row["name"]: row.get("kind") for row in body["entries"]}
+        assert kinds == {
+            "photo.png": "media/image",
+            "voice.wav": "media/audio",
+            "chair.glb": "media/model3d",
+            "points.ply": "media/model3d",
+            "notes.txt": "document/text",
+            "saved.latent": "data/latent",
+            "base.safetensors": "model/checkpoint",
+            "style.safetensors": "model/lora",
+            "flux.gguf": "model/diffusion",
+            "loose.ckpt": "model/other",
+            "x4.pth": "model/upscaler",
+            # A plain copy of a file in a typed model folder reads that folder's kind.
+            "decoder.safetensors": "model/vae",
+            "archive.zip": None,
+        }
+        models = await (
+            await client.get(
+                "/api/mounts/library/entries", params={"kind": "model/lora", "folders": "true"}
+            )
+        ).json()
+        assert [row["name"] for row in models["entries"]] == ["style.safetensors"]
+        assert models["folderCounts"] == {
+            "checkpoints": 0,
+            "loras": 1,
+            "unet": 0,
+            "upscale_models": 0,
+        }
+        listed = await (await client.get("/api/mounts")).json()
+        row = next(row for row in listed["mounts"] if row["id"] == "library")
+        assert row["kinds"] == [
+            "data/latent",
+            "document/text",
+            "media/audio",
+            "media/image",
+            "media/model3d",
+            "model/checkpoint",
+            "model/diffusion",
+            "model/lora",
+            "model/other",
+            "model/upscaler",
+            "model/vae",
+        ]
         await client.close()
 
     run_scenario(scenario())

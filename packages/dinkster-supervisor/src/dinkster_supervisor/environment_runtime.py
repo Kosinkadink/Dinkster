@@ -462,11 +462,14 @@ def _start_engine(
         environment["CUDA_VISIBLE_DEVICES"] = environment["HIP_VISIBLE_DEVICES"]
         environment.pop("GPU_DEVICE_ORDINAL", None)
     environment["DINKSTER_LIBRARY_COMMAND"] = json.dumps(helper)
+    from .environment_stores import installation_environment_ids
+
     environment["DINKSTER_ENGINE_IDENTITY"] = json.dumps(
         {
             "environment": identity,
             "snapshot": str(generation),
             "identityVersion": 1,
+            "installationEnvironments": sorted(installation_environment_ids(root)),
         }
     )
     manifest = target / "engine-manifest.json"
