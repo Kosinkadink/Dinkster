@@ -660,7 +660,13 @@ class MountTable:
         self._rows: dict[str, _MountRow] = {}
         self._lock = threading.RLock()
         self._snapshot_path = Path(snapshot_path) if snapshot_path is not None else None
-        self._index_root = Path(index_root) if index_root is not None else None
+        self._index_root = (
+            Path(index_root)
+            if index_root is not None
+            else self._snapshot_path.parent / "asset-indexes"
+            if self._snapshot_path is not None
+            else None
+        )
         self._output_mount = output_mount
         self._local_bindings: dict[str, tuple[MountDef, str, LocalFileSignature]] = {}
         self._model_files: tuple[ModelFileSelection, ...] = ()
@@ -975,7 +981,7 @@ class MountTable:
                 if on_progress is not None:
                     on_progress(update)
 
-            if scan_index is None:
+            if scan_index is None or not library.can_persist_index:
                 count = library.scan(
                     on_progress=progress,
                     progress_interval=progress_interval,
@@ -1023,6 +1029,7 @@ class MountTable:
                 namespace=f"{MOUNT_NAMESPACE}/{row.mount.id}",
                 index_path=index_path,
                 legacy_index_path=row.mount.path / INDEX_NAME if index_path is not None else None,
+                root_writable=row.mount.mode == "readwrite",
             )
         return row.library
 
