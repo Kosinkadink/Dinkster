@@ -189,17 +189,23 @@ def test_list_count_rules_read_facts_without_reading_opaque_list_values() -> Non
     scope = FormulaScope(
         names={"left": "opaque", "right": "opaque", "index": "int"},
         inputs=frozenset({"left", "right", "index"}),
+        derived={
+            "first_index": "index[0]",
+            "effective_index": "first_index if known(first_index) else index",
+        },
     )
-    bounds = parse_formula("-list_count(left) <= index < list_count(left)", scope)
+    bounds = parse_formula("-list_count(left) <= effective_index < list_count(left)", scope)
     paired = parse_formula("list_count(left) == list_count(right)", scope)
     available = parse_formula("known(list_count(left))", scope)
     for index, expected in ((-5, False), (-4, True), (3, True), (4, False)):
-        values = FormulaValues(
-            values={"index": index}, facts={("list_count", "left"): 4, ("list_count", "right"): 3}
-        )
-        assert bounds.evaluate(values) is expected
-        assert paired.evaluate(values) is False
-        assert available.evaluate(values) is True
+        for stored in (index, [index, 99], (index, 99)):
+            values = FormulaValues(
+                values={"index": stored},
+                facts={("list_count", "left"): 4, ("list_count", "right"): 3},
+            )
+            assert bounds.evaluate(values) is expected
+            assert paired.evaluate(values) is False
+            assert available.evaluate(values) is True
     empty = FormulaValues(values={"index": 0}, facts={("list_count", "left"): 0})
     assert bounds.evaluate(empty) is False
     assert available.evaluate(empty) is True
