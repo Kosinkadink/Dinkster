@@ -115,19 +115,20 @@ class Node:
         (the declaration cannot know them)."""
         schema = cls.schema()
         problems: list[str] = []
+        needed = needed_outputs()
+        if needed is None:
+            missing = {out.id for out in schema.outputs} - set(values)
+            if missing:
+                problems.append("missing outputs: " + ", ".join(sorted(missing)))
         try:
             flat = flatten_outputs(schema.body, values)
         except OutputShapeError as exc:
             problems.append(str(exc))
         else:
-            needed = needed_outputs()
-            missing = (
-                {out.id for out in schema.outputs} - set(values)
-                if needed is None
-                else needed - flat.keys()
-            )
-            if missing:
-                problems.append("missing outputs: " + ", ".join(sorted(missing)))
+            if needed is not None:
+                missing = needed - flat.keys()
+                if missing:
+                    problems.append("missing outputs: " + ", ".join(sorted(missing)))
         if problems:
             raise NodeOutputError(f"{schema.node_type}: " + "; ".join(problems))
         return values

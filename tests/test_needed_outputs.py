@@ -18,7 +18,7 @@ from dinkster_api.v1 import (
     needed_outputs,
 )
 from dinkster_caches import MemoryLRUCache
-from dinkster_engine import Engine, EngineEvent
+from dinkster_engine import Engine, EngineEvent, ExecutionError
 from dinkster_graph import Graph, GraphNode, Link, RegionNode, RegionOutput
 from dinkster_schema import build_node_types, build_schemas
 from dinkster_values import TypeRegistry, list_children, register_core_types
@@ -59,6 +59,20 @@ class Consume(Node):
     @classmethod
     def execute(cls, value: int) -> Mapping[str, object]:
         return cls.outputs(result=value * 3)
+
+
+class InvalidComponents(Components):
+    @classmethod
+    def define_schema(cls) -> NodeSchema:
+        return replace(
+            super().define_schema(),
+            node_type="demand.invalid",
+            body=(Input("extra", TypeExpr.concrete(CORE_INT)), *super().define_schema().body),
+        )
+
+    @classmethod
+    def execute(cls, extra: int) -> Mapping[str, object]:
+        return {"cheap": 17, "expensive": 83, "typo": 19} if extra else {}
 
 
 class CountingComponents(Components):
@@ -120,7 +134,7 @@ class ExpandSecond(Node):
         return graph.finalize(result=child.out("result"))
 
 
-NODES = [Components, Consume, CountingComponents, LazyBoth, ExpandSecond]
+NODES = [Components, Consume, InvalidComponents, CountingComponents, LazyBoth, ExpandSecond]
 
 
 @pytest.mark.parametrize("worker_kind", ["in-process", "isolated", "remote"])
@@ -197,6 +211,15 @@ def test_later_run_makes_previously_unneeded_output(tmp_path: Path, worker_kind:
             smaller = await engine.run(graph, ["cheap"])
             assert smaller.outputs["cheap"]["result"].resolve() == 51
             assert set(smaller.cached) == {"source", "cheap"}
+            for extra, message in ((0, "missing outputs: cheap"), (1, "unknown outputs:.*typo")):
+                with pytest.raises(ExecutionError, match=message):
+                    await engine.run(
+                        Graph({"invalid": GraphNode("demand.invalid", {"extra": extra})}),
+                        ["invalid"],
+                        requested_outputs={"invalid": ["cheap"]},
+                    )
+            assert needed_outputs() is None
+            assert Components.execute() == {"cheap": 17, "expensive": 83}
         finally:
             await worker.close()
             if service is not None:
