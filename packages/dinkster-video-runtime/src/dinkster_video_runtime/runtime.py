@@ -509,6 +509,16 @@ def _decoded_video(container: Any, stream: Any) -> Iterator[Any]:
     yield from decoder.decode(None)
 
 
+def frame_selection_time(time: Fraction, rate: Fraction | None, tick: Fraction | None) -> Fraction:
+    if rate and tick:
+        nominal = Fraction(round(time * rate)) / rate
+        # Frame-index consumers recover boundaries rounded to container ticks;
+        # variable-rate pictures retain their distinct presentation times.
+        if abs(nominal - time) <= tick / 2:
+            return nominal
+    return time
+
+
 def _video_frames(segments: list[_Segment]) -> Generator[tuple[Fraction, Any]]:
     import av
 
@@ -531,10 +541,12 @@ def _video_frames(segments: list[_Segment]) -> Generator[tuple[Fraction, Any]]:
                 cursor = 0
                 with closing(_video_frames([source])) as frames:
                     for timestamp, frame in frames:
-                        while (
-                            cursor < len(segment.samples)
-                            and segment.samples[cursor] <= first + timestamp
-                        ):
+                        time = frame_selection_time(
+                            first + timestamp,
+                            source_rate,
+                            cast(Fraction | None, probe.get("time_base")),
+                        )
+                        while cursor < len(segment.samples) and segment.samples[cursor] <= time:
                             yield (
                                 offset + Fraction(cursor) / cast(Fraction, segment.sample_rate),
                                 frame,

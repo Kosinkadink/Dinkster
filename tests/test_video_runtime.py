@@ -73,8 +73,11 @@ def _packets(data: bytes) -> list[bytes]:
     return packets
 
 
-def test_frame_window_keeps_selected_pictures_and_lazy_timing() -> None:
+def test_frame_window_keeps_selected_pictures_and_lazy_timing(tmp_path: Path) -> None:
     from dinkster_values.audio_codec import audio_window
+    from dinkster_values.timeline_video import TimelineVideo
+    from dinkster_values.video_document import video_reference
+    from dinkster_video_runtime.document import clip, make, mutate
 
     pixels = np.broadcast_to(
         np.arange(20, dtype=np.float32)[:, None, None, None] / 20, (20, 8, 12, 3)
@@ -144,6 +147,42 @@ def test_frame_window_keeps_selected_pictures_and_lazy_timing() -> None:
             expected[[2, 5, 8]],
             atol=1,
         )
+    colors = np.broadcast_to(
+        (np.arange(17, dtype=np.uint8) * 11)[:, None, None, None], (17, 8, 12, 3)
+    ).copy()
+    output = io.BytesIO()
+    save_video_stream(assemble_video(colors, fps=7), output, container="mkv", codec="ffv1")
+    data = output.getvalue()
+    vault = AssetVault(tmp_path / "vault")
+    digest = digest_bytes(data)
+    with vault.writer(digest) as writer:
+        writer.write(data)
+        writer.commit()
+    value = video_from_source(AssetRef(digest, "source.mkv", len(data), resolver=vault))
+    document = make(width=12, height=8, rate=7, clips=[clip("video", duration=17 / 7)])
+    document = mutate(
+        document, "bind_source", {"source": "video", "reference": video_reference(value)}
+    )
+    timeline = TimelineVideo(document, lambda wire: AssetRef.from_wire(wire, vault))
+    for video in (value, timeline):
+        for pick, indices in (
+            ({"kind": "every-nth", "nth": 4}, [3, 7, 11]),
+            ({"kind": "evenly-spaced", "count": 4}, [3, 6, 10, 13]),
+            ({"kind": "random", "count": 5, "seed": 4294967323}, [5, 6, 10, 11, 13]),
+        ):
+            selected = edit_video(
+                video, {"frames": {"start_frame": 3, "frame_count": 11, "pick": pick}}
+            )
+            result = disassemble_video(selected)
+            np.testing.assert_allclose(
+                cast(np.ndarray, image_input(result["images"])), colors[indices] / 255
+            )
+            output = io.BytesIO()
+            save_video_stream(selected, output, container="mkv", codec="ffv1")
+            saved = disassemble_video(video_from_source(output.getvalue()))
+            np.testing.assert_allclose(
+                cast(np.ndarray, image_input(saved["images"])), colors[indices] / 255
+            )
 
 
 def test_frame_rendition_selects_real_vfr_pictures_and_presentation_times() -> None:

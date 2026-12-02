@@ -18,6 +18,7 @@ from dinkster_values import (
     VIDEO_TYPE,
     bind_video_sources,
     edit_video,
+    effective_video_facts,
     media_semantics,
     video_from_source,
 )
@@ -78,7 +79,7 @@ class SourceMedia:
         *,
         crop: Mapping[str, Any] | None = None,
     ) -> Generator[tuple[Fraction, Pixels], None, None]:
-        from .runtime import iter_video_pixels
+        from .runtime import frame_selection_time, iter_video_pixels
 
         if reference["type"] == LAYERS_TYPE:
             from dinkster_image_document import decode_document, render_document
@@ -125,9 +126,13 @@ class SourceMedia:
         probe = cast(dict[str, Any], value["probe"])
         if probe["color_space"] not in ("sRGB", "unknown"):
             raise TimelineError("color_space_mismatch", "$", "timeline CPU profile requires sRGB")
+        rate = cast(Fraction | None, effective_video_facts(value)["fps"])
         with closing(iter_video_pixels(value)) as frames:
             for time, frame in frames:
-                yield start + time, _straight_pixels(frame)
+                yield (
+                    frame_selection_time(start + time, rate, probe["time_base"]),
+                    _straight_pixels(frame),
+                )
 
     def audio_window(
         self, reference: Mapping[str, Any], start: Fraction, count: int, rate: int
