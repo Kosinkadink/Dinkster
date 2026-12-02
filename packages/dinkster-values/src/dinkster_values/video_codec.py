@@ -33,6 +33,7 @@ from .storage import BFLOAT16_FIELD, array_storage_meta, storage_dtype
 from .video_edits import (
     VIDEO_TREE_CLIP_LIMIT,
     effective_video_facts,
+    frame_window,
     integer,
     mapping,
     seconds,
@@ -356,11 +357,15 @@ def coerce_video(obj: object) -> dict[str, object]:
         if "concat" in edit:
             edit["concat"] = [coerce_video(child) for child in cast("list[object]", edit["concat"])]
         else:
-            key = next(key for key in ("trim", "crop", "scale") if key in edit)
+            key = next(key for key in ("trim", "crop", "scale", "frames") if key in edit)
             params = dict(mapping(edit[key], key))
             if key == "trim":
                 params = {k: seconds(params.get(k, 0), k) for k in ("start_time", "duration")}
                 edit["strict_duration"] = edit.get("strict_duration", False)
+            elif key == "frames":
+                params["fps"] = float(seconds(params.get("fps", 0), "fps"))
+                if "pick" in params:
+                    params["pick"] = dict(mapping(params["pick"], "pick"))
             elif key == "scale" and "pad_color" in params:
                 params["pad_color"] = list(cast("list[object]", params["pad_color"]))
             edit[key] = params
@@ -416,20 +421,28 @@ def edit_video(obj: object, edit: Mapping[str, object]) -> dict[str, object]:
     value = coerce_video(obj)
     if "timeline" in value:
         raise ValueError("VIDEO v3 edits must use video_document nodes")
-    if "complete_audio" in value and "trim" in edit:
-        params = mapping(edit["trim"], "trim")
-        start, duration = trim_window(
-            cast(Fraction | None, effective_video_facts(value)["duration"]),
-            params.get("start_time", 0),
-            params.get("duration", 0),
-            edit.get("strict_duration", False),
-        )
+    if "complete_audio" in value and ("trim" in edit or "frames" in edit):
+        if "frames" in edit:
+            video_facts = effective_video_facts(value)
+            _, _, start, duration = frame_window(
+                cast(int, video_facts["frame_count"]),
+                cast(Fraction, video_facts["fps"]),
+                mapping(edit["frames"], "frames"),
+            )
+        else:
+            params = mapping(edit["trim"], "trim")
+            start, duration = trim_window(
+                cast(Fraction | None, effective_video_facts(value)["duration"]),
+                params.get("start_time", 0),
+                params.get("duration", 0),
+                edit.get("strict_duration", False),
+            )
+            if duration is None:
+                duration = seconds(params.get("duration", 0), "duration") or None
         audio = value["complete_audio"]
         facts = effective_audio_facts(audio)
         rate = facts["sample_rate"]
         first = math.ceil(start * rate)
-        if duration is None:
-            duration = seconds(params.get("duration", 0), "duration") or None
         last = math.ceil((start + duration) * rate) if duration is not None else facts["frames"]
         if last is None:
             raise ValueError("soundtrack trim requires a finite AUDIO or VIDEO duration")
