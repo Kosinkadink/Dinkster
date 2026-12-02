@@ -3676,7 +3676,7 @@ def test_provisional_nodes_read_the_current_snapshots_catalogs_in_its_interprete
 def test_provisional_nodes_for_a_project_come_from_its_installation(tmp_path: Path) -> None:
     from dinkster_library import LibraryClient
 
-    library = tmp_path / "library"
+    library = tmp_path / "z-local-library"
     library.mkdir()
     roots = {}
     for name, environment in (
@@ -3686,11 +3686,20 @@ def test_provisional_nodes_for_a_project_come_from_its_installation(tmp_path: Pa
     ):
         root = make_installation(tmp_path / name, 1, {**recorded_table("1"), "nodes": {name: {}}})
         (root / "environment-id").write_text(environment + "\n")
-        selected_library = library if name != "foreign" else tmp_path / "foreign-library"
+        selected_library = library if name != "foreign" else tmp_path / "a-foreign-library"
         (root / "environment.json").write_text(json.dumps({"libraryRoot": str(selected_library)}))
         roots[name] = root
+    with LibraryClient(tmp_path / "a-foreign-library") as helper:
+        helper.call("projects.register", id="default")
+        helper.call(
+            "projects.patch", id="default", revision=1, patch={"environment": {"id": "c" * 32}}
+        )
     with LibraryClient(library) as helper:
-        for project, identity in (("film", "b" * 32), ("foreign", "c" * 32)):
+        for project, identity in (
+            ("default", "a" * 32),
+            ("film", "b" * 32),
+            ("foreign", "c" * 32),
+        ):
             helper.call("projects.register", id=project)
             helper.call(
                 "projects.patch", id=project, revision=1, patch={"environment": {"id": identity}}
@@ -3704,10 +3713,14 @@ def test_provisional_nodes_for_a_project_come_from_its_installation(tmp_path: Pa
             choice = await client.get("/supervisor/projects/foreign/installation")
             assert choice.status == 200
             assert (await choice.json())["root"] is None
+            choice = await client.get("/supervisor/projects/default/installation")
+            assert choice.status == 200
+            assert (await choice.json())["root"] == str(roots["default"])
             return [
                 (await (await client.get(path)).json())["nodes"]
                 for path in (
                     "/api/nodes/provisional?project=film",
+                    "/api/nodes/provisional?project=default",
                     "/api/nodes/provisional?project=unknown",
                     "/api/nodes/provisional?project=foreign",
                     "/api/nodes/provisional",
@@ -3719,6 +3732,7 @@ def test_provisional_nodes_for_a_project_come_from_its_installation(tmp_path: Pa
     # A project not in the library falls back to the default installation.
     assert run_scenario(scenario()) == [
         {"film": {}},
+        {"default": {}},
         {"default": {}},
         {"default": {}},
         {"default": {}},

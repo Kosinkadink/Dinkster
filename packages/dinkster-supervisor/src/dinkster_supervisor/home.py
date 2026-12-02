@@ -746,7 +746,9 @@ class Home:
             "Open one with dinkster --root."
         )
 
-    async def provisional_nodes(self, project: str | None) -> dict[str, object] | None:
+    async def provisional_nodes(
+        self, project: str | None, library: Path | None = None
+    ) -> dict[str, object] | None:
         """The node table recorded by the engine an editor of ``project`` would reach.
 
         That is the open engine; with none open, the main engine of the
@@ -756,6 +758,15 @@ class Home:
         if target is None:
             try:
                 known = await asyncio.to_thread(self._installations)
+                if library is not None:
+                    known = frozenset(
+                        [
+                            root
+                            for root in known
+                            if await asyncio.to_thread(installation_library, root)
+                            == library.resolve()
+                        ]
+                    )
                 root = (
                     await asyncio.to_thread(project_installation, project, known)
                     if project is not None
@@ -2139,7 +2150,10 @@ async def _handle_shutdown(request: web.Request) -> web.Response:
 
 
 async def _handle_provisional_nodes(request: web.Request) -> web.Response:
-    table = await request.app[HOME_KEY].provisional_nodes(request.query.get("project"))
+    shared = request.app[LIBRARY_KEY]
+    table = await request.app[HOME_KEY].provisional_nodes(
+        request.query.get("project"), shared.root if shared is not None else None
+    )
     if table is None:
         return web.json_response({"error": "no-node-table"}, status=404)
     return web.json_response(table)
