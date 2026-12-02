@@ -105,8 +105,9 @@ class Node:
     def outputs(cls, **values: object) -> Mapping[str, object]:
         """Return helper: build the output mapping, validated against the
         schema at the return site. ``return cls.outputs(sum=a + b)`` fails
-        here, on the offending line, if a needed output id is missing or typo'd -
-        not later at the worker shim. Sugar only: returning a plain mapping
+        here, on the offending line, if an output id is typo'd. Missing outputs
+        are checked here for direct calls and at the worker for invocations.
+        Sugar only: returning a plain mapping
         stays equally valid (the mapping is the canonical representation).
 
         A group, choice or type choice that holds outputs is returned as one
@@ -121,14 +122,11 @@ class Node:
             if missing:
                 problems.append("missing outputs: " + ", ".join(sorted(missing)))
         try:
-            flat = flatten_outputs(schema.body, values)
+            flatten_outputs(schema.body, values)
         except OutputShapeError as exc:
             problems.append(str(exc))
-        else:
-            if needed is not None:
-                missing = needed - flat.keys()
-                if missing:
-                    problems.append("missing outputs: " + ", ".join(sorted(missing)))
+        # Invocation coverage belongs to the worker: execute may directly call
+        # another node whose output ids differ from the invocation's demand.
         if problems:
             raise NodeOutputError(f"{schema.node_type}: " + "; ".join(problems))
         return values
