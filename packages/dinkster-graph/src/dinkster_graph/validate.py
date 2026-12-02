@@ -1556,13 +1556,18 @@ def _validate_graph_node(
                 (
                     (
                         isinstance(spec.widget, AssetWidget)
-                        and not (spec.widget.selection and isinstance(value, str))
+                        and not (
+                            (spec.widget.selection or spec.widget.place) and isinstance(value, str)
+                        )
                     )
                     or (
                         isinstance(spec.widget, WidgetRepresentations)
                         and all(
                             isinstance(representation.widget, AssetWidget)
-                            and not (representation.widget.selection and isinstance(value, str))
+                            and not (
+                                (representation.widget.selection or representation.widget.place)
+                                and isinstance(value, str)
+                            )
                             for representation in spec.widget.representations
                         )
                     )
