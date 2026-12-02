@@ -506,7 +506,7 @@ class ReplacementCase:
     def __post_init__(self) -> None:
         if not self.to:
             raise ValueError("replacement case requires a target node type")
-        if not isinstance(self.warning, str):
+        if not isinstance(cast("object", self.warning), str):
             raise ValueError("replacement case warning must be a string")
         local_id_list = [local_id for local_id, _ in self.nodes or ()]
         if len(set(local_id_list)) != len(local_id_list):
