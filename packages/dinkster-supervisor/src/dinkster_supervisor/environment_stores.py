@@ -217,6 +217,28 @@ def installation_id(root: Path) -> str:
     return key
 
 
+def installation_environment_ids(root: Path) -> frozenset[str]:
+    """Same-library identities retained by this installation, including pruned releases."""
+    library = Path(library_root(root)).resolve()
+    identities: set[str] = set()
+    if (identity := read_environment_identity(root)) is not None:
+        identities.add(identity)
+    store_path = root / "store"
+    if store_path.is_file():
+        store = Path(store_path.read_text(encoding="utf-8").strip())
+        retained = store_installations(store).get(installation_id(root), ())
+        recorded = store_environment_identities(store)
+        for member in retained:
+            previous = Path(member)
+            if previous.is_dir() and Path(library_root(previous)).resolve() == library:
+                if (identity := read_environment_identity(previous)) is not None:
+                    identities.add(identity)
+            elif not previous.exists() and (entry := recorded.get(member)) is not None:
+                if Path(entry["library"]).resolve() == library:
+                    identities.add(entry["id"])
+    return frozenset(identities)
+
+
 def installation_name(root: Path, *, name: str | None = None) -> str | None:
     """Home owns names by stable pointer, independently of retained software roots."""
     from .home_context import installation_context

@@ -2323,16 +2323,54 @@ def test_active_environment_is_explicit_and_does_not_bind_projects(
 
 
 @pytest.mark.parametrize("managed,selected", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("installation", [False, True])
 def test_project_runs_record_managed_snapshot_without_reassigning(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, managed: bool, selected: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    managed: bool,
+    selected: bool,
+    installation: bool,
 ) -> None:
     from datetime import UTC, datetime
 
     from dinkster_server.projects import add_project_routes
+    from dinkster_supervisor.environment_stores import (
+        installation_environment_ids,
+        register_installation,
+    )
+
+    old, new, foreign = (tmp_path / name for name in ("old", "new", "foreign"))
+    store = tmp_path / "store"
+    store.mkdir()
+    for root, identity in ((old, "a" * 32), (new, "b" * 32), (foreign, "c" * 32)):
+        root.mkdir()
+        (root / "environment-id").write_text(identity)
+        (root / "environment.json").write_text(json.dumps({"libraryRoot": str(tmp_path)}))
+        (root / "store").write_text(str(store))
+    (store / "projects.json").write_text(
+        json.dumps(
+            {
+                "format": "dinkster.store/1",
+                "projects": list(map(str, (old, new, foreign))),
+            }
+        )
+    )
+    register_installation(store, tmp_path / "current", [old, new])
+    # A pruned release still belongs to its installation; an independent one does not.
+    for child in old.iterdir():
+        child.unlink()
+    old.rmdir()
 
     async def scenario() -> None:
         for index, (identifier, snapshot) in enumerate(
-            (("a" * 32, "2"), ("a" * 32, "9"), ("b" * 32, "2"), ("a" * 32, "9"))
+            (
+                ("a" * 32, "2"),
+                ("a" * 32, "9"),
+                ("b" * 32, "2"),
+                ("a" * 32, "9"),
+                ("c" * 32, "2"),
+                ("a" * 32, "9"),
+            )
         ):
             monkeypatch.setenv(
                 "DINKSTER_ENGINE_IDENTITY",
@@ -2340,7 +2378,12 @@ def test_project_runs_record_managed_snapshot_without_reassigning(
                     {
                         "environment": identifier,
                         "snapshot": snapshot,
-                        **({"identityVersion": 1} if managed and index != 3 else {}),
+                        **({"identityVersion": 1} if managed and index != 5 else {}),
+                        **(
+                            {"installationEnvironments": sorted(installation_environment_ids(new))}
+                            if installation and identifier != "c" * 32
+                            else {}
+                        ),
                     }
                 ),
             )
@@ -2387,11 +2430,14 @@ def test_project_runs_record_managed_snapshot_without_reassigning(
                             break
                         await asyncio.sleep(0.01)
                 after = (await (await client.get("/api/projects/default")).json())["project"]
-                if managed and index >= 2:
+                if managed and (index >= 4 or (index == 2 and not installation)):
                     assert job["state"] == "failed"
-                    assert ("own environment" if index == 2 else "cannot identify") in (
+                    assert ("another installation" if index != 5 else "cannot identify") in (
                         job["error"]["message"]
                     )
+                    if index != 5:
+                        assert job["error"]["kind"] == "project-environment"
+                        assert 'Open Projects, then open "Default"' in job["error"]["message"]
                     assert job["nodeStates"] == {}
                     assert "outputs" not in job
                     assert after == before
