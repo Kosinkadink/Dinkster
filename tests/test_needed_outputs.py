@@ -125,7 +125,7 @@ class IgnoreLazy(Node):
             node_type="demand.ignore_lazy",
             body=(
                 Input("first", integer),
-                Input("second", integer, lazy=True, optional=True),
+                Input("second", integer, lazy=True),
                 Output("result", integer),
             ),
         )
@@ -156,7 +156,15 @@ class ExpandSecond(Node):
         return graph.finalize(result=child.out("result"))
 
 
-NODES = [Components, Consume, InvalidComponents, CountingComponents, LazyBoth, IgnoreLazy, ExpandSecond]
+NODES = [
+    Components,
+    Consume,
+    InvalidComponents,
+    CountingComponents,
+    LazyBoth,
+    IgnoreLazy,
+    ExpandSecond,
+]
 
 
 @pytest.mark.parametrize("worker_kind", ["in-process", "isolated", "remote"])

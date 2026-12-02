@@ -2937,7 +2937,7 @@ class Engine:
 
         def ordinary_links(node_id: str) -> tuple[Link, ...]:
             node = graph.nodes[node_id]
-            lazy = (
+            lazy: set[str] = (
                 {spec.id for spec in effective[node_id].inputs if spec.lazy}
                 if isinstance(node, GraphNode)
                 else set()
