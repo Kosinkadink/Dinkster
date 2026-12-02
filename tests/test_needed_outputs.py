@@ -1,10 +1,22 @@
 """Run-selected outputs are recoverable across worker boundaries and cache hits."""
 
+import asyncio
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from dinkster_api.v1 import CORE_INT, Input, Node, NodeSchema, Output, TypeExpr, needed_outputs
+from dinkster_api.v1 import (
+    CORE_INT,
+    Expansion,
+    ExpansionBuilder,
+    Input,
+    Node,
+    NodeSchema,
+    Output,
+    TypeExpr,
+    needed_outputs,
+)
 from dinkster_caches import MemoryLRUCache
 from dinkster_engine import Engine, EngineEvent
 from dinkster_graph import Graph, GraphNode, Link, RegionNode, RegionOutput
@@ -49,7 +61,66 @@ class Consume(Node):
         return cls.outputs(result=value * 3)
 
 
-NODES = [Components, Consume]
+class CountingComponents(Components):
+    calls = 0
+
+    @classmethod
+    def define_schema(cls) -> NodeSchema:
+        return replace(super().define_schema(), node_type="demand.counting", idempotent=False)
+
+    @classmethod
+    def execute(cls) -> Mapping[str, object]:
+        cls.calls += 1
+        needed = needed_outputs()
+        return cls.outputs(
+            **{
+                name: value
+                for name, value in {"cheap": cls.calls, "expensive": cls.calls * 83}.items()
+                if needed is None or name in needed
+            }
+        )
+
+
+class LazyBoth(Node):
+    @classmethod
+    def define_schema(cls) -> NodeSchema:
+        integer = TypeExpr.concrete(CORE_INT)
+        return NodeSchema(
+            node_type="demand.lazy",
+            body=(
+                Input("first", integer, lazy=True),
+                Input("second", integer, lazy=True),
+                Output("result", integer),
+            ),
+        )
+
+    @classmethod
+    def check_lazy_status(cls, **inputs: object) -> list[str]:
+        return [name for name in ("first", "second") if inputs.get(name) is None][:1]
+
+    @classmethod
+    def execute(cls, first: int, second: int) -> Mapping[str, object]:
+        return cls.outputs(result=first + second)
+
+
+class ExpandSecond(Node):
+    @classmethod
+    def define_schema(cls) -> NodeSchema:
+        integer = TypeExpr.concrete(CORE_INT)
+        return NodeSchema(
+            node_type="demand.expand",
+            body=(Input("first", integer), Output("result", integer)),
+            may_expand_graph=True,
+        )
+
+    @classmethod
+    def execute(cls, first: int) -> Expansion:
+        graph = ExpansionBuilder()
+        child = graph.node("demand.consume", "child", value=graph.external("source", "expensive"))
+        return graph.finalize(result=child.out("result"))
+
+
+NODES = [Components, Consume, CountingComponents, LazyBoth, ExpandSecond]
 
 
 @pytest.mark.parametrize("worker_kind", ["in-process", "isolated", "remote"])
@@ -110,6 +181,14 @@ def test_later_run_makes_previously_unneeded_output(tmp_path: Path, worker_kind:
             later = await engine.run(graph, ["expensive"])
             assert later.outputs["expensive"]["result"].resolve() == 249
             assert set(later.executed) == {"source", "expensive"}
+            recovered = await engine.run(graph, ["cheap", "expensive"])
+            assert {
+                name: value["result"].resolve() for name, value in recovered.outputs.items()
+            } == {
+                "cheap": 51,
+                "expensive": 249,
+            }
+            assert "source" in recovered.cached
             direct = await engine.run(graph, ["source"])
             assert {name: value.resolve() for name, value in direct.outputs["source"].items()} == {
                 "cheap": 17,
@@ -118,6 +197,90 @@ def test_later_run_makes_previously_unneeded_output(tmp_path: Path, worker_kind:
             smaller = await engine.run(graph, ["cheap"])
             assert smaller.outputs["cheap"]["result"].resolve() == 51
             assert set(smaller.cached) == {"source", "cheap"}
+        finally:
+            await worker.close()
+            if service is not None:
+                await stop_service(service)
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("idempotent", [False, True])
+@pytest.mark.parametrize("worker_kind", ["in-process", "isolated", "remote"])
+@pytest.mark.parametrize("dynamic_kind", ["lazy", "expansion"])
+def test_dynamic_demand_grows_without_repeating_side_effects(
+    tmp_path: Path, worker_kind: str, idempotent: bool, dynamic_kind: str
+) -> None:
+    from test_remote import TOKEN, start_service, stop_service
+
+    async def scenario() -> None:
+        registry = TypeRegistry()
+        register_core_types(registry)
+        service = None
+        worker: InProcessWorker | IsolatedWorker | RemoteWorker
+        if worker_kind == "in-process":
+            CountingComponents.calls = 0
+            worker = InProcessWorker(build_node_types(NODES), registry)
+        else:
+            manifest = tmp_path / "dinkster-pack.toml"
+            manifest.write_text(
+                '[pack]\nname = "demand"\nnamespaces = ["demand"]\n'
+                '[pack.entry]\nnodes = "tests.test_needed_outputs:NODES"\n',
+                encoding="ascii",
+            )
+            root = Path(__file__).resolve().parent.parent
+            if worker_kind == "isolated":
+                worker = IsolatedWorker(manifest, registry, extra_env={"PYTHONPATH": str(root)})
+            else:
+                service, host, port = await start_service(manifest, tmp_path, pythonpath=(root,))
+                worker = RemoteWorker(host, port, TOKEN, registry, name="demand")
+        try:
+            await worker.start()
+            events: list[EngineEvent] = []
+            engine = Engine(
+                schemas=build_schemas(NODES),
+                worker=worker,
+                registry=registry,
+                cache=MemoryLRUCache(),
+                on_event=events.append,
+            )
+            source = "demand.components" if idempotent else "demand.counting"
+            graph = Graph(
+                {
+                    "source": GraphNode(source),
+                    "lazy": GraphNode(
+                        "demand.lazy",
+                        {"first": Link("source", "cheap"), "second": Link("source", "expensive")},
+                    ),
+                    "expansion": GraphNode("demand.expand", {"first": Link("source", "cheap")}),
+                    "static": GraphNode("demand.consume", {"value": Link("source", "cheap")}),
+                }
+            )
+            result = await engine.run(graph, [dynamic_kind])
+            assert result.outputs[dynamic_kind]["result"].resolve() == (
+                (100 if idempotent else 84) if dynamic_kind == "lazy" else 249
+            )
+            assert result.executed.count("source") == (2 if idempotent else 1)
+            unmade = [
+                event.detail["unmadeOutputs"]
+                for event in events
+                if event.kind == "node_finished" and event.node_id == "source"
+            ]
+            assert unmade == ([["expensive"], []] if idempotent else [[]])
+            static = await engine.run(
+                Graph({key: node for key, node in graph.nodes.items() if key != "expansion"}),
+                ["static"],
+            )
+            assert static.outputs["static"]["result"].resolve() == (51 if idempotent else 6)
+            if idempotent:
+                assert "source" in static.cached
+            else:
+                source_event = next(
+                    event
+                    for event in reversed(events)
+                    if event.kind == "node_finished" and event.node_id == "source"
+                )
+                assert source_event.detail["unmadeOutputs"] == ["expensive"]
         finally:
             await worker.close()
             if service is not None:
@@ -173,5 +336,82 @@ def test_caller_and_region_bindings_select_only_needed_outputs() -> None:
             and event.node_id.startswith("region[")
         ]
         assert observations == [["expensive"], ["expensive"]]
+
+    run_scenario(scenario())
+
+
+def test_concurrent_requests_coalesce_after_output_demand_grows() -> None:
+    async def scenario() -> None:
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        waiting = {name: asyncio.Event() for name in ("second", "third")}
+        calls = 0
+
+        class PausedComponents(Node):
+            @classmethod
+            def define_schema(cls) -> NodeSchema:
+                return Components.define_schema()
+
+            @classmethod
+            async def execute(cls) -> Mapping[str, object]:
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    entered.set()
+                    await release.wait()
+                return Components.execute()
+
+        def observe(event: EngineEvent) -> None:
+            if event.kind == "run_started" and event.run_id in waiting:
+                waiting[event.run_id].set()
+
+        registry = TypeRegistry()
+        register_core_types(registry)
+        worker = InProcessWorker(build_node_types([PausedComponents]), registry)
+        engine = Engine(
+            schemas=build_schemas([PausedComponents]),
+            worker=worker,
+            registry=registry,
+            cache=MemoryLRUCache(),
+            on_event=observe,
+        )
+        graph = Graph({"source": GraphNode("demand.components")})
+        tasks = [
+            asyncio.create_task(
+                engine.run(graph, ["source"], requested_outputs={"source": ["cheap"]})
+            )
+        ]
+        try:
+            await entered.wait()
+            for name in waiting:
+                tasks.append(
+                    asyncio.create_task(
+                        engine.run(
+                            graph,
+                            ["source"],
+                            run_id=name,
+                            requested_outputs={"source": ["expensive"]},
+                        )
+                    )
+                )
+            await asyncio.gather(*(event.wait() for event in waiting.values()))
+            release.set()
+            results = await asyncio.gather(*tasks)
+            assert results[0].outputs["source"]["cheap"].resolve() == 17
+            assert [result.outputs["source"]["expensive"].resolve() for result in results[1:]] == [
+                83,
+                83,
+            ]
+            assert calls == 2
+            replay = await engine.run(graph, ["source"])
+            assert {name: value.resolve() for name, value in replay.outputs["source"].items()} == {
+                "cheap": 17,
+                "expensive": 83,
+            }
+            assert replay.executed == ()
+        finally:
+            release.set()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await worker.close()
 
     run_scenario(scenario())

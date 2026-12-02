@@ -24,6 +24,8 @@ do not apply and updating one may require restarting the inference process.
 Inside `execute()`, `needed_outputs()` from `dinkster_api.v1` returns a
 frozen set of the elaborated output ids needed by the invocation. `None`
 means all outputs are needed, including ordinary calls outside an engine.
+In dynamic graphs, non-idempotent and run-controlling nodes are asked for all
+outputs so that a later consumer cannot repeat a side effect.
 Existing nodes can ignore the query and keep returning every output.
 
 ```python
@@ -48,7 +50,8 @@ be target node ids; each selection contains unique declared output ids.
 Region output bindings request only their corresponding body outputs, with
 state and loop conditions retained for iteration. A cached result is reusable only when it
 contains every output the new invocation needs. Otherwise the node executes
-again. The value of an output that is made must not depend on which other
+again with the union of the old and new demand, retaining the fuller result.
+The value of an output that is made must not depend on which other
 outputs were requested, so complete cached results can serve smaller requests.
 
 Start from [dinkster-pack-template](https://github.com/Kosinkadink/dinkster-pack-template).

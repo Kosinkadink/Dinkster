@@ -45,7 +45,6 @@ from dinkster_graph import (
     Link,
     RegionNode,
     TypedLiteral,
-    dependency_map,
     elaborate_graph,
     graph_from_wire,
     graph_output_types,
@@ -1781,7 +1780,7 @@ class Engine:
         pinned: list[str],
         export_snapshot: ExportSnapshot | None,
         prefix: str = "",
-        ensure_node: Callable[[str], Awaitable[None]] | None = None,
+        ensure_node: Callable[[str, Sequence[str]], Awaitable[None]] | None = None,
         cache_enabled: bool = True,
         cache_scope: str | None = None,
         resolve_expansion: Callable[[str, CachedResult], Awaitable[Mapping[str, Value]]]
@@ -1960,7 +1959,17 @@ class Engine:
                     break
                 assert ensure_node is not None
                 await asyncio.gather(
-                    *(ensure_node(producer) for producer in producers if producer not in produced)
+                    *(
+                        ensure_node(
+                            producer,
+                            tuple(
+                                lazy_links[name].output_id
+                                for name in new
+                                if lazy_links[name].node_id == producer
+                            ),
+                        )
+                        for producer in producers
+                    )
                 )
         else:
             inputs = await self._resolve_inputs_lazy(graph, node_id, schema, produced, demanded)
@@ -2101,6 +2110,12 @@ class Engine:
                 output_types,
             )
             if not self._cache_hit_valid(schema, outputs, output_types, needed_outputs):
+                if needed_outputs is not None and self._cache_hit_valid(
+                    schema, outputs, output_types, ()
+                ):
+                    needed_outputs = tuple(sorted(set(needed_outputs) | set(outputs)))
+                if self._inflight.get(key) not in (None, inflight):
+                    continue
                 break
             # Dead-owner check FIRST: a known-unresolvable result must not
             # take pins it would only hold until run cleanup.
@@ -2155,6 +2170,15 @@ class Engine:
                     if isinstance(reported_layer, str):
                         cache_layer = reported_layer
             entry_problem: str | None = None
+            if (
+                hit is not None
+                and needed_outputs is not None
+                and self._cache_hit_valid(schema, hit, output_types, ())
+                and self._dead_owner(hit) is None
+            ):
+                # Recompute the union so a later narrow request cannot replace
+                # an already-made output with an unmade one in the cache.
+                needed_outputs = tuple(sorted(set(needed_outputs) | set(hit)))
             if hit is not None and not self._cache_hit_valid(
                 schema, hit, output_types, needed_outputs
             ):
@@ -2688,13 +2712,8 @@ class Engine:
             return
 
         tasks: dict[str, asyncio.Task[None]] = {}
-        references = (
-            None
-            if has_expansion
-            else _ProducedReferences(
-                dependency_map(graph, initial_targets), initial_targets, produced
-            )
-        )
+        demands: dict[str, set[str]] = {}
+        active: set[str] = set()
         expansion_calls: dict[str, int] = {}
         expansion_scopes: dict[str, str] = {}
         rerun_nodes: set[str] = set()
@@ -2873,6 +2892,20 @@ class Engine:
             expansion_demands.update(
                 (node_id, ordinary_dependencies(node_id)) for node_id in children
             )
+            for _, binding in expansion.bindings:
+                if isinstance(binding, (LocalOutputRef, ExternalOutputRef)):
+                    child = (
+                        ids[binding.local_node_id]
+                        if isinstance(binding, LocalOutputRef)
+                        else binding.node_id
+                    )
+                    output_id, _ = referenced_output(
+                        binding, child, graph, effective, self._schemas_for(run_id)
+                    )
+                    activate(child, (output_id,))
+            for child in children:
+                if effective[child].output_node:
+                    activate(child, tuple(out.id for out in effective[child].outputs))
             await asyncio.gather(*(ensure_node(node_id) for node_id in sorted(targets)))
             outputs = dict(entry.outputs)
             for name, binding in expansion.bindings:
@@ -2926,17 +2959,21 @@ class Engine:
             nonlocal declaration_graph, output_declarations
             node = graph.nodes[node_id]
 
-            async def ensure_input(dependency: str) -> None:
-                if dependency not in current_dependencies.get(node_id, set()):
-                    await ensure_node(dependency)
+            async def ensure_input(dependency: str, outputs: Sequence[str]) -> None:
+                if dependency in graph.nodes and dependency not in current_dependencies.get(
+                    node_id, set()
+                ):
+                    await ensure_node(dependency, outputs)
 
             if isinstance(node, GraphNode) and node_id not in planned:
                 await self._prepare_node_types(run_id, (node.node_type,))
             while True:
                 snapshot = graph
-                await asyncio.gather(
-                    *(ensure_node(dep) for dep in sorted(ordinary_dependencies(node_id)))
-                )
+                dependencies = ordinary_dependencies(node_id)
+                for value in graph.nodes[node_id].inputs.values():
+                    if isinstance(value, Link) and value.node_id in dependencies:
+                        activate(value.node_id, (value.output_id,))
+                await asyncio.gather(*(ensure_node(dep) for dep in sorted(dependencies)))
                 if graph is snapshot:
                     break
             node = graph.nodes[node_id]
@@ -3002,20 +3039,58 @@ class Engine:
                     output_declarations,
                     region_ports,
                     round_numbers,
+                    needed_outputs=(
+                        tuple(sorted(demands[node_id]))
+                        if effective[node_id].idempotent
+                        and not effective[node_id].execution_context
+                        and not effective[node_id].may_expand_graph
+                        else None
+                    ),
                 )
-            # A future fragment may refer to any completed node, including a
-            # non-idempotent one. Such values must survive until the run ends.
-            if references is not None:
-                references.finished(node_id)
 
-        async def ensure_node(node_id: str) -> None:
-            task = tasks.get(node_id)
-            if task is None:
-                task = asyncio.create_task(run_one(node_id))
-                tasks[node_id] = task
-            await asyncio.shield(task)
+        def activate(node_id: str, outputs: Sequence[str] = ()) -> None:
+            demands.setdefault(node_id, set()).update(outputs)
+            if node_id in active:
+                return
+            active.add(node_id)
+            if node_id in effective:
+                demands[node_id].update(out.id for out in effective[node_id].outputs if out.preview)
+            node = graph.nodes[node_id]
+            dependencies = ordinary_dependencies(node_id)
+            for value in node.inputs.values():
+                if isinstance(value, Link) and value.node_id in dependencies:
+                    activate(value.node_id, (value.output_id,))
+
+        async def ensure_node(node_id: str, outputs: Sequence[str] = ()) -> None:
+            activate(node_id, outputs)
+            while True:
+                task = tasks.get(node_id)
+                if task is None:
+                    task = asyncio.create_task(run_one(node_id))
+                    tasks[node_id] = task
+                await asyncio.shield(task)
+                if demands[node_id] <= produced[node_id].keys():
+                    return
+                # Another lazy round or fragment can grow demand while the
+                # first invocation is in flight. Its inputs stay live until
+                # the run ends so an idempotent producer can make the union.
+                if tasks.get(node_id) is task:
+                    del tasks[node_id]
 
         try:
+            for node_id in initial_targets:
+                node = graph.nodes[node_id]
+                selected = (requested_outputs or {}).get(node_id)
+                activate(
+                    node_id,
+                    tuple(
+                        region_interface(node, self._schemas_for(run_id))
+                        if isinstance(node, RegionNode)
+                        else (out.id for out in effective[node_id].outputs)
+                    )
+                    if selected is None
+                    else selected,
+                )
             await asyncio.gather(*(ensure_node(node_id) for node_id in initial_targets))
         except BaseException:
             for task in tasks.values():
@@ -3724,6 +3799,12 @@ class Engine:
         )
         graph = migrate_node_replacements(graph, runtime.schemas or self._schemas)
         graph = snapshot_graph(graph)
+        targets = tuple(targets)
+        requested_outputs = (
+            None
+            if requested_outputs is None
+            else {node_id: tuple(ids) for node_id, ids in requested_outputs.items()}
+        )
         if runtime.resolve_providers is not None:
             graph = runtime.resolve_providers(graph)
         if not runtime.graph_compiler_registry.contributions:
