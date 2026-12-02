@@ -2323,13 +2323,13 @@ def test_active_environment_is_explicit_and_does_not_bind_projects(
 
 
 @pytest.mark.parametrize("managed,selected", [(False, False), (True, False), (True, True)])
-@pytest.mark.parametrize("installation", [False, True])
+@pytest.mark.parametrize("installation", [False, True, "other-library", "unknown"])
 def test_project_runs_record_managed_snapshot_without_reassigning(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     managed: bool,
     selected: bool,
-    installation: bool,
+    installation: bool | str,
 ) -> None:
     from datetime import UTC, datetime
 
@@ -2355,7 +2355,13 @@ def test_project_runs_record_managed_snapshot_without_reassigning(
             }
         )
     )
-    register_installation(store, tmp_path / "current", [old, new])
+    if installation == "other-library":
+        (old / "environment.json").write_text(
+            json.dumps({"libraryRoot": str(tmp_path / "other-library")})
+        )
+    register_installation(
+        store, tmp_path / "current", [new] if installation == "unknown" else [old, new]
+    )
     # A pruned release still belongs to its installation; an independent one does not.
     for child in old.iterdir():
         child.unlink()
@@ -2430,7 +2436,7 @@ def test_project_runs_record_managed_snapshot_without_reassigning(
                             break
                         await asyncio.sleep(0.01)
                 after = (await (await client.get("/api/projects/default")).json())["project"]
-                if managed and (index >= 4 or (index == 2 and not installation)):
+                if managed and (index >= 4 or (index == 2 and installation is not True)):
                     assert job["state"] == "failed"
                     assert ("another installation" if index != 5 else "cannot identify") in (
                         job["error"]["message"]
