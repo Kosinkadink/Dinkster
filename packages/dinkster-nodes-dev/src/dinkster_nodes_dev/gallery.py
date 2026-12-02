@@ -40,15 +40,20 @@ from dinkster_api.v1 import (
     AssetWidget,
     BooleanWidget,
     ComboWidget,
+    Formula,
     Input,
     Node,
     NodeSchema,
     NumberWidget,
     Output,
+    Rule,
     SaveTargetWidget,
+    SlotValue,
     StringWidget,
+    TypeChoice,
     TypeExpr,
     TypeRegistry,
+    Variant,
     register_asset_type,
     register_save_target_type,
     resolver_from_env,
@@ -409,6 +414,57 @@ class GalleryLists(Node):
         return cls.outputs(list_out=list(list_req))
 
 
+class GalleryImagePass(Node):
+    @classmethod
+    def define_schema(cls) -> NodeSchema:
+        return NodeSchema(
+            node_type="dev.gallery.image_pass",
+            display_name="Test node: Image pass through",
+            category="dev/gallery",
+            body=(
+                TypeChoice(
+                    "source",
+                    variants=(Variant("one", IMAGE), Variant("many", TypeExpr.list_of(IMAGE))),
+                    type_variable="T",
+                    default="one",
+                ),
+                Output("image", TypeExpr.variable("T"), preview=True),
+            ),
+        )
+
+    @classmethod
+    def execute(cls, *, source: SlotValue) -> Mapping[str, object]:
+        return cls.outputs(image=source.value)
+
+
+class GalleryPairLists(Node):
+    @classmethod
+    def define_schema(cls) -> NodeSchema:
+        integers = TypeExpr.list_of(INT)
+        return NodeSchema(
+            node_type="dev.gallery.pair_lists",
+            display_name="Test node: Pair lists",
+            category="dev/gallery",
+            description="Test node. Pair positions up to the shorter list's length.",
+            body=(
+                Input("left", integers),
+                Input("right", integers),
+                Output("pairs", TypeExpr.list_of(integers)),
+            ),
+            validate=(
+                Rule(
+                    Formula("list_count(left) == list_count(right)"),
+                    "These lists have different lengths.",
+                    severity="warning",
+                ),
+            ),
+        )
+
+    @classmethod
+    def execute(cls, *, left: Sequence[int], right: Sequence[int]) -> Mapping[str, object]:
+        return cls.outputs(pairs=[[a, b] for a, b in zip(left, right, strict=False)])
+
+
 class GalleryMatch(Node):
     """One match template T through input and output: the template ships
     two instances, one solved by a connection and one left open."""
@@ -470,6 +526,8 @@ GALLERY_NODES: list[type[Node]] = [
     GallerySource,
     GallerySockets,
     GalleryLists,
+    GalleryImagePass,
+    GalleryPairLists,
     GalleryMatch,
     GalleryExoticOut,
 ]

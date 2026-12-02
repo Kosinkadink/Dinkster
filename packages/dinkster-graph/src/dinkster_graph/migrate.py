@@ -149,6 +149,16 @@ def _apply_case(
     }
     for local_id, helper in case.nodes or ():
         inputs[local_id].update(dict(helper.values))
+    automatic_inputs: dict[str, set[str]] = {
+        local_id: {
+            spec.id
+            for spec in schemas[target_type].inputs
+            if spec.default is not None and spec.automatic is not None
+        }
+        for local_id, (_, target_type) in targets.items()
+    }
+    for local_id, helper in case.nodes or ():
+        automatic_inputs[local_id].difference_update(dict(helper.values))
     fixed_seeds: dict[str, set[str]] = {local_id: set() for local_id in targets}
     consumed_connections: set[str] = set()
 
@@ -166,6 +176,9 @@ def _apply_case(
         present, value = _mapped_value(mapping, source)
         if present:
             inputs[local_id][port] = value
+            automatic_inputs[local_id].discard(port)
+            if mapping.kind != "constant" and mapping.input in source.automatic_inputs:
+                automatic_inputs[local_id].add(port)
             if mapping.kind != "constant" and mapping.input in source.fixed_seed_inputs:
                 fixed_seeds[local_id].add(port)
             consume(mapping.input, mapping)
@@ -236,6 +249,7 @@ def _apply_case(
                         ) from None
                 source_inputs: dict[str, object] = {}
                 source_variants: dict[str, str] = {}
+                source_automatic: set[str] = set()
                 for input_id in mapping.source_template:
                     path = (
                         prefix
@@ -244,6 +258,8 @@ def _apply_case(
                     )
                     if path in source.inputs:
                         source_inputs[input_id] = source.inputs[path]
+                        if path in source.automatic_inputs:
+                            source_automatic.add(input_id)
                     if path in source.slot_variants:
                         source_variants[input_id] = source.slot_variants[path]
                 for _, value_mapping in mapping.inputs:
@@ -261,6 +277,7 @@ def _apply_case(
                             source,
                             inputs=source_inputs,
                             slot_variants=source_variants,
+                            automatic_inputs=frozenset(source_automatic),
                             fixed_seed_inputs=tuple(
                                 input_id
                                 for input_id in mapping.source_template
@@ -280,11 +297,20 @@ def _apply_case(
                 port = f"{member_path}.{spec.id}" if family.records else member_path
                 if spec.default is not None:
                     inputs[local_id][port] = spec.default
+                    automatic_inputs[local_id].discard(port)
+                    if spec.automatic is not None:
+                        automatic_inputs[local_id].add(port)
             for input_id, value_mapping in mappings:
                 port = f"{member_path}.{input_id}" if family.records else member_path
                 present, value = _mapped_value(value_mapping, member_source)
                 if present:
                     inputs[local_id][port] = value
+                    automatic_inputs[local_id].discard(port)
+                    if (
+                        value_mapping.kind != "constant"
+                        and value_mapping.input in member_source.automatic_inputs
+                    ):
+                        automatic_inputs[local_id].add(port)
                     if (
                         value_mapping.kind != "constant"
                         and value_mapping.input in member_source.fixed_seed_inputs
@@ -293,6 +319,9 @@ def _apply_case(
             if suffix in spread_items:
                 port = f"{member_path}.{mapping.member_input}" if family.records else member_path
                 inputs[local_id][port] = spread_items[suffix]
+                automatic_inputs[local_id].discard(port)
+                if mapping.source_input in source.automatic_inputs:
+                    automatic_inputs[local_id].add(port)
                 if mapping.source_input in source.fixed_seed_inputs:
                     fixed_seeds[local_id].add(port)
     for input_id, value in source.inputs.items():
@@ -306,6 +335,7 @@ def _apply_case(
         from_local, output = address(internal.from_address)
         to_local, port = address(internal.to)
         inputs[to_local][port] = Link(targets[from_local][0], output)
+        automatic_inputs[to_local].discard(port)
         fixed_seeds[to_local].discard(port)
 
     outputs: dict[str, Link] = {}
@@ -353,8 +383,10 @@ def _apply_case(
             literal=literal_value,
         )
         for spec in effective.inputs:
-            if spec.default is not None:
-                inputs[local_id].setdefault(spec.id, spec.default)
+            if spec.default is not None and spec.id not in inputs[local_id]:
+                inputs[local_id][spec.id] = spec.default
+                if spec.automatic is not None:
+                    automatic_inputs[local_id].add(spec.id)
             value = inputs[local_id].get(spec.id)
             stamp = _UNION_STAMPS.get(type(value)) if spec.type.kind == "union" else None
             # A plain literal needs a concrete input; on a union it carries its member type.
@@ -366,6 +398,7 @@ def _apply_case(
             output_members=membership,
             slot_variants=variants[local_id],
             schema_signature=schema_signature(schemas[target_type]),
+            automatic_inputs=frozenset(automatic_inputs[local_id]),
             fixed_seed_inputs=tuple(sorted(fixed_seeds[local_id])),
         )
     target_ids = {target_id for target_id, _ in targets.values()}

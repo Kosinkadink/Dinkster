@@ -1452,6 +1452,8 @@ def _signature_row(
         entry["rows"] = _signature_rows(row.rows, schema, strip)
         if row.type_variable:
             entry["typeVariable"] = row.type_variable
+        if row.default is not None:
+            entry["default"] = row.default
         return entry
     assert isinstance(row, body.Described)
     entry = {
@@ -2179,20 +2181,34 @@ def _rule_to_wire(rule: body.Rule, wire_version: int) -> dict[str, object]:
     if rule.fix:
         wire["fix"] = _steps_to_wire(rule.fix, wire_version)
         wire["fixLabel"] = rule.fix_label
+    if rule.severity is not None:
+        wire["severity"] = rule.severity
+    if rule.automatic_fix is not None:
+        wire["automaticFix"] = rule.automatic_fix
     return wire
 
 
 def _rule_from_wire(value: object, wire_version: int) -> body.Rule:
     data = _expect_object(value, "rule")
-    _reject_unknown_fields(data, frozenset({"check", "message", "fix", "fixLabel"}), "rule")
+    _reject_unknown_fields(
+        data, frozenset({"check", "message", "fix", "fixLabel", "severity", "automaticFix"}), "rule"
+    )
     check = _formula_from_wire(data.get("check"), "rule.check")
     if not isinstance(check, body.Formula):
         raise ValueError("rule.check is a formula")
+    severity = data.get("severity")
+    if "severity" in data and severity not in ("error", "warning"):
+        raise ValueError("rule.severity is error or warning")
+    automatic_fix = data.get("automaticFix")
+    if "automaticFix" in data and automatic_fix != "itemOutsideList":
+        raise ValueError("rule.automaticFix is itemOutsideList")
     return body.Rule(
         check,
         _expect_str(data.get("message"), "rule.message"),
         _steps_from_wire(data.get("fix", []), "rule.fix", wire_version),
         _expect_str(data.get("fixLabel", ""), "rule.fixLabel"),
+        cast("Literal['error', 'warning'] | None", severity),
+        cast("Literal['itemOutsideList'] | None", automatic_fix),
     )
 
 
@@ -2420,6 +2436,8 @@ def body_row_to_wire(row: body.BodyRow | body.Use, wire_version: int) -> dict[st
         wire["required"] = bool(row.required)
         if row.type_variable:
             wire["typeVariable"] = row.type_variable
+        if row.default is not None:
+            wire["default"] = row.default
         return wire
     assert isinstance(row, body.Described)
     wire = _common_to_wire(row, {"kind": "described", "id": row.id})
@@ -2598,7 +2616,15 @@ def body_row_from_wire(data: dict[str, Any], wire_version: int) -> body.BodyRow 
             **cast("Any", _common_from_wire(rest, "choice")),
         )
     if kind == "typeChoice":
-        allowed = _COMMON | {"id", "variants", "type", "rows", "required", "typeVariable"}
+        allowed = _COMMON | {
+            "id",
+            "variants",
+            "type",
+            "rows",
+            "required",
+            "typeVariable",
+            "default",
+        }
         _reject_unknown_fields(rest, frozenset(allowed), "typeChoice")
         variants: list[body.Variant] | None = None
         if "variants" in rest:
@@ -2630,6 +2656,9 @@ def body_row_from_wire(data: dict[str, Any], wire_version: int) -> body.BodyRow 
             rows=_rows_from_wire(rest.get("rows", []), "typeChoice.rows", wire_version),
             required=_expect_bool(rest.get("required"), "typeChoice.required"),
             type_variable=_expect_str(rest.get("typeVariable", ""), "typeChoice.typeVariable"),
+            default=None
+            if "default" not in rest
+            else _expect_str(rest["default"], "typeChoice.default"),
             **cast("Any", _common_from_wire(rest, "typeChoice")),
         )
     if kind == "described":

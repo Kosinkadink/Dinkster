@@ -1886,11 +1886,22 @@ def test_setup_job_is_shared_between_screens_and_finishes_cleanup_before_cancell
 
 
 @pytest.mark.parametrize(
-    ("torch", "cuda"),
-    [("2.14.1+cu132", "13.2"), ("2.9.1+cu126", "12.6"), ("2.14.1+cpu", None), (None, None)],
+    ("torch", "library"),
+    [
+        ("2.14.1+cu132", {"name": "CUDA", "version": "13.2"}),
+        ("2.9.1+cu126", {"name": "CUDA", "version": "12.6"}),
+        ("2.14.0+rocm10.2.0", {"name": "ROCm", "version": "10.2.0"}),
+        ("2.14.1+xpu", {"name": "Intel oneAPI", "version": "2026.1.0"}),
+        ("2.14.1+cpu", None),
+        ("2.14.1", None),
+        (None, None),
+    ],
 )
 def test_setup_details_follow_the_selected_build_not_the_planning_host(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, torch: str | None, cuda: str | None
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    torch: str | None,
+    library: dict[str, str] | None,
 ) -> None:
     from dinkster_supervisor import environment_hardware
 
@@ -1907,7 +1918,12 @@ def test_setup_details_follow_the_selected_build_not_the_planning_host(
             "second": {
                 **common,
                 "python": "3.13.8",
-                "wheels": [{"name": "torch", "version": torch}] if torch else [],
+                "wheels": [
+                    {"name": "torch", "version": torch},
+                    {"name": "intel-sycl-rt", "version": "2026.1.0"},
+                ]
+                if torch
+                else [],
             },
         },
         channel=SimpleNamespace(engine_release="release", base_for=lambda variant: variant),
@@ -1934,7 +1950,7 @@ def test_setup_details_follow_the_selected_build_not_the_planning_host(
             assert (await first.json())["plan"]["buildDetails"] == {
                 "python": "3.14.10",
                 "pytorch": "2.8.0+cpu",
-                "cuda": None,
+                "graphicsLibrary": None,
                 "dinkster": "0.0.19.dev123",
             }
             second = await client.get(
@@ -1945,7 +1961,7 @@ def test_setup_details_follow_the_selected_build_not_the_planning_host(
                 {
                     "python": "3.13.8",
                     "pytorch": torch,
-                    "cuda": cuda,
+                    "graphicsLibrary": library,
                     "dinkster": "0.0.19.dev123",
                 }
                 if torch
