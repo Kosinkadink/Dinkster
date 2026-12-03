@@ -62,6 +62,12 @@ def decoded_file_facts(
             value = source[name]
             if value is not None:
                 facts[name] = float(cast(float | Fraction, value))
+        # A run keeps the frames whose stream ticks fall in a trim's window, so
+        # a picture before a run needs the ticks and where the stream starts.
+        time_base = cast("Fraction | None", source.get("time_base"))
+        if time_base:
+            facts["tickRate"] = float(1 / time_base)
+            facts["startTime"] = float(cast(Fraction, source.get("start_time") or 0))
         return facts, reason
     if media_type.startswith("audio/"):
         duration = probe_audio_handle(handle).get("duration")
