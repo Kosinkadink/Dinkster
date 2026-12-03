@@ -29,7 +29,7 @@ _PACKET_TYPES = (GEOMETRY_TYPE, FACE_LANDMARKS_TYPE, MHR_POSE_DATA_TYPE, KIMODO_
 def _validate_geometry(packet: dict[str, Any]) -> None:
     """Pixel-aligned views with pixel-space cameras and optional world-to-camera poses."""
     image = packet.get("image")
-    shape = tuple(getattr(image, "shape", ()))
+    shape = tuple(cast("tuple[int, ...]", getattr(image, "shape", ())))
     if len(shape) != 4 or shape[-1] != 3 or any(n <= 0 for n in shape):
         raise ValueError("geometry requires a BHWC source image with three channels")
     batch, height, width, _ = shape
