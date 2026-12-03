@@ -71,6 +71,7 @@ if TYPE_CHECKING:
         Rule,
         Step,
         TextOrFormula,
+        Upstream,
     )
 
 TypeExprKind = Literal[
@@ -1574,7 +1575,7 @@ class Input:
     read_only: FlagOrFormula = False
     disabled: FlagOrFormula = False
     disabled_reason: TextOrFormula = ""
-    automatic: Formula | Lookup | None = None
+    automatic: Formula | Lookup | Upstream | None = None
     sent: bool = True
     list_count_of: str | None = None
     """Store a known list input's count with the causing editor command.
@@ -1619,8 +1620,11 @@ class Input:
     formula or a lookup the editor works out to show and the host works out
     again when a run is queued. When it cannot be worked out the field's
     ``default`` is used, so a field that declares it must declare a default.
-    A formula form joins both signatures; a lookup form joins neither. The
-    value worked out is the field's value for the run.
+    An upstream form is found by the editor alone and sent as a stored value;
+    its field is optional with no default, and is absent from a run when
+    nothing was found. A formula form joins both signatures; a lookup or an
+    upstream form joins neither. The value worked out is the field's value
+    for the run.
 
     ``on_edit`` holds the steps the host applies with the user's own change of
     this field, in the same undo step. The engine never runs them.

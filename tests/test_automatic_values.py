@@ -33,8 +33,9 @@ from dinkster_schema import (
     build_node_types,
     build_schemas,
 )
-from dinkster_schema.body import Formula, Lookup, State, lookup
+from dinkster_schema.body import Formula, Lookup, State, Upstream, lookup
 from dinkster_schema.model import AssetWidget, NumberWidget
+from dinkster_schema.wire import schema_from_wire, schema_signature, schema_to_wire
 from dinkster_server import STATE_KEY, Principal, ServerLibrary, create_app
 from dinkster_server.auth import StaticBearerAuthenticator
 from dinkster_server.history import HistoryStore, record_from_job
@@ -188,7 +189,28 @@ class FileFacts(Node):
         return cls.outputs(width_out=width)
 
 
-NODES = [FrameRate, Number, LookedUp, FromFile, Unreadable, FileFacts]
+class SettingsText(Node):
+    received: list[object] = []
+
+    @classmethod
+    def define_schema(cls) -> NodeSchema:
+        return NodeSchema(
+            node_type="test.settings_text",
+            output_node=True,
+            body=(
+                Input("value", FLOAT, default=1.0),
+                Input("prompt", STRING, required=False, automatic=Upstream("value", "prompt")),
+                Output("out", FLOAT),
+            ),
+        )
+
+    @classmethod
+    def execute(cls, *, value: float, prompt: str | None = None) -> Mapping[str, object]:
+        cls.received.append(prompt)
+        return cls.outputs(out=value)
+
+
+NODES = [FrameRate, Number, LookedUp, FromFile, Unreadable, FileFacts, SettingsText]
 SCHEMAS = build_schemas(NODES)
 
 
@@ -262,6 +284,38 @@ def make_engine(on_event: object = None) -> Engine:
             lambda: (Input("min", FLOAT, default=1.0, automatic=Formula("min(min, 1)")),),
             r"automatic fields read each other \(min -> min\)",
         ),
+        (
+            lambda: (
+                Input("image", TypeExpr.concrete("IMAGE")),
+                Input("seed", INT, default=0, required=False, automatic=Upstream("image", "seed")),
+            ),
+            "an Upstream automatic needs an optional field with no default",
+        ),
+        (
+            lambda: (
+                Input("image", TypeExpr.concrete("IMAGE")),
+                Input("seed", INT, automatic=Upstream("image", "seed")),
+            ),
+            "an Upstream automatic needs an optional field with no default",
+        ),
+        (
+            lambda: (
+                Input("image", TypeExpr.concrete("IMAGE")),
+                Input("cfg", INT, required=False, automatic=Upstream("image", "cfg")),
+            ),
+            "the cfg setting needs a decimal number field, not INT",
+        ),
+        (
+            lambda: (Input("seed", INT, required=False, automatic=Upstream("image", "seed")),),
+            "Upstream input 'image' names no input",
+        ),
+        (
+            lambda: (
+                Input("image", TypeExpr.concrete("IMAGE")),
+                Input("width", INT, required=False, automatic=Upstream("image", "width")),  # type: ignore[arg-type]
+            ),
+            "Upstream setting is one of prompt, negative_prompt, seed",
+        ),
     ],
 )
 def test_a_pack_with_an_automatic_field_it_cannot_hold_is_refused(
@@ -269,6 +323,24 @@ def test_a_pack_with_an_automatic_field_it_cannot_hold_is_refused(
 ) -> None:
     with pytest.raises(ValueError, match=message):
         NodeSchema("test.refused", body=rows())  # type: ignore[operator]
+
+
+def test_an_upstream_automatic_round_trips_the_wire_and_joins_no_signature() -> None:
+    def schema(automatic: Upstream | None) -> NodeSchema:
+        return NodeSchema(
+            "test.settings",
+            body=(
+                Input("image", TypeExpr.concrete("IMAGE")),
+                Input("model", TypeExpr.concrete(ASSET_TYPE), required=False, automatic=automatic),
+            ),
+        )
+
+    upstream = schema(Upstream("image", "model"))
+    wire = schema_to_wire(upstream)
+    rows = cast("list[dict[str, Any]]", wire["body"])
+    assert rows[1]["automatic"] == {"upstream": "model", "input": "image"}
+    assert schema_from_wire(wire) == upstream
+    assert schema_signature(upstream) == schema_signature(schema(None))
 
 
 def _submit(graph: Graph, job_id: str, targets: Sequence[str] = ("n",)) -> dict[str, object]:
@@ -362,6 +434,25 @@ def test_a_value_that_cannot_be_worked_out_runs_with_the_default() -> None:
             job = await _finished(client, "2")
             assert job["automaticValues"][0]["reason"] == "unknown"  # type: ignore[index]
             assert FrameRate.received == [24.0, 24.0]
+
+    run_scenario(scenario())
+
+
+def test_an_upstream_field_is_absent_unless_a_value_is_sent() -> None:
+    async def scenario() -> None:
+        SettingsText.received.clear()
+        async with TestClient(TestServer(create_app(make_engine, SCHEMAS))) as client:
+            empty = Graph({"n": GraphNode("test.settings_text", {})})
+            await client.post("/api/jobs", json=_submit(empty, "1"))
+            job = await _finished(client, "1")
+            assert job["state"] == "completed", job
+            assert "automaticValues" not in job
+            sent = Graph({"n": GraphNode("test.settings_text", {"prompt": "a cat"})})
+            await client.post("/api/jobs", json=_submit(sent, "2"))
+            job = await _finished(client, "2")
+            assert job["state"] == "completed", job
+            assert "automaticValues" not in job
+            assert SettingsText.received == [None, "a cat"]
 
     run_scenario(scenario())
 

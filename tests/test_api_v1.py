@@ -36,6 +36,7 @@ GOLDEN_V1_SURFACE = (
     "FollowList",
     "NamedList",
     "Lookup",
+    "Upstream",
     "lookup",
     "pack_function",
     "CallContext",

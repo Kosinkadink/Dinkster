@@ -473,6 +473,53 @@ class Lookup:
         return function_name(self.function)
 
 
+type UpstreamSetting = Literal[
+    "prompt", "negative_prompt", "seed", "steps", "cfg", "sampler", "scheduler", "model"
+]
+
+_TEXT_FIELD: Final = ("a text field", (TypeExpr.concrete(CORE_STRING),))
+_UPSTREAM_FIELDS: Final[Mapping[UpstreamSetting, tuple[str, tuple[TypeExpr, ...]]]] = (
+    MappingProxyType(
+        {
+            "prompt": _TEXT_FIELD,
+            "negative_prompt": _TEXT_FIELD,
+            "seed": ("a whole number field", (TypeExpr.concrete(CORE_INT),)),
+            "steps": ("a whole number field", (TypeExpr.concrete(CORE_INT),)),
+            "cfg": (
+                "a decimal number field",
+                (
+                    TypeExpr.concrete(CORE_FLOAT),
+                    TypeExpr.union(CORE_INT, CORE_FLOAT),
+                    TypeExpr.union(CORE_FLOAT, CORE_INT),
+                ),
+            ),
+            "sampler": _TEXT_FIELD,
+            "scheduler": _TEXT_FIELD,
+            "model": (f"an {ASSET_TYPE} field", (TypeExpr.concrete(ASSET_TYPE),)),
+        }
+    )
+)
+"""The field types that hold each setting's value, and how a refusal names them."""
+
+
+@dataclass(frozen=True)
+class Upstream:
+    """A generation setting the editor finds in the workflow feeding ``input``,
+    one of the node's own inputs, and sends as a stored value when a run is
+    queued. The engine never works it out: with nothing stored or wired the
+    field is absent and ``execute`` gets its own default."""
+
+    input: str
+    setting: UpstreamSetting
+
+    def __post_init__(self) -> None:
+        check_id(self.input, "Upstream input")
+        if self.setting not in _UPSTREAM_FIELDS:
+            raise ValueError(
+                f"Upstream setting is one of {', '.join(_UPSTREAM_FIELDS)}: {self.setting!r}"
+            )
+
+
 type AutomaticKind = Literal["int", "float", "number", "text", "choice", "bool"]
 
 _AUTOMATIC_KINDS: Final[Mapping[TypeExpr, AutomaticKind]] = MappingProxyType(
@@ -523,8 +570,23 @@ def check_automatic(row: Input) -> None:
     automatic = cast("object", row.automatic)
     if automatic is None:
         return
-    if not isinstance(automatic, (Formula, Lookup)):
-        raise ValueError(f"input {row.id}: automatic is a Formula or a Lookup")
+    if not isinstance(automatic, (Formula, Lookup, Upstream)):
+        raise ValueError(f"input {row.id}: automatic is a Formula, a Lookup or an Upstream")
+    if isinstance(automatic, Upstream):
+        # Nothing found upstream means nothing sent, so execute() must take the
+        # field's absence.
+        if row.default is not None or row.required:
+            raise ValueError(
+                f"input {row.id}: an Upstream automatic needs an optional field with no "
+                "default; when nothing is found the field is not sent"
+            )
+        wanted, types = _UPSTREAM_FIELDS[automatic.setting]
+        if row.type not in types:
+            raise ValueError(
+                f"input {row.id}: the {automatic.setting} setting needs {wanted}, "
+                f"not {' or '.join(row.type.types) or row.type.kind}"
+            )
+        return
     if row.default is None:
         raise ValueError(
             f"input {row.id}: automatic needs a default, used when the value cannot be worked out"
@@ -1887,11 +1949,10 @@ def _refuse_automatic_circle(rows: tuple[BodyRow | Use, ...], scope: FormulaScop
     }
     reads: dict[str, set[str]] = {}
     for input_id, declared in automatic.items():
+        names = set[str]()
         if isinstance(declared, Formula):
             names = formula_reads(declared, scope)
-        else:
-            assert isinstance(declared, Lookup)
-            names = set[str]()
+        elif isinstance(declared, Lookup):
             for argument in declared.args:
                 if isinstance(argument, Formula):
                     names |= formula_reads(argument, scope)
@@ -2063,6 +2124,11 @@ class _FormulaCheck:
                     _check_editor_names(widget, scope, f"input {row.id} widget", own=row.id)
                 _check_widget_answers(widget)
             _refuse_automatic_outside_run(row, scope)
+            if isinstance(row.automatic, Upstream) and row.automatic.input not in self.inputs:
+                raise ValueError(
+                    f"input {row.id} automatic: Upstream input {row.automatic.input!r} "
+                    "names no input"
+                )
         if isinstance(row, Choice) and row.leader is not None:
             _refuse_outside_run(row.leader, scope, f"choice {row.id} leader")
         if isinstance(row, Note) and isinstance(row.text, Lookup):
@@ -2706,7 +2772,7 @@ def numeric_limit_diagnostics(schema: NodeSchema) -> list[dict[str, object]]:
     for index, (row, _, scope) in enumerate(sites):
         edges[index] = []
         automatic = (
-            row.automatic
+            (None if isinstance(row.automatic, Upstream) else row.automatic)
             if isinstance(row, Input)
             else row.leader
             if isinstance(row, Choice)

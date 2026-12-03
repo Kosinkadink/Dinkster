@@ -939,7 +939,9 @@ def _input_entry_to_wire(spec: Input, wire_version: int) -> dict[str, object]:
         entry["disabledReason"] = _formula_to_wire(spec.disabled_reason)
     if spec.on_edit:
         entry["onEdit"] = _steps_to_wire(spec.on_edit, wire_version)
-    if spec.automatic is not None:
+    if isinstance(spec.automatic, body.Upstream):
+        entry["automatic"] = {"upstream": spec.automatic.setting, "input": spec.automatic.input}
+    elif spec.automatic is not None:
         entry["automatic"] = _formula_to_wire(spec.automatic)
     if spec.hidden:
         entry["hidden"] = True
@@ -1244,10 +1246,10 @@ def schema_signature(schema: NodeSchema) -> str:
         entry.pop("readOnly", None)
         entry.pop("disabled", None)
         entry.pop("disabledReason", None)
-        # A lookup's name and arguments join no signature; the value it gives
-        # does, as a stored value.
+        # A lookup's name and arguments, or the setting found upstream, join no
+        # signature; the value given does, as a stored value.
         automatic = entry.get("automatic")
-        if isinstance(automatic, dict) and "lookup" in automatic:
+        if isinstance(automatic, dict) and ("lookup" in automatic or "upstream" in automatic):
             entry.pop("automatic")
         entry.pop("hidden", None)
         entry.pop("preview", None)
@@ -1705,10 +1707,20 @@ def _input_entry_from_wire(entry: dict[str, Any], wire_version: int) -> Input:
     )
 
 
-def _automatic_from_wire(value: object) -> body.Formula | body.Lookup | None:
+def _automatic_from_wire(value: object) -> body.Formula | body.Lookup | body.Upstream | None:
     if value is None:
         return None
-    decoded = _formula_from_wire(_expect_object(value, "input.automatic"), "input.automatic")
+    data = _expect_object(value, "input.automatic")
+    if "upstream" in data:
+        _reject_unknown_fields(data, frozenset({"upstream", "input"}), "input.automatic")
+        return body.Upstream(
+            _expect_str(data.get("input"), "input.automatic.input"),
+            cast(
+                "body.UpstreamSetting",
+                _expect_str(data["upstream"], "input.automatic.upstream"),
+            ),
+        )
+    decoded = _formula_from_wire(data, "input.automatic")
     if not isinstance(decoded, (body.Formula, body.Lookup)):
         raise ValueError("input.automatic must be a formula or a lookup")
     return decoded

@@ -5,9 +5,10 @@ it and no wire feeds it. Its value is worked out over the node's values in
 use: a stored value, the worked-out value of another automatic field, or a
 default. When it cannot be worked out, the field's default is used.
 
-A lookup form is not called here. Its arguments are worked out, and the
-caller calls the lookup and works the node out again with the answers, so a
-formula that reads a looked-up field reads the answer.
+An upstream form is never worked out here: it is unknown, and its field has
+no default. A lookup form is not called here. Its arguments are worked out,
+and the caller calls the lookup and works the node out again with the
+answers, so a formula that reads a looked-up field reads the answer.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from typing import Final, Literal, cast
 from .body import (
     Formula,
     Lookup,
+    Upstream,
     automatic_kind,
     automatic_value_fits,
     function_name,
@@ -198,6 +200,9 @@ class _WorkingOut:
         default = spec.default
         automatic = spec.automatic
         call: LookupCall | None = None
+        if isinstance(automatic, Upstream):
+            # Only the editor can see the workflow behind the node.
+            return AutomaticOutcome(spec.id, default, False, "unknown")
         if isinstance(automatic, Lookup):
             if self.known_only:
                 return AutomaticOutcome(spec.id, default, False, "unknown")
