@@ -176,7 +176,11 @@ def folder_rows(
 
 
 def folder_operation(
-    records: Records, operation: str, arguments: dict[str, object]
+    records: Records,
+    operation: str,
+    arguments: dict[str, object],
+    *,
+    created_by_project: str | None = None,
 ) -> dict[str, object]:
     if operation not in ("folders.removal.list", "folders.removal.delete"):
         raise LibraryError("operation", f"unknown library operation: {operation}")
@@ -201,6 +205,8 @@ def folder_operation(
         row = next((row for row in rows if row["id"] == identifier), None)
         if row is None:
             raise LibraryError("missing", "folder is not known")
+        if created_by_project is not None and row["createdByProject"] != created_by_project:
+            raise LibraryError("denied", "the folder was not made by this project")
         if not row["writable"]:
             raise LibraryError("denied", "Dinkster can only read this folder")
         if row["createdByProject"] is None and arguments.get("confirmation") != row["name"]:

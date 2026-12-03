@@ -30,6 +30,8 @@ class ProjectSessions(Protocol):
 
     async def close(self, identifier: str) -> None: ...
 
+    async def prune(self) -> None: ...
+
 
 PROJECT_SESSIONS_KEY: web.AppKey[ProjectSessions] = web.AppKey("project_sessions")
 
@@ -329,6 +331,10 @@ async def project_request(request: web.Request) -> web.Response:
             return web.json_response({"error": "project deletion is in progress"}, status=409)
         if operation == "projects.delete":
             assert identifier is not None
+            from .auth import principal_for
+
+            if body.get("deleteFolders") is True and not principal_for(request).is_operator:
+                return web.json_response({"error": "operator-required"}, status=403)
             deleting = request.app[_DELETING_PROJECTS_KEY]
             if identifier in deleting:
                 return web.json_response({"error": "project deletion is in progress"}, status=409)
@@ -397,6 +403,25 @@ def add_project_routes(
             unavailable = False
             cursor = cast(int, page["cursor"])
             items = cast("list[dict[str, object]]", page["items"])
+            for identifier in {
+                cast(str, item["id"]) for item in items if item["kind"] == "project"
+            }:
+                if project_is_deleting(app, identifier):
+                    continue
+                project = (await client.call("projects.get", id=identifier))["project"]
+                created = (
+                    cast("dict[str, object]", project)["created"] if project is not None else None
+                )
+                await app[STATE_KEY].queue.remove_project(
+                    identifier,
+                    submitted_before=datetime.fromisoformat(cast(str, created)).timestamp()
+                    if created is not None
+                    else None,
+                )
+                app[STATE_KEY].prune_job_state()
+            sessions = app.get(PROJECT_SESSIONS_KEY)
+            if sessions is not None and any(item["kind"] == "project" for item in items):
+                await sessions.prune()
             # Working-reference publications do not change a library view. No
             # record identities or scope details cross the broadcast; subscribers
             # refetch through their authorized HTTP routes.
@@ -452,6 +477,9 @@ def add_project_routes(
                 )
             app[PROJECTS_KEY] = client
             app[ACTIVE_ENVIRONMENT_KEY] = environment
+            sessions = app.get(PROJECT_SESSIONS_KEY)
+            if sessions is not None:
+                await sessions.prune()
             cursor = cast(int, (await client.call("changes.head"))["cursor"])
             relay = asyncio.create_task(relay_changes(client, cursor))
             yield

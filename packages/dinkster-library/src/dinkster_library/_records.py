@@ -811,10 +811,9 @@ class Records:
             if operation == "projects.delete":
                 if identifier == "default":
                     raise LibraryError("invalid", "the default project cannot be deleted")
-                from ._project_removal import remove_project
+                from ._project_removal import delete_project
 
-                remove_project(self, document)
-                return {"deleted": True}
+                return delete_project(self, document, arguments)
             else:
                 patch = object_value(arguments.get("patch"), "project patch")
                 if set(patch) - {"name", "packs", "environment", "accountProject"}:

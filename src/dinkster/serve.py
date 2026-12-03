@@ -48,6 +48,7 @@ import tomllib
 import traceback
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
 from uuid import UUID
@@ -324,7 +325,40 @@ def _add_collaboration_routes(app: web.Application, database: Path | None) -> bo
         async def close(self, identifier: str) -> None:
             await collab.close_scope(app, f"shared:board:{identifier}")
 
+        async def prune(self) -> None:
+            helper = app.get(PROJECTS_KEY)
+            if helper is None:
+                return
+            scopes = {
+                session.scope
+                for session in app[collab.SESSIONS_KEY].sessions()
+                if session.scope.startswith("shared:board:")
+            }
+            for scope in scopes:
+                project = helper.sync.call("projects.get", id=scope.removeprefix("shared:board:"))[
+                    "project"
+                ]
+                if project is None:
+                    await collab.close_scope(app, scope)
+                else:
+                    created = cast("dict[str, object]", project)["created"]
+                    await collab.close_scope(
+                        app,
+                        scope,
+                        created_before=datetime.fromisoformat(cast(str, created)).timestamp(),
+                    )
+
     app[PROJECT_SESSIONS_KEY] = BoardSessions()
+
+    @web.middleware
+    async def check_board_projects(
+        request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
+    ) -> web.StreamResponse:
+        if request.path.startswith("/api/sessions"):
+            await app[PROJECT_SESSIONS_KEY].prune()
+        return await handler(request)
+
+    app.middlewares.append(check_board_projects)
     return True
 
 

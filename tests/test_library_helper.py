@@ -4990,6 +4990,92 @@ def test_folder_removal_requires_grants_confirmation_and_no_project_use(
         assert not user_folder.exists()
 
 
+@pytest.mark.parametrize("folder_case", ["complete", "partial", "shared", "user-added", "stale"])
+def test_project_folder_cleanup_keeps_protected_files_and_reports_failed_removals(
+    tmp_path: Path,
+    folder_case: str,
+) -> None:
+    from tests.platform_support import symlink_or_skip
+
+    if folder_case == "partial" and os.name == "nt":
+        pytest.skip("POSIX directory write permission exercises partial removal")
+    project_root = tmp_path / "film"
+    project_root.mkdir()
+    input_folder, output_folder = project_root / "input", project_root / "output"
+    if folder_case == "user-added":
+        input_folder.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_file = outside / "kept.txt"
+    outside_file.write_bytes(b"never follow this link")
+    with LibraryClient(tmp_path / "library") as helper:
+        helper.call("projects.register", id="film", filesFolder=str(project_root))
+        helper.call("projects.register", id="other")
+        for folder in (input_folder, output_folder):
+            (folder / "data.txt").write_bytes(folder.name.encode())
+        symlink_or_skip(output_folder / "outside-link", outside, target_is_directory=True)
+        if folder_case == "shared":
+            membership = cast("dict[str, object]", helper.call("folders.projects.get")["folders"])
+            helper.call(
+                "folders.projects.patch",
+                revision=membership["revision"],
+                patch={"projects": {"other": ["film-output"]}},
+            )
+        preview = helper.call("projects.removal", id="film")
+        if folder_case == "stale":
+            helper.call(
+                "folders.projects.patch",
+                revision=preview["projectFoldersRevision"],
+                patch={"projects": {"other": ["film-output"]}},
+            )
+        if folder_case == "partial":
+            input_folder.chmod(0o500)
+        arguments = {key: preview[key] for key in ("folderRevision", "projectFoldersRevision")}
+        try:
+            if folder_case == "stale":
+                with pytest.raises(LibraryError) as stale:
+                    helper.call(
+                        "projects.delete", id="film", revision=1, deleteFolders=True, **arguments
+                    )
+                assert stale.value.code == "stale"
+                assert helper.call("projects.get", id="film")["project"] is not None
+                assert (input_folder / "data.txt").read_bytes() == b"input"
+                assert (output_folder / "data.txt").read_bytes() == b"output"
+                return
+            result = helper.call(
+                "projects.delete", id="film", revision=1, deleteFolders=True, **arguments
+            )
+            assert result["deleted"] is True
+            assert helper.call("projects.get", id="film") == {"project": None}
+            assert helper.call("projects.get", id="other")["project"] is not None
+            results = {row["id"]: row for row in cast("list[dict[str, object]]", result["folders"])}
+            assert input_folder.exists() == (folder_case in ("partial", "user-added"))
+            assert output_folder.exists() == (folder_case == "shared")
+            if folder_case == "partial":
+                assert results["film-input"]["removed"] is False
+                assert results["film-input"]["remainingFiles"] == 1
+                assert (input_folder / "data.txt").read_bytes() == b"input"
+            if folder_case == "user-added":
+                assert "film-input" not in results
+                assert (input_folder / "data.txt").read_bytes() == b"input"
+            if folder_case == "shared":
+                assert "film-output" not in results
+                assert (output_folder / "data.txt").read_bytes() == b"output"
+            grants = cast("list[dict[str, object]]", helper.call("folders.removal.list")["folders"])
+            assert {row["id"] for row in grants} == {
+                name
+                for name, kept in (
+                    ("film-input", input_folder.exists()),
+                    ("film-output", output_folder.exists()),
+                )
+                if kept
+            }
+            assert outside_file.read_bytes() == b"never follow this link"
+        finally:
+            if input_folder.exists():
+                input_folder.chmod(0o700)
+
+
 def test_project_registration_allocates_known_folders_and_retains_them(
     tmp_path: Path,
 ) -> None:

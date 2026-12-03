@@ -627,9 +627,11 @@ async def handle_close_session(request: web.Request) -> web.Response:
     return web.json_response({"closed": True})
 
 
-async def close_scope(app: web.Application, scope: str) -> None:
+async def close_scope(
+    app: web.Application, scope: str, *, created_before: float | None = None
+) -> None:
     """Close a removed host resource's sessions and notify its connected clients."""
-    for session in app[SESSIONS_KEY].close_scope(scope):
+    for session in app[SESSIONS_KEY].close_scope(scope, created_before=created_before):
         await _close_subscribers(app, session.session_id)
 
 
