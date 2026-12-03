@@ -513,6 +513,7 @@ class ReplacementCase:
     internally, and ``outputs`` maps
     target output addresses to SOURCE output ids. Unmapped primary/helper
     inputs get declared defaults written explicitly by the frontend planner.
+    ``discard_inputs`` names source connections deliberately ignored by a case.
     A source output referenced by two entries is an error here (fan-in would
     duplicate links); a source output whose live links no entry consumes is
     the frontend's review-forcing warning, not ours to detect (it needs
@@ -528,12 +529,26 @@ class ReplacementCase:
     outputs: tuple[tuple[str, str], ...] = ()
     slot_variants: tuple[tuple[str, str], ...] = ()
     warning: str = ""
+    discard_inputs: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.to:
             raise ValueError("replacement case requires a target node type")
         if not isinstance(cast("object", self.warning), str):
             raise ValueError("replacement case warning must be a string")
+        if not isinstance(cast(object, self.discard_inputs), tuple) or any(
+            not isinstance(cast(object, input_id), str)
+            or any(_STRUCTURAL_ID.fullmatch(part) is None for part in input_id.split("."))
+            for input_id in self.discard_inputs
+        ):
+            raise ValueError("replacement discarded inputs must be structural input ids")
+        if len(set(self.discard_inputs)) != len(self.discard_inputs):
+            raise ValueError("replacement discarded inputs must be unique")
+        if any(
+            mapping.kind in ("copy", "link") and mapping.input in self.discard_inputs
+            for _, mapping in self.inputs
+        ):
+            raise ValueError("replacement cannot both map and discard an input connection")
         local_id_list = [local_id for local_id, _ in self.nodes or ()]
         if len(set(local_id_list)) != len(local_id_list):
             raise ValueError(f"case -> {self.to}: duplicate helper local id")
@@ -641,6 +656,7 @@ class ReplacementCase:
         links: Sequence[ReplacementLink] = (),
         outputs: Mapping[str, str] | None = None,
         warning: str = "",
+        discard_inputs: Sequence[str] = (),
     ) -> ReplacementCase:
         """Ergonomic constructor: plain dicts in, canonical tuples stored."""
         return cls(
@@ -654,6 +670,7 @@ class ReplacementCase:
             links=tuple(links),
             outputs=tuple((outputs or {}).items()),
             warning=warning,
+            discard_inputs=tuple(discard_inputs),
         )
 
     @property
@@ -820,6 +837,8 @@ def case_to_wire(case: ReplacementCase) -> dict[str, object]:
     wire: dict[str, object] = {"to": case.to}
     if case.warning:
         wire["warning"] = case.warning
+    if case.discard_inputs:
+        wire["discardInputs"] = list(case.discard_inputs)
     if case.when is not None:
         wire["when"] = predicate_to_wire(case.when)
     if case.nodes is not None:
@@ -1042,6 +1061,7 @@ def case_from_wire(wire: Any) -> ReplacementCase:
         "outputFamilies",
         "links",
         "outputs",
+        "discardInputs",
     }
     unknown = set(wire) - expected
     if unknown:
@@ -1059,9 +1079,13 @@ def case_from_wire(wire: Any) -> ReplacementCase:
         raise ValueError(
             "replacement case slotVariants must map string addresses to string choices"
         )
+    discarded = wire.get("discardInputs", [])
+    if not isinstance(discarded, list):
+        raise ValueError("replacement case discardInputs must be an array")
     return ReplacementCase(
         to=str(wire["to"]),
         warning=wire.get("warning", ""),
+        discard_inputs=tuple(cast("list[str]", discarded)),
         when=None if when_wire is None else predicate_from_wire(when_wire),
         nodes=(
             tuple((str(local_id), node_from_wire(node)) for local_id, node in wire["nodes"].items())
@@ -1463,7 +1487,7 @@ def validate_replacement_references(
                     src_outputs = frozenset(spec.id for spec in source.outputs)
                     src_in_fams = frozenset(_input_families(source))
                     src_out_fams = frozenset(_output_families(source))
-                    refs: list[str] = []
+                    refs: list[str] = list(case.discard_inputs)
                     if case.when is not None:
                         refs.extend(_predicate_input_refs(case.when))
                     for _, mapping in case.inputs:

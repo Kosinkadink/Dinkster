@@ -71,6 +71,7 @@ if TYPE_CHECKING:
         Rule,
         Step,
         TextOrFormula,
+        Upstream,
     )
 
 TypeExprKind = Literal[
@@ -955,9 +956,12 @@ class NumberWidget:
 
     ``display`` is an explicit editor presentation when present. Bounds and
     step are independent constraints: they never imply a slider or any other
-    presentation. ``round`` is an independent finite positive rendering
-    precision, or literal False to disable rounding, using FLOAT semantics;
-    it never implies display or changes bounds/step. A whole number is on a
+    presentation. For decimals, ``step`` only controls movement. ``precision``
+    limits decimal places at commit (six when absent), and ``multiple`` snaps
+    a committed value to the nearest increment. Display shows the stored value
+    without rounding or trailing zeros, keeping one decimal on whole values.
+    ``round`` is an independent finite positive rendering precision, or literal
+    False to disable rounding, using FLOAT semantics. A whole number is on a
     step when it is ``offset`` plus a multiple of ``step``; ``offset`` is
     ``min`` when not given, and 0 when there is no ``min``. ``special`` maps
     values allowed outside the limits and off the step to their labels.
@@ -978,6 +982,8 @@ class NumberWidget:
     step: int | float | Formula | Lookup | None = None
     display: Literal["number", "slider", "knob", "gradientslider", "color"] | None = None
     round: int | float | Literal[False] | None = None
+    precision: int | None = None
+    multiple: int | float | None = None
     offset: int | float | Formula | Lookup | None = None
     special: Mapping[int | float, str] = field(
         default_factory=lambda: cast("Mapping[int | float, str]", {})
@@ -1013,6 +1019,8 @@ class NumberWidget:
             and self.max is None
             and self.step is None
             and self.round is None
+            and self.precision is None
+            and self.multiple is None
             and self.display is None
             and self.offset is None
             and not self.special
@@ -1062,6 +1070,21 @@ class NumberWidget:
         ):
             raise ValueError(
                 f"number widget round must be False or a finite positive number, got {self.round!r}"
+            )
+        if self.precision is not None and (
+            type(self.precision) is not int or not 0 <= self.precision <= 100
+        ):
+            raise ValueError(
+                "number widget precision must be a whole number from 0 to 100, "
+                f"got {self.precision!r}"
+            )
+        if self.multiple is not None and (
+            type(self.multiple) not in (int, float)
+            or not math.isfinite(self.multiple)
+            or self.multiple <= 0
+        ):
+            raise ValueError(
+                f"number widget multiple must be a finite positive number, got {self.multiple!r}"
             )
         literal = dict(self.numbers())
         low, high, step = literal["min"], literal["max"], literal["step"]
@@ -1466,6 +1489,11 @@ def _validate_widget_binding(input_id: str, input_type: TypeExpr, widget: Widget
                 f"input {input_id}: number widget offset applies to whole numbers, "
                 "not a FLOAT input"
             )
+        if (widget.precision is not None or widget.multiple is not None) and socket != CORE_FLOAT:
+            raise ValueError(
+                f"input {input_id}: number widget precision and multiple "
+                "require a concrete FLOAT input"
+            )
         if widget.round is not None and socket != CORE_FLOAT:
             raise ValueError(
                 f"input {input_id}: number widget round requires a concrete FLOAT input"
@@ -1574,7 +1602,7 @@ class Input:
     read_only: FlagOrFormula = False
     disabled: FlagOrFormula = False
     disabled_reason: TextOrFormula = ""
-    automatic: Formula | Lookup | None = None
+    automatic: Formula | Lookup | Upstream | None = None
     sent: bool = True
     list_count_of: str | None = None
     """Store a known list input's count with the causing editor command.
@@ -1619,8 +1647,11 @@ class Input:
     formula or a lookup the editor works out to show and the host works out
     again when a run is queued. When it cannot be worked out the field's
     ``default`` is used, so a field that declares it must declare a default.
-    A formula form joins both signatures; a lookup form joins neither. The
-    value worked out is the field's value for the run.
+    An upstream form is found by the editor alone and sent as a stored value;
+    its field is optional with no default, and is absent from a run when
+    nothing was found. A formula form joins both signatures; a lookup or an
+    upstream form joins neither. The value worked out is the field's value
+    for the run.
 
     ``on_edit`` holds the steps the host applies with the user's own change of
     this field, in the same undo step. The engine never runs them.

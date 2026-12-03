@@ -264,6 +264,10 @@ async def resolve_automatic(
     records: list[AutomaticRecord] = []
     for node in nodes:
         for input_id, outcome in sorted(node.outcomes.items()):
+            if outcome.value is None:
+                # Only an Upstream field has no default and the editor alone
+                # finds its value: with nothing sent the field stays absent.
+                continue
             values.setdefault(node.path, {})[input_id] = outcome.value
             reason = "lookup-timeout" if outcome.pending else outcome.reason
             if reason == "wrong-type":

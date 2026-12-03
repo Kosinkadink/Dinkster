@@ -82,6 +82,7 @@ from .builtin_types import (
     FILE_3D_STL_TYPE,
     FILE_3D_TYPE,
     FILE_3D_USDZ_TYPE,
+    GEOMETRY_TYPE,
     GLIGEN_TYPE,
     GUIDER_TYPE,
     HISTOGRAM_TYPE,
@@ -279,6 +280,7 @@ from .model3d_codec import (
 from .pins import ResourcePins
 from .points import Point, Points, coerce_points, register_points_type
 from .records import RecordPayload, make_record_value
+from .regions import PackedRegionMask, RegionItem, Regions, register_region_type
 from .registry import (
     INLINE_STRING_CAP,
     BufferEncoding,
@@ -488,6 +490,10 @@ __all__ = [
     "SVG_CODEC_VERSION",
     "SVG_TYPE",
     "Region",
+    "RegionItem",
+    "Regions",
+    "PackedRegionMask",
+    "register_region_type",
     "ReadableImageSource",
     "Rendition",
     "RenditionSpec",
@@ -515,6 +521,7 @@ __all__ = [
     "CONTEXT_WINDOWS_TYPE",
     "INPAINT_CONDITIONING_TYPE",
     "MESH_TYPE",
+    "GEOMETRY_TYPE",
     "MOGE_GEOMETRY_TYPE",
     "MOGE_MODEL_TYPE",
     "DA3_MODEL_TYPE",
