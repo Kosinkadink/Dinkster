@@ -432,6 +432,59 @@ def test_frontend_and_status_answer_with_no_engine(
     run_scenario(scenario())
 
 
+def test_overlapping_home_readers_share_discovery_but_later_reads_are_fresh(
+    tmp_path: Path,
+) -> None:
+    import threading
+
+    async def scenario() -> None:
+        entered, release = threading.Event(), threading.Event()
+        roots = frozenset({tmp_path / "first"})
+        calls = 0
+        broken = False
+
+        def discover() -> frozenset[Path]:
+            nonlocal calls
+            calls += 1
+            entered.set()
+            if not release.wait(10):
+                raise AssertionError("discovery was not released")
+            if broken:
+                raise ValueError("registry unavailable")
+            return roots
+
+        home = Home(installations=discover)
+        first = asyncio.create_task(home.installations())
+        try:
+            assert await asyncio.to_thread(entered.wait, 10)
+            second = asyncio.create_task(home.installations())
+            third = asyncio.create_task(home.installation_count())
+            # Run both readers up to their first await before releasing discovery.
+            await asyncio.sleep(0)
+            assert calls == 1
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+        finally:
+            release.set()
+        assert await asyncio.wait_for(second, 10) == roots
+        assert await asyncio.wait_for(third, 10) == 1
+        assert calls == 1
+
+        roots = frozenset({tmp_path / "second", tmp_path / "third"})
+        assert await home.installations() == roots
+        assert calls == 2
+        broken = True
+        with pytest.raises(ValueError, match="registry unavailable"):
+            await home.installations()
+        broken = False
+        roots = frozenset()
+        assert await home.installations() == roots
+        assert calls == 4
+
+    run_scenario(scenario())
+
+
 def test_home_status_answers_when_the_wsl_transport_cannot_start(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
