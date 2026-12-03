@@ -40,7 +40,6 @@ from .builtin_types import (
     ASSET_TYPE,
     AUDIO_ENCODER_OUTPUT_TYPE,
     AUDIO_ENCODER_TYPE,
-    AUDIO_RECORD_TYPE,
     AUDIO_TYPE,
     BACKGROUND_REMOVAL_TYPE,
     BOUNDING_BOX_TYPE,
@@ -132,7 +131,6 @@ from .builtin_types import (
     VIDEO_TYPE,
     VOXEL_TYPE,
     WAN_CAMERA_EMBEDDING_TYPE,
-    WEBCAM_TYPE,
 )
 from .curve import MAX_CURVE_POINTS, Curve, register_curve_type
 from .detection_codec import (
@@ -366,7 +364,6 @@ __all__ = [
     "AIMDO_VBAR_PAGE_BYTES",
     "ASSET_BASE_TYPE",
     "ASSET_TYPE",
-    "AUDIO_RECORD_TYPE",
     "AUDIO_ENCODER_OUTPUT_TYPE",
     "AUDIO_ENCODER_TYPE",
     "AUDIO_TYPE",
@@ -500,7 +497,6 @@ __all__ = [
     "BOUNDING_BOX_TYPE",
     "BOUNDING_BOXES_TYPE",
     "IMAGECOMPARE_TYPE",
-    "WEBCAM_TYPE",
     "COMFY_ARRAY_TYPE",
     "MESH_TYPE",
     "GEOMETRY_TYPE",
