@@ -8,7 +8,10 @@ from dinkster_api.v1 import (
     DETECTION_TYPE,
     REGION_TYPE,
     Detection,
+    PackedRegionMask,
     Region,
+    RegionItem,
+    Regions,
     TypeRegistry,
     coerce_detection,
     coerce_region,
@@ -18,6 +21,7 @@ from dinkster_api.v1 import (
     encode_detection,
     encode_region,
     region_meta,
+    register_region_type,
     validate_detection_encoded,
     validate_region_encoded,
 )
@@ -57,12 +61,22 @@ def test_spatial_codecs_survive_encoded_admission() -> None:
     from dinkster_values import default_encode
     from dinkster_workers.boundary import EncodedPayloadValidationError, ValueCodec
 
-    registry = _registry()
+    legacy_registry = _registry()
+    regions_registry = TypeRegistry()
+    register_region_type(regions_registry)
     reference = AssetRef(digest_bytes(b"source"), "source.bin", 6)
-    for type_id, item in (
-        ("REGION", Region(-2, 1.5, 0, 4)),
-        (DETECTION_TYPE, Detection("cat", 0.625, Region(-2, 1, 0, 4))),
-        (DETECTION_TYPE, Detection("cat", 0.625, Region(-2, 1, 0, 4), _mask())),
+    tracked = Regions(
+        (
+            (RegionItem(Region(1, 0, 2, 1), "cat", 0.9, PackedRegionMask(b"\x06", 1, 8), 17),),
+            (RegionItem(Region(2, 0, 2, 1), "cat", 0.8, _mask(), 17),),
+        ),
+        (3, 8),
+    )
+    for registry, type_id, item in (
+        (legacy_registry, REGION_TYPE, Region(-2, 1.5, 0, 4)),
+        (legacy_registry, DETECTION_TYPE, Detection("cat", 0.625, Region(-2, 1, 0, 4))),
+        (legacy_registry, DETECTION_TYPE, Detection("cat", 0.625, Region(-2, 1, 0, 4), _mask())),
+        (regions_registry, REGION_TYPE, tracked),
     ):
         wrapped = registry.wrap(type_id, item)
         assert value_asset_references({"item": wrapped}, complete_registry=registry) == {}
@@ -75,7 +89,7 @@ def test_spatial_codecs_survive_encoded_admission() -> None:
         received, _ = codec.decode(wire, blobs, [])
         assert received.resolve() == item
         assert received.fingerprint == wrapped.fingerprint
-        if type_id == "REGION":
+        if isinstance(item, Region):
             assert registry.spec(type_id).encode(received.resolve()) == (
                 b'{"height":4,"width":0,"x":-2,"y":1.5}'
             )

@@ -148,6 +148,48 @@ def test_retired_node_refuses_to_silently_drop_live_connections(lost: str) -> No
     assert original == Graph(nodes)
 
 
+def test_replacement_explicitly_discards_only_the_lower_priority_connection() -> None:
+    integer = TypeExpr.concrete("INT")
+    target = NodeSchema(
+        "current",
+        body=(Input("value", integer), Output("result", integer)),
+        replacements=(
+            ReplacementRule(
+                "retired",
+                (
+                    ReplacementCase.build(
+                        "current",
+                        inputs={"value": MappingSource.copy("primary")},
+                        outputs={"result": "result"},
+                        discard_inputs=("fallback",),
+                    ),
+                ),
+            ),
+        ),
+    )
+    from dinkster_schema import schema_to_wire
+
+    target = schema_from_wire(schema_to_wire(target))
+    original = Graph(
+        {
+            "chosen": GraphNode("source"),
+            "unused": GraphNode("source"),
+            "old": GraphNode(
+                "retired",
+                {
+                    "primary": Link("chosen", "out"),
+                    "fallback": Link("unused", "out"),
+                },
+            ),
+            "sink": GraphNode("sink", {"value": Link("old", "result")}),
+        }
+    )
+    migrated = migrate_node_replacements(original, {target.node_type: target})
+    assert migrated.nodes["old"].inputs == {"value": Link("chosen", "out")}
+    assert migrated.nodes["sink"] == original.nodes["sink"]
+    assert migrated.nodes["unused"] == original.nodes["unused"]
+
+
 def test_replacement_guards_and_values_read_stored_slot_choices_alongside_connections() -> None:
     string = TypeExpr.concrete("STRING")
     case = ReplacementCase.build(

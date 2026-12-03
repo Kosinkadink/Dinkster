@@ -57,7 +57,7 @@ _DETECTION_HEADER_LIMIT = 64 * 1024
 _DETECTION_LABEL_LIMIT = 1024
 
 
-def _numpy() -> Any:
+def region_numpy() -> Any:
     try:
         import numpy
     except ImportError as exc:  # pragma: no cover - both venvs ship numpy
@@ -138,8 +138,8 @@ def region_meta(obj: object) -> Mapping[str, object]:
     return coerce_region(obj).to_record()
 
 
-def _normalize_detection_mask(mask: object) -> np.ndarray:
-    np = _numpy()
+def normalize_region_mask(mask: object) -> np.ndarray:
+    np = region_numpy()
     array = np.asarray(mask, dtype=np.float32)
     if array.ndim != 2 or array.shape[0] < 1 or array.shape[1] < 1:
         raise ValueError(f"detection mask must have non-empty HW shape, got {array.shape}")
@@ -185,7 +185,7 @@ class Detection:
             # equal to the constructed value.
             object.__setattr__(self, "region", Region(*(float(value) for value in coordinates)))
         if self.mask is not None:
-            object.__setattr__(self, "mask", _normalize_detection_mask(self.mask))
+            object.__setattr__(self, "mask", normalize_region_mask(self.mask))
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, Detection):
@@ -194,7 +194,7 @@ class Detection:
             return False
         if self.mask is None or other.mask is None:
             return self.mask is None and other.mask is None
-        return bool(_numpy().array_equal(self.mask, other.mask))
+        return bool(region_numpy().array_equal(self.mask, other.mask))
 
     @property
     def area(self) -> float:
@@ -246,7 +246,7 @@ def encode_detection(obj: object) -> bytes:
 
 
 def decode_detection(data: bytes) -> object:
-    np = _numpy()
+    np = region_numpy()
     data = bytes(data)
     offset = len(DETECTION_CODEC_MAGIC)
     if not data.startswith(DETECTION_CODEC_MAGIC) or len(data) < offset + 5:
