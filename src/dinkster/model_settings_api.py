@@ -17,6 +17,16 @@ POSIX reads pin the opened root descriptor. Windows pins all ancestors against
 renames, refuses reparse ancestors and enumerates the root handle. Other
 platforms return unavailable with reason unsupported, never a path-based fallback.
 No byte total is inferred from discovery; GET /api/mounts owns folderSize.
+
+POST /api/models/inspect with {"path": ...} is the operator exception to
+"never a caller-supplied path": it reads a folder the operator names before
+adding it, so the add form can say what is inside. Adding a folder already
+lets the operator name any path, so inspecting it first grants nothing new;
+the children listing above stays configured-only because project callers
+reach it. It takes the same authorization (operator, model changes allowed)
+and the same path checks as adding, runs the same one-level read with the
+same limits, and returns {path, children, knownKinds} in the same shape.
+It writes nothing and never reads file contents.
 """
 
 from __future__ import annotations
@@ -35,7 +45,14 @@ from dinkster_server.library import run_owned_thread
 from dinkster_server.projects import validate_project
 from dinkster_values.asset_folders import use_asset_folders
 
-from .model_settings import MODEL_FOLDERS, ModelSettings, ModelSettingsConflict, filesystem_space
+from .model_settings import (
+    MODEL_FOLDERS,
+    ModelSettings,
+    ModelSettingsConflict,
+    filesystem_space,
+    folder_children,
+    location_path,
+)
 from .project_folders import HiddenModelPreference, ProjectFolders
 from .storelock import StoreLockTimeout
 
@@ -162,6 +179,21 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
                 "children": children,
                 "knownKinds": sorted(MODEL_FOLDERS),
             },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def handle_inspect(request: web.Request) -> web.Response:
+        require_operator(request, write=True)
+        try:
+            body = await request.json()
+            if not isinstance(body, dict) or set(body) != {"path"}:
+                raise ValueError("expected path")
+            path = location_path(body["path"])
+            children = await run_owned_thread(lambda: folder_children(path))
+        except ValueError as exc:
+            return error_response(exc)
+        return web.json_response(
+            {"path": str(path), "children": children, "knownKinds": sorted(MODEL_FOLDERS)},
             headers={"Cache-Control": "no-store"},
         )
 
@@ -347,4 +379,5 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
     app.router.add_get("/api/models/settings", handle_get)
     app.router.add_put("/api/models/settings", handle_put)
     app.router.add_get("/api/models/locations/{location}/children", handle_children)
+    app.router.add_post("/api/models/inspect", handle_inspect)
     app.router.add_put("/api/models/locations/{location}/projects/{project}", handle_project)

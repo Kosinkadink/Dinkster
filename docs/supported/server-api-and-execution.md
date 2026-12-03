@@ -332,7 +332,9 @@
   project folder updates. Changing the shared mode updates project selection
   without deleting model files or changing read-only filesystem grants.
   Operators can read and replace shared locations through `/api/models/settings`
-  using its revision to reject stale edits. A location can name a complete
+  using its revision to reject stale edits, and can POST a path to
+  `/api/models/inspect` before adding it to learn which model sub-folders it
+  holds, without reading files. A location can name a complete
   ComfyUI-layout root or one existing category directory. Read-only-only
   configurations have no download default. Per-project location switches
   include all category mounts together. Removing a location leaves its files
