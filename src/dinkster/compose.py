@@ -204,7 +204,6 @@ from dinkster_server import (
     WorkerInfo,
 )
 from dinkster_values import (
-    AUDIO_RECORD_TYPE,
     COMPOSITOR_TYPE,
     LOAD_3D_TYPE,
     MEBIBYTE,
@@ -8305,8 +8304,6 @@ class ServingComposer:
             register_video_value_type(registry, VIDEO_TYPE, resolver_from_env())
         if ASSET_TYPE in type_ids and ASSET_TYPE not in registry:
             register_asset_type(registry, resolver_from_env())
-        if AUDIO_RECORD_TYPE in type_ids and AUDIO_RECORD_TYPE not in registry:
-            register_asset_type(registry, resolver_from_env(), type_id=AUDIO_RECORD_TYPE)
         if MOUNT_TYPE in type_ids and MOUNT_TYPE not in registry:
             register_mount_type(registry)
         if SAVE_TARGET_TYPE in type_ids and SAVE_TARGET_TYPE not in registry:

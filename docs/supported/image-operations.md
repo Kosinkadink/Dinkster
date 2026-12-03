@@ -2,9 +2,9 @@
 
 - Pack authors can import `parse_color` from `dinkster_api.v1` for normalized
   float32 RGBA from supported color names, hex RGB/RGBA or comma-separated channels.
-- `WebcamCapture` decodes a granted browser-captured PNG into a single image
-  batch. Its `WEBCAM` input retains the uploaded asset identity across worker
-  transport; filesystem path literals are not accepted. Width, height and
+- `WebcamCapture` accepts a granted browser-captured PNG as a single image
+  batch through its socketless `IMAGE` field; filesystem path literals are
+  not accepted. Width, height and
   capture-on-queue configure browser capture, not resizing of the saved frame.
 - Native `ImageCompare` previews each nonempty image batch independently without
   adding graph outputs. The existing two-output image comparison remains available.

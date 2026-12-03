@@ -475,7 +475,26 @@ class AssetCompileSource(Node):
         return cls.outputs(value=1)
 
 
-NODES = (AssetSize, ModelSize, AssetCompileSource)
+class EmbeddedSourceDocument(Node):
+    @classmethod
+    def define_schema(cls) -> NodeSchema:
+        return NodeSchema(
+            node_type="test.saver.source_document",
+            body=(Output("marker", INT),),
+            output_node=True,
+        )
+
+    @classmethod
+    def execute(cls) -> Mapping[str, object]:
+        from dinkster_protocol import current_export_snapshot
+
+        snapshot = current_export_snapshot()
+        extra = (snapshot.extra_pnginfo or {}) if snapshot is not None else {}
+        document = cast("Mapping[str, object]", extra.get("dinkster_workflow", {"marker": -1}))
+        return cls.outputs(marker=document["marker"])
+
+
+NODES = (AssetSize, ModelSize, AssetCompileSource, EmbeddedSourceDocument)
 SCHEMAS = build_schemas(NODES)
 
 
@@ -1423,6 +1442,45 @@ def test_asset_sources_endpoints(tmp_path: Path) -> None:
                 json={"urls": ["file:///etc/passwd"]},
             )
             assert bad.status == 400
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
+def test_output_nodes_see_the_source_document_only_when_the_submitter_can_read_it(
+    tmp_path: Path,
+) -> None:
+    document = json.dumps({"marker": 42, "graphs": {}}).encode()
+
+    async def scenario() -> None:
+        capabilities = frozenset({"jobs:submit", "jobs:read", "assets:read", "assets:write"})
+        auth = StaticBearerAuthenticator(
+            {scope: Principal(scope, {scope: capabilities}) for scope in ("a", "b")}
+        )
+        client, _library = await make_asset_client(tmp_path, authenticator=auth)
+        try:
+            a = {"Authorization": "Bearer a"}
+            b = {"Authorization": "Bearer b"}
+            assert (
+                await client.post("/api/assets?scope=a", data=document, headers=a)
+            ).status == 201
+            graph = Graph({"s": GraphNode("test.saver.source_document", {})})
+            for headers, scope, job_id, marker in ((a, "a", "own", 42), (b, "b", "other", -1)):
+                body = submit_body(
+                    graph,
+                    scope=scope,
+                    jobId=job_id,
+                    cacheEnabled=False,
+                    sourceDocument=digest_bytes(document),
+                    exportSnapshot={"extraPnginfo": {"workflow": {"nodes": []}}},
+                )
+                accepted = await client.post("/api/jobs", json=body, headers=headers)
+                assert accepted.status == 202, await accepted.text()
+                status = await wait_terminal(client, job_id, headers=headers)
+                assert status["state"] == "completed", status
+                outputs = cast("dict[str, dict[str, dict[str, object]]]", status["outputs"])
+                assert outputs["s"]["marker"]["value"] == marker
         finally:
             await client.close()
 
