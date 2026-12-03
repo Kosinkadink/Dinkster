@@ -27,6 +27,10 @@ reach it. It takes the same authorization (operator, model changes allowed)
 and the same path checks as adding, runs the same one-level read with the
 same limits, and returns {path, children, knownKinds} in the same shape.
 It writes nothing and never reads file contents.
+
+GET /api/models/settings reports changesNeedRestart: true when the engine runs
+pack workers in a sandbox, whose readable folders are fixed at start, so a
+saved folder change waits for a restart (restartRequired then turns true).
 """
 
 from __future__ import annotations
@@ -116,6 +120,7 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
             "revision": settings.revision,
             "project": project,
             "changesAllowed": service.allow_changes,
+            "changesNeedRestart": service.restart_for_changes,
             "hiddenModels": service.projects.hidden_model_preferences(project),
             **service.pending_changes(),
         }

@@ -2538,6 +2538,8 @@ def test_model_settings_preserve_fixed_project_authority_until_restart(
         client = await make_client(service)
         try:
             current = await (await client.get("/api/models/settings")).json()
+            assert current["restartRequired"] is False
+            assert current["changesNeedRestart"] is sandboxed
             response = await client.put(
                 "/api/models/settings", json={"settings": settings, "revision": current["revision"]}
             )
@@ -2545,6 +2547,7 @@ def test_model_settings_preserve_fixed_project_authority_until_restart(
             saved = await response.json()
             assert saved["settings"] == settings
             assert saved["restartRequired"] is sandboxed
+            assert saved["changesNeedRestart"] is sandboxed
             if change != "remove":
                 assert saved["locations"][0]["active"] is (not sandboxed)
             for project in before:
