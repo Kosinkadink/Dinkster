@@ -730,8 +730,7 @@ class TypeRegistry:
         rendition per type may be the default, so a later ``default=True``
         raises rather than silently re-pointing clients."""
         if type_id not in self._types and not (
-            parse_list_type_id(type_id) is not None
-            and runtime_type_atom(type_id) in self._types
+            parse_list_type_id(type_id) is not None and runtime_type_atom(type_id) in self._types
         ):
             raise KeyError(f"unregistered value type: {type_id}")
         if not kind:

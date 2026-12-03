@@ -210,7 +210,11 @@ def register_box_types(registry: TypeRegistry) -> tuple[TypeSpec, ...]:
             asset_references_complete=True,
         ),
     ]
-    for type_id in (REGION_TYPE, list_type_id(REGION_TYPE), list_type_id(list_type_id(REGION_TYPE))):
+    for type_id in (
+        REGION_TYPE,
+        list_type_id(REGION_TYPE),
+        list_type_id(list_type_id(REGION_TYPE)),
+    ):
         if any(spec.kind == _BOXES_RENDITION for spec in registry.renditions_of(type_id)):
             continue
         registry.register_rendition(
