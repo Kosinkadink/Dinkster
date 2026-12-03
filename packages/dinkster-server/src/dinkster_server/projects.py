@@ -335,9 +335,10 @@ def add_project_routes(
             # Working-reference publications do not change a library view. No
             # record identities or scope details cross the broadcast; subscribers
             # refetch through their authorized HTTP routes.
-            if any(item["kind"] != "engine-references" for item in items):
+            kinds = sorted({cast(str, item["kind"]) for item in items} - {"engine-references"})
+            if kinds:
                 app[STATE_KEY].hub.publish(
-                    {"type": "library_changed"}, client_id=None, droppable=False
+                    {"type": "library_changed", "kinds": kinds}, client_id=None, droppable=False
                 )
             if len(items) < 1000:
                 await asyncio.sleep(0.5)
