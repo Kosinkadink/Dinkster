@@ -1439,10 +1439,11 @@ def test_named_model_upload_streams_to_folder_without_redirecting_workflows(tmp_
             project_folders_for=lambda _project: AssetFolderContext(("imports",)),
         )
         try:
-            for folder, expected in (
-                ("", "model.safetensors"),
-                ("", "model_00001.safetensors"),
-                ("checkpoints", "checkpoints/model.safetensors"),
+            # The same bytes added to a folder again reuse the copy already there.
+            for folder, expected, status in (
+                ("", "model.safetensors", 201),
+                ("", "model.safetensors", 200),
+                ("checkpoints", "checkpoints/model.safetensors", 201),
             ):
 
                 async def chunks():
@@ -1455,7 +1456,7 @@ def test_named_model_upload_streams_to_folder_without_redirecting_workflows(tmp_
                     data=chunks(),
                     headers={"Content-Type": "application/octet-stream"},
                 )
-                assert response.status == 201, await response.text()
+                assert response.status == status, await response.text()
                 result = await response.json()
                 assert result["digest"] == digest_bytes(data)
                 assert result["asset"] == {
@@ -1733,9 +1734,15 @@ def test_asset_catalog_persists_aliases_and_pages_identities(
                     patch.setattr(
                         library_module, "time", SimpleNamespace(time=lambda now=observed_at: now)
                     )
+                    # The alias goes to its own folder: the same bytes added to
+                    # one folder again reuse the copy already there.
                     response = await client.post(
                         "/api/assets",
-                        params={"scope": "local", "name": name},
+                        params={
+                            "scope": "local",
+                            "name": name,
+                            **({"folder": "copies"} if name == "alias.bin" else {}),
+                        },
                         data=body,
                     )
                 assert response.status == 201, await response.text()
@@ -1973,13 +1980,7 @@ def test_upload_declared_digest_and_limits(
             headers["X-Dinkster-Digest"] = digest_bytes(oversized)
             for index, data in enumerate((oversized, oversized_chunks())):
                 response = await client.post(path, data=data, headers=headers)
-                expected = (
-                    413
-                    if limited is not False
-                    else 201
-                    if destination == "named" or index == 0
-                    else 200
-                )
+                expected = 413 if limited is not False else 201 if index == 0 else 200
                 assert response.status == expected
             assert (await client.post(path, data=b"", headers=headers)).status == 400
             if destination == "named":
@@ -1988,7 +1989,6 @@ def test_upload_declared_digest_and_limits(
                     assert sorted(entry.name for entry in root.iterdir()) == saved_files
                 else:
                     assert sorted(entry.read_bytes() for entry in root.glob("*.bin")) == [
-                        oversized,
                         oversized,
                         body,
                     ]

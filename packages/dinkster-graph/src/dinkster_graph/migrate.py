@@ -165,7 +165,7 @@ def _apply_case(
     for local_id, helper in case.nodes or ():
         automatic_inputs[local_id].difference_update(dict(helper.values))
     fixed_seeds: dict[str, set[str]] = {local_id: set() for local_id in targets}
-    consumed_connections: set[str] = set()
+    consumed_connections: set[str] = set(case.discard_inputs)
 
     def consume(input_id: str, mapping: MappingSource) -> None:
         if mapping.kind not in ("copy", "link") or not isinstance(
