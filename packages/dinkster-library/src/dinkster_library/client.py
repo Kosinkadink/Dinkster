@@ -26,6 +26,7 @@ CAPABILITIES = (
     "transport.chunks",
     "transport.progress",
     "projects",
+    "projects.removal",
     "changes",
     "changes.head",
     "index.hash",

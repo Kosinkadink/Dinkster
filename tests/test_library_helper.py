@@ -5138,6 +5138,13 @@ def test_project_registration_allocates_known_folders_and_retains_them(
                 ).to_wire()
                 | {"assetDigests": []},
             )
+        preview = helper.call("projects.removal", id="film")
+        assert (preview["workflows"], preview["boards"], preview["history"]) == (1, 1, 1)
+        assert {
+            row["id"]
+            for row in cast("list[dict[str, object]]", preview["folders"])
+            if row["canDelete"]
+        } == {"film-input-2", "film-output-2"}
         assert helper.call("projects.delete", id="film", revision=1) == {"deleted": True}
         assert helper.call("projects.get", id="film") == {"project": None}
         assert helper.call("history.get", scope="local", id="film") == {"record": None}

@@ -85,6 +85,7 @@ def outputs_call(identifier: str, query: Mapping[str, str]) -> dict[str, object]
         "scope": "local",
         "project": identifier,
         "origin": "produced",
+        "ownedOnly": True,
         "limit": limit,
     }
     if "cursor" in query:

@@ -162,6 +162,7 @@ def list_assets(records: Records, arguments: dict[str, object]) -> dict[str, obj
         "cursor",
         "after",
         "digest",
+        "ownedOnly",
     }:
         raise LibraryError("invalid", "unknown asset query field")
     scope = text(arguments.get("scope"), "asset scope")
@@ -169,7 +170,12 @@ def list_assets(records: Records, arguments: dict[str, object]) -> dict[str, obj
     owner = records.get_project(project)
     if owner is None or owner["deleted"]:
         raise LibraryError("missing", "project is unavailable")
+    owned_only = arguments.get("ownedOnly", False)
+    if type(owned_only) is not bool:
+        raise LibraryError("invalid", "ownedOnly must be a boolean")
     bound: dict[str, object] = {"source": "assets", "scope": scope, "project": project}
+    if owned_only:
+        bound["ownedOnly"] = True
     digest = arguments.get("digest", "")
     if digest != "":
         digest = asset_digest(digest)
@@ -203,7 +209,7 @@ def list_assets(records: Records, arguments: dict[str, object]) -> dict[str, obj
         raise LibraryError("invalid", "asset date range is reversed")
     limit, after = record_page(arguments, bound)
     shared_prefixes: set[str] | None = None
-    if not legacy_store_exists(records.root):
+    if not owned_only and not legacy_store_exists(records.root):
         grants = object_value(preference(records, "folders.grants.get", {})["folders"], "grants")
         values = object_value(grants["values"], "grants")
         mounts = object_value(values.get("mounts", {}), "mounts")

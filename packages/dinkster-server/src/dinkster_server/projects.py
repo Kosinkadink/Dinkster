@@ -305,6 +305,18 @@ async def project_request(request: web.Request) -> web.Response:
         if route.endswith("/usage"):
             assert identifier is not None
             return web.json_response(await client.call("projects.usage", id=identifier))
+        if route.endswith("/removal"):
+            assert identifier is not None
+            from .app import STATE_KEY
+
+            result = await client.call("projects.removal", id=identifier)
+            result["runs"] = sum(
+                job.project == identifier and job.state in ("queued", "running")
+                for job in request.app[STATE_KEY].queue.jobs()
+            )
+            sessions = request.app.get(PROJECT_SESSIONS_KEY)
+            result["sessions"] = sessions.count(identifier) if sessions is not None else 0
+            return web.json_response(result, headers={"Cache-Control": "no-store"})
         if route.endswith("/outputs"):
             assert identifier is not None
             result = await client.call("assets.list", **outputs_call(identifier, request.query))
@@ -469,5 +481,6 @@ def add_project_routes(
     app.router.add_delete("/api/projects/{project}", project_request)
     app.router.add_get("/api/projects/{project}/needs", project_request)
     app.router.add_get("/api/projects/{project}/usage", project_request)
+    app.router.add_get("/api/projects/{project}/removal", project_request)
     app.router.add_post("/api/projects/{project}/opened", project_request)
     app.router.add_get("/api/projects/{project}/outputs", project_request)

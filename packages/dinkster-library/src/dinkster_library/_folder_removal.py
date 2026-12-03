@@ -92,7 +92,9 @@ def _folders(records: Records) -> tuple[dict[str, object], dict[str, object]]:
     return grants, projects
 
 
-def folder_rows(records: Records, *, inspect: str | None = None) -> list[dict[str, object]]:
+def folder_rows(
+    records: Records, *, inspect: str | None = None, for_project: dict[str, object] | None = None
+) -> list[dict[str, object]]:
     grants, projects = _folders(records)
     mounts = object_value(object_value(grants["values"], "grants").get("mounts", {}), "mounts")
     memberships = object_value(projects["values"], "project folders")
@@ -131,6 +133,18 @@ def folder_rows(records: Records, *, inspect: str | None = None) -> list[dict[st
         mount = object_value(raw, "mount")
         path = Path(cast(str, mount["path"]))
         owner = made.get(identifier)
+        used_by = [
+            project
+            for project, paths in users
+            if any(_overlaps(path.resolve(), other) for other in paths)
+        ]
+        if for_project is not None and not (
+            owner is not None
+            and owner[0] == for_project["uid"]
+            or identifier == inputs.get(cast(str, for_project["id"]))
+            or str(path) == for_project.get("folder")
+        ):
+            continue
         created = owner is not None and str(path) == owner[1]
         files = size = None
         try:
@@ -141,7 +155,7 @@ def folder_rows(records: Records, *, inspect: str | None = None) -> list[dict[st
                 and owner is not None
                 and (identity.st_dev, identity.st_ino) == (owner[2], owner[3])
             )
-            if safe and (created or identifier == inspect):
+            if safe and (created or identifier == inspect or for_project is not None):
                 files, size = _contents(path)
         except OSError:
             safe = False
@@ -152,11 +166,7 @@ def folder_rows(records: Records, *, inspect: str | None = None) -> list[dict[st
                 "name": path.name or str(path),
                 "writable": mount.get("mode", "read") == "readwrite",
                 "createdByProject": owner[0] if created and owner is not None else None,
-                "usedBy": [
-                    project
-                    for project, paths in users
-                    if any(_overlaps(path.resolve(), other) for other in paths)
-                ],
+                "usedBy": used_by,
                 "files": files,
                 "bytes": size,
                 "available": safe,

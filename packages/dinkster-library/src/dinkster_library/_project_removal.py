@@ -7,9 +7,50 @@ from typing import TYPE_CHECKING, cast
 
 from ._records import object_value
 from ._settings import preference
+from .client import LibraryError
 
 if TYPE_CHECKING:
     from ._records import Records
+
+
+def project_removal(records: Records, identifier: str) -> dict[str, object]:
+    """Describe what permanent deletion removes and which owned folders may go."""
+    from ._folder_removal import folder_rows
+
+    project = records.get_project(identifier)
+    if project is None or project["deleted"]:
+        raise LibraryError("missing", "project is unavailable")
+    counts = dict(
+        records.db.execute(
+            "SELECT json_extract(document,'$.mediaType'),COUNT(*) FROM saved_records "
+            "WHERE project=? AND deleted=0 GROUP BY json_extract(document,'$.mediaType')",
+            (identifier,),
+        )
+    )
+    history = records.db.execute(
+        "SELECT COUNT(*) FROM finished_history WHERE project=? AND deleted=0", (identifier,)
+    ).fetchone()[0]
+    folders = folder_rows(records, for_project=project)
+    for folder in folders:
+        folder["canDelete"] = (
+            folder["createdByProject"] == project["uid"]
+            and folder["available"]
+            and folder["writable"]
+            and folder["files"] is not None
+            and not any(
+                other["id"] != identifier
+                for other in cast("list[dict[str, object]]", folder["usedBy"])
+            )
+        )
+    grants = object_value(preference(records, "folders.grants.get", {})["folders"], "grants")
+    return {
+        "project": project,
+        "workflows": counts.get("application/x-dinkster-workflow+json", 0),
+        "boards": counts.get("application/x-dinkster-board+json", 0),
+        "history": history,
+        "folders": folders,
+        "folderRevision": grants["revision"],
+    }
 
 
 def remove_project(records: Records, document: dict[str, object]) -> None:

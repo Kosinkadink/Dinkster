@@ -24,7 +24,7 @@ Routing, in order:
   development server, every path but the engine's (``/api``, ``/memory``,
   ``/cache``) goes to it, its live-reload socket included;
 - at the main address, while no engine is starting or running, the project
-  list and its create, rename, delete and restore (``/api/projects``), a project's
+  list and its create, rename and permanent delete (``/api/projects``), a project's
   workflows (``GET /api/library``), latest outputs
   (``GET /api/projects/{id}/outputs``), output count and size (``/usage``),
   packs (``/needs``) and recording an opening (``POST /opened``) answer here
@@ -1105,6 +1105,7 @@ async def _answer_from_library(request: web.Request) -> web.Response | None:
             if (parts[3], method) not in (
                 ("outputs", "GET"),
                 ("usage", "GET"),
+                ("removal", "GET"),
                 ("needs", "GET"),
                 ("opened", "POST"),
             ):
@@ -1113,6 +1114,11 @@ async def _answer_from_library(request: web.Request) -> web.Response | None:
                 return web.json_response(await library.call("projects.opened", id=identifier))
             if parts[3] == "usage":
                 return web.json_response(await library.call("projects.usage", id=identifier))
+            if parts[3] == "removal":
+                result = await library.call("projects.removal", id=identifier)
+                return web.json_response(
+                    {**result, "runs": 0, "sessions": 0}, headers={"Cache-Control": "no-store"}
+                )
             if parts[3] == "needs":
                 return web.json_response(
                     await library.call("projects.needs", id=identifier),

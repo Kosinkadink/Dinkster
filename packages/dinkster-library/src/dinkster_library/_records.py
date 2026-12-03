@@ -679,6 +679,14 @@ class Records:
             from ._browse import project_usage
 
             return project_usage(self, project_id(arguments.get("id")))
+        if operation == "projects.removal":
+            from ._project_removal import project_removal
+
+            if set(arguments) != {"id"}:
+                raise LibraryError("invalid", "project removal requires an id")
+            with self.db:
+                self.db.execute("BEGIN")
+                return project_removal(self, project_id(arguments["id"]))
         if operation == "records.list":
             from ._browse import list_records
 

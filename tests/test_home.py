@@ -1003,7 +1003,7 @@ def observation(
     }
 
 
-def test_a_deleted_project_is_listed_and_restored_with_its_workflows_and_outputs(
+def test_a_deleted_project_and_its_contents_stay_unavailable_without_an_engine(
     tmp_path: Path,
 ) -> None:
     from dinkster_library import LibraryClient
@@ -1055,11 +1055,8 @@ def test_a_deleted_project_is_listed_and_restored_with_its_workflows_and_outputs
             ] == [saved["id"]]
             assert before[0] == before[2] == 200
 
-            restore = "/api/projects/film/restore"
-            refused = await client.post(restore, json={"revision": 1})
-            assert refused.status == 400, await refused.text()
             deleted = await client.delete("/api/projects/film", json={"revision": 1})
-            assert (await deleted.json())["project"]["deleted"] is True
+            assert await deleted.json() == {"deleted": True}
             gone = await contents()
             assert gone[0] == 400 and gone[2] == 404
             listed = await (await client.get("/api/projects")).json()
@@ -1067,19 +1064,7 @@ def test_a_deleted_project_is_listed_and_restored_with_its_workflows_and_outputs
             every = await (await client.get("/api/projects?includeDeleted=true")).json()
             assert {item["id"]: item["deleted"] for item in every["items"]} == {
                 "default": False,
-                "film": True,
             }
-
-            assert (await client.post(restore, json={"revision": 1})).status == 409
-            assert (
-                await client.post("/api/projects/absent/restore", json={"revision": 1})
-            ).status == 404
-            restored = await client.post(restore, json={"revision": 2})
-            assert restored.status == 200, await restored.text()
-            project = (await restored.json())["project"]
-            assert project["deleted"] is False and project["revision"] == 3
-            assert await contents() == before
-            assert (await client.post(restore, json={"revision": 3})).status == 400
         finally:
             await client.close()
 
@@ -1134,7 +1119,7 @@ def test_projects_and_outputs_answer_from_the_library_until_an_engine_is_ready(
             needs = await client.get("/api/projects/film/needs")
             assert needs.status == 200 and "installed" not in await needs.json()
             deleted = await client.delete("/api/projects/music", json={"revision": 1})
-            assert deleted.status == 200 and (await deleted.json())["project"]["deleted"]
+            assert deleted.status == 200 and await deleted.json() == {"deleted": True}
             listed = await (await client.get("/api/projects")).json()
             assert [item["id"] for item in listed["items"]] == ["default", "film"]
 
@@ -2204,7 +2189,7 @@ def test_projects_page_data_answers_from_the_library_with_no_engine(tmp_path: Pa
                     assert project["id"] == identifier and project["lastOpenedAt"] is None
                 removed = await engine.delete(f"/api/projects/{identifier}", json={"revision": 1})
                 assert removed.status == 200
-                assert (await removed.json())["project"]["deleted"] is True
+                assert await removed.json() == {"deleted": True}
 
     run_scenario(scenario())
 

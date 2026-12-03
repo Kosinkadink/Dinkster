@@ -2192,8 +2192,9 @@ def test_project_node_catalog_defaults_to_installed_packs_and_preserves_explicit
                 (await (await client.get("/api/nodes?project=film")).json())["nodes"]
             ) == set(schemas)
             deleted = await client.delete("/api/projects/film", json={"revision": 5})
-            assert deleted.status == 200, await deleted.text()
-            assert (await client.get("/api/nodes?project=film")).status == 404
+            assert deleted.status == 503, await deleted.text()
+            assert "migration" in (await deleted.json())["error"]
+            assert (await client.get("/api/nodes?project=film")).status == 200
         empty_library = ServerLibrary(
             AssetVault(tmp_path / "empty-vault"), LibraryStore(tmp_path / "empty.sqlite")
         )
@@ -2528,6 +2529,8 @@ def test_project_deletion_stops_runs_and_board_sessions_before_removing_records(
                 sessions[project] = (await response.json())["sessionId"]
             socket = await client.ws_connect(f"/api/sessions/{sessions['film']}/events")
             assert (await socket.receive_json())["type"] == "session"
+            preview = await (await client.get("/api/projects/film/removal")).json()
+            assert (preview["runs"], preview["sessions"]) == (2, 1)
             deleting = asyncio.ensure_future(
                 client.delete("/api/projects/film", json={"revision": 1})
             )
@@ -2872,13 +2875,12 @@ def test_project_run_settlement_survives_cancellation(
 
 
 def test_project_http_routes_enforce_read_and_write_permissions(tmp_path: Path) -> None:
+    from dinkster_library import LibraryClient
     from dinkster_server.auth import Principal, StaticBearerAuthenticator
     from dinkster_server.projects import add_project_routes
 
     async def scenario() -> None:
-        library = ServerLibrary(
-            AssetVault(tmp_path / "vault"), LibraryStore(tmp_path / "library.sqlite")
-        )
+        library = ServerLibrary(AssetVault(tmp_path / "vault"), LibraryStore(helper))
         authenticator = StaticBearerAuthenticator(
             {
                 "reader": Principal("reader", {"local": frozenset({"assets:read"})}),
@@ -2889,7 +2891,7 @@ def test_project_http_routes_enforce_read_and_write_permissions(tmp_path: Path) 
             }
         )
         app = create_app(make_engine, SCHEMAS, library=library, authenticator=authenticator)
-        add_project_routes(app, tmp_path, engine_version="0.0.15")
+        add_project_routes(app, helper, engine_version="0.0.15")
         reader = {"Authorization": "Bearer reader"}
         writer = {"Authorization": "Bearer writer"}
         async with TestClient(TestServer(app)) as client:
@@ -2934,15 +2936,15 @@ def test_project_http_routes_enforce_read_and_write_permissions(tmp_path: Path) 
                 "/api/projects/film", headers=writer, json={"revision": 2}
             )
             assert deleted.status == 200
-            assert (await deleted.json())["project"]["deleted"] is True
-            restore = "/api/projects/film/restore"
-            denied = await client.post(restore, headers=reader, json={"revision": 3})
-            assert denied.status == 403
-            restored = await client.post(restore, headers=writer, json={"revision": 3})
-            assert restored.status == 200, await restored.text()
-            assert (await restored.json())["project"]["deleted"] is False
-            again = await client.post(restore, headers=writer, json={"revision": 4})
-            assert again.status == 400
+            assert await deleted.json() == {"deleted": True}
+            assert await (await client.get("/api/projects/film", headers=reader)).json() == {
+                "project": None
+            }
+            assert (
+                await client.post(
+                    "/api/projects/film/restore", headers=writer, json={"revision": 3}
+                )
+            ).status == 404
             # A project may be called "restore"; its own routes still read, rename and delete it.
             named = await client.post("/api/projects", headers=writer, json={"id": "restore"})
             assert named.status == 200
@@ -2952,9 +2954,10 @@ def test_project_http_routes_enforce_read_and_write_permissions(tmp_path: Path) 
                 "/api/projects/restore", headers=writer, json={"revision": 1}
             )
             assert removed.status == 200
-            assert (await removed.json())["project"]["deleted"] is True
+            assert await removed.json() == {"deleted": True}
 
-    run_scenario(scenario())
+    with LibraryClient(tmp_path) as helper:
+        run_scenario(scenario())
 
 
 @pytest.mark.parametrize("labels", [[], ["blueprint"]], ids=["workflow", "blueprint"])
@@ -3177,19 +3180,11 @@ def test_saved_workflow_updates_project_needs_without_changing_legacy_schema(
                 "canWrite": True,
             }
             deleted = await client.delete("/api/projects/film", json={"revision": 1})
-            assert deleted.status == 200
-            refused = await client.patch(
-                f"/api/library/{copied_record['id']}",
-                json={
-                    "scope": "local",
-                    "revision": copied_record["revision"],
-                    "name": "Deleted project",
-                },
-            )
-            assert refused.status == 400
+            assert deleted.status == 503
+            assert "migration" in (await deleted.json())["error"]
             unchanged = library.store.get("local", copied_record["id"])
             assert unchanged is not None and unchanged.name == "Renamed"
-            for project in ("film", "missing"):
+            for project in ("missing",):
                 for path in ("/api/assets/catalog", "/api/assets/selections"):
                     denied = await client.get(path, params={"scope": "local", "project": project})
                     assert denied.status == 400, await denied.text()
