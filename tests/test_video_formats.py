@@ -22,7 +22,7 @@ from dinkster_video_runtime import (
     save_video_frames,
     save_video_stream,
 )
-from PIL import Image
+from PIL import Image, ImageSequence
 
 METADATA = {
     "workflow": {"nodes": [{"id": 1}]},
@@ -71,12 +71,12 @@ def test_ping_pong_writes_interior_frames_backwards_and_audio_only_once(
     output = io.BytesIO()
     save_video_frames(assemble_video(pictures, fps=5), output, format="webp", ping_pong=True)
     with Image.open(io.BytesIO(output.getvalue())) as animation:
-        assert animation.n_frames == len(expected)
-        for index, source_index in enumerate(expected):
-            animation.seek(index)
-            np.testing.assert_array_equal(
-                np.asarray(animation.convert("RGB")), pictures[source_index]
-            )
+        np.testing.assert_array_equal(
+            np.stack(
+                [np.asarray(frame.convert("RGB")) for frame in ImageSequence.Iterator(animation)]
+            ),
+            pictures[expected],
+        )
 
 
 def pixels(alpha: bool = False) -> np.ndarray:
