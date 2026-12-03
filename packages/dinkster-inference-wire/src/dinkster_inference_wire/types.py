@@ -33,7 +33,6 @@ from dinkster_values import (
     LOAD3D_MODEL_INFO_TYPE,
     MODEL_PATCH_TYPE,
     MODEL_TYPE,
-    MOGE_GEOMETRY_TYPE,
     MOGE_MODEL_TYPE,
     NOISE_TYPE,
     POSE_KEYPOINT_TYPE,
@@ -192,15 +191,6 @@ def register_inference_types(registry: TypeRegistry) -> tuple[TypeSpec, ...]:
         if POSE_KEYPOINT_TYPE in registry
         else register_pose_keypoint_type(registry)
     )
-    if MOGE_GEOMETRY_TYPE not in registry:
-        registry.register(
-            MOGE_GEOMETRY_TYPE,
-            encode=encode_latent,
-            decode=partial(decode_latent, require_samples=False),
-            fingerprint=latent_fingerprint(MOGE_GEOMETRY_TYPE),
-            validate_encoded=partial(validate_latent_encoded, require_samples=False),
-        )
-    registered.append(registry.spec(MOGE_GEOMETRY_TYPE))
     if LAYERS_TYPE not in registry:
         registry.register(
             LAYERS_TYPE,

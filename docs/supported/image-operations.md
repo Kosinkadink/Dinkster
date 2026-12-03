@@ -162,8 +162,8 @@
   retains accelerator construction and the separate extraction-headroom fallback.
 - Native `TripoSplatConditioning` combines normalized vision tokens and VAE
   reference latents with zero negative conditioning and fixed shape/camera noise targets.
-- Native `MoGeRender` visualizes geometry as normalized inverse depth, Turbo-colored
-  depth, OpenGL or DirectX normals, or an RGB mask.
+- Render Geometry visualizes common geometry as normalized inverse depth,
+  Turbo-colored depth, OpenGL or DirectX normals, mask, confidence, or sky.
 - Native `Trellis2UpsampleStage` cascades sparse shape latents through a VAE
   and prepares second-pass conditioning, projection features, and padded sparse latents.
 - Native `MoGePanoramaInference` estimates spherical geometry for a single
@@ -173,9 +173,9 @@
 - Native `LoadDA3Model` loads one bound Depth Anything 3 model file with optional
   weight dtype selection. `DA3Inference` predicts monocular or multi-view depth,
   optional confidence and sky, and multi-view cameras at the source image size.
-- Native `DA3Render` visualizes raw or normalized depth, confidence and sky.
-  `DA3GeometryToMesh` unprojects one frame with confidence/sky filtering,
-  stride and discontinuity selection, UVs and optional source-image texture.
+- Geometry to Mesh uses points or reconstructs depth with each view's camera,
+  with confidence/sky filtering, stride and discontinuity selection, UVs and
+  optional source-image texture.
 - Native `MediaPipeFaceMeshVisualize` draws selected face connections, points
   or a filled outline on an optional image. `MediaPipeFaceMask` unions selected
   face regions into one binary mask per frame, including empty frames.
