@@ -314,7 +314,7 @@ def _combo_schemas() -> dict[str, NodeSchema]:
                     user_switchable=True,
                 ),
             ),
-            Input("scale", _FLOAT, widget=NumberWidget(round=0.001)),
+            Input("scale", _FLOAT, widget=NumberWidget(precision=3)),
             Input("color", _STRING, widget=ColorWidget()),
             Output("choice", _COMBO),
             Output("providers", _COMBO_LIST),
