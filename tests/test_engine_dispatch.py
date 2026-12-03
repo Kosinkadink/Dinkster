@@ -30,7 +30,6 @@ from dinkster_schema import (
     build_schemas,
 )
 from dinkster_values import (
-    RESOURCE_HANDLE_TYPE,
     TypeRegistry,
     Value,
     register_core_types,
@@ -40,11 +39,12 @@ from dinkster_values import (
 from tests.async_scenarios import run_scenario
 
 STRING = TypeExpr.concrete("STRING")
+RESOURCE_HANDLE_TYPE = "test.handle"
 HANDLE_LIST = TypeExpr.list_of(TypeExpr.concrete(RESOURCE_HANDLE_TYPE))
 
 _WRAP_REGISTRY = TypeRegistry()
 register_core_types(_WRAP_REGISTRY)
-register_resource_handle_type(_WRAP_REGISTRY)
+register_resource_handle_type(_WRAP_REGISTRY, RESOURCE_HANDLE_TYPE)
 
 
 class Produce(Node):
@@ -102,7 +102,7 @@ def _engine(
 ) -> Engine:
     registry = TypeRegistry()
     register_core_types(registry)
-    register_resource_handle_type(registry)
+    register_resource_handle_type(registry, RESOURCE_HANDLE_TYPE)
     return Engine(
         schemas=build_schemas([Produce, Load]),
         registry=registry,
