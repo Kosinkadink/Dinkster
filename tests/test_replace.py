@@ -120,6 +120,9 @@ def test_rule_wire_roundtrip_full() -> None:
                     ),
                     "noise": MappingSource.link("noise"),
                     "mode": MappingSource.constant("default"),
+                    "width": MappingSource.from_value(
+                        "region", ValueTransform.field("crop", "width")
+                    ),
                 },
                 outputs={"latent_out": "latent", "info": "meta"},
             ),
@@ -128,6 +131,13 @@ def test_rule_wire_roundtrip_full() -> None:
     )
     wire = cast("Any", rule_to_wire(rule))
     assert rule_from_wire(wire) == rule
+    assert wire["cases"][0]["inputs"]["width"]["transform"] == {
+        "kind": "field",
+        "path": ["crop", "width"],
+    }
+    field = ValueTransform.field("crop", "width")
+    assert field.pick({"crop": {"width": 64}}) == (True, 64)
+    assert field.pick({"crop": {}}) == (False, None)
     assert wire["fromSignature"] == "old-interface"
     assert wire["fromVersion"] == "1.2.3"
     for invalid in (None, {}, "body", [None], [{"kind": "unknown"}]):

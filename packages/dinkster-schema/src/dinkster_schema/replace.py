@@ -45,7 +45,7 @@ if TYPE_CHECKING:
 PredicateKind = Literal[
     "always", "inputConnected", "valuePresent", "valueEquals", "not", "all", "any"
 ]
-TransformKind = Literal["enumRename", "scale"]
+TransformKind = Literal["enumRename", "scale", "field"]
 MappingSourceKind = Literal["copy", "value", "link", "constant"]
 InputFamilyMappingKind = Literal["copy", "members", "spread"]
 OutputFamilyMappingKind = Literal["copy", "members"]
@@ -129,15 +129,29 @@ class ValueTransform:
     """Closed value-transform vocabulary. ``enumRename``: a source value
     missing from the map is an ERROR (the frontend's semantics - never a
     silent pass-through). ``scale``: ``value * factor + offset``; a
-    non-number source is an ERROR."""
+    non-number source is an ERROR. ``field``: the member at ``path`` inside a
+    stored object, such as one number of a box; a path the value does not
+    hold leaves the target at its default."""
 
     kind: TransformKind
     map: tuple[tuple[str, str], ...] = ()
     factor: float = 1.0
     offset: float = 0.0
+    path: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        if self.kind == "enumRename":
+        if self.kind != "field" and self.path:
+            raise ValueError(f"{self.kind} carries no path")
+        if self.kind == "field":
+            if self.map or self.factor != 1.0 or self.offset != 0.0:
+                raise ValueError("field carries only a path")
+            # Author data may arrive untyped despite the annotations.
+            if not self.path or not all(
+                isinstance(key, str) and key  # pyright: ignore[reportUnnecessaryIsInstance]
+                for key in self.path
+            ):
+                raise ValueError("field path is one or more non-empty keys")
+        elif self.kind == "enumRename":
             if self.factor != 1.0 or self.offset != 0.0:
                 raise ValueError("enumRename carries no factor/offset")
             for source, target in self.map:
@@ -170,6 +184,18 @@ class ValueTransform:
     @classmethod
     def scale(cls, factor: float, offset: float = 0.0) -> ValueTransform:
         return cls(kind="scale", factor=factor, offset=offset)
+
+    @classmethod
+    def field(cls, *path: str) -> ValueTransform:
+        return cls(kind="field", path=path)
+
+    def pick(self, value: object) -> tuple[bool, object]:
+        """The member at ``path``, and whether the value holds it."""
+        for key in self.path:
+            if not isinstance(value, Mapping) or key not in value:
+                return False, None
+            value = cast("Mapping[str, object]", value)[key]
+        return True, value
 
 
 @dataclass(frozen=True)
@@ -719,6 +745,8 @@ def predicate_to_wire(predicate: ReplacementPredicate) -> dict[str, object]:
 def transform_to_wire(transform: ValueTransform) -> dict[str, object]:
     if transform.kind == "enumRename":
         return {"kind": "enumRename", "map": dict(transform.map)}
+    if transform.kind == "field":
+        return {"kind": "field", "path": list(transform.path)}
     wire: dict[str, object] = {"kind": "scale", "factor": transform.factor}
     if transform.offset != 0.0:
         wire["offset"] = transform.offset
@@ -859,6 +887,11 @@ def transform_from_wire(wire: Any) -> ValueTransform:
         return ValueTransform.enum_rename({str(k): str(v) for k, v in wire["map"].items()})
     if kind == "scale":
         return ValueTransform(kind="scale", factor=wire["factor"], offset=wire.get("offset", 0.0))
+    if kind == "field":
+        path = wire["path"]
+        if not isinstance(path, list):
+            raise ValueError("field transform path must be a list")
+        return ValueTransform.field(*cast("list[str]", path))
     raise ValueError(f"unknown transform kind: {kind!r}")
 
 
