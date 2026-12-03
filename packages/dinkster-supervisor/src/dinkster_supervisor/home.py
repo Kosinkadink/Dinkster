@@ -444,19 +444,16 @@ def supersede_from_catalogs(table: dict[str, object], generation: Path) -> dict[
 class LibraryReaders:
     """Supervisor-owned helpers; a borrow covers an entire read or checked write."""
 
-    def __init__(self, usable: Callable[[], bool]) -> None:
+    def __init__(
+        self,
+        usable: Callable[[], bool],
+        installations: Callable[[], frozenset[Path]] = known_installations,
+    ) -> None:
         self._usable = usable
-        self._clients: dict[
-            tuple[Path, WslContext | None], tuple[LibraryClient, tuple[int, int, int, int]]
-        ] = {}
-        self._bindings: dict[Path, tuple[Path, WslContext | None]] = {}
+        self._installations = installations
+        self._clients: dict[tuple[Path, WslContext | None], LibraryClient] = {}
         self._lock = threading.RLock()
         self._closed = False
-
-    @staticmethod
-    def _database_identity(library: Path) -> tuple[int, int, int, int]:
-        entry = (library / "records.sqlite").stat()
-        return entry.st_dev, entry.st_ino, entry.st_size, entry.st_mtime_ns
 
     @contextlib.contextmanager
     def borrow(self, library: Path, installation: Path) -> Generator[LibraryClient]:
@@ -467,18 +464,18 @@ class LibraryReaders:
                 raise LibraryError(
                     "attached", "The library is unavailable during installation maintenance."
                 )
-            previous = self._bindings.get(installation)
-            self._bindings[installation] = key
-            if previous != key and previous not in self._bindings.values():
-                old = self._clients.pop(previous, None) if previous is not None else None
-                if old is not None:
-                    old[0].close()
+            # Build the whole replacement first: a registry error must not evict
+            # live bindings as though the registry were empty.
+            bindings = {
+                root: (bound, installation_context(bound))
+                for root in self._installations()
+                for bound in (installation_library(root),)
+            }
+            if bindings.get(installation) != key:
+                raise LibraryError("binding", "The installation's library binding changed")
+            for obsolete in self._clients.keys() - set(bindings.values()) - {key}:
+                self._clients.pop(obsolete).close()
             kept = self._clients.get(key)
-            # A replaced or rewritten database must not be answered from SQLite's
-            # retained pages, including when a restore keeps the same pathname.
-            if kept is not None and kept[1] != self._database_identity(library):
-                self._clients.pop(key)[0].close()
-                kept = None
             if kept is None:
                 command = (
                     context.command(
@@ -489,25 +486,28 @@ class LibraryReaders:
                 )
                 helper = LibraryClient(library, command=command)
                 try:
-                    self._clients[key] = (helper, self._database_identity(library))
+                    if helper.database_identity is None:
+                        raise LibraryError(
+                            "api", "Update the selected library helper before opening"
+                        )
+                    self._clients[key] = helper
                 except BaseException:
                     helper.close()
                     raise
             else:
-                helper = kept[0]
+                helper = kept
             try:
                 yield helper
             except LibraryError as error:
-                if error.code in {"disconnected", "timeout"}:
-                    self._clients.pop(key)[0].close()
+                if error.code in {"disconnected", "timeout", "binding", "message"}:
+                    self._clients.pop(key).close()
                 raise
 
     def retire(self) -> None:
         with self._lock:
             clients, self._clients = self._clients, {}
-            self._bindings.clear()
             with contextlib.ExitStack() as closing:
-                for helper, _ in clients.values():
+                for helper in clients.values():
                     closing.callback(helper.close)
 
     def close(self) -> None:
@@ -698,7 +698,9 @@ class Home:
         self._watch_interval = watch_interval
         self._task: asyncio.Task[None] | None = None
         self._on_change: list[Callable[[], Awaitable[None]]] = []
-        self.readers = LibraryReaders(lambda: not self.setup.busy and self.link.state != "starting")
+        self.readers = LibraryReaders(
+            lambda: not self.setup.busy and self.link.state != "starting", self._installations
+        )
         self.on_change(self._retire_readers)
         self._changing = asyncio.Lock()
         self.setup = SetupJobs(
@@ -1062,10 +1064,8 @@ class _EngineOpening(Exception):
 class HomeLibrary:
     """The shared library, through a helper started on first use.
 
-    An engine refuses to start while another helper holds its library, so the
-    helper runs only while ``usable`` says no engine is starting or running
-    and no setup transaction owns the library. The process closes it before
-    starting either one.
+    The process closes it before handing library routes to an engine or
+    installation maintenance. A failed operation is never replayed.
     """
 
     def __init__(
@@ -1079,6 +1079,7 @@ class HomeLibrary:
         self._target = target
         self._usable = usable
         self._client: AsyncLibraryClient | None = None
+        self._binding: tuple[Path, WslContext | None] | None = None
         self._lock = asyncio.Lock()
 
     async def call(self, operation: str, **arguments: object) -> dict[str, object]:
@@ -1086,12 +1087,19 @@ class HomeLibrary:
         async with self._lock:
             if not self._usable():
                 raise _EngineOpening
+            target = self._target()
+            context = None if target is None else installation_context(target.root)
+            root = self._native_root
+            if context is not None and target is not None:
+                guest = await asyncio.to_thread(context.call, target.root, "library-root")
+                root = context.windows_path(cast("str", guest))
+            binding = (root, context)
+            if self._client is not None and self._binding != binding:
+                old, self._client = self._client, None
+                await old.close()
             if self._client is None:
-                target = self._target()
-                context = None if target is None else installation_context(target.root)
-                if context is not None and target is not None:
-                    guest = await asyncio.to_thread(context.call, target.root, "library-root")
-                    self.root = context.windows_path(cast("str", guest))
+                self.root = root
+                if context is not None:
                     self._client = await AsyncLibraryClient.start(
                         self.root,
                         command=context.command(
@@ -1101,16 +1109,22 @@ class HomeLibrary:
                         ),
                     )
                 else:
-                    self.root = self._native_root
                     await asyncio.to_thread(self.root.mkdir, parents=True, exist_ok=True)
                     self._client = await AsyncLibraryClient.start(self.root)
-            return await self._client.call(operation, **arguments)
+                self._binding = binding
+            try:
+                return await self._client.call(operation, **arguments)
+            except LibraryError as error:
+                if error.code in {"disconnected", "timeout", "binding", "message"}:
+                    failed, self._client = self._client, None
+                    await failed.close()
+                raise
 
     async def close(self) -> None:
         async with self._lock:
             if self._client is not None:
-                await self._client.close()
-                self._client = None
+                old, self._client = self._client, None
+                await old.close()
 
 
 async def _served_bytes(

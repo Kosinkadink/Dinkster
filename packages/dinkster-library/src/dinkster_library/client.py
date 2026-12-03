@@ -131,6 +131,7 @@ class LibraryClient:
         self._api = api
         self._chunked = False
         self._progress = False
+        self.database_identity: tuple[int, int, int, int] | None = None
         self._process = subprocess.Popen(
             [*(command if command is not None else helper_command()), "--library", str(library)],
             stdin=subprocess.PIPE,
@@ -228,6 +229,14 @@ class LibraryClient:
             result = reply.get("result")
             if not isinstance(result, dict):
                 raise LibraryError("message", "library helper result must be an object")
+            identity = reply.get("databaseIdentity")
+            if identity is not None:
+                if not isinstance(identity, list):
+                    raise LibraryError("message", "library helper database identity is invalid")
+                parts = cast("list[object]", identity)
+                if len(parts) != 4 or any(type(part) is not int for part in parts):
+                    raise LibraryError("message", "library helper database identity is invalid")
+                self.database_identity = cast("tuple[int, int, int, int]", tuple(parts))
             return cast("dict[str, object]", result)
 
     def close(self) -> None:

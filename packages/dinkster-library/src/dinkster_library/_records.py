@@ -345,8 +345,14 @@ class Records:
         return (
             self._connection is not None
             and not self._references.reserved
-            and self._coordination.needs_drain()
+            and (database_identity(self.root) != self.identity or self._coordination.needs_drain())
         )
+
+    def observe_identity(self) -> None:
+        current = database_identity(self.root)
+        if current[:2] != self.identity[:2]:
+            raise LibraryError("binding", "The library database changed during the operation")
+        self.identity = current
 
     @property
     def paused(self) -> bool:

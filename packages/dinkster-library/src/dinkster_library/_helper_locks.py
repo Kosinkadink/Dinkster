@@ -139,11 +139,11 @@ def _windows_shared(fd: int) -> bool:
     raise ctypes.WinError(error)
 
 
-def database_identity(root: Path) -> tuple[int, int]:
+def database_identity(root: Path) -> tuple[int, int, int, int]:
     entry = (root / "records.sqlite").stat(follow_symlinks=False)
     if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
         raise LibraryError("storage", "Library database must be a regular unshared file")
-    return entry.st_dev, entry.st_ino
+    return entry.st_dev, entry.st_ino, entry.st_size, entry.st_mtime_ns
 
 
 def _read_state(fd: int) -> dict[str, object] | None:

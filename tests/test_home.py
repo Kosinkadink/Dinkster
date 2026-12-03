@@ -969,10 +969,10 @@ def test_shutdown_stops_every_engine_it_opened_then_exits(tmp_path: Path) -> Non
 
 
 def helper_holds(lock: Path) -> bool:
-    """Whether a running library helper holds this helper lock."""
+    """Whether a running library helper holds native lifetime ownership."""
     from filelock import FileLock, Timeout
 
-    probe = FileLock(lock)
+    probe = FileLock(lock, preserve_lock_file=True)
     try:
         probe.acquire(timeout=0)
     except Timeout:
@@ -1103,8 +1103,7 @@ def test_projects_and_outputs_answer_from_the_library_until_an_engine_is_ready(
         held: list[bool] = []
 
         async def start(target: OpenTarget, found: Callable[[str], None]) -> str:
-            # An engine's start refuses a library another helper holds.
-            held.append(any(helper_holds(lock) for lock in library.glob("helper-*.lock")))
+            held.append(helper_holds(library / "records-lifetime.lock"))
             return str(engine.make_url("")).rstrip("/")
 
         home = Home(installations=lambda: frozenset({root.resolve()}), start=start)
@@ -3156,7 +3155,6 @@ def test_project_installation_choice_and_usage_share_saved_and_unbound_projects(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from dinkster_library import LibraryClient
-    from filelock import FileLock, Timeout
 
     monkeypatch.delenv("DINKSTER_LIBRARY_ROOT", raising=False)
     libraries = [tmp_path / "library-a", tmp_path / "library-b"]
@@ -3212,15 +3210,18 @@ def test_project_installation_choice_and_usage_share_saved_and_unbound_projects(
                 assert await response.json() == {"root": str(root), "projects": expected}
             choice = "/supervisor/projects/unassigned-decoy/installation"
             assert (await (await client.get(choice)).json())["root"] == str(roots[0])
-            ownership = set(libraries[0].glob("helper-*.lock"))
-            assert len(ownership) == 1
+            ownership = {
+                path.name: path.stat().st_ino for path in libraries[0].glob("records-*.lock")
+            }
+            assert len(ownership) == 2
             for response in await asyncio.gather(*(client.get(choice) for _ in range(5))):
                 assert response.status == 200
                 assert (await response.json())["root"] == str(roots[0])
-            assert set(libraries[0].glob("helper-*.lock")) == ownership
-            for path in ownership:
-                with pytest.raises(Timeout):
-                    FileLock(path, preserve_lock_file=True).acquire(timeout=0)
+            assert {
+                path.name: path.stat().st_ino for path in libraries[0].glob("records-*.lock")
+            } == ownership
+            assert not list(libraries[0].glob("helper-*.lock"))
+            assert helper_holds(libraries[0] / "records-lifetime.lock")
             changed = await client.put(choice, json={"root": str(roots[2]), "revision": 1})
             assert changed.status == 200
             saved = await changed.json()

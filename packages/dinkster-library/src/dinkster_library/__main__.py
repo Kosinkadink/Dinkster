@@ -162,7 +162,11 @@ def main() -> None:
                         arguments,
                         progress=report_progress if request.get("progress") is True else None,
                     )
-                reply: dict[str, object] = {"result": result}
+                records.observe_identity()
+                reply: dict[str, object] = {
+                    "result": result,
+                    "databaseIdentity": list(records.identity),
+                }
             except (LibraryError, ValueError, OSError, sqlite3.Error) as exc:
                 reply = {
                     "error": {
