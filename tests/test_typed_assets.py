@@ -14,12 +14,14 @@ planner so they can never disagree.
 
 from __future__ import annotations
 
+import wave
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import numpy as np
 import pytest
 from dinkster_assets import AssetRef, digest_bytes, register_asset_type
+from dinkster_assets.audio import register_audio_value_type
 from dinkster_caches import MemoryLRUCache
 from dinkster_engine import Engine, ExecutionError, GraphValidationError
 from dinkster_graph import Graph, GraphNode, Link, TypedLiteral
@@ -40,11 +42,13 @@ from dinkster_schema import (
     schema_to_wire,
 )
 from dinkster_values import (
+    AUDIO_TYPE,
     CORE_STRING,
     TypeRegistry,
     decode_image_file,
     register_core_types,
 )
+from dinkster_values.audio_codec import audio_window
 from dinkster_workers import InProcessWorker
 from PIL import Image
 
@@ -377,6 +381,71 @@ def test_media_file_row_keeps_plain_files_and_accepts_made_content(tmp_path: Pat
         np.testing.assert_array_equal(
             made.outputs["read"]["image"].resolve(), [[[[0.125, 0.25, 0.75]]]]
         )
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("accepts_storage", (False, True))
+def test_audio_asset_decodes_for_an_audio_input(tmp_path: Path, accepts_storage: bool) -> None:
+    class Audio(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                "ta.audio",
+                body=(
+                    Input("audio", TypeExpr.concrete(AUDIO_TYPE), accepts_storage=accepts_storage),
+                    Output("audio", TypeExpr.concrete(AUDIO_TYPE)),
+                ),
+            )
+
+        @classmethod
+        def execute(cls, *, audio: object) -> Mapping[str, object]:
+            return cls.outputs(audio=audio_window(audio, 0, 3))
+
+    async def scenario() -> None:
+        samples = np.array([[[-0.5, 0.25, 0.75], [0.125, -0.75, 0.5]]], dtype=np.float32)
+        path = tmp_path / "recording.wav"
+        with wave.open(str(path), "wb") as output:
+            output.setnchannels(2)
+            output.setsampwidth(2)
+            output.setframerate(12000)
+            output.writeframes((samples[0].T * 32768).astype("<i2").tobytes())
+            if accepts_storage:
+                # Six minutes exceeds the 32 MiB full-waveform budget; the node reads three frames.
+                output.writeframes(b"\0" * ((12000 * 360 - 3) * 4))
+        data = path.read_bytes()
+        digest = digest_bytes(data)
+        resolver = DirResolver({digest: path})
+        registry = TypeRegistry()
+        register_core_types(registry)
+        register_asset_type(registry, resolver)
+        register_audio_value_type(registry, AUDIO_TYPE, resolver)
+        nodes = (Audio,)
+        engine = Engine(
+            schemas=build_schemas(nodes),
+            registry=registry,
+            worker=InProcessWorker(build_node_types(nodes), registry),
+            cache=MemoryLRUCache(),
+        )
+        result = await engine.run(
+            Graph(
+                nodes={
+                    "record": GraphNode(
+                        "ta.audio",
+                        {
+                            "audio": TypedLiteral(
+                                f"asset<{AUDIO_TYPE}>",
+                                {"digest": digest, "name": path.name, "size": len(data)},
+                            )
+                        },
+                    ),
+                }
+            ),
+            ["record"],
+        )
+        decoded = audio_window(result.outputs["record"]["audio"].resolve(), 0, 3)
+        assert decoded["sample_rate"] == 12000
+        np.testing.assert_array_equal(decoded["waveform"], samples)
 
     run_scenario(scenario())
 
