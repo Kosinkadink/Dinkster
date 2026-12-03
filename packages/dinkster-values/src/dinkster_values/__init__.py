@@ -184,6 +184,7 @@ from .latent_codec import (
     decode_latent,
     encode_latent,
     latent_fingerprint,
+    latent_meta,
     validate_latent_encoded,
 )
 from .limits import (
@@ -596,6 +597,7 @@ __all__ = [
     "media_semantics",
     "validate_image_encoded",
     "latent_fingerprint",
+    "latent_meta",
     "is_absent",
     "iter_value_tree",
     "list_children",
