@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import sys
 from collections.abc import Generator
 from contextlib import contextmanager
 from http.client import HTTPMessage
@@ -2537,6 +2538,8 @@ def test_model_settings_preserve_fixed_project_authority_until_restart(
         client = await make_client(service)
         try:
             current = await (await client.get("/api/models/settings")).json()
+            assert current["restartRequired"] is False
+            assert current["changesNeedRestart"] is sandboxed
             response = await client.put(
                 "/api/models/settings", json={"settings": settings, "revision": current["revision"]}
             )
@@ -2544,6 +2547,7 @@ def test_model_settings_preserve_fixed_project_authority_until_restart(
             saved = await response.json()
             assert saved["settings"] == settings
             assert saved["restartRequired"] is sandboxed
+            assert saved["changesNeedRestart"] is sandboxed
             if change != "remove":
                 assert saved["locations"][0]["active"] is (not sandboxed)
             for project in before:
@@ -2874,6 +2878,7 @@ def test_model_child_discovery_is_authorized_bounded_and_revision_checked(
         {
             "operator": Principal("owner", {"local": grants}),
             "viewer": Principal("viewer", {"local": frozenset({"assets:read", "settings:read"})}),
+            "agent": Principal("agent", {"local": grants}, kind="agent"),
         }
     )
 
@@ -2938,6 +2943,72 @@ def test_model_child_discovery_is_authorized_bounded_and_revision_checked(
             assert (await client.get("/api/models/locations/studio/children")).status == 400
             assert (await client.get(path.replace("studio", "missing"))).status == 404
             assert (await client.get(path.replace(state["revision"], "stale"))).status == 409
+
+            before_inspect = saved.read_text() if helper is None else None
+            response = await client.post("/api/models/inspect", json={"path": str(root)})
+            assert response.status == 200, await response.text()
+            assert response.headers["Cache-Control"] == "no-store"
+            inspected = await response.json()
+            assert inspected == {
+                "path": str(root),
+                "children": observed["children"],
+                "knownKinds": observed["knownKinds"],
+            }
+            assert "secret-name" not in json.dumps(inspected)
+            unsaved = tmp_path / "unsaved"
+            (unsaved / "loras").mkdir(parents=True)
+            response = await client.post("/api/models/inspect", json={"path": str(unsaved)})
+            assert (await response.json())["children"] == {
+                "status": "available",
+                "entries": [{"name": "loras", "kinds": ["model/lora"], "state": "available"}],
+            }
+            for missing, reason in (
+                (tmp_path / "absent", "missing"),
+                (root / "plain.bin", "changed" if sys.platform == "win32" else "read-failed"),
+            ):
+                response = await client.post("/api/models/inspect", json={"path": str(missing)})
+                assert response.status == 200
+                assert (await response.json())["children"] == {
+                    "status": "unavailable",
+                    "reason": reason,
+                }
+            for body in (
+                {"path": "relative/models"},
+                {"path": ""},
+                {"path": 3},
+                {"path": str(root), "kind": "model/lora"},
+                {"path": str(root) + "\0"},
+                [str(root)],
+            ):
+                assert (await client.post("/api/models/inspect", json=body)).status == 400, body
+            if sys.platform != "win32":
+                unknown_home = {"path": "~no-such-user-for-inspect/models"}
+                response = await client.post("/api/models/inspect", json=unknown_home)
+                assert response.status == 400
+            for caller, error in (
+                ("viewer", "capability-required"),
+                ("agent", "capability-required"),
+            ):
+                denied = await client.post(
+                    "/api/models/inspect",
+                    json={"path": str(root)},
+                    headers={"Authorization": f"Bearer {caller}"},
+                )
+                assert denied.status == 403
+                assert (await denied.json())["error"] == error
+                assert "checkpoints" not in await denied.text()
+            service.allow_changes = False
+            try:
+                locked = await client.post("/api/models/inspect", json={"path": str(root)})
+                assert locked.status == 403
+                assert (await locked.json())["error"] == "model-settings-disabled"
+            finally:
+                service.allow_changes = True
+            if helper is None:
+                assert saved.read_text() == before_inspect
+            assert (await (await client.get("/api/models/settings")).json())["settings"] == state[
+                "settings"
+            ]
 
             original_file = root / "not_a_known_kind" / "model.bin"
             original_file.write_bytes(b"existing model remains in place")
