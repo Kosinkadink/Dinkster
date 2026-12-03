@@ -2216,7 +2216,10 @@ def _steps_from_wire(value: object, field: str, wire_version: int) -> tuple[body
 
 
 def _rule_to_wire(rule: body.Rule, wire_version: int) -> dict[str, object]:
-    wire: dict[str, object] = {"check": _formula_to_wire(rule.check), "message": rule.message}
+    wire: dict[str, object] = {
+        "check": _formula_to_wire(rule.check),
+        "message": _formula_to_wire(rule.message),
+    }
     if rule.fix:
         wire["fix"] = _steps_to_wire(rule.fix, wire_version)
         wire["fixLabel"] = rule.fix_label
@@ -2243,7 +2246,7 @@ def _rule_from_wire(value: object, wire_version: int) -> body.Rule:
         raise ValueError("rule.automaticFix is itemOutsideList")
     return body.Rule(
         check,
-        _expect_str(data.get("message"), "rule.message"),
+        _text_or_formula_from_wire(data.get("message"), "rule.message"),
         _steps_from_wire(data.get("fix", []), "rule.fix", wire_version),
         _expect_str(data.get("fixLabel", ""), "rule.fixLabel"),
         cast("Literal['error', 'warning'] | None", severity),

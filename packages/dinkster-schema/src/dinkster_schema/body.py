@@ -871,7 +871,7 @@ class Rule:
     """A check that must hold, its message, and an optional labeled fix of button steps."""
 
     check: Formula
-    message: str
+    message: TextOrFormula
     fix: tuple[Step, ...] = ()
     fix_label: str = ""
     severity: Literal["error", "warning"] | None = None
@@ -880,7 +880,8 @@ class Rule:
     def __post_init__(self) -> None:
         if not isinstance(cast("object", self.check), Formula):
             raise ValueError("a Rule's check is a Formula")
-        if not isinstance(cast("object", self.message), str) or not self.message:
+        check_text_or_formula(self.message, "a Rule's message")
+        if not self.message:
             raise ValueError("a Rule needs a message")
         if self.severity is not None and self.severity not in ("error", "warning"):
             raise ValueError("a Rule's severity is error or warning")
@@ -1886,7 +1887,15 @@ def _own_fields(
             yield from _formulas_in(
                 inner,
                 text=item.name
-                in {"label", "tooltip", "text", "placeholder", "member_label", "disabled_reason"},
+                in {
+                    "label",
+                    "tooltip",
+                    "text",
+                    "placeholder",
+                    "member_label",
+                    "disabled_reason",
+                    "message",
+                },
             )
 
 
