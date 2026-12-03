@@ -42,6 +42,27 @@ def test_json_preserves_nested_values_across_the_worker_boundary() -> None:
             registry.wrap(JSON_TYPE, obj)
 
 
+def test_json_retains_nested_content_identities_without_binding_authority() -> None:
+    from dinkster_assets import AssetRef, digest_bytes
+    from dinkster_assets.value import value_asset_references
+    from dinkster_workers.boundary import BoundaryError, ValueCodec
+
+    registry = make_registry()
+    codec = ValueCodec(registry)
+    ref = AssetRef(digest_bytes(b"capture"), "frame.png", 7)
+    document = {"views": [{"image": ref.to_wire()}], "ordinary": {"digest": "not an asset"}}
+    value = registry.wrap(JSON_TYPE, document)
+    blobs, segments = [], []
+    wire, _ = codec.encode(value, blobs, segments)
+    received, _ = codec.decode(wire, blobs, [])
+    assert received.resolve() == document
+    assert value_asset_references({"state": received}) == {ref.digest: ref}
+    for references in ([], [{**ref.to_wire(), "size": 99}]):
+        blobs[cast(int, wire["metaBlob"])] = default_encode({"asset_refs": references})
+        with pytest.raises(BoundaryError, match="metadata"):
+            codec.decode(wire, blobs, [])
+
+
 def test_residency_declarations_include_mixed_and_custom_types_not_portable_sigmas() -> None:
     from dinkster_inference_wire import register_inference_types
     from dinkster_values import register_resident_type
