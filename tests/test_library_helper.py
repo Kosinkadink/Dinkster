@@ -5668,12 +5668,12 @@ def test_helper_reads_clean_idle_locks_after_legacy_detach(tmp_path: Path, exit_
         assert idle.stat().st_ino == identity
         assert legacy.exists()
         # An old owner could census without the gate, so defer the whole pass.
-        assert len(list(tmp_path.glob("helper-owned-*.lock"))) == 1
+        assert len(set(tmp_path.glob("helper-*.lock")) - {unrelated, idle, legacy}) == 1
     for _ in range(5):
         with LibraryClient(tmp_path) as helper:
             assert helper.call("projects.get", id="default")["project"] is not None
             assert not idle.exists() and not legacy.exists()
-            assert len(list(tmp_path.glob("helper-owned-*.lock"))) == 1
+            assert len(set(tmp_path.glob("helper-*.lock")) - {unrelated}) == 1
         assert set(tmp_path.glob("helper-*.lock")) == {unrelated}
 
     with LibraryClient(tmp_path) as first, LibraryClient(tmp_path) as second:
