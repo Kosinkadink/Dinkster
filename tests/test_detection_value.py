@@ -10,39 +10,13 @@ from dinkster_api.v1 import (
     Detection,
     Region,
     TypeRegistry,
-    coerce_detection,
-    coerce_region,
-    decode_detection,
-    decode_region,
-    detection_meta,
-    encode_detection,
-    encode_region,
-    region_meta,
-    validate_detection_encoded,
-    validate_region_encoded,
+    register_box_types,
 )
 
 
 def _registry() -> TypeRegistry:
     registry = TypeRegistry()
-    registry.register(
-        BOX_TYPE,
-        encode=encode_region,
-        decode=decode_region,
-        coerce=coerce_region,
-        meta=region_meta,
-        validate_encoded=validate_region_encoded,
-        asset_references_complete=True,
-    )
-    registry.register(
-        DETECTION_TYPE,
-        encode=encode_detection,
-        decode=decode_detection,
-        coerce=coerce_detection,
-        meta=detection_meta,
-        validate_encoded=validate_detection_encoded,
-        asset_references_complete=True,
-    )
+    register_box_types(registry)
     return registry
 
 
