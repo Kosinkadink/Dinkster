@@ -2124,7 +2124,7 @@ class _FormulaCheck:
                     _check_editor_names(widget, scope, f"input {row.id} widget", own=row.id)
                 _check_widget_answers(widget)
             _refuse_automatic_outside_run(row, scope)
-            if isinstance(row.automatic, Upstream) and row.automatic.input not in self.inputs:
+            if isinstance(row.automatic, Upstream) and row.automatic.input not in scope.inputs:
                 raise ValueError(
                     f"input {row.id} automatic: Upstream input {row.automatic.input!r} "
                     "names no input"

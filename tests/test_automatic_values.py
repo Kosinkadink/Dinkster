@@ -29,6 +29,7 @@ from dinkster_schema import (
     Node,
     NodeSchema,
     Output,
+    TypeChoice,
     TypeExpr,
     build_node_types,
     build_schemas,
@@ -330,7 +331,8 @@ def test_an_upstream_automatic_round_trips_the_wire_and_joins_no_signature() -> 
         return NodeSchema(
             "test.settings",
             body=(
-                Input("image", TypeExpr.concrete("IMAGE")),
+                # A type-choice pin, as on a saver taking one image or many.
+                TypeChoice("image", type=TypeExpr.concrete("IMAGE")),
                 Input("model", TypeExpr.concrete(ASSET_TYPE), required=False, automatic=automatic),
             ),
         )
