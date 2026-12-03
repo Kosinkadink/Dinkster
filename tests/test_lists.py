@@ -22,7 +22,6 @@ from dinkster_schema import (
 )
 from dinkster_values import (
     CORE_COMBO,
-    RESOURCE_HANDLE_TYPE,
     ResourceHandle,
     TypeRegistry,
     Value,
@@ -37,6 +36,8 @@ from dinkster_workers import InProcessWorker
 from dinkster_workers.boundary import ValueCodec
 
 from tests.async_scenarios import run_scenario
+
+RESOURCE_HANDLE_TYPE = "test.handle"
 
 # -- grammar and TypeExpr ---------------------------------------------------
 
@@ -700,7 +701,7 @@ def test_heterogeneous_transport_keeps_child_conversion_and_resources() -> None:
 
     registry = make_registry()
     registry.register("IMAGE", input_convert=image_input)
-    register_resource_handle_type(registry)
+    register_resource_handle_type(registry, RESOURCE_HANDLE_TYPE)
     image = registry.wrap("IMAGE", np.array([0, 255, 64], dtype=np.uint8).reshape(1, 1, 1, 3))
     stub = _handle_value(registry, "model-mixed", device="cuda:1")
     value = registry.wrap("list<*>", [registry.wrap("STRING", "image"), image, stub])
