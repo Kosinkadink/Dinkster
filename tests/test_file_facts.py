@@ -18,6 +18,7 @@ from dinkster_assets import digest_bytes
 from dinkster_assets.integrity import AssetIntegrityError
 from dinkster_assets.probe import probe_cached, probe_file
 from dinkster_values import file_facts
+from dinkster_values.file_facts import decoded_file_facts
 from dinkster_values.media_containers import bmff_boxes
 from PIL import Image
 
@@ -47,6 +48,24 @@ def test_upright_image_and_animation(tmp_path: Path) -> None:
 
 
 def test_video_exact_frames_and_audio_duration(tmp_path: Path) -> None:
+    # Frames 140 and 60 ms apart sit off the even 100 ms spacing a picture
+    # before a run assumes, so the facts count them as uneven.
+    uneven = io.BytesIO()
+    with av.open(uneven, "w", format="matroska") as opened:
+        output = cast(Any, opened)
+        stream = output.add_stream("ffv1", rate=Fraction(10))
+        stream.width, stream.height, stream.pix_fmt = 32, 16, "bgr0"
+        for index, pts in enumerate((0, 140, 200, 340, 400)):
+            frame = av.VideoFrame.from_ndarray(
+                np.full((16, 32, 3), index * 20, dtype=np.uint8), format="rgb24"
+            )
+            for packet in stream.encode(frame):
+                packet.pts = packet.dts = pts
+                packet.time_base = Fraction(1, 1000)
+                output.mux(packet)
+    facts, _ = decoded_file_facts(io.BytesIO(uneven.getvalue()), "video/x-matroska")
+    assert facts["frames"] == 5 and facts["tickRate"] == 1000.0
+    assert cast(int, facts["unevenFrames"]) > 0
     path = tmp_path / "incorrect-extension.txt"
     buffer = io.BytesIO()
     with av.open(buffer, "w", format="mp4") as opened:
@@ -95,6 +114,9 @@ def test_video_exact_frames_and_audio_duration(tmp_path: Path) -> None:
         "frames": 7,
         "fps": 25.0,
         "duration": pytest.approx(7 / 25),
+        "tickRate": 12800.0,
+        "startTime": 0.0,
+        "unevenFrames": 0,
     }
     assert matrix_start is not None
     for a, b, c, d in ((0, 65536, -65536, 0), (-65536, 0, 0, -65536)):
@@ -107,6 +129,9 @@ def test_video_exact_frames_and_audio_duration(tmp_path: Path) -> None:
             "frames": 7,
             "fps": 25.0,
             "duration": pytest.approx(7 / 25),
+            "tickRate": 12800.0,
+            "startTime": 0.0,
+            "unevenFrames": 0,
         }
     struct.pack_into(">9i", data, matrix_start, 46341, -46341, 0, 46341, 46341, 0, 0, 0, 1 << 30)
     path.write_bytes(data)
@@ -116,6 +141,9 @@ def test_video_exact_frames_and_audio_duration(tmp_path: Path) -> None:
         "frames": 7,
         "fps": 25.0,
         "duration": pytest.approx(7 / 25),
+        "tickRate": 12800.0,
+        "startTime": 0.0,
+        "unevenFrames": 0,
     }
     assert "45 degrees" in str(metadata["factsError"])
     assert "width and height are unknown" in str(metadata["factsError"])
