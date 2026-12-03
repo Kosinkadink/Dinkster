@@ -1,0 +1,263 @@
+"""Per-frame regions with optional soft or bit-packed full-frame masks."""
+
+from __future__ import annotations
+
+import json
+import math
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any, cast
+
+from .builtin_types import REGION_TYPE
+from .detection_codec import Region, coerce_region, normalize_region_mask, region_numpy
+from .registry import TypeRegistry, TypeSpec
+
+_MAGIC = b"DINKSTER-REGIONS\x00"
+
+
+@dataclass(frozen=True)
+class PackedRegionMask:
+    """SAM3's row-major, least-significant-bit-first binary mask storage."""
+
+    data: bytes
+    height: int
+    width: int
+
+    def __post_init__(self) -> None:
+        if type(self.height) is not int or type(self.width) is not int:
+            raise TypeError("mask dimensions must be integers")
+        if self.height <= 0 or self.width <= 0 or self.width % 8:
+            raise ValueError("packed mask dimensions must be positive and width divisible by 8")
+        if type(self.data) is not bytes or len(self.data) != self.height * self.width // 8:
+            raise ValueError("packed mask byte count does not match its dimensions")
+
+    def unpack(self) -> Any:
+        np = region_numpy()
+        return np.unpackbits(
+            np.frombuffer(self.data, dtype=np.uint8).reshape(self.height, self.width // 8),
+            axis=-1,
+            bitorder="little",
+        )
+
+
+@dataclass(frozen=True, eq=False)
+class RegionItem:
+    """One area; its box is in image pixels and its mask covers the full image."""
+
+    box: Region
+    label: str | None = None
+    score: float | None = None
+    mask: Any = None
+    track_id: int | str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(cast(object, self.box), Region):
+            raise TypeError("a region's box must be a Region")
+        if self.label is not None and (
+            type(self.label) is not str or any("\ud800" <= c <= "\udfff" for c in self.label)
+        ):
+            raise ValueError("a region label must be Unicode text")
+        if self.score is not None and (
+            type(self.score) not in (int, float)
+            or not math.isfinite(self.score)
+            or not 0 <= self.score <= 1
+        ):
+            raise ValueError("a region score must be between zero and one")
+        if self.track_id is not None and type(self.track_id) not in (int, str):
+            raise TypeError("a region track id must be an integer or text")
+        if isinstance(self.track_id, str) and any("\ud800" <= c <= "\udfff" for c in self.track_id):
+            raise ValueError("a region track id must be Unicode text")
+        if self.mask is not None and not isinstance(self.mask, PackedRegionMask):
+            object.__setattr__(self, "mask", normalize_region_mask(self.mask))
+
+    @classmethod
+    def from_mask(
+        cls,
+        mask: Any,
+        *,
+        image_size: tuple[int, int] | None = None,
+        label: str | None = None,
+        score: float | None = None,
+        track_id: int | str | None = None,
+    ) -> RegionItem:
+        np = region_numpy()
+        pixels = mask.unpack() if isinstance(mask, PackedRegionMask) else np.asarray(mask)
+        if pixels.ndim != 2 or min(pixels.shape) <= 0:
+            raise ValueError("a region mask must be a non-empty two-dimensional array")
+        height, width = image_size or pixels.shape
+        ys, xs = np.nonzero(pixels > 0)
+        if len(xs):
+            x = math.floor(int(xs.min()) * width / pixels.shape[1])
+            y = math.floor(int(ys.min()) * height / pixels.shape[0])
+            right = math.ceil((int(xs.max()) + 1) * width / pixels.shape[1])
+            bottom = math.ceil((int(ys.max()) + 1) * height / pixels.shape[0])
+            box = Region(x, y, right - x, bottom - y)
+        else:
+            box = Region(0, 0, 0, 0)
+        return cls(box, label, score, mask, track_id)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, RegionItem):
+            return NotImplemented
+        if (self.box, self.label, self.score, self.track_id) != (
+            other.box,
+            other.label,
+            other.score,
+            other.track_id,
+        ):
+            return False
+        if isinstance(self.mask, PackedRegionMask) or isinstance(other.mask, PackedRegionMask):
+            return (
+                isinstance(self.mask, PackedRegionMask)
+                and isinstance(other.mask, PackedRegionMask)
+                and self.mask == other.mask
+            )
+        if self.mask is None or other.mask is None:
+            return self.mask is None and other.mask is None
+        return bool(region_numpy().array_equal(self.mask, other.mask))
+
+
+@dataclass(frozen=True)
+class Regions:
+    """Areas grouped by frame; a single frame broadcasts to a whole clip."""
+
+    frames: tuple[tuple[RegionItem, ...], ...]
+    image_size: tuple[int, int] | None = None
+
+    def __post_init__(self) -> None:
+        frames = tuple(tuple(frame) for frame in self.frames)
+        if any(
+            not isinstance(cast(object, item), RegionItem) for frame in frames for item in frame
+        ):
+            raise TypeError("region frames must contain RegionItem values")
+        object.__setattr__(self, "frames", frames)
+        if self.image_size is not None:
+            size = tuple(self.image_size)
+            if len(size) != 2 or any(type(n) is not int or n <= 0 for n in size):
+                raise ValueError("region image size must be positive integer height and width")
+            object.__setattr__(self, "image_size", size)
+
+
+def encode_regions(value: object) -> bytes:
+    if not isinstance(value, Regions):
+        raise TypeError("REGION expects Regions")
+    blobs: list[bytes] = []
+    frames: list[list[dict[str, object]]] = []
+    for frame in value.frames:
+        items: list[dict[str, object]] = []
+        for item in frame:
+            record: dict[str, object] = {
+                "box": item.box.to_record(),
+                "label": item.label,
+                "score": item.score,
+                "id": item.track_id,
+                "mask": None,
+            }
+            if isinstance(item.mask, PackedRegionMask):
+                mask = item.mask
+                blobs.append(mask.data)
+                record["mask"] = {"kind": "packed", "shape": [mask.height, mask.width]}
+            elif item.mask is not None:
+                blobs.append(item.mask.astype("<f4", copy=False).tobytes(order="C"))
+                record["mask"] = {"kind": "soft", "shape": list(item.mask.shape)}
+            items.append(record)
+        frames.append(items)
+    header = json.dumps(
+        {"frames": frames, "image_size": value.image_size},
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("ascii")
+    return b"".join((_MAGIC, len(header).to_bytes(4, "little"), header, *blobs))
+
+
+def decode_regions(data: bytes) -> Regions:
+    prefix = len(_MAGIC) + 4
+    if not data.startswith(_MAGIC) or len(data) < prefix:
+        raise ValueError("invalid REGION codec framing")
+    end = prefix + int.from_bytes(data[prefix - 4 : prefix], "little")
+    if end > len(data):
+        raise ValueError("truncated REGION header")
+    try:
+        decoded: object = json.loads(data[prefix:end])
+        if not isinstance(decoded, dict):
+            raise ValueError("invalid REGION header")
+        header = cast("dict[str, Any]", decoded)
+        if set(header) != {"frames", "image_size"} or type(header["frames"]) is not list:
+            raise ValueError("invalid REGION header")
+        frames: list[tuple[RegionItem, ...]] = []
+        for frame in cast("list[Any]", header["frames"]):
+            if type(frame) is not list:
+                raise ValueError("invalid REGION frame")
+            items: list[RegionItem] = []
+            for item in cast("list[Any]", frame):
+                if type(item) is not dict:
+                    raise ValueError("invalid REGION item")
+                record = cast("dict[str, Any]", item)
+                if set(record) != {"box", "label", "score", "id", "mask"}:
+                    raise ValueError("invalid REGION item")
+                mask = None
+                descriptor: Any = record["mask"]
+                if descriptor is not None:
+                    if type(descriptor) is not dict:
+                        raise ValueError("invalid REGION mask descriptor")
+                    descriptor = cast("dict[str, Any]", descriptor)
+                    if set(descriptor) != {"kind", "shape"}:
+                        raise ValueError("invalid REGION mask descriptor")
+                    height, width = descriptor["shape"]
+                    if type(height) is not int or type(width) is not int or min(height, width) <= 0:
+                        raise ValueError("invalid REGION mask dimensions")
+                    kind = descriptor["kind"]
+                    if kind not in ("packed", "soft"):
+                        raise ValueError("unknown REGION mask encoding")
+                    size = height * width // 8 if kind == "packed" else height * width * 4
+                    blob = data[end : end + size]
+                    if len(blob) != size:
+                        raise ValueError("truncated REGION mask")
+                    end += size
+                    if kind == "packed":
+                        mask = PackedRegionMask(blob, height, width)
+                    else:
+                        np = region_numpy()
+                        mask = np.frombuffer(blob, dtype="<f4").reshape(height, width)
+                items.append(
+                    RegionItem(
+                        coerce_region(record["box"]),
+                        record["label"],
+                        record["score"],
+                        mask,
+                        record["id"],
+                    )
+                )
+            frames.append(tuple(items))
+        if end != len(data):
+            raise ValueError("trailing REGION bytes")
+        return Regions(tuple(frames), header["image_size"])
+    except (TypeError, KeyError, UnicodeError, json.JSONDecodeError, RecursionError) as error:
+        raise ValueError("invalid REGION payload") from error
+
+
+def _validate_regions(data: bytes, _metadata: Mapping[str, object]) -> None:
+    decode_regions(data)
+
+
+def register_region_type(registry: TypeRegistry) -> TypeSpec:
+    if REGION_TYPE in registry:
+        return registry.spec(REGION_TYPE)
+    spec = registry.register(
+        REGION_TYPE,
+        encode=encode_regions,
+        decode=decode_regions,
+        validate_encoded=_validate_regions,
+        asset_references_complete=True,
+    )
+    registry.register_rendition(
+        REGION_TYPE,
+        "boxes",
+        mime="application/json",
+        render=lambda value: json.dumps(
+            [[item.box.to_record() for item in frame] for frame in cast(Regions, value).frames],
+            separators=(",", ":"),
+        ).encode("ascii"),
+    )
+    return spec

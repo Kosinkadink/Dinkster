@@ -274,6 +274,13 @@ from .model3d_codec import (
 )
 from .pins import ResourcePins
 from .records import RecordPayload, make_record_value
+from .regions import (
+    REGION_TYPE,
+    PackedRegionMask,
+    RegionItem,
+    Regions,
+    register_region_type,
+)
 from .registry import (
     INLINE_STRING_CAP,
     BufferEncoding,
@@ -483,6 +490,11 @@ __all__ = [
     "SVG_CODEC_VERSION",
     "SVG_TYPE",
     "Region",
+    "REGION_TYPE",
+    "RegionItem",
+    "Regions",
+    "PackedRegionMask",
+    "register_region_type",
     "ReadableImageSource",
     "Rendition",
     "RenditionSpec",
