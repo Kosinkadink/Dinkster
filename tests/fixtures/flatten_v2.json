@@ -9371,7 +9371,7 @@
           ]
          },
          "widget": {
-          "precision": 2,
+          "round": 0.01,
           "step": 0.05,
           "type": "NUMBER"
          }
@@ -9396,7 +9396,7 @@
           "formula": "separate_clip"
          },
          "widget": {
-          "precision": 2,
+          "round": 0.01,
           "step": 0.05,
           "type": "NUMBER"
          }

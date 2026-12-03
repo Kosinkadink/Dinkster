@@ -1857,7 +1857,7 @@ def example_cases() -> list[dict[str, object]]:
                                     default=1.0,
                                     pin=False,
                                     label=Formula('"Model" if separate_clip else "Strength"'),
-                                    widget=NumberWidget(step=0.05, precision=2),
+                                    widget=NumberWidget(step=0.05, round=0.01),
                                 ),
                                 Input(
                                     "clip_strength",
@@ -1867,7 +1867,7 @@ def example_cases() -> list[dict[str, object]]:
                                     pin=False,
                                     visible=Formula("separate_clip"),
                                     label="Clip",
-                                    widget=NumberWidget(step=0.05, precision=2),
+                                    widget=NumberWidget(step=0.05, round=0.01),
                                 ),
                             )
                         ),

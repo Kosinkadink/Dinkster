@@ -192,7 +192,7 @@ class AutomaticLoraStack(Node):
                                     default=1.0,
                                     pin=False,
                                     label=Formula('"model" if separate_clip else "strength"'),
-                                    widget=NumberWidget(step=0.05, precision=2),
+                                    widget=NumberWidget(step=0.05, round=0.01),
                                 ),
                                 Input(
                                     "clip_strength",
@@ -202,7 +202,7 @@ class AutomaticLoraStack(Node):
                                     pin=False,
                                     visible=Formula("separate_clip"),
                                     label="clip",
-                                    widget=NumberWidget(step=0.05, precision=2),
+                                    widget=NumberWidget(step=0.05, round=0.01),
                                 ),
                             )
                         ),
