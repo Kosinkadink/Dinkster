@@ -18,7 +18,6 @@ from dinkster_values import (
     CLIP_VISION_OUTPUT_TYPE,
     CLIP_VISION_TYPE,
     COLOR_TYPE,
-    COLORS_TYPE,
     CONTROL_NET_TYPE,
     GLIGEN_TYPE,
     GUIDER_TYPE,
@@ -157,7 +156,6 @@ def register_inference_types(registry: TypeRegistry) -> tuple[TypeSpec, ...]:
         BOUNDING_BOXES_TYPE,
         CAMERA_INFO_STATE_TYPE,
         COLOR_TYPE,
-        COLORS_TYPE,
         IMAGECOMPARE_TYPE,
     ):
         registered.append(
