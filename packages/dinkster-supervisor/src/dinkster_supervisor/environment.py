@@ -3083,7 +3083,7 @@ def _run(args: argparse.Namespace) -> int:
             if args.prune_missing_under is not None:
                 if not args.prune_missing_under.is_absolute():
                     raise EnvironmentError("pruned environment parent must be absolute")
-                result["plan"].append(
+                cast("list[str]", result["plan"]).append(
                     f"forget missing environment paths beneath {args.prune_missing_under}; "
                     "preserve saved installation identities"
                 )
