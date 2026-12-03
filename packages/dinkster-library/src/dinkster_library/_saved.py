@@ -163,7 +163,7 @@ def list_saved(
     clauses = ["scope=?", "deleted=0"]
     parameters: list[object] = [bound["scope"]]
     if bound["project"] is not None:
-        clauses.append("project=?")
+        clauses.append("(project=? OR project='')")
         parameters.append(bound["project"])
     if bound["mediaType"]:
         clauses.append("json_extract(document,'$.mediaType')=?")

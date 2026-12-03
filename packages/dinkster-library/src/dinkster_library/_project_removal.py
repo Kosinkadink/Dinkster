@@ -15,7 +15,22 @@ if TYPE_CHECKING:
 def remove_project(records: Records, document: dict[str, object]) -> None:
     """Remove project-only records within the caller's write transaction."""
     identifier = cast(str, document["id"])
-    for table in ("saved_records", "workflow_facts", "finished_history"):
+    records.db.execute(
+        "DELETE FROM saved_records WHERE project=? AND (deleted=1 OR "
+        "json_extract(document,'$.mediaType') IN (?,?))",
+        (identifier, "application/x-dinkster-workflow+json", "application/x-dinkster-board+json"),
+    )
+    records.db.execute(
+        "UPDATE saved_records SET project='',revision=revision+1,"
+        "document=json_set(document,'$.project','','$.revision',revision+1) WHERE project=?",
+        (identifier,),
+    )
+    records.db.execute(
+        "UPDATE asset_observations SET project='',document=json_set(document,'$.project','') "
+        "WHERE project=?",
+        (identifier,),
+    )
+    for table in ("workflow_facts", "finished_history"):
         records.db.execute(f"DELETE FROM {table} WHERE project=?", (identifier,))
     folders = object_value(
         preference(records, "folders.projects.get", {})["folders"], "project folders"

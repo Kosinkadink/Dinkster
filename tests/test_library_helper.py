@@ -4993,7 +4993,7 @@ def test_folder_removal_requires_grants_confirmation_and_no_project_use(
 def test_project_registration_allocates_known_folders_and_retains_them(
     tmp_path: Path,
 ) -> None:
-    from dinkster_assets import MountConfiguration, MountDef, MountTable
+    from dinkster_assets import MountConfiguration, MountDef, MountTable, digest_bytes
     from dinkster_server.history import HistoryRecord
 
     from dinkster.mounts_api import MountService
@@ -5072,6 +5072,38 @@ def test_project_registration_allocates_known_folders_and_retains_them(
         payload.write_bytes(b"keep after deletion")
         input_payload = tmp_path / "film" / "input" / "retained.bin"
         input_payload.write_bytes(b"keep source after deletion")
+        digest = digest_bytes(payload.read_bytes())
+        observation = {
+            "id": "12" * 16,
+            "asset": {
+                "digest": digest,
+                "name": "retained.bin",
+                "size": payload.stat().st_size,
+                "mediaType": "application/octet-stream",
+                "virtualPath": "mounts/film-output-2/retained.bin",
+            },
+            "originalName": "Kept.bin",
+            "kind": "media/binary",
+            "origin": {"kind": "produced", "job": "film", "node": "save"},
+            "project": "film",
+            "created": 10.0,
+            "futureField": {"keep": True},
+        }
+        helper.call("assets.record", scope="local", observation=observation)
+        helper.call("assets.record", scope="private", observation=observation | {"id": "34" * 16})
+        named = cast(
+            "dict[str, object]",
+            helper.call(
+                "records.create",
+                scope="local",
+                project="film",
+                record={
+                    "name": "Retained file",
+                    "digest": digest,
+                    "mediaType": "application/octet-stream",
+                },
+            )["record"],
+        )
         saved_ids: list[object] = []
         for kind in ("workflow", "board"):
             record = cast(
@@ -5112,6 +5144,30 @@ def test_project_registration_allocates_known_folders_and_retains_them(
         assert helper.call("history.get", scope="local", id="portraits")["record"] is not None
         for identifier in saved_ids:
             assert helper.call("records.get", scope="local", id=identifier) == {"record": None}
+        retained = cast(
+            "dict[str, object]", helper.call("records.get", scope="local", id=named["id"])["record"]
+        )
+        assert retained == named | {"project": "", "revision": 2}
+        assert helper.call("records.list", scope="local", project="legacy")["records"] == [retained]
+        assert helper.call("assets.list", scope="local", project="legacy")["assets"] == []
+        folders = cast("dict[str, object]", helper.call("folders.projects.get")["folders"])
+        helper.call(
+            "folders.projects.patch",
+            revision=folders["revision"],
+            patch={"projects": {"legacy": ["film-output-2"]}},
+        )
+        rows = cast(
+            "list[dict[str, object]]",
+            helper.call("assets.list", scope="local", project="legacy")["assets"],
+        )
+        assert len(rows) == 1 and rows[0]["observations"] == [observation | {"project": ""}]
+        replacement = cast(
+            "dict[str, object]", helper.call("projects.register", id="film")["project"]
+        )
+        assert replacement["uid"] != created["film"]["uid"]
+        assert helper.call("assets.list", scope="local", project="film")["assets"] == []
+        assert helper.call("projects.usage", id="film") == {"outputs": 0, "bytes": 0}
+        assert helper.call("projects.delete", id="film", revision=1) == {"deleted": True}
         assert payload.read_bytes() == b"keep after deletion"
         assert input_payload.read_bytes() == b"keep source after deletion"
         after = helper.call("folders.get")

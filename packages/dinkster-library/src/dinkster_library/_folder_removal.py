@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from ._records import object_value
-from ._settings import preference
+from ._settings import preference, project_mount_ids
 from .client import LibraryError
 from .produced_scratch import is_link_or_junction
 
@@ -96,9 +96,6 @@ def folder_rows(records: Records, *, inspect: str | None = None) -> list[dict[st
     grants, projects = _folders(records)
     mounts = object_value(object_value(grants["values"], "grants").get("mounts", {}), "mounts")
     memberships = object_value(projects["values"], "project folders")
-    shared = cast("list[str]", memberships.get("shared", list(mounts)))
-    selected = object_value(memberships.get("projects", {}), "projects")
-    excluded = object_value(memberships.get("excluded", {}), "excluded")
     outputs = object_value(memberships.get("outputs", {}), "outputs")
     inputs = object_value(memberships.get("inputs", {}), "inputs")
     users: list[tuple[dict[str, object], list[Path]]] = []
@@ -107,9 +104,7 @@ def folder_rows(records: Records, *, inspect: str | None = None) -> list[dict[st
         if project["deleted"]:
             continue
         identifier = cast(str, project["id"])
-        ids = (set(shared) | set(cast("list[str]", selected.get(identifier, [])))) - set(
-            cast("list[str]", excluded.get(identifier, []))
-        )
+        ids = project_mount_ids(memberships, mounts, identifier)
         ids.update(
             value
             for value in (outputs.get(identifier), inputs.get(identifier))
