@@ -944,6 +944,7 @@ def test_reference_check_skips_absent_schemas() -> None:
     unknown predecessor or target is unchecked, never an error."""
     rule = ReplacementRule(
         from_type="uninstalled.node",
+        source_body=(Input("picture", INT),),
         cases=(
             ReplacementCase.build(
                 "also.uninstalled",

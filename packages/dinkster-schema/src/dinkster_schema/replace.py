@@ -1413,8 +1413,8 @@ def validate_replacement_references(
     migrate nodes from never-installed packs). Source input references name
     static ids, materializable paths or combo selectors declared in any branch,
     plus the rule's declared historical inputs. Active source
-    branches and values are the importer's responsibility. A rule's source_body,
-    when present, describes the historical interface instead of today's schema.
+    branches and values are the importer's responsibility. For an installed
+    predecessor, source_body describes its historical interface instead of today's schema.
     Source output references name static ids.
     ``inputFamilies`` additionally checks top-level family ids and static
     template-local input ids. ``outputFamilies`` checks top-level family ids,
@@ -1430,11 +1430,9 @@ def validate_replacement_references(
     problems: list[ReplacementProblem] = []
     for carrier_type, carrier in schemas.items():
         for rule in carrier.replacements:
-            source = (
-                NodeSchema(rule.from_type, body=rule.source_body)
-                if rule.source_body is not None
-                else schemas.get(rule.from_type)
-            )
+            source: NodeSchema | None = schemas.get(rule.from_type)
+            if source is not None and rule.source_body is not None:
+                source = NodeSchema(rule.from_type, body=rule.source_body)
             for index, case in enumerate(rule.cases):
                 where = f"{carrier_type}: rule from {rule.from_type}, case {index} -> {case.to}"
 
