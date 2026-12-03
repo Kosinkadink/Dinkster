@@ -2114,14 +2114,18 @@ def wait_for_composition(
     process: subprocess.Popen[bytes], port: int, *, complete: bool = True
 ) -> dict[str, object]:
     async def wait() -> dict[str, object]:
-        timeout = aiohttp.ClientTimeout(total=5)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with asyncio.timeout(60):
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 60
+        async with aiohttp.ClientSession() as session:
+            async with asyncio.timeout_at(deadline):
                 while True:
                     assert process.poll() is None, "serve process died"
                     try:
                         async with session.get(
-                            f"http://127.0.0.1:{port}/api/composition"
+                            f"http://127.0.0.1:{port}/api/composition",
+                            timeout=aiohttp.ClientTimeout(
+                                total=deadline - loop.time(), ceil_threshold=float("inf")
+                            ),
                         ) as response:
                             report = await response.json()
                         if not complete or "composing" not in report:
