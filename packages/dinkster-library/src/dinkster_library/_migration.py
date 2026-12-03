@@ -140,11 +140,11 @@ def record_backup(root: Path, account: Path) -> Generator[Path]:
     with (
         FileLock(root / ".engine.lock", timeout=0, preserve_lock_file=True),
         FileLock(account / "model-settings.lock", timeout=3, preserve_lock_file=True),
-        FileLock(root / "records-format.lock", timeout=0),
+        FileLock(root / "records-format.lock", timeout=0, preserve_lock_file=True),
     ):
         for path in root.glob("helper-*.lock"):
             _regular(path)
-            lock = FileLock(path)
+            lock = FileLock(path, preserve_lock_file=True)
             try:
                 lock.acquire(timeout=0)
             except Timeout as error:

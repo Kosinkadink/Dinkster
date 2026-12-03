@@ -5650,6 +5650,64 @@ def test_rejected_api_does_not_open_library(tmp_path: Path) -> None:
     assert not (tmp_path / "records.sqlite").exists()
 
 
+@pytest.mark.parametrize("exit_kind", ("graceful", "killed"))
+def test_helper_reads_reuse_stable_idle_locks(tmp_path: Path, exit_kind: str) -> None:
+    from filelock import FileLock, Timeout
+
+    unrelated = tmp_path / f"helper-{uuid.uuid4()}.lock"
+    unrelated.write_bytes(b"not a helper slot")
+    idle = tmp_path / f"helper-{uuid.uuid4()}.lock"
+    idle.touch()
+    identities = {idle: (idle.stat().st_dev, idle.stat().st_ino)}
+    for _ in range(5):
+        with LibraryClient(tmp_path) as helper:
+            assert helper.call("projects.get", id="default")["project"] is not None
+        assert set(tmp_path.glob("helper-*.lock")) == {idle, unrelated}
+
+    with LibraryClient(tmp_path) as first, LibraryClient(tmp_path) as second:
+        slots = set(tmp_path.glob("helper-*.lock")) - {unrelated}
+        assert len(slots) == 2
+        identities.update({path: (path.stat().st_dev, path.stat().st_ino) for path in slots})
+        for path in slots:
+            with pytest.raises(Timeout):
+                FileLock(path, preserve_lock_file=True).acquire(timeout=0)
+        if exit_kind == "killed":
+            os.kill(second.pid, signal.SIGTERM)
+        second.close()
+        for _ in range(5):
+            with LibraryClient(tmp_path) as replacement:
+                assert replacement.call("projects.get", id="default")["project"] is not None
+                for path in slots:
+                    with pytest.raises(Timeout):
+                        FileLock(path, preserve_lock_file=True).acquire(timeout=0)
+            assert first.call("projects.get", id="default")["project"] is not None
+            assert set(tmp_path.glob("helper-*.lock")) == slots | {unrelated}
+
+        # Present an older on-disk format while a real helper still owns a slot.
+        with closing(sqlite3.connect(tmp_path / "records.sqlite")) as database, database:
+            database.executescript(
+                "DROP INDEX projects_uid; DROP INDEX workflow_project;"
+                "UPDATE metadata SET minimum_code=1; PRAGMA user_version=1;"
+            )
+        with pytest.raises(LibraryError) as attached:
+            LibraryClient(tmp_path)
+        assert attached.value.code == "attached"
+        assert not (tmp_path / "backups").exists()
+        if exit_kind == "killed":
+            os.kill(first.pid, signal.SIGTERM)
+        first.close()
+
+    with LibraryClient(tmp_path) as upgraded:
+        assert upgraded.hello["format"] == 2
+        assert upgraded.call("projects.get", id="default")["project"] is not None
+    assert set(tmp_path.glob("helper-*.lock")) == slots | {unrelated}
+    for path, identity in identities.items():
+        assert (path.stat().st_dev, path.stat().st_ino) == identity
+        with FileLock(path, timeout=0, preserve_lock_file=True):
+            pass
+    assert unrelated.read_bytes() == b"not a helper slot"
+
+
 @pytest.mark.parametrize("hold_backup", [False, True])
 def test_format_upgrade_waits_for_detach_and_backs_up_committed_records(
     tmp_path: Path, hold_backup: bool

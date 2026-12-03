@@ -54,6 +54,41 @@ jobs:
         env:
           NODE_OPTIONS: --max-old-space-size=4096
 
+  library-locks:
+    needs: checks
+    if: ${{ needs.checks.outputs.engine == 'true' && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    name: Library lock ownership (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+      DINKSTER_ACCELERATOR: cpu
+      DINKSTER_HOME: ${{ github.workspace }}/.lock-test-home
+      XDG_DATA_HOME: ${{ github.workspace }}/.lock-test-xdg
+      LOCALAPPDATA: ${{ github.workspace }}/.lock-test-local
+      APPDATA: ${{ github.workspace }}/.lock-test-appdata
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Check public helper reuse, crash recovery and format exclusion
+        shell: bash
+        run: |
+          uv run --no-project --python 3.12 \
+            --with-editable ./packages/dinkster-library --with pytest --with pytest-xdist \
+            --with pytest-timeout \
+            python -m pytest --noconftest -q -n0 \
+            tests/test_library_helper.py::test_helper_reads_reuse_stable_idle_locks \
+            tests/test_library_helper.py::test_format_upgrade_waits_for_detach_and_backs_up_committed_records
+
   contributor-setup:
     needs: checks
     if: ${{ needs.checks.outputs.engine == 'true' && inputs.simulate-fork != true && (github.workflow != 'ci' || github.event_name != 'pull_request' || !github.event.pull_request.draft) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import stat
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -58,12 +59,13 @@ class Records:
         from ._resolvers import Resolvers
 
         self._resolvers = Resolvers(self)
-        self._attachment = FileLock(root / f"helper-{uuid.uuid4()}.lock")
+        self._attachment = FileLock(root / f"helper-{uuid.uuid4()}.lock", preserve_lock_file=True)
+        self._format_lock = FileLock(root / "records-format.lock", preserve_lock_file=True)
         self._connection: sqlite3.Connection | None = None
         try:
             # Admission and upgrades share this gate, so nobody can attach in the
             # interval between checking the live holders and changing the format.
-            with FileLock(root / "records-format.lock"):
+            with self._format_lock:
                 marker = root / "library-format.json"
                 if marker.exists():
                     required = object_value(json.loads(marker.read_text("utf-8")), "library format")
@@ -82,7 +84,31 @@ class Records:
                         raise LibraryError(
                             "migration", "Finish the interrupted library migration first"
                         )
-                self._attachment.acquire()
+                # Stable slots bound file count by simultaneous helpers, including
+                # after EOF or a crash. Never unlink a lock another opener can hold.
+                for path in root.glob("helper-*.lock"):
+                    if (
+                        re.fullmatch(
+                            r"helper-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.lock", path.name
+                        )
+                        is None
+                    ):
+                        continue
+                    try:
+                        entry = path.lstat()
+                    except FileNotFoundError:
+                        continue
+                    if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1 or entry.st_size:
+                        continue
+                    candidate = FileLock(path, preserve_lock_file=True)
+                    try:
+                        candidate.acquire(timeout=0)
+                    except Timeout:
+                        continue
+                    self._attachment = candidate
+                    break
+                else:
+                    self._attachment.acquire()
                 self._connection = sqlite3.connect(root / "records.sqlite", timeout=30)
                 db = self._connection
                 current = db.execute("PRAGMA user_version").fetchone()[0]
@@ -315,16 +341,18 @@ class Records:
 
     def attachments(self, root: Path) -> list[str]:
         holders: list[str] = []
-        for path in root.glob("helper-*.lock"):
-            if path == Path(self._attachment.lock_file):
-                continue
-            lock = FileLock(path)
-            try:
-                lock.acquire(timeout=0)
-            except Timeout:
-                holders.append(path.stem)
-            else:
-                lock.release()
+        # A census must not occupy an idle slot while admission chooses a slot.
+        with self._format_lock:
+            for path in root.glob("helper-*.lock"):
+                if path == Path(self._attachment.lock_file):
+                    continue
+                lock = FileLock(path, preserve_lock_file=True)
+                try:
+                    lock.acquire(timeout=0)
+                except Timeout:
+                    holders.append(path.stem)
+                else:
+                    lock.release()
         return holders
 
     def close(self) -> None:
