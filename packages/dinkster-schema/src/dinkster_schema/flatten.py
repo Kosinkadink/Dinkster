@@ -618,6 +618,17 @@ class _Flattener:
     def selected_variant(self, path: str, frames: Sequence[_Frame]) -> object:
         """Read active declaration state without relying on the row traversal order."""
 
+        def placed(
+            rows: tuple[BodyRow | Use, ...], shared: dict[str, BodyRow]
+        ) -> Iterator[BodyRow]:
+            for row in rows:
+                if isinstance(row, Use):
+                    yield apply_use(shared[row.id], row)
+                elif isinstance(row, (Section, Row)):
+                    yield from placed(row.rows, shared)
+                else:
+                    yield row
+
         def walk(
             rows: tuple[BodyRow | Use, ...], scopes: tuple[_Frame, ...], parts: list[str]
         ) -> object:
@@ -638,8 +649,9 @@ class _Flattener:
                     if here in self.reading_choices:
                         return UNKNOWN
                     key = self.choice_key(row, here, scopes)
-                    if key is not None and row.option(key) is not None:
-                        inner = option_rows(row, key)
+                    option = None if key is None else row.option(key)
+                    if option is not None:
+                        inner = tuple(placed(option.rows, shared_rows(row)))
                         return walk(inner, (*scopes, _Frame(f"{here}.", inner)), parts[1:])
                 if isinstance(row, Group) and row.member is not None and len(parts) > 2:
                     members = (

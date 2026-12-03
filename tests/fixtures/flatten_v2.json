@@ -2304,6 +2304,572 @@
   {
    "body": [
     {
+     "id": "a_result",
+     "kind": "choice",
+     "leader": "selected_variant(outer.inner.pin) if known(selected_variant(outer.inner.pin)) else \"unknown\"",
+     "options": [
+      {
+       "key": "unknown",
+       "rows": [
+        {
+         "id": "unknown",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "image",
+       "rows": [
+        {
+         "id": "image",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "mask",
+       "rows": [
+        {
+         "id": "mask",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "video",
+       "rows": [
+        {
+         "id": "video",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "alternate",
+       "rows": [
+        {
+         "id": "alternate",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "id": "z_result",
+     "kind": "choice",
+     "leader": "selected_variant(outer.inner.pin) if known(selected_variant(outer.inner.pin)) else \"unknown\"",
+     "options": [
+      {
+       "key": "unknown",
+       "rows": [
+        {
+         "id": "unknown",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "image",
+       "rows": [
+        {
+         "id": "image",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "mask",
+       "rows": [
+        {
+         "id": "mask",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "video",
+       "rows": [
+        {
+         "id": "video",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "alternate",
+       "rows": [
+        {
+         "id": "alternate",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "id": "outer",
+     "kind": "choice",
+     "options": [
+      {
+       "key": "restricted",
+       "rows": [
+        {
+         "id": "inner",
+         "kind": "use",
+         "only": [
+          "off"
+         ]
+        }
+       ]
+      },
+      {
+       "key": "unrestricted",
+       "rows": [
+        {
+         "id": "inner",
+         "kind": "use"
+        }
+       ]
+      }
+     ],
+     "shared": [
+      {
+       "id": "inner",
+       "kind": "choice",
+       "leader": "\"on\"",
+       "options": [
+        {
+         "key": "off",
+         "rows": []
+        },
+        {
+         "key": "on",
+         "rows": [
+          {
+           "id": "pin",
+           "kind": "typeChoice",
+           "required": true,
+           "variants": [
+            {
+             "key": "image",
+             "rows": [],
+             "type": {
+              "kind": "concrete",
+              "types": [
+               "IMAGE"
+              ]
+             }
+            },
+            {
+             "key": "mask",
+             "rows": [],
+             "type": {
+              "kind": "concrete",
+              "types": [
+               "MASK"
+              ]
+             }
+            },
+            {
+             "key": "video",
+             "rows": [],
+             "type": {
+              "kind": "concrete",
+              "types": [
+               "VIDEO"
+              ]
+             }
+            },
+            {
+             "key": "alternate",
+             "rows": [],
+             "type": {
+              "kind": "concrete",
+              "types": [
+               "VIDEO"
+              ]
+             }
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   ],
+   "choices": {
+    "outer": "restricted",
+    "outer.inner.pin": "video"
+   },
+   "chose": {
+    "a_result": "unknown",
+    "outer": "restricted",
+    "outer.inner": "off",
+    "z_result": "unknown"
+   },
+   "id": "selected-variant/use-restricted-before-and-after-consumers",
+   "inputs": [],
+   "members": {},
+   "outcome": "flattened",
+   "outputs": [
+    "a_result.unknown",
+    "z_result.unknown"
+   ],
+   "stored": []
+  },
+  {
+   "body": [
+    {
+     "id": "a_result",
+     "kind": "choice",
+     "leader": "selected_variant(outer.inner.pin) if known(selected_variant(outer.inner.pin)) else \"unknown\"",
+     "options": [
+      {
+       "key": "unknown",
+       "rows": [
+        {
+         "id": "unknown",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "image",
+       "rows": [
+        {
+         "id": "image",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "mask",
+       "rows": [
+        {
+         "id": "mask",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "video",
+       "rows": [
+        {
+         "id": "video",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "alternate",
+       "rows": [
+        {
+         "id": "alternate",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "id": "z_result",
+     "kind": "choice",
+     "leader": "selected_variant(outer.inner.pin) if known(selected_variant(outer.inner.pin)) else \"unknown\"",
+     "options": [
+      {
+       "key": "unknown",
+       "rows": [
+        {
+         "id": "unknown",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "image",
+       "rows": [
+        {
+         "id": "image",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "mask",
+       "rows": [
+        {
+         "id": "mask",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "video",
+       "rows": [
+        {
+         "id": "video",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "alternate",
+       "rows": [
+        {
+         "id": "alternate",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "id": "outer",
+     "kind": "choice",
+     "options": [
+      {
+       "key": "restricted",
+       "rows": [
+        {
+         "id": "inner",
+         "kind": "use",
+         "only": [
+          "off"
+         ]
+        }
+       ]
+      },
+      {
+       "key": "unrestricted",
+       "rows": [
+        {
+         "id": "inner",
+         "kind": "use"
+        }
+       ]
+      }
+     ],
+     "shared": [
+      {
+       "id": "inner",
+       "kind": "choice",
+       "leader": "\"on\"",
+       "options": [
+        {
+         "key": "off",
+         "rows": []
+        },
+        {
+         "key": "on",
+         "rows": [
+          {
+           "id": "pin",
+           "kind": "typeChoice",
+           "required": true,
+           "variants": [
+            {
+             "key": "image",
+             "rows": [],
+             "type": {
+              "kind": "concrete",
+              "types": [
+               "IMAGE"
+              ]
+             }
+            },
+            {
+             "key": "mask",
+             "rows": [],
+             "type": {
+              "kind": "concrete",
+              "types": [
+               "MASK"
+              ]
+             }
+            },
+            {
+             "key": "video",
+             "rows": [],
+             "type": {
+              "kind": "concrete",
+              "types": [
+               "VIDEO"
+              ]
+             }
+            },
+            {
+             "key": "alternate",
+             "rows": [],
+             "type": {
+              "kind": "concrete",
+              "types": [
+               "VIDEO"
+              ]
+             }
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   ],
+   "choices": {
+    "outer": "unrestricted",
+    "outer.inner.pin": "video"
+   },
+   "chose": {
+    "a_result": "video",
+    "outer": "unrestricted",
+    "outer.inner": "on",
+    "outer.inner.pin": "video",
+    "z_result": "video"
+   },
+   "id": "selected-variant/use-unrestricted-before-and-after-consumers",
+   "inputs": [
+    [
+     "outer.inner.pin",
+     "VIDEO",
+     true,
+     null
+    ]
+   ],
+   "members": {},
+   "outcome": "flattened",
+   "outputs": [
+    "a_result.video",
+    "z_result.video"
+   ],
+   "stored": []
+  },
+  {
+   "body": [
+    {
      "grows": "link",
      "id": "sources",
      "keys": {

@@ -437,6 +437,53 @@ def selected_variant_cases() -> list[dict[str, object]]:
                 | ({"z_source.z_input": "video"} if active else {}),
             )
         )
+    for restricted in (True, False):
+        answer = "unknown" if restricted else "video"
+        enclosing = Choice(
+            "outer",
+            shared=(
+                Choice(
+                    "inner",
+                    options=(
+                        Option("off"),
+                        Option("on", rows=(TypeChoice("pin", variants=variants),)),
+                    ),
+                    leader=Formula('"on"'),
+                ),
+            ),
+            options=(
+                Option("restricted", rows=(Use("inner", only=("off",)),)),
+                Option("unrestricted", rows=(Use("inner"),)),
+            ),
+        )
+        consumers = tuple(
+            Choice(
+                name,
+                options=result.options,
+                leader=Formula(
+                    "selected_variant(outer.inner.pin) "
+                    'if known(selected_variant(outer.inner.pin)) else "unknown"'
+                ),
+            )
+            for name in ("a_result", "z_result")
+        )
+        selection = "restricted" if restricted else "unrestricted"
+        found.append(
+            case(
+                f"selected-variant/use-{selection}-before-and-after-consumers",
+                (*consumers, enclosing),
+                choices={"outer": selection, "outer.inner.pin": "video"},
+                inputs=[] if restricted else [row("outer.inner.pin", VIDEO_TYPE)],
+                outputs=[f"a_result.{answer}", f"z_result.{answer}"],
+                chose={
+                    "a_result": answer,
+                    "z_result": answer,
+                    "outer": selection,
+                    "outer.inner": "off" if restricted else "on",
+                }
+                | ({} if restricted else {"outer.inner.pin": "video"}),
+            )
+        )
     found.append(
         case(
             "selected-variant/member-local-name",
