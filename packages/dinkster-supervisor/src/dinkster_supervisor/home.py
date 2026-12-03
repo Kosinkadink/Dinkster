@@ -272,7 +272,7 @@ def known_installations() -> frozenset[Path]:
     from .environment_stores import installation_roots, registered_stores
 
     roots: set[Path] = set()
-    for store in registered_stores().values():
+    for store in set(registered_stores().values()):
         if Path(store).is_dir():
             roots.update(installation_roots(Path(store)))
     roots = {root for root in roots if (root / "environment.json").is_file()}
@@ -607,6 +607,7 @@ class Home:
         self.opened: list[OpenTarget] = []
         """Every engine this process opened, in order; shutdown stops them all."""
         self._installations = installations
+        self._discovering: asyncio.Task[frozenset[Path]] | None = None
         self.default_root = (default_root or dinkster_home() / "project").resolve()
         self._start = start
         self._stop = stop
@@ -696,7 +697,10 @@ class Home:
 
     async def installations(self) -> frozenset[Path]:
         """Every installation Dinkster knows; ValueError when the registry cannot be read."""
-        return await asyncio.to_thread(self._installations)
+        if self._discovering is None or self._discovering.done():
+            self._discovering = asyncio.create_task(asyncio.to_thread(self._installations))
+        # A disconnected reader must not cancel discovery for the other Home requests.
+        return await asyncio.shield(self._discovering)
 
     async def installation_count(self) -> int | None:
         with contextlib.suppress(ValueError):
