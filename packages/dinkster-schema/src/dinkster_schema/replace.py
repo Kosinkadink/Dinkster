@@ -39,6 +39,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 if TYPE_CHECKING:
+    from .body import BodyRow
     from .model import NodeSchema
 
 PredicateKind = Literal[
@@ -526,10 +527,13 @@ class ReplacementCase:
     links: tuple[ReplacementLink, ...] = ()
     outputs: tuple[tuple[str, str], ...] = ()
     slot_variants: tuple[tuple[str, str], ...] = ()
+    warning: str = ""
 
     def __post_init__(self) -> None:
         if not self.to:
             raise ValueError("replacement case requires a target node type")
+        if not isinstance(cast("object", self.warning), str):
+            raise ValueError("replacement case warning must be a string")
         local_id_list = [local_id for local_id, _ in self.nodes or ()]
         if len(set(local_id_list)) != len(local_id_list):
             raise ValueError(f"case -> {self.to}: duplicate helper local id")
@@ -636,6 +640,7 @@ class ReplacementCase:
         output_families: Mapping[str, OutputFamilyMapping] | None = None,
         links: Sequence[ReplacementLink] = (),
         outputs: Mapping[str, str] | None = None,
+        warning: str = "",
     ) -> ReplacementCase:
         """Ergonomic constructor: plain dicts in, canonical tuples stored."""
         return cls(
@@ -648,6 +653,7 @@ class ReplacementCase:
             output_families=tuple((output_families or {}).items()),
             links=tuple(links),
             outputs=tuple((outputs or {}).items()),
+            warning=warning,
         )
 
     @property
@@ -690,6 +696,7 @@ class ReplacementRule:
     migration: ReplacementMigration | None = None
     from_signature: str = ""
     from_version: str = ""
+    source_body: tuple[BodyRow, ...] | None = None
 
     def __post_init__(self) -> None:
         for field_name, value in (
@@ -700,6 +707,12 @@ class ReplacementRule:
                 raise ValueError(f"replacement rule {field_name} must be a string")
         if not self.from_type:
             raise ValueError("replacement rule requires a source node type")
+        if self.source_body is not None:
+            from .model import NodeSchema
+
+            if not isinstance(self.source_body, tuple):  # pyright: ignore[reportUnnecessaryIsInstance]
+                raise ValueError("replacement rule source_body must be a tuple of schema rows")
+            NodeSchema(self.from_type, body=self.source_body)
         if not self.cases:
             raise ValueError(f"rule for {self.from_type}: at least one case required")
         if self.migration is not None and not isinstance(  # pyright: ignore[reportUnnecessaryIsInstance]
@@ -805,6 +818,8 @@ def link_to_wire(link: ReplacementLink) -> dict[str, object]:
 
 def case_to_wire(case: ReplacementCase) -> dict[str, object]:
     wire: dict[str, object] = {"to": case.to}
+    if case.warning:
+        wire["warning"] = case.warning
     if case.when is not None:
         wire["when"] = predicate_to_wire(case.when)
     if case.nodes is not None:
@@ -839,6 +854,12 @@ def rule_to_wire(rule: ReplacementRule) -> dict[str, object]:
         wire["fromVersion"] = rule.from_version
     if rule.migration is not None:
         wire["migration"] = {"historicalInputs": list(rule.migration.historical_inputs)}
+    if rule.source_body is not None:
+        from .wire import SCHEMA_WIRE_VERSION, body_row_to_wire
+
+        wire["sourceBody"] = [
+            body_row_to_wire(row, SCHEMA_WIRE_VERSION) for row in rule.source_body
+        ]
     wire["cases"] = [case_to_wire(case) for case in rule.cases]
     return wire
 
@@ -1013,6 +1034,7 @@ def case_from_wire(wire: Any) -> ReplacementCase:
     expected = {
         "to",
         "when",
+        "warning",
         "nodes",
         "slotVariants",
         "inputs",
@@ -1039,6 +1061,7 @@ def case_from_wire(wire: Any) -> ReplacementCase:
         )
     return ReplacementCase(
         to=str(wire["to"]),
+        warning=wire.get("warning", ""),
         when=None if when_wire is None else predicate_from_wire(when_wire),
         nodes=(
             tuple((str(local_id), node_from_wire(node)) for local_id, node in wire["nodes"].items())
@@ -1068,6 +1091,19 @@ def case_from_wire(wire: Any) -> ReplacementCase:
 
 
 def rule_from_wire(wire: Any) -> ReplacementRule:
+    source_body = None
+    if "sourceBody" in wire:
+        from .wire import SCHEMA_WIRE_VERSION, body_row_from_wire
+
+        rows = wire["sourceBody"]
+        if not isinstance(rows, list) or not all(
+            isinstance(row, dict) for row in cast("list[object]", rows)
+        ):
+            raise ValueError("replacement rule sourceBody must be an array of schema rows")
+        source_body = tuple(
+            cast("BodyRow", body_row_from_wire(row, SCHEMA_WIRE_VERSION))
+            for row in cast("list[dict[str, Any]]", rows)
+        )
     for name in ("fromSignature", "fromVersion"):
         if name in wire and (not isinstance(wire[name], str) or not wire[name]):
             raise ValueError(f"replacement rule {name} must be a non-empty string")
@@ -1092,6 +1128,7 @@ def rule_from_wire(wire: Any) -> ReplacementRule:
         migration=migration,
         from_signature=wire.get("fromSignature", ""),
         from_version=wire.get("fromVersion", ""),
+        source_body=source_body,
     )
 
 

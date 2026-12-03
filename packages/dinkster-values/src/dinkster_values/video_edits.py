@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from fractions import Fraction
 from typing import cast
 
@@ -150,6 +150,53 @@ def scale_geometry(
     )
 
 
+def frame_window(
+    count: int, rate: Fraction, params: Mapping[str, object]
+) -> tuple[Sequence[int], Fraction, Fraction, Fraction]:
+    """Select source frame indices and their presentation rate without decoding."""
+    if set(params) - {"start_frame", "frame_count", "fps", "pick"}:
+        raise ValueError("frames contains unknown fields")
+    target = seconds(params.get("fps", 0), "fps")
+    if target < 0:
+        raise ValueError("fps must be nonnegative")
+    target = target or rate
+    available = math.ceil(Fraction(count) * target / rate)
+    start = integer(params.get("start_frame", 0), "start frame", 0)
+    requested = integer(params.get("frame_count", 0), "frame count", 0)
+    length = min(requested or available, available - start)
+    if length <= 0:
+        raise ValueError("video window contains no frames")
+    pick = mapping(params.get("pick", {"kind": "every-nth", "nth": 1}), "pick")
+    kind = pick.get("kind", "every-nth")
+    if kind == "every-nth":
+        if set(pick) - {"kind", "nth"}:
+            raise ValueError("every nth contains unknown fields")
+        nth = integer(pick.get("nth", 1), "nth", 1)
+        indices: Sequence[int] = range(0, length, nth)
+        selected_rate = target / nth
+    elif kind in ("evenly-spaced", "random"):
+        if set(pick) - ({"kind", "count", "seed"} if kind == "random" else {"kind", "count"}):
+            raise ValueError("pick contains unknown fields")
+        size = min(integer(pick.get("count", 1), "pick count", 1), length)
+        if kind == "evenly-spaced":
+            indices = [
+                round(i * (length - 1) / (size - 1)) if size > 1 else length // 2
+                for i in range(size)
+            ]
+        else:
+            import numpy as np
+
+            seed = integer(pick.get("seed", 0), "seed", 0) % (2**32 - 1)
+            indices = sorted(
+                np.random.RandomState(seed).choice(length, size=size, replace=False).tolist()
+            )
+        selected_rate = target * size / length
+    else:
+        raise ValueError("pick must be every-nth, evenly-spaced or random")
+    source_indices = [min(count - 1, math.floor((start + i) * rate / target)) for i in indices]
+    return source_indices, selected_rate, Fraction(start) / target, Fraction(length) / target
+
+
 def effective_video_facts(
     video: Mapping[str, object], *, _depth: int = 0, _budget: list[int] | None = None
 ) -> dict[str, object]:
@@ -190,7 +237,7 @@ def effective_video_facts(
         raise ValueError("VIDEO tree exceeds 256 operations")
     for raw in cast("list[object]", edits):
         edit = mapping(raw, "VIDEO edit")
-        operations = set(edit) & {"trim", "crop", "scale", "concat"}
+        operations = set(edit) & {"trim", "crop", "scale", "concat", "frames"}
         if len(operations) != 1:
             raise ValueError("VIDEO edit must contain exactly one operation")
         op = next(iter(operations))
@@ -212,6 +259,12 @@ def effective_video_facts(
             _, _, width, height = crop_rectangle(width, height, mapping(edit[op], "crop"))
         elif op == "scale":
             *_, width, height = scale_geometry(width, height, mapping(edit[op], "scale"))
+        elif op == "frames":
+            if count is None or rate is None:
+                raise ValueError("frame selection requires recorded frame count and rate")
+            indices, rate, _, _ = frame_window(cast(int, count), rate, mapping(edit[op], "frames"))
+            count = len(indices)
+            length = Fraction(count) / rate
         else:
             clips = edit[op]
             if (

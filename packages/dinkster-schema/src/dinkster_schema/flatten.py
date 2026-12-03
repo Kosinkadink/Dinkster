@@ -14,6 +14,7 @@ from dataclasses import dataclass, field, fields, is_dataclass, replace
 from keyword import iskeyword
 from typing import Any, cast
 
+from dinkster_values import effective_video_facts
 from dinkster_values.builtin_types import CORE_STRING
 
 from .body import (
@@ -776,6 +777,23 @@ class _Flattener:
             if not isinstance(value, Mapping):
                 continue
             asset = cast("Mapping[str, object]", value)
+            if "probe" in asset or "timeline" in asset:
+                try:
+                    media = effective_video_facts(asset)
+                except (ValueError, TypeError, KeyError):
+                    continue
+                for fact, key in (
+                    ("width", "width"),
+                    ("height", "height"),
+                    ("frames", "frame_count"),
+                ):
+                    if media.get(key) is not None:
+                        facts[fact, name] = media[key]
+                for fact in ("fps", "duration"):
+                    if media.get(fact) is not None:
+                        facts[fact, name] = float(cast(Any, media[fact]))
+                facts["kind", name] = "video"
+                continue
             digest = asset.get("digest")
             if not isinstance(digest, str):
                 continue

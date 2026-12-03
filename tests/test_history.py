@@ -144,6 +144,7 @@ def test_store_put_get_roundtrip_and_wire(tmp_path: Path) -> None:
             {"nodeId": "load", "disposition": "executed", "executionArm": "native"},
             {"nodeId": "sample", "disposition": "cached", "executionArm": "comfyui"},
         ),
+        unmade_outputs={"load": ["images", "audio"], "sample": []},
     )
     store.put(record)
     assert store.get("local", "run1") == record
@@ -160,6 +161,7 @@ def test_store_put_get_roundtrip_and_wire(tmp_path: Path) -> None:
         {"nodeId": "load", "disposition": "executed", "executionArm": "native"},
         {"nodeId": "sample", "disposition": "cached", "executionArm": "comfyui"},
     ]
+    assert wire["unmadeOutputs"] == {"load": ["images", "audio"], "sample": []}
     # Optional facts are omitted-when-absent, never null.
     bare = make_record("run2", started_at=None)
     store.put(bare)
@@ -914,6 +916,7 @@ def test_helper_history_keeps_engine_work_until_publication_and_never_resurrects
         job = make_job("completed", source_document=SOURCE_DIGEST)
         store.job_accepted(job)
         peer.job_accepted(make_job("peer-running"))
+        job.unmade_outputs = {"video": ["images"]}
         job.state, job.finished_at = "completed", 23.0
         store.job_terminal(job)
         original = peer.get("local", job.run_id)
@@ -956,6 +959,7 @@ def test_helper_history_keeps_engine_work_until_publication_and_never_resurrects
             node_receipts=({"nodeId": "sample", "disposition": "cached"},),
             asset_digests=(SOURCE_DIGEST,),
             workflow_name="Rich flow",
+            unmade_outputs={"video": ["images", "audio"]},
         )
         assert rich.to_wire()["workflowName"] == "Rich flow"
         raw = dict(rich.to_wire(), assetDigests=[SOURCE_DIGEST], futureField={"keep": True})

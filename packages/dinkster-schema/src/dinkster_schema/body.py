@@ -1747,7 +1747,11 @@ def formula_names(rows: tuple[BodyRow | Use, ...]) -> FormulaNames:
                 row.id,
                 _row_kind(row),
                 is_input=isinstance(row, Input),
-                is_asset=row.type.kind == "asset" or row.type == TypeExpr.concrete(ASSET_TYPE),
+                is_asset=row.type.kind == "asset"
+                or (
+                    row.type.kind in ("concrete", "union")
+                    and bool(set(row.type.types) & {ASSET_TYPE, "VIDEO"})
+                ),
                 outside_run=not (row.part_of_run if isinstance(row, State) else row.sent),
                 is_field=True,
             )

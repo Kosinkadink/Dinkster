@@ -73,6 +73,118 @@ def _packets(data: bytes) -> list[bytes]:
     return packets
 
 
+def test_frame_window_keeps_selected_pictures_and_lazy_timing(tmp_path: Path) -> None:
+    from dinkster_values.audio_codec import audio_window
+    from dinkster_values.timeline_video import TimelineVideo
+    from dinkster_values.video_document import video_reference
+    from dinkster_video_runtime.document import clip, make, mutate
+
+    pixels = np.broadcast_to(
+        np.arange(20, dtype=np.float32)[:, None, None, None] / 20, (20, 8, 12, 3)
+    ).copy()
+    waveform = np.arange(200, dtype=np.float32)[None, None] / 200
+    source = assemble_video(pixels, fps=10, audio={"waveform": waveform, "sample_rate": 100})
+    for pick, expected, fps in (
+        ({"kind": "every-nth", "nth": 3}, [2, 5, 8], Fraction(10, 3)),
+        ({"kind": "evenly-spaced", "count": 3}, [2, 6, 9], Fraction(15, 4)),
+        ({"kind": "random", "count": 3, "seed": 13}, [3, 5, 6], Fraction(15, 4)),
+    ):
+        video = edit_video(source, {"frames": {"start_frame": 2, "frame_count": 8, "pick": pick}})
+        restored = decode_video(encode_video(video))
+        metadata = disassemble_video(restored, images=False)
+        assert "images" not in metadata
+        assert (metadata["frame_count"], metadata["fps"]) == (len(expected), float(fps))
+        np.testing.assert_array_equal(
+            audio_window(metadata["audio"], 0, 100)["waveform"], waveform[..., 20:100]
+        )
+        result = disassemble_video(restored)
+        np.testing.assert_array_equal(result["images"], pixels[expected])
+        cropped = edit_video(video, {"crop": {"x": 2, "y": 2, "width": 6, "height": 4}})
+        trimmed = edit_video(cropped, {"trim": {"start_time": 1 / fps, "duration": 1 / fps}})
+        np.testing.assert_array_equal(
+            disassemble_video(trimmed)["images"], pixels[expected[1:2], 2:6, 2:8]
+        )
+    resampled = edit_video(source, {"frames": {"fps": 5, "start_frame": 1, "frame_count": 3}})
+    np.testing.assert_array_equal(disassemble_video(resampled)["images"], pixels[[2, 4, 6]])
+    second = assemble_video(pixels, fps=10, audio={"waveform": -waveform, "sample_rate": 100})
+    joined = edit_video(source, {"concat": [second]})
+    sampled = edit_video(
+        joined,
+        {
+            "frames": {
+                "start_frame": 5,
+                "frame_count": 30,
+                "pick": {"kind": "evenly-spaced", "count": 1},
+            }
+        },
+    )
+    result = disassemble_video(sampled, images=False)
+    np.testing.assert_array_equal(
+        audio_window(result["audio"], 0, 300)["waveform"],
+        np.concatenate((waveform[..., 50:], -waveform[..., :150]), axis=-1),
+    )
+    encoded = _source()
+    with av.open(io.BytesIO(encoded), mode="r") as opened:
+        expected = np.stack([frame.to_ndarray(format="rgb24") for frame in opened.decode(video=0)])
+    selected = edit_video(
+        video_from_source(encoded),
+        {"frames": {"start_frame": 2, "frame_count": 8, "pick": {"kind": "every-nth", "nth": 3}}},
+    )
+    np.testing.assert_allclose(
+        cast(np.ndarray, disassemble_video(selected)["images"]), expected[[2, 5, 8]], atol=1
+    )
+    output = io.BytesIO()
+    save_video_stream(selected, output, codec="h264", crf=0)
+    with av.open(io.BytesIO(output.getvalue()), mode="r") as opened:
+        decoded = list(opened.decode(video=0))
+        assert [cast(int, frame.pts) * cast(Fraction, frame.time_base) for frame in decoded] == [
+            0,
+            Fraction(3, 10),
+            Fraction(6, 10),
+        ]
+        np.testing.assert_allclose(
+            np.stack([frame.to_ndarray(format="rgb24") for frame in decoded]),
+            expected[[2, 5, 8]],
+            atol=1,
+        )
+    colors = np.broadcast_to(
+        (np.arange(17, dtype=np.uint8) * 11)[:, None, None, None], (17, 8, 12, 3)
+    ).copy()
+    output = io.BytesIO()
+    save_video_stream(assemble_video(colors, fps=7), output, container="mkv", codec="ffv1")
+    data = output.getvalue()
+    vault = AssetVault(tmp_path / "vault")
+    digest = digest_bytes(data)
+    with vault.writer(digest) as writer:
+        writer.write(data)
+        writer.commit()
+    value = video_from_source(AssetRef(digest, "source.mkv", len(data), resolver=vault))
+    document = make(width=12, height=8, rate=7, clips=[clip("video", duration=17 / 7)])
+    document = mutate(
+        document, "bind_source", {"source": "video", "reference": video_reference(value)}
+    )
+    timeline = TimelineVideo(document, lambda wire: AssetRef.from_wire(wire, vault))
+    for video in (value, timeline):
+        for pick, indices in (
+            ({"kind": "every-nth", "nth": 4}, [3, 7, 11]),
+            ({"kind": "evenly-spaced", "count": 4}, [3, 6, 10, 13]),
+            ({"kind": "random", "count": 5, "seed": 4294967323}, [5, 6, 10, 11, 13]),
+        ):
+            selected = edit_video(
+                video, {"frames": {"start_frame": 3, "frame_count": 11, "pick": pick}}
+            )
+            result = disassemble_video(selected)
+            np.testing.assert_allclose(
+                cast(np.ndarray, image_input(result["images"])), colors[indices] / 255
+            )
+            output = io.BytesIO()
+            save_video_stream(selected, output, container="mkv", codec="ffv1")
+            saved = disassemble_video(video_from_source(output.getvalue()))
+            np.testing.assert_allclose(
+                cast(np.ndarray, image_input(saved["images"])), colors[indices] / 255
+            )
+
+
 def test_frame_rendition_selects_real_vfr_pictures_and_presentation_times() -> None:
     from PIL import Image
 

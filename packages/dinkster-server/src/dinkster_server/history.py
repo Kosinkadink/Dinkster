@@ -123,6 +123,7 @@ class HistoryRecord:
     was worked out or was the default."""
     corrected: tuple[dict[str, object], ...] = field(default=(), kw_only=True)
     """Numeric corrections applied to the run without changing its workflow."""
+    unmade_outputs: dict[str, list[str]] = field(default_factory=lambda: {}, kw_only=True)
 
     def to_wire(self) -> dict[str, object]:
         wire: dict[str, object] = {
@@ -155,6 +156,10 @@ class HistoryRecord:
             wire["automaticValues"] = [dict(item) for item in self.automatic]
         if self.corrected:
             wire["correctedValues"] = [dict(item) for item in self.corrected]
+        if self.unmade_outputs:
+            wire["unmadeOutputs"] = {
+                node: list(outputs) for node, outputs in self.unmade_outputs.items()
+            }
         if self.thumbnail is not None:
             wire["thumbnail"] = self.thumbnail.to_wire()
         return wire
@@ -233,6 +238,7 @@ def record_from_job(job: Job) -> HistoryRecord:
         node_receipts=tuple(node_receipts),
         automatic=tuple(record.to_wire() for record in job.automatic),
         corrected=tuple(record.to_wire() for record in job.corrected),
+        unmade_outputs={node: list(outputs) for node, outputs in job.unmade_outputs.items()},
         thumbnail=thumbnail,
         asset_digests=tuple(sorted(references)),
     )
@@ -364,6 +370,10 @@ class HistoryStore:
             if "corrected" not in columns:
                 self._conn.execute(
                     "ALTER TABLE history ADD COLUMN corrected TEXT NOT NULL DEFAULT '[]'"
+                )
+            if "unmade_outputs" not in columns:
+                self._conn.execute(
+                    "ALTER TABLE history ADD COLUMN unmade_outputs TEXT NOT NULL DEFAULT '{}'"
                 )
             if "workflow_name" not in columns:
                 self._conn.execute(
@@ -515,8 +525,8 @@ class HistoryStore:
             " priority, submitted,"
             " started, finished, source_document, error, executed, cached,"
             " skipped, attempt, node_receipts, asset_digests, thumbnail, automatic,"
-            " workflow_name, corrected)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            " workflow_name, corrected, unmade_outputs)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             " ON CONFLICT(run_id) DO NOTHING",
             (
                 record.run_id,
@@ -544,6 +554,7 @@ class HistoryStore:
                 json.dumps(record.automatic, separators=(",", ":")),
                 record.workflow_name,
                 json.dumps(record.corrected, separators=(",", ":")),
+                json.dumps(record.unmade_outputs, separators=(",", ":")),
             ),
         )
         return cursor.rowcount > 0
@@ -851,6 +862,7 @@ def _from_document(document: dict[str, object]) -> HistoryRecord:
         else None,
         automatic=tuple(cast("list[dict[str, object]]", document.get("automaticValues", []))),
         corrected=tuple(cast("list[dict[str, object]]", document.get("correctedValues", []))),
+        unmade_outputs=cast("dict[str, list[str]]", document.get("unmadeOutputs", {})),
         asset_digests=_asset_digests(document["assetDigests"])
         if document["assetDigests"] is not None
         else None,
@@ -884,6 +896,7 @@ def _from_row(row: sqlite3.Row) -> HistoryRecord:
         else None,
         automatic=tuple(json.loads(row["automatic"])),
         corrected=tuple(json.loads(row["corrected"])),
+        unmade_outputs=json.loads(row["unmade_outputs"]),
         asset_digests=_asset_digests(json.loads(row["asset_digests"]))
         if row["asset_digests"] is not None
         else None,
