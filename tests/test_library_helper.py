@@ -4699,9 +4699,12 @@ def test_record_browse_keeps_scope_ownership_filters_and_query_bound_pages(tmp_p
             with pytest.raises(LibraryError) as invalid:
                 helper.call("records.list", **arguments)
             assert invalid.value.code == "invalid"
-        helper.call("projects.delete", id="film", revision=1)
+        with pytest.raises(LibraryError) as unmigrated:
+            helper.call("projects.delete", id="film", revision=1)
+        assert unmigrated.value.code == "migration"
+        assert helper.call("records.list", scope="local", project="film", limit=1) == page
         with pytest.raises(LibraryError) as missing:
-            helper.call("records.list", scope="local", project="film")
+            helper.call("records.list", scope="local", project="absent")
         assert missing.value.code == "missing"
     assert (library / "library.sqlite").read_bytes() == before
     with LibraryClient(tmp_path / "empty") as helper:
@@ -4853,9 +4856,12 @@ def test_asset_browse_groups_aliases_and_binds_scope_project_and_filters(tmp_pat
             with pytest.raises(LibraryError) as invalid:
                 helper.call("assets.list", scope="local", **invalid_query)
             assert invalid.value.code == "invalid"
-        helper.call("projects.delete", id="film", revision=1)
+        with pytest.raises(LibraryError) as unmigrated:
+            helper.call("projects.delete", id="film", revision=1)
+        assert unmigrated.value.code == "migration"
+        assert helper.call("assets.list", scope="local", project="film", limit=1) == page
         with pytest.raises(LibraryError) as missing:
-            helper.call("assets.list", scope="local", project="film")
+            helper.call("assets.list", scope="local", project="absent")
         assert missing.value.code == "missing"
         assert len(cast("list[object]", helper.call("assets.list", scope="local")["assets"])) == 1
     assert (library / "library.sqlite").read_bytes() == before
@@ -4864,7 +4870,7 @@ def test_asset_browse_groups_aliases_and_binds_scope_project_and_filters(tmp_pat
     assert not (tmp_path / "empty-assets" / "library.sqlite").exists()
 
 
-def test_folder_removal_preserves_user_folders_used_folders_and_link_targets(
+def test_folder_removal_requires_grants_confirmation_and_no_project_use(
     tmp_path: Path,
 ) -> None:
     project_root = tmp_path / "film"
@@ -4878,17 +4884,22 @@ def test_folder_removal_preserves_user_folders_used_folders_and_link_targets(
     outside_file = outside / "untouched.txt"
     outside_file.write_bytes(b"keep outside")
     with LibraryClient(tmp_path / "library") as helper:
-        helper.call("projects.register", id="film", filesFolder=str(project_root))
+        film = cast(
+            "dict[str, object]",
+            helper.call("projects.register", id="film", filesFolder=str(project_root))["project"],
+        )
         helper.call("projects.register", id="other", name="Other project")
         own_folder = project_root / "input"
         (own_folder / "inside.txt").write_bytes(b"remove inside")
         (own_folder / "outside-link").symlink_to(outside, target_is_directory=True)
-        rows = cast("list[dict[str, object]]", helper.call("folders.created.list")["folders"])
+        listing = helper.call("folders.removal.list")
+        revision = listing["revision"]
+        rows = cast("list[dict[str, object]]", listing["folders"])
         owned = next(row for row in rows if row["id"] == "film-input")
-        assert owned["createdByProject"] == "film"
+        assert owned["createdByProject"] == film["uid"]
         assert owned["files"] == 2 and owned["bytes"] == len(b"remove inside")
         with pytest.raises(LibraryError) as used:
-            helper.call("folders.created.delete", id="film-input")
+            helper.call("folders.removal.delete", id="film-input", revision=revision)
         assert used.value.code == "busy"
         assert (own_folder / "inside.txt").read_bytes() == b"remove inside"
         folders = cast("dict[str, object]", helper.call("folders.projects.get")["folders"])
@@ -4899,7 +4910,7 @@ def test_folder_removal_preserves_user_folders_used_folders_and_link_targets(
             remove=[["inputs", "film"], ["outputs", "film"]],
         )
         with pytest.raises(LibraryError) as used_elsewhere:
-            helper.call("folders.created.delete", id="film-input")
+            helper.call("folders.removal.delete", id="film-input", revision=revision)
         assert used_elsewhere.value.code == "busy"
         folders = cast("dict[str, object]", helper.call("folders.projects.get")["folders"])
         helper.call(
@@ -4908,7 +4919,7 @@ def test_folder_removal_preserves_user_folders_used_folders_and_link_targets(
             patch={"projects": {"other": []}},
         )
         with pytest.raises(LibraryError) as not_created:
-            helper.call("folders.created.delete", id="film-output")
+            helper.call("folders.removal.delete", id="film-output", revision=revision)
         assert not_created.value.code == "invalid"
         assert user_file.read_bytes() == b"user-owned"
         grants = cast("dict[str, object]", helper.call("folders.grants.get")["folders"])
@@ -4917,8 +4928,9 @@ def test_folder_removal_preserves_user_folders_used_folders_and_link_targets(
             revision=grants["revision"],
             patch={"mounts": {"film-input": {"path": str(user_folder)}}},
         )
+        revision = helper.call("folders.removal.list")["revision"]
         with pytest.raises(LibraryError) as redirected:
-            helper.call("folders.created.delete", id="film-input")
+            helper.call("folders.removal.delete", id="film-input", revision=revision)
         assert redirected.value.code == "invalid"
         assert user_file.read_bytes() == b"user-owned"
         grants = cast("dict[str, object]", helper.call("folders.grants.get")["folders"])
@@ -4927,27 +4939,62 @@ def test_folder_removal_preserves_user_folders_used_folders_and_link_targets(
             revision=grants["revision"],
             patch={"mounts": {"film-input": {"path": str(own_folder)}}},
         )
-        assert helper.call("folders.created.delete", id="film-input") == {
+        with pytest.raises(LibraryError) as stale:
+            helper.call("folders.removal.delete", id="film-input", revision=revision)
+        assert stale.value.code == "stale"
+        revision = helper.call("folders.removal.list")["revision"]
+        assert helper.call("folders.removal.delete", id="film-input", revision=revision) == {
             "removed": True,
             "remainingFiles": 0,
         }
         assert not own_folder.exists()
         assert outside_file.read_bytes() == b"keep outside"
         assert user_file.read_bytes() == b"user-owned"
+        grants = cast("dict[str, object]", helper.call("folders.grants.get")["folders"])
+        helper.call(
+            "folders.grants.patch",
+            revision=grants["revision"],
+            patch={"mounts": {"film-output": {"mode": "read"}}},
+        )
+        revision = helper.call("folders.removal.list")["revision"]
+        with pytest.raises(LibraryError) as readonly:
+            helper.call(
+                "folders.removal.delete", id="film-output", revision=revision, confirmation="output"
+            )
+        assert readonly.value.code == "denied"
+        assert user_file.read_bytes() == b"user-owned"
+        helper.call(
+            "folders.grants.patch",
+            revision=revision,
+            patch={"mounts": {"film-output": {"mode": "readwrite"}}},
+        )
+        revision = helper.call("folders.removal.list")["revision"]
+        with pytest.raises(LibraryError) as wrong_name:
+            helper.call(
+                "folders.removal.delete", id="film-output", revision=revision, confirmation="film"
+            )
+        assert wrong_name.value.code == "invalid"
+        assert user_file.read_bytes() == b"user-owned"
+        assert helper.call(
+            "folders.removal.delete", id="film-output", revision=revision, confirmation="output"
+        ) == {"removed": True, "remainingFiles": 0}
+        assert not user_folder.exists()
+        assert outside_file.read_bytes() == b"keep outside"
     with LibraryClient(tmp_path / "library") as helper:
         assert "film-input" not in {
             row["id"]
             for row in cast(
-                "list[dict[str, object]]", helper.call("folders.created.list")["folders"]
+                "list[dict[str, object]]", helper.call("folders.removal.list")["folders"]
             )
         }
-        assert user_file.read_bytes() == b"user-owned"
+        assert not user_folder.exists()
 
 
 def test_project_registration_allocates_known_folders_and_retains_them(
     tmp_path: Path,
 ) -> None:
     from dinkster_assets import MountConfiguration, MountDef, MountTable
+    from dinkster_server.history import HistoryRecord
 
     from dinkster.mounts_api import MountService
 
@@ -5025,15 +5072,74 @@ def test_project_registration_allocates_known_folders_and_retains_them(
         payload.write_bytes(b"keep after deletion")
         input_payload = tmp_path / "film" / "input" / "retained.bin"
         input_payload.write_bytes(b"keep source after deletion")
-        helper.call("projects.delete", id="film", revision=1)
-        helper.call("projects.restore", id="film", revision=2)
+        saved_ids: list[object] = []
+        for kind in ("workflow", "board"):
+            record = cast(
+                "dict[str, object]",
+                helper.call(
+                    "records.create",
+                    scope="local",
+                    project="film",
+                    record={
+                        "name": kind,
+                        "digest": "blake3:" + "ab" * 32,
+                        "mediaType": f"application/x-dinkster-{kind}+json",
+                    },
+                )["record"],
+            )
+            saved_ids.append(record["id"])
+        for identifier in ("film", "portraits"):
+            helper.call(
+                "history.append",
+                scope="local",
+                project=identifier,
+                record=HistoryRecord(
+                    run_id=identifier,
+                    scope="local",
+                    client_id="editor",
+                    job_id=identifier,
+                    state="completed",
+                    priority=0,
+                    submitted_at=1,
+                    started_at=2,
+                    finished_at=3,
+                ).to_wire()
+                | {"assetDigests": []},
+            )
+        assert helper.call("projects.delete", id="film", revision=1) == {"deleted": True}
+        assert helper.call("projects.get", id="film") == {"project": None}
+        assert helper.call("history.get", scope="local", id="film") == {"record": None}
+        assert helper.call("history.get", scope="local", id="portraits")["record"] is not None
+        for identifier in saved_ids:
+            assert helper.call("records.get", scope="local", id=identifier) == {"record": None}
         assert payload.read_bytes() == b"keep after deletion"
         assert input_payload.read_bytes() == b"keep source after deletion"
-        assert helper.call("folders.get") == baseline
+        after = helper.call("folders.get")
+        assert after["grants"] == baseline["grants"]
+        membership = cast(
+            "dict[str, object]", cast("dict[str, object]", after["projects"])["values"]
+        )
+        for key in ("projects", "inputs", "outputs"):
+            assert "film" not in cast("dict[str, object]", membership[key])
         assert helper.call("projects.get", id="legacy") == legacy
     with LibraryClient(tmp_path / "library") as reopened:
+        assert reopened.call("projects.get", id="film") == {"project": None}
         assert reopened.call("projects.get", id="portraits") == {"project": created["portraits"]}
-        assert reopened.call("folders.get") == baseline
+        assert reopened.call("folders.get") == after
+        assert payload.read_bytes() == b"keep after deletion"
+        assert input_payload.read_bytes() == b"keep source after deletion"
+    portrait_file = tmp_path / "portraits" / "output" / "retained.bin"
+    portrait_file.write_bytes(b"keep after old deletion migrates")
+    with closing(sqlite3.connect(tmp_path / "library" / "records.sqlite")) as database, database:
+        database.execute(
+            "UPDATE projects SET document=json_set(document,'$.deleted',1) WHERE id='portraits'"
+        )
+    with LibraryClient(tmp_path / "library") as migrated:
+        assert migrated.call("projects.get", id="portraits") == {"project": None}
+        assert migrated.call("history.get", scope="local", id="portraits") == {"record": None}
+        assert cast("dict[str, object]", migrated.call("folders.get")["grants"]) == after["grants"]
+        assert portrait_file.read_bytes() == b"keep after old deletion migrates"
+        assert migrated.call("projects.get", id="legacy") == legacy
 
 
 def test_project_registration_and_revision_conflicts(tmp_path: Path) -> None:
@@ -5081,7 +5187,7 @@ def test_project_registration_and_revision_conflicts(tmp_path: Path) -> None:
     assert not (tmp_path / "library.sqlite").exists()
 
 
-def test_project_identity_fields_filters_and_remembered_deletion(tmp_path: Path) -> None:
+def test_project_identity_fields_filters_and_permanent_deletion(tmp_path: Path) -> None:
     with LibraryClient(tmp_path / "first") as first, LibraryClient(tmp_path / "second") as second:
         default = cast("dict[str, object]", first.call("projects.get", id="default")["project"])
         other = cast("dict[str, object]", second.call("projects.get", id="default")["project"])
@@ -5131,20 +5237,20 @@ def test_project_identity_fields_filters_and_remembered_deletion(tmp_path: Path)
                 first.call("projects.patch", id="film", revision=3, patch=patch)
             assert invalid.value.code == "invalid"
         assert first.call("projects.get", id="film")["project"] == updated
-        deleted = cast(
-            "dict[str, object]", first.call("projects.delete", id="film", revision=3)["project"]
-        )
-        assert deleted["deleted"] is True and deleted["revision"] == 4
+        assert first.call("projects.delete", id="film", revision=3) == {"deleted": True}
+        assert first.call("projects.get", id="film") == {"project": None}
         assert first.call("projects.list", environment="editing")["items"] == []
-        assert first.call("projects.list", environment="editing", includeDeleted=True)["items"] == [
-            deleted
-        ]
-        assert first.call("projects.register", id="film")["project"] == deleted
+        assert (
+            first.call("projects.list", environment="editing", includeDeleted=True)["items"] == []
+        )
         changes = cast("list[dict[str, object]]", first.call("changes")["items"])
         film_changes = [change["revision"] for change in changes if change["id"] == "film"]
         assert film_changes == [1, 2, 3, 4]
     with LibraryClient(tmp_path / "first") as reopened:
-        assert reopened.call("projects.get", id="film")["project"] == deleted
+        assert reopened.call("projects.get", id="film") == {"project": None}
+        fresh = cast("dict[str, object]", reopened.call("projects.register", id="film")["project"])
+        assert fresh["uid"] != registered["uid"]
+        assert fresh["revision"] == 1
 
 
 def test_project_environment_selection_does_not_copy_another_environments_run(

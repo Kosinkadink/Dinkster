@@ -60,7 +60,7 @@ CAPABILITIES = (
     "folders.grants",
     "folders.models",
     "folders.transactions",
-    "folders.created",
+    "folders.removal",
     "permissions",
     "delegations",
     "sources.receipts",

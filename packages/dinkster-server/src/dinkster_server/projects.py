@@ -265,7 +265,6 @@ async def project_request(request: web.Request) -> web.Response:
         ERROR_STATUS,
         outputs_call,
         project_call,
-        restore_call,
     )
 
     client = request.app[PROJECTS_KEY]
@@ -292,11 +291,7 @@ async def project_request(request: web.Request) -> web.Response:
         if request.method == "POST" and identifier is None:
             request = request.clone(client_max_size=MAX_MESSAGE)
         body = {} if request.method == "GET" else await json_body(request)
-        if route.endswith("/restore"):
-            assert identifier is not None
-            operation, arguments = restore_call(identifier, body)
-        else:
-            operation, arguments = project_call(request.method, identifier, request.query, body)
+        operation, arguments = project_call(request.method, identifier, request.query, body)
         result = await client.call(operation, **arguments)
         return web.json_response(result)
     except ValueError as error:
@@ -414,7 +409,6 @@ def add_project_routes(
     app.router.add_get("/api/projects/{project}", project_request)
     app.router.add_patch("/api/projects/{project}", project_request)
     app.router.add_delete("/api/projects/{project}", project_request)
-    app.router.add_post("/api/projects/{project}/restore", project_request)
     app.router.add_get("/api/projects/{project}/needs", project_request)
     app.router.add_get("/api/projects/{project}/usage", project_request)
     app.router.add_post("/api/projects/{project}/opened", project_request)

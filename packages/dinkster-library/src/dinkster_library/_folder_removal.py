@@ -1,4 +1,4 @@
-"""Deletion authority comes from directory creation, never from a path grant."""
+"""Known-folder removal uses grants, project use and explicit confirmation."""
 
 from __future__ import annotations
 
@@ -92,7 +92,7 @@ def _folders(records: Records) -> tuple[dict[str, object], dict[str, object]]:
     return grants, projects
 
 
-def folder_rows(records: Records) -> list[dict[str, object]]:
+def folder_rows(records: Records, *, inspect: str | None = None) -> list[dict[str, object]]:
     grants, projects = _folders(records)
     mounts = object_value(object_value(grants["values"], "grants").get("mounts", {}), "mounts")
     memberships = object_value(projects["values"], "project folders")
@@ -133,7 +133,8 @@ def folder_rows(records: Records) -> list[dict[str, object]]:
     }
     rows: list[dict[str, object]] = []
     for identifier, raw in mounts.items():
-        path = Path(cast(str, object_value(raw, "mount")["path"]))
+        mount = object_value(raw, "mount")
+        path = Path(cast(str, mount["path"]))
         owner = made.get(identifier)
         created = owner is not None and str(path) == owner[1]
         files = size = None
@@ -145,7 +146,7 @@ def folder_rows(records: Records) -> list[dict[str, object]]:
                 and owner is not None
                 and (identity.st_dev, identity.st_ino) == (owner[2], owner[3])
             )
-            if safe and created:
+            if safe and (created or identifier == inspect):
                 files, size = _contents(path)
         except OSError:
             safe = False
@@ -153,6 +154,8 @@ def folder_rows(records: Records) -> list[dict[str, object]]:
             {
                 "id": identifier,
                 "path": str(path),
+                "name": path.name or str(path),
+                "writable": mount.get("mode", "read") == "readwrite",
                 "createdByProject": owner[0] if created and owner is not None else None,
                 "usedBy": [
                     project
@@ -170,26 +173,40 @@ def folder_rows(records: Records) -> list[dict[str, object]]:
 def folder_operation(
     records: Records, operation: str, arguments: dict[str, object]
 ) -> dict[str, object]:
-    if operation not in ("folders.created.list", "folders.created.delete"):
+    if operation not in ("folders.removal.list", "folders.removal.delete"):
         raise LibraryError("operation", f"unknown library operation: {operation}")
-    if set(arguments) != ({"id"} if operation.endswith(".delete") else set()):
+    deleting = operation.endswith(".delete")
+    if set(arguments) - ({"id", "revision", "confirmation"} if deleting else {"id"}):
         raise LibraryError("invalid", "invalid folder removal arguments")
+    identifier = arguments.get("id")
+    if identifier is not None and not isinstance(identifier, str):
+        raise LibraryError("invalid", "folder id must be a string")
     with records.db:
         # Folder membership cannot change between the refusal check and removal.
-        records.db.execute("BEGIN IMMEDIATE")
-        rows = folder_rows(records)
-        if operation.endswith(".list"):
-            return {"folders": rows}
-        row = next((row for row in rows if row["id"] == arguments["id"]), None)
+        records.db.execute("BEGIN IMMEDIATE" if deleting else "BEGIN")
+        grants, _ = _folders(records)
+        rows = folder_rows(records, inspect=identifier)
+        if not deleting:
+            return {"folders": rows, "revision": grants["revision"]}
+        if (
+            type(arguments.get("revision")) is not int
+            or arguments["revision"] != grants["revision"]
+        ):
+            raise LibraryError("stale", "folder grants changed; read them again before deleting")
+        row = next((row for row in rows if row["id"] == identifier), None)
         if row is None:
             raise LibraryError("missing", "folder is not known")
-        if row["createdByProject"] is None:
-            raise LibraryError("invalid", "this folder was not made by Dinkster")
+        if not row["writable"]:
+            raise LibraryError("denied", "Dinkster can only read this folder")
+        if row["createdByProject"] is None and arguments.get("confirmation") != row["name"]:
+            raise LibraryError("invalid", "type the folder's name to confirm")
         if row["usedBy"]:
             raise LibraryError("busy", "a project still uses this folder")
         if not row["available"] or row["files"] is None:
-            raise LibraryError("invalid", "the original folder cannot be verified")
+            raise LibraryError("invalid", "the folder cannot be verified")
         path = Path(cast(str, row["path"]))
+        before = path.stat(follow_symlinks=False)
+        original = (before.st_dev, before.st_ino)
         failures: list[BaseException] = []
 
         def failed(function: object, name: str, error: BaseException) -> None:
@@ -198,13 +215,16 @@ def folder_operation(
         try:
             if shutil.rmtree.avoids_symlink_attacks:
                 with _directory(path.parent) as parent, _directory(path) as descriptor:
-                    original = records.db.execute(
-                        "SELECT device,inode FROM created_project_folders WHERE mount=?",
-                        (row["id"],),
-                    ).fetchone()
                     identity = os.fstat(descriptor)
                     if (identity.st_dev, identity.st_ino) != original:
-                        raise LibraryError("invalid", "the original folder changed")
+                        raise LibraryError("invalid", "the folder changed")
+                    if row["createdByProject"] is not None:
+                        created_identity = records.db.execute(
+                            "SELECT device,inode FROM created_project_folders WHERE mount=?",
+                            (identifier,),
+                        ).fetchone()
+                        if original != created_identity:
+                            raise LibraryError("invalid", "the original folder changed")
                     _walk(descriptor, remove=True)
                     current = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
                     if (current.st_dev, current.st_ino) != original:
@@ -223,10 +243,20 @@ def folder_operation(
                 remaining = row["files"]
             return {"removed": False, "remainingFiles": remaining}
         grants, _ = _folders(records)
+        values = object_value(grants["values"], "grants")
+        settings = object_value(values.get("settings", {}), "settings")
         preference(
             records,
             "folders.grants.patch",
-            {"revision": grants["revision"], "remove": [["mounts", row["id"]]]},
+            {
+                "revision": grants["revision"],
+                "remove": [["mounts", row["id"]]],
+                "patch": (
+                    {"settings": {"output-mount": None}}
+                    if settings.get("output-mount") == row["id"]
+                    else {}
+                ),
+            },
         )
         records.db.execute("DELETE FROM created_project_folders WHERE mount=?", (row["id"],))
         return {"removed": True, "remainingFiles": 0}
