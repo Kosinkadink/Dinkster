@@ -1474,10 +1474,12 @@ class _BodyCheck:
             used = [row.id for row in option.rows if isinstance(row, Use)]
             if len(set(used)) != len(used):
                 raise ValueError(f"choice {choice.id}: option {option.key} uses a row twice")
-            # Different options may each hold a layout row with one id: only one
-            # option is ever shown, and a section's saved open state is shared.
+            # Mutually exclusive outputs keep their pin id when their type changes.
+            # Shared outputs still cannot be redeclared inside an option.
             layout = {kind: set[str]() for kind in ("section", "button", "note", "editor")}
-            self.rows(option.rows, depth, where, {**ids, **layout}, shared)
+            self.rows(
+                option.rows, depth, where, {**ids, **layout, "output": set(ids["output"])}, shared
+            )
 
     def use(self, use: Use, shared: dict[str, BodyRow], where: str) -> None:
         row = shared.get(use.id)

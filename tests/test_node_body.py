@@ -45,6 +45,42 @@ def test_lookup_asset_parameter_names_the_class_execute_receives() -> None:
     assert (AssetRef.__module__, AssetRef.__qualname__) == ASSET_REF_CLASS
 
 
+def test_choice_outputs_keep_their_id_while_changing_type() -> None:
+    from dinkster_schema import elaborate
+    from dinkster_schema.body import Choice, Option
+    from dinkster_schema.model import NodeSchema, Output, TypeExpr
+
+    image = TypeExpr.concrete("IMAGE")
+    images = TypeExpr.list_of(image)
+    schema = NodeSchema(
+        "test.load",
+        body=(
+            Choice(
+                "load_as",
+                options=(
+                    Option("list", rows=(Output("images", images),)),
+                    Option("batch", rows=(Output("images", image),)),
+                ),
+            ),
+        ),
+    )
+    for key, expected in (("list", images), ("batch", image)):
+        effective = elaborate(schema, {}, slot_variants={"load_as": key})
+        assert [(row.id, row.type) for row in effective.outputs] == [("load_as.images", expected)]
+    with pytest.raises(ValueError, match="declared twice"):
+        NodeSchema(
+            "test.bad",
+            body=(
+                Choice(
+                    "load_as",
+                    options=(
+                        Option("batch", rows=(Output("images", image), Output("images", image))),
+                    ),
+                ),
+            ),
+        )
+
+
 def test_each_declared_field_moves_the_signatures_its_class_names() -> None:
     from tools.probe_declaration_signatures import main
 
