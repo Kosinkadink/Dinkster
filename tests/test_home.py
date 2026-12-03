@@ -3255,7 +3255,13 @@ def test_saved_projects_follow_their_installation_through_update_and_rollback(
     import shutil
 
     from dinkster_library import LibraryClient
-    from dinkster_supervisor.environment_stores import installation_roots, register_installation
+    from dinkster_supervisor.environment_stores import (
+        installation_roots,
+        register_installation,
+        store_installations,
+        store_projects,
+    )
+    from test_environment_cli import _run
 
     monkeypatch.delenv("DINKSTER_LIBRARY_ROOT", raising=False)
     library, store = tmp_path / "library", tmp_path / "store"
@@ -3319,10 +3325,53 @@ def test_saved_projects_follow_their_installation_through_update_and_rollback(
                     assert response.status == 200
                     assert (await response.json())["projects"] == count
             shutil.rmtree(new)
-            register_installation(store, pointer, [old])
+            for _ in range(2):
+                code, result = _run(
+                    old,
+                    "installation",
+                    "--current",
+                    str(pointer),
+                    "--prune-missing-under",
+                    str(tmp_path),
+                    "--yes",
+                )
+                assert code == 0, result
+                assert set(store_projects(store)) == {str(old), str(independent)}
+                assert store_installations(store)[str(pointer)] == [str(old)]
+                response = await client.get("/supervisor/projects/new-project/installation")
+                assert response.status == 200
+                choice = await response.json()
+                assert choice["root"] == str(old)
+                assert choice["project"]["environment"]["id"] == "b" * 32
+                assert choice["project"]["revision"] == 2
+
+            # A different environment at the old pathname is an independent installation.
+            new.mkdir()
+            (new / "environment-id").write_text("e" * 32)
+            (new / "environment.json").write_text(json.dumps({"libraryRoot": str(library)}))
+            (new / "store").write_text(str(store))
+            (store / "projects.json").write_text(
+                json.dumps(
+                    {
+                        "format": "dinkster.store/1",
+                        "projects": list(map(str, (old, new, independent))),
+                    }
+                )
+            )
+            with LibraryClient(library) as helper:
+                helper.call("projects.register", id="reused-project")
+                helper.call(
+                    "projects.patch",
+                    id="reused-project",
+                    revision=1,
+                    patch={"environment": {"id": "e" * 32}},
+                )
             response = await client.get("/supervisor/projects/new-project/installation")
             assert response.status == 200
             assert (await response.json())["root"] == str(old)
+            response = await client.get("/supervisor/projects/reused-project/installation")
+            assert response.status == 200
+            assert (await response.json())["root"] == str(new)
 
     run_scenario(scenario())
 
