@@ -1,77 +1,333 @@
-"""Idle helper maintenance under the library's format gate."""
+"""Permanent native admission and shared/exclusive library ownership."""
 
 from __future__ import annotations
 
+import errno
+import hashlib
+import json
 import os
 import re
 import stat
+import sys
+import time
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Self, cast
 
-from filelock import FileLock, Timeout
+from filelock import lock_descriptor, unlock_descriptor
 
-_UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
-_OWNED = re.compile(rf"helper-owned-{_UUID}\.lock")
-_RESERVED = re.compile(rf"helper-(?:owned-)?{_UUID}\.lock")
+from .client import LibraryError
 
-
-def _idle_identity(entry: os.stat_result) -> tuple[int, int] | None:
-    if stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1 and entry.st_size == 0:
-        return entry.st_dev, entry.st_ino
-    return None
+WAIT_SECONDS = 30.0
+COORDINATION_NAMES = frozenset({"records-format.lock", "records-lifetime.lock"})
+_HISTORICAL = re.compile(r"helper-(?:owned-)?[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.lock")
 
 
-def cleanup_helpers(root: Path) -> None:
-    """Retry maintenance without delaying close behind another admission."""
-    gate = root / "records-format.lock"
-    if not gate.exists():
-        return
-    try:
-        with FileLock(gate, preserve_lock_file=True).acquire(timeout=0):
-            remove_idle_helpers(root)
-    except Timeout:
-        pass
+class NativeLock:
+    """A retained regular inode; native errors never switch to marker locking."""
 
+    def __init__(self, path: Path, *, shared: bool = False) -> None:
+        self.path = path
+        self.shared = shared
+        self.fd: int | None = None
 
-def remove_idle_helpers(root: Path) -> None:
-    """Caller holds records-format.lock through the census and every unlink.
-
-    Old helpers can census without that gate, but retain a legacy lifetime
-    identity while doing so. Never delete anything until all of them detach.
-    Only the gated protocol may allocate helper-owned UUID identities.
-    """
-    paths = list(root.glob("helper-*.lock"))
-    for path in paths:
-        if _OWNED.fullmatch(path.name):
-            continue
+    def acquire(self, deadline: float) -> Self:
+        if self.fd is not None:
+            raise RuntimeError("native lock is already held")
+        if self.path.is_symlink() or self.path.is_junction():
+            raise LibraryError("storage", "Library coordination must not use linked files")
+        fd = os.open(
+            self.path,
+            os.O_RDWR
+            | os.O_CREAT
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_BINARY", 0),
+            0o600,
+        )
         try:
-            with FileLock(path, preserve_lock_file=True).acquire(timeout=0):
-                pass
-        except FileNotFoundError:
-            continue
-        except (OSError, Timeout):
-            return
+            entry = os.fstat(fd)
+            if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
+                raise LibraryError(
+                    "storage", "Library coordination requires regular unshared files"
+                )
+            while True:
+                if self._try_lock(fd):
+                    current = self.path.stat(follow_symlinks=False)
+                    if (entry.st_dev, entry.st_ino) != (current.st_dev, current.st_ino):
+                        raise LibraryError("storage", "Library coordination identity changed")
+                    self.fd = fd
+                    return self
+                if time.monotonic() >= deadline:
+                    raise LibraryError("busy", "The library is still in use by another operation")
+                time.sleep(min(0.025, max(0, deadline - time.monotonic())))
+        except BaseException:
+            os.close(fd)
+            raise
 
-    for path in paths:
-        if _RESERVED.fullmatch(path.name) is None:
-            continue
+    def _try_lock(self, fd: int) -> bool:
         try:
-            before = _idle_identity(path.lstat())
-            if before is None:
-                continue
-            held: list[tuple[int, int] | None] = []
-            lock = FileLock(
-                path,
-                preserve_lock_file=True,
-                on_acquired=lambda fd, held=held: held.append(_idle_identity(os.fstat(fd))),
+            if not self.shared:
+                return lock_descriptor(fd, blocking=False)
+            if os.name == "nt":
+                return _windows_shared(fd)
+            import fcntl
+
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except OSError as error:
+                if error.errno in (errno.EACCES, errno.EAGAIN):
+                    return False
+                raise
+            return True
+        except OSError as error:
+            raise LibraryError(
+                "locking",
+                "This library cannot be opened because native file locking is unavailable: "
+                + str(error),
+            ) from error
+
+    def release(self) -> None:
+        if self.fd is not None:
+            fd = self.fd
+            unlock_descriptor(fd)
+            os.close(fd)
+            self.fd = None
+
+    def __enter__(self) -> Self:
+        return self.acquire(time.monotonic() + WAIT_SECONDS)
+
+    def __exit__(self, *_: object) -> None:
+        self.release()
+
+
+def _windows_shared(fd: int) -> bool:
+    if sys.platform != "win32":
+        raise OSError(errno.ENOSYS, "Windows native locking is unavailable")
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    class Overlapped(ctypes.Structure):
+        _fields_ = [
+            ("Internal", ctypes.c_void_p),
+            ("InternalHigh", ctypes.c_void_p),
+            ("Offset", wintypes.DWORD),
+            ("OffsetHigh", wintypes.DWORD),
+            ("hEvent", wintypes.HANDLE),
+        ]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    lock = kernel.LockFileEx
+    lock.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.POINTER(Overlapped),
+    ]
+    lock.restype = wintypes.BOOL
+    overlapped = Overlapped()
+    # FAIL_IMMEDIATELY without EXCLUSIVE locks the same byte as lock_descriptor.
+    if lock(msvcrt.get_osfhandle(fd), 1, 0, 1, 0, ctypes.byref(overlapped)):
+        return True
+    error = ctypes.get_last_error()
+    if error == 33:
+        return False
+    raise ctypes.WinError(error)
+
+
+def database_identity(root: Path) -> tuple[int, int]:
+    entry = (root / "records.sqlite").stat(follow_symlinks=False)
+    if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
+        raise LibraryError("storage", "Library database must be a regular unshared file")
+    return entry.st_dev, entry.st_ino
+
+
+def _read_state(fd: int) -> dict[str, object] | None:
+    os.lseek(fd, 1, os.SEEK_SET)
+    pending = bytearray()
+    while chunk := os.read(fd, 64 * 1024):
+        pending.extend(chunk)
+    if not pending:
+        return None
+    state: dict[str, object] | None = None
+    for line in bytes(pending).splitlines(keepends=True):
+        try:
+            digest, raw = line[:-1].split(b" ", 1)
+            if not line.endswith(b"\n") or hashlib.sha256(raw).hexdigest().encode() != digest:
+                raise ValueError("incomplete control record")
+            value: object = json.loads(raw)
+            if not isinstance(value, dict):
+                raise ValueError("invalid control record")
+            document = cast("dict[str, object]", value)
+            if document.get("format") != "dinkster.library-coordination/1":
+                raise ValueError("invalid control record")
+            state = document
+        except (ValueError, TypeError) as error:
+            raise LibraryError("recovery", "Library coordination needs recovery") from error
+    return state
+
+
+class Coordination:
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.gate = NativeLock(root / "records-format.lock")
+        self.lifetime = NativeLock(root / "records-lifetime.lock", shared=True)
+        self.deadline = 0.0
+        self.state: dict[str, object] = {}
+
+    @contextmanager
+    def admission(self, *, migration: bool = False) -> Generator[Self]:
+        self.deadline = time.monotonic() + WAIT_SECONDS
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.gate.acquire(self.deadline)
+        try:
+            assert self.gate.fd is not None
+            self.state = _read_state(self.gate.fd) or {}
+            self.validate(migration=migration)
+            yield self
+        finally:
+            self.gate.release()
+
+    def validate(self, *, migration: bool = False) -> None:
+        state = self.state.get("state")
+        if state == "retired":
+            raise LibraryError(
+                "moved", f"This library moved to {self.state.get('target')}. Use that path instead."
             )
-            with lock.acquire(timeout=0):
-                if held != [before] or _idle_identity(path.lstat()) != before:
-                    continue
-            # No legacy census can run, and all other openers share the gate.
-            # Close the native handle first so Windows can remove the name.
-            if _idle_identity(path.lstat()) == before:
-                path.unlink()
-        except (OSError, Timeout):
-            # Changed names, native contention and Windows sharing violations
-            # retain the file for the next ordinary attachment or close.
-            continue
+        if state in {"moving", "prepared", "rolled-back"}:
+            raise LibraryError("recovery", "The library move must be recovered first")
+        if state not in {None, "ordinary", "maintenance"}:
+            raise LibraryError("recovery", "Library coordination needs recovery")
+        if state == "maintenance" and self.state.get("operation") == "cutover":
+            raise LibraryError("cutover", "Finish the stopped library tools cutover first")
+        journal = self.root / "record-migration.json"
+        if journal.exists():
+            document = json.loads(journal.read_text("utf-8"))
+            if not migration and document.get("complete") is not True:
+                raise LibraryError("migration", "Finish the interrupted library migration first")
+        if not self.state and any(
+            (self.root / name).exists() for name in ("records.sqlite", "library.sqlite")
+        ):
+            raise LibraryError(
+                "cutover", "Stop and update the library tools before the first library open"
+            )
+        if not self.state and any(_HISTORICAL.fullmatch(path.name) for path in self.root.iterdir()):
+            raise LibraryError("cutover", "Finish the stopped library tools cutover first")
+
+    @contextmanager
+    def maintenance(self, operation: str) -> Generator[Self]:
+        with self.admission(migration=operation == "migration"):
+            try:
+                self.exclusive(operation)
+                yield self
+                self.validate(migration=operation == "migration")
+                journal = self.root / "record-migration.json"
+                if (
+                    journal.exists()
+                    and json.loads(journal.read_text("utf-8")).get("complete") is not True
+                ):
+                    return
+                self.publish("ordinary")
+            finally:
+                self.lifetime.release()
+
+    def publish(self, state: str, **fields: object) -> None:
+        assert self.gate.fd is not None
+        document = {"format": "dinkster.library-coordination/1", "state": state, **fields}
+        raw = json.dumps(document, ensure_ascii=True, sort_keys=True).encode()
+        frame = hashlib.sha256(raw).hexdigest().encode() + b" " + raw + b"\n"
+        end = os.lseek(self.gate.fd, 0, os.SEEK_END)
+        if end == 0:
+            os.write(self.gate.fd, b"\0")
+        view = memoryview(frame)
+        while view:
+            view = view[os.write(self.gate.fd, view) :]
+        os.fsync(self.gate.fd)
+        if os.name != "nt":
+            descriptor = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        self.state = document
+
+    def shared(self) -> None:
+        self.lifetime.shared = True
+        self.lifetime.acquire(self.deadline)
+
+    def exclusive(self, operation: str) -> None:
+        self.lifetime.release()
+        self.publish("maintenance", operation=operation)
+        self.lifetime.shared = False
+        self.lifetime.acquire(self.deadline)
+
+    def resume(self, **fields: object) -> None:
+        self.publish("ordinary", **fields)
+        self.lifetime.release()
+        self.shared()
+
+    def needs_drain(self) -> bool:
+        probe = NativeLock(self.gate.path)
+        try:
+            probe.acquire(time.monotonic())
+        except LibraryError as error:
+            if error.code != "busy":
+                raise
+        else:
+            probe.release()
+            return False
+        try:
+            fd = os.open(
+                self.gate.path,
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0),
+            )
+            try:
+                state = _read_state(fd)
+            finally:
+                os.close(fd)
+            return state is None or state.get("state") != "ordinary"
+        except (OSError, LibraryError):
+            return True
+
+
+def stopped_cutover(root: Path) -> None:
+    """Called only behind the selected tools' stopped update/launch boundary."""
+    coordination = Coordination(root)
+    root.mkdir(parents=True, exist_ok=True)
+    coordination.deadline = time.monotonic() + WAIT_SECONDS
+    coordination.gate.acquire(coordination.deadline)
+    try:
+        assert coordination.gate.fd is not None
+        current = _read_state(coordination.gate.fd)
+        if current is not None and not (
+            current.get("state") == "maintenance" and current.get("operation") == "cutover"
+        ):
+            coordination.state = current
+            coordination.validate(migration=True)
+            return
+        coordination.exclusive("cutover")
+        # Listing errors are not an empty census. Old tools must already be stopped.
+        candidates = list(root.iterdir())
+        for path in candidates:
+            if not _HISTORICAL.fullmatch(path.name):
+                continue
+            before = path.lstat()
+            if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size:
+                continue
+            lock = NativeLock(path)
+            lock.acquire(coordination.deadline)
+            assert lock.fd is not None
+            held = os.fstat(lock.fd)
+            lock.release()
+            after = path.lstat()
+            if (before.st_dev, before.st_ino) != (held.st_dev, held.st_ino) or before != after:
+                raise LibraryError("cutover", "Historical helper identity changed during cutover")
+            path.unlink()
+        coordination.publish("ordinary")
+    finally:
+        coordination.lifetime.release()
+        coordination.gate.release()

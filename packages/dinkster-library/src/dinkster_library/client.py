@@ -19,7 +19,6 @@ from typing import Self, cast
 from filelock import FileLock
 
 from ._framing import MessageReader, message_frames
-from ._helper_locks import cleanup_helpers
 
 MAX_MESSAGE = 16 * 1024 * 1024
 API_VERSION = 1
@@ -132,7 +131,6 @@ class LibraryClient:
         self._api = api
         self._chunked = False
         self._progress = False
-        self._library = library.absolute()
         self._process = subprocess.Popen(
             [*(command if command is not None else helper_command()), "--library", str(library)],
             stdin=subprocess.PIPE,
@@ -250,10 +248,6 @@ class LibraryClient:
                 self._process.wait()
             if self._process.stdout is not None:
                 self._process.stdout.close()
-            # A guest helper locks in its own OS, not through the host UNC share.
-            # Its next admission performs maintenance in that same native context.
-            if not (os.name == "nt" and str(self._library).startswith("\\\\")):
-                cleanup_helpers(self._library)
 
     def __enter__(self) -> Self:
         return self

@@ -22,6 +22,13 @@ import pytest
 from dinkster_library import LibraryClient, LibraryError
 
 
+def _stopped_cutover(root: Path) -> None:
+    subprocess.run(
+        [sys.executable, "-m", "dinkster_library", "--library", str(root), "--stopped-cutover"],
+        check=True,
+    )
+
+
 @pytest.mark.parametrize("exit_kind", ("graceful", "killed"))
 def test_engine_lifetime_outlives_helper_and_blocks_premature_reattachment(
     tmp_path: Path, exit_kind: str
@@ -1532,6 +1539,7 @@ def test_recorded_asset_membership_is_global_bounded_and_read_only(
             store.delete("private", removed.id)
         finally:
             store.close()
+        _stopped_cutover(tmp_path)
     with LibraryClient(tmp_path) as helper:
         if not legacy:
             helper.call(
@@ -3534,6 +3542,7 @@ def test_resolver_bootstrap_persists_user_unsubscribe_and_guards_provider_identi
 @pytest.mark.parametrize("filename", ["library.sqlite", "provenance.json", "resolver-indexes.json"])
 def test_resolvers_refuse_unmigrated_state(tmp_path: Path, filename: str) -> None:
     (tmp_path / filename).write_bytes(b"legacy resolver state")
+    _stopped_cutover(tmp_path)
     with LibraryClient(tmp_path) as helper:
         for action in (
             "begin",
@@ -4092,6 +4101,7 @@ def test_provenance_refuses_legacy_sources_without_hiding_them(
             pytest.skip("symlink creation is unavailable")
     else:
         legacy.write_bytes(original)
+    _stopped_cutover(tmp_path)
     with LibraryClient(tmp_path) as helper:
         for action in ("add", "replace", "remove", "get", "list", "layers"):
             with pytest.raises(LibraryError) as failure:
@@ -4525,6 +4535,7 @@ def test_helper_records_refuse_to_hide_unmigrated_data(
             database.execute("INSERT INTO history VALUES ('existing-run')")
             database.commit()
         before = legacy.read_bytes()
+    _stopped_cutover(tmp_path)
     with LibraryClient(tmp_path) as helper:
         if filename == "history.sqlite":
             operations = [
@@ -4624,6 +4635,7 @@ def test_record_browse_keeps_scope_ownership_filters_and_query_bound_pages(tmp_p
     finally:
         store.close()
     before = (library / "library.sqlite").read_bytes()
+    _stopped_cutover(library)
     with LibraryClient(library) as helper:
         helper.call("projects.register", id="film")
         helper.call("workflows.record", scope="local", id=first.id, revision=0, project="film")
@@ -4765,6 +4777,7 @@ def test_asset_browse_groups_aliases_and_binds_scope_project_and_filters(tmp_pat
     finally:
         store.close()
     before = (library / "library.sqlite").read_bytes()
+    _stopped_cutover(library)
     with LibraryClient(library) as helper:
         helper.call("projects.register", id="film")
         page = helper.call("assets.list", scope="local", project="film", limit=1)
@@ -5651,81 +5664,63 @@ def test_rejected_api_does_not_open_library(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("exit_kind", ("graceful", "killed"))
-def test_helper_reads_clean_idle_locks_after_legacy_detach(tmp_path: Path, exit_kind: str) -> None:
+def test_helper_reads_keep_permanent_ownership_through_drain_and_crash(
+    tmp_path: Path, exit_kind: str
+) -> None:
     from filelock import FileLock, Timeout
 
-    with LibraryClient(tmp_path) as helper:
-        assert helper.call("projects.get", id="default")["project"] is not None
     unrelated = tmp_path / f"helper-{uuid.uuid4()}.lock"
     unrelated.write_bytes(b"not a helper lock")
     idle = tmp_path / f"helper-{uuid.uuid4()}.lock"
     idle.touch()
-    identity = idle.stat().st_ino
     legacy = tmp_path / f"helper-{uuid.uuid4()}.lock"
-    with FileLock(legacy, preserve_lock_file=True):
-        with LibraryClient(tmp_path) as helper:
-            assert helper.call("projects.get", id="default")["project"] is not None
-        assert idle.stat().st_ino == identity
-        assert legacy.exists()
-        # An old owner could census without the gate, so defer the whole pass.
-        assert len(set(tmp_path.glob("helper-*.lock")) - {unrelated, idle, legacy}) == 1
-    for _ in range(5):
-        with LibraryClient(tmp_path) as helper:
-            assert helper.call("projects.get", id="default")["project"] is not None
-            assert not idle.exists() and not legacy.exists()
-            assert len(set(tmp_path.glob("helper-*.lock")) - {unrelated}) == 1
-        assert set(tmp_path.glob("helper-*.lock")) == {unrelated}
+    legacy.touch()
+    _stopped_cutover(tmp_path)
+    assert not idle.exists() and not legacy.exists()
 
     with LibraryClient(tmp_path) as first, LibraryClient(tmp_path) as second:
-        slots = set(tmp_path.glob("helper-*.lock")) - {unrelated}
-        assert len(slots) == 2
-        for path in slots:
-            with pytest.raises(Timeout):
-                FileLock(path, preserve_lock_file=True).acquire(timeout=0)
+        lifetime = tmp_path / "records-lifetime.lock"
+        gate = tmp_path / "records-format.lock"
+        identities = [(path.stat().st_dev, path.stat().st_ino) for path in (gate, lifetime)]
+        with pytest.raises(Timeout):
+            FileLock(lifetime, preserve_lock_file=True).acquire(timeout=0)
         if exit_kind == "killed":
             os.kill(second.pid, signal.SIGTERM)
         second.close()
-        live = (set(tmp_path.glob("helper-*.lock")) - {unrelated}).pop()
-        live_identity = live.stat().st_ino
+        with pytest.raises(Timeout):
+            FileLock(lifetime, preserve_lock_file=True).acquire(timeout=0)
         for _ in range(5):
             with LibraryClient(tmp_path) as replacement:
                 assert replacement.call("projects.get", id="default")["project"] is not None
-                active = set(tmp_path.glob("helper-*.lock")) - {unrelated}
-                assert len(active) == 2 and live in active
-                for path in active:
-                    with pytest.raises(Timeout):
-                        FileLock(path, preserve_lock_file=True).acquire(timeout=0)
+                assert set(tmp_path.glob("helper-*.lock")) == {unrelated}
             assert first.call("projects.get", id="default")["project"] is not None
-            assert set(tmp_path.glob("helper-*.lock")) == {live, unrelated}
-            assert live.stat().st_ino == live_identity
+            assert identities == [
+                (path.stat().st_dev, path.stat().st_ino) for path in (gate, lifetime)
+            ]
 
-        # Present an older on-disk format while a real helper still owns its identity.
+        # The live helper must drain before the new helper can upgrade this fixture.
         with closing(sqlite3.connect(tmp_path / "records.sqlite")) as database, database:
             database.executescript(
                 "DROP INDEX projects_uid; DROP INDEX workflow_project;"
                 "UPDATE metadata SET minimum_code=1; PRAGMA user_version=1;"
             )
-        with pytest.raises(LibraryError) as attached:
-            LibraryClient(tmp_path)
-        assert attached.value.code == "attached"
-        assert not (tmp_path / "backups").exists()
+        with LibraryClient(tmp_path) as upgraded:
+            assert upgraded.hello["format"] == 2
+            assert upgraded.call("projects.get", id="default")["project"] is not None
+        assert first.call("projects.get", id="default")["project"] is not None
+        assert identities == [(path.stat().st_dev, path.stat().st_ino) for path in (gate, lifetime)]
         if exit_kind == "killed":
             os.kill(first.pid, signal.SIGTERM)
         first.close()
 
-    with LibraryClient(tmp_path) as upgraded:
-        assert upgraded.hello["format"] == 2
-        assert upgraded.call("projects.get", id="default")["project"] is not None
+    with FileLock(lifetime, preserve_lock_file=True):
+        pass
     assert set(tmp_path.glob("helper-*.lock")) == {unrelated}
     assert unrelated.read_bytes() == b"not a helper lock"
 
 
 @pytest.mark.parametrize("hold_backup", [False, True])
-def test_format_upgrade_waits_for_detach_and_backs_up_committed_records(
-    tmp_path: Path, hold_backup: bool
-) -> None:
-    from filelock import FileLock
-
+def test_format_upgrade_backs_up_committed_records(tmp_path: Path, hold_backup: bool) -> None:
     document = {
         "id": "film",
         "uid": "42145cb2-30fd-43b6-a2bd-9abb20bcae86",
@@ -5749,11 +5744,7 @@ def test_format_upgrade_waits_for_detach_and_backs_up_committed_records(
             "PRAGMA user_version=1;"
         )
         database.execute("INSERT INTO projects VALUES (?,?)", ("film", json.dumps(document)))
-    with FileLock(tmp_path / "helper-older.lock"):
-        with pytest.raises(LibraryError) as attached:
-            LibraryClient(tmp_path)
-        assert attached.value.code == "attached"
-        assert not (tmp_path / "backups").exists()
+    _stopped_cutover(tmp_path)
     previous_backups = []
     for index in range(3):
         previous = tmp_path / "backups" / f"before-format-1-{index}" / "records.sqlite"

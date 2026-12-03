@@ -19,9 +19,9 @@ from typing import TYPE_CHECKING, cast
 if TYPE_CHECKING:
     from ._records import Records
 
-from filelock import FileLock, Timeout
+from filelock import FileLock
 
-from ._helper_locks import remove_idle_helpers
+from ._helper_locks import Coordination, stopped_cutover
 from .client import LibraryError
 
 _WORKING_STORES = ("execution.sqlite", "sessions.sqlite", "worker-state", "value-store")
@@ -141,18 +141,8 @@ def record_backup(root: Path, account: Path) -> Generator[Path]:
     with (
         FileLock(root / ".engine.lock", timeout=0, preserve_lock_file=True),
         FileLock(account / "model-settings.lock", timeout=3, preserve_lock_file=True),
-        FileLock(root / "records-format.lock", timeout=0, preserve_lock_file=True),
+        Coordination(root).maintenance("migration"),
     ):
-        remove_idle_helpers(root)
-        for path in root.glob("helper-*.lock"):
-            _regular(path)
-            lock = FileLock(path, preserve_lock_file=True)
-            try:
-                lock.acquire(timeout=0)
-            except Timeout as error:
-                raise LibraryError("attached", "Stop library helpers before migrating") from error
-            else:
-                lock.release()
         account_gate = account / "model-settings-migration.json"
         if os.path.lexists(account_gate):
             _regular(account_gate)
@@ -367,6 +357,7 @@ def _converted_records(
                 closing(sqlite3.connect(stage / "records.sqlite")) as target,
             ):
                 source.backup(target)
+        stopped_cutover(stage)
         records = Records(stage)
         try:
             convert_databases(backup, records.db, engine)
