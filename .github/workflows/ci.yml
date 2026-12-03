@@ -79,14 +79,14 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
-      - name: Check public helper reuse, crash recovery and format exclusion
+      - name: Check public helper cleanup, crash recovery and format exclusion
         shell: bash
         run: |
           uv run --no-project --python 3.12 \
             --with-editable ./packages/dinkster-library --with pytest --with pytest-xdist \
             --with pytest-timeout \
             python -m pytest --noconftest -q -n0 \
-            tests/test_library_helper.py::test_helper_reads_reuse_stable_idle_locks \
+            tests/test_library_helper.py::test_helper_reads_clean_idle_locks_after_legacy_detach \
             tests/test_library_helper.py::test_format_upgrade_waits_for_detach_and_backs_up_committed_records
 
   contributor-setup:

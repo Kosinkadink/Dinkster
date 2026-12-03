@@ -449,6 +449,7 @@ class LibraryReaders:
         self._clients: dict[
             tuple[Path, WslContext | None], tuple[LibraryClient, tuple[int, int, int, int]]
         ] = {}
+        self._bindings: dict[Path, tuple[Path, WslContext | None]] = {}
         self._lock = threading.RLock()
         self._closed = False
 
@@ -458,7 +459,7 @@ class LibraryReaders:
         return entry.st_dev, entry.st_ino, entry.st_size, entry.st_mtime_ns
 
     @contextlib.contextmanager
-    def borrow(self, library: Path) -> Generator[LibraryClient]:
+    def borrow(self, library: Path, installation: Path) -> Generator[LibraryClient]:
         context = installation_context(library)
         key = (library, context)
         with self._lock:
@@ -466,6 +467,12 @@ class LibraryReaders:
                 raise LibraryError(
                     "attached", "The library is unavailable during installation maintenance."
                 )
+            previous = self._bindings.get(installation)
+            self._bindings[installation] = key
+            if previous != key and previous not in self._bindings.values():
+                old = self._clients.pop(previous, None) if previous is not None else None
+                if old is not None:
+                    old[0].close()
             kept = self._clients.get(key)
             # A replaced or rewritten database must not be answered from SQLite's
             # retained pages, including when a restore keeps the same pathname.
@@ -504,6 +511,7 @@ class LibraryReaders:
     def retire(self) -> None:
         with self._lock:
             clients, self._clients = self._clients, {}
+            self._bindings.clear()
             with contextlib.ExitStack() as closing:
                 for helper, _ in clients.values():
                     closing.callback(helper.close)
@@ -520,7 +528,7 @@ def project_installation(
     """The installation whose environment the library names for ``project``."""
     from .environment_state import EnvironmentError
 
-    libraries: dict[str, dict[str, Path]] = {}
+    libraries: dict[str, tuple[dict[str, Path], Path]] = {}
     guest_roots = [root for root in known if installation_context(root) is not None]
     if guest_roots and readers is None:
         context = installation_context(guest_roots[0])
@@ -539,11 +547,12 @@ def project_installation(
         with contextlib.suppress(OSError, EnvironmentError):
             library = str(installation_library(root))
             if library not in libraries:
-                libraries[library] = project_installation_roots(root, known, None)[0]
+                libraries[library] = (project_installation_roots(root, known, None)[0], root)
     for library in sorted(libraries):
         with contextlib.suppress(LibraryError, OSError, ValueError, KeyError, TypeError):
+            identities, source = libraries[library]
             with (
-                readers.borrow(Path(library))
+                readers.borrow(Path(library), source)
                 if readers is not None
                 else LibraryClient(Path(library))
             ) as helper:
@@ -552,9 +561,7 @@ def project_installation(
                 )
             environment = selected.get("environment") if selected is not None else None
             if isinstance(environment, dict):
-                found = libraries[library].get(
-                    str(cast("dict[str, object]", environment).get("id"))
-                )
+                found = identities.get(str(cast("dict[str, object]", environment).get("id")))
                 if found is not None:
                     return found
     return None
@@ -1808,7 +1815,7 @@ def installation_project_usage(
     identities, fallback = project_installation_roots(root, known or frozenset({root}), preferred)
     count = 0
     cursor = ""
-    with readers.borrow(library) if readers is not None else LibraryClient(library) as helper:
+    with readers.borrow(library, root) if readers is not None else LibraryClient(library) as helper:
         while True:
             page = helper.call("projects.list", cursor=cursor, limit=1000)
             count += sum(
@@ -1877,7 +1884,7 @@ def project_installation_choice(
     if not (library / "records.sqlite").is_file():
         raise FileNotFoundError("the installation's project library is missing")
     identities, fallback = project_installation_roots(root, known, preferred)
-    with readers.borrow(library) if readers is not None else LibraryClient(library) as helper:
+    with readers.borrow(library, root) if readers is not None else LibraryClient(library) as helper:
         selected = cast(
             "dict[str, object] | None", helper.call("projects.get", id=project)["project"]
         )

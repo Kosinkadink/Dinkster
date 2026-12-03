@@ -5651,39 +5651,55 @@ def test_rejected_api_does_not_open_library(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("exit_kind", ("graceful", "killed"))
-def test_helper_reads_reuse_stable_idle_locks(tmp_path: Path, exit_kind: str) -> None:
+def test_helper_reads_clean_idle_locks_after_legacy_detach(tmp_path: Path, exit_kind: str) -> None:
     from filelock import FileLock, Timeout
 
+    with LibraryClient(tmp_path) as helper:
+        assert helper.call("projects.get", id="default")["project"] is not None
     unrelated = tmp_path / f"helper-{uuid.uuid4()}.lock"
-    unrelated.write_bytes(b"not a helper slot")
+    unrelated.write_bytes(b"not a helper lock")
     idle = tmp_path / f"helper-{uuid.uuid4()}.lock"
     idle.touch()
-    identities = {idle: (idle.stat().st_dev, idle.stat().st_ino)}
+    identity = idle.stat().st_ino
+    legacy = tmp_path / f"helper-{uuid.uuid4()}.lock"
+    with FileLock(legacy, preserve_lock_file=True):
+        with LibraryClient(tmp_path) as helper:
+            assert helper.call("projects.get", id="default")["project"] is not None
+        assert idle.stat().st_ino == identity
+        assert legacy.exists()
+        # An old owner could census without the gate, so defer the whole pass.
+        assert len(list(tmp_path.glob("helper-owned-*.lock"))) == 1
     for _ in range(5):
         with LibraryClient(tmp_path) as helper:
             assert helper.call("projects.get", id="default")["project"] is not None
-        assert set(tmp_path.glob("helper-*.lock")) == {idle, unrelated}
+            assert not idle.exists() and not legacy.exists()
+            assert len(list(tmp_path.glob("helper-owned-*.lock"))) == 1
+        assert set(tmp_path.glob("helper-*.lock")) == {unrelated}
 
     with LibraryClient(tmp_path) as first, LibraryClient(tmp_path) as second:
         slots = set(tmp_path.glob("helper-*.lock")) - {unrelated}
         assert len(slots) == 2
-        identities.update({path: (path.stat().st_dev, path.stat().st_ino) for path in slots})
         for path in slots:
             with pytest.raises(Timeout):
                 FileLock(path, preserve_lock_file=True).acquire(timeout=0)
         if exit_kind == "killed":
             os.kill(second.pid, signal.SIGTERM)
         second.close()
+        live = (set(tmp_path.glob("helper-*.lock")) - {unrelated}).pop()
+        live_identity = live.stat().st_ino
         for _ in range(5):
             with LibraryClient(tmp_path) as replacement:
                 assert replacement.call("projects.get", id="default")["project"] is not None
-                for path in slots:
+                active = set(tmp_path.glob("helper-*.lock")) - {unrelated}
+                assert len(active) == 2 and live in active
+                for path in active:
                     with pytest.raises(Timeout):
                         FileLock(path, preserve_lock_file=True).acquire(timeout=0)
             assert first.call("projects.get", id="default")["project"] is not None
-            assert set(tmp_path.glob("helper-*.lock")) == slots | {unrelated}
+            assert set(tmp_path.glob("helper-*.lock")) == {live, unrelated}
+            assert live.stat().st_ino == live_identity
 
-        # Present an older on-disk format while a real helper still owns a slot.
+        # Present an older on-disk format while a real helper still owns its identity.
         with closing(sqlite3.connect(tmp_path / "records.sqlite")) as database, database:
             database.executescript(
                 "DROP INDEX projects_uid; DROP INDEX workflow_project;"
@@ -5700,12 +5716,8 @@ def test_helper_reads_reuse_stable_idle_locks(tmp_path: Path, exit_kind: str) ->
     with LibraryClient(tmp_path) as upgraded:
         assert upgraded.hello["format"] == 2
         assert upgraded.call("projects.get", id="default")["project"] is not None
-    assert set(tmp_path.glob("helper-*.lock")) == slots | {unrelated}
-    for path, identity in identities.items():
-        assert (path.stat().st_dev, path.stat().st_ino) == identity
-        with FileLock(path, timeout=0, preserve_lock_file=True):
-            pass
-    assert unrelated.read_bytes() == b"not a helper slot"
+    assert set(tmp_path.glob("helper-*.lock")) == {unrelated}
+    assert unrelated.read_bytes() == b"not a helper lock"
 
 
 @pytest.mark.parametrize("hold_backup", [False, True])

@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 
 from filelock import FileLock, Timeout
 
+from ._helper_locks import remove_idle_helpers
 from .client import LibraryError
 
 _WORKING_STORES = ("execution.sqlite", "sessions.sqlite", "worker-state", "value-store")
@@ -142,6 +143,7 @@ def record_backup(root: Path, account: Path) -> Generator[Path]:
         FileLock(account / "model-settings.lock", timeout=3, preserve_lock_file=True),
         FileLock(root / "records-format.lock", timeout=0, preserve_lock_file=True),
     ):
+        remove_idle_helpers(root)
         for path in root.glob("helper-*.lock"):
             _regular(path)
             lock = FileLock(path, preserve_lock_file=True)
