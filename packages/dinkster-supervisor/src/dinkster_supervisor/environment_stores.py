@@ -143,6 +143,74 @@ def store_environment_identities(store: Path) -> dict[str, dict[str, str]]:
     return cast("dict[str, dict[str, str]]", entries)
 
 
+def store_installation_history(store: Path) -> dict[str, dict[str, str]]:
+    path = store / "installation-identities.json"
+    if not path.exists():
+        return {}
+    document = read_document(path)
+    entries = document.get("installations")
+    if document.get("format") != "dinkster.installation-identities/1" or not isinstance(
+        entries, dict
+    ):
+        raise EnvironmentError("invalid installation identity history")
+    for pointer, raw in cast("dict[str, object]", entries).items():
+        if not Path(pointer).is_absolute() or not isinstance(raw, dict):
+            raise EnvironmentError("invalid installation identity history")
+        for identity, library in cast("dict[str, object]", raw).items():
+            if (
+                re.fullmatch(r"[0-9a-f]{32}", identity) is None
+                or not isinstance(library, str)
+                or not Path(library).is_absolute()
+            ):
+                raise EnvironmentError("invalid installation identity history")
+    return cast("dict[str, dict[str, str]]", entries)
+
+
+def prune_installation_references(store: Path, pointer: Path, parent: Path) -> None:
+    """Caller holds the store lock; archive identity before forgetting missing paths."""
+    if not parent.is_absolute():
+        raise EnvironmentError("pruned environment parent must be absolute")
+    parent = parent.resolve()
+    key = os.path.abspath(pointer)
+    entries = store_installations(store)
+    projects = store_projects(store)
+    others = {member for owner, roots in entries.items() if owner != key for member in roots}
+    missing = {
+        name
+        for name in set(projects) | set(entries.get(key, ()))
+        if name not in others and Path(name).is_relative_to(parent) and not Path(name).exists()
+    }
+    if not missing:
+        return
+    recorded = store_environment_identities(store)
+    history = store_installation_history(store)
+    archived = history.setdefault(key, {})
+    for member in set(entries.get(key, ())) & missing:
+        if (identity := recorded.get(member)) is not None:
+            archived[identity["id"]] = identity["library"]
+    # Older registration writers do not know this document and cannot erase it.
+    write_document(
+        store / "installation-identities.json",
+        {"format": "dinkster.installation-identities/1", "installations": history},
+    )
+    if key in entries:
+        entries[key] = [member for member in entries[key] if member not in missing]
+    write_document(
+        store / "installations.json",
+        {
+            "format": "dinkster.installations/1",
+            "installations": entries,
+            "environmentIdentities": {
+                name: identity for name, identity in recorded.items() if name not in missing
+            },
+        },
+    )
+    write_document(
+        store / "projects.json",
+        {"format": "dinkster.store/1", "projects": [p for p in projects if p not in missing]},
+    )
+
+
 def register_installation(store: Path, pointer: Path, roots: list[Path]) -> None:
     """Caller holds the store lock; the release owner switches the pointer atomically."""
     if not pointer.is_absolute():
@@ -166,8 +234,11 @@ def register_installation(store: Path, pointer: Path, roots: list[Path]) -> None
     entries[str(pointer)] = sorted(members)
     # Projects must still find their installation after old release folders are pruned.
     identities = store_environment_identities(store)
+    history = store_installation_history(store)
+    history_changed = False
     for member in members:
         root = Path(member)
+        previous = identities.get(member)
         if (identity := read_environment_identity(root)) is not None:
             identities[member] = {
                 "id": identity,
@@ -175,6 +246,14 @@ def register_installation(store: Path, pointer: Path, roots: list[Path]) -> None
             }
         elif root.exists():
             identities.pop(member, None)
+        if previous is not None and previous != identities.get(member):
+            history.setdefault(str(pointer), {})[previous["id"]] = previous["library"]
+            history_changed = True
+    if history_changed:
+        write_document(
+            store / "installation-identities.json",
+            {"format": "dinkster.installation-identities/1", "installations": history},
+        )
     write_document(
         store / "installations.json",
         {
@@ -226,8 +305,14 @@ def installation_environment_ids(root: Path) -> frozenset[str]:
     store_path = root / "store"
     if store_path.is_file():
         store = Path(store_path.read_text(encoding="utf-8").strip())
-        retained = store_installations(store).get(installation_id(root), ())
+        key = installation_id(root)
+        retained = store_installations(store).get(key, ())
         recorded = store_environment_identities(store)
+        identities.update(
+            identity
+            for identity, previous_library in store_installation_history(store).get(key, {}).items()
+            if Path(previous_library) == library
+        )
         for member in retained:
             previous = Path(member)
             if previous.is_dir() and Path(library_root(previous)).resolve() == library:
