@@ -65,9 +65,29 @@ def test_spatial_codecs_survive_encoded_admission() -> None:
     regions_registry = TypeRegistry()
     register_region_type(regions_registry)
     reference = AssetRef(digest_bytes(b"source"), "source.bin", 6)
+    colors = ["#123456", "#abcdef80"]
+    original = RegionItem(
+        Region(1, 0, 2, 1),
+        "cat",
+        0.9,
+        PackedRegionMask(b"\x06", 1, 8),
+        17,
+        {"text": "hello", "colors": colors, "visible": True, "weight": 2.75},
+    )
+    updated = original.with_changes(label="face", properties={"text": "updated"})
+    colors.clear()
+    assert updated.label == "face"
+    assert updated.box == original.box and updated.track_id == 17
+    assert dict(updated.properties) == {
+        "text": "updated",
+        "colors": ("#123456", "#abcdef80"),
+        "visible": True,
+        "weight": 2.75,
+    }
+    assert original.properties["text"] == "hello"
     tracked = Regions(
         (
-            (RegionItem(Region(1, 0, 2, 1), "cat", 0.9, PackedRegionMask(b"\x06", 1, 8), 17),),
+            (updated,),
             (RegionItem(Region(2, 0, 2, 1), "cat", 0.8, _mask(), 17),),
         ),
         (3, 8),
@@ -89,6 +109,8 @@ def test_spatial_codecs_survive_encoded_admission() -> None:
         received, _ = codec.decode(wire, blobs, [])
         assert received.resolve() == item
         assert received.fingerprint == wrapped.fingerprint
+        if isinstance(item, Regions):
+            assert cast(Regions, received.resolve()).frames[0][0].properties == updated.properties
         if isinstance(item, Region):
             assert registry.spec(type_id).encode(received.resolve()) == (
                 b'{"height":4,"width":0,"x":-2,"y":1.5}'

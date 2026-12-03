@@ -128,7 +128,6 @@ def main() -> None:
                         "apiMax": API_VERSION,
                         "capabilities": CAPABILITIES,
                         "format": FORMAT,
-                        "attached": records.attachments(args.library),
                     }
                 elif operation == "index.hash":
                     from ._index import hash_file

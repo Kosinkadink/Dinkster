@@ -903,7 +903,7 @@ ownership; removing the provider does not retract the built-in identity.
 Import built-in type constants from `dinkster_values.builtin_types` (or the
 public `dinkster_api.v1` exports) rather than spelling socket ids in schemas,
 validators, codecs or generators. Dinkster-specific built-ins use bare
-uppercase names, for example `ASSET`, `CURVE` and `VIDEO_DOCUMENT`. Node ids,
+uppercase names, for example `ASSET`, `CURVE` and `VIDEO`. Node ids,
 widget tags and external ComfyUI protocol labels keep their own identities.
 `core.absent` remains an internal execution envelope, not a socket type.
 

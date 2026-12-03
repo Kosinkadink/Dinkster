@@ -175,6 +175,7 @@ from .transport import (
 from .value import (
     ASSET_TYPE,
     admit_video_source,
+    bind_asset_reference,
     bind_video_value,
     register_asset_type,
     register_video_value_type,
@@ -338,6 +339,7 @@ __all__ = [
     "register_save_target_type",
     "register_audio_value_type",
     "bind_audio_value",
+    "bind_asset_reference",
     "bind_video_value",
     "register_video_value_type",
     "load_file3d",

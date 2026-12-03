@@ -26,7 +26,6 @@ from dinkster_values import (
 )
 from dinkster_values.timeline_video import TIMELINE_MAGIC, TimelineVideo
 from dinkster_values.video_document import (
-    DOCUMENT_TYPE,
     TimelineError,
     decode_document,
     document,
@@ -60,6 +59,7 @@ from tests.test_video_diagnostics import register_types as register_format_types
 from tests.test_video_runtime import _packets, _source
 
 FIXTURES = Path(__file__).parent / "fixtures" / "otio"
+DOCUMENT_TYPE = "video-document-fixture.document"
 
 
 class DocumentVideo(Node):
