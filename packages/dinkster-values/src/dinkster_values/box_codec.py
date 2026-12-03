@@ -13,7 +13,15 @@ from collections.abc import Mapping
 from functools import partial
 from typing import cast
 
-from .builtin_types import BOUNDING_BOX_TYPE, COMFY_ARRAY_TYPE
+from .builtin_types import COMFY_ARRAY_TYPE, REGION_TYPE
+from .detection_codec import (
+    coerce_region,
+    decode_region,
+    encode_region,
+    region_meta,
+    validate_region_encoded,
+)
+from .lists import list_type_id
 from .registry import RenditionUnavailable, TypeRegistry, TypeSpec
 
 
@@ -146,11 +154,6 @@ def _decode_boxes(data: bytes, *, normalized: bool) -> object:
     return _coerce_boxes(value, normalized=normalized)
 
 
-def validate_bounding_box_encoded(data: bytes, _metadata: Mapping[str, object]) -> None:
-    """Pure admission for single, flat or per-frame pixel boxes."""
-    _decode_boxes(data, normalized=False)
-
-
 def validate_placement_array_encoded(data: bytes, _metadata: Mapping[str, object]) -> None:
     """Pure admission for flat or per-frame pixel/normalized placements."""
     _decode_boxes(data, normalized=True)
@@ -164,40 +167,54 @@ _BOXES_RENDITION = "boxes"
 
 def _render_boxes(value: object) -> bytes:
     """Pixel boxes as plain JSON: one box, a flat list, or one list per frame."""
-    try:
-        boxes = _coerce_boxes(value, normalized=False)
-    except ValueError as error:
-        raise RenditionUnavailable(str(error)) from error
-    if isinstance(boxes, list):
-        rows = cast("list[object]", boxes)
-        count = sum(len(cast("list[object]", row)) if type(row) is list else 1 for row in rows)
+    count = 0
+
+    def record(item: object) -> object:
+        nonlocal count
+        if isinstance(item, list):
+            return [record(child) for child in cast("list[object]", item)]
+        count += 1
         if count > MAX_RENDERED_BOXES:
             raise RenditionUnavailable(f"more than {MAX_RENDERED_BOXES} boxes")
+        try:
+            return coerce_region(item).to_record()
+        except (TypeError, ValueError) as error:
+            raise RenditionUnavailable(str(error)) from error
+
+    boxes = record(value)
     return json.dumps(boxes, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
 
 def register_box_types(registry: TypeRegistry) -> tuple[TypeSpec, ...]:
     """Register JSON-only boxes and placements without replacing first authority."""
-    specs: list[TypeSpec] = []
-    for type_id, normalized, validator in (
-        (BOUNDING_BOX_TYPE, False, validate_bounding_box_encoded),
-        (COMFY_ARRAY_TYPE, True, validate_placement_array_encoded),
-    ):
-        specs.append(
-            registry.spec(type_id)
-            if type_id in registry
-            else registry.register(
-                type_id,
-                encode=partial(_encode_boxes, normalized=normalized),
-                decode=partial(_decode_boxes, normalized=normalized),
-                coerce=partial(_coerce_boxes, normalized=normalized),
-                validate_encoded=validator,
-                asset_references_complete=True,
-            )
-        )
-    if not any(spec.kind == _BOXES_RENDITION for spec in registry.renditions_of(BOUNDING_BOX_TYPE)):
+    specs = [
+        registry.spec(REGION_TYPE)
+        if REGION_TYPE in registry
+        else registry.register(
+            REGION_TYPE,
+            encode=encode_region,
+            decode=decode_region,
+            coerce=coerce_region,
+            meta=region_meta,
+            validate_encoded=validate_region_encoded,
+            asset_references_complete=True,
+        ),
+        registry.spec(COMFY_ARRAY_TYPE)
+        if COMFY_ARRAY_TYPE in registry
+        else registry.register(
+            COMFY_ARRAY_TYPE,
+            encode=partial(_encode_boxes, normalized=True),
+            decode=partial(_decode_boxes, normalized=True),
+            coerce=partial(_coerce_boxes, normalized=True),
+            validate_encoded=validate_placement_array_encoded,
+            asset_references_complete=True,
+        ),
+    ]
+    for type_id in (REGION_TYPE, list_type_id(REGION_TYPE), list_type_id(list_type_id(REGION_TYPE))):
+        if any(spec.kind == _BOXES_RENDITION for spec in registry.renditions_of(type_id)):
+            continue
         registry.register_rendition(
-            BOUNDING_BOX_TYPE,
+            type_id,
             _BOXES_RENDITION,
             mime="application/json",
             render=_render_boxes,

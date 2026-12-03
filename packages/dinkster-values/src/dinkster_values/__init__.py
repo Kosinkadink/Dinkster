@@ -32,7 +32,6 @@ from .audio_codec import (
 from .audio_lazy import channel_layout as audio_channel_layout
 from .box_codec import (
     register_box_types,
-    validate_bounding_box_encoded,
     validate_placement_array_encoded,
 )
 from .builtin_types import (
@@ -43,8 +42,6 @@ from .builtin_types import (
     AUDIO_RECORD_TYPE,
     AUDIO_TYPE,
     BACKGROUND_REMOVAL_TYPE,
-    BOUNDING_BOX_TYPE,
-    BOUNDING_BOXES_TYPE,
     CLIP_TYPE,
     CLIP_VISION_OUTPUT_TYPE,
     CLIP_VISION_TYPE,
@@ -503,8 +500,6 @@ __all__ = [
     "VIDEO_DOCUMENT_TYPE",
     "VIDEO_TYPE",
     "BACKGROUND_REMOVAL_TYPE",
-    "BOUNDING_BOX_TYPE",
-    "BOUNDING_BOXES_TYPE",
     "IMAGECOMPARE_TYPE",
     "WEBCAM_TYPE",
     "COMFY_ARRAY_TYPE",
@@ -666,7 +661,6 @@ __all__ = [
     "video_source",
     "validate_latent_encoded",
     "register_box_types",
-    "validate_bounding_box_encoded",
     "validate_placement_array_encoded",
     "CURVE_TYPE",
     "IC_LORA_PARAMETERS_TYPE",

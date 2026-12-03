@@ -9,8 +9,9 @@ from pathlib import Path
 
 import pytest
 from dinkster_api.v1 import (
-    BOUNDING_BOX_TYPE,
     COMFY_ARRAY_TYPE,
+    REGION_TYPE,
+    Region,
     TypeRegistry,
     register_box_types,
 )
@@ -31,27 +32,10 @@ ELEMENT = {
 @pytest.mark.parametrize(
     "type_id,value",
     [
-        (BOUNDING_BOX_TYPE, BOX),
-        (BOUNDING_BOX_TYPE, []),
-        (BOUNDING_BOX_TYPE, [BOX]),
-        (BOUNDING_BOX_TYPE, [[], [BOX], []]),
-        (
-            BOUNDING_BOX_TYPE,
-            {
-                **BOX,
-                "label": "person",
-                "score": 0.75,
-                "metadata": {
-                    "name": "Subject",
-                    "desc": "First",
-                    "z_index": -2,
-                    "content_rect": [-1, 2.5, 0, 4],
-                    "type": "obj",
-                    "text": "",
-                    "palette": ["#FFFFFF"],
-                },
-            },
-        ),
+        (REGION_TYPE, BOX),
+        ("list<REGION>", []),
+        ("list<REGION>", [BOX]),
+        ("list<list<REGION>>", [[], [BOX], []]),
         (COMFY_ARRAY_TYPE, []),
         (COMFY_ARRAY_TYPE, [ELEMENT, BOX]),
         (COMFY_ARRAY_TYPE, [[], [ELEMENT, BOX], []]),
@@ -63,6 +47,27 @@ def test_box_contract_preserves_values_nesting_numeric_kinds_and_canonical_ident
     before = copy.deepcopy(value)
     registry = TypeRegistry()
     register_box_types(registry)
+    if type_id != COMFY_ARRAY_TYPE:
+        wrapped = registry.wrap(type_id, value)
+        codec = ValueCodec(registry, use_shm=False, accept_shm=False)
+        blobs: list[bytes] = []
+        wire, _ = codec.encode(wrapped, blobs, [])
+        restored, _ = codec.decode(wire, blobs, [])
+        expected = (
+            Region(-3, 2.5, 0, 7.0)
+            if type_id == REGION_TYPE
+            else ([] if not value else [Region(-3, 2.5, 0, 7.0)])
+            if type_id == "list<REGION>"
+            else [[], [Region(-3, 2.5, 0, 7.0)], []]
+        )
+        assert restored.resolve() == expected
+        assert restored.fingerprint == wrapped.fingerprint
+        rendition = registry.render(restored, "boxes")
+        assert (rendition.kind, rendition.mime) == ("boxes", "application/json")
+        assert json.loads(rendition.data) == before
+        assert value_asset_references({"boxes": restored}, complete_registry=registry) == {}
+        assert value == before
+        return
     spec = registry.spec(type_id)
     assert spec.declared_codec and spec.coerce is not None
     encoded = spec.encode(value)
@@ -82,11 +87,6 @@ def test_box_contract_preserves_values_nesting_numeric_kinds_and_canonical_ident
         == {}
     )
     assert value == before
-    if type_id == BOUNDING_BOX_TYPE:
-        # A browser reads pixel boxes as plain JSON, without the codec's framing.
-        rendition = registry.render(registry.wrap(type_id, value))
-        assert (rendition.kind, rendition.mime) == ("boxes", "application/json")
-        assert json.loads(rendition.data) == before
 
 
 def _reconstruct(marker: str) -> list[object]:
@@ -102,7 +102,7 @@ class OpaqueBoxes:
         return _reconstruct, (str(self.marker),)
 
 
-@pytest.mark.parametrize("type_id", (BOUNDING_BOX_TYPE, COMFY_ARRAY_TYPE))
+@pytest.mark.parametrize("type_id", (COMFY_ARRAY_TYPE,))
 def test_box_codec_refuses_pickle_at_real_boundary_admission(tmp_path: Path, type_id: str) -> None:
     registry = TypeRegistry()
     register_box_types(registry)

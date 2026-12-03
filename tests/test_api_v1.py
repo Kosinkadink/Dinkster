@@ -266,8 +266,6 @@ GOLDEN_V1_SURFACE = (
     "AUDIO_ENCODER_TYPE",
     "AUDIO_TYPE",
     "BACKGROUND_REMOVAL_TYPE",
-    "BOUNDING_BOX_TYPE",
-    "BOUNDING_BOXES_TYPE",
     "CLIP_TYPE",
     "CLIP_VISION_OUTPUT_TYPE",
     "CLIP_VISION_TYPE",
@@ -542,7 +540,6 @@ GOLDEN_V1_SURFACE = (
     "copy_media_semantics",
     "mask_array_meta",
     "media_semantics",
-    "validate_bounding_box_encoded",
     "validate_image_encoded",
     "validate_placement_array_encoded",
 )
