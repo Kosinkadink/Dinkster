@@ -6,6 +6,7 @@ import heapq
 import io
 import itertools
 import math
+import tempfile
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import ExitStack, closing
 from dataclasses import dataclass, replace
@@ -1216,6 +1217,32 @@ def _exact_component_audio_length(audio: object) -> bool:
     )
 
 
+def _ping_pong_frames(
+    frames: Iterator[tuple[Fraction, Any]], rate: Fraction, depth: int, alpha: bool
+) -> Generator[tuple[Fraction, Any]]:
+    import numpy as np
+
+    # Retain only a disk offset and timestamp per picture, not a second pixel batch.
+    records: list[tuple[int, Fraction]] = []
+    with tempfile.TemporaryFile(mode="w+b") as spool, closing(frames):
+        for timestamp, item in frames:
+            frame = _encoder_frame(item, depth) if isinstance(item, np.ndarray) else item
+            pixels = _pixels(frame, depth, alpha)
+            records.append((spool.tell(), timestamp))
+            np.save(spool, pixels, allow_pickle=False)
+            yield timestamp, pixels
+            del frame, pixels, item
+        if len(records) < 3:
+            return
+        timestamp = records[-1][1] + 1 / rate
+        for index in range(len(records) - 2, 0, -1):
+            spool.seek(records[index][0])
+            pixels = np.load(spool, allow_pickle=False)
+            yield timestamp, pixels
+            timestamp += records[index + 1][1] - records[index][1]
+            del pixels
+
+
 @encoded_diagnostics
 def save_video_stream(
     obj: object,
@@ -1232,6 +1259,7 @@ def save_video_stream(
     source_components: bool = False,
     preset: str | None = None,
     hold_first_frame: bool = False,
+    ping_pong: bool = False,
 ) -> tuple[str, str]:
     """Write one container; the caller owns bounded spooling and atomic publication."""
     import av
@@ -1318,6 +1346,7 @@ def save_video_stream(
                 format="gif_ffmpeg",
                 metadata=metadata,
                 on_diagnostic=on_diagnostic,
+                ping_pong=ping_pong,
             )
     if name == "prores":
         kind = "mov"
@@ -1356,7 +1385,7 @@ def save_video_stream(
         and plan[0].samples is None
     )
     copy_requested = crf is None and profile == "auto" and audio_layout == "preserve"
-    copy_requested = copy_requested and not trim_to_audio
+    copy_requested = copy_requested and not trim_to_audio and not ping_pong
     audio_aligned = timeline_stream is None and all(
         mapping(track, "audio")["duration"] == probe["duration"]
         and mapping(track, "audio")["start_time"] == probe["start_time"]
@@ -1502,6 +1531,7 @@ def save_video_stream(
             audio_layout=audio_layout,
             trim_to_audio=trim_to_audio,
             on_diagnostic=on_diagnostic,
+            ping_pong=ping_pong,
         )
     limit = 51 if name in ("h264", "hevc") else 63
     if crf is not None and name not in _ENCODERS:
@@ -1599,6 +1629,10 @@ def save_video_stream(
             video_items = readers.enter_context(
                 closing(timeline_stream[1] if timeline_stream else _video_frames(plan))
             )
+            if ping_pong:
+                video_items = readers.enter_context(
+                    closing(_ping_pong_frames(video_items, rate, depth, alpha))
+                )
         streams = [video]
         iterators: list[Iterator[tuple[Fraction, object]]] = [video_items]
         resamplers: list[Any] = [None]
@@ -1682,6 +1716,7 @@ def save_video_stream(
                         audio_layout=audio_layout,
                         trim_to_audio=trim_to_audio,
                         on_diagnostic=on_diagnostic,
+                        ping_pong=ping_pong,
                     )
                 audio_encoder = "pcm_f32le"
             audio = output.add_stream(
