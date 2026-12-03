@@ -120,23 +120,10 @@ class References:
     def _lifetime_held(self, engine: str, token: object) -> bool:
         if not isinstance(token, str) or re.fullmatch(r"[0-9a-f]{32}", token) is None:
             raise LibraryError("invalid", "engine lifetime must be 32 lowercase hex digits")
-        path = self._root / f"engine-lifetime-{engine}-{token}.lock"
-        from .produced_scratch import is_link_or_junction
+        from ._engine_lifetime import held
 
         try:
-            if is_link_or_junction(path):
-                raise LibraryError("references", "engine lifetime lock must not be linked")
-            if not path.exists():
-                return False
-            if not path.is_file() or path.stat().st_nlink != 1:
-                raise LibraryError("references", "engine lifetime lock is invalid")
-            lock = FileLock(path)
-            try:
-                lock.acquire(timeout=0)
-            except Timeout:
-                return True
-            lock.release()
-            return False
+            return held(self._root, engine, token)
         except OSError as error:
             raise LibraryError("references", "engine lifetime cannot be verified") from error
 
