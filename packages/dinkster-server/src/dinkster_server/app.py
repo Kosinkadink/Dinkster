@@ -3422,6 +3422,59 @@ def _parse_previews(
         return f"'previews' is invalid: {exc}"
 
 
+# The key savers embed a run's own Dinkster document under, beside ComfyUI's
+# "workflow", so a saved file reopens the workflow that made it.
+SOURCE_DOCUMENT_METADATA_KEY = "dinkster_workflow"
+
+
+async def _with_source_document(
+    request: web.Request,
+    library: ServerLibrary | None,
+    snapshot: ExportSnapshot | None,
+    digest: str,
+    scope: str,
+) -> ExportSnapshot | None:
+    """Add the submitted source document to the metadata output nodes embed.
+
+    The document is advisory: one the submitter cannot read in this scope, one
+    not held here, or one larger than the editor reads back is left out.
+    """
+    if not digest or library is None:
+        return snapshot
+    try:
+        await require_asset_read(request, digest, scope=scope)
+    except web.HTTPClientError:
+        return snapshot
+    path = await asyncio.to_thread(library.locate, digest)
+    if path is None:
+        return snapshot
+    try:
+        # Check the size before hashing, so a digest naming a large model costs nothing.
+        if (await asyncio.to_thread(path.stat)).st_size > MEBIBYTE:
+            return snapshot
+        handle, _size = await open_verified_sized(path, digest)
+    except (AssetError, OSError):
+        return snapshot
+    with handle:
+        data = await asyncio.to_thread(handle.read, MEBIBYTE + 1)
+    if len(data) > MEBIBYTE:
+        return snapshot
+    try:
+        document: object = json.loads(data)
+    except ValueError:
+        return snapshot
+    if not isinstance(document, dict):
+        return snapshot
+    submitted = snapshot or ExportSnapshot()
+    return ExportSnapshot(
+        prompt=submitted.prompt,
+        extra_pnginfo={
+            **(submitted.extra_pnginfo or {}),
+            SOURCE_DOCUMENT_METADATA_KEY: cast("dict[str, object]", document),
+        },
+    )
+
+
 async def handle_submit(request: web.Request) -> web.Response:
     state = request.app[STATE_KEY]
     body = await _json_body(request)
@@ -3892,6 +3945,9 @@ async def handle_submit(request: web.Request) -> web.Response:
             return web.json_response(
                 {"error": "assets-missing", "assets": missing_assets}, status=409
             )
+        export_snapshot = await _with_source_document(
+            request, library, export_snapshot, source_document, scope
+        )
         execution = replace(
             execution,
             resolve_secret=request.app[SECRETS_KEY].execution_resolver(principal),
