@@ -1236,7 +1236,14 @@ class TypeChoice:
     present under every variant. ``type_variable`` binds the whole chosen
     type, including list/asset/stream structure. ``default`` names a required
     choice's variant while no selection or input is present; it supplies a
-    type, not a value for the required input."""
+    type, not a value for the required input.
+
+    ``selected_variant(input)`` reads a closed pin's effective declared key,
+    including its default while no input is stored, not a connected producer's
+    type or payload. Missing/invalid selections and inactive enclosing scopes
+    are unknown; ``known(selected_variant(input))`` tests availability. Open
+    pins and other row kinds cannot be the target. The fact does not supply
+    the required input's value or change selection, storage or pin identity."""
 
     id: str
     variants: tuple[Variant, ...] | None = None
@@ -1584,6 +1591,7 @@ class FormulaNames:
     names: dict[str, str] = field(default_factory=dict[str, str])
     inputs: set[str] = field(default_factory=set[str])
     assets: set[str] = field(default_factory=set[str])
+    type_choices: set[str] = field(default_factory=set[str])
     outside_run: set[str] = field(default_factory=set[str])
     """States with ``part_of_run=False`` and fields with ``sent=False``."""
     fields: set[str] = field(default_factory=set[str])
@@ -1632,6 +1640,8 @@ class FormulaNames:
             )
             if name in inner.counted:
                 self.counted.add(f"{prefix}.{name}")
+            if name in inner.type_choices:
+                self.type_choices.add(f"{prefix}.{name}")
 
 
 def scope_rows(rows: tuple[BodyRow | Use, ...]) -> Iterator[BodyRow]:
@@ -1837,6 +1847,8 @@ def formula_names(rows: tuple[BodyRow | Use, ...]) -> FormulaNames:
                 found.counted.add(row.id)
         elif isinstance(row, TypeChoice):
             found.add(row.id, "opaque", is_input=True)
+            if row.variants is not None:
+                found.type_choices.add(row.id)
             found.nested(row.id, formula_names(row.rows), across_members=False)
         elif isinstance(row, Described):
             found.add(row.id, "opaque", is_input=False)
@@ -2060,12 +2072,14 @@ class _FormulaCheck:
         outside_run = set(outer.outside_run) if outer is not None else set[str]()
         fields = set(outer.fields) if outer is not None else set[str]()
         counted = set(outer.counted) if outer is not None else set[str]()
+        type_choices = set(outer.type_choices) if outer is not None else set[str]()
         for name in own.names:
             inputs.discard(name)
             assets.discard(name)
             outside_run.discard(name)
             fields.discard(name)
             counted.discard(name)
+            type_choices.discard(name)
         scope = FormulaScope(
             names=names,
             inputs=frozenset(inputs | own.inputs),
@@ -2076,6 +2090,7 @@ class _FormulaCheck:
             outside_run=frozenset(outside_run | own.outside_run),
             fields=frozenset(fields | own.fields),
             counted=frozenset(counted | own.counted),
+            type_choices=frozenset(type_choices | own.type_choices),
         )
         for alias in self.mirror_names:
             if alias in names or alias in self.tables or alias in self.derived:
@@ -2647,7 +2662,12 @@ def check_body(
         if not isinstance(cast("object", button), Button):
             raise ValueError("a node's menu holds Button rows")
         check.row(button, scope)
-    ordinary = FormulaScope(names=top.names, tables=tables, derived=derived_text)
+    ordinary = FormulaScope(
+        names=top.names,
+        tables=tables,
+        derived=derived_text,
+        type_choices=frozenset(top.type_choices),
+    )
     for name, text in derived_text.items():
         if name not in check.mirror_derived:
             parse_formula(text, ordinary)

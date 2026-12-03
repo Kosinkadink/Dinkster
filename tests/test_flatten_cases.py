@@ -57,6 +57,8 @@ def test_engine_flattens_each_case_as_written(case: Mapping[str, Any]) -> None:
         [spec.id, spec.type.runtime_type_id(), spec.required, spec.default] for spec in flat.inputs
     ] == case["inputs"]
     assert [spec.id for spec in flat.outputs] == case["outputs"]
+    if "outputTypes" in case:
+        assert [spec.type.runtime_type_id() for spec in flat.outputs] == case["outputTypes"]
     assert dict(flat.slot_choices) == case["chose"]
     if "automatic" in case:
         outcomes = work_out_automatic(
