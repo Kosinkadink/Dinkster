@@ -1354,6 +1354,7 @@ def register_core_types(registry: TypeRegistry) -> None:
     """Primitives are envelope types like everything else (hazard H2)."""
     # Imported here because curve depends on this module's TypeRegistry.
     from .curve import register_curve_type
+    from .points import register_points_type
 
     # Core scalars inline as themselves (DESIGN 3.5): peeking an int or a
     # short string never needs a payload round trip. core.absent does NOT
@@ -1394,6 +1395,7 @@ def register_core_types(registry: TypeRegistry) -> None:
     registry.register(ARRAY_TYPE)
     register_histogram_type(registry)
     register_curve_type(registry)
+    register_points_type(registry)
     # core.absent registers with the default codec (payload is None, which
     # JSON-encodes) so absences cross boundaries and caches like any value.
     registry.register(

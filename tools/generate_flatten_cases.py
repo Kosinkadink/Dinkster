@@ -10,8 +10,7 @@ fields also gives, for each one with nothing stored and no wire, the value in
 use and whether it was worked out or is the default. The answers are not
 computed by the engine, so the engine's test and the editor's test both check
 against what the node plan says. ``--check`` regenerates in memory and fails if
-the committed file differs. After a change, update the hash in
-``tests/test_flatten_cases.py`` and copy the file into Dinkster-Frontend
+the committed file differs. After a change, copy the file into Dinkster-Frontend
 ``packages/core/test/fixtures/``.
 """
 
@@ -1857,7 +1856,7 @@ def example_cases() -> list[dict[str, object]]:
                                     default=1.0,
                                     pin=False,
                                     label=Formula('"Model" if separate_clip else "Strength"'),
-                                    widget=NumberWidget(step=0.05, round=0.01),
+                                    widget=NumberWidget(step=0.05, precision=2),
                                 ),
                                 Input(
                                     "clip_strength",
@@ -1867,7 +1866,7 @@ def example_cases() -> list[dict[str, object]]:
                                     pin=False,
                                     visible=Formula("separate_clip"),
                                     label="Clip",
-                                    widget=NumberWidget(step=0.05, round=0.01),
+                                    widget=NumberWidget(step=0.05, precision=2),
                                 ),
                             )
                         ),
