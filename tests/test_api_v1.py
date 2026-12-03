@@ -418,7 +418,7 @@ GOLDEN_V1_SURFACE = (
     # image pack's nodes consume.
     "DETECTION_TYPE",
     "Detection",
-    "REGION_TYPE",
+    "BOX_TYPE",
     "Region",
     "coerce_detection",
     "coerce_region",

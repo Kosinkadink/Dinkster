@@ -9,8 +9,8 @@ from pathlib import Path
 
 import pytest
 from dinkster_api.v1 import (
+    BOX_TYPE,
     COMFY_ARRAY_TYPE,
-    REGION_TYPE,
     Region,
     TypeRegistry,
     register_box_types,
@@ -30,19 +30,19 @@ ELEMENT = {
 
 
 @pytest.mark.parametrize(
-    "type_id,value",
+    "type_id,value,expected",
     [
-        (REGION_TYPE, BOX),
-        ("list<REGION>", []),
-        ("list<REGION>", [BOX]),
-        ("list<list<REGION>>", [[], [BOX], []]),
-        (COMFY_ARRAY_TYPE, []),
-        (COMFY_ARRAY_TYPE, [ELEMENT, BOX]),
-        (COMFY_ARRAY_TYPE, [[], [ELEMENT, BOX], []]),
+        (BOX_TYPE, BOX, Region(-3, 2.5, 0, 7.0)),
+        ("list<BOX>", [], []),
+        ("list<BOX>", [BOX], [Region(-3, 2.5, 0, 7.0)]),
+        ("list<list<BOX>>", [[], [BOX], []], [[], [Region(-3, 2.5, 0, 7.0)], []]),
+        (COMFY_ARRAY_TYPE, [], []),
+        (COMFY_ARRAY_TYPE, [ELEMENT, BOX], [ELEMENT, BOX]),
+        (COMFY_ARRAY_TYPE, [[], [ELEMENT, BOX], []], [[], [ELEMENT, BOX], []]),
     ],
 )
 def test_box_contract_preserves_values_nesting_numeric_kinds_and_canonical_identity(
-    type_id: str, value: object
+    type_id: str, value: object, expected: object
 ) -> None:
     before = copy.deepcopy(value)
     registry = TypeRegistry()
@@ -53,13 +53,6 @@ def test_box_contract_preserves_values_nesting_numeric_kinds_and_canonical_ident
         blobs: list[bytes] = []
         wire, _ = codec.encode(wrapped, blobs, [])
         restored, _ = codec.decode(wire, blobs, [])
-        expected = (
-            Region(-3, 2.5, 0, 7.0)
-            if type_id == REGION_TYPE
-            else ([] if not value else [Region(-3, 2.5, 0, 7.0)])
-            if type_id == "list<REGION>"
-            else [[], [Region(-3, 2.5, 0, 7.0)], []]
-        )
         assert restored.resolve() == expected
         assert restored.fingerprint == wrapped.fingerprint
         rendition = registry.render(restored, "boxes")

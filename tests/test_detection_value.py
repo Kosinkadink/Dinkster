@@ -5,8 +5,8 @@ from typing import cast
 import numpy as np
 import pytest
 from dinkster_api.v1 import (
+    BOX_TYPE,
     DETECTION_TYPE,
-    REGION_TYPE,
     Detection,
     Region,
     TypeRegistry,
@@ -26,7 +26,7 @@ from dinkster_api.v1 import (
 def _registry() -> TypeRegistry:
     registry = TypeRegistry()
     registry.register(
-        REGION_TYPE,
+        BOX_TYPE,
         encode=encode_region,
         decode=decode_region,
         coerce=coerce_region,
@@ -60,7 +60,7 @@ def test_spatial_codecs_survive_encoded_admission() -> None:
     registry = _registry()
     reference = AssetRef(digest_bytes(b"source"), "source.bin", 6)
     for type_id, item in (
-        ("REGION", Region(-2, 1.5, 0, 4)),
+        (BOX_TYPE, Region(-2, 1.5, 0, 4)),
         (DETECTION_TYPE, Detection("cat", 0.625, Region(-2, 1, 0, 4))),
         (DETECTION_TYPE, Detection("cat", 0.625, Region(-2, 1, 0, 4), _mask())),
     ):
@@ -75,7 +75,7 @@ def test_spatial_codecs_survive_encoded_admission() -> None:
         received, _ = codec.decode(wire, blobs, [])
         assert received.resolve() == item
         assert received.fingerprint == wrapped.fingerprint
-        if type_id == "REGION":
+        if type_id == BOX_TYPE:
             assert registry.spec(type_id).encode(received.resolve()) == (
                 b'{"height":4,"width":0,"x":-2,"y":1.5}'
             )

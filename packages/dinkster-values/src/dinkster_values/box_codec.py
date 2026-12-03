@@ -13,7 +13,7 @@ from collections.abc import Mapping
 from functools import partial
 from typing import cast
 
-from .builtin_types import COMFY_ARRAY_TYPE, REGION_TYPE
+from .builtin_types import BOX_TYPE, COMFY_ARRAY_TYPE
 from .detection_codec import (
     coerce_region,
     decode_region,
@@ -188,10 +188,10 @@ def _render_boxes(value: object) -> bytes:
 def register_box_types(registry: TypeRegistry) -> tuple[TypeSpec, ...]:
     """Register JSON-only boxes and placements without replacing first authority."""
     specs = [
-        registry.spec(REGION_TYPE)
-        if REGION_TYPE in registry
+        registry.spec(BOX_TYPE)
+        if BOX_TYPE in registry
         else registry.register(
-            REGION_TYPE,
+            BOX_TYPE,
             encode=encode_region,
             decode=decode_region,
             coerce=coerce_region,
@@ -211,9 +211,9 @@ def register_box_types(registry: TypeRegistry) -> tuple[TypeSpec, ...]:
         ),
     ]
     for type_id in (
-        REGION_TYPE,
-        list_type_id(REGION_TYPE),
-        list_type_id(list_type_id(REGION_TYPE)),
+        BOX_TYPE,
+        list_type_id(BOX_TYPE),
+        list_type_id(list_type_id(BOX_TYPE)),
     ):
         if any(spec.kind == _BOXES_RENDITION for spec in registry.renditions_of(type_id)):
             continue
