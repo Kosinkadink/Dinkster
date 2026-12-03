@@ -429,7 +429,17 @@ def output_summary(
         entry: dict[str, object] = {"typeId": value.type_id}
         media_meta = {
             key: value.meta.get(key)
-            for key in ("shape", "dtype", "channels", "color", "polarity", "semantic")
+            for key in (
+                "shape",
+                "dtype",
+                "channels",
+                "color",
+                "polarity",
+                "semantic",
+                "region_count",
+                "region_frames",
+                "region_fields",
+            )
             if value.meta.get(key) is not None
         }
         if media_meta:

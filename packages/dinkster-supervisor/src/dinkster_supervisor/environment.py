@@ -104,6 +104,7 @@ from .environment_state import (
     writer_operation,
 )
 from .environment_stores import (
+    prune_installation_references,
     register_installation,
     register_project,
     registry_path,
@@ -2459,6 +2460,11 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
     )
     installation.add_argument("--current", type=Path, required=True)
     installation.add_argument("--retain", type=Path, action="append", default=[])
+    installation.add_argument(
+        "--prune-missing-under",
+        type=Path,
+        help="forget missing environment paths beneath this parent, preserving saved identities",
+    )
     installation.add_argument("--name", help="Home installation display name; empty clears it")
     security = commands.add_parser(
         "security", help="inspect notices, change answers/policy or import signed evidence"
@@ -3074,9 +3080,18 @@ def _run(args: argparse.Namespace) -> int:
             result.update(
                 plan=[f"associate retained environments with {args.current}"], status="planned"
             )
+            if args.prune_missing_under is not None:
+                if not args.prune_missing_under.is_absolute():
+                    raise EnvironmentError("pruned environment parent must be absolute")
+                cast("list[str]", result["plan"]).append(
+                    f"forget missing environment paths beneath {args.prune_missing_under}; "
+                    "preserve saved installation identities"
+                )
             if args.yes:
                 with writer_lock(store):
                     register_installation(store, args.current, [root, *args.retain])
+                    if args.prune_missing_under is not None:
+                        prune_installation_references(store, args.current, args.prune_missing_under)
                 result["status"] = "applied"
             code = 0
         elif args.operation == "security":

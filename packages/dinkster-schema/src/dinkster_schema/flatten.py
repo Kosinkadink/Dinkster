@@ -306,6 +306,8 @@ def apply_use(row: BodyRow, use: Use) -> BodyRow:
             changes["tooltip"] = use.tooltip
         if use.widget is not UNSET:
             changes["widget"] = use.widget
+        if use.on_edit is not UNSET:
+            changes["on_edit"] = use.on_edit
         if use.required is not UNSET:
             changes["required"] = use.required
             if use.required:
@@ -359,6 +361,7 @@ def _merge_use(place: Use, override: Use) -> Use:
         widget=override.widget if override.widget is not UNSET else place.widget,
         default=override.default if override.default is not UNSET else place.default,
         required=override.required if override.required is not UNSET else place.required,
+        on_edit=override.on_edit if override.on_edit is not UNSET else place.on_edit,
         only=override.only if override.only is not None else place.only,
         inside=(*place.inside, *override.inside),
     )

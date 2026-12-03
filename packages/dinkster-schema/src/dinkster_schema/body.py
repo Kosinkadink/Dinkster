@@ -871,7 +871,7 @@ class Rule:
     """A check that must hold, its message, and an optional labeled fix of button steps."""
 
     check: Formula
-    message: str
+    message: TextOrFormula
     fix: tuple[Step, ...] = ()
     fix_label: str = ""
     severity: Literal["error", "warning"] | None = None
@@ -880,7 +880,8 @@ class Rule:
     def __post_init__(self) -> None:
         if not isinstance(cast("object", self.check), Formula):
             raise ValueError("a Rule's check is a Formula")
-        if not isinstance(cast("object", self.message), str) or not self.message:
+        check_text_or_formula(self.message, "a Rule's message")
+        if not self.message:
             raise ValueError("a Rule needs a message")
         if self.severity is not None and self.severity not in ("error", "warning"):
             raise ValueError("a Rule's severity is error or warning")
@@ -1041,8 +1042,9 @@ class Use:
     """A row declared once in a choice's ``shared`` rows, placed under one option.
 
     It may override the row's words, widget, default and whether it is
-    required in this place; for a shared choice also which of its options are
-    offered (``only``) and the rows inside it (``inside``)."""
+    required in this place; for an input also its edit steps (``on_edit``);
+    for a shared choice also which of its options are offered (``only``)
+    and the rows inside it (``inside``)."""
 
     id: str
     label: str | _Unset = UNSET
@@ -1050,6 +1052,7 @@ class Use:
     widget: Widget | None | _Unset = UNSET
     default: object = UNSET
     required: bool | _Unset = UNSET
+    on_edit: tuple[Step, ...] | _Unset = UNSET
     only: tuple[str, ...] | None = None
     inside: tuple[Use, ...] = ()
 
@@ -1510,6 +1513,8 @@ def _choice_rows(choice: Choice) -> dict[str, BodyRow]:
 
 
 def _check_use(use: Use, row: BodyRow, where: str) -> None:
+    if use.on_edit is not UNSET and not isinstance(row, Input):
+        raise ValueError(f"Use {where}: on_edit applies to a shared input")
     if not isinstance(row, Choice):
         if use.only is not None:
             raise ValueError(f"Use {where}: only applies to a shared choice")
@@ -1877,6 +1882,8 @@ def _own_fields(
             continue
         inner = getattr(row, item.name)
         if item.name in _STEP_FIELDS:
+            if inner is UNSET:
+                continue
             yield _Steps(
                 cast("tuple[Step, ...]", inner),
                 on_edit=item.name == "on_edit",
@@ -1886,7 +1893,15 @@ def _own_fields(
             yield from _formulas_in(
                 inner,
                 text=item.name
-                in {"label", "tooltip", "text", "placeholder", "member_label", "disabled_reason"},
+                in {
+                    "label",
+                    "tooltip",
+                    "text",
+                    "placeholder",
+                    "member_label",
+                    "disabled_reason",
+                    "message",
+                },
             )
 
 
@@ -2081,9 +2096,17 @@ class _FormulaCheck:
                 self.inputs[row.id] = row
         for row in scope_rows(rows):
             self.row(row, scope)
-        for row in rows:
+        from .flatten import apply_use
+
+        sources = {row.id: row for row in scope_rows(rows) if not isinstance(row, (Section, Row))}
+        pending = list(rows)
+        while pending:
+            row = pending.pop()
             if isinstance(row, Use):
-                self.check(_formulas_in(row), scope)
+                self.check(_own_fields(row, frozenset({"on_edit", "inside"})), scope)
+                self.row(apply_use(sources[row.id], row), scope)
+            elif isinstance(row, (Section, Row)):
+                pending.extend(row.rows)
         _refuse_automatic_circle(rows, scope)
         if outer is not None:
             # The top scope keeps its rows: the node's menu is checked in it afterwards.

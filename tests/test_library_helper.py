@@ -68,13 +68,17 @@ with EngineLifetime(Path({str(tmp_path)!r}), {engine!r}) as lifetime:
             helper.call("references.engine.patch", revision=1, patch={"digests": [digest]})
             os.kill(helper.pid, signal.SIGTERM)
             helper.close()
+            with pytest.raises(LibraryError, match="previous engine is still running"):
+                EngineLifetime(tmp_path, engine)
+            for arguments in ({}, {"lifetime": token}):
+                with pytest.raises(LibraryError):
+                    peer.call("references.engine.attach", engine=engine, **arguments)
+            if exit_kind == "killed":
+                parent.kill()
+            parent.communicate(timeout=5)
+            paths = set(tmp_path.glob("engine-lifetime-*.lock"))
             with EngineLifetime(tmp_path, engine) as replacement:
-                for arguments in ({}, {"lifetime": token}, {"lifetime": replacement.token}):
-                    with pytest.raises(LibraryError):
-                        peer.call("references.engine.attach", engine=engine, **arguments)
-                if exit_kind == "killed":
-                    parent.kill()
-                parent.communicate(timeout=5)
+                assert replacement.token != token
                 # Neither omission nor an ended lifetime may bypass the binding.
                 for arguments in ({}, {"lifetime": token}):
                     with pytest.raises(LibraryError):
@@ -93,10 +97,51 @@ with EngineLifetime(Path({str(tmp_path)!r}), {engine!r}) as lifetime:
                     "lifetime": replacement.token,
                 }
                 assert manifest == peer.call("references.engine.get")["manifest"]
+            assert set(tmp_path.glob("engine-lifetime-*.lock")) == paths
         finally:
             if parent.poll() is None:
                 parent.kill()
             parent.communicate(timeout=5)
+
+
+def test_engine_restarts_reuse_native_identity_and_clean_only_idle_history(tmp_path: Path) -> None:
+    from dinkster_library import EngineLifetime
+    from filelock import FileLock
+
+    engine, other = "12" * 16, "ab" * 16
+    permanent = tmp_path / f"engine-lifetime-{engine}.lock"
+    payload = b"unrelated contents that must not be overwritten" * 3
+    permanent.write_bytes(payload)
+    with pytest.raises(LibraryError):
+        EngineLifetime(tmp_path, engine)
+    assert permanent.read_bytes() == payload
+    permanent.rename(tmp_path / "unrelated-permanent-payload")
+    historical = [tmp_path / f"engine-lifetime-{engine}-{uuid.uuid4().hex}.lock" for _ in range(20)]
+    for path in historical:
+        path.touch()
+    busy = tmp_path / f"engine-lifetime-{other}-{'cd' * 16}.lock"
+    nonempty = tmp_path / f"engine-lifetime-{other}-{'ef' * 16}.lock"
+    nonempty.write_bytes(b"not an engine lock")
+    unrelated = tmp_path / "engine-lifetime-not-an-engine.lock"
+    unrelated.touch()
+    with FileLock(busy):
+        with pytest.raises(LibraryError):
+            EngineLifetime(tmp_path, engine)
+        assert busy.exists()
+        assert nonempty.read_bytes() == b"not an engine lock"
+        assert unrelated.exists()
+    with pytest.raises(LibraryError):
+        EngineLifetime(tmp_path, engine)
+    assert nonempty.read_bytes() == b"not an engine lock"
+    nonempty.rename(tmp_path / "unrelated-payload")
+    with EngineLifetime(tmp_path, engine):
+        assert not busy.exists()
+    retained = {unrelated, permanent}
+    for _ in range(20):
+        with EngineLifetime(tmp_path, engine):
+            assert unrelated.exists()
+        assert set(tmp_path.glob("engine-lifetime-*.lock")) == retained
+    assert not any(path.exists() for path in historical)
 
 
 @pytest.mark.parametrize("scope", ("packs", "groups"))

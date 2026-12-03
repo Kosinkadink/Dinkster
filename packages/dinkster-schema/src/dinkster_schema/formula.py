@@ -46,7 +46,7 @@ VALUE_KINDS: Final = frozenset({"int", "float", "bool", "text", "choice"})
 """Kinds of a name that has a value. ``<kind>[]`` is a group row across members."""
 NAME_KINDS: Final = VALUE_KINDS | {f"{kind}[]" for kind in VALUE_KINDS} | {"opaque", "group"}
 
-ASSET_FACTS: Final = ("width", "height", "frames", "fps", "duration", "kind", "filename")
+ASSET_FACTS: Final = ("width", "height", "frames", "fps", "duration", "kind", "filename", "sizes")
 
 
 class FormulaRefused(ValueError):
