@@ -243,7 +243,7 @@ def test_shape_subdivides_survives_ordinary_hosts_and_cache_restart(
 
 
 @pytest.mark.parametrize(
-    "type_id", ("DA3_GEOMETRY", "FACE_LANDMARKS", "MHR_POSE_DATA", "KIMODO_POSE_DATA")
+    "type_id", ("GEOMETRY", "FACE_LANDMARKS", "MHR_POSE_DATA", "KIMODO_POSE_DATA")
 )
 def test_vision_packets_preserve_native_containers_and_optional_fields(type_id: str) -> None:
     import numpy as np
@@ -263,13 +263,17 @@ def test_vision_packets_preserve_native_containers_and_optional_fields(type_id: 
         "presence": np.float32(0.375),
         "score": 0.625,
     }
-    if type_id == "DA3_GEOMETRY":
+    if type_id == "GEOMETRY":
         packet: Any = {
             "depth": torch.arange(12, dtype=torch.float64).reshape(2, 2, 3),
             "image": torch.arange(36, dtype=torch.float32).reshape(2, 2, 3, 3),
+            "points": torch.arange(36, dtype=torch.float64).reshape(2, 2, 3, 3),
+            "normal": torch.arange(36, dtype=torch.float32).reshape(2, 2, 3, 3),
+            "mask": torch.arange(12).reshape(2, 2, 3) > 4,
+            "confidence": torch.arange(12, dtype=torch.float32).reshape(2, 2, 3) / 12,
             "mode": "multiview",
-            "intrinsics": torch.arange(18, dtype=torch.float32).reshape(1, 2, 3, 3),
-            "extrinsics": torch.arange(24, dtype=torch.float64).reshape(1, 2, 3, 4),
+            "intrinsics": torch.arange(18, dtype=torch.float32).reshape(2, 3, 3),
+            "extrinsics": torch.arange(24, dtype=torch.float64).reshape(2, 3, 4),
             "sky": None,
         }
     elif type_id == "FACE_LANDMARKS":
