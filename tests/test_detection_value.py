@@ -88,7 +88,10 @@ def test_spatial_codecs_survive_encoded_admission() -> None:
     tracked = Regions(
         (
             (updated,),
-            (RegionItem(Region(2, 0, 2, 1), "cat", 0.8, _mask(), 17),),
+            (
+                RegionItem(Region(2, 0, 2, 1), "cat", 0.8, _mask(), 17),
+                RegionItem(Region(0, 1, 1, 1), properties={"later": "second frame only"}),
+            ),
         ),
         (3, 8),
     )
@@ -111,6 +114,24 @@ def test_spatial_codecs_survive_encoded_admission() -> None:
         assert received.fingerprint == wrapped.fingerprint
         if isinstance(item, Regions):
             assert cast(Regions, received.resolve()).frames[0][0].properties == updated.properties
+            from dinkster_engine.engine import output_summary
+
+            summary = output_summary({"regions": received}, registry)["regions"]
+            assert summary["meta"] == {
+                "region_count": 3,
+                "region_frames": 2,
+                "region_fields": [
+                    "colors",
+                    "id",
+                    "label",
+                    "later",
+                    "mask",
+                    "score",
+                    "text",
+                    "visible",
+                    "weight",
+                ],
+            }
         if isinstance(item, Region):
             assert registry.spec(type_id).encode(received.resolve()) == (
                 b'{"height":4,"width":0,"x":-2,"y":1.5}'
