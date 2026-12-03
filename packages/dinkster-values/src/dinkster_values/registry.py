@@ -1313,6 +1313,35 @@ def _validate_combo_encoded(data: bytes, metadata: Mapping[str, object]) -> None
     _validate_primitive_encoded(data, metadata, type_id=CORE_COMBO, coerce=_coerce_combo)
 
 
+def _json_meta(obj: object) -> dict[str, object]:
+    from .video_codec import asset_reference
+
+    references: list[dict[str, object]] = []
+
+    def visit(value: object) -> None:
+        if isinstance(value, dict):
+            mapping = cast("dict[str, object]", value)
+            try:
+                reference = asset_reference(mapping)
+            except (TypeError, ValueError):
+                for key in sorted(mapping):
+                    visit(mapping[key])
+            else:
+                references.append(reference)
+        elif isinstance(value, list):
+            for item in cast("list[object]", value):
+                visit(item)
+
+    visit(obj)
+    return {"asset_refs": references}
+
+
+def _validate_json_encoded(data: bytes, metadata: Mapping[str, object]) -> None:
+    _validate_primitive_encoded(data, metadata, type_id=JSON_TYPE, coerce=_coerce_json)
+    if dict(metadata) != _json_meta(default_decode(data)):
+        raise ValueError("json metadata does not match its content references")
+
+
 def _coerce_histogram(obj: object) -> list[int]:
     if type(obj) is not list:
         raise TypeError("HISTOGRAM requires a list of integers")
@@ -1420,9 +1449,8 @@ def register_core_types(registry: TypeRegistry) -> None:
         JSON_TYPE,
         coerce=_coerce_json,
         inline=lambda obj: obj,
-        validate_encoded=partial(
-            _validate_primitive_encoded, type_id=JSON_TYPE, coerce=_coerce_json
-        ),
+        meta=_json_meta,
+        validate_encoded=_validate_json_encoded,
     )
     register_histogram_type(registry)
     register_curve_type(registry)
