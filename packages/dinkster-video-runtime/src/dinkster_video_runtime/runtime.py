@@ -1218,7 +1218,7 @@ def _exact_component_audio_length(audio: object) -> bool:
 
 
 def _ping_pong_frames(
-    frames: Iterator[tuple[Fraction, Any]], rate: Fraction, depth: int, alpha: bool
+    frames: Generator[tuple[Fraction, Any]], rate: Fraction, depth: int, alpha: bool
 ) -> Generator[tuple[Fraction, Any]]:
     import numpy as np
 
@@ -1226,11 +1226,15 @@ def _ping_pong_frames(
     records: list[tuple[int, Fraction]] = []
     with tempfile.TemporaryFile(mode="w+b") as spool, closing(frames):
         for timestamp, item in frames:
-            frame = _encoder_frame(item, depth) if isinstance(item, np.ndarray) else item
+            frame = (
+                _encoder_frame(cast(np.ndarray, item), depth)
+                if isinstance(item, np.ndarray)
+                else item
+            )
             pixels = _pixels(frame, depth, alpha)
             records.append((spool.tell(), timestamp))
             np.save(spool, pixels, allow_pickle=False)
-            yield timestamp, pixels
+            yield timestamp, _frame(pixels, depth)
             del frame, pixels, item
         if len(records) < 3:
             return
@@ -1238,7 +1242,7 @@ def _ping_pong_frames(
         for index in range(len(records) - 2, 0, -1):
             spool.seek(records[index][0])
             pixels = np.load(spool, allow_pickle=False)
-            yield timestamp, pixels
+            yield timestamp, _frame(pixels, depth)
             timestamp += records[index + 1][1] - records[index][1]
             del pixels
 
@@ -1274,7 +1278,10 @@ def save_video_stream(
         raise ValueError("source component encoding requires an unedited component VIDEO")
     if preset is not None and not source_components:
         raise ValueError("preset requires source component encoding")
-    timeline_stream: tuple[dict[str, object], Iterator[Any], Iterator[Any]] | None = None
+    timeline_stream: (
+        tuple[dict[str, object], Generator[tuple[Fraction, Any]], Generator[tuple[Fraction, Any]]]
+        | None
+    ) = None
     if "timeline" in value:
         timeline_plan = _plan(value)
         timeline_facts = {
@@ -1755,15 +1762,18 @@ def save_video_stream(
                     heapq.heappush(queue, (following[0], index, following[1]))
                 continue
             if index == 0 and source_components:
-                samples = cast(np.ndarray, item)
-                if not np.issubdtype(samples.dtype, np.floating):
-                    samples = cast(np.ndarray, image_input(samples))
-                if depth > 8:
-                    pixels = np.clip(samples.astype(np.float32) * 65535, 0, 65535).astype("<u2")
-                    frame = av.VideoFrame.from_ndarray(pixels, format="rgb48le")
+                if isinstance(item, np.ndarray):
+                    samples = cast(np.ndarray, item)
+                    if not np.issubdtype(samples.dtype, np.floating):
+                        samples = cast(np.ndarray, image_input(samples))
+                    if depth > 8:
+                        pixels = np.clip(samples.astype(np.float32) * 65535, 0, 65535).astype("<u2")
+                        frame = av.VideoFrame.from_ndarray(pixels, format="rgb48le")
+                    else:
+                        pixels = np.clip(samples * 255, 0, 255).astype(np.uint8)
+                        frame = av.VideoFrame.from_ndarray(pixels, format="rgb24")
                 else:
-                    pixels = np.clip(samples * 255, 0, 255).astype(np.uint8)
-                    frame = av.VideoFrame.from_ndarray(pixels, format="rgb24")
+                    frame = cast(Any, item)
                 frame = frame.reformat(
                     format=pixel_format, dst_colorspace=cast(int, destination_matrix)
                 )
@@ -1796,7 +1806,7 @@ def save_video_stream(
                     samples[:, : frame.width] = np.rint(coverage * (2**component.bits - 1))
                     plane.update(samples.tobytes())
             frame = cast(Any, frame)
-            if index or not source_components:
+            if index or not source_components or ping_pong:
                 frame.time_base = (
                     Fraction(1, 1_000_000) if index == 0 else Fraction(1, frame.sample_rate)
                 )

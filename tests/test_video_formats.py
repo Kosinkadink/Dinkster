@@ -48,22 +48,23 @@ def test_ping_pong_writes_interior_frames_backwards_and_audio_only_once(
     output = io.BytesIO()
     save_video_stream(value, output, container="mkv", codec="ffv1", ping_pong=True)
     expected = list(range(count)) + list(range(count - 2, 0, -1))
-    with av.open(io.BytesIO(output.getvalue())) as decoded:
+    with av.open(io.BytesIO(output.getvalue()), mode="r") as decoded:
         frames = list(decoded.decode(video=0))
         np.testing.assert_array_equal(
             np.stack([frame.to_ndarray(format="rgb24") for frame in frames]), pictures[expected]
         )
-        assert [frame.pts * frame.time_base for frame in frames] == [
+        assert [cast(int, frame.pts) * cast(Fraction, frame.time_base) for frame in frames] == [
             Fraction(index, 5) for index in range(len(expected))
         ]
-    with av.open(io.BytesIO(output.getvalue())) as decoded:
+    with av.open(io.BytesIO(output.getvalue()), mode="r") as decoded:
         frames = list(decoded.decode(audio=0))
         assert sum(frame.samples for frame in frames) == sound.shape[-1]
         assert max(
-            frame.pts * frame.time_base + Fraction(frame.samples, 8000) for frame in frames
+            cast(int, frame.pts) * cast(Fraction, frame.time_base) + Fraction(frame.samples, 8000)
+            for frame in frames
         ) == Fraction(count, 5)
         np.testing.assert_allclose(
-            np.concatenate([frame.to_ndarray() for frame in frames], axis=-1),
+            np.concatenate([frame.to_ndarray() for frame in frames], axis=-1) / 32768,
             sound[0],
             atol=1 / 32767,
         )
