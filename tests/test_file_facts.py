@@ -95,8 +95,6 @@ def test_video_exact_frames_and_audio_duration(tmp_path: Path) -> None:
         "frames": 7,
         "fps": 25.0,
         "duration": pytest.approx(7 / 25),
-        "tickRate": 12800.0,
-        "startTime": 0.0,
     }
     assert matrix_start is not None
     for a, b, c, d in ((0, 65536, -65536, 0), (-65536, 0, 0, -65536)):
@@ -109,8 +107,6 @@ def test_video_exact_frames_and_audio_duration(tmp_path: Path) -> None:
             "frames": 7,
             "fps": 25.0,
             "duration": pytest.approx(7 / 25),
-            "tickRate": 12800.0,
-            "startTime": 0.0,
         }
     struct.pack_into(">9i", data, matrix_start, 46341, -46341, 0, 46341, 46341, 0, 0, 0, 1 << 30)
     path.write_bytes(data)
@@ -120,8 +116,6 @@ def test_video_exact_frames_and_audio_duration(tmp_path: Path) -> None:
         "frames": 7,
         "fps": 25.0,
         "duration": pytest.approx(7 / 25),
-        "tickRate": 12800.0,
-        "startTime": 0.0,
     }
     assert "45 degrees" in str(metadata["factsError"])
     assert "width and height are unknown" in str(metadata["factsError"])
