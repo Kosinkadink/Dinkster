@@ -1086,7 +1086,7 @@ def required_capability(method: str, path: str) -> str | object | None:
         "/api/models/providers/huggingface/sign-in"
     ):
         return "assets:read" if read else "settings:write"
-    if path.startswith("/api/models/hidden/"):
+    if path.startswith("/api/models/hidden/") or path == "/api/models/inspect":
         return "settings:write"
     if path == "/api/models/settings" or path.startswith("/api/models/locations/"):
         return "settings:read" if read else "settings:write"
