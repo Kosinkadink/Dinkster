@@ -116,6 +116,7 @@ from .builtin_types import (
     NOISE_TYPE,
     OPTICAL_FLOW_TYPE,
     PHOTOMAKER_TYPE,
+    POINTS_TYPE,
     POSE_KEYPOINT_TYPE,
     POSE_TYPE,
     REGION_TYPE,
@@ -277,6 +278,7 @@ from .model3d_codec import (
     validate_model3d_encoded,
 )
 from .pins import ResourcePins
+from .points import Point, Points, coerce_points, register_points_type
 from .records import RecordPayload, make_record_value
 from .regions import PackedRegionMask, RegionItem, Regions, register_region_type
 from .registry import (
@@ -684,6 +686,11 @@ __all__ = [
     "MediaStream",
     "Curve",
     "register_curve_type",
+    "POINTS_TYPE",
+    "Point",
+    "Points",
+    "coerce_points",
+    "register_points_type",
     "register_video_edit_type",
     "curve",
     "timeline_video",
