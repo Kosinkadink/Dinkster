@@ -16,8 +16,6 @@ from pathlib import Path
 from types import TracebackType
 from typing import Self, cast
 
-from filelock import FileLock
-
 from ._framing import MessageReader, message_frames
 
 MAX_MESSAGE = 16 * 1024 * 1024
@@ -100,16 +98,25 @@ class EngineLifetime:
     def __init__(self, library: Path, engine: str) -> None:
         if re.fullmatch(r"[0-9a-f]{32}", engine) is None:
             raise LibraryError("invalid", "engine identity must be 32 lowercase hex digits")
+        from ._engine_lifetime import acquire
+
         self._token = uuid.uuid4().hex
-        self._lock = FileLock(library / f"engine-lifetime-{engine}-{self._token}.lock")
-        self._lock.acquire(timeout=0)
+        self._descriptor: int | None = None
+        try:
+            self._descriptor = acquire(library, engine, self._token)
+        except BlockingIOError as error:
+            raise LibraryError("busy", "the previous engine is still running") from error
+        except OSError as error:
+            raise LibraryError("references", "engine lifetime cannot be held") from error
 
     @property
     def token(self) -> str:
         return self._token
 
     def close(self) -> None:
-        self._lock.release()
+        if self._descriptor is not None:
+            os.close(self._descriptor)
+            self._descriptor = None
 
     def __enter__(self) -> Self:
         return self
