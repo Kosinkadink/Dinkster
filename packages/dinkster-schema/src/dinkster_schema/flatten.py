@@ -642,7 +642,12 @@ class _Flattener:
                         inner = option_rows(row, key)
                         return walk(inner, (*scopes, _Frame(f"{here}.", inner)), parts[1:])
                 if isinstance(row, Group) and row.member is not None and len(parts) > 2:
-                    if parts[1] in self.discovered(here):
+                    members = (
+                        self.counted_keys(row, here, scopes)
+                        if isinstance(row.grows, Count)
+                        else self.discovered(here)
+                    )
+                    if parts[1] in members:
                         assert row.keys is not None
                         position = _key_position(row.keys, parts[1])
                         return walk(
@@ -1055,7 +1060,9 @@ class _Flattener:
             raise FlattenError(f"group '{path}' has {len(found)} members, budget is {MAX_MEMBERS}")
         return found
 
-    def counted_keys(self, group: Group, path: str) -> list[str]:
+    def counted_keys(
+        self, group: Group, path: str, frames: Sequence[_Frame] | None = None
+    ) -> list[str]:
         """The first N keys of the naming rule, N from the count formula.
 
         When the formula's values are not at hand (a worker re-checking a
@@ -1067,7 +1074,7 @@ class _Flattener:
             count = len(found)
         else:
             found = None
-            outcome = self.evaluate(group.grows.formula)
+            outcome = self.evaluate(group.grows.formula, frames)
             count = outcome if type(outcome) is int and outcome >= 0 else group.min_members
         limit = MAX_MEMBERS if group.max_members is None else group.max_members
         if isinstance(group.keys, Named):

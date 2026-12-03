@@ -462,6 +462,30 @@ def selected_variant_cases() -> list[dict[str, object]]:
             },
         )
     )
+    found.append(
+        case(
+            "selected-variant/counted-members-use-effective-default-without-stored-fields",
+            (
+                Group(
+                    "sources",
+                    member=(result, TypeChoice("z_input", variants=variants, default="image")),
+                    keys=Named(("first", "second")),
+                    grows=Count(Formula("2")),
+                ),
+            ),
+            inputs=[
+                row("sources.first.z_input", IMAGE_TYPE),
+                row("sources.second.z_input", IMAGE_TYPE),
+            ],
+            outputs=["sources.first.a_result.image", "sources.second.a_result.image"],
+            chose={
+                "sources.first.a_result": "image",
+                "sources.first.z_input": "image",
+                "sources.second.a_result": "image",
+                "sources.second.z_input": "image",
+            },
+        )
+    )
     for key, type_id, size, areas, answer, output_type in (
         ("image", IMAGE_TYPE, "set", "each_one", "batch", "IMAGE"),
         ("mask", MASK_TYPE, "set", "each_one", "batch", "MASK"),
