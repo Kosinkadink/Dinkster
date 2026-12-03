@@ -3968,6 +3968,7 @@ async def handle_submit(request: web.Request) -> web.Response:
                 priority=priority,
                 scope=scope,
                 project=project,
+                project_uid=project_uid,
                 principal_id=principal.principal_id,
                 principal_kind=principal.kind,
                 source_document=source_document,

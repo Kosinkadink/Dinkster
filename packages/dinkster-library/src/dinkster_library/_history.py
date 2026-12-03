@@ -106,6 +106,8 @@ def history(records: Records, operation: str, arguments: dict[str, object]) -> d
             owner = records.get_project(project)
             if owner is None or owner["deleted"]:
                 raise LibraryError("missing", "history project is unavailable")
+            if "projectUid" in arguments and arguments["projectUid"] != owner["uid"]:
+                raise LibraryError("missing", "history project is unavailable")
             inserted = records.db.execute(
                 "INSERT INTO finished_history(run_id,scope,project,finished,document) "
                 "VALUES (?,?,?,?,?) ON CONFLICT(run_id) DO NOTHING",

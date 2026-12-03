@@ -106,6 +106,7 @@ class Job:
     """Immutable admission-compiled artifact, separate from submitted graph."""
     scope: str = "local"
     project: str = field(default="default", kw_only=True)
+    project_uid: str | None = field(default=None, kw_only=True)
     principal_id: str = "local"
     principal_kind: str = "human"
     source_document: str = ""
@@ -286,6 +287,7 @@ class JobQueue:
         priority: int = 0,
         scope: str = "local",
         project: str = "default",
+        project_uid: str | None = None,
         principal_id: str = "local",
         principal_kind: str = "human",
         source_document: str = "",
@@ -395,6 +397,7 @@ class JobQueue:
             compiled_graph=compiled_graph,
             scope=scope,
             project=project,
+            project_uid=project_uid,
             principal_id=principal_id,
             principal_kind=principal_kind,
             source_document=source_document,
