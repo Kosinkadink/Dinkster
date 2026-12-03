@@ -8,6 +8,7 @@ from dinkster_values import (
     CORE_STRING,
     CURVE_TYPE,
     INLINE_STRING_CAP,
+    JSON_TYPE,
     Curve,
     EncodedPayload,
     TypeRegistry,
@@ -20,6 +21,25 @@ def make_registry() -> TypeRegistry:
     registry = TypeRegistry()
     register_core_types(registry)
     return registry
+
+
+def test_json_preserves_nested_values_across_the_worker_boundary() -> None:
+    from dinkster_workers.boundary import ValueCodec
+
+    registry = make_registry()
+    codec = ValueCodec(registry)
+    expected = {"nested": [None, True, -3, 0.25, {"text": "hello"}], "empty": {}}
+    for obj in (expected, [expected, "other"], None, False, 17, -0.5, "text"):
+        value = registry.wrap(JSON_TYPE, obj)
+        blobs, segments = [], []
+        wire, _ = codec.encode(value, blobs, segments)
+        received, _ = codec.decode(wire, blobs, [])
+        assert received.type_id == "json"
+        assert received.resolve() == obj
+        assert received.fingerprint == value.fingerprint
+    for obj in ({1: "key"}, [float("nan")], {"bad": float("inf")}, (1, 2), 2**53, b"bytes"):
+        with pytest.raises((TypeError, ValueError), match="json"):
+            registry.wrap(JSON_TYPE, obj)
 
 
 def test_residency_declarations_include_mixed_and_custom_types_not_portable_sigmas() -> None:

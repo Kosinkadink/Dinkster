@@ -32,6 +32,7 @@ from .builtin_types import (
     CORE_STRING,
     DICT_TYPE,
     HISTOGRAM_TYPE,
+    JSON_TYPE,
 )
 from .lists import make_list_value, parse_list_type_id, value_children
 from .model import (
@@ -1272,6 +1273,28 @@ def _coerce_combo(obj: object) -> str | bool | int | float:
     return cast("str | bool | int | float", obj)
 
 
+def _coerce_json(obj: object) -> object:
+    if obj is None or type(obj) in (str, bool):
+        return obj
+    if type(obj) is list:
+        for value in cast("list[object]", obj):
+            _coerce_json(value)
+    elif type(obj) is dict:
+        for key, value in cast("dict[object, object]", obj).items():
+            if type(key) is not str:
+                raise TypeError("json expects string object keys")
+            _coerce_json(value)
+    elif type(obj) is int:
+        if abs(obj) > 2**53 - 1:
+            raise ValueError("json expects a JSON-safe integer")
+    elif type(obj) is float:
+        if not math.isfinite(obj):
+            raise ValueError("json expects a finite number")
+    else:
+        raise TypeError(f"json does not accept {type(obj).__name__}")
+    return cast(object, obj)
+
+
 def _validate_primitive_encoded(
     data: bytes,
     _metadata: Mapping[str, object],
@@ -1393,6 +1416,14 @@ def register_core_types(registry: TypeRegistry) -> None:
     )
     registry.register(DICT_TYPE)
     registry.register(ARRAY_TYPE)
+    registry.register(
+        JSON_TYPE,
+        coerce=_coerce_json,
+        inline=lambda obj: obj,
+        validate_encoded=partial(
+            _validate_primitive_encoded, type_id=JSON_TYPE, coerce=_coerce_json
+        ),
+    )
     register_histogram_type(registry)
     register_curve_type(registry)
     register_points_type(registry)
