@@ -23,14 +23,14 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
-from .builtin_types import BOX_TYPE, DETECTION_TYPE
+from .builtin_types import DETECTION_TYPE, REGION_TYPE
 
 if TYPE_CHECKING:
     import numpy as np
 
 __all__ = [
     "DETECTION_TYPE",
-    "BOX_TYPE",
+    "REGION_TYPE",
     "Detection",
     "Region",
     "coerce_detection",
@@ -104,10 +104,10 @@ def coerce_region(obj: object) -> Region:
     if isinstance(obj, Region):
         return obj
     if not isinstance(obj, Mapping):
-        raise TypeError(f"{BOX_TYPE} expects an object, got {type(obj).__name__}")
+        raise TypeError(f"{REGION_TYPE} expects an object, got {type(obj).__name__}")
     record = cast("Mapping[str, object]", obj)
     if set(record) != {"x", "y", "width", "height"}:
-        raise ValueError(f"{BOX_TYPE} requires exactly x, y, width, and height")
+        raise ValueError(f"{REGION_TYPE} requires exactly x, y, width, and height")
     return Region(
         x=cast("int | float", record["x"]),
         y=cast("int | float", record["y"]),
@@ -125,7 +125,7 @@ def decode_region(data: bytes) -> object:
     try:
         record = json.loads(data)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError(f"invalid {BOX_TYPE} payload") from exc
+        raise ValueError(f"invalid {REGION_TYPE} payload") from exc
     return coerce_region(record)
 
 
