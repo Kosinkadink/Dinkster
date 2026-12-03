@@ -68,6 +68,15 @@ def test_ping_pong_writes_interior_frames_backwards_and_audio_only_once(
             sound[0],
             atol=1 / 32767,
         )
+    output = io.BytesIO()
+    save_video_frames(assemble_video(pictures, fps=5), output, format="webp", ping_pong=True)
+    with Image.open(io.BytesIO(output.getvalue())) as animation:
+        assert animation.n_frames == len(expected)
+        for index, source_index in enumerate(expected):
+            animation.seek(index)
+            np.testing.assert_array_equal(
+                np.asarray(animation.convert("RGB")), pictures[source_index]
+            )
 
 
 def pixels(alpha: bool = False) -> np.ndarray:
