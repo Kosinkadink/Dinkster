@@ -3,6 +3,4370 @@
   {
    "body": [
     {
+     "id": "a_result",
+     "kind": "choice",
+     "leader": "selected_variant(z_input) if known(selected_variant(z_input)) else \"unknown\"",
+     "options": [
+      {
+       "key": "unknown",
+       "rows": [
+        {
+         "id": "unknown",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "image",
+       "rows": [
+        {
+         "id": "image",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "mask",
+       "rows": [
+        {
+         "id": "mask",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "video",
+       "rows": [
+        {
+         "id": "video",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "alternate",
+       "rows": [
+        {
+         "id": "alternate",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "id": "z_input",
+     "kind": "typeChoice",
+     "required": true,
+     "variants": [
+      {
+       "key": "image",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "IMAGE"
+        ]
+       }
+      },
+      {
+       "key": "mask",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "MASK"
+        ]
+       }
+      },
+      {
+       "key": "video",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      },
+      {
+       "key": "alternate",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "choices": {
+    "z_input": "image"
+   },
+   "chose": {
+    "a_result": "image",
+    "z_input": "image"
+   },
+   "id": "selected-variant/image-retained",
+   "inputs": [
+    [
+     "z_input",
+     "IMAGE",
+     true,
+     null
+    ]
+   ],
+   "members": {},
+   "outcome": "flattened",
+   "outputs": [
+    "a_result.image"
+   ],
+   "stored": []
+  },
+  {
+   "body": [
+    {
+     "id": "a_result",
+     "kind": "choice",
+     "leader": "selected_variant(z_input) if known(selected_variant(z_input)) else \"unknown\"",
+     "options": [
+      {
+       "key": "unknown",
+       "rows": [
+        {
+         "id": "unknown",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "image",
+       "rows": [
+        {
+         "id": "image",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "mask",
+       "rows": [
+        {
+         "id": "mask",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "video",
+       "rows": [
+        {
+         "id": "video",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "alternate",
+       "rows": [
+        {
+         "id": "alternate",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "id": "z_input",
+     "kind": "typeChoice",
+     "required": true,
+     "variants": [
+      {
+       "key": "image",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "IMAGE"
+        ]
+       }
+      },
+      {
+       "key": "mask",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "MASK"
+        ]
+       }
+      },
+      {
+       "key": "video",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      },
+      {
+       "key": "alternate",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "choices": {
+    "z_input": "image"
+   },
+   "chose": {
+    "a_result": "image",
+    "z_input": "image"
+   },
+   "id": "selected-variant/image-linked",
+   "inputs": [
+    [
+     "z_input",
+     "IMAGE",
+     true,
+     null
+    ]
+   ],
+   "members": {},
+   "outcome": "flattened",
+   "outputs": [
+    "a_result.image"
+   ],
+   "stored": [
+    [
+     "z_input",
+     {
+      "link": true
+     }
+    ]
+   ]
+  },
+  {
+   "body": [
+    {
+     "id": "a_result",
+     "kind": "choice",
+     "leader": "selected_variant(z_input) if known(selected_variant(z_input)) else \"unknown\"",
+     "options": [
+      {
+       "key": "unknown",
+       "rows": [
+        {
+         "id": "unknown",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "image",
+       "rows": [
+        {
+         "id": "image",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "mask",
+       "rows": [
+        {
+         "id": "mask",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "video",
+       "rows": [
+        {
+         "id": "video",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "alternate",
+       "rows": [
+        {
+         "id": "alternate",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "id": "z_input",
+     "kind": "typeChoice",
+     "required": true,
+     "variants": [
+      {
+       "key": "image",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "IMAGE"
+        ]
+       }
+      },
+      {
+       "key": "mask",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "MASK"
+        ]
+       }
+      },
+      {
+       "key": "video",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      },
+      {
+       "key": "alternate",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "choices": {
+    "z_input": "mask"
+   },
+   "chose": {
+    "a_result": "mask",
+    "z_input": "mask"
+   },
+   "id": "selected-variant/mask-retained",
+   "inputs": [
+    [
+     "z_input",
+     "MASK",
+     true,
+     null
+    ]
+   ],
+   "members": {},
+   "outcome": "flattened",
+   "outputs": [
+    "a_result.mask"
+   ],
+   "stored": []
+  },
+  {
+   "body": [
+    {
+     "id": "a_result",
+     "kind": "choice",
+     "leader": "selected_variant(z_input) if known(selected_variant(z_input)) else \"unknown\"",
+     "options": [
+      {
+       "key": "unknown",
+       "rows": [
+        {
+         "id": "unknown",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "image",
+       "rows": [
+        {
+         "id": "image",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "mask",
+       "rows": [
+        {
+         "id": "mask",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "video",
+       "rows": [
+        {
+         "id": "video",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "alternate",
+       "rows": [
+        {
+         "id": "alternate",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "id": "z_input",
+     "kind": "typeChoice",
+     "required": true,
+     "variants": [
+      {
+       "key": "image",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "IMAGE"
+        ]
+       }
+      },
+      {
+       "key": "mask",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "MASK"
+        ]
+       }
+      },
+      {
+       "key": "video",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      },
+      {
+       "key": "alternate",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "choices": {
+    "z_input": "mask"
+   },
+   "chose": {
+    "a_result": "mask",
+    "z_input": "mask"
+   },
+   "id": "selected-variant/mask-linked",
+   "inputs": [
+    [
+     "z_input",
+     "MASK",
+     true,
+     null
+    ]
+   ],
+   "members": {},
+   "outcome": "flattened",
+   "outputs": [
+    "a_result.mask"
+   ],
+   "stored": [
+    [
+     "z_input",
+     {
+      "link": true
+     }
+    ]
+   ]
+  },
+  {
+   "body": [
+    {
+     "id": "a_result",
+     "kind": "choice",
+     "leader": "selected_variant(z_input) if known(selected_variant(z_input)) else \"unknown\"",
+     "options": [
+      {
+       "key": "unknown",
+       "rows": [
+        {
+         "id": "unknown",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "image",
+       "rows": [
+        {
+         "id": "image",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "mask",
+       "rows": [
+        {
+         "id": "mask",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "video",
+       "rows": [
+        {
+         "id": "video",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "alternate",
+       "rows": [
+        {
+         "id": "alternate",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "id": "z_input",
+     "kind": "typeChoice",
+     "required": true,
+     "variants": [
+      {
+       "key": "image",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "IMAGE"
+        ]
+       }
+      },
+      {
+       "key": "mask",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "MASK"
+        ]
+       }
+      },
+      {
+       "key": "video",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      },
+      {
+       "key": "alternate",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "choices": {
+    "z_input": "video"
+   },
+   "chose": {
+    "a_result": "video",
+    "z_input": "video"
+   },
+   "id": "selected-variant/video-retained",
+   "inputs": [
+    [
+     "z_input",
+     "VIDEO",
+     true,
+     null
+    ]
+   ],
+   "members": {},
+   "outcome": "flattened",
+   "outputs": [
+    "a_result.video"
+   ],
+   "stored": []
+  },
+  {
+   "body": [
+    {
+     "id": "a_result",
+     "kind": "choice",
+     "leader": "selected_variant(z_input) if known(selected_variant(z_input)) else \"unknown\"",
+     "options": [
+      {
+       "key": "unknown",
+       "rows": [
+        {
+         "id": "unknown",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "image",
+       "rows": [
+        {
+         "id": "image",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "mask",
+       "rows": [
+        {
+         "id": "mask",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "video",
+       "rows": [
+        {
+         "id": "video",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "alternate",
+       "rows": [
+        {
+         "id": "alternate",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "id": "z_input",
+     "kind": "typeChoice",
+     "required": true,
+     "variants": [
+      {
+       "key": "image",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "IMAGE"
+        ]
+       }
+      },
+      {
+       "key": "mask",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "MASK"
+        ]
+       }
+      },
+      {
+       "key": "video",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      },
+      {
+       "key": "alternate",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "choices": {
+    "z_input": "video"
+   },
+   "chose": {
+    "a_result": "video",
+    "z_input": "video"
+   },
+   "id": "selected-variant/video-linked",
+   "inputs": [
+    [
+     "z_input",
+     "VIDEO",
+     true,
+     null
+    ]
+   ],
+   "members": {},
+   "outcome": "flattened",
+   "outputs": [
+    "a_result.video"
+   ],
+   "stored": [
+    [
+     "z_input",
+     {
+      "link": true
+     }
+    ]
+   ]
+  },
+  {
+   "body": [
+    {
+     "id": "a_result",
+     "kind": "choice",
+     "leader": "selected_variant(z_input) if known(selected_variant(z_input)) else \"unknown\"",
+     "options": [
+      {
+       "key": "unknown",
+       "rows": [
+        {
+         "id": "unknown",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "image",
+       "rows": [
+        {
+         "id": "image",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "mask",
+       "rows": [
+        {
+         "id": "mask",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "video",
+       "rows": [
+        {
+         "id": "video",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "alternate",
+       "rows": [
+        {
+         "id": "alternate",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "id": "z_input",
+     "kind": "typeChoice",
+     "required": true,
+     "variants": [
+      {
+       "key": "image",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "IMAGE"
+        ]
+       }
+      },
+      {
+       "key": "mask",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "MASK"
+        ]
+       }
+      },
+      {
+       "key": "video",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      },
+      {
+       "key": "alternate",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "choices": {
+    "z_input": "alternate"
+   },
+   "chose": {
+    "a_result": "alternate",
+    "z_input": "alternate"
+   },
+   "id": "selected-variant/alternate-retained",
+   "inputs": [
+    [
+     "z_input",
+     "VIDEO",
+     true,
+     null
+    ]
+   ],
+   "members": {},
+   "outcome": "flattened",
+   "outputs": [
+    "a_result.alternate"
+   ],
+   "stored": []
+  },
+  {
+   "body": [
+    {
+     "id": "a_result",
+     "kind": "choice",
+     "leader": "selected_variant(z_input) if known(selected_variant(z_input)) else \"unknown\"",
+     "options": [
+      {
+       "key": "unknown",
+       "rows": [
+        {
+         "id": "unknown",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "image",
+       "rows": [
+        {
+         "id": "image",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "mask",
+       "rows": [
+        {
+         "id": "mask",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "video",
+       "rows": [
+        {
+         "id": "video",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "alternate",
+       "rows": [
+        {
+         "id": "alternate",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "id": "z_input",
+     "kind": "typeChoice",
+     "required": true,
+     "variants": [
+      {
+       "key": "image",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "IMAGE"
+        ]
+       }
+      },
+      {
+       "key": "mask",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "MASK"
+        ]
+       }
+      },
+      {
+       "key": "video",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      },
+      {
+       "key": "alternate",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "choices": {
+    "z_input": "alternate"
+   },
+   "chose": {
+    "a_result": "alternate",
+    "z_input": "alternate"
+   },
+   "id": "selected-variant/alternate-linked",
+   "inputs": [
+    [
+     "z_input",
+     "VIDEO",
+     true,
+     null
+    ]
+   ],
+   "members": {},
+   "outcome": "flattened",
+   "outputs": [
+    "a_result.alternate"
+   ],
+   "stored": [
+    [
+     "z_input",
+     {
+      "link": true
+     }
+    ]
+   ]
+  },
+  {
+   "body": [
+    {
+     "id": "a_result",
+     "kind": "choice",
+     "leader": "selected_variant(z_input) if known(selected_variant(z_input)) else \"unknown\"",
+     "options": [
+      {
+       "key": "unknown",
+       "rows": [
+        {
+         "id": "unknown",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "image",
+       "rows": [
+        {
+         "id": "image",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "mask",
+       "rows": [
+        {
+         "id": "mask",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "video",
+       "rows": [
+        {
+         "id": "video",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "alternate",
+       "rows": [
+        {
+         "id": "alternate",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "default": "image",
+     "id": "z_input",
+     "kind": "typeChoice",
+     "required": true,
+     "variants": [
+      {
+       "key": "image",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "IMAGE"
+        ]
+       }
+      },
+      {
+       "key": "mask",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "MASK"
+        ]
+       }
+      },
+      {
+       "key": "video",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      },
+      {
+       "key": "alternate",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "choices": {
+    "z_input": "video"
+   },
+   "chose": {
+    "a_result": "image",
+    "z_input": "image"
+   },
+   "id": "selected-variant/effective-default-overrides-retained-key-without-input",
+   "inputs": [
+    [
+     "z_input",
+     "IMAGE",
+     true,
+     null
+    ]
+   ],
+   "members": {},
+   "outcome": "flattened",
+   "outputs": [
+    "a_result.image"
+   ],
+   "stored": []
+  },
+  {
+   "body": [
+    {
+     "id": "a_result",
+     "kind": "choice",
+     "leader": "selected_variant(z_input) if known(selected_variant(z_input)) else \"unknown\"",
+     "options": [
+      {
+       "key": "unknown",
+       "rows": [
+        {
+         "id": "unknown",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "image",
+       "rows": [
+        {
+         "id": "image",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "mask",
+       "rows": [
+        {
+         "id": "mask",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "video",
+       "rows": [
+        {
+         "id": "video",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "alternate",
+       "rows": [
+        {
+         "id": "alternate",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "id": "z_input",
+     "kind": "typeChoice",
+     "required": false,
+     "variants": [
+      {
+       "key": "image",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "IMAGE"
+        ]
+       }
+      },
+      {
+       "key": "mask",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "MASK"
+        ]
+       }
+      },
+      {
+       "key": "video",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      },
+      {
+       "key": "alternate",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "choices": {},
+   "chose": {
+    "a_result": "unknown"
+   },
+   "id": "selected-variant/no-selection-is-unknown",
+   "inputs": [],
+   "members": {},
+   "outcome": "flattened",
+   "outputs": [
+    "a_result.unknown"
+   ],
+   "stored": []
+  },
+  {
+   "body": [
+    {
+     "id": "a_result",
+     "kind": "choice",
+     "leader": "selected_variant(z_input) if known(selected_variant(z_input)) else \"unknown\"",
+     "options": [
+      {
+       "key": "unknown",
+       "rows": [
+        {
+         "id": "unknown",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "image",
+       "rows": [
+        {
+         "id": "image",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "mask",
+       "rows": [
+        {
+         "id": "mask",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "video",
+       "rows": [
+        {
+         "id": "video",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "alternate",
+       "rows": [
+        {
+         "id": "alternate",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "id": "z_input",
+     "kind": "typeChoice",
+     "required": true,
+     "variants": [
+      {
+       "key": "image",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "IMAGE"
+        ]
+       }
+      },
+      {
+       "key": "mask",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "MASK"
+        ]
+       }
+      },
+      {
+       "key": "video",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      },
+      {
+       "key": "alternate",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "choices": {
+    "z_input": "removed"
+   },
+   "id": "selected-variant/invalid-selection-still-refused",
+   "members": {},
+   "message": "unknown variant 'removed'",
+   "outcome": "refused",
+   "stored": []
+  },
+  {
+   "body": [
+    {
+     "id": "a_result",
+     "kind": "choice",
+     "leader": "selected_variant(z_input) if known(selected_variant(z_input)) else \"unknown\"",
+     "options": [
+      {
+       "key": "unknown",
+       "rows": [
+        {
+         "id": "unknown",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "image",
+       "rows": [
+        {
+         "id": "image",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "mask",
+       "rows": [
+        {
+         "id": "mask",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "video",
+       "rows": [
+        {
+         "id": "video",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "alternate",
+       "rows": [
+        {
+         "id": "alternate",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "id": "z_input",
+     "kind": "input",
+     "required": true,
+     "type": {
+      "kind": "concrete",
+      "types": [
+       "STRING"
+      ]
+     }
+    }
+   ],
+   "choices": {},
+   "id": "selected-variant/refuses-Input",
+   "members": {},
+   "message": "selected_variant() takes the name of a closed TypeChoice input",
+   "outcome": "refused-at-load",
+   "stored": []
+  },
+  {
+   "body": [
+    {
+     "id": "a_result",
+     "kind": "choice",
+     "leader": "selected_variant(z_input) if known(selected_variant(z_input)) else \"unknown\"",
+     "options": [
+      {
+       "key": "unknown",
+       "rows": [
+        {
+         "id": "unknown",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "image",
+       "rows": [
+        {
+         "id": "image",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "mask",
+       "rows": [
+        {
+         "id": "mask",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "video",
+       "rows": [
+        {
+         "id": "video",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "alternate",
+       "rows": [
+        {
+         "id": "alternate",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "id": "z_input",
+     "kind": "typeChoice",
+     "required": false,
+     "type": {
+      "kind": "concrete",
+      "types": [
+       "STRING"
+      ]
+     }
+    }
+   ],
+   "choices": {},
+   "id": "selected-variant/refuses-TypeChoice",
+   "members": {},
+   "message": "selected_variant() takes the name of a closed TypeChoice input",
+   "outcome": "refused-at-load",
+   "stored": []
+  },
+  {
+   "body": [
+    {
+     "id": "a_result",
+     "kind": "choice",
+     "leader": "selected_variant(z_source.z_input) if known(selected_variant(z_source.z_input)) else \"unknown\"",
+     "options": [
+      {
+       "key": "unknown",
+       "rows": [
+        {
+         "id": "unknown",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "image",
+       "rows": [
+        {
+         "id": "image",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "mask",
+       "rows": [
+        {
+         "id": "mask",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "video",
+       "rows": [
+        {
+         "id": "video",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "alternate",
+       "rows": [
+        {
+         "id": "alternate",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "default": false,
+     "id": "enabled",
+     "kind": "input",
+     "required": true,
+     "type": {
+      "kind": "concrete",
+      "types": [
+       "BOOLEAN"
+      ]
+     }
+    },
+    {
+     "id": "z_source",
+     "kind": "choice",
+     "leader": "\"on\" if enabled else \"off\"",
+     "options": [
+      {
+       "key": "on",
+       "rows": [
+        {
+         "id": "z_input",
+         "kind": "use"
+        }
+       ]
+      },
+      {
+       "key": "off",
+       "rows": []
+      }
+     ],
+     "shared": [
+      {
+       "id": "z_input",
+       "kind": "typeChoice",
+       "required": true,
+       "variants": [
+        {
+         "key": "image",
+         "rows": [],
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "IMAGE"
+          ]
+         }
+        },
+        {
+         "key": "mask",
+         "rows": [],
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "MASK"
+          ]
+         }
+        },
+        {
+         "key": "video",
+         "rows": [],
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "VIDEO"
+          ]
+         }
+        },
+        {
+         "key": "alternate",
+         "rows": [],
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "VIDEO"
+          ]
+         }
+        }
+       ]
+      }
+     ]
+    }
+   ],
+   "choices": {
+    "z_source.z_input": "video"
+   },
+   "chose": {
+    "a_result": "unknown",
+    "z_source": "off"
+   },
+   "id": "selected-variant/led-enclosing-choice-inactive",
+   "inputs": [
+    [
+     "enabled",
+     "BOOLEAN",
+     true,
+     false
+    ]
+   ],
+   "members": {},
+   "outcome": "flattened",
+   "outputs": [
+    "a_result.unknown"
+   ],
+   "stored": []
+  },
+  {
+   "body": [
+    {
+     "id": "a_result",
+     "kind": "choice",
+     "leader": "selected_variant(z_source.z_input) if known(selected_variant(z_source.z_input)) else \"unknown\"",
+     "options": [
+      {
+       "key": "unknown",
+       "rows": [
+        {
+         "id": "unknown",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "image",
+       "rows": [
+        {
+         "id": "image",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "mask",
+       "rows": [
+        {
+         "id": "mask",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "video",
+       "rows": [
+        {
+         "id": "video",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "key": "alternate",
+       "rows": [
+        {
+         "id": "alternate",
+         "kind": "output",
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "STRING"
+          ]
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "default": true,
+     "id": "enabled",
+     "kind": "input",
+     "required": true,
+     "type": {
+      "kind": "concrete",
+      "types": [
+       "BOOLEAN"
+      ]
+     }
+    },
+    {
+     "id": "z_source",
+     "kind": "choice",
+     "leader": "\"on\" if enabled else \"off\"",
+     "options": [
+      {
+       "key": "on",
+       "rows": [
+        {
+         "id": "z_input",
+         "kind": "use"
+        }
+       ]
+      },
+      {
+       "key": "off",
+       "rows": []
+      }
+     ],
+     "shared": [
+      {
+       "id": "z_input",
+       "kind": "typeChoice",
+       "required": true,
+       "variants": [
+        {
+         "key": "image",
+         "rows": [],
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "IMAGE"
+          ]
+         }
+        },
+        {
+         "key": "mask",
+         "rows": [],
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "MASK"
+          ]
+         }
+        },
+        {
+         "key": "video",
+         "rows": [],
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "VIDEO"
+          ]
+         }
+        },
+        {
+         "key": "alternate",
+         "rows": [],
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "VIDEO"
+          ]
+         }
+        }
+       ]
+      }
+     ]
+    }
+   ],
+   "choices": {
+    "z_source.z_input": "video"
+   },
+   "chose": {
+    "a_result": "video",
+    "z_source": "on",
+    "z_source.z_input": "video"
+   },
+   "id": "selected-variant/led-enclosing-choice-active",
+   "inputs": [
+    [
+     "enabled",
+     "BOOLEAN",
+     true,
+     true
+    ],
+    [
+     "z_source.z_input",
+     "VIDEO",
+     true,
+     null
+    ]
+   ],
+   "members": {},
+   "outcome": "flattened",
+   "outputs": [
+    "a_result.video"
+   ],
+   "stored": []
+  },
+  {
+   "body": [
+    {
+     "grows": "link",
+     "id": "sources",
+     "keys": {
+      "named": [
+       "first",
+       "second"
+      ]
+     },
+     "kind": "group",
+     "member": [
+      {
+       "id": "a_result",
+       "kind": "choice",
+       "leader": "selected_variant(z_input) if known(selected_variant(z_input)) else \"unknown\"",
+       "options": [
+        {
+         "key": "unknown",
+         "rows": [
+          {
+           "id": "unknown",
+           "kind": "output",
+           "type": {
+            "kind": "concrete",
+            "types": [
+             "STRING"
+            ]
+           }
+          }
+         ]
+        },
+        {
+         "key": "image",
+         "rows": [
+          {
+           "id": "image",
+           "kind": "output",
+           "type": {
+            "kind": "concrete",
+            "types": [
+             "STRING"
+            ]
+           }
+          }
+         ]
+        },
+        {
+         "key": "mask",
+         "rows": [
+          {
+           "id": "mask",
+           "kind": "output",
+           "type": {
+            "kind": "concrete",
+            "types": [
+             "STRING"
+            ]
+           }
+          }
+         ]
+        },
+        {
+         "key": "video",
+         "rows": [
+          {
+           "id": "video",
+           "kind": "output",
+           "type": {
+            "kind": "concrete",
+            "types": [
+             "STRING"
+            ]
+           }
+          }
+         ]
+        },
+        {
+         "key": "alternate",
+         "rows": [
+          {
+           "id": "alternate",
+           "kind": "output",
+           "type": {
+            "kind": "concrete",
+            "types": [
+             "STRING"
+            ]
+           }
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "id": "z_input",
+       "kind": "typeChoice",
+       "required": true,
+       "variants": [
+        {
+         "key": "image",
+         "rows": [],
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "IMAGE"
+          ]
+         }
+        },
+        {
+         "key": "mask",
+         "rows": [],
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "MASK"
+          ]
+         }
+        },
+        {
+         "key": "video",
+         "rows": [],
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "VIDEO"
+          ]
+         }
+        },
+        {
+         "key": "alternate",
+         "rows": [],
+         "type": {
+          "kind": "concrete",
+          "types": [
+           "VIDEO"
+          ]
+         }
+        }
+       ]
+      }
+     ]
+    }
+   ],
+   "choices": {
+    "sources.first.z_input": "video",
+    "sources.second.z_input": "mask"
+   },
+   "chose": {
+    "sources.first.a_result": "video",
+    "sources.first.z_input": "video",
+    "sources.second.a_result": "mask",
+    "sources.second.z_input": "mask"
+   },
+   "id": "selected-variant/member-local-name",
+   "inputs": [
+    [
+     "sources.first.z_input",
+     "VIDEO",
+     true,
+     null
+    ],
+    [
+     "sources.second.z_input",
+     "MASK",
+     true,
+     null
+    ]
+   ],
+   "members": {},
+   "outcome": "flattened",
+   "outputs": [
+    "sources.first.a_result.video",
+    "sources.second.a_result.mask"
+   ],
+   "stored": [
+    [
+     "sources.first.z_input",
+     {
+      "link": true
+     }
+    ],
+    [
+     "sources.second.z_input",
+     {
+      "link": true
+     }
+    ]
+   ]
+  },
+  {
+   "body": [
+    {
+     "id": "result_kind",
+     "kind": "choice",
+     "leader": "\"list\" if areas == \"each_one\" and (selected_variant(z_input) == \"video\" or size == \"as_cropped\") else \"batch\"",
+     "options": [
+      {
+       "key": "batch",
+       "rows": [
+        {
+         "id": "result",
+         "kind": "output",
+         "type": {
+          "kind": "variable",
+          "templateId": "T"
+         }
+        }
+       ]
+      },
+      {
+       "key": "list",
+       "rows": [
+        {
+         "id": "result",
+         "kind": "output",
+         "type": {
+          "element": {
+           "kind": "variable",
+           "templateId": "T"
+          },
+          "kind": "list"
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "default": "each_one",
+     "id": "areas",
+     "kind": "input",
+     "required": true,
+     "type": {
+      "kind": "concrete",
+      "types": [
+       "STRING"
+      ]
+     }
+    },
+    {
+     "default": "set",
+     "id": "size",
+     "kind": "input",
+     "required": true,
+     "type": {
+      "kind": "concrete",
+      "types": [
+       "STRING"
+      ]
+     }
+    },
+    {
+     "id": "z_input",
+     "kind": "typeChoice",
+     "required": true,
+     "typeVariable": "T",
+     "variants": [
+      {
+       "key": "image",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "IMAGE"
+        ]
+       }
+      },
+      {
+       "key": "mask",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "MASK"
+        ]
+       }
+      },
+      {
+       "key": "video",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      },
+      {
+       "key": "alternate",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "choices": {
+    "z_input": "image"
+   },
+   "chose": {
+    "result_kind": "batch",
+    "z_input": "image"
+   },
+   "id": "selected-variant/crop-image-each_one-set",
+   "inputs": [
+    [
+     "areas",
+     "STRING",
+     true,
+     "each_one"
+    ],
+    [
+     "size",
+     "STRING",
+     true,
+     "set"
+    ],
+    [
+     "z_input",
+     "IMAGE",
+     true,
+     null
+    ]
+   ],
+   "members": {},
+   "outcome": "flattened",
+   "outputTypes": [
+    "IMAGE"
+   ],
+   "outputs": [
+    "result_kind.result"
+   ],
+   "stored": [
+    [
+     "z_input",
+     {
+      "link": true
+     }
+    ]
+   ]
+  },
+  {
+   "body": [
+    {
+     "id": "result_kind",
+     "kind": "choice",
+     "leader": "\"list\" if areas == \"each_one\" and (selected_variant(z_input) == \"video\" or size == \"as_cropped\") else \"batch\"",
+     "options": [
+      {
+       "key": "batch",
+       "rows": [
+        {
+         "id": "result",
+         "kind": "output",
+         "type": {
+          "kind": "variable",
+          "templateId": "T"
+         }
+        }
+       ]
+      },
+      {
+       "key": "list",
+       "rows": [
+        {
+         "id": "result",
+         "kind": "output",
+         "type": {
+          "element": {
+           "kind": "variable",
+           "templateId": "T"
+          },
+          "kind": "list"
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "default": "each_one",
+     "id": "areas",
+     "kind": "input",
+     "required": true,
+     "type": {
+      "kind": "concrete",
+      "types": [
+       "STRING"
+      ]
+     }
+    },
+    {
+     "default": "set",
+     "id": "size",
+     "kind": "input",
+     "required": true,
+     "type": {
+      "kind": "concrete",
+      "types": [
+       "STRING"
+      ]
+     }
+    },
+    {
+     "id": "z_input",
+     "kind": "typeChoice",
+     "required": true,
+     "typeVariable": "T",
+     "variants": [
+      {
+       "key": "image",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "IMAGE"
+        ]
+       }
+      },
+      {
+       "key": "mask",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "MASK"
+        ]
+       }
+      },
+      {
+       "key": "video",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      },
+      {
+       "key": "alternate",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "choices": {
+    "z_input": "mask"
+   },
+   "chose": {
+    "result_kind": "batch",
+    "z_input": "mask"
+   },
+   "id": "selected-variant/crop-mask-each_one-set",
+   "inputs": [
+    [
+     "areas",
+     "STRING",
+     true,
+     "each_one"
+    ],
+    [
+     "size",
+     "STRING",
+     true,
+     "set"
+    ],
+    [
+     "z_input",
+     "MASK",
+     true,
+     null
+    ]
+   ],
+   "members": {},
+   "outcome": "flattened",
+   "outputTypes": [
+    "MASK"
+   ],
+   "outputs": [
+    "result_kind.result"
+   ],
+   "stored": [
+    [
+     "z_input",
+     {
+      "link": true
+     }
+    ]
+   ]
+  },
+  {
+   "body": [
+    {
+     "id": "result_kind",
+     "kind": "choice",
+     "leader": "\"list\" if areas == \"each_one\" and (selected_variant(z_input) == \"video\" or size == \"as_cropped\") else \"batch\"",
+     "options": [
+      {
+       "key": "batch",
+       "rows": [
+        {
+         "id": "result",
+         "kind": "output",
+         "type": {
+          "kind": "variable",
+          "templateId": "T"
+         }
+        }
+       ]
+      },
+      {
+       "key": "list",
+       "rows": [
+        {
+         "id": "result",
+         "kind": "output",
+         "type": {
+          "element": {
+           "kind": "variable",
+           "templateId": "T"
+          },
+          "kind": "list"
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "default": "each_one",
+     "id": "areas",
+     "kind": "input",
+     "required": true,
+     "type": {
+      "kind": "concrete",
+      "types": [
+       "STRING"
+      ]
+     }
+    },
+    {
+     "default": "set",
+     "id": "size",
+     "kind": "input",
+     "required": true,
+     "type": {
+      "kind": "concrete",
+      "types": [
+       "STRING"
+      ]
+     }
+    },
+    {
+     "id": "z_input",
+     "kind": "typeChoice",
+     "required": true,
+     "typeVariable": "T",
+     "variants": [
+      {
+       "key": "image",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "IMAGE"
+        ]
+       }
+      },
+      {
+       "key": "mask",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "MASK"
+        ]
+       }
+      },
+      {
+       "key": "video",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      },
+      {
+       "key": "alternate",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "choices": {
+    "z_input": "video"
+   },
+   "chose": {
+    "result_kind": "list",
+    "z_input": "video"
+   },
+   "id": "selected-variant/crop-video-each_one-set",
+   "inputs": [
+    [
+     "areas",
+     "STRING",
+     true,
+     "each_one"
+    ],
+    [
+     "size",
+     "STRING",
+     true,
+     "set"
+    ],
+    [
+     "z_input",
+     "VIDEO",
+     true,
+     null
+    ]
+   ],
+   "members": {},
+   "outcome": "flattened",
+   "outputTypes": [
+    "list<VIDEO>"
+   ],
+   "outputs": [
+    "result_kind.result"
+   ],
+   "stored": [
+    [
+     "z_input",
+     {
+      "link": true
+     }
+    ]
+   ]
+  },
+  {
+   "body": [
+    {
+     "id": "result_kind",
+     "kind": "choice",
+     "leader": "\"list\" if areas == \"each_one\" and (selected_variant(z_input) == \"video\" or size == \"as_cropped\") else \"batch\"",
+     "options": [
+      {
+       "key": "batch",
+       "rows": [
+        {
+         "id": "result",
+         "kind": "output",
+         "type": {
+          "kind": "variable",
+          "templateId": "T"
+         }
+        }
+       ]
+      },
+      {
+       "key": "list",
+       "rows": [
+        {
+         "id": "result",
+         "kind": "output",
+         "type": {
+          "element": {
+           "kind": "variable",
+           "templateId": "T"
+          },
+          "kind": "list"
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "default": "each_one",
+     "id": "areas",
+     "kind": "input",
+     "required": true,
+     "type": {
+      "kind": "concrete",
+      "types": [
+       "STRING"
+      ]
+     }
+    },
+    {
+     "default": "as_cropped",
+     "id": "size",
+     "kind": "input",
+     "required": true,
+     "type": {
+      "kind": "concrete",
+      "types": [
+       "STRING"
+      ]
+     }
+    },
+    {
+     "id": "z_input",
+     "kind": "typeChoice",
+     "required": true,
+     "typeVariable": "T",
+     "variants": [
+      {
+       "key": "image",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "IMAGE"
+        ]
+       }
+      },
+      {
+       "key": "mask",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "MASK"
+        ]
+       }
+      },
+      {
+       "key": "video",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      },
+      {
+       "key": "alternate",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "choices": {
+    "z_input": "image"
+   },
+   "chose": {
+    "result_kind": "list",
+    "z_input": "image"
+   },
+   "id": "selected-variant/crop-image-each_one-as_cropped",
+   "inputs": [
+    [
+     "areas",
+     "STRING",
+     true,
+     "each_one"
+    ],
+    [
+     "size",
+     "STRING",
+     true,
+     "as_cropped"
+    ],
+    [
+     "z_input",
+     "IMAGE",
+     true,
+     null
+    ]
+   ],
+   "members": {},
+   "outcome": "flattened",
+   "outputTypes": [
+    "list<IMAGE>"
+   ],
+   "outputs": [
+    "result_kind.result"
+   ],
+   "stored": [
+    [
+     "z_input",
+     {
+      "link": true
+     }
+    ]
+   ]
+  },
+  {
+   "body": [
+    {
+     "id": "result_kind",
+     "kind": "choice",
+     "leader": "\"list\" if areas == \"each_one\" and (selected_variant(z_input) == \"video\" or size == \"as_cropped\") else \"batch\"",
+     "options": [
+      {
+       "key": "batch",
+       "rows": [
+        {
+         "id": "result",
+         "kind": "output",
+         "type": {
+          "kind": "variable",
+          "templateId": "T"
+         }
+        }
+       ]
+      },
+      {
+       "key": "list",
+       "rows": [
+        {
+         "id": "result",
+         "kind": "output",
+         "type": {
+          "element": {
+           "kind": "variable",
+           "templateId": "T"
+          },
+          "kind": "list"
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "default": "each_one",
+     "id": "areas",
+     "kind": "input",
+     "required": true,
+     "type": {
+      "kind": "concrete",
+      "types": [
+       "STRING"
+      ]
+     }
+    },
+    {
+     "default": "as_cropped",
+     "id": "size",
+     "kind": "input",
+     "required": true,
+     "type": {
+      "kind": "concrete",
+      "types": [
+       "STRING"
+      ]
+     }
+    },
+    {
+     "id": "z_input",
+     "kind": "typeChoice",
+     "required": true,
+     "typeVariable": "T",
+     "variants": [
+      {
+       "key": "image",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "IMAGE"
+        ]
+       }
+      },
+      {
+       "key": "mask",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "MASK"
+        ]
+       }
+      },
+      {
+       "key": "video",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      },
+      {
+       "key": "alternate",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "choices": {
+    "z_input": "mask"
+   },
+   "chose": {
+    "result_kind": "list",
+    "z_input": "mask"
+   },
+   "id": "selected-variant/crop-mask-each_one-as_cropped",
+   "inputs": [
+    [
+     "areas",
+     "STRING",
+     true,
+     "each_one"
+    ],
+    [
+     "size",
+     "STRING",
+     true,
+     "as_cropped"
+    ],
+    [
+     "z_input",
+     "MASK",
+     true,
+     null
+    ]
+   ],
+   "members": {},
+   "outcome": "flattened",
+   "outputTypes": [
+    "list<MASK>"
+   ],
+   "outputs": [
+    "result_kind.result"
+   ],
+   "stored": [
+    [
+     "z_input",
+     {
+      "link": true
+     }
+    ]
+   ]
+  },
+  {
+   "body": [
+    {
+     "id": "result_kind",
+     "kind": "choice",
+     "leader": "\"list\" if areas == \"each_one\" and (selected_variant(z_input) == \"video\" or size == \"as_cropped\") else \"batch\"",
+     "options": [
+      {
+       "key": "batch",
+       "rows": [
+        {
+         "id": "result",
+         "kind": "output",
+         "type": {
+          "kind": "variable",
+          "templateId": "T"
+         }
+        }
+       ]
+      },
+      {
+       "key": "list",
+       "rows": [
+        {
+         "id": "result",
+         "kind": "output",
+         "type": {
+          "element": {
+           "kind": "variable",
+           "templateId": "T"
+          },
+          "kind": "list"
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "default": "each_one",
+     "id": "areas",
+     "kind": "input",
+     "required": true,
+     "type": {
+      "kind": "concrete",
+      "types": [
+       "STRING"
+      ]
+     }
+    },
+    {
+     "default": "as_cropped",
+     "id": "size",
+     "kind": "input",
+     "required": true,
+     "type": {
+      "kind": "concrete",
+      "types": [
+       "STRING"
+      ]
+     }
+    },
+    {
+     "id": "z_input",
+     "kind": "typeChoice",
+     "required": true,
+     "typeVariable": "T",
+     "variants": [
+      {
+       "key": "image",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "IMAGE"
+        ]
+       }
+      },
+      {
+       "key": "mask",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "MASK"
+        ]
+       }
+      },
+      {
+       "key": "video",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      },
+      {
+       "key": "alternate",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "choices": {
+    "z_input": "video"
+   },
+   "chose": {
+    "result_kind": "list",
+    "z_input": "video"
+   },
+   "id": "selected-variant/crop-video-each_one-as_cropped",
+   "inputs": [
+    [
+     "areas",
+     "STRING",
+     true,
+     "each_one"
+    ],
+    [
+     "size",
+     "STRING",
+     true,
+     "as_cropped"
+    ],
+    [
+     "z_input",
+     "VIDEO",
+     true,
+     null
+    ]
+   ],
+   "members": {},
+   "outcome": "flattened",
+   "outputTypes": [
+    "list<VIDEO>"
+   ],
+   "outputs": [
+    "result_kind.result"
+   ],
+   "stored": [
+    [
+     "z_input",
+     {
+      "link": true
+     }
+    ]
+   ]
+  },
+  {
+   "body": [
+    {
+     "id": "result_kind",
+     "kind": "choice",
+     "leader": "\"list\" if areas == \"each_one\" and (selected_variant(z_input) == \"video\" or size == \"as_cropped\") else \"batch\"",
+     "options": [
+      {
+       "key": "batch",
+       "rows": [
+        {
+         "id": "result",
+         "kind": "output",
+         "type": {
+          "kind": "variable",
+          "templateId": "T"
+         }
+        }
+       ]
+      },
+      {
+       "key": "list",
+       "rows": [
+        {
+         "id": "result",
+         "kind": "output",
+         "type": {
+          "element": {
+           "kind": "variable",
+           "templateId": "T"
+          },
+          "kind": "list"
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "default": "around_all",
+     "id": "areas",
+     "kind": "input",
+     "required": true,
+     "type": {
+      "kind": "concrete",
+      "types": [
+       "STRING"
+      ]
+     }
+    },
+    {
+     "default": "set",
+     "id": "size",
+     "kind": "input",
+     "required": true,
+     "type": {
+      "kind": "concrete",
+      "types": [
+       "STRING"
+      ]
+     }
+    },
+    {
+     "id": "z_input",
+     "kind": "typeChoice",
+     "required": true,
+     "typeVariable": "T",
+     "variants": [
+      {
+       "key": "image",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "IMAGE"
+        ]
+       }
+      },
+      {
+       "key": "mask",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "MASK"
+        ]
+       }
+      },
+      {
+       "key": "video",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      },
+      {
+       "key": "alternate",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "choices": {
+    "z_input": "image"
+   },
+   "chose": {
+    "result_kind": "batch",
+    "z_input": "image"
+   },
+   "id": "selected-variant/crop-image-around_all-set",
+   "inputs": [
+    [
+     "areas",
+     "STRING",
+     true,
+     "around_all"
+    ],
+    [
+     "size",
+     "STRING",
+     true,
+     "set"
+    ],
+    [
+     "z_input",
+     "IMAGE",
+     true,
+     null
+    ]
+   ],
+   "members": {},
+   "outcome": "flattened",
+   "outputTypes": [
+    "IMAGE"
+   ],
+   "outputs": [
+    "result_kind.result"
+   ],
+   "stored": [
+    [
+     "z_input",
+     {
+      "link": true
+     }
+    ]
+   ]
+  },
+  {
+   "body": [
+    {
+     "id": "result_kind",
+     "kind": "choice",
+     "leader": "\"list\" if areas == \"each_one\" and (selected_variant(z_input) == \"video\" or size == \"as_cropped\") else \"batch\"",
+     "options": [
+      {
+       "key": "batch",
+       "rows": [
+        {
+         "id": "result",
+         "kind": "output",
+         "type": {
+          "kind": "variable",
+          "templateId": "T"
+         }
+        }
+       ]
+      },
+      {
+       "key": "list",
+       "rows": [
+        {
+         "id": "result",
+         "kind": "output",
+         "type": {
+          "element": {
+           "kind": "variable",
+           "templateId": "T"
+          },
+          "kind": "list"
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "default": "around_all",
+     "id": "areas",
+     "kind": "input",
+     "required": true,
+     "type": {
+      "kind": "concrete",
+      "types": [
+       "STRING"
+      ]
+     }
+    },
+    {
+     "default": "set",
+     "id": "size",
+     "kind": "input",
+     "required": true,
+     "type": {
+      "kind": "concrete",
+      "types": [
+       "STRING"
+      ]
+     }
+    },
+    {
+     "id": "z_input",
+     "kind": "typeChoice",
+     "required": true,
+     "typeVariable": "T",
+     "variants": [
+      {
+       "key": "image",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "IMAGE"
+        ]
+       }
+      },
+      {
+       "key": "mask",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "MASK"
+        ]
+       }
+      },
+      {
+       "key": "video",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      },
+      {
+       "key": "alternate",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "choices": {
+    "z_input": "mask"
+   },
+   "chose": {
+    "result_kind": "batch",
+    "z_input": "mask"
+   },
+   "id": "selected-variant/crop-mask-around_all-set",
+   "inputs": [
+    [
+     "areas",
+     "STRING",
+     true,
+     "around_all"
+    ],
+    [
+     "size",
+     "STRING",
+     true,
+     "set"
+    ],
+    [
+     "z_input",
+     "MASK",
+     true,
+     null
+    ]
+   ],
+   "members": {},
+   "outcome": "flattened",
+   "outputTypes": [
+    "MASK"
+   ],
+   "outputs": [
+    "result_kind.result"
+   ],
+   "stored": [
+    [
+     "z_input",
+     {
+      "link": true
+     }
+    ]
+   ]
+  },
+  {
+   "body": [
+    {
+     "id": "result_kind",
+     "kind": "choice",
+     "leader": "\"list\" if areas == \"each_one\" and (selected_variant(z_input) == \"video\" or size == \"as_cropped\") else \"batch\"",
+     "options": [
+      {
+       "key": "batch",
+       "rows": [
+        {
+         "id": "result",
+         "kind": "output",
+         "type": {
+          "kind": "variable",
+          "templateId": "T"
+         }
+        }
+       ]
+      },
+      {
+       "key": "list",
+       "rows": [
+        {
+         "id": "result",
+         "kind": "output",
+         "type": {
+          "element": {
+           "kind": "variable",
+           "templateId": "T"
+          },
+          "kind": "list"
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "default": "around_all",
+     "id": "areas",
+     "kind": "input",
+     "required": true,
+     "type": {
+      "kind": "concrete",
+      "types": [
+       "STRING"
+      ]
+     }
+    },
+    {
+     "default": "set",
+     "id": "size",
+     "kind": "input",
+     "required": true,
+     "type": {
+      "kind": "concrete",
+      "types": [
+       "STRING"
+      ]
+     }
+    },
+    {
+     "id": "z_input",
+     "kind": "typeChoice",
+     "required": true,
+     "typeVariable": "T",
+     "variants": [
+      {
+       "key": "image",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "IMAGE"
+        ]
+       }
+      },
+      {
+       "key": "mask",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "MASK"
+        ]
+       }
+      },
+      {
+       "key": "video",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      },
+      {
+       "key": "alternate",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "choices": {
+    "z_input": "video"
+   },
+   "chose": {
+    "result_kind": "batch",
+    "z_input": "video"
+   },
+   "id": "selected-variant/crop-video-around_all-set",
+   "inputs": [
+    [
+     "areas",
+     "STRING",
+     true,
+     "around_all"
+    ],
+    [
+     "size",
+     "STRING",
+     true,
+     "set"
+    ],
+    [
+     "z_input",
+     "VIDEO",
+     true,
+     null
+    ]
+   ],
+   "members": {},
+   "outcome": "flattened",
+   "outputTypes": [
+    "VIDEO"
+   ],
+   "outputs": [
+    "result_kind.result"
+   ],
+   "stored": [
+    [
+     "z_input",
+     {
+      "link": true
+     }
+    ]
+   ]
+  },
+  {
+   "body": [
+    {
+     "id": "result_kind",
+     "kind": "choice",
+     "leader": "\"list\" if areas == \"each_one\" and (selected_variant(z_input) == \"video\" or size == \"as_cropped\") else \"batch\"",
+     "options": [
+      {
+       "key": "batch",
+       "rows": [
+        {
+         "id": "result",
+         "kind": "output",
+         "type": {
+          "kind": "variable",
+          "templateId": "T"
+         }
+        }
+       ]
+      },
+      {
+       "key": "list",
+       "rows": [
+        {
+         "id": "result",
+         "kind": "output",
+         "type": {
+          "element": {
+           "kind": "variable",
+           "templateId": "T"
+          },
+          "kind": "list"
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "default": "around_all",
+     "id": "areas",
+     "kind": "input",
+     "required": true,
+     "type": {
+      "kind": "concrete",
+      "types": [
+       "STRING"
+      ]
+     }
+    },
+    {
+     "default": "as_cropped",
+     "id": "size",
+     "kind": "input",
+     "required": true,
+     "type": {
+      "kind": "concrete",
+      "types": [
+       "STRING"
+      ]
+     }
+    },
+    {
+     "id": "z_input",
+     "kind": "typeChoice",
+     "required": true,
+     "typeVariable": "T",
+     "variants": [
+      {
+       "key": "image",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "IMAGE"
+        ]
+       }
+      },
+      {
+       "key": "mask",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "MASK"
+        ]
+       }
+      },
+      {
+       "key": "video",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      },
+      {
+       "key": "alternate",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "choices": {
+    "z_input": "image"
+   },
+   "chose": {
+    "result_kind": "batch",
+    "z_input": "image"
+   },
+   "id": "selected-variant/crop-image-around_all-as_cropped",
+   "inputs": [
+    [
+     "areas",
+     "STRING",
+     true,
+     "around_all"
+    ],
+    [
+     "size",
+     "STRING",
+     true,
+     "as_cropped"
+    ],
+    [
+     "z_input",
+     "IMAGE",
+     true,
+     null
+    ]
+   ],
+   "members": {},
+   "outcome": "flattened",
+   "outputTypes": [
+    "IMAGE"
+   ],
+   "outputs": [
+    "result_kind.result"
+   ],
+   "stored": [
+    [
+     "z_input",
+     {
+      "link": true
+     }
+    ]
+   ]
+  },
+  {
+   "body": [
+    {
+     "id": "result_kind",
+     "kind": "choice",
+     "leader": "\"list\" if areas == \"each_one\" and (selected_variant(z_input) == \"video\" or size == \"as_cropped\") else \"batch\"",
+     "options": [
+      {
+       "key": "batch",
+       "rows": [
+        {
+         "id": "result",
+         "kind": "output",
+         "type": {
+          "kind": "variable",
+          "templateId": "T"
+         }
+        }
+       ]
+      },
+      {
+       "key": "list",
+       "rows": [
+        {
+         "id": "result",
+         "kind": "output",
+         "type": {
+          "element": {
+           "kind": "variable",
+           "templateId": "T"
+          },
+          "kind": "list"
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "default": "around_all",
+     "id": "areas",
+     "kind": "input",
+     "required": true,
+     "type": {
+      "kind": "concrete",
+      "types": [
+       "STRING"
+      ]
+     }
+    },
+    {
+     "default": "as_cropped",
+     "id": "size",
+     "kind": "input",
+     "required": true,
+     "type": {
+      "kind": "concrete",
+      "types": [
+       "STRING"
+      ]
+     }
+    },
+    {
+     "id": "z_input",
+     "kind": "typeChoice",
+     "required": true,
+     "typeVariable": "T",
+     "variants": [
+      {
+       "key": "image",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "IMAGE"
+        ]
+       }
+      },
+      {
+       "key": "mask",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "MASK"
+        ]
+       }
+      },
+      {
+       "key": "video",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      },
+      {
+       "key": "alternate",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "choices": {
+    "z_input": "mask"
+   },
+   "chose": {
+    "result_kind": "batch",
+    "z_input": "mask"
+   },
+   "id": "selected-variant/crop-mask-around_all-as_cropped",
+   "inputs": [
+    [
+     "areas",
+     "STRING",
+     true,
+     "around_all"
+    ],
+    [
+     "size",
+     "STRING",
+     true,
+     "as_cropped"
+    ],
+    [
+     "z_input",
+     "MASK",
+     true,
+     null
+    ]
+   ],
+   "members": {},
+   "outcome": "flattened",
+   "outputTypes": [
+    "MASK"
+   ],
+   "outputs": [
+    "result_kind.result"
+   ],
+   "stored": [
+    [
+     "z_input",
+     {
+      "link": true
+     }
+    ]
+   ]
+  },
+  {
+   "body": [
+    {
+     "id": "result_kind",
+     "kind": "choice",
+     "leader": "\"list\" if areas == \"each_one\" and (selected_variant(z_input) == \"video\" or size == \"as_cropped\") else \"batch\"",
+     "options": [
+      {
+       "key": "batch",
+       "rows": [
+        {
+         "id": "result",
+         "kind": "output",
+         "type": {
+          "kind": "variable",
+          "templateId": "T"
+         }
+        }
+       ]
+      },
+      {
+       "key": "list",
+       "rows": [
+        {
+         "id": "result",
+         "kind": "output",
+         "type": {
+          "element": {
+           "kind": "variable",
+           "templateId": "T"
+          },
+          "kind": "list"
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "default": "around_all",
+     "id": "areas",
+     "kind": "input",
+     "required": true,
+     "type": {
+      "kind": "concrete",
+      "types": [
+       "STRING"
+      ]
+     }
+    },
+    {
+     "default": "as_cropped",
+     "id": "size",
+     "kind": "input",
+     "required": true,
+     "type": {
+      "kind": "concrete",
+      "types": [
+       "STRING"
+      ]
+     }
+    },
+    {
+     "id": "z_input",
+     "kind": "typeChoice",
+     "required": true,
+     "typeVariable": "T",
+     "variants": [
+      {
+       "key": "image",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "IMAGE"
+        ]
+       }
+      },
+      {
+       "key": "mask",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "MASK"
+        ]
+       }
+      },
+      {
+       "key": "video",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      },
+      {
+       "key": "alternate",
+       "rows": [],
+       "type": {
+        "kind": "concrete",
+        "types": [
+         "VIDEO"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "choices": {
+    "z_input": "video"
+   },
+   "chose": {
+    "result_kind": "batch",
+    "z_input": "video"
+   },
+   "id": "selected-variant/crop-video-around_all-as_cropped",
+   "inputs": [
+    [
+     "areas",
+     "STRING",
+     true,
+     "around_all"
+    ],
+    [
+     "size",
+     "STRING",
+     true,
+     "as_cropped"
+    ],
+    [
+     "z_input",
+     "VIDEO",
+     true,
+     null
+    ]
+   ],
+   "members": {},
+   "outcome": "flattened",
+   "outputTypes": [
+    "VIDEO"
+   ],
+   "outputs": [
+    "result_kind.result"
+   ],
+   "stored": [
+    [
+     "z_input",
+     {
+      "link": true
+     }
+    ]
+   ]
+  },
+  {
+   "body": [
+    {
      "grows": "link",
      "id": "images",
      "keys": {

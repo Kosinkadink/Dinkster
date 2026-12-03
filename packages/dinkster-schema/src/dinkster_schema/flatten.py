@@ -586,6 +586,78 @@ class _Flattener:
                         held.discard(name)
         return names, where, inputs, unknown, files
 
+    def type_choices_at(self, frames: Sequence[_Frame]) -> frozenset[str]:
+        found: set[str] = set()
+        for frame in frames:
+            own = formula_names(frame.rows)
+            found.difference_update(own.names)
+            found.update(own.type_choices)
+        return frozenset(found)
+
+    def variant_key(self, choice: TypeChoice, path: str) -> str | None:
+        return (
+            choice.default
+            if self.formulas and choice.default is not None and path not in self.stored_ids
+            else self.choices.get(path, choice.default)
+        )
+
+    def choice_key(self, choice: Choice, path: str, frames: Sequence[_Frame]) -> str | None:
+        if choice.leader is None or not self.at_hand:
+            return self.choices.get(path)
+        self.reading_choices.add(path)
+        try:
+            outcome = self.evaluate(choice.leader, frames)
+        finally:
+            self.reading_choices.remove(path)
+        if isinstance(outcome, str) and choice.option(outcome) is not None:
+            return outcome
+        if outcome is None and not choice.required:
+            return None
+        return choice.options[0].key
+
+    def selected_variant(self, path: str, frames: Sequence[_Frame]) -> object:
+        """Read active declaration state without relying on the row traversal order."""
+
+        def walk(
+            rows: tuple[BodyRow | Use, ...], scopes: tuple[_Frame, ...], parts: list[str]
+        ) -> object:
+            for row in scope_rows(rows):
+                if _row_id(row) != parts[0]:
+                    continue
+                here = scopes[-1].prefix + parts[0]
+                if isinstance(row, TypeChoice):
+                    key = self.variant_key(row, here)
+                    variant = None if key is None else row.variant(key)
+                    if variant is None:
+                        return UNKNOWN
+                    if len(parts) == 1:
+                        return key
+                    inner = (*row.rows, *variant.rows)
+                    return walk(inner, (*scopes, _Frame(f"{here}.", inner)), parts[1:])
+                if isinstance(row, Choice) and len(parts) > 1:
+                    if here in self.reading_choices:
+                        return UNKNOWN
+                    key = self.choice_key(row, here, scopes)
+                    if key is not None and row.option(key) is not None:
+                        inner = option_rows(row, key)
+                        return walk(inner, (*scopes, _Frame(f"{here}.", inner)), parts[1:])
+                if isinstance(row, Group) and row.member is not None and len(parts) > 2:
+                    if parts[1] in self.discovered(here):
+                        assert row.keys is not None
+                        position = _key_position(row.keys, parts[1])
+                        return walk(
+                            row.member,
+                            (
+                                *scopes,
+                                _Frame(f"{here}.{parts[1]}.", row.member, position, parts[1]),
+                            ),
+                            parts[2:],
+                        )
+                return UNKNOWN
+            return UNKNOWN
+
+        return walk(frames[0].rows, (frames[0],), path.split("."))
+
     def choice_leader(
         self, path: str, frames: Sequence[_Frame]
     ) -> tuple[Formula, tuple[_Frame, ...]] | None:
@@ -644,6 +716,7 @@ class _Flattener:
             tables=self.tables,
             derived=self.derived,
             in_member=any(frame.index is not None for frame in frames),
+            type_choices=self.type_choices_at(frames),
         )
         reads: set[str] = set()
         paths: set[str] = set()
@@ -843,10 +916,16 @@ class _Flattener:
             tables=self.tables,
             derived=self.derived,
             in_member=member is not None,
+            type_choices=self.type_choices_at(frames),
         )
         fact_reads: dict[tuple[str, str], Callable[[], object]] = {
             key: lambda value=value: value for key, value in facts.items()
         }
+        for name in scope.type_choices:
+            path = where[name]
+            fact_reads["selected_variant", name] = lambda path=path: self.selected_variant(
+                path, frames
+            )
         if self.list_count_of is not None:
             read_count = self.list_count_of
             for name in inputs - unknown:
@@ -1022,16 +1101,8 @@ class _Flattener:
 
     def choice(self, choice: Choice, path: str, member: str | None, required: bool) -> None:
         stored = self.choices.get(path)
-        key: str | None = stored
+        key = self.choice_key(choice, path, self.frames)
         if choice.leader is not None and self.at_hand:
-            # A leader that fails or reads unknown gives the first option.
-            outcome = self.evaluate(choice.leader)
-            if isinstance(outcome, str) and choice.option(outcome) is not None:
-                key = outcome
-            elif outcome is None and not choice.required:
-                key = None
-            else:
-                key = choice.options[0].key
             if stored is not None and stored != key:
                 raise FlattenError(f"choice '{path}' is led by a formula; {stored!r} was stored")
         if key is None:
@@ -1151,11 +1222,7 @@ class _Flattener:
                 self.rows(choice.rows, f"{path}.", member=member, required=required)
                 self.frames.pop()
             return
-        key = (
-            choice.default
-            if self.formulas and choice.default is not None and path not in self.stored_ids
-            else self.choices.get(path, choice.default)
-        )
+        key = self.variant_key(choice, path)
         if key is None:
             if choice.required:
                 raise FlattenError(f"required type choice '{path}' has no stored variant")

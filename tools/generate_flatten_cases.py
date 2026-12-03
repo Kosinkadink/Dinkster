@@ -335,8 +335,185 @@ MEMBER_DEFAULT = (
 )
 
 
+def selected_variant_cases() -> list[dict[str, object]]:
+    variants = (
+        Variant("image", TypeExpr.concrete(IMAGE_TYPE)),
+        Variant("mask", TypeExpr.concrete(MASK_TYPE)),
+        Variant("video", TypeExpr.concrete(VIDEO_TYPE)),
+        Variant("alternate", TypeExpr.concrete(VIDEO_TYPE)),
+    )
+    result = Choice(
+        "a_result",
+        options=tuple(
+            Option(key, rows=(Output(key, STRING),))
+            for key in ("unknown", "image", "mask", "video", "alternate")
+        ),
+        leader=Formula(
+            'selected_variant(z_input) if known(selected_variant(z_input)) else "unknown"'
+        ),
+    )
+    found: list[dict[str, object]] = []
+    for key, type_id in (
+        ("image", IMAGE_TYPE),
+        ("mask", MASK_TYPE),
+        ("video", VIDEO_TYPE),
+        ("alternate", VIDEO_TYPE),
+    ):
+        for linked in (False, True):
+            found.append(
+                case(
+                    f"selected-variant/{key}-{'linked' if linked else 'retained'}",
+                    (result, TypeChoice("z_input", variants=variants)),
+                    stored={"z_input": LINK} if linked else {},
+                    choices={"z_input": key},
+                    inputs=[row("z_input", type_id)],
+                    outputs=[f"a_result.{key}"],
+                    chose={"a_result": key, "z_input": key},
+                )
+            )
+    found.append(
+        case(
+            "selected-variant/effective-default-overrides-retained-key-without-input",
+            (result, TypeChoice("z_input", variants=variants, default="image")),
+            choices={"z_input": "video"},
+            inputs=[row("z_input", IMAGE_TYPE)],
+            outputs=["a_result.image"],
+            chose={"a_result": "image", "z_input": "image"},
+        )
+    )
+    found.append(
+        case(
+            "selected-variant/no-selection-is-unknown",
+            (result, TypeChoice("z_input", variants=variants, required=False)),
+            outputs=["a_result.unknown"],
+            chose={"a_result": "unknown"},
+        )
+    )
+    found.append(
+        case(
+            "selected-variant/invalid-selection-still-refused",
+            (result, TypeChoice("z_input", variants=variants)),
+            choices={"z_input": "removed"},
+            refused="unknown variant 'removed'",
+        )
+    )
+    for pin in (Input("z_input", STRING), TypeChoice("z_input", type=STRING, required=False)):
+        found.append(
+            case(
+                f"selected-variant/refuses-{type(pin).__name__}",
+                (result, pin),
+                refused_at_load="selected_variant() takes the name of a closed TypeChoice input",
+            )
+        )
+    for active in (False, True):
+        source = Choice(
+            "z_source",
+            shared=(TypeChoice("z_input", variants=variants),),
+            options=(Option("on", rows=(Use("z_input"),)), Option("off")),
+            leader=Formula('"on" if enabled else "off"'),
+        )
+        scoped_result = Choice(
+            "a_result",
+            options=result.options,
+            leader=Formula(
+                "selected_variant(z_source.z_input) "
+                'if known(selected_variant(z_source.z_input)) else "unknown"'
+            ),
+        )
+        answer = "video" if active else "unknown"
+        found.append(
+            case(
+                f"selected-variant/led-enclosing-choice-{'active' if active else 'inactive'}",
+                (
+                    scoped_result,
+                    Input("enabled", TypeExpr.concrete(CORE_BOOLEAN), default=active),
+                    source,
+                ),
+                choices={"z_source.z_input": "video"},
+                inputs=[row("enabled", CORE_BOOLEAN, True, active)]
+                + ([row("z_source.z_input", VIDEO_TYPE)] if active else []),
+                outputs=[f"a_result.{answer}"],
+                chose={"a_result": answer, "z_source": "on" if active else "off"}
+                | ({"z_source.z_input": "video"} if active else {}),
+            )
+        )
+    found.append(
+        case(
+            "selected-variant/member-local-name",
+            (
+                Group(
+                    "sources",
+                    member=(result, TypeChoice("z_input", variants=variants)),
+                    keys=Named(("first", "second")),
+                ),
+            ),
+            stored={"sources.first.z_input": LINK, "sources.second.z_input": LINK},
+            choices={"sources.first.z_input": "video", "sources.second.z_input": "mask"},
+            inputs=[
+                row("sources.first.z_input", VIDEO_TYPE),
+                row("sources.second.z_input", MASK_TYPE),
+            ],
+            outputs=["sources.first.a_result.video", "sources.second.a_result.mask"],
+            chose={
+                "sources.first.a_result": "video",
+                "sources.first.z_input": "video",
+                "sources.second.a_result": "mask",
+                "sources.second.z_input": "mask",
+            },
+        )
+    )
+    for key, type_id, size, areas, answer, output_type in (
+        ("image", IMAGE_TYPE, "set", "each_one", "batch", "IMAGE"),
+        ("mask", MASK_TYPE, "set", "each_one", "batch", "MASK"),
+        ("video", VIDEO_TYPE, "set", "each_one", "list", "list<VIDEO>"),
+        ("image", IMAGE_TYPE, "as_cropped", "each_one", "list", "list<IMAGE>"),
+        ("mask", MASK_TYPE, "as_cropped", "each_one", "list", "list<MASK>"),
+        ("video", VIDEO_TYPE, "as_cropped", "each_one", "list", "list<VIDEO>"),
+        ("image", IMAGE_TYPE, "set", "around_all", "batch", "IMAGE"),
+        ("mask", MASK_TYPE, "set", "around_all", "batch", "MASK"),
+        ("video", VIDEO_TYPE, "set", "around_all", "batch", "VIDEO"),
+        ("image", IMAGE_TYPE, "as_cropped", "around_all", "batch", "IMAGE"),
+        ("mask", MASK_TYPE, "as_cropped", "around_all", "batch", "MASK"),
+        ("video", VIDEO_TYPE, "as_cropped", "around_all", "batch", "VIDEO"),
+    ):
+        value_type = TypeExpr.variable("T")
+        entry = case(
+            f"selected-variant/crop-{key}-{areas}-{size}",
+            (
+                Choice(
+                    "result_kind",
+                    options=(
+                        Option("batch", rows=(Output("result", value_type),)),
+                        Option("list", rows=(Output("result", TypeExpr.list_of(value_type)),)),
+                    ),
+                    leader=Formula(
+                        '"list" if areas == "each_one" and '
+                        '(selected_variant(z_input) == "video" or size == "as_cropped") '
+                        'else "batch"'
+                    ),
+                ),
+                Input("areas", STRING, default=areas),
+                Input("size", STRING, default=size),
+                TypeChoice("z_input", variants=variants, type_variable="T"),
+            ),
+            stored={"z_input": LINK},
+            choices={"z_input": key},
+            inputs=[
+                row("areas", CORE_STRING, True, areas),
+                row("size", CORE_STRING, True, size),
+                row("z_input", type_id),
+            ],
+            outputs=["result_kind.result"],
+            chose={"result_kind": answer, "z_input": key},
+        )
+        entry["outputTypes"] = [output_type]
+        found.append(entry)
+    return found
+
+
 def cases() -> list[dict[str, object]]:
     return [
+        *selected_variant_cases(),
         case(
             "group-of-values/ids-are-group-dot-key-in-run-order",
             (Group("images", value=Input("image", STRING), keys=Numbered("image", start=0)),),
