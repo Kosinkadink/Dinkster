@@ -3156,6 +3156,7 @@ def test_project_installation_choice_and_usage_share_saved_and_unbound_projects(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from dinkster_library import LibraryClient
+    from filelock import FileLock, Timeout
 
     monkeypatch.delenv("DINKSTER_LIBRARY_ROOT", raising=False)
     libraries = [tmp_path / "library-a", tmp_path / "library-b"]
@@ -3211,6 +3212,15 @@ def test_project_installation_choice_and_usage_share_saved_and_unbound_projects(
                 assert await response.json() == {"root": str(root), "projects": expected}
             choice = "/supervisor/projects/unassigned-decoy/installation"
             assert (await (await client.get(choice)).json())["root"] == str(roots[0])
+            ownership = set(libraries[0].glob("helper-*.lock"))
+            assert len(ownership) == 1
+            for response in await asyncio.gather(*(client.get(choice) for _ in range(5))):
+                assert response.status == 200
+                assert (await response.json())["root"] == str(roots[0])
+            assert set(libraries[0].glob("helper-*.lock")) == ownership
+            for path in ownership:
+                with pytest.raises(Timeout):
+                    FileLock(path, preserve_lock_file=True).acquire(timeout=0)
             changed = await client.put(choice, json={"root": str(roots[2]), "revision": 1})
             assert changed.status == 200
             saved = await changed.json()
