@@ -304,6 +304,29 @@ def _validate_regions(data: bytes, _metadata: Mapping[str, object]) -> None:
     decode_regions(data)
 
 
+def _regions_meta(value: object) -> Mapping[str, object]:
+    regions = cast(Regions, value)
+    fields: set[str] = set()
+    count = 0
+    for frame in regions.frames:
+        count += len(frame)
+        for item in frame:
+            fields.update(item.properties)
+            for name, part in (
+                ("label", item.label),
+                ("score", item.score),
+                ("mask", item.mask),
+                ("id", item.track_id),
+            ):
+                if part is not None:
+                    fields.add(name)
+    return {
+        "region_count": count,
+        "region_frames": len(regions.frames),
+        "region_fields": sorted(fields),
+    }
+
+
 def register_region_type(registry: TypeRegistry) -> TypeSpec:
     if REGION_TYPE in registry:
         return registry.spec(REGION_TYPE)
@@ -311,6 +334,7 @@ def register_region_type(registry: TypeRegistry) -> TypeSpec:
         REGION_TYPE,
         encode=encode_regions,
         decode=decode_regions,
+        meta=_regions_meta,
         validate_encoded=_validate_regions,
         asset_references_complete=True,
     )
