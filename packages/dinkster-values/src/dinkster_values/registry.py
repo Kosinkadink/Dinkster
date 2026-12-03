@@ -1460,7 +1460,7 @@ def register_core_types(registry: TypeRegistry) -> None:
         validate_encoded=_validate_json_encoded,
     )
     # Dictionaries, arrays and json values read as a JSON document in the
-    # browser; key order is kept as the node gave it.
+    # browser.
     for type_id in (DICT_TYPE, ARRAY_TYPE, JSON_TYPE):
         registry.register_rendition(type_id, "json", mime="application/json", render=_render_json)
     register_histogram_type(registry)
