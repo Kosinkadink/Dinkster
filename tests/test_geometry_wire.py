@@ -243,7 +243,7 @@ def test_shape_subdivides_survives_ordinary_hosts_and_cache_restart(
 
 
 @pytest.mark.parametrize(
-    "type_id", ("GEOMETRY", "FACE_LANDMARKS", "MHR_POSE_DATA", "KIMODO_POSE_DATA")
+    "type_id", ("GEOMETRY", "DA3_GEOMETRY", "FACE_LANDMARKS", "MHR_POSE_DATA", "KIMODO_POSE_DATA")
 )
 def test_vision_packets_preserve_native_containers_and_optional_fields(type_id: str) -> None:
     import numpy as np
@@ -263,7 +263,7 @@ def test_vision_packets_preserve_native_containers_and_optional_fields(type_id: 
         "presence": np.float32(0.375),
         "score": 0.625,
     }
-    if type_id == "GEOMETRY":
+    if type_id in {"GEOMETRY", "DA3_GEOMETRY"}:
         packet: Any = {
             "depth": torch.arange(12, dtype=torch.float64).reshape(2, 2, 3),
             "image": torch.arange(36, dtype=torch.float32).reshape(2, 2, 3, 3),
