@@ -60,6 +60,8 @@ from dinkster_values.tuples import parse_tuple_type_id, tuple_type_id
 
 from .names import validate_name
 from .replace import ReplacementRule
+from .replace_join import JoinReplacementRule
+from .replace_repeat import RepeatReplacementRule
 
 if TYPE_CHECKING:
     from .body import (
@@ -2553,6 +2555,10 @@ class NodeSchema:
     replacement engine (mirror of Dinkster-Frontend replace/model.ts); like
     deprecation, lifecycle metadata that never joins the schema signature -
     shipping migration advice must not invalidate caches."""
+    import_rules: tuple[RepeatReplacementRule | JoinReplacementRule, ...] = ()
+    """Import-only graph rewrites, published alongside ordinary replacements.
+    They consume foreign nodes, not saved native nodes, and never
+    participate in graph-admission or document-load migration."""
     search_terms: tuple[str, ...] = ()
     """Extra names node search also matches when offering this type
     (ComfyUI's search-alias concept): legacy class names, synonyms,
