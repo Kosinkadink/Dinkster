@@ -209,8 +209,10 @@ def _widget_descriptor_to_wire(
             encoded = _number_constraint_to_wire(constraint, wire_version)
             if encoded is not None:
                 number_wire[field] = encoded
-        if widget.round is not None:
-            number_wire["round"] = widget.round
+        if widget.precision is not None:
+            number_wire["precision"] = widget.precision
+        if widget.multiple is not None:
+            number_wire["multiple"] = widget.multiple
         if widget.display is not None:
             number_wire["display"] = widget.display
         if widget.special:
@@ -568,7 +570,7 @@ def _widget_descriptor_from_wire(
     if kind == "NUMBER":
         if strict:
             allowed = {"type", "min", "max", "step"}
-            allowed.update(("display", "round", "offset", "special", "reason"))
+            allowed.update(("display", "precision", "multiple", "offset", "special", "reason"))
             _reject_unknown_fields(widget_data, frozenset(allowed), "NUMBER widget")
         bounds: dict[str, Any] = {}
         for field in ("min", "max", "step", "offset"):
@@ -580,13 +582,8 @@ def _widget_descriptor_from_wire(
                 if isinstance(raw, dict)
                 else _number_constraint_from_wire(raw, field, wire_version)
             )
-        round_value = widget_data.get("round")
-        if (
-            "round" in widget_data
-            and round_value is not False
-            and type(round_value) not in (int, float)
-        ):
-            raise ValueError("NUMBER widget round must be False or a number")
+        precision = widget_data.get("precision")
+        multiple = widget_data.get("multiple")
         display = widget_data.get("display")
         if "display" in widget_data:
             if type(display) is not str:
@@ -609,7 +606,8 @@ def _widget_descriptor_from_wire(
             min=bounds["min"],
             max=bounds["max"],
             step=bounds["step"],
-            round=cast("int | float | Literal[False] | None", round_value),
+            precision=cast("int | None", precision),
+            multiple=cast("int | float | None", multiple),
             display=cast("Any", display),
             offset=bounds["offset"],
             special=special,
