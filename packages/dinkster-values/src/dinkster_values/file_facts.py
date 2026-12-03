@@ -78,13 +78,22 @@ def decoded_file_facts(
     return {}, None
 
 
+def picture_rate(fps: float) -> Fraction:
+    """The rate a picture before a run places frames at: the nearest fraction to
+    `fps` with a denominator of at most 1001, which recovers 24000/1001 and
+    30000/1001 from their decimals. The frontend's `pictureRate` in
+    `packages/app/src/media-before-run.ts` (Dinkster-Frontend) follows the same
+    rule; change both together."""
+    return Fraction(str(fps)).limit_denominator(1001)
+
+
 def _uneven_frames(handle: BinaryIO, facts: dict[str, int | float]) -> int:
-    """How many frames' timestamps differ from frame i at round((start + i / fps)
+    """How many frames' timestamps differ from frame i at round((start + i / rate)
     ticks), counted from the stream's packets without decoding pictures and from
-    the same decimal numbers the facts give, so a picture reading them agrees."""
+    the same numbers and rate rule a picture before a run uses, so they agree."""
     import av
 
-    rate = Fraction(str(facts["fps"]))
+    rate = picture_rate(cast(float, facts["fps"]))
     ticks = Fraction(str(facts["tickRate"]))
     origin = math.floor(Fraction(str(facts["startTime"])) * ticks + Fraction(1, 2))
     handle.seek(0)

@@ -66,6 +66,23 @@ def test_video_exact_frames_and_audio_duration(tmp_path: Path) -> None:
     facts, _ = decoded_file_facts(io.BytesIO(uneven.getvalue()), "video/x-matroska")
     assert facts["frames"] == 5 and facts["tickRate"] == 1000.0
     assert cast(int, facts["unevenFrames"]) > 0
+    # Evenly timed at 24000/1001 fps on millisecond ticks counts as even: the
+    # rate is recovered from its decimal before frames are placed.
+    even = io.BytesIO()
+    with av.open(even, "w", format="matroska") as opened:
+        output = cast(Any, opened)
+        stream = output.add_stream("ffv1", rate=Fraction(24000, 1001))
+        stream.width, stream.height, stream.pix_fmt = 32, 16, "bgr0"
+        for index in range(90):
+            frame = av.VideoFrame.from_ndarray(
+                np.full((16, 32, 3), index, dtype=np.uint8), format="rgb24"
+            )
+            for packet in stream.encode(frame):
+                output.mux(packet)
+        for packet in stream.encode():
+            output.mux(packet)
+    facts, _ = decoded_file_facts(io.BytesIO(even.getvalue()), "video/x-matroska")
+    assert (facts["frames"], facts["unevenFrames"]) == (90, 0)
     path = tmp_path / "incorrect-extension.txt"
     buffer = io.BytesIO()
     with av.open(buffer, "w", format="mp4") as opened:
