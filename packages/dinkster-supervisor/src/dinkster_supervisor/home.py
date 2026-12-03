@@ -501,12 +501,6 @@ class LibraryReaders:
                 if error.code in {"disconnected", "timeout"}:
                     self._clients.pop(key)[0].close()
                 raise
-            finally:
-                if key in self._clients:
-                    try:
-                        self._clients[key] = (helper, self._database_identity(library))
-                    except OSError:
-                        self._clients.pop(key)[0].close()
 
     def retire(self) -> None:
         with self._lock:
