@@ -259,7 +259,8 @@ def test_identity_replacement_offers_only_the_options_a_use_names() -> None:
 
 
 def test_a_fields_change_applies_only_steps_that_set_fields_and_may_read_previous() -> None:
-    from dinkster_schema.body import Button, Choice, Formula, Option, Reset, Set, Toggle
+    from dinkster_schema import elaborate
+    from dinkster_schema.body import Button, Choice, Formula, Option, Reset, Set, Toggle, Use
     from dinkster_schema.model import Input, NodeSchema, TypeExpr
     from dinkster_schema.wire import schema_from_wire, schema_signature, schema_to_wire
 
@@ -277,6 +278,59 @@ def test_a_fields_change_applies_only_steps_that_set_fields_and_may_read_previou
         NodeSchema("test.toggle", body=(x, Choice("unit", unit.options, on_edit=(Toggle("x"),))))
     with pytest.raises(ValueError, match="previous"):
         NodeSchema("test.button", body=(x, Button("convert", "Convert", steps=convert)))
+
+    inherited = (Reset("x"),)
+    replaced = (Set("x", Formula("previous(x) + x")),)
+    shared = Input("unit", float_type, default=1.0, on_edit=inherited)
+    placed = Choice(
+        "box",
+        shared=(shared, x),
+        options=(
+            Option("inherit", rows=(Use("unit"), Use("x"))),
+            Option("replace", rows=(Use("unit", on_edit=replaced), Use("x"))),
+            Option("clear", rows=(Use("unit", on_edit=()), Use("x"))),
+        ),
+        default="replace",
+    )
+    for selection, expected in (("inherit", inherited), ("replace", replaced), ("clear", ())):
+        restored = schema_from_wire(schema_to_wire(NodeSchema("test.placed", body=(placed,))))
+        effective = elaborate(restored, {}, slot_variants={"box": selection})
+        assert (
+            next(field for field in effective.inputs if field.id == "box.unit").on_edit == expected
+        )
+
+    for override, expected in (
+        (Use("unit"), replaced),
+        (Use("unit", on_edit=()), ()),
+        (Use("unit", on_edit=inherited), inherited),
+    ):
+        outer = Choice(
+            "mode",
+            shared=(placed,),
+            options=(Option("crop", rows=(Use("box", inside=(override,)),)),),
+        )
+        restored = schema_from_wire(schema_to_wire(NodeSchema("test.inner", body=(outer,))))
+        effective = elaborate(restored, {}, slot_variants={"mode": "crop", "mode.box": "replace"})
+        assert (
+            next(field for field in effective.inputs if field.id == "mode.box.unit").on_edit
+            == expected
+        )
+
+    for target in (Input("field", float_type), Choice("field", (Option("one"),))):
+        steps = (Toggle("field"),) if isinstance(target, Input) else ()
+        with pytest.raises(
+            ValueError, match="Toggle is not allowed|on_edit applies to a shared input"
+        ):
+            NodeSchema(
+                "test.refused",
+                body=(
+                    Choice(
+                        "mode",
+                        shared=(target,),
+                        options=(Option("one", rows=(Use("field", on_edit=steps),)),),
+                    ),
+                ),
+            )
 
 
 def test_input_and_output_labels_and_visible_take_formulas_outside_the_signature() -> None:
