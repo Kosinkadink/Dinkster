@@ -517,9 +517,9 @@ or none of them.
 Contracts and requirements are checked before execution. A host/API contract
 mismatch, missing or incompatible capability, duplicate capability provider,
 or dependency cycle refuses the candidate composition.
-Dependencies determine provider ordering but do not grant Python imports
-between pack implementations; share behavior through registered ids or a
-deliberately versioned library.
+Pack dependencies determine provider ordering and permit imports of public
+helpers. Capability requirements do not grant Python imports between pack
+implementations.
 
 Every resolved composition has one canonical digest over its mode, pack
 versions, artifact digests, and requirement-to-provider mapping. Production
