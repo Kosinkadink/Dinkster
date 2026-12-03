@@ -151,10 +151,11 @@ def pytest_sessionstart(session: pytest.Session) -> None:
 def _isolate_dinkster_home(
     monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
 ) -> None:
-    # Setup binds new installations to the library in the Dinkster home folder,
-    # so a test that sets none up must never reach the user's own.
-    if "DINKSTER_HOME" not in os.environ:
-        monkeypatch.setenv("DINKSTER_HOME", str(tmp_path_factory.mktemp("dinkster-home")))
+    # Fixture engines must not share a caller's library or artifact-store registry.
+    home = tmp_path_factory.mktemp("dinkster-home")
+    (home / "model-settings.json").write_text(json.dumps({"locations": []}))
+    monkeypatch.setenv("DINKSTER_HOME", str(home))
+    monkeypatch.setenv("XDG_DATA_HOME", str(home / "xdg"))
 
 
 @pytest.fixture(autouse=True)
