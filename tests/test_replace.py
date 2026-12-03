@@ -542,6 +542,54 @@ def test_reference_check_flags_unknown_static_ids() -> None:
     assert by_ref["missing_out"].ref_kind == "output"
 
 
+def test_same_type_replacement_checks_historical_rows_and_selected_outputs() -> None:
+    node_type = "images.load"
+    rule = ReplacementRule(
+        from_type=node_type,
+        from_signature="old-interface",
+        source_body=(Input("folder", INT), Output("images", INT)),
+        cases=(
+            ReplacementCase.build(
+                node_type,
+                inputs={"path": MappingSource.copy("folder")},
+                outputs={"load_as.images": "images"},
+                slot_variants={"load_as": "list"},
+            ),
+        ),
+    )
+    target = NodeSchema(
+        node_type,
+        body=(
+            Input("path", INT),
+            Choice(
+                "load_as",
+                options=(
+                    Option("list", rows=(Output("images", TypeExpr.list_of(INT)),)),
+                    Option("batch", rows=(Output("batch", INT),)),
+                ),
+                default="list",
+            ),
+            Group("parts", value=Output("part", INT), keys=Named(("first",))),
+        ),
+        replacements=(rule,),
+    )
+    assert validate_replacement_references({node_type: target}) == ()
+
+    for output, predecessor in (
+        ("load_as.batch", "images"),
+        ("parts.first", "images"),
+        ("load_as.images", "missing"),
+    ):
+        invalid_case = dataclasses.replace(rule.cases[0], outputs=((output, predecessor),))
+        invalid = dataclasses.replace(
+            target, replacements=(dataclasses.replace(rule, cases=(invalid_case,)),)
+        )
+        problems = validate_replacement_references({node_type: invalid})
+        assert len(problems) == 1
+        assert problems[0].ref == (predecessor if predecessor == "missing" else output)
+        assert problems[0].ref_kind == "output"
+
+
 @pytest.mark.parametrize(
     "ref",
     [
