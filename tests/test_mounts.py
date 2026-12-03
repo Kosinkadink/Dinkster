@@ -2845,12 +2845,12 @@ def test_project_input_choices_route_uploads_and_survive_restart(tmp_path: Path)
                             response = await client.post(
                                 "/api/assets",
                                 params={"scope": "local", "project": project, "name": "first.txt"},
-                                data=project.encode(),
+                                data=b"first " + project.encode(),
                             )
                             assert response.status == 201, await response.text()
                             assert (
                                 tmp_path / project / "input" / "first.txt"
-                            ).read_bytes() == project.encode()
+                            ).read_bytes() == b"first " + project.encode()
                             response = await client.put(
                                 f"/api/mounts/projects/{project}",
                                 json={

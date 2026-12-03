@@ -304,6 +304,34 @@ class AssetWriter:
             )
         return ref
 
+    def find_identical(
+        self, target: object, digest: str, *, size: int, media_type: str
+    ) -> AssetRef | None:
+        """The file already in the target's folder whose bytes have this digest."""
+        require_digest(digest)
+        parsed = self._validated_named_target(target, size)
+        root = self._authority.writable_root(_mount(parsed))
+        folder = root.joinpath(*Path(parsed.subfolder).parts)
+        if not folder.is_dir():
+            return None
+        self._require_contained(root, folder, parsed)
+        for path in sorted(folder.iterdir()):
+            if path.name.startswith(".") or path.is_symlink() or not path.is_file():
+                continue
+            try:
+                if path.stat().st_size != size or digest_file_with_record(path)[0] != digest:
+                    continue
+            except (AssetError, OSError):
+                continue
+            return AssetRef(
+                digest,
+                path.name,
+                size,
+                media_type,
+                f"{MOUNT_NAMESPACE}/{parsed.mount}/{path.relative_to(root).as_posix()}",
+            )
+        return None
+
     def save_model_stream(
         self,
         target: object,

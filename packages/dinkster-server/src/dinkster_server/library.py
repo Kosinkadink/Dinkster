@@ -1200,6 +1200,17 @@ async def _ingest_file_upload(
                     )
                     if target.mount not in library.project_folders_for(project).mounts:
                         raise AssetError("upload folder was removed from this project")
+                    # Adding the same bytes to a folder again uses the copy
+                    # already there and records no second observation of it.
+                    stored = library.upload_writer.find_identical(
+                        target, digest, size=received, media_type=media_type
+                    )
+                    if stored is not None:
+                        if grant is not None:
+                            library.store.grant_media_result(grant, temporary_path)
+                        else:
+                            library.store.grant_asset(scope, digest, temporary_path)
+                        return stored, False
                     with temporary_path.open("rb") as source:
                         ref = library.upload_writer.save_named_stream(
                             target,
