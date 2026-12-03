@@ -2094,6 +2094,7 @@ class _FormulaCheck:
         while pending:
             row = pending.pop()
             if isinstance(row, Use):
+                self.check(_own_fields(row, frozenset({"on_edit", "inside"})), scope)
                 self.row(apply_use(sources[row.id], row), scope)
             elif isinstance(row, (Section, Row)):
                 pending.extend(row.rows)

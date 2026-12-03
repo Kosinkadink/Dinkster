@@ -2332,7 +2332,7 @@ def _use_to_wire(use: body.Use, wire_version: int) -> dict[str, object]:
     if use.required is not body.UNSET:
         wire["required"] = use.required
     if use.on_edit is not body.UNSET:
-        wire["onEdit"] = _steps_to_wire(use.on_edit, wire_version)
+        wire["onEdit"] = _steps_to_wire(cast("tuple[body.Step, ...]", use.on_edit), wire_version)
     if use.only is not None:
         wire["only"] = list(use.only)
     if use.inside:
