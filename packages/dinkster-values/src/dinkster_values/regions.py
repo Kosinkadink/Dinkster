@@ -96,6 +96,34 @@ class RegionItem:
             box = Region(0, 0, 0, 0)
         return cls(box, label, score, mask, track_id)
 
+    def to_mask(self, width: int, height: int) -> Any:
+        """Full-frame coverage, preserving soft values when resizing an outline."""
+        if type(width) is not int or type(height) is not int or min(width, height) <= 0:
+            raise ValueError("mask dimensions must be positive integers")
+        np = region_numpy()
+        if self.mask is None:
+            mask = np.zeros((height, width), dtype=np.float32)
+            box = self.box
+            if box.width > 0 and box.height > 0:
+                left = math.floor(min(max(box.x, 0), width))
+                top = math.floor(min(max(box.y, 0), height))
+                right = math.ceil(min(max(box.right, 0), width))
+                bottom = math.ceil(min(max(box.bottom, 0), height))
+                mask[top:bottom, left:right] = 1
+            return mask
+        pixels = self.mask.unpack() if isinstance(self.mask, PackedRegionMask) else self.mask
+        if pixels.shape == (height, width):
+            return pixels.astype(np.float32, copy=True)
+        source_height, source_width = pixels.shape
+        ys = np.clip((np.arange(height) + 0.5) * source_height / height - 0.5, 0, source_height - 1)
+        xs = np.clip((np.arange(width) + 0.5) * source_width / width - 0.5, 0, source_width - 1)
+        y0, x0 = np.floor(ys).astype(np.int64), np.floor(xs).astype(np.int64)
+        y1, x1 = np.minimum(y0 + 1, source_height - 1), np.minimum(x0 + 1, source_width - 1)
+        wy, wx = (ys - y0).astype(np.float32)[:, None], (xs - x0).astype(np.float32)[None, :]
+        top = pixels[y0[:, None], x0] * (1 - wx) + pixels[y0[:, None], x1] * wx
+        bottom = pixels[y1[:, None], x0] * (1 - wx) + pixels[y1[:, None], x1] * wx
+        return np.asarray(top * (1 - wy) + bottom * wy, dtype=np.float32)
+
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, RegionItem):
             return NotImplemented
