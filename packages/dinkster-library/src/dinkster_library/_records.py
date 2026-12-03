@@ -168,6 +168,11 @@ class Records:
                         "id TEXT PRIMARY KEY,opened TEXT NOT NULL)"
                     )
                     db.execute(
+                        "CREATE TABLE IF NOT EXISTS created_project_folders ("
+                        "mount TEXT PRIMARY KEY,project TEXT NOT NULL,path TEXT NOT NULL,"
+                        "device INTEGER NOT NULL,inode INTEGER NOT NULL)"
+                    )
+                    db.execute(
                         "CREATE TABLE IF NOT EXISTS resolver_configuration ("
                         "id INTEGER PRIMARY KEY CHECK(id=1),document TEXT NOT NULL)"
                     )
@@ -456,6 +461,19 @@ class Records:
                     make_directory(
                         parent / kind, created_folders if created_folders is not None else []
                     )
+                    folder = parent / kind
+                    if created_folders is not None and folder in created_folders:
+                        identity = folder.stat(follow_symlinks=False)
+                        self.db.execute(
+                            "INSERT INTO created_project_folders VALUES (?,?,?,?,?)",
+                            (
+                                selections[f"{kind}s"],
+                                identifier,
+                                str(folder),
+                                identity.st_dev,
+                                identity.st_ino,
+                            ),
+                        )
             except (OSError, ValueError) as exc:
                 raise LibraryError("invalid", f"cannot create project folders: {exc}") from exc
             values = cast("dict[str, object]", projects["values"])
@@ -576,6 +594,11 @@ class Records:
             from ._settings import model_preferences
 
             return model_preferences(operation, arguments)
+        if operation.startswith("folders.created."):
+            from ._folder_removal import folder_operation
+
+            with self._references.writing():
+                return folder_operation(self, operation, arguments)
         if operation.startswith(("settings.", "folders.", "cleanup.policy.")):
             from ._settings import preferences
 

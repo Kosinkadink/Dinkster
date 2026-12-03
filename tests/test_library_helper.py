@@ -4864,6 +4864,86 @@ def test_asset_browse_groups_aliases_and_binds_scope_project_and_filters(tmp_pat
     assert not (tmp_path / "empty-assets" / "library.sqlite").exists()
 
 
+def test_folder_removal_preserves_user_folders_used_folders_and_link_targets(
+    tmp_path: Path,
+) -> None:
+    project_root = tmp_path / "film"
+    project_root.mkdir()
+    user_folder = project_root / "output"
+    user_folder.mkdir()
+    user_file = user_folder / "user.txt"
+    user_file.write_bytes(b"user-owned")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_file = outside / "untouched.txt"
+    outside_file.write_bytes(b"keep outside")
+    with LibraryClient(tmp_path / "library") as helper:
+        helper.call("projects.register", id="film", filesFolder=str(project_root))
+        helper.call("projects.register", id="other", name="Other project")
+        own_folder = project_root / "input"
+        (own_folder / "inside.txt").write_bytes(b"remove inside")
+        (own_folder / "outside-link").symlink_to(outside, target_is_directory=True)
+        rows = cast("list[dict[str, object]]", helper.call("folders.created.list")["folders"])
+        owned = next(row for row in rows if row["id"] == "film-input")
+        assert owned["createdByProject"] == "film"
+        assert owned["files"] == 2 and owned["bytes"] == len(b"remove inside")
+        with pytest.raises(LibraryError) as used:
+            helper.call("folders.created.delete", id="film-input")
+        assert used.value.code == "busy"
+        assert (own_folder / "inside.txt").read_bytes() == b"remove inside"
+        folders = cast("dict[str, object]", helper.call("folders.projects.get")["folders"])
+        helper.call(
+            "folders.projects.patch",
+            revision=folders["revision"],
+            patch={"projects": {"film": [], "other": ["film-input"]}},
+            remove=[["inputs", "film"], ["outputs", "film"]],
+        )
+        with pytest.raises(LibraryError) as used_elsewhere:
+            helper.call("folders.created.delete", id="film-input")
+        assert used_elsewhere.value.code == "busy"
+        folders = cast("dict[str, object]", helper.call("folders.projects.get")["folders"])
+        helper.call(
+            "folders.projects.patch",
+            revision=folders["revision"],
+            patch={"projects": {"other": []}},
+        )
+        with pytest.raises(LibraryError) as not_created:
+            helper.call("folders.created.delete", id="film-output")
+        assert not_created.value.code == "invalid"
+        assert user_file.read_bytes() == b"user-owned"
+        grants = cast("dict[str, object]", helper.call("folders.grants.get")["folders"])
+        helper.call(
+            "folders.grants.patch",
+            revision=grants["revision"],
+            patch={"mounts": {"film-input": {"path": str(user_folder)}}},
+        )
+        with pytest.raises(LibraryError) as redirected:
+            helper.call("folders.created.delete", id="film-input")
+        assert redirected.value.code == "invalid"
+        assert user_file.read_bytes() == b"user-owned"
+        grants = cast("dict[str, object]", helper.call("folders.grants.get")["folders"])
+        helper.call(
+            "folders.grants.patch",
+            revision=grants["revision"],
+            patch={"mounts": {"film-input": {"path": str(own_folder)}}},
+        )
+        assert helper.call("folders.created.delete", id="film-input") == {
+            "removed": True,
+            "remainingFiles": 0,
+        }
+        assert not own_folder.exists()
+        assert outside_file.read_bytes() == b"keep outside"
+        assert user_file.read_bytes() == b"user-owned"
+    with LibraryClient(tmp_path / "library") as helper:
+        assert "film-input" not in {
+            row["id"]
+            for row in cast(
+                "list[dict[str, object]]", helper.call("folders.created.list")["folders"]
+            )
+        }
+        assert user_file.read_bytes() == b"user-owned"
+
+
 def test_project_registration_allocates_known_folders_and_retains_them(
     tmp_path: Path,
 ) -> None:
