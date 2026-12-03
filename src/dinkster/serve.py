@@ -2777,6 +2777,11 @@ def _serve(
                 }
             )
 
+        async def folder_places(_request: web.Request) -> web.Response:
+            # Only Home browses the host filesystem; standalone forms accept typed paths.
+            return web.json_response({"places": []})
+
+        app.router.add_get("/supervisor/folders/places", folder_places)
         add_account_routes(app, account)
         app.router.add_get("/api/security", security_status)
         app.router.add_post("/api/security/answers", security_answer)
