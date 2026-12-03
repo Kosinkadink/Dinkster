@@ -2468,6 +2468,96 @@ def test_project_runs_record_managed_snapshot_without_reassigning(
     run_scenario(scenario())
 
 
+def test_project_deletion_stops_runs_and_board_sessions_before_removing_records(
+    tmp_path: Path,
+) -> None:
+    from dinkster_server.projects import add_project_routes
+
+    from dinkster.serve import _add_collaboration_routes
+
+    async def scenario() -> None:
+        started, cancelling, released = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def prepare(project: str) -> None:
+            if project == "film":
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    cancelling.set()
+                    await released.wait()
+                    raise
+
+        app = create_app(make_engine, SCHEMAS, prepare_project_run=prepare)
+        add_project_routes(app, tmp_path, engine_version="0.0.17")
+        assert _add_collaboration_routes(app, tmp_path / "sessions.sqlite")
+        async with TestClient(TestServer(app)) as client:
+            for identifier in ("film", "other"):
+                assert (await client.post("/api/projects", json={"id": identifier})).status == 200
+            body = {
+                "clientId": "client",
+                "jobId": "running",
+                "project": "film",
+                "graph": {"nodes": {"echo": {"nodeType": "test.echo", "inputs": {"text": "x"}}}},
+                "targets": ["echo"],
+            }
+            assert (await client.post("/api/jobs", json=body)).status == 202
+            await started.wait()
+            assert (await client.post("/api/queue/pause")).status == 200
+            for job, project in (("pending", "film"), ("kept", "other")):
+                assert (
+                    await client.post("/api/jobs", json=body | {"jobId": job, "project": project})
+                ).status == 202
+            board = {
+                "documentId": "board-one",
+                "documentKind": "board",
+                "snapshot": {
+                    "format": "dinkster-board",
+                    "formatVersion": 1,
+                    "lineage": "board-one",
+                    "items": {},
+                    "order": [],
+                },
+            }
+            sessions: dict[str, str] = {}
+            for project in ("film", "other"):
+                response = await client.post(
+                    "/api/sessions", json=board | {"scope": f"shared:board:{project}"}
+                )
+                assert response.status == 201, await response.text()
+                sessions[project] = (await response.json())["sessionId"]
+            socket = await client.ws_connect(f"/api/sessions/{sessions['film']}/events")
+            assert (await socket.receive_json())["type"] == "session"
+            deleting = asyncio.ensure_future(
+                client.delete("/api/projects/film", json={"revision": 1})
+            )
+            try:
+                await cancelling.wait()
+                assert not deleting.done()
+                assert (await client.post("/api/jobs", json=body | {"jobId": "late"})).status == 400
+                assert (
+                    await client.post("/api/sessions", json=board | {"scope": "shared:board:film"})
+                ).status == 409
+            finally:
+                released.set()
+            response = await deleting
+            assert response.status == 200, await response.text()
+            assert await response.json() == {"deleted": True}
+            assert await socket.receive_json() == {"type": "session_closed"}
+            await socket.close()
+            for job in ("running", "pending"):
+                assert (await client.get(f"/api/jobs/client/{job}")).status == 404
+            assert (await client.get("/api/jobs/client/kept")).status == 200
+            assert (await client.get(f"/api/sessions/{sessions['film']}")).status == 404
+            assert (await client.get(f"/api/sessions/{sessions['other']}")).status == 200
+            assert (
+                await client.post("/api/sessions", json=board | {"scope": "shared:board:film"})
+            ).status == 404
+            assert await (await client.get("/api/projects/film")).json() == {"project": None}
+
+    run_scenario(scenario())
+
+
 @pytest.mark.parametrize("change", ["cancel", "delete", "environment"])
 def test_queued_project_run_rechecks_association_before_execution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
@@ -2506,7 +2596,11 @@ def test_queued_project_run_rechecks_association_before_execution(
             elif change == "delete":
                 deleted = await client.delete("/api/projects/film", json={"revision": 1})
                 assert deleted.status == 200
-                project = (await deleted.json())["project"]
+                assert await deleted.json() == {"deleted": True}
+                assert (await client.get("/api/jobs/client/run")).status == 404
+                assert await (await client.get("/api/projects/film")).json() == {"project": None}
+                assert (await client.post("/api/queue/resume")).status == 200
+                return
             else:
                 changed = await client.patch(
                     "/api/projects/film",

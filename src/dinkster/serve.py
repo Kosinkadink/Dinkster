@@ -207,6 +207,8 @@ def _validate_collaboration_snapshot(
 
 def _add_collaboration_routes(app: web.Application, database: Path | None) -> bool:
     """Ask the optional collaboration package to register its server extension."""
+    from dinkster_server.projects import PROJECT_SESSIONS_KEY, PROJECTS_KEY, project_is_deleting
+
     try:
         collab = importlib.import_module("dinkster_collab")
     except ModuleNotFoundError as error:
@@ -230,6 +232,15 @@ def _add_collaboration_routes(app: web.Application, database: Path | None) -> bo
             return number_write_refusal(before, after, app[STATE_KEY].schemas, held)
 
     def admit_document(request: web.Request, scope: str, kind: str, document: object) -> None:
+        if scope.startswith("shared:board:"):
+            identifier = scope.removeprefix("shared:board:")
+            if project_is_deleting(app, identifier):
+                raise web.HTTPConflict(text="project deletion is in progress")
+            helper = app.get(PROJECTS_KEY)
+            if helper is not None:
+                project = helper.sync.call("projects.get", id=identifier)["project"]
+                if project is None or cast("dict[str, object]", project)["deleted"]:
+                    raise web.HTTPNotFound(text="project is unavailable")
         if not isinstance(document, dict):
             return
         document = cast("dict[str, object]", document)
@@ -305,6 +316,15 @@ def _add_collaboration_routes(app: web.Application, database: Path | None) -> bo
         write_check=NumberLimits(),
         document_admission=admit_document,
     )
+
+    class BoardSessions:
+        def count(self, identifier: str) -> int:
+            return len(app[collab.SESSIONS_KEY].sessions(f"shared:board:{identifier}"))
+
+        async def close(self, identifier: str) -> None:
+            await collab.close_scope(app, f"shared:board:{identifier}")
+
+    app[PROJECT_SESSIONS_KEY] = BoardSessions()
     return True
 
 

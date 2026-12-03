@@ -519,6 +519,21 @@ class JobQueue:
             job.task.cancel()  # _run_job's handler marks it cancelled
         return job
 
+    async def remove_project(self, project: str) -> None:
+        """Stop a project's work, settle its publications, then forget its jobs."""
+        jobs = [job for job in self.jobs() if job.project == project]
+        for job in jobs:
+            self.cancel(job.key.client_id, job.key.job_id)
+        await asyncio.gather(
+            *(job.task for job in jobs if job.task is not None), return_exceptions=True
+        )
+        self._history = deque(job for job in self._history if job.project != project)
+        for job in jobs:
+            self._by_run.pop(job.run_id, None)
+            if self._jobs.get(job.key) is job:
+                del self._jobs[job.key]
+                del self._order[job.key]
+
     def status(self) -> dict[str, object]:
         return {
             "queued": len(self._pending),

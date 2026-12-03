@@ -10,7 +10,7 @@ import re
 from collections.abc import AsyncIterator, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import cast
+from typing import Protocol, cast
 
 from aiohttp import web
 from dinkster_assets import AssetError, AssetRef, LibraryRecord
@@ -22,6 +22,20 @@ from .library import json_body
 PROJECTS_KEY: web.AppKey[AsyncLibraryClient] = web.AppKey("library_helper", AsyncLibraryClient)
 ACTIVE_ENVIRONMENT_KEY: web.AppKey[dict[str, str] | None] = web.AppKey("active_environment")
 INSTALLATION_ENVIRONMENTS_KEY: web.AppKey[frozenset[str]] = web.AppKey("installation_environments")
+_DELETING_PROJECTS_KEY: web.AppKey[set[str]] = web.AppKey("deleting_projects")
+
+
+class ProjectSessions(Protocol):
+    def count(self, identifier: str) -> int: ...
+
+    async def close(self, identifier: str) -> None: ...
+
+
+PROJECT_SESSIONS_KEY: web.AppKey[ProjectSessions] = web.AppKey("project_sessions")
+
+
+def project_is_deleting(app: web.Application, identifier: object) -> bool:
+    return isinstance(identifier, str) and identifier in app.get(_DELETING_PROJECTS_KEY, set[str]())
 
 
 class ProjectEnvironmentError(ValueError):
@@ -34,7 +48,7 @@ async def project_for_run(app: web.Application, identifier: str) -> dict[str, ob
         return None
     result = await client.call("projects.get", id=identifier)
     project = cast("dict[str, object] | None", result["project"])
-    if project is None or project["deleted"]:
+    if project is None or project["deleted"] or project_is_deleting(app, identifier):
         raise ValueError("project is unavailable")
     previous = cast("dict[str, object] | None", project["environment"])
     environment = app.get(ACTIVE_ENVIRONMENT_KEY)
@@ -55,6 +69,8 @@ async def project_for_run(app: web.Application, identifier: str) -> dict[str, ob
 
 
 async def record_project_run(app: web.Application, identifier: str, started_at: float) -> None:
+    if project_is_deleting(app, identifier):
+        return
     while (project := await project_for_run(app, identifier)) is not None:
         environment = app[ACTIVE_ENVIRONMENT_KEY]
         if environment is None:
@@ -91,15 +107,20 @@ async def record_project_run(app: web.Application, identifier: str, started_at: 
                 raise
 
 
-async def validate_project(request: web.Request, project: object) -> None:
+async def validate_project(request: web.Request, project: object) -> str | None:
     client = request.app.get(PROJECTS_KEY)
     if client is None:
         return
     try:
         result = await client.call("projects.get", id=project)
         selected = result["project"]
-        if selected is None or cast("dict[str, object]", selected)["deleted"]:
+        if (
+            selected is None
+            or cast("dict[str, object]", selected)["deleted"]
+            or project_is_deleting(request.app, project)
+        ):
             raise web.HTTPBadRequest(text="project is unavailable")
+        return cast(str, cast("dict[str, object]", selected)["uid"])
     except LibraryError as error:
         if error.code == "invalid":
             raise web.HTTPBadRequest(text=str(error)) from error
@@ -292,6 +313,42 @@ async def project_request(request: web.Request) -> web.Response:
             request = request.clone(client_max_size=MAX_MESSAGE)
         body = {} if request.method == "GET" else await json_body(request)
         operation, arguments = project_call(request.method, identifier, request.query, body)
+        if request.method != "GET" and project_is_deleting(request.app, identifier):
+            return web.json_response({"error": "project deletion is in progress"}, status=409)
+        if operation == "projects.delete":
+            assert identifier is not None
+            deleting = request.app[_DELETING_PROJECTS_KEY]
+            if identifier in deleting:
+                return web.json_response({"error": "project deletion is in progress"}, status=409)
+            project = cast(
+                "dict[str, object] | None",
+                (await client.call("projects.get", id=identifier))["project"],
+            )
+            if project is None:
+                return web.json_response({"error": "project does not exist"}, status=404)
+            if identifier == "default":
+                return web.json_response(
+                    {"error": "the default project cannot be deleted"}, status=400
+                )
+            if type(body.get("revision")) is not int or body["revision"] != project["revision"]:
+                return web.json_response(
+                    {"error": "project changed; read it again before deleting"}, status=409
+                )
+            if identifier in deleting:
+                return web.json_response({"error": "project deletion is in progress"}, status=409)
+            deleting.add(identifier)
+            try:
+                from .app import STATE_KEY
+
+                state = request.app[STATE_KEY]
+                await state.queue.remove_project(identifier)
+                state.prune_job_state()
+                sessions = request.app.get(PROJECT_SESSIONS_KEY)
+                if sessions is not None:
+                    await sessions.close(identifier)
+                return web.json_response(await client.call(operation, **arguments))
+            finally:
+                deleting.discard(identifier)
         result = await client.call(operation, **arguments)
         return web.json_response(result)
     except ValueError as error:
@@ -305,6 +362,7 @@ def add_project_routes(
     app: web.Application, root: Path | LibraryClient, *, engine_version: str
 ) -> None:
     environment: dict[str, str] | None = None
+    app[_DELETING_PROJECTS_KEY] = set()
 
     async def active_environment(request: web.Request) -> web.Response:
         return web.json_response({"environment": environment})
