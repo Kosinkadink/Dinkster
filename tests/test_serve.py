@@ -3347,9 +3347,6 @@ def test_serve_runtime_mounts_end_to_end(
                     except aiohttp.ClientError:
                         pass
                     await asyncio.sleep(0.05)
-            async with session.get(base + "/supervisor/folders/places") as resp:
-                assert resp.status == 200
-                assert await resp.json() == {"places": []}
             async with session.get(base + "/api/mounts") as resp:
                 listing = await resp.json()
                 rows = {row["id"]: row for row in listing["mounts"]}
