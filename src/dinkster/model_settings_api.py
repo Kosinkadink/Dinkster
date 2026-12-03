@@ -192,6 +192,7 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
             children = await run_owned_thread(lambda: folder_children(path))
         except ValueError as exc:
             return error_response(exc)
+        require_operator(request, write=True)
         return web.json_response(
             {"path": str(path), "children": children, "knownKinds": sorted(MODEL_FOLDERS)},
             headers={"Cache-Control": "no-store"},

@@ -178,7 +178,12 @@ def location_path(raw: object) -> Path:
     """The path checks for a model folder an operator names, when added or inspected."""
     if not isinstance(raw, str) or not raw:
         raise ValueError("model location path must not be empty")
-    path = Path(raw).expanduser()
+    if "\0" in raw:
+        raise ValueError("model location path must not contain a NUL character")
+    try:
+        path = Path(raw).expanduser()
+    except RuntimeError:
+        raise ValueError("model location path must be absolute") from None
     if not path.is_absolute():
         raise ValueError("model location path must be absolute")
     return path

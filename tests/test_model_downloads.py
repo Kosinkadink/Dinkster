@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import sys
 from collections.abc import Generator
 from contextlib import contextmanager
 from http.client import HTTPMessage
@@ -2960,7 +2961,7 @@ def test_model_child_discovery_is_authorized_bounded_and_revision_checked(
             }
             for missing, reason in (
                 (tmp_path / "absent", "missing"),
-                (root / "plain.bin", "read-failed"),
+                (root / "plain.bin", "changed" if sys.platform == "win32" else "read-failed"),
             ):
                 response = await client.post("/api/models/inspect", json={"path": str(missing)})
                 assert response.status == 200
@@ -2977,6 +2978,10 @@ def test_model_child_discovery_is_authorized_bounded_and_revision_checked(
                 [str(root)],
             ):
                 assert (await client.post("/api/models/inspect", json=body)).status == 400, body
+            if sys.platform != "win32":
+                unknown_home = {"path": "~no-such-user-for-inspect/models"}
+                response = await client.post("/api/models/inspect", json=unknown_home)
+                assert response.status == 400
             for caller, error in (
                 ("viewer", "capability-required"),
                 ("agent", "capability-required"),
