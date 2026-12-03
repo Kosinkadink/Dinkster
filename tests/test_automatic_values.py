@@ -2244,7 +2244,15 @@ def test_queue_uses_the_same_source_facts_as_asset_metadata(tmp_path: Path, kind
                             output.mux(packet)
                     for packet in stream.encode():
                         output.mux(packet)
-                expected = {"width": 32, "height": 16, "frames": 7, "fps": 25.0, "duration": 0.28}
+                expected = {
+                    "width": 32,
+                    "height": 16,
+                    "frames": 7,
+                    "fps": 25.0,
+                    "duration": 0.28,
+                    "tickRate": 12800.0,
+                    "startTime": 0.0,
+                }
             elif kind == "audio":
                 with wave.open(source, "wb") as audio:
                     audio.setparams((1, 2, 8000, 0, "NONE", "not compressed"))

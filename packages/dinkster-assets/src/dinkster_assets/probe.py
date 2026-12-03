@@ -111,7 +111,7 @@ def probe_cached(path: Path, digest: str, cache_root: Path) -> dict[str, object]
     scope and confirm local presence before reading even an existing answer.
     """
     hex_digest = require_digest(digest).split(":", 1)[1]
-    root = cache_root / "v2" / hex_digest[:2]
+    root = cache_root / "v3" / hex_digest[:2]
     root.mkdir(parents=True, exist_ok=True)
     target = root / f"{hex_digest}.json"
     with FileLock(root / f"{hex_digest}.lock"):
