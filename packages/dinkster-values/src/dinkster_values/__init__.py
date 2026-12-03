@@ -115,6 +115,7 @@ from .builtin_types import (
     NOISE_TYPE,
     OPTICAL_FLOW_TYPE,
     PHOTOMAKER_TYPE,
+    POINTS_TYPE,
     POSE_KEYPOINT_TYPE,
     POSE_TYPE,
     REGION_TYPE,
@@ -131,7 +132,6 @@ from .builtin_types import (
     STYLE_MODEL_TYPE,
     SVG_TYPE,
     TIMESTEPS_RANGE_TYPE,
-    TRACKS_TYPE,
     UPSCALE_MODEL_TYPE,
     VAE_TYPE,
     VECTOR_TYPE,
@@ -276,6 +276,7 @@ from .model3d_codec import (
     validate_model3d_encoded,
 )
 from .pins import ResourcePins
+from .points import Point, Points, coerce_points, register_points_type
 from .registry import (
     INLINE_STRING_CAP,
     BufferEncoding,
@@ -526,7 +527,6 @@ __all__ = [
     "TIMELINE_ACTIVE_FRAME_LIMIT_BYTES",
     "TIMELINE_AUDIO_WINDOW_LIMIT_BYTES",
     "TIMESTEPS_RANGE_TYPE",
-    "TRACKS_TYPE",
     "UPSCALE_MODEL_TYPE",
     "WAN_CAMERA_EMBEDDING_TYPE",
     "TRELLIS2_SPARSE_DECODE_ALIGNMENT_BYTES",
@@ -674,6 +674,11 @@ __all__ = [
     "MediaStream",
     "Curve",
     "register_curve_type",
+    "POINTS_TYPE",
+    "Point",
+    "Points",
+    "coerce_points",
+    "register_points_type",
     "register_video_edit_type",
     "curve",
     "timeline_video",
