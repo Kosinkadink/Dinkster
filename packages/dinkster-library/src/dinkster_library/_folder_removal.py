@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import stat
+import sys
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
@@ -26,6 +27,8 @@ def _unlinked(path: Path) -> bool:
 
 @contextmanager
 def _directory(path: Path) -> Generator[int]:
+    if sys.platform == "win32":
+        raise LibraryError("invalid", "descriptor-based folder traversal is unavailable")
     descriptor = os.open(path.anchor, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         for part in path.parts[1:]:
@@ -38,6 +41,8 @@ def _directory(path: Path) -> Generator[int]:
 
 
 def _walk(descriptor: int, *, remove: bool = False) -> tuple[int, int]:
+    if sys.platform == "win32":
+        raise LibraryError("invalid", "descriptor-based folder traversal is unavailable")
     files = size = 0
     for name in os.listdir(descriptor):
         identity = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
