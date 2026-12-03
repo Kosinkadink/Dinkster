@@ -61,7 +61,14 @@ def _equal_value(left: object, right: object) -> bool:
     return type(cast("object", left)) is type(right) and left == right
 
 
-_UNION_STAMPS: dict[type, str] = {bool: "BOOLEAN", int: "INT", float: "FLOAT", str: "STRING"}
+_UNION_STAMPS: dict[type, str] = {
+    bool: "BOOLEAN",
+    int: "INT",
+    float: "FLOAT",
+    str: "STRING",
+    dict: "json",
+    list: "json",
+}
 
 
 def _stored_value(node: GraphNode, input_id: str) -> tuple[bool, object]:
