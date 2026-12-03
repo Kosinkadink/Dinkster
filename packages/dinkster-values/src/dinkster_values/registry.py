@@ -1402,6 +1402,13 @@ def _coerce_absent(obj: object) -> None:
         raise TypeError("core.absent expects None")
 
 
+def _render_json(obj: object) -> bytes:
+    try:
+        return json.dumps(obj, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError) as error:
+        raise RenditionUnavailable("the value holds parts that are not JSON") from error
+
+
 def register_core_types(registry: TypeRegistry) -> None:
     """Primitives are envelope types like everything else (hazard H2)."""
     # Imported here because curve depends on this module's TypeRegistry.
@@ -1452,6 +1459,10 @@ def register_core_types(registry: TypeRegistry) -> None:
         meta=_json_meta,
         validate_encoded=_validate_json_encoded,
     )
+    # Dictionaries, arrays and json values read as a JSON document in the
+    # browser; key order is kept as the node gave it.
+    for type_id in (DICT_TYPE, ARRAY_TYPE, JSON_TYPE):
+        registry.register_rendition(type_id, "json", mime="application/json", render=_render_json)
     register_histogram_type(registry)
     register_curve_type(registry)
     register_points_type(registry)
