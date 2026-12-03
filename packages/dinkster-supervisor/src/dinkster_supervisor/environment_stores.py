@@ -234,8 +234,11 @@ def register_installation(store: Path, pointer: Path, roots: list[Path]) -> None
     entries[str(pointer)] = sorted(members)
     # Projects must still find their installation after old release folders are pruned.
     identities = store_environment_identities(store)
+    history = store_installation_history(store)
+    history_changed = False
     for member in members:
         root = Path(member)
+        previous = identities.get(member)
         if (identity := read_environment_identity(root)) is not None:
             identities[member] = {
                 "id": identity,
@@ -243,6 +246,14 @@ def register_installation(store: Path, pointer: Path, roots: list[Path]) -> None
             }
         elif root.exists():
             identities.pop(member, None)
+        if previous is not None and previous != identities.get(member):
+            history.setdefault(str(pointer), {})[previous["id"]] = previous["library"]
+            history_changed = True
+    if history_changed:
+        write_document(
+            store / "installation-identities.json",
+            {"format": "dinkster.installation-identities/1", "installations": history},
+        )
     write_document(
         store / "installations.json",
         {

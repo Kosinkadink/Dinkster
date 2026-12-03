@@ -3324,6 +3324,11 @@ def test_saved_projects_follow_their_installation_through_update_and_rollback(
                     )
                     assert response.status == 200
                     assert (await response.json())["projects"] == count
+            (new / "environment-id").write_text("f" * 32)
+            register_installation(store, pointer, [old, new])
+            response = await client.get("/supervisor/projects/new-project/installation")
+            assert response.status == 200
+            assert (await response.json())["root"] == str(old)
             shutil.rmtree(new)
             for _ in range(2):
                 code, result = _run(
