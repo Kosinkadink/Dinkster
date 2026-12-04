@@ -2429,7 +2429,7 @@ def install_response_compression(app: web.Application) -> None:
         if (
             response.prepared
             or not isinstance(response, (web.Response, web.FileResponse))
-            or request.method != "GET"
+            or request.method not in {"GET", "HEAD"}
             or response.status != 200
             or "Range" in request.headers
             or "Content-Encoding" in response.headers
@@ -2444,9 +2444,15 @@ def install_response_compression(app: web.Application) -> None:
             or media_type.endswith(("+json", "+xml"))
         ):
             return response
-        if isinstance(response, web.Response) and (
-            not isinstance(response.body, bytes) or len(response.body) < 1024
-        ):
+        if isinstance(response, web.FileResponse):
+            try:
+                # aiohttp exposes no public path or size until FileResponse prepares.
+                size = (await asyncio.to_thread(response._path.stat)).st_size  # pyright: ignore[reportPrivateUsage]
+            except OSError:
+                return response
+            if size < 1024:
+                return response
+        elif not isinstance(response.body, bytes) or len(response.body) < 1024:
             return response
         if not any(
             item.strip().lower() in {"accept-encoding", "*"}
@@ -2469,11 +2475,18 @@ def install_response_compression(app: web.Application) -> None:
                 qualities[coding.strip()] = quality if 0 <= quality <= 1 else 0.0
         gzip_quality = qualities.get("gzip", qualities.get("*", 0.0))
         if gzip_quality > 0 and gzip_quality >= qualities.get("identity", 0.0):
-            response.enable_compression(force=ContentCoding.gzip)
+            if request.method == "HEAD":
+                response.headers["Content-Encoding"] = "gzip"
+            else:
+                response.enable_compression(force=ContentCoding.gzip)
         return response
 
-    async def weaken_etag(_request: web.Request, response: web.StreamResponse) -> None:
+    async def weaken_etag(request: web.Request, response: web.StreamResponse) -> None:
         if response.headers.get("Content-Encoding") == "gzip":
+            # HEAD advertises GET's encoding without flushing a gzip body or claiming
+            # the uncompressed file length is its encoded length.
+            if request.method == "HEAD":
+                response.headers.popall("Content-Length", None)
             etag = response.headers.get("ETag")
             if etag and not etag.startswith("W/"):
                 response.headers["ETag"] = "W/" + etag
