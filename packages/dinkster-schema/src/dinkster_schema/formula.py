@@ -46,7 +46,7 @@ VALUE_KINDS: Final = frozenset({"int", "float", "bool", "text", "choice"})
 """Kinds of a name that has a value. ``<kind>[]`` is a group row across members."""
 NAME_KINDS: Final = VALUE_KINDS | {f"{kind}[]" for kind in VALUE_KINDS} | {"opaque", "group"}
 
-ASSET_FACTS: Final = ("width", "height", "frames", "fps", "duration", "kind", "filename")
+ASSET_FACTS: Final = ("width", "height", "frames", "fps", "duration", "kind", "filename", "sizes")
 
 
 class FormulaRefused(ValueError):
@@ -119,6 +119,8 @@ class FormulaScope:
     counted: frozenset[str] = frozenset()
     mirror_names: Mapping[str, str] = field(default_factory=dict[str, str])
     """Mirror-only scalar/list aliases; never part of ordinary row names."""
+    type_choices: frozenset[str] = frozenset()
+    """Closed TypeChoice inputs whose declared variant key a formula may read."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -343,6 +345,7 @@ _ARITY: Final[Mapping[str, tuple[int, int | None]]] = {
     "get": (3, 3),
     "linked": (1, 1),
     "linked_type": (1, 1),
+    "selected_variant": (1, 1),
     "list_count": (1, 1),
     "index": (0, 0),
     "key": (0, 0),
@@ -350,7 +353,9 @@ _ARITY: Final[Mapping[str, tuple[int, int | None]]] = {
     "previous": (1, 1),
     **{fact: (1, 1) for fact in ASSET_FACTS},
 }
-_NAME_ARGUMENT_FACTS: Final = frozenset({"linked", "linked_type", "list_count", *ASSET_FACTS})
+_NAME_ARGUMENT_FACTS: Final = frozenset(
+    {"linked", "linked_type", "selected_variant", "list_count", *ASSET_FACTS}
+)
 
 
 def _dotted(node: ast.expr) -> str | None:
@@ -535,11 +540,15 @@ class _Checker:
         if name in _NAME_ARGUMENT_FACTS:
             target = _dotted(node.args[0])
             allowed = (
-                self.scope.inputs
+                self.scope.type_choices
+                if name == "selected_variant"
+                else self.scope.inputs
                 if name in ("linked", "linked_type", "list_count")
                 else (self.scope.assets | self.scope.inputs)
             )
             if target is None or target not in allowed:
+                if name == "selected_variant":
+                    raise _refuse("selected_variant() takes the name of a closed TypeChoice input")
                 raise _refuse(f"{name}() takes the name of an input")
             self.count()
             return
@@ -564,7 +573,7 @@ class _Checker:
             if not (
                 isinstance(argument, ast.Call)
                 and isinstance(argument.func, ast.Name)
-                and argument.func.id in (*ASSET_FACTS, "list_count")
+                and argument.func.id in (*ASSET_FACTS, "list_count", "selected_variant")
             ):
                 raise _refuse("known() takes a name or a fact")
         for argument in node.args:

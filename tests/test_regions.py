@@ -88,7 +88,7 @@ class ListElement(Node):
             body=(
                 Input("list", TypeExpr.list_of(GENERIC)),
                 Input("index", INT),
-                Output("item", GENERIC),
+                Output("item", GENERIC, optional=True),
             ),
             input_values=True,
         )
@@ -2087,22 +2087,52 @@ def test_region_input_whose_wire_gives_nothing_skips_the_whole_region() -> None:
     run_scenario(scenario())
 
 
-def test_absent_body_output_makes_whole_gather_absent() -> None:
+@pytest.mark.parametrize("kind", ["map", "repeat"])
+@pytest.mark.parametrize("generic_gate", [False, True])
+def test_gather_absence_preserves_repeat_positions(
+    kind: Literal["map", "repeat"], generic_gate: bool
+) -> None:
     async def scenario() -> None:
-        engine = make_engine()
-        region = RegionNode(
-            kind="map",
-            body=Graph(nodes={"maybe": GraphNode("test.maybe_double", {"value": port("item")})}),
-            ports={"item": INT},
-            inputs={"item": [2, 3, 4]},  # 3 is odd: its output is absent
-            element_ports=("item",),
-            outputs={"results": RegionOutput(Link("maybe", "out"))},
+        engine = make_engine(extra_nodes=(ListElement, RouteGate))
+        body = (
+            GraphNode("dinkster.route.gate", {"value": port("item"), "condition": port("keep")})
+            if generic_gate
+            else GraphNode("test.maybe_double", {"value": port("item")})
         )
-        result = await engine.run(Graph(nodes={"m": region}), ["m"])
+        output = "value" if generic_gate else "out"
+        region = RegionNode(
+            kind=kind,
+            body=Graph(nodes={"maybe": body}),
+            ports={"item": INT, "keep": BOOL},
+            inputs={"item": [2, 3, 4], "keep": [True, False, True]},
+            element_ports=("item", "keep"),
+            outputs={"results": RegionOutput(Link("maybe", output))},
+        )
+        graph = Graph(
+            nodes={
+                "m": region,
+                "first": GraphNode("std.list.element", {"list": Link("m", "results"), "index": 0}),
+                "missing": GraphNode(
+                    "std.list.element", {"list": Link("m", "results"), "index": 1}
+                ),
+                "last": GraphNode("std.list.element", {"list": Link("m", "results"), "index": 2}),
+            }
+        )
+        result = await engine.run(graph, ["m", "first", "missing", "last"])
         out = result.outputs["m"]["results"]
-        assert is_absent(out)  # no holes, no compaction: the whole gather
-        origin = out.meta.get(ABSENT_ORIGIN_META_KEY)
-        assert origin == "m[1]/maybe/out"  # names the iteration that decided
+        if kind == "map":
+            assert is_absent(out)
+            assert out.meta.get(ABSENT_ORIGIN_META_KEY) == f"m[1]/maybe/{output}"
+        else:
+            first, last = (2, 4) if generic_gate else (4, 8)
+            assert out.type_id == "list<INT>"
+            assert out.resolve() == [first, None, last]
+            assert result.outputs["first"]["item"].resolve() == first
+            assert result.outputs["last"]["item"].resolve() == last
+            missing = result.outputs["missing"]["item"]
+            assert is_absent(missing)
+            assert missing.meta.get(ABSENT_ORIGIN_META_KEY) == f"m[1]/maybe/{output}"
+            assert missing.meta.get(ABSENT_STANDS_FOR_META_KEY) == "INT"
 
     run_scenario(scenario())
 
@@ -2741,7 +2771,9 @@ def test_seed_field_taps_share_round_values_without_source_execution(source_stat
         expected = [0, 1, 2] if source_state == "wired" else [7, 37824, 26238]
         for name in ("seed", "plain"):
             if source_state == "absent":
-                assert is_absent(result.outputs["loop"][name])
+                children = list_children(result.outputs["loop"][name])
+                assert children is not None and len(children) == 3
+                assert all(is_absent(child) for child in children)
                 assert all(
                     f"loop[{i}]/{node}" in result.skipped
                     for i in range(3)

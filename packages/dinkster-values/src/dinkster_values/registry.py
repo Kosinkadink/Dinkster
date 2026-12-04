@@ -32,8 +32,9 @@ from .builtin_types import (
     CORE_STRING,
     DICT_TYPE,
     HISTOGRAM_TYPE,
+    JSON_TYPE,
 )
-from .lists import make_list_value, parse_list_type_id, value_children
+from .lists import list_child_matches_type, make_list_value, parse_list_type_id, value_children
 from .model import (
     EncodedPayload,
     PyObjPayload,
@@ -1248,7 +1249,11 @@ class TypeRegistry:
                     raise TypeError("list<*> requires typed child envelopes")
                 return make_list_value(element_type, cast("Sequence[Value]", obj))
             children = tuple(
-                self.wrap(element_type, item) for item in cast("Sequence[object]", obj)
+                item
+                if isinstance(item, Value)
+                and list_child_matches_type(element_type, item.type_id, item.meta.entries)
+                else self.wrap(element_type, item)
+                for item in cast("Sequence[object]", obj)
             )
             return make_list_value(element_type, children)
         spec = self.spec(type_id)
@@ -1272,6 +1277,28 @@ def _coerce_combo(obj: object) -> str | bool | int | float:
     return cast("str | bool | int | float", obj)
 
 
+def _coerce_json(obj: object) -> object:
+    if obj is None or type(obj) in (str, bool):
+        return obj
+    if type(obj) is list:
+        for value in cast("list[object]", obj):
+            _coerce_json(value)
+    elif type(obj) is dict:
+        for key, value in cast("dict[object, object]", obj).items():
+            if type(key) is not str:
+                raise TypeError("json expects string object keys")
+            _coerce_json(value)
+    elif type(obj) is int:
+        if abs(obj) > 2**53 - 1:
+            raise ValueError("json expects a JSON-safe integer")
+    elif type(obj) is float:
+        if not math.isfinite(obj):
+            raise ValueError("json expects a finite number")
+    else:
+        raise TypeError(f"json does not accept {type(obj).__name__}")
+    return cast(object, obj)
+
+
 def _validate_primitive_encoded(
     data: bytes,
     _metadata: Mapping[str, object],
@@ -1288,6 +1315,35 @@ def _validate_primitive_encoded(
 
 def _validate_combo_encoded(data: bytes, metadata: Mapping[str, object]) -> None:
     _validate_primitive_encoded(data, metadata, type_id=CORE_COMBO, coerce=_coerce_combo)
+
+
+def _json_meta(obj: object) -> dict[str, object]:
+    from .video_codec import asset_reference
+
+    references: list[dict[str, object]] = []
+
+    def visit(value: object) -> None:
+        if isinstance(value, dict):
+            mapping = cast("dict[str, object]", value)
+            try:
+                reference = asset_reference(mapping)
+            except (TypeError, ValueError):
+                for key in sorted(mapping):
+                    visit(mapping[key])
+            else:
+                references.append(reference)
+        elif isinstance(value, list):
+            for item in cast("list[object]", value):
+                visit(item)
+
+    visit(obj)
+    return {"asset_refs": references}
+
+
+def _validate_json_encoded(data: bytes, metadata: Mapping[str, object]) -> None:
+    _validate_primitive_encoded(data, metadata, type_id=JSON_TYPE, coerce=_coerce_json)
+    if dict(metadata) != _json_meta(default_decode(data)):
+        raise ValueError("json metadata does not match its content references")
 
 
 def _coerce_histogram(obj: object) -> list[int]:
@@ -1350,6 +1406,13 @@ def _coerce_absent(obj: object) -> None:
         raise TypeError("core.absent expects None")
 
 
+def _render_json(obj: object) -> bytes:
+    try:
+        return json.dumps(obj, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError) as error:
+        raise RenditionUnavailable("the value holds parts that are not JSON") from error
+
+
 def register_core_types(registry: TypeRegistry) -> None:
     """Primitives are envelope types like everything else (hazard H2)."""
     # Imported here because curve depends on this module's TypeRegistry.
@@ -1393,6 +1456,17 @@ def register_core_types(registry: TypeRegistry) -> None:
     )
     registry.register(DICT_TYPE)
     registry.register(ARRAY_TYPE)
+    registry.register(
+        JSON_TYPE,
+        coerce=_coerce_json,
+        inline=lambda obj: obj,
+        meta=_json_meta,
+        validate_encoded=_validate_json_encoded,
+    )
+    # Dictionaries, arrays and json values read as a JSON document in the
+    # browser.
+    for type_id in (DICT_TYPE, ARRAY_TYPE, JSON_TYPE):
+        registry.register_rendition(type_id, "json", mime="application/json", render=_render_json)
     register_histogram_type(registry)
     register_curve_type(registry)
     register_points_type(registry)

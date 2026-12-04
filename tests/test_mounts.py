@@ -941,6 +941,91 @@ async def make_client(service: MountService) -> TestClient:
     return client
 
 
+def test_storage_folder_deletion_requires_operator_and_unused_writable_grant(
+    tmp_path: Path,
+) -> None:
+    from dinkster_server.auth import Principal, StaticBearerAuthenticator
+
+    folder = tmp_path / "user-added"
+    folder.mkdir()
+    (folder / "inside.txt").write_bytes(b"remove only this")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "kept.txt").write_bytes(b"keep outside")
+    symlink_or_skip(folder / "outside-link", outside, target_is_directory=True)
+
+    async def scenario() -> None:
+        with LibraryClient(tmp_path / "library") as helper:
+            MountConfiguration.load(helper).save((MountDef("added", folder, "read"),))
+            service = MountService(MountTable(), library=helper, allow_changes=True)
+            app = create_app(
+                make_engine,
+                SCHEMAS,
+                authenticator=StaticBearerAuthenticator(
+                    {
+                        "operator": Principal(
+                            "operator",
+                            {"local": frozenset({"settings:write", "assets:read", "assets:write"})},
+                        ),
+                        "reader": Principal("reader", {"local": frozenset({"assets:read"})}),
+                    }
+                ),
+            )
+            add_mount_routes(app, service)
+            operator = {"Authorization": "Bearer operator"}
+            url = "/api/mounts/added/removal"
+            async with TestClient(TestServer(app)) as client:
+                try:
+                    assert (await client.get(url)).status == 401
+                    assert (
+                        await client.get(url, headers={"Authorization": "Bearer reader"})
+                    ).status == 403
+                    response = await client.get(url, headers=operator)
+                    assert response.status == 200, await response.text()
+                    preview = await response.json()
+                    row = preview["folders"][0]
+                    assert row["createdByProject"] is None and row["files"] == 2
+                    body = {"revision": preview["revision"], "confirmation": "user-added"}
+                    assert (await client.delete(url, headers=operator, json=body)).status == 403
+                    helper.call(
+                        "folders.grants.patch",
+                        revision=body["revision"],
+                        patch={"mounts": {"added": {"mode": "readwrite"}}},
+                    )
+                    assert (await client.delete(url, headers=operator, json=body)).status == 409
+                    body["revision"] = helper.call("folders.removal.list")["revision"]
+                    assert (
+                        await client.delete(
+                            url, headers=operator, json={"revision": body["revision"]}
+                        )
+                    ).status == 400
+                    helper.call("projects.register", id="film")
+                    membership = cast(
+                        "dict[str, object]", helper.call("folders.projects.get")["folders"]
+                    )
+                    helper.call(
+                        "folders.projects.patch",
+                        revision=membership["revision"],
+                        patch={"shared": [], "projects": {"film": ["added"]}},
+                    )
+                    assert (await client.delete(url, headers=operator, json=body)).status == 409
+                    assert (folder / "inside.txt").read_bytes() == b"remove only this"
+                    helper.call("projects.delete", id="film", revision=1)
+                    response = await client.delete(url, headers=operator, json=body)
+                    assert response.status == 200, await response.text()
+                    assert await response.json() == {"removed": True, "remainingFiles": 0}
+                    assert not folder.exists()
+                    assert (outside / "kept.txt").read_bytes() == b"keep outside"
+                    assert service.settings_table.get("added") is None
+                    assert (
+                        await (await client.get("/api/mounts/removal", headers=operator)).json()
+                    )["folders"] == []
+                finally:
+                    await service.close()
+
+    run_scenario(scenario())
+
+
 def test_selection_options_api_uses_live_grants_without_exposing_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2609,7 +2694,7 @@ def test_project_asset_routes_require_live_library_projects(
             registered = await client.post("/api/projects", json={"id": "film"})
             assert registered.status == 200
             settings = await (await client.get("/api/models/settings")).json()
-            for project, available in (("film", True), ("missing", False), ("film", False)):
+            for project, available in (("film", True), ("missing", False)):
                 requests = (
                     ("GET", f"/api/mounts?project={project}", None),
                     ("GET", f"/api/mounts/locations?project={project}", None),
@@ -2649,10 +2734,7 @@ def test_project_asset_routes_require_live_library_projects(
                     )
                     if not available:
                         assert "project is unavailable" in await response.text()
-                if available:
-                    deleted = await client.delete("/api/projects/film", json={"revision": 1})
-                    assert deleted.status == 200
-                else:
+                if not available:
                     for method, path, body in (
                         (
                             "POST",

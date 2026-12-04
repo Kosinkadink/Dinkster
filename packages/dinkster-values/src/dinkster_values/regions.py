@@ -5,14 +5,84 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass
-from typing import Any, cast
+from dataclasses import dataclass, field, replace
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, cast
 
 from .builtin_types import REGION_TYPE
-from .detection_codec import Region, coerce_region, normalize_region_mask, region_numpy
 from .registry import TypeRegistry, TypeSpec
 
+if TYPE_CHECKING:
+    import numpy as np
+
 _MAGIC = b"DINKSTER-REGIONS\x00"
+
+
+def _numpy() -> Any:
+    try:
+        import numpy
+    except ImportError as exc:  # pragma: no cover - both venvs ship numpy
+        raise RuntimeError("regions need numpy in this interpreter") from exc
+    return numpy
+
+
+@dataclass(frozen=True)
+class Region:
+    """An axis-aligned pixel rectangle in left/top/width/height form."""
+
+    x: int | float
+    y: int | float
+    width: int | float
+    height: int | float
+
+    def __post_init__(self) -> None:
+        values: tuple[object, ...] = (self.x, self.y, self.width, self.height)
+        if any(type(value) not in (int, float) for value in values):
+            raise TypeError("region coordinates must be numbers")
+        if not all(math.isfinite(float(value)) for value in values):
+            raise ValueError("region coordinates must be finite")
+        if self.width < 0 or self.height < 0:
+            raise ValueError("region width and height must be non-negative")
+
+    @property
+    def right(self) -> int | float:
+        return self.x + self.width
+
+    @property
+    def bottom(self) -> int | float:
+        return self.y + self.height
+
+    def to_record(self) -> dict[str, int | float]:
+        return {"x": self.x, "y": self.y, "width": self.width, "height": self.height}
+
+
+def _coerce_box(obj: object) -> Region:
+    if isinstance(obj, Region):
+        return obj
+    if not isinstance(obj, Mapping):
+        raise TypeError(f"a region box expects an object, got {type(obj).__name__}")
+    record = cast("Mapping[str, object]", obj)
+    if set(record) != {"x", "y", "width", "height"}:
+        raise ValueError("a region box requires exactly x, y, width, and height")
+    return Region(
+        x=cast("int | float", record["x"]),
+        y=cast("int | float", record["y"]),
+        width=cast("int | float", record["width"]),
+        height=cast("int | float", record["height"]),
+    )
+
+
+def _normalize_mask(mask: object) -> np.ndarray:
+    np = _numpy()
+    array = np.asarray(mask, dtype=np.float32)
+    if array.ndim != 2 or array.shape[0] < 1 or array.shape[1] < 1:
+        raise ValueError(f"region mask must have non-empty HW shape, got {array.shape}")
+    if not np.isfinite(array).all():
+        raise ValueError("region mask values must be finite")
+    if float(array.min()) < 0.0 or float(array.max()) > 1.0:
+        raise ValueError("region mask values must be within [0, 1]")
+    # Immutable bytes prevent aliases and re-enabling writes through a base.
+    return np.frombuffer(array.tobytes(order="C"), dtype=np.float32).reshape(array.shape)
 
 
 @dataclass(frozen=True)
@@ -32,7 +102,7 @@ class PackedRegionMask:
             raise ValueError("packed mask byte count does not match its dimensions")
 
     def unpack(self) -> Any:
-        np = region_numpy()
+        np = _numpy()
         return np.unpackbits(
             np.frombuffer(self.data, dtype=np.uint8).reshape(self.height, self.width // 8),
             axis=-1,
@@ -49,6 +119,7 @@ class RegionItem:
     score: float | None = None
     mask: Any = None
     track_id: int | str | None = None
+    properties: Mapping[str, object] = field(default_factory=dict[str, object])
 
     def __post_init__(self) -> None:
         if not isinstance(cast(object, self.box), Region):
@@ -68,7 +139,33 @@ class RegionItem:
         if isinstance(self.track_id, str) and any("\ud800" <= c <= "\udfff" for c in self.track_id):
             raise ValueError("a region track id must be Unicode text")
         if self.mask is not None and not isinstance(self.mask, PackedRegionMask):
-            object.__setattr__(self, "mask", normalize_region_mask(self.mask))
+            object.__setattr__(self, "mask", _normalize_mask(self.mask))
+        properties: dict[str, object] = {}
+        for name, value in self.properties.items():
+            if type(name) is not str or any("\ud800" <= c <= "\udfff" for c in name):
+                raise ValueError("a region property name must be Unicode text")
+            values = (
+                tuple(cast("list[object] | tuple[object, ...]", value))
+                if type(value) in (list, tuple)
+                else (value,)
+            )
+            for item in values:
+                if type(item) not in (str, int, float, bool):
+                    raise TypeError(
+                        "region properties must be text, numbers, booleans or lists of them"
+                    )
+                if isinstance(item, float) and not math.isfinite(item):
+                    raise ValueError("region property numbers must be finite")
+                if isinstance(item, str) and any("\ud800" <= c <= "\udfff" for c in item):
+                    raise ValueError("region property text must be Unicode text")
+            properties[name] = tuple(values) if type(value) in (list, tuple) else value
+        object.__setattr__(self, "properties", MappingProxyType(properties))
+
+    def with_changes(
+        self, *, properties: Mapping[str, object] | None = None, **changes: Any
+    ) -> RegionItem:
+        """Copy an area, preserving unknown properties and every unchanged part."""
+        return replace(self, properties={**self.properties, **(properties or {})}, **changes)
 
     @classmethod
     def from_mask(
@@ -79,8 +176,9 @@ class RegionItem:
         label: str | None = None,
         score: float | None = None,
         track_id: int | str | None = None,
+        properties: Mapping[str, object] | None = None,
     ) -> RegionItem:
-        np = region_numpy()
+        np = _numpy()
         pixels = mask.unpack() if isinstance(mask, PackedRegionMask) else np.asarray(mask)
         if pixels.ndim != 2 or min(pixels.shape) <= 0:
             raise ValueError("a region mask must be a non-empty two-dimensional array")
@@ -94,13 +192,13 @@ class RegionItem:
             box = Region(x, y, right - x, bottom - y)
         else:
             box = Region(0, 0, 0, 0)
-        return cls(box, label, score, mask, track_id)
+        return cls(box, label, score, mask, track_id, properties or {})
 
     def to_mask(self, width: int, height: int) -> Any:
         """Full-frame coverage, preserving soft values when resizing an outline."""
         if type(width) is not int or type(height) is not int or min(width, height) <= 0:
             raise ValueError("mask dimensions must be positive integers")
-        np = region_numpy()
+        np = _numpy()
         if self.mask is None:
             mask = np.zeros((height, width), dtype=np.float32)
             box = self.box
@@ -127,11 +225,12 @@ class RegionItem:
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, RegionItem):
             return NotImplemented
-        if (self.box, self.label, self.score, self.track_id) != (
+        if (self.box, self.label, self.score, self.track_id, self.properties) != (
             other.box,
             other.label,
             other.score,
             other.track_id,
+            other.properties,
         ):
             return False
         if isinstance(self.mask, PackedRegionMask) or isinstance(other.mask, PackedRegionMask):
@@ -142,7 +241,7 @@ class RegionItem:
             )
         if self.mask is None or other.mask is None:
             return self.mask is None and other.mask is None
-        return bool(region_numpy().array_equal(self.mask, other.mask))
+        return bool(_numpy().array_equal(self.mask, other.mask))
 
 
 @dataclass(frozen=True)
@@ -180,6 +279,7 @@ def encode_regions(value: object) -> bytes:
                 "score": item.score,
                 "id": item.track_id,
                 "mask": None,
+                "properties": dict(item.properties),
             }
             if isinstance(item.mask, PackedRegionMask):
                 mask = item.mask
@@ -222,8 +322,11 @@ def decode_regions(data: bytes) -> Regions:
                 if type(item) is not dict:
                     raise ValueError("invalid REGION item")
                 record = cast("dict[str, Any]", item)
-                if set(record) != {"box", "label", "score", "id", "mask"}:
+                if set(record) - {"properties"} != {"box", "label", "score", "id", "mask"}:
                     raise ValueError("invalid REGION item")
+                properties = record.get("properties", {})
+                if type(properties) is not dict:
+                    raise ValueError("invalid REGION properties")
                 mask = None
                 descriptor: Any = record["mask"]
                 if descriptor is not None:
@@ -246,15 +349,16 @@ def decode_regions(data: bytes) -> Regions:
                     if kind == "packed":
                         mask = PackedRegionMask(blob, height, width)
                     else:
-                        np = region_numpy()
+                        np = _numpy()
                         mask = np.frombuffer(blob, dtype="<f4").reshape(height, width)
                 items.append(
                     RegionItem(
-                        coerce_region(record["box"]),
+                        _coerce_box(record["box"]),
                         record["label"],
                         record["score"],
                         mask,
                         record["id"],
+                        cast("dict[str, object]", properties),
                     )
                 )
             frames.append(tuple(items))
@@ -269,6 +373,29 @@ def _validate_regions(data: bytes, _metadata: Mapping[str, object]) -> None:
     decode_regions(data)
 
 
+def _regions_meta(value: object) -> Mapping[str, object]:
+    regions = cast(Regions, value)
+    fields: set[str] = set()
+    count = 0
+    for frame in regions.frames:
+        count += len(frame)
+        for item in frame:
+            fields.update(item.properties)
+            for name, part in (
+                ("label", item.label),
+                ("score", item.score),
+                ("mask", item.mask),
+                ("id", item.track_id),
+            ):
+                if part is not None:
+                    fields.add(name)
+    return {
+        "region_count": count,
+        "region_frames": len(regions.frames),
+        "region_fields": sorted(fields),
+    }
+
+
 def register_region_type(registry: TypeRegistry) -> TypeSpec:
     if REGION_TYPE in registry:
         return registry.spec(REGION_TYPE)
@@ -276,6 +403,7 @@ def register_region_type(registry: TypeRegistry) -> TypeSpec:
         REGION_TYPE,
         encode=encode_regions,
         decode=decode_regions,
+        meta=_regions_meta,
         validate_encoded=_validate_regions,
         asset_references_complete=True,
     )

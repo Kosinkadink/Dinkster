@@ -429,7 +429,17 @@ def output_summary(
         entry: dict[str, object] = {"typeId": value.type_id}
         media_meta = {
             key: value.meta.get(key)
-            for key in ("shape", "dtype", "channels", "color", "polarity", "semantic")
+            for key in (
+                "shape",
+                "dtype",
+                "channels",
+                "color",
+                "polarity",
+                "semantic",
+                "region_count",
+                "region_frames",
+                "region_fields",
+            )
             if value.meta.get(key) is not None
         }
         if media_meta:
@@ -3652,9 +3662,8 @@ class Engine:
         else:  # pragma: no cover - validation rejects this
             raise region_error(f"unknown region kind {region.kind!r}")
 
-        # Assemble region outputs. A gather or flatten with an absent child
-        # makes the WHOLE collection absent with the child's root provenance.
-        # Compact is the explicit opt-in that omits typed-absent children.
+        # Repeat gather keeps absent round positions; compact omits them.
+        # Other profiles and flatten keep whole-collection absence.
         outputs: dict[str, Value] = {}
         for out_id, out in selected_outputs.items():
             if out.mode == "state":
@@ -3681,7 +3690,8 @@ class Engine:
             assert element_type is not None
             iteration_values = gathered[out_id]
             absent_child = next((c for c in iteration_values if is_absent(c)), None)
-            if absent_child is not None and out.mode != "compact":
+            keep_positions = region.kind == "repeat" and out.mode == "gather"
+            if absent_child is not None and out.mode != "compact" and not keep_positions:
                 outputs[out_id] = make_absent_value(
                     origin=str(absent_child.meta.get(ABSENT_ORIGIN_META_KEY, "")),
                     reason=str(absent_child.meta.get(ABSENT_REASON_META_KEY, "")),
@@ -3689,8 +3699,19 @@ class Engine:
                 )
             else:
                 collected_children: list[Value] = [
-                    child for child in iteration_values if not is_absent(child)
+                    child for child in iteration_values if keep_positions or not is_absent(child)
                 ]
+                if keep_positions:
+                    collected_children = [
+                        make_absent_value(
+                            origin=str(child.meta.get(ABSENT_ORIGIN_META_KEY, "")),
+                            reason=str(child.meta.get(ABSENT_REASON_META_KEY, "")),
+                            stands_for=element_type,
+                        )
+                        if is_absent(child) and not child.meta.get(ABSENT_STANDS_FOR_META_KEY)
+                        else child
+                        for child in collected_children
+                    ]
                 if out.mode == "flatten":
                     collected_children = []
                     for iteration_value in iteration_values:

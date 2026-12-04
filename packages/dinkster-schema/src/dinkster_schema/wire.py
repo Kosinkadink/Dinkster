@@ -2216,7 +2216,10 @@ def _steps_from_wire(value: object, field: str, wire_version: int) -> tuple[body
 
 
 def _rule_to_wire(rule: body.Rule, wire_version: int) -> dict[str, object]:
-    wire: dict[str, object] = {"check": _formula_to_wire(rule.check), "message": rule.message}
+    wire: dict[str, object] = {
+        "check": _formula_to_wire(rule.check),
+        "message": _formula_to_wire(rule.message),
+    }
     if rule.fix:
         wire["fix"] = _steps_to_wire(rule.fix, wire_version)
         wire["fixLabel"] = rule.fix_label
@@ -2243,7 +2246,7 @@ def _rule_from_wire(value: object, wire_version: int) -> body.Rule:
         raise ValueError("rule.automaticFix is itemOutsideList")
     return body.Rule(
         check,
-        _expect_str(data.get("message"), "rule.message"),
+        _text_or_formula_from_wire(data.get("message"), "rule.message"),
         _steps_from_wire(data.get("fix", []), "rule.fix", wire_version),
         _expect_str(data.get("fixLabel", ""), "rule.fixLabel"),
         cast("Literal['error', 'warning'] | None", severity),
@@ -2331,6 +2334,8 @@ def _use_to_wire(use: body.Use, wire_version: int) -> dict[str, object]:
         wire["default"] = use.default
     if use.required is not body.UNSET:
         wire["required"] = use.required
+    if use.on_edit is not body.UNSET:
+        wire["onEdit"] = _steps_to_wire(cast("tuple[body.Step, ...]", use.on_edit), wire_version)
     if use.only is not None:
         wire["only"] = list(use.only)
     if use.inside:
@@ -2339,7 +2344,18 @@ def _use_to_wire(use: body.Use, wire_version: int) -> dict[str, object]:
 
 
 def _use_from_wire(data: dict[str, Any], wire_version: int) -> body.Use:
-    allowed = {"kind", "id", "label", "tooltip", "widget", "default", "required", "only", "inside"}
+    allowed = {
+        "kind",
+        "id",
+        "label",
+        "tooltip",
+        "widget",
+        "default",
+        "required",
+        "onEdit",
+        "only",
+        "inside",
+    }
     _reject_unknown_fields(data, frozenset(allowed), "use")
     kwargs: dict[str, object] = {"id": _expect_str(data.get("id"), "use.id")}
     for name in ("label", "tooltip"):
@@ -2352,6 +2368,8 @@ def _use_from_wire(data: dict[str, Any], wire_version: int) -> body.Use:
         kwargs["default"] = data["default"]
     if "required" in data:
         kwargs["required"] = _expect_bool(data["required"], "use.required")
+    if "onEdit" in data:
+        kwargs["on_edit"] = _steps_from_wire(data["onEdit"], "use.onEdit", wire_version)
     if "only" in data:
         kwargs["only"] = _expect_strings(data["only"], "use.only")
     if "inside" in data:

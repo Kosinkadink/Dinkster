@@ -924,7 +924,7 @@ def test_legacy_link_migration_resumes_without_retargeting(
             assert film["accountProject"] is None
             assert film["revision"] == 4
         else:
-            assert film["deleted"] is True
+            assert film is None
             assert (
                 cast(dict, library.call("projects.get", id="replacement")["project"])[
                     "accountProject"

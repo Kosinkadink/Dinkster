@@ -2204,7 +2204,7 @@ def wait_for_composition(
                             report = await response.json()
                         if not complete or "composing" not in report:
                             return report
-                    except aiohttp.ClientError:
+                    except (aiohttp.ClientError, TimeoutError):
                         pass
                     await asyncio.sleep(0.05)
 

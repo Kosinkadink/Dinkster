@@ -871,7 +871,7 @@ class Rule:
     """A check that must hold, its message, and an optional labeled fix of button steps."""
 
     check: Formula
-    message: str
+    message: TextOrFormula
     fix: tuple[Step, ...] = ()
     fix_label: str = ""
     severity: Literal["error", "warning"] | None = None
@@ -880,7 +880,8 @@ class Rule:
     def __post_init__(self) -> None:
         if not isinstance(cast("object", self.check), Formula):
             raise ValueError("a Rule's check is a Formula")
-        if not isinstance(cast("object", self.message), str) or not self.message:
+        check_text_or_formula(self.message, "a Rule's message")
+        if not self.message:
             raise ValueError("a Rule needs a message")
         if self.severity is not None and self.severity not in ("error", "warning"):
             raise ValueError("a Rule's severity is error or warning")
@@ -1041,8 +1042,9 @@ class Use:
     """A row declared once in a choice's ``shared`` rows, placed under one option.
 
     It may override the row's words, widget, default and whether it is
-    required in this place; for a shared choice also which of its options are
-    offered (``only``) and the rows inside it (``inside``)."""
+    required in this place; for an input also its edit steps (``on_edit``);
+    for a shared choice also which of its options are offered (``only``)
+    and the rows inside it (``inside``)."""
 
     id: str
     label: str | _Unset = UNSET
@@ -1050,6 +1052,7 @@ class Use:
     widget: Widget | None | _Unset = UNSET
     default: object = UNSET
     required: bool | _Unset = UNSET
+    on_edit: tuple[Step, ...] | _Unset = UNSET
     only: tuple[str, ...] | None = None
     inside: tuple[Use, ...] = ()
 
@@ -1233,7 +1236,14 @@ class TypeChoice:
     present under every variant. ``type_variable`` binds the whole chosen
     type, including list/asset/stream structure. ``default`` names a required
     choice's variant while no selection or input is present; it supplies a
-    type, not a value for the required input."""
+    type, not a value for the required input.
+
+    ``selected_variant(input)`` reads a closed pin's effective declared key,
+    including its default while no input is stored, not a connected producer's
+    type or payload. Missing/invalid selections and inactive enclosing scopes
+    are unknown; ``known(selected_variant(input))`` tests availability. Open
+    pins and other row kinds cannot be the target. The fact does not supply
+    the required input's value or change selection, storage or pin identity."""
 
     id: str
     variants: tuple[Variant, ...] | None = None
@@ -1474,10 +1484,12 @@ class _BodyCheck:
             used = [row.id for row in option.rows if isinstance(row, Use)]
             if len(set(used)) != len(used):
                 raise ValueError(f"choice {choice.id}: option {option.key} uses a row twice")
-            # Different options may each hold a layout row with one id: only one
-            # option is ever shown, and a section's saved open state is shared.
+            # Mutually exclusive outputs keep their pin id when their type changes.
+            # Shared outputs still cannot be redeclared inside an option.
             layout = {kind: set[str]() for kind in ("section", "button", "note", "editor")}
-            self.rows(option.rows, depth, where, {**ids, **layout}, shared)
+            self.rows(
+                option.rows, depth, where, {**ids, **layout, "output": set(ids["output"])}, shared
+            )
 
     def use(self, use: Use, shared: dict[str, BodyRow], where: str) -> None:
         row = shared.get(use.id)
@@ -1508,6 +1520,8 @@ def _choice_rows(choice: Choice) -> dict[str, BodyRow]:
 
 
 def _check_use(use: Use, row: BodyRow, where: str) -> None:
+    if use.on_edit is not UNSET and not isinstance(row, Input):
+        raise ValueError(f"Use {where}: on_edit applies to a shared input")
     if not isinstance(row, Choice):
         if use.only is not None:
             raise ValueError(f"Use {where}: only applies to a shared choice")
@@ -1577,6 +1591,7 @@ class FormulaNames:
     names: dict[str, str] = field(default_factory=dict[str, str])
     inputs: set[str] = field(default_factory=set[str])
     assets: set[str] = field(default_factory=set[str])
+    type_choices: set[str] = field(default_factory=set[str])
     outside_run: set[str] = field(default_factory=set[str])
     """States with ``part_of_run=False`` and fields with ``sent=False``."""
     fields: set[str] = field(default_factory=set[str])
@@ -1625,6 +1640,8 @@ class FormulaNames:
             )
             if name in inner.counted:
                 self.counted.add(f"{prefix}.{name}")
+            if name in inner.type_choices:
+                self.type_choices.add(f"{prefix}.{name}")
 
 
 def scope_rows(rows: tuple[BodyRow | Use, ...]) -> Iterator[BodyRow]:
@@ -1830,6 +1847,8 @@ def formula_names(rows: tuple[BodyRow | Use, ...]) -> FormulaNames:
                 found.counted.add(row.id)
         elif isinstance(row, TypeChoice):
             found.add(row.id, "opaque", is_input=True)
+            if row.variants is not None:
+                found.type_choices.add(row.id)
             found.nested(row.id, formula_names(row.rows), across_members=False)
         elif isinstance(row, Described):
             found.add(row.id, "opaque", is_input=False)
@@ -1875,6 +1894,8 @@ def _own_fields(
             continue
         inner = getattr(row, item.name)
         if item.name in _STEP_FIELDS:
+            if inner is UNSET:
+                continue
             yield _Steps(
                 cast("tuple[Step, ...]", inner),
                 on_edit=item.name == "on_edit",
@@ -1884,7 +1905,15 @@ def _own_fields(
             yield from _formulas_in(
                 inner,
                 text=item.name
-                in {"label", "tooltip", "text", "placeholder", "member_label", "disabled_reason"},
+                in {
+                    "label",
+                    "tooltip",
+                    "text",
+                    "placeholder",
+                    "member_label",
+                    "disabled_reason",
+                    "message",
+                },
             )
 
 
@@ -2043,12 +2072,14 @@ class _FormulaCheck:
         outside_run = set(outer.outside_run) if outer is not None else set[str]()
         fields = set(outer.fields) if outer is not None else set[str]()
         counted = set(outer.counted) if outer is not None else set[str]()
+        type_choices = set(outer.type_choices) if outer is not None else set[str]()
         for name in own.names:
             inputs.discard(name)
             assets.discard(name)
             outside_run.discard(name)
             fields.discard(name)
             counted.discard(name)
+            type_choices.discard(name)
         scope = FormulaScope(
             names=names,
             inputs=frozenset(inputs | own.inputs),
@@ -2059,6 +2090,7 @@ class _FormulaCheck:
             outside_run=frozenset(outside_run | own.outside_run),
             fields=frozenset(fields | own.fields),
             counted=frozenset(counted | own.counted),
+            type_choices=frozenset(type_choices | own.type_choices),
         )
         for alias in self.mirror_names:
             if alias in names or alias in self.tables or alias in self.derived:
@@ -2079,9 +2111,17 @@ class _FormulaCheck:
                 self.inputs[row.id] = row
         for row in scope_rows(rows):
             self.row(row, scope)
-        for row in rows:
+        from .flatten import apply_use
+
+        sources = {row.id: row for row in scope_rows(rows) if not isinstance(row, (Section, Row))}
+        pending = list(rows)
+        while pending:
+            row = pending.pop()
             if isinstance(row, Use):
-                self.check(_formulas_in(row), scope)
+                self.check(_own_fields(row, frozenset({"on_edit", "inside"})), scope)
+                self.row(apply_use(sources[row.id], row), scope)
+            elif isinstance(row, (Section, Row)):
+                pending.extend(row.rows)
         _refuse_automatic_circle(rows, scope)
         if outer is not None:
             # The top scope keeps its rows: the node's menu is checked in it afterwards.
@@ -2622,7 +2662,12 @@ def check_body(
         if not isinstance(cast("object", button), Button):
             raise ValueError("a node's menu holds Button rows")
         check.row(button, scope)
-    ordinary = FormulaScope(names=top.names, tables=tables, derived=derived_text)
+    ordinary = FormulaScope(
+        names=top.names,
+        tables=tables,
+        derived=derived_text,
+        type_choices=frozenset(top.type_choices),
+    )
     for name, text in derived_text.items():
         if name not in check.mirror_derived:
             parse_formula(text, ordinary)
