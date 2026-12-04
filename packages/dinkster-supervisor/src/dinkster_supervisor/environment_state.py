@@ -902,6 +902,46 @@ class Journal:
             target_root = Path(cast("str", relocation["targetRoot"]))
             if source_root.is_relative_to(target_root) or target_root.is_relative_to(source_root):
                 raise EnvironmentError("relocation roots must be separate trees")
+            if "sourceLibrary" in relocation or "targetLibrary" in relocation:
+                for key in ("sourceLibrary", "targetLibrary"):
+                    selected = relocation.get(key)
+                    if not isinstance(selected, str) or not Path(selected).is_absolute():
+                        raise EnvironmentError("relocation requires absolute library bindings")
+                source_library = Path(cast("str", relocation["sourceLibrary"]))
+                target_library = Path(cast("str", relocation["targetLibrary"]))
+                if source_library != target_library and (
+                    not source_library.is_relative_to(source_root)
+                    or target_library != target_root / source_library.relative_to(source_root)
+                ):
+                    raise EnvironmentError("relocated library must follow its installation")
+            if "transaction" in relocation:
+                transaction = relocation["transaction"]
+                if (
+                    not isinstance(transaction, str)
+                    or re.fullmatch(r"[0-9a-f]{32}", transaction) is None
+                    or relocation.get("sourceLibrary") == relocation.get("targetLibrary")
+                ):
+                    raise EnvironmentError("invalid library move transaction")
+                for key in ("sourceLibraryIdentity", "targetLibraryIdentity"):
+                    identity = relocation.get(key)
+                    if (
+                        identity is None
+                        and stage in {"planned", "building", "rolled-back"}
+                        and not any(
+                            name in relocation
+                            for name in ("sourceLibraryIdentity", "targetLibraryIdentity")
+                        )
+                    ):
+                        continue
+                    if (
+                        not isinstance(identity, list)
+                        or len(cast("list[object]", identity)) != 2
+                        or any(
+                            type(part) is not int or part < 0
+                            for part in cast("list[object]", identity)
+                        )
+                    ):
+                        raise EnvironmentError("invalid library move directory identity")
             files = relocation.get("sourceFiles", {})
             if not isinstance(files, dict):
                 raise EnvironmentError("relocation sourceFiles must be an object")

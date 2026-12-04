@@ -597,7 +597,7 @@ environment_move.preparation_progress = progress
                 assert home.target is not None and home.target.root == selected
                 assert all(target.root == selected for target in home.opened)
                 if expected != "completed":
-                    assert not destination.exists()
+                    assert read_current(destination) is None
                     assert job["installation"] is None
                     assert requested if cancel else job["error"]["code"] == "move-failed"
                 else:

@@ -7,7 +7,7 @@ import re
 import sqlite3
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
@@ -51,14 +51,14 @@ def make_directory(path: Path, created: list[Path]) -> None:
 
 
 class Records:
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, environment: Mapping[str, str] | None = None) -> None:
         root.mkdir(parents=True, exist_ok=True)
         self.root = root
         self._references = References(root)
         from ._resolvers import Resolvers
 
         self._resolvers = Resolvers(self)
-        self._coordination = Coordination(root)
+        self._coordination = Coordination(root, environment=environment)
         self._connection: sqlite3.Connection | None = None
         try:
             with self._coordination.admission():
@@ -371,7 +371,7 @@ class Records:
         self._coordination.lifetime.release()
 
     def reopen(self) -> None:
-        replacement = Records(self.root)
+        replacement = Records(self.root, environment=self._coordination.environment)
         self._coordination = replacement._coordination
         self._connection = replacement._connection
         self.identity = replacement.identity

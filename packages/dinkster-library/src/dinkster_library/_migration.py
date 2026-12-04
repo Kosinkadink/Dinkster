@@ -357,8 +357,8 @@ def _converted_records(
                 closing(sqlite3.connect(stage / "records.sqlite")) as target,
             ):
                 source.backup(target)
-        stopped_cutover(stage)
-        records = Records(stage)
+        stopped_cutover(stage, environment={})
+        records = Records(stage, environment={})
         try:
             convert_databases(backup, records.db, engine)
             convert_preferences(backup, records, environment)

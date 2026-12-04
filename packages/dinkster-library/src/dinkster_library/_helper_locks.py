@@ -10,7 +10,7 @@ import re
 import stat
 import sys
 import time
-from collections.abc import Generator
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Self, cast
@@ -147,7 +147,7 @@ def database_identity(root: Path) -> tuple[int, int, int, int]:
     return entry.st_dev, entry.st_ino, entry.st_size, entry.st_mtime_ns
 
 
-def _read_state(fd: int) -> dict[str, object] | None:
+def read_state(fd: int) -> dict[str, object] | None:
     os.lseek(fd, 1, os.SEEK_SET)
     pending = bytearray()
     while chunk := os.read(fd, 64 * 1024):
@@ -173,8 +173,9 @@ def _read_state(fd: int) -> dict[str, object] | None:
 
 
 class Coordination:
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, environment: Mapping[str, str] | None = None) -> None:
         self.root = root
+        self.environment = os.environ if environment is None else environment
         self.gate = NativeLock(root / "records-format.lock")
         self.lifetime = NativeLock(root / "records-lifetime.lock", shared=True)
         self.deadline = 0.0
@@ -187,7 +188,7 @@ class Coordination:
         self.gate.acquire(self.deadline)
         try:
             assert self.gate.fd is not None
-            self.state = _read_state(self.gate.fd) or {}
+            self.state = read_state(self.gate.fd) or {}
             self.validate(migration=migration)
             yield self
         finally:
@@ -195,7 +196,7 @@ class Coordination:
 
     def validate(self, *, migration: bool = False) -> None:
         state = self.state.get("state")
-        if MOVE_ENV in os.environ and state != "prepared":
+        if MOVE_ENV in self.environment and state != "prepared":
             raise LibraryError("recovery", "Library move health authorization is no longer valid")
         if "move" in self.state:
             self._validate_move()
@@ -283,7 +284,7 @@ class Coordination:
                 "complete",
                 "rolled-back",
             }:
-                if json.loads(os.environ.get(MOVE_ENV, "null")) == move:
+                if json.loads(self.environment.get(MOVE_ENV, "null")) == move:
                     return
             if self.state.get("state") == "ordinary" and decision == "complete":
                 descriptor = os.open(
@@ -291,7 +292,7 @@ class Coordination:
                     os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0),
                 )
                 try:
-                    retired = _read_state(descriptor)
+                    retired = read_state(descriptor)
                 finally:
                     os.close(descriptor)
                 if (
@@ -381,7 +382,7 @@ class Coordination:
                 os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0),
             )
             try:
-                state = _read_state(fd)
+                state = read_state(fd)
             finally:
                 os.close(fd)
             return state is None or state.get("state") != "ordinary"
@@ -389,15 +390,15 @@ class Coordination:
             return True
 
 
-def stopped_cutover(root: Path) -> None:
+def stopped_cutover(root: Path, *, environment: Mapping[str, str] | None = None) -> None:
     """Called only behind the selected tools' stopped update/launch boundary."""
-    coordination = Coordination(root)
+    coordination = Coordination(root, environment=environment)
     root.mkdir(parents=True, exist_ok=True)
     coordination.deadline = time.monotonic() + WAIT_SECONDS
     coordination.gate.acquire(coordination.deadline)
     try:
         assert coordination.gate.fd is not None
-        current = _read_state(coordination.gate.fd)
+        current = read_state(coordination.gate.fd)
         if current is not None and not (
             current.get("state") == "maintenance" and current.get("operation") == "cutover"
         ):
