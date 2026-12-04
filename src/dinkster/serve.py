@@ -2756,7 +2756,9 @@ def _serve(
                 ),
                 hidden_model_name=model_downloads.hidden_name if model_downloads else None,
                 hidden_model=model_downloads.hidden_digest if model_downloads else None,
-                model_license_review=model_downloads.licenses.inspect if model_downloads else None,
+                model_license_review=(
+                    model_downloads.licenses.review_selection if model_downloads else None
+                ),
                 # Acquisition leads (templates/asset distribution): where
                 # bytes for a digest can be obtained. Leads, never
                 # authorities - fetched bytes verify or land nowhere.

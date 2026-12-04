@@ -81,10 +81,12 @@ def add_model_license_routes(app: web.Application, downloads: ModelDownloads) ->
                 with use_asset_folders(downloads.mounts.project_context(project)):
                     result: list[dict[str, object]] = []
                     for name, kind in wanted:
-                        ref = downloads.mounts.table.bind_name(name, kind)
-                        if ref is None:
-                            raise AssetError("model file is unavailable for license review")
-                        result.append({**rules.inspect(ref, principal.principal_id), "kind": kind})
+                        result.extend(
+                            {**decision, "kind": kind}
+                            for decision in rules.review_selection(
+                                name, kind, principal.principal_id
+                            )
+                        )
                     return result
 
             result = await asyncio.to_thread(read)

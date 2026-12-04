@@ -15,7 +15,8 @@ from typing import Literal, cast
 from dinkster_assets import AssetError, AssetRef, LocalAssetRef
 from dinkster_assets.civitai import CivitaiFile
 from dinkster_assets.huggingface import HuggingFaceFile
-from dinkster_assets.model import AssetLocationResolver, model_visibility_ids
+from dinkster_assets.model import AssetLocationResolver, NamedAssetResolver, model_visibility_ids
+from dinkster_assets.selections import SELECTION_KINDS, resolve_asset_selection
 
 Category = Literal["commercial", "non-commercial", "unknown"]
 DEFAULT_RULES: dict[str, str] = {"commercial": "allow", "non-commercial": "warn", "unknown": "warn"}
@@ -60,7 +61,8 @@ class ModelLicenseError(AssetError):
 
 
 class ModelLicenseRules:
-    def __init__(self) -> None:
+    def __init__(self, resolver: NamedAssetResolver | None = None) -> None:
+        self.resolver = resolver
         self.path = (
             Path(os.environ.get("DINKSTER_HOME", Path.home() / ".dinkster")).expanduser()
             / "model-license-rules.sqlite"
@@ -227,8 +229,34 @@ class ModelLicenseRules:
                 encoded = "null"
             connection.execute("INSERT OR REPLACE INTO bindings VALUES (?, ?)", (identity, encoded))
 
-    def inspect(self, ref: AssetRef | LocalAssetRef, principal: str) -> dict[str, object]:
-        identity = self.identity(ref)
+    def review_selection(
+        self, value: AssetRef | LocalAssetRef | str, kind: str, principal: str
+    ) -> list[dict[str, object]]:
+        if isinstance(value, str):
+            if kind in SELECTION_KINDS:
+                selected = resolve_asset_selection(kind, value)
+                if selected is None:
+                    return []
+                if isinstance(selected, Path):
+                    return [
+                        self.inspect(path, principal)
+                        for path in sorted(selected.rglob("*"))
+                        if path.is_file()
+                    ]
+                if isinstance(selected, tuple):
+                    return [self.inspect(ref, principal) for ref in selected]
+                value = selected
+            else:
+                if self.resolver is None:
+                    raise AssetError("model selection has no configured resolver")
+                ref = self.resolver.bind_name(value, kind)
+                if ref is None:
+                    raise AssetError("model file is unavailable for license review")
+                value = ref
+        return [self.inspect(value, principal)]
+
+    def inspect(self, ref: AssetRef | LocalAssetRef | Path, principal: str) -> dict[str, object]:
+        identity = model_visibility_ids(ref)[-1] if isinstance(ref, Path) else self.identity(ref)
         with closing(self._connect()) as connection:
             row = connection.execute(
                 "SELECT source FROM bindings WHERE identity=?", (identity,)

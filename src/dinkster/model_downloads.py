@@ -70,7 +70,7 @@ class ModelDownloads:
         self.mounts = mounts
         self.provenance = provenance
         self.credentials = ProviderCredentials()
-        self.licenses = ModelLicenseRules()
+        self.licenses = ModelLicenseRules(mounts.table)
 
     def disabled_locations(
         self, digest: str, project: str, *, kind: str | None = None

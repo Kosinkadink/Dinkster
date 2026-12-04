@@ -69,3 +69,148 @@ def test_local_model_review_survives_restart_but_not_file_or_policy_changes(
     rules.acknowledge("alice", [refused["token"]])
     assert rules.inspect(changed, "alice")["permitted"] is False
     assert rules.inspect(changed, "alice")["action"] == "refuse"
+
+
+def test_linked_model_use_rechecks_rules_before_cached_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from collections.abc import Mapping
+
+    from aiohttp.test_utils import TestClient, TestServer
+    from dinkster_assets import AssetVault, LibraryStore
+    from dinkster_caches import MemoryLRUCache
+    from dinkster_engine import Engine, EventListener
+    from dinkster_graph import Graph, GraphNode, Link
+    from dinkster_schema import (
+        AssetWidget,
+        Input,
+        Node,
+        NodeSchema,
+        Output,
+        TypeExpr,
+        build_node_types,
+        build_schemas,
+    )
+    from dinkster_server import STATE_KEY, ServerLibrary, create_app
+    from dinkster_values import TypeRegistry, register_core_types
+    from dinkster_workers import InProcessWorker
+
+    from tests.async_scenarios import run_scenario
+    from tests.test_server import submit_body, wait_for_state
+
+    string = TypeExpr.concrete("STRING")
+
+    class Choose(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema("license.choose", body=(Output("name", string),))
+
+        @classmethod
+        async def execute(cls) -> Mapping[str, object]:
+            return cls.outputs(name="weights.safetensors")
+
+    class Load(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                "license.load",
+                body=(
+                    Input("model", string, widget=AssetWidget(kind="model/checkpoint")),
+                    Output("loaded", string),
+                ),
+            )
+
+        @classmethod
+        async def execute(cls, *, model: str) -> Mapping[str, object]:
+            ref = table.bind_name(model, "model/checkpoint")
+            assert ref is not None
+            return cls.outputs(loaded=ref.read_bytes().decode())
+
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "home"))
+    models = tmp_path / "models"
+    models.mkdir()
+    (models / "weights.safetensors").write_bytes(b"existing local weights")
+    table = MountTable(tmp_path / "mounts.json", index_root=tmp_path / "indexes")
+    table.add(MountDef("models", models, kind="model/checkpoint"))
+    rules = ModelLicenseRules(table)
+    nodes = [Choose, Load]
+    schemas = build_schemas(nodes)
+
+    def factory(on_event: EventListener) -> Engine:
+        registry = TypeRegistry()
+        register_core_types(registry)
+        return Engine(
+            schemas=schemas,
+            registry=registry,
+            worker=InProcessWorker(build_node_types(nodes), registry),
+            cache=MemoryLRUCache(),
+            on_event=on_event,
+        )
+
+    async def scenario() -> None:
+        library = ServerLibrary(
+            AssetVault(tmp_path / "vault"),
+            LibraryStore(tmp_path / "library.sqlite"),
+            resolver=table,
+            model_license_review=rules.review_selection,
+        )
+        app = create_app(factory, schemas, library=library)
+        graph = Graph(
+            {
+                "choose": GraphNode("license.choose", {}),
+                "load": GraphNode("license.load", {"model": Link("choose", "name")}),
+            }
+        )
+        async with TestClient(TestServer(app)) as client:
+            for index, action in enumerate(("refuse", "allow", "refuse")):
+                rules.update(
+                    {"commercial": "allow", "non-commercial": "warn", "unknown": action},
+                    index,
+                )
+                response = await client.post(
+                    "/api/jobs", json=submit_body(graph, ["load"], jobId=str(index))
+                )
+                assert response.status == 202, await response.text()
+                job = app[STATE_KEY].queue.get("c1", str(index))
+                assert job is not None
+                await wait_for_state(job, "completed", "failed")
+                assert job.state == ("completed" if action == "allow" else "failed")
+                if action == "allow":
+                    assert job.result is not None
+                    assert (
+                        job.result.outputs["load"]["loaded"].resolve() == "existing local weights"
+                    )
+                else:
+                    assert job.error is not None
+                    assert "license" in str(job.error["message"]).lower()
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("kind,name", [("model/vae", "taesd"), ("model/diffusers", "pipeline")])
+def test_multi_file_model_selections_review_each_current_member(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, name: str
+) -> None:
+    from tests.test_asset_selections import grants, seed
+
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "home"))
+    root = tmp_path / "models"
+    if kind == "model/vae":
+        seed(root, "taesd_encoder.safetensors", b"encoder")
+        changed = seed(root, "taesd_decoder.safetensors", b"decoder")
+    else:
+        seed(root, "pipeline/model_index.json", b"{}")
+        changed = seed(root, "pipeline/unet/weights.safetensors", b"weights")
+    grant_kind = "model/vae-approx" if kind == "model/vae" else kind
+    for key, value in grants(tmp_path, (grant_kind, root)).items():
+        monkeypatch.setenv(key, value)
+    rules = ModelLicenseRules()
+    reviewed = rules.review_selection(name, kind, "alice")
+    assert len(reviewed) == 2
+    assert all(not item["permitted"] for item in reviewed)
+    rules.acknowledge("alice", [item["token"] for item in reviewed])
+    assert all(item["permitted"] for item in rules.review_selection(name, kind, "alice"))
+    assert all(not item["permitted"] for item in rules.review_selection(name, kind, "bob"))
+    changed.write_bytes(b"replacement with different terms and bytes")
+    current = rules.review_selection(name, kind, "alice")
+    assert sum(not item["permitted"] for item in current) == 1

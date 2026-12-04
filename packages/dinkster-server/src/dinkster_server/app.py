@@ -385,6 +385,7 @@ from .preflight import (
     graph_model_assets,
     graph_node_types,
     graph_provider_selections,
+    model_input_license_problems,
     model_license_problems,
     parse_asset_consent,
 )
@@ -5370,7 +5371,12 @@ def create_app(
     async def prepare_job(job: Job) -> None:
         from .projects import project_for_run
 
-        if library is not None and job.execution is not None and job.execution.schemas is not None:
+        if (
+            library is not None
+            and library.model_license_review is not None
+            and job.execution is not None
+            and job.execution.schemas is not None
+        ):
             with use_asset_folders(job.execution.asset_folders):
                 license_problems = await asyncio.to_thread(
                     model_license_problems,
@@ -5383,6 +5389,25 @@ def create_app(
                 raise AssetError(
                     "Model license rules changed; review the model warnings before running"
                 )
+            execution = job.execution
+            validate_inputs = execution.validate_inputs
+
+            async def validate_model_inputs(
+                schema: NodeSchema, inputs: Mapping[str, Value]
+            ) -> None:
+                assert library is not None
+                if validate_inputs is not None:
+                    await validate_inputs(schema, inputs)
+                with use_asset_folders(execution.asset_folders):
+                    problems = await asyncio.to_thread(
+                        model_input_license_problems, schema, inputs, library, job.principal_id
+                    )
+                if problems:
+                    raise AssetError(
+                        "Model license rules changed; review the model warnings before running"
+                    )
+
+            job.execution = replace(execution, validate_inputs=validate_model_inputs)
         if export_grants is not None:
             assert job.execution is not None
             store = export_grants

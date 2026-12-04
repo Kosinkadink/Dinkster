@@ -47,7 +47,7 @@ from dinkster_assets.model import LocalAssetResolver, NamedAssetResolver, model_
 from dinkster_assets.vault import AssetPublicationError
 from dinkster_graph import Graph, Link, RegionNode, TypedLiteral, elaborate_graph
 from dinkster_schema import AssetWidget, NodeSchema, WidgetRepresentations
-from dinkster_values import TypeRegistry
+from dinkster_values import TypeRegistry, Value
 from dinkster_values.builtin_types import CORE_STRING, FILE_3D_TYPE
 
 from .library import ServerLibrary, acquire_library_asset
@@ -321,6 +321,42 @@ def graph_model_assets(
     return found
 
 
+def model_input_license_problems(
+    schema: NodeSchema,
+    inputs: Mapping[str, object],
+    library: ServerLibrary,
+    principal: str,
+) -> list[dict[str, object]]:
+    review = library.model_license_review
+    if review is None:
+        return []
+    problems: dict[str, dict[str, object]] = {}
+    for spec in schema.inputs:
+        widget = spec.widget
+        if isinstance(widget, WidgetRepresentations):
+            widget = widget.representations[0].widget
+        if not isinstance(widget, AssetWidget) or not widget.kind.startswith("model/"):
+            continue
+        raw = inputs.get(spec.id, spec.default)
+        value = raw.resolve() if isinstance(raw, Value) else raw
+        if isinstance(value, TypedLiteral):
+            value = value.value
+        resolver = library.resolver
+        if isinstance(value, Mapping):
+            wire = cast("Mapping[str, object]", value)
+            if wire.get("verification") == "unverified" and isinstance(
+                resolver, LocalAssetResolver
+            ):
+                value = LocalAssetRef.from_wire(wire, resolver)
+            elif isinstance(wire.get("digest"), str):
+                value = AssetRef.from_wire(wire, resolver)
+        if isinstance(value, str | AssetRef | LocalAssetRef):
+            for decision in review(value, widget.kind, principal):
+                if not decision["permitted"]:
+                    problems[str(decision["token"])] = decision
+    return list(problems.values())
+
+
 def model_license_problems(
     graph: Graph,
     schemas: Mapping[str, NodeSchema],
@@ -333,10 +369,10 @@ def model_license_problems(
         return []
     problems: dict[str, dict[str, object]] = {}
 
-    def check(ref: AssetRef | LocalAssetRef) -> None:
-        decision = review(ref, principal)
-        if not decision["permitted"]:
-            problems[str(decision["token"])] = decision
+    def check(ref: AssetRef | LocalAssetRef | str, kind: str) -> None:
+        for decision in review(ref, kind, principal):
+            if not decision["permitted"]:
+                problems[str(decision["token"])] = decision
 
     effective, _ = elaborate_graph(graph, schemas)
     for node_id, node in graph.nodes.items():
@@ -347,34 +383,18 @@ def model_license_problems(
         schema = effective.get(node_id)
         if schema is None:
             continue
-        for spec in schema.inputs:
-            widget = spec.widget
-            if isinstance(widget, WidgetRepresentations):
-                widget = widget.representations[0].widget
-            if not isinstance(widget, AssetWidget) or not widget.kind.startswith("model/"):
-                continue
-            raw = node.inputs.get(spec.id, spec.default)
-            value = raw.value if isinstance(raw, TypedLiteral) else raw
-            resolver = library.resolver
-            if isinstance(value, str) and isinstance(resolver, NamedAssetResolver):
-                ref = resolver.bind_name(value, widget.kind)
-                if ref is not None:
-                    check(ref)
-            elif isinstance(value, Mapping):
-                wire = cast("Mapping[str, object]", value)
-                if wire.get("verification") == "unverified" and isinstance(
-                    resolver, LocalAssetResolver
-                ):
-                    check(LocalAssetRef.from_wire(wire, resolver))
-                elif isinstance(wire.get("digest"), str):
-                    check(AssetRef.from_wire(wire, resolver))
+        for problem in model_input_license_problems(schema, node.inputs, library, principal):
+            problems[str(problem["token"])] = problem
     if library.pack_assets is not None:
         selections, linked = graph_provider_selections(graph)
         for digest, need in library.pack_assets.needs_for_nodes(
             graph_node_types(graph), provider_selections=selections, linked_provider_nodes=linked
         ).items():
             if need.kind.startswith("model/"):
-                check(AssetRef(digest, need.name, need.size or 0, resolver=library.resolver))
+                check(
+                    AssetRef(digest, need.name, need.size or 0, resolver=library.resolver),
+                    need.kind,
+                )
     return list(problems.values())
 
 

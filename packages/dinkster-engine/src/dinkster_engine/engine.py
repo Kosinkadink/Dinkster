@@ -304,6 +304,8 @@ class ExecutionRuntime:
     owner_alive: Callable[[str], bool] | None = None
     cache_hit_valid: Callable[[Mapping[str, Value]], bool] | None = None
     """Host-side validator for external references in a cached result."""
+    validate_inputs: Callable[[NodeSchema, Mapping[str, Value]], Awaitable[None]] | None = None
+    """Host authority check on resolved inputs, before dispatch or cache reuse."""
     secret_account_id: str | None = None
     """Host-authenticated account partition for secret-node results, never a credential."""
     secret_deployment_allowed: bool = False
@@ -2083,6 +2085,12 @@ class Engine:
                         },
                     ),
                 )
+        if validate_inputs := self._runtime().validate_inputs:
+            try:
+                await validate_inputs(schema, inputs)
+            except Exception as exc:
+                self._emit(EngineEvent("node_failed", run_id, label, {"message": str(exc)}))
+                raise ExecutionError(NodeError(label, node.node_type, str(exc))) from exc
         # Selectors are engine-owned graph control and never enter a worker
         # residency domain. Other nodes select an implementation before the
         # cache lookup so that identity participates in the key.
