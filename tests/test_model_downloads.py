@@ -3147,7 +3147,8 @@ def test_model_child_discovery_is_authorized_bounded_and_revision_checked(
             clock = itertools.count(step=0.6)
             with monkeypatch.context() as patch:
                 patch.setattr(
-                    "dinkster.model_settings.time", SimpleNamespace(monotonic=lambda: next(clock))
+                    "dinkster_library.model_folders.time",
+                    SimpleNamespace(monotonic=lambda: next(clock)),
                 )
                 response = await client.get("/api/models/settings")
                 assert response.status == 400

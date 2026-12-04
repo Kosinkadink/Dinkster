@@ -280,7 +280,7 @@ class ModelLocation:
                 )
             )
         except LibraryError as error:
-            raise MountsError(str(error)) from error
+            raise MountsError(str(error)) from None
 
 
 @dataclass(frozen=True)
