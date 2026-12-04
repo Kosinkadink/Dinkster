@@ -4018,3 +4018,54 @@ def test_mount_entries_kind_prefix_filter(tmp_path: Path) -> None:
             await client.close()
 
     run_scenario(scenario())
+
+
+def test_entries_cursor_stays_compact_across_many_mounts(tmp_path: Path) -> None:
+    """Cursor binds the mount set by digest so pagination works past HTTP line limits."""
+    table = MountTable(tmp_path / "snapshot.json")
+    for idx in range(120):
+        root = tmp_path / f"m-{idx:03d}"
+        seed(root, {f"model_{idx:03d}.safetensors": f"payload-{idx}".encode()})
+        table.add(MountDef(f"mount-library-folder-{idx:03d}", root, kind="model/lora"))
+        table.scan(f"mount-library-folder-{idx:03d}")
+
+    async def scenario() -> None:
+        service = MountService(table)
+        client = await make_client(service)
+        try:
+            page1 = await client.get(
+                "/api/mounts/entries", params={"kind": "model/*", "limit": "50"}
+            )
+            assert page1.status == 200
+            body1 = await page1.json()
+            assert body1["total"] == 120
+            assert len(body1["entries"]) == 50
+            cursor = body1["cursor"]
+            assert len(cursor) < 1024
+
+            page2 = await client.get(
+                "/api/mounts/entries",
+                params={"kind": "model/*", "limit": "50", "cursor": cursor},
+            )
+            assert page2.status == 200
+            body2 = await page2.json()
+            assert len(body2["entries"]) == 50
+            assert len(body2["cursor"]) < 1024
+
+            page3 = await client.get(
+                "/api/mounts/entries",
+                params={"kind": "model/*", "limit": "50", "cursor": body2["cursor"]},
+            )
+            assert page3.status == 200
+            body3 = await page3.json()
+            assert len(body3["entries"]) == 20
+            assert "cursor" not in body3
+            all_paths = {
+                row["virtualPath"] for row in body1["entries"] + body2["entries"] + body3["entries"]
+            }
+            assert len(all_paths) == 120
+        finally:
+            await service.close()
+            await client.close()
+
+    run_scenario(scenario())

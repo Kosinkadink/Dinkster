@@ -918,23 +918,35 @@ async def _resolve_digest_locations(
     context = service.project_context(project)
     mount_entries: dict[str, tuple[MountDef, dict[str, str]]] = {}
     resolved: dict[str, list[dict[str, object]]] = {}
-    for digest in digests:
-        if digest in resolved:
-            continue
-        groups = (
-            await asyncio.to_thread(
-                server_library.store.query_assets,
-                scope,
-                project=project,
-                digest=digest,
-                limit=1,
-            )
-            if server_library is not None
-            else []
-        )
+    unique_digests = tuple(dict.fromkeys(digests))
+    grouped_by_digest = {}
+    if server_library is not None and unique_digests:
+        for offset in range(0, len(unique_digests), 200):
+            chunk = unique_digests[offset : offset + 200]
+            if len(chunk) == 1:
+                groups = await asyncio.to_thread(
+                    server_library.store.query_assets,
+                    scope,
+                    project=project,
+                    digest=chunk[0],
+                    limit=1,
+                )
+            else:
+                groups = await asyncio.to_thread(
+                    server_library.store.query_assets,
+                    scope,
+                    project=project,
+                    digests=chunk,
+                    limit=len(chunk),
+                )
+            for group in groups:
+                if group:
+                    grouped_by_digest[group[0].asset.digest] = group
+    for digest in unique_digests:
+        matched_group = grouped_by_digest.get(digest)
         locations: list[dict[str, object]] = []
-        if groups and server_library is not None:
-            asset = groups[0][-1].asset
+        if matched_group and server_library is not None:
+            asset = matched_group[-1].asset
             try:
                 root = server_library.vault.root.resolve()
                 path = server_library.vault.resolve(asset.digest)
@@ -949,7 +961,7 @@ async def _resolve_digest_locations(
                         locations.append({"storage": "vault", "path": str(path)})
             except (AssetError, OSError):
                 pass
-            for virtual_path in dict.fromkeys(item.asset.virtual_path for item in groups[0]):
+            for virtual_path in dict.fromkeys(item.asset.virtual_path for item in matched_group):
                 parts = virtual_path.split("/", 2)
                 if len(parts) != 3 or parts[0] != "mounts" or parts[1] not in context.mounts:
                     continue
@@ -1391,15 +1403,17 @@ async def handle_mount_entries(request: web.Request) -> web.Response:
             return _json_error(400, str(exc))
     bound = {
         "mount": mount_id or "",
-        "mounts": json.dumps(mount_ids),
-        "enabledMounts": json.dumps(context.mounts),
+        "mounts": hashlib.sha256(json.dumps(mount_ids).encode("utf-8")).hexdigest(),
+        "enabledMounts": hashlib.sha256(json.dumps(context.mounts).encode("utf-8")).hexdigest(),
         "project": project,
         "q": query.lower(),
         "kind": kind,
         "path": path,
         "recursive": str(recursive).lower(),
         "sort": sort,
-        "hiddenModels": json.dumps(context.hidden_models),
+        "hiddenModels": hashlib.sha256(
+            json.dumps(context.hidden_models).encode("utf-8")
+        ).hexdigest(),
     }
     cursor = request.query.get("cursor")
     after = decode_cursor(cursor, bound) if cursor else None

@@ -38,6 +38,7 @@ class ProjectFolders:
         self._helper = path if isinstance(path, LibraryClient) else None
         self._shared_grants = shared_grants
         self._grants: MountConfiguration | None = None
+        self._grants_revision: int | None = None
         if shared_grants and (
             self._helper is None
             or "folders.transactions" not in cast("list[str]", self._helper.hello["capabilities"])
@@ -150,7 +151,17 @@ class ProjectFolders:
         try:
             if self._shared_grants:
                 state = self._helper.call("folders.get")
-                grants = MountConfiguration.from_record(self._helper, state["grants"])
+                grants_record = cast("dict[str, object]", state["grants"])
+                grants_rev = grants_record.get("revision")
+                if (
+                    self._grants is not None
+                    and isinstance(grants_rev, int)
+                    and grants_rev == self._grants_revision
+                ):
+                    grants = self._grants
+                else:
+                    grants = MountConfiguration.from_record(self._helper, grants_record)
+                    self._grants_revision = grants_rev if isinstance(grants_rev, int) else None
                 record = cast("dict[str, object]", state["projects"])
             else:
                 grants = None

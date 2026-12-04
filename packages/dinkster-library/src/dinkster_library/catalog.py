@@ -171,6 +171,7 @@ def query_asset_rows(
     project: str = "default",
     shared_prefixes: Sequence[str] | None = None,
     digest: str = "",
+    digests: Sequence[str] = (),
     text: str = "",
     kind: str = "",
     origin: str = "",
@@ -191,11 +192,11 @@ def query_asset_rows(
     if digest:
         clauses.append("digest = ?")
         parameters.append(digest)
-    matching = [
-        "matched.scope = asset_observations.scope",
-        "matched.project = asset_observations.project",
-        "matched.digest = asset_observations.digest",
-    ]
+    elif digests:
+        unique_digests = tuple(dict.fromkeys(digests))
+        clauses.append("digest IN (" + ",".join("?" for _ in unique_digests) + ")")
+        parameters.extend(unique_digests)
+    matching: list[str] = []
     if text:
         matching.append(
             "(instr(lower(matched.original_name), lower(?)) > 0 OR "
@@ -216,9 +217,16 @@ def query_asset_rows(
     if until is not None:
         matching.append("matched.created <= ?")
         parameters.append(until)
-    clauses.append(
-        "EXISTS (SELECT 1 FROM asset_observations matched WHERE " + " AND ".join(matching) + ")"
-    )
+    if matching:
+        matching = [
+            "matched.scope = asset_observations.scope",
+            "matched.project = asset_observations.project",
+            "matched.digest = asset_observations.digest",
+            *matching,
+        ]
+        clauses.append(
+            "EXISTS (SELECT 1 FROM asset_observations matched WHERE " + " AND ".join(matching) + ")"
+        )
     having = ""
     if after is not None:
         having = " HAVING (MAX(created) < ? OR (MAX(created) = ? AND digest < ?))"
