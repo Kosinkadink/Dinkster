@@ -247,7 +247,14 @@ from .model3d_codec import (
 from .pins import ResourcePins
 from .points import Point, Points, coerce_points, register_points_type
 from .records import RecordPayload, make_record_value
-from .regions import PackedRegionMask, Region, RegionItem, Regions, register_region_type
+from .regions import (
+    PackedRegionMask,
+    Region,
+    RegionItem,
+    Regions,
+    coerce_regions,
+    register_region_type,
+)
 from .registry import (
     INLINE_STRING_CAP,
     BufferEncoding,
@@ -627,6 +634,7 @@ __all__ = [
     "Point",
     "Points",
     "coerce_points",
+    "coerce_regions",
     "register_points_type",
     "register_video_edit_type",
     "curve",
