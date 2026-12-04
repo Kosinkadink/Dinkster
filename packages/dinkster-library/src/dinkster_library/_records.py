@@ -465,6 +465,10 @@ class Records:
                 )
                 grant_values = cast("dict[str, object]", grants["values"])
                 mounts = cast("dict[str, dict[str, object]]", grant_values.get("mounts", {}))
+                reserved = set(mounts) | {
+                    mount
+                    for (mount,) in self.db.execute("SELECT mount FROM created_project_folders")
+                }
                 additions: dict[str, object] = {}
                 selections: dict[str, str] = {}
                 for kind in ("output", "input"):
@@ -478,7 +482,7 @@ class Records:
                         )
                     mount_id = f"{identifier}-{kind}"
                     suffix = 2
-                    while mount_id in mounts:
+                    while mount_id in reserved:
                         mount_id = f"{identifier}-{kind}-{suffix}"
                         suffix += 1
                     additions[mount_id] = {"path": str(folder), "mode": "readwrite"}
@@ -490,14 +494,15 @@ class Records:
                     folder = parent / kind
                     if created_folders is not None and folder in created_folders:
                         identity = folder.stat(follow_symlinks=False)
+                        # Windows file IDs exceed SQLite's signed integer range; hex stays text.
                         self.db.execute(
                             "INSERT INTO created_project_folders VALUES (?,?,?,?,?)",
                             (
                                 selections[f"{kind}s"],
                                 uid,
                                 str(folder),
-                                identity.st_dev,
-                                identity.st_ino,
+                                hex(identity.st_dev),
+                                hex(identity.st_ino),
                             ),
                         )
             except (OSError, ValueError) as exc:

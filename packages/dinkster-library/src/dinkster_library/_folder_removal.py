@@ -158,7 +158,8 @@ def folder_rows(
             created = (
                 created
                 and owner is not None
-                and (identity.st_dev, identity.st_ino) == (owner[2], owner[3])
+                and (identity.st_dev, identity.st_ino)
+                == (int(str(owner[2]), 0), int(str(owner[3]), 0))
             )
             if safe and (created or identifier == inspect or for_project is not None):
                 files, size = _contents(path)
@@ -239,7 +240,7 @@ def folder_operation(
                             "SELECT device,inode FROM created_project_folders WHERE mount=?",
                             (identifier,),
                         ).fetchone()
-                        if original != created_identity:
+                        if original != tuple(int(str(value), 0) for value in created_identity):
                             raise LibraryError("invalid", "the original folder changed")
                     _walk(descriptor, remove=True)
                     current = os.stat(path.name, dir_fd=parent, follow_symlinks=False)

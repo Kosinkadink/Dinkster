@@ -5291,6 +5291,42 @@ def test_project_registration_allocates_known_folders_and_retains_them(
         assert migrated.call("projects.get", id="legacy") == legacy
 
 
+def test_project_id_reuse_after_forgetting_retained_folders(tmp_path: Path) -> None:
+    with LibraryClient(tmp_path / "library") as helper:
+        old = cast(
+            "dict[str, object]",
+            helper.call("projects.register", id="film", filesFolder=str(tmp_path / "first"))[
+                "project"
+            ],
+        )
+        retained = tmp_path / "first" / "output" / "retained.bin"
+        retained.write_bytes(b"keep original bytes")
+        helper.call("projects.delete", id="film", revision=1)
+        grants = cast("dict[str, object]", helper.call("folders.grants.get")["folders"])
+        helper.call(
+            "folders.grants.patch",
+            revision=grants["revision"],
+            patch={},
+            remove=[["mounts", "film-input"], ["mounts", "film-output"]],
+        )
+        new = cast(
+            "dict[str, object]",
+            helper.call("projects.register", id="film", filesFolder=str(tmp_path / "second"))[
+                "project"
+            ],
+        )
+        assert new["uid"] != old["uid"]
+        rows = cast(
+            "list[dict[str, object]]", helper.call("projects.removal", id="film")["folders"]
+        )
+        assert {row["path"] for row in rows} == {
+            str(tmp_path / "second" / "input"),
+            str(tmp_path / "second" / "output"),
+        }
+        assert all(row["createdByProject"] == new["uid"] and row["canDelete"] for row in rows)
+        assert retained.read_bytes() == b"keep original bytes"
+
+
 def test_project_registration_and_revision_conflicts(tmp_path: Path) -> None:
     with LibraryClient(tmp_path) as first, LibraryClient(tmp_path) as second:
         with ThreadPoolExecutor(2) as pool:
