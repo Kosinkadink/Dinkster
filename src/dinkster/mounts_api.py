@@ -880,7 +880,11 @@ async def handle_mount_locations(request: web.Request) -> web.Response:
             for row in service.table.descriptors()
             if row["state"] == "ready"
         }
-        sizes = await run_owned_thread(lambda: service.table.folder_sizes(tuple(grants)))
+        sizes = (
+            await run_owned_thread(lambda: service.table.folder_sizes(tuple(grants)))
+            if "digest" not in request.query
+            else {}
+        )
     await validate_project(request, project)
     service.refresh_grants()
     table = service.settings_table
