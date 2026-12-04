@@ -789,7 +789,10 @@ def create_supervisor_app(
     is the caller's (main() wires an EngineProcess; tests drive the link
     directly and point base_url at an in-process engine)."""
     app = web.Application()
-    if os.environ.get("DINKSTER_LIBRARY_MOVE") is not None:
+    if (
+        os.environ.get("DINKSTER_MOVE_HEALTH") is not None
+        or os.environ.get("DINKSTER_LIBRARY_MOVE") is not None
+    ):
 
         @web.middleware
         async def restrict_move_health(

@@ -369,13 +369,18 @@ class Coordination:
             if error.code != "busy":
                 raise
         else:
-            probe.release()
-            if self.state.get("state") == "prepared":
-                try:
-                    self.validate()
-                except LibraryError:
+            try:
+                assert probe.fd is not None
+                state = read_state(probe.fd) or {}
+                if state != self.state:
                     return True
-            return False
+                if self.state.get("state") == "prepared":
+                    self.validate()
+                return False
+            except LibraryError:
+                return True
+            finally:
+                probe.release()
         try:
             fd = os.open(
                 self.gate.path,

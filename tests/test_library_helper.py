@@ -5712,6 +5712,7 @@ def test_rejected_api_does_not_open_library(tmp_path: Path) -> None:
 def test_helper_reads_keep_permanent_ownership_through_drain_and_crash(
     tmp_path: Path, exit_kind: str
 ) -> None:
+    from dinkster_library._helper_locks import Coordination
     from filelock import FileLock, Timeout
 
     unrelated = tmp_path / f"helper-{uuid.uuid4()}.lock"
@@ -5742,6 +5743,20 @@ def test_helper_reads_keep_permanent_ownership_through_drain_and_crash(
             assert identities == [
                 (path.stat().st_dev, path.stat().st_ino) for path in (gate, lifetime)
             ]
+
+        if os.name != "nt":
+            os.kill(first.pid, signal.SIGSTOP)
+            _, status = os.waitpid(first.pid, os.WUNTRACED)
+            assert os.WIFSTOPPED(status)
+            try:
+                with Coordination(tmp_path).admission() as coordination:
+                    coordination.publish("maintenance", operation="cutover")
+            finally:
+                os.kill(first.pid, signal.SIGCONT)
+            with pytest.raises(LibraryError, match="cutover"):
+                first.call("projects.register", id="must-not-write")
+            _stopped_cutover(tmp_path)
+            assert first.call("projects.get", id="must-not-write")["project"] is None
 
         # The live helper must drain before the new helper can upgrade this fixture.
         with closing(sqlite3.connect(tmp_path / "records.sqlite")) as database, database:

@@ -140,11 +140,16 @@ def test_move_health_restricts_public_and_internal_listeners(
     from test_server import SCHEMAS, make_engine
 
     async def scenario() -> None:
-        for prepared in (False, True):
-            if prepared:
+        for mode in ("ordinary", "relocated-library", "stationary-library"):
+            prepared = mode != "ordinary"
+            if mode == "relocated-library":
                 monkeypatch.setenv("DINKSTER_LIBRARY_MOVE", "{}")
             else:
                 monkeypatch.delenv("DINKSTER_LIBRARY_MOVE", raising=False)
+            if prepared:
+                monkeypatch.setenv("DINKSTER_MOVE_HEALTH", "1")
+            else:
+                monkeypatch.delenv("DINKSTER_MOVE_HEALTH", raising=False)
             engine = TestClient(TestServer(create_app(make_engine, SCHEMAS)))
             await engine.start_server()
             link = EngineLink()

@@ -557,6 +557,21 @@ def _prepare(plan: MovePlan, path: Path, journal: Journal) -> None:
     _prepare_library(plan, path, journal)
 
 
+def _sync_tree(root: Path) -> None:
+    for entry in root.rglob("*"):
+        if entry.is_file() and not entry.is_symlink() and entry.name not in COORDINATION_NAMES:
+            with entry.open("r+b" if os.name == "nt" else "rb") as stream:
+                os.fsync(stream.fileno())
+    if os.name != "nt":
+        directories = [root, *(p for p in root.rglob("*") if p.is_dir() and not p.is_symlink())]
+        for directory in sorted(directories, key=lambda entry: len(entry.parts), reverse=True):
+            descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+
+
 def _copy_installation(plan: MovePlan, path: Path, journal: Journal) -> None:
     source, target = plan.source, plan.target
 
@@ -639,6 +654,7 @@ def _copy_installation(plan: MovePlan, path: Path, journal: Journal) -> None:
                         for p in staging.rglob("*")
                     ):
                         raise EnvironmentError("move refuses linked cache inputs")
+                    _sync_tree(staging)
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     durable_rename(staging, destination)
     for tree in sorted((source / "builds").iterdir()):
@@ -710,21 +726,7 @@ def _copy_installation(plan: MovePlan, path: Path, journal: Journal) -> None:
             )
     if plan.cross_volume:
         atomic_write(target / "current", f"{plan.current}\n")
-    for entry in target.rglob("*"):
-        if entry.is_file() and not entry.is_symlink() and entry.name not in COORDINATION_NAMES:
-            with entry.open("r+b") as stream:
-                os.fsync(stream.fileno())
-    if os.name != "nt":
-        for directory in sorted(
-            (entry for entry in target.rglob("*") if entry.is_dir() and not entry.is_symlink()),
-            key=lambda entry: len(entry.parts),
-            reverse=True,
-        ):
-            descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
+    _sync_tree(target)
 
 
 def _prepare_library(plan: MovePlan, path: Path, journal: Journal) -> None:
@@ -911,6 +913,7 @@ def execute_move(plan: MovePlan) -> None:
                             tuple(cast("list[str]", binding["gpus"])),
                             sandbox_packs=binding.get("sandboxPacks") is True,
                             library_move=_move_authorization(path, journal),
+                            move_health=True,
                         )
                     finally:
                         stop_engine(target, name, generation=journal.target)

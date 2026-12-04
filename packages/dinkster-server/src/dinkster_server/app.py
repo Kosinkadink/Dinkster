@@ -5472,7 +5472,10 @@ def create_app(
         cache_hit_valid=cache_hit_valid if has_library or export_grants is not None else None,
     )
     app = web.Application(client_max_size=ENGINE_JOB_SUBMISSION_LIMIT_BYTES)
-    if os.environ.get("DINKSTER_LIBRARY_MOVE") is not None:
+    if (
+        os.environ.get("DINKSTER_MOVE_HEALTH") is not None
+        or os.environ.get("DINKSTER_LIBRARY_MOVE") is not None
+    ):
 
         @web.middleware
         async def restrict_move_health(

@@ -294,6 +294,7 @@ def start_engine(
     sandbox_packs: bool = False,
     selected_packs: bool = False,
     library_move: dict[str, object] | None = None,
+    move_health: bool = False,
 ) -> dict[str, object]:
     """Start one generation through its identity-bound managed supervisor."""
     root = Path(root)
@@ -319,6 +320,7 @@ def start_engine(
             sandbox_packs,
             selected_packs,
             library_move,
+            move_health or library_move is not None,
         )
 
 
@@ -334,6 +336,7 @@ def _start_engine(
     sandbox_packs: bool,
     selected_packs: bool,
     library_move: dict[str, object] | None,
+    move_health: bool,
 ) -> dict[str, object]:
     from .environment_nodes import read_node_exclusions
     from .environment_packs import read_pack_selection
@@ -377,6 +380,8 @@ def _start_engine(
             if _assignment(existing) == (generation, port, gpus):
                 if previous.get("libraryMove") != library_move:
                     raise EnvironmentError("library move admission changed; stop the engine first")
+                if previous.get("moveHealth", False) != move_health:
+                    raise EnvironmentError("move health mode changed; stop the engine first")
                 if runtime_offline != previous.get("runtimeOffline", False):
                     raise EnvironmentError("runtime network policy changed; stop the engine first")
                 if allow_settings_changes != previous.get("allowSettingsChanges", False):
@@ -411,9 +416,9 @@ def _start_engine(
     from .environment_tools import library_command
 
     helper = library_command(root, read_document(manifest) if manifest.is_file() else {})
-    if library_move is not None:
+    if move_health:
         capabilities = read_document(manifest).get("capabilities") if manifest.is_file() else None
-        if not isinstance(capabilities, list) or "library-move-health/1" not in capabilities:
+        if not isinstance(capabilities, list) or "library-move-health/2" not in capabilities:
             raise EnvironmentError("active engine does not support restricted move health checks")
 
     identity = read_environment_identity(root)
@@ -455,6 +460,7 @@ def _start_engine(
         "excludedNodeTypes": excluded_nodes,
         "scratchStorage": settings.get("scratchStorage", {}),
         "previewStorage": settings.get("previewStorage", {}),
+        **({"moveHealth": True} if move_health else {}),
         **({"libraryMove": library_move} if library_move is not None else {}),
         **({"frontendRoot": frontend_root} if frontend_root is not None else {}),
         **({"frontendDev": frontend_dev} if frontend_dev is not None else {}),
@@ -473,6 +479,9 @@ def _start_engine(
         environment.pop("GPU_DEVICE_ORDINAL", None)
     environment["DINKSTER_LIBRARY_COMMAND"] = json.dumps(helper)
     environment.pop("DINKSTER_LIBRARY_MOVE", None)
+    environment.pop("DINKSTER_MOVE_HEALTH", None)
+    if move_health:
+        environment["DINKSTER_MOVE_HEALTH"] = "1"
     if library_move is not None:
         from dinkster_library import LibraryClient
 
