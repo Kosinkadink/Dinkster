@@ -425,6 +425,12 @@ class HistoryStore:
                 self._accepted_conn.execute(
                     "ALTER TABLE accepted ADD COLUMN corrected TEXT NOT NULL DEFAULT '[]'"
                 )
+            for column, default in (("project", "default"), ("project_uid", "")):
+                if column not in columns:
+                    self._accepted_conn.execute(
+                        f"ALTER TABLE accepted ADD COLUMN {column}"
+                        f" TEXT NOT NULL DEFAULT '{default}'"
+                    )
 
     def close(self) -> None:
         with self._lock:
@@ -504,7 +510,9 @@ class HistoryStore:
         with self._lock, self._conn:
             self._put_locked(record)
 
-    def _put_locked(self, record: HistoryRecord) -> bool:
+    def _put_locked(
+        self, record: HistoryRecord, *, project: str = "default", project_uid: str | None = None
+    ) -> bool:
         """The one history INSERT, shared by put, job_terminal, and
         recover_interrupted; the caller holds the lock and a transaction.
         Returns False when an immutable row already claimed the run_id."""
@@ -515,10 +523,21 @@ class HistoryStore:
                 if record.asset_digests is not None
                 else None
             )
-            return cast(
-                bool,
-                self._helper.call("history.append", scope=record.scope, record=document)["created"],
-            )
+            try:
+                return cast(
+                    bool,
+                    self._helper.call(
+                        "history.append",
+                        scope=record.scope,
+                        project=project,
+                        record=document,
+                        **({"projectUid": project_uid} if project_uid is not None else {}),
+                    )["created"],
+                )
+            except LibraryError as error:
+                if error.code == "missing" and project_uid is not None:
+                    return False
+                raise
         cursor = self._conn.execute(
             "INSERT INTO history"
             " (run_id, scope, principal, principal_kind, client_id, job_id, state,"
@@ -570,6 +589,11 @@ class HistoryStore:
         execution_identity = (
             job.execution.extension_snapshot_digest if job.execution is not None else ""
         )
+        if self._helper is not None and job.project_uid is None:
+            project = self._helper.call("projects.get", id=job.project)["project"]
+            if project is None:
+                raise ValueError("history project is unavailable")
+            job.project_uid = cast(str, cast("dict[str, object]", project)["uid"])
         with self._lock, self._accepted_conn:
             if self._invalidate_asset_references is not None:
                 self._invalidate_asset_references()
@@ -577,8 +601,9 @@ class HistoryStore:
                 "INSERT INTO accepted"
                 " (run_id, scope, principal, principal_kind, client_id, job_id,"
                 " state, priority, submitted, started, fingerprint,"
-                " source_document, execution_identity, attempt, workflow_name, corrected)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " source_document, execution_identity, attempt, workflow_name, corrected,"
+                " project, project_uid)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     job.run_id,
                     job.scope,
@@ -598,6 +623,8 @@ class HistoryStore:
                     json.dumps(
                         [record.to_wire() for record in job.corrected], separators=(",", ":")
                     ),
+                    job.project,
+                    job.project_uid or "",
                 ),
             )
 
@@ -620,7 +647,7 @@ class HistoryStore:
         with self._lock, self._accepted_conn, self._conn:
             if self._accepted_conn is not self._conn:
                 self._accepted_conn.execute("BEGIN IMMEDIATE")
-            self._put_locked(record)
+            self._put_locked(record, project=job.project, project_uid=job.project_uid)
             self._accepted_conn.execute("DELETE FROM accepted WHERE run_id = ?", (record.run_id,))
 
     def recover_interrupted(
@@ -680,7 +707,9 @@ class HistoryStore:
                         library, row["scope"], row["run_id"], row["attempt"]
                     ),
                 )
-                if self._put_locked(record):
+                if self._put_locked(
+                    record, project=row["project"], project_uid=row["project_uid"] or None
+                ):
                     records.append(record)
             self._accepted_conn.execute("DELETE FROM accepted")
         return tuple(records)

@@ -971,6 +971,34 @@ def test_helper_history_keeps_engine_work_until_publication_and_never_resurrects
         assert peer.query("local", client_id="other", state="failed") == []
         peer.put(make_record("rich", finished_at=999.0))
         assert first.call("history.get", scope="local", id="rich")["record"] == raw
+        first.call("projects.register", id="film")
+        first.call("projects.register", id="portraits")
+        completed = make_job("film-completed", project="film")
+        late = make_job("film-late", project="film")
+        reused = make_job("film-reused", project="film")
+        interrupted = make_job("film-interrupted", project="film")
+        kept = make_job("portraits-completed", project="portraits")
+        for pending in (completed, late, reused, interrupted, kept):
+            store.job_accepted(pending)
+        completed.state, completed.finished_at = "completed", 35.0
+        store.job_terminal(completed)
+        assert first.call("history.get", scope="local", id=completed.run_id)["project"] == "film"
+        first.call("projects.delete", id="film", revision=1)
+        assert peer.get("local", completed.run_id) is None
+        late.state, late.finished_at = "completed", 36.0
+        store.job_terminal(late)
+        first.call("projects.register", id="film")
+        reused.state, reused.finished_at = "completed", 36.0
+        store.job_terminal(reused)
+        store.close()
+        store = HistoryStore(first, accepted_path=first_path)
+        kept.state, kept.finished_at = "completed", 36.0
+        store.job_terminal(kept)
+        assert first.call("history.get", scope="local", id=kept.run_id)["project"] == "portraits"
+        assert store.recover_interrupted() == ()
+        assert read_accepted(first_path) == []
+        for pending in (late, reused, interrupted):
+            assert peer.get("local", pending.run_id) is None
         lost = make_job("lost-reply")
         store.job_accepted(lost)
         lost.state, lost.finished_at = "completed", 37.0

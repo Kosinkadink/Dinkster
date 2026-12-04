@@ -1434,6 +1434,49 @@ async def handle_mount_remove(request: web.Request) -> web.Response:
     return web.json_response({"removed": mount_id, **service.pending_changes()})
 
 
+async def handle_folder_removal(request: web.Request) -> web.Response:
+    """Inspect or remove a known folder through the shared helper's safety checks."""
+    _require_operator(request)
+    service = request.app[MOUNTS_KEY]
+    if not service.allow_changes:
+        return _json_error(403, "mount-changes-disabled")
+    if service.library is None:
+        return _json_error(503, "folder removal requires updated library tools")
+    mount_id = request.match_info.get("mountId")
+    deleting = request.method == "DELETE"
+    try:
+        service.refresh_grants()
+        if mount_id is not None and service.settings_table.source(mount_id) != "config":
+            return _json_error(409, "only configured known folders can be deleted")
+        arguments: dict[str, object] = {} if mount_id is None else {"id": mount_id}
+        if deleting:
+            from dinkster_server.library import json_body
+
+            body = await json_body(request)
+            if set(body) - {"revision", "confirmation"}:
+                return _json_error(400, "expected revision and optional confirmation")
+            arguments.update(body)
+        result = await asyncio.to_thread(
+            service.library.call,
+            "folders.removal.delete" if deleting else "folders.removal.list",
+            **arguments,
+        )
+        if deleting and result["removed"]:
+            service.refresh_grants()
+            service.refresh_resolution_store()
+            service.publish(request.app)
+        return web.json_response(result, headers={"Cache-Control": "no-store"})
+    except LibraryError as error:
+        return _json_error(
+            {"invalid": 400, "denied": 403, "stale": 409, "busy": 409, "missing": 404}.get(
+                error.code, 503
+            ),
+            str(error),
+        )
+    except MountsError as error:
+        return _folder_error(error)
+
+
 async def handle_output_mount_update(request: web.Request) -> web.Response:
     _require_operator(request)
     service = request.app[MOUNTS_KEY]
@@ -1527,6 +1570,7 @@ def add_mount_routes(app: web.Application, service: MountService) -> None:
     app[MOUNTS_KEY] = service
     add_model_settings_routes(app, service)
     app.router.add_get("/api/mounts", handle_mounts_list)
+    app.router.add_get("/api/mounts/removal", handle_folder_removal)
     app.router.add_get("/api/mounts/locations", handle_mount_locations)
     app.router.add_get("/api/mounts/entries", handle_mount_entries)
     app.router.add_post("/api/mounts/resolve-path", handle_mount_resolve_path)
@@ -1536,6 +1580,8 @@ def add_mount_routes(app: web.Application, service: MountService) -> None:
     app.router.add_put("/api/mounts/output", handle_output_mount_update)
     app.router.add_put("/api/mounts/projects/{project}", handle_project_update)
     app.router.add_put("/api/mounts/{mountId}/access", handle_mount_access)
+    app.router.add_get("/api/mounts/{mountId}/removal", handle_folder_removal)
+    app.router.add_delete("/api/mounts/{mountId}/removal", handle_folder_removal)
     app.router.add_post("/api/mounts/{mountId}/retry", handle_mount_retry)
     app.router.add_post("/api/mounts", handle_mount_add)
     app.router.add_delete("/api/mounts/{mountId}", handle_mount_remove)
