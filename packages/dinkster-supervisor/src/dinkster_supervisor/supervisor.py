@@ -686,6 +686,7 @@ async def proxy_to_engine(request: web.Request) -> web.StreamResponse:
     )
     tasks = request.app[HTTP_TASKS_KEY]
     tasks.add(request.task)
+    response: web.StreamResponse | None = None
     try:
         async with contextlib.AsyncExitStack() as stack:
             try:
@@ -734,6 +735,8 @@ async def proxy_to_engine(request: web.Request) -> web.StreamResponse:
             await response.write_eof()
             return response
     except aiohttp.ClientError as exc:
+        if response is not None and response.prepared:
+            raise
         log.warning("proxy error for %s %s: %s", request.method, url, exc)
         return web.json_response({"error": "engine-unreachable", "status": STATUS_PATH}, status=502)
     finally:

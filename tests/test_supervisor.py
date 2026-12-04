@@ -282,7 +282,11 @@ def test_shutdown_closes_backpressured_http_response() -> None:
     run_scenario(scenario())
 
 
-def test_proxy_retries_disconnections_once_without_replaying_mutations() -> None:
+def test_proxy_retries_disconnections_once_without_replaying_mutations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from aiohttp.http_writer import StreamWriter
+
     async def scenario() -> None:
         attempts: list[tuple[str, bytes, object]] = []
         remaining = 0
@@ -298,11 +302,44 @@ def test_proxy_retries_disconnections_once_without_replaying_mutations() -> None
                 return web.Response()
             return web.Response(body=b"recovered:" + body)
 
+        async def truncated(request: web.Request) -> web.StreamResponse:
+            attempts.append((request.method, b"", request.transport))
+            response = web.StreamResponse(headers={"Content-Length": "100"})
+            await response.prepare(request)
+            await response.write(b"partial")
+            assert request.transport is not None
+            request.transport.close()
+            return response
+
         engine = web.Application()
         engine.router.add_route("*", "/flaky", flaky)
+        engine.router.add_get("/truncated", truncated)
         async with TestServer(engine) as upstream:
             link = EngineLink(state="ready", base_url=str(upstream.make_url("")).rstrip("/"))
             async with TestClient(TestServer(create_supervisor_app(link))) as client:
+                write_headers = StreamWriter.write_headers
+                close_next = True
+
+                async def close_before_write(
+                    writer: StreamWriter, status_line: str, headers: CIMultiDict[str]
+                ) -> None:
+                    nonlocal close_next
+                    transport = writer.transport
+                    if (
+                        close_next
+                        and transport is not None
+                        and transport.get_extra_info("peername")[1] == upstream.port
+                    ):
+                        close_next = False
+                        transport.close()
+                    await write_headers(writer, status_line, headers)
+
+                with monkeypatch.context() as fault:
+                    fault.setattr(StreamWriter, "write_headers", close_before_write)
+                    response = await client.get("/flaky")
+                    assert response.status == 200
+                    assert await response.read() == b"recovered:"
+                    assert not close_next
                 # Hold a reusable upstream connection before each simulated disconnect.
                 for method in ("GET", "HEAD", "OPTIONS", "POST", "PUT", "DELETE"):
                     await (await client.get("/flaky")).read()
@@ -324,6 +361,12 @@ def test_proxy_retries_disconnections_once_without_replaying_mutations() -> None
                 assert response.status == 502
                 assert (await response.json())["error"] == "engine-unreachable"
                 assert len(attempts) == 2
+                attempts.clear()
+                response = await client.get("/truncated")
+                assert response.status == 200
+                with pytest.raises(aiohttp.ClientPayloadError):
+                    await response.read()
+                assert len(attempts) == 1
 
     run_scenario(scenario())
 

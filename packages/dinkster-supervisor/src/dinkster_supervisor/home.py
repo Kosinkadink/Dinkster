@@ -993,7 +993,8 @@ class Home:
                     if self.link.base_url and (status := await engine_status()) is not None:
                         # The launcher may still be collecting composition or validation
                         # results after the public listener is already usable.
-                        self.link.state = cast(str, status["state"])
+                        if installation_context(target.root) is None:
+                            self.link.state = cast(str, status["state"])
                         self.link.progress = progress_from_health(
                             {"composition": status.get("progress")}
                         )
