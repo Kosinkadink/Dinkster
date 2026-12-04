@@ -998,7 +998,7 @@ def test_storage_folder_deletion_requires_operator_and_unused_writable_grant(
                         await client.delete(
                             url, headers=operator, json={"revision": body["revision"]}
                         )
-                    ).status == 400
+                    ).status == 409
                     helper.call("projects.register", id="film")
                     membership = cast(
                         "dict[str, object]", helper.call("folders.projects.get")["folders"]
@@ -1012,11 +1012,15 @@ def test_storage_folder_deletion_requires_operator_and_unused_writable_grant(
                     assert (folder / "inside.txt").read_bytes() == b"remove only this"
                     helper.call("projects.delete", id="film", revision=1)
                     response = await client.delete(url, headers=operator, json=body)
-                    assert response.status == 200, await response.text()
-                    assert await response.json() == {"removed": True, "remainingFiles": 0}
-                    assert not folder.exists()
+                    assert response.status == 403, await response.text()
+                    assert "Dinkster did not make this folder" in (await response.json())["error"]
+                    assert (folder / "inside.txt").read_bytes() == b"remove only this"
                     assert (outside / "kept.txt").read_bytes() == b"keep outside"
-                    assert service.settings_table.get("added") is None
+                    assert service.settings_table.get("added") is not None
+                    response = await client.delete("/api/mounts/added", headers=operator)
+                    assert response.status == 200, await response.text()
+                    assert (folder / "inside.txt").read_bytes() == b"remove only this"
+                    assert (outside / "kept.txt").read_bytes() == b"keep outside"
                     assert (
                         await (await client.get("/api/mounts/removal", headers=operator)).json()
                     )["folders"] == []

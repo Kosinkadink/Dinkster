@@ -4915,7 +4915,7 @@ def test_asset_browse_groups_aliases_and_binds_scope_project_and_filters(tmp_pat
     assert not (tmp_path / "empty-assets" / "library.sqlite").exists()
 
 
-def test_folder_removal_requires_grants_confirmation_and_no_project_use(
+def test_folder_removal_requires_provenance_and_no_project_use(
     tmp_path: Path,
 ) -> None:
     project_root = tmp_path / "film"
@@ -4965,7 +4965,7 @@ def test_folder_removal_requires_grants_confirmation_and_no_project_use(
         )
         with pytest.raises(LibraryError) as not_created:
             helper.call("folders.removal.delete", id="film-output", revision=revision)
-        assert not_created.value.code == "invalid"
+        assert not_created.value.code == "denied"
         assert user_file.read_bytes() == b"user-owned"
         grants = cast("dict[str, object]", helper.call("folders.grants.get")["folders"])
         helper.call(
@@ -4976,7 +4976,7 @@ def test_folder_removal_requires_grants_confirmation_and_no_project_use(
         revision = helper.call("folders.removal.list")["revision"]
         with pytest.raises(LibraryError) as redirected:
             helper.call("folders.removal.delete", id="film-input", revision=revision)
-        assert redirected.value.code == "invalid"
+        assert redirected.value.code == "denied"
         assert user_file.read_bytes() == b"user-owned"
         grants = cast("dict[str, object]", helper.call("folders.grants.get")["folders"])
         helper.call(
@@ -5021,15 +5021,17 @@ def test_folder_removal_requires_grants_confirmation_and_no_project_use(
             helper.call(
                 "folders.removal.delete", id="film-output", revision=revision, confirmation="output"
             )
-        assert wrong_name.value.code == "invalid"
+        assert wrong_name.value.code == "denied"
         assert user_file.read_bytes() == b"user-owned"
-        assert helper.call(
-            "folders.removal.delete",
-            id="film-output",
-            revision=revision,
-            confirmation="film-output",
-        ) == {"removed": True, "remainingFiles": 0}
-        assert not user_folder.exists()
+        with pytest.raises(LibraryError) as confirmed:
+            helper.call(
+                "folders.removal.delete",
+                id="film-output",
+                revision=revision,
+                confirmation="film-output",
+            )
+        assert confirmed.value.code == "denied"
+        assert user_file.read_bytes() == b"user-owned"
         assert outside_file.read_bytes() == b"keep outside"
     with LibraryClient(tmp_path / "library") as helper:
         assert "film-input" not in {
@@ -5038,7 +5040,7 @@ def test_folder_removal_requires_grants_confirmation_and_no_project_use(
                 "list[dict[str, object]]", helper.call("folders.removal.list")["folders"]
             )
         }
-        assert not user_folder.exists()
+        assert user_file.read_bytes() == b"user-owned"
 
 
 @pytest.mark.parametrize("kind", ["", "model/lora"])
@@ -5138,16 +5140,15 @@ def test_folder_removal_keeps_enabled_model_locations(
             )["usedBy"]
             == []
         )
-        assert (
+        with pytest.raises(LibraryError) as not_created:
             helper.call(
                 "folders.removal.delete",
                 id="ordinary",
                 revision=preview["revision"],
                 confirmation="ordinary",
-            )["removed"]
-            is True
-        )
-        assert not folder.exists()
+            )
+        assert not_created.value.code == "denied"
+        assert (folder / "sentinel.bin").read_bytes() == b"keep model data"
 
 
 @pytest.mark.parametrize("folder_case", ["complete", "partial", "shared", "user-added", "stale"])

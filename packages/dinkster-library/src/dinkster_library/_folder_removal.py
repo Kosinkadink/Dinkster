@@ -263,10 +263,12 @@ def folder_operation(
             raise LibraryError("denied", "the folder was not made by this project")
         if not row["writable"]:
             raise LibraryError("denied", "Dinkster can only read this folder")
-        if row["createdByProject"] is None and arguments.get("confirmation") != row["name"]:
-            raise LibraryError("invalid", "type the folder's name to confirm")
         if row["usedBy"]:
             raise LibraryError("busy", "a project still uses this folder")
+        if row["createdByProject"] is None:
+            raise LibraryError(
+                "denied", "Dinkster did not make this folder; remove it from the list instead"
+            )
         if not row["available"] or row["files"] is None:
             raise LibraryError("invalid", "the folder cannot be verified")
         path = Path(cast(str, row["path"]))
