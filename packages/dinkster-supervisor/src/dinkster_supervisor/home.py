@@ -173,7 +173,7 @@ import aiohttp
 from aiohttp import web
 from dinkster_library import AsyncLibraryClient, LibraryClient, LibraryError
 from dinkster_library.asset_identity import digest_bytes
-from dinkster_library.client import MAX_MESSAGE
+from dinkster_library.client import API_VERSION, MAX_MESSAGE, helper_command
 from dinkster_library.http_routes import (
     ERROR_STATUS,
     LIST_ERROR_STATUS,
@@ -441,6 +441,24 @@ def supersede_from_catalogs(table: dict[str, object], generation: Path) -> dict[
     }
 
 
+def _reader_command(context: WslContext | None) -> list[str]:
+    from .environment_state import EnvironmentError
+    from .environment_tools import describe_library_helper
+
+    command = (
+        context.command("dinkster_supervisor.home_context", "--library-owner", context.distribution)
+        if context is not None
+        else helper_command()
+    )
+    try:
+        low, high, capabilities = describe_library_helper(command)
+        if not low <= API_VERSION <= high or "records.coordination" not in capabilities:
+            raise EnvironmentError("Update the selected library helper before opening")
+    except EnvironmentError as error:
+        raise LibraryError("api", str(error)) from error
+    return command
+
+
 class LibraryReaders:
     """Supervisor-owned helpers; a borrow covers an entire read or checked write."""
 
@@ -477,13 +495,7 @@ class LibraryReaders:
                 self._clients.pop(obsolete).close()
             kept = self._clients.get(key)
             if kept is None:
-                command = (
-                    context.command(
-                        "dinkster_supervisor.home_context", "--library-owner", context.distribution
-                    )
-                    if context is not None
-                    else None
-                )
+                command = _reader_command(context)
                 helper = LibraryClient(library, command=command)
                 try:
                     if helper.database_identity is None:
@@ -548,7 +560,7 @@ def project_installation(
             with (
                 readers.borrow(Path(library), source)
                 if readers is not None
-                else LibraryClient(Path(library))
+                else LibraryClient(Path(library), command=_reader_command(None))
             ) as helper:
                 selected = cast(
                     "dict[str, object] | None", helper.call("projects.get", id=project)["project"]
@@ -1103,18 +1115,10 @@ class HomeLibrary:
                 await old.close()
             if self._client is None:
                 self.root = root
-                if context is not None:
-                    self._client = await AsyncLibraryClient.start(
-                        self.root,
-                        command=context.command(
-                            "dinkster_supervisor.home_context",
-                            "--library-owner",
-                            context.distribution,
-                        ),
-                    )
-                else:
+                command = await asyncio.to_thread(_reader_command, context)
+                if context is None:
                     await asyncio.to_thread(self.root.mkdir, parents=True, exist_ok=True)
-                    self._client = await AsyncLibraryClient.start(self.root)
+                self._client = await AsyncLibraryClient.start(self.root, command=command)
                 self._binding = binding
             try:
                 return await self._client.call(operation, **arguments)
@@ -1827,7 +1831,11 @@ def installation_project_usage(
     identities, fallback = project_installation_roots(root, known or frozenset({root}), preferred)
     count = 0
     cursor = ""
-    with readers.borrow(library, root) if readers is not None else LibraryClient(library) as helper:
+    with (
+        readers.borrow(library, root)
+        if readers is not None
+        else LibraryClient(library, command=_reader_command(None))
+    ) as helper:
         while True:
             page = helper.call("projects.list", cursor=cursor, limit=1000)
             count += sum(
@@ -1896,7 +1904,11 @@ def project_installation_choice(
     if not (library / "records.sqlite").is_file():
         raise FileNotFoundError("the installation's project library is missing")
     identities, fallback = project_installation_roots(root, known, preferred)
-    with readers.borrow(library, root) if readers is not None else LibraryClient(library) as helper:
+    with (
+        readers.borrow(library, root)
+        if readers is not None
+        else LibraryClient(library, command=_reader_command(None))
+    ) as helper:
         selected = cast(
             "dict[str, object] | None", helper.call("projects.get", id=project)["project"]
         )
