@@ -44,13 +44,20 @@ class ProjectEnvironmentError(ValueError):
     """The project must be opened on its assigned installation before running."""
 
 
-async def project_for_run(app: web.Application, identifier: str) -> dict[str, object] | None:
+async def project_for_run(
+    app: web.Application, identifier: str, *, project_uid: str | None
+) -> dict[str, object] | None:
     client = app.get(PROJECTS_KEY)
     if client is None:
         return None
     result = await client.call("projects.get", id=identifier)
     project = cast("dict[str, object] | None", result["project"])
-    if project is None or project["deleted"] or project_is_deleting(app, identifier):
+    if (
+        project is None
+        or project["deleted"]
+        or project["uid"] != project_uid
+        or project_is_deleting(app, identifier)
+    ):
         raise ValueError("project is unavailable")
     previous = cast("dict[str, object] | None", project["environment"])
     environment = app.get(ACTIVE_ENVIRONMENT_KEY)
@@ -70,10 +77,12 @@ async def project_for_run(app: web.Application, identifier: str) -> dict[str, ob
     return project
 
 
-async def record_project_run(app: web.Application, identifier: str, started_at: float) -> None:
+async def record_project_run(
+    app: web.Application, identifier: str, started_at: float, *, project_uid: str | None
+) -> None:
     if project_is_deleting(app, identifier):
         return
-    while (project := await project_for_run(app, identifier)) is not None:
+    while (project := await project_for_run(app, identifier, project_uid=project_uid)) is not None:
         environment = app[ACTIVE_ENVIRONMENT_KEY]
         if environment is None:
             return
@@ -95,6 +104,7 @@ async def record_project_run(app: web.Application, identifier: str, started_at: 
                 "projects.patch",
                 id=identifier,
                 revision=project["revision"],
+                expectedUid=project_uid,
                 patch={
                     "environment": {
                         "id": environment["id"],

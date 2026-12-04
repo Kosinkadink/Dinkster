@@ -813,6 +813,8 @@ class Records:
             document = self.get_project(identifier)
             if document is None:
                 raise LibraryError("missing", "project does not exist")
+            if "expectedUid" in arguments and arguments["expectedUid"] != document["uid"]:
+                raise LibraryError("missing", "project identity changed")
             revision = arguments.get("revision")
             if type(revision) is not int or revision != document["revision"]:
                 raise LibraryError("stale", "project changed; read it again before saving")

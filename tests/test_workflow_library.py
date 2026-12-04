@@ -2743,6 +2743,92 @@ def test_queued_project_run_rechecks_association_before_execution(
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize("stage", ["queued", "settling"])
+def test_project_run_never_retargets_a_reused_project_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    from dinkster_library import AsyncLibraryClient, LibraryClient
+    from dinkster_server.projects import add_project_routes
+
+    monkeypatch.setenv(
+        "DINKSTER_ENGINE_IDENTITY",
+        json.dumps({"environment": "a" * 32, "snapshot": "3", "identityVersion": 1}),
+    )
+
+    async def scenario() -> None:
+        relay_waiting, release_relay = asyncio.Event(), asyncio.Event()
+        settling, release_settlement = asyncio.Event(), asyncio.Event()
+        original = AsyncLibraryClient.call
+        armed = False
+
+        async def delayed_call(
+            helper: AsyncLibraryClient, operation: str, **arguments: object
+        ) -> dict[str, object]:
+            if armed and operation == "changes":
+                relay_waiting.set()
+                await release_relay.wait()
+            if armed and stage == "settling" and operation == "projects.patch":
+                settling.set()
+                await release_settlement.wait()
+            return await original(helper, operation, **arguments)
+
+        monkeypatch.setattr(AsyncLibraryClient, "call", delayed_call)
+        app = create_app(make_engine, SCHEMAS)
+        add_project_routes(app, tmp_path, engine_version="test")
+        async with TestClient(TestServer(app)) as client:
+            old = (await (await client.post("/api/projects", json={"id": "film"})).json())[
+                "project"
+            ]
+            assert (await client.post("/api/queue/pause")).status == 200
+            assert (
+                await client.post(
+                    "/api/jobs",
+                    json={
+                        "clientId": "client",
+                        "jobId": "old",
+                        "project": "film",
+                        "graph": {
+                            "nodes": {"echo": {"nodeType": "test.echo", "inputs": {"text": "x"}}}
+                        },
+                        "targets": ["echo"],
+                    },
+                )
+            ).status == 202
+            armed = True
+            try:
+                async with asyncio.timeout(5):
+                    await relay_waiting.wait()
+                    if stage == "settling":
+                        assert (await client.post("/api/queue/resume")).status == 200
+                        await settling.wait()
+                    with LibraryClient(tmp_path) as peer:
+                        peer.call("projects.delete", id="film", revision=old["revision"])
+                        replacement = peer.call("projects.register", id="film")["project"]
+                    assert isinstance(replacement, dict)
+                    assert replacement["uid"] != old["uid"]
+                    release_settlement.set()
+                    if stage == "queued":
+                        assert (await client.post("/api/queue/resume")).status == 200
+                    while True:
+                        job = await (await client.get("/api/jobs/client/old")).json()
+                        if job["state"] in ("completed", "failed", "cancelled"):
+                            break
+                        await asyncio.sleep(0)
+                assert job["state"] == ("failed" if stage == "queued" else "completed"), job
+                if stage == "queued":
+                    assert job["nodeStates"] == {}
+                    assert "outputs" not in job
+                else:
+                    assert job["outputs"]["echo"]["out"]["value"] == "x"
+                current = (await (await client.get("/api/projects/film")).json())["project"]
+                assert current == replacement
+            finally:
+                release_settlement.set()
+                release_relay.set()
+
+    run_scenario(scenario())
+
+
 def test_concurrent_project_runs_retry_compatible_revision_changes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

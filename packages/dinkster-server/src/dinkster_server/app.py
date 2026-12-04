@@ -5261,7 +5261,9 @@ def create_app(
                 _log.warning("could not remove remote credentials for completed run")
         if job.execution_started_at is not None:
             try:
-                await record_project_run(app, job.project, job.execution_started_at)
+                await record_project_run(
+                    app, job.project, job.execution_started_at, project_uid=job.project_uid
+                )
             except (LibraryError, ValueError):
                 _log.exception("could not record project environment for job %s", job.key)
         if library is None:
@@ -5412,7 +5414,7 @@ def create_app(
                     publish_saved_file_previews if publish_saved_previews is not None else None
                 ),
             )
-        project = await project_for_run(app, job.project)
+        project = await project_for_run(app, job.project, project_uid=job.project_uid)
         if prepare_project_run is not None:
             await prepare_project_run(job.project)
         if prepare_remote_run is not None:
@@ -5420,6 +5422,8 @@ def create_app(
                 cast("Mapping[str, object] | None", project["accountProject"]) if project else None
             )
             await prepare_remote_run(job.run_id, link)
+        if prepare_project_run is not None or prepare_remote_run is not None:
+            await project_for_run(app, job.project, project_uid=job.project_uid)
 
     def prepare_engine(on_event: EventListener) -> Engine:
         nonlocal library
