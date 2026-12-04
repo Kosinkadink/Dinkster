@@ -12,6 +12,7 @@ from .replace import mapping_source_from_wire, predicate_from_wire
 
 if TYPE_CHECKING:
     from .body import BodyRow
+    from .model import NodeSchema
 
 
 def _record(value: object) -> dict[str, Any]:
@@ -94,22 +95,33 @@ def _mapping(value: object, helpers: set[str]) -> None:
     mapping_source_from_wire({key: item for key, item in data.items() if key != "node"})
 
 
-def _predicate(value: object) -> None:
-    data = _object(value, {"kind"}, {"node", "input", "value", "of"})
+def _predicate(value: object, sources: dict[str, NodeSchema] | None = None) -> None:
+    data = _object(value, {"kind"}, {"node", "input", "value", "of", "type"})
     kind = data["kind"]
-    if kind in ("inputConnected", "valuePresent", "valueEquals"):
-        _object(data, {"kind", "node", "input", *({"value"} if kind == "valueEquals" else set())})
+    if kind in ("inputConnected", "valuePresent", "valueEquals", "inputTypeIs"):
+        extra = {"value"} if kind == "valueEquals" else {"type"} if kind == "inputTypeIs" else set()
+        _object(data, {"kind", "node", "input", *extra})
         if data["node"] not in ("open", "close"):
             raise ValueError("Repeat predicates name open or close")
         _text(data["input"])
-        predicate_from_wire({key: item for key, item in data.items() if key != "node"})
+        if kind == "inputTypeIs":
+            type_id = _text(data["type"])
+            if any(char.isspace() or char in "*," for char in type_id):
+                raise ValueError("Repeat type predicates require one concrete type id")
+            if sources is not None:
+                from .replace import _is_materializable_input_path
+
+                if not _is_materializable_input_path(sources[data["node"]], data["input"]):
+                    raise ValueError("Repeat type predicate names an unknown historical input")
+        else:
+            predicate_from_wire({key: item for key, item in data.items() if key != "node"})
     elif kind == "always":
         _object(data, {"kind"})
     elif kind in ("all", "any", "not"):
         _object(data, {"kind", "of"})
         children = [data["of"]] if kind == "not" else _array(data["of"])
         for child in children:
-            _predicate(child)
+            _predicate(child, sources)
     else:
         raise ValueError("unknown Repeat predicate")
 
@@ -265,13 +277,20 @@ class RepeatReplacementRule:
         from .model import NodeSchema
         from .wire import SCHEMA_WIRE_VERSION, body_row_from_wire
 
-        for source, rows in ((data["from"], data["sourceBody"]), (data["open"], data["openBody"])):
-            NodeSchema(
+        sources = {}
+        for name, source, rows in (
+            ("close", data["from"], data["sourceBody"]),
+            ("open", data["open"], data["openBody"]),
+        ):
+            sources[name] = NodeSchema(
                 source,
                 body=tuple(
                     cast("BodyRow", body_row_from_wire(row, SCHEMA_WIRE_VERSION)) for row in rows
                 ),
             )
+        for case in data["cases"]:
+            if "when" in case:
+                _predicate(case["when"], sources)
         object.__setattr__(self, "_json", json.dumps(data, allow_nan=False, sort_keys=True))
 
     @property
