@@ -2863,6 +2863,82 @@ def test_project_http_routes_enforce_read_and_write_permissions(tmp_path: Path) 
     run_scenario(scenario())
 
 
+def test_project_starting_workflow_opens_from_shared_library_after_restart(tmp_path: Path) -> None:
+    from dinkster_library import LibraryClient
+    from dinkster_server.projects import add_project_routes
+
+    content = b'{\n "graphs": {"main": {"nodes": {}}}, "ext": {"note": "exact bytes"}\n}\n'
+    unrelated = b'{"graphs":{"other":{}},"ext":{"note":"preserve me"}}'
+    digest = digest_bytes(content)
+    root = tmp_path / "library"
+
+    async def scenario() -> None:
+        before = None
+        for restarted in (False, True):
+            with LibraryClient(root) as helper:
+                library = ServerLibrary(AssetVault(root / "vault"), LibraryStore(helper))
+                app = create_app(make_engine, SCHEMAS, library=library)
+                add_project_routes(app, helper, engine_version="0.0.20")
+                async with TestClient(TestServer(app)) as client:
+                    if not restarted:
+                        assert (
+                            await client.post("/api/projects", json={"id": "unrelated"})
+                        ).status == 200
+                        upload = await client.post("/api/assets", data=unrelated)
+                        assert upload.status == 201
+                        saved = await client.post(
+                            "/api/library",
+                            json={
+                                "scope": "local",
+                                "project": "unrelated",
+                                "name": "Unrelated",
+                                "digest": digest_bytes(unrelated),
+                                "mediaType": WORKFLOW_MEDIA_TYPE,
+                            },
+                        )
+                        assert saved.status == 201, await saved.text()
+                        before = await (
+                            await client.get("/api/library?scope=local&project=unrelated")
+                        ).json()
+                        created = await client.post(
+                            "/api/projects",
+                            json={
+                                "id": "film",
+                                "filesFolder": str(tmp_path / "film"),
+                                "startWith": {
+                                    "kind": "workflow",
+                                    "name": "Scene",
+                                    "content": content.decode(),
+                                },
+                            },
+                        )
+                        assert created.status == 200, await created.text()
+                    listed = await client.get(
+                        "/api/library?scope=local&project=film&label=workflow"
+                    )
+                    assert listed.status == 200, await listed.text()
+                    records = (await listed.json())["records"]
+                    assert [(r["name"], r["digest"]) for r in records] == [("Scene", digest)]
+                    opened = await client.get(f"/api/library/{records[0]['id']}?scope=local")
+                    assert opened.status == 200, await opened.text()
+                    fetched = await client.get(f"/api/assets/{digest}?scope=local")
+                    assert fetched.status == 200, await fetched.text()
+                    assert await fetched.read() == content
+                    assert (await client.get(f"/api/assets/{digest}?scope=other")).status == 404
+                    assert (
+                        await (
+                            await client.get("/api/library?scope=local&project=unrelated")
+                        ).json()
+                        == before
+                    )
+                    assert (
+                        await (await client.get(f"/api/assets/{digest_bytes(unrelated)}")).read()
+                        == unrelated
+                    )
+
+    run_scenario(scenario())
+
+
 @pytest.mark.parametrize("labels", [[], ["blueprint"]], ids=["workflow", "blueprint"])
 def test_workflow_saved_into_a_project_through_a_shared_library_stays_in_it(
     tmp_path: Path, labels: list[str]

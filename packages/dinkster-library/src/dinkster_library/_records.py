@@ -609,7 +609,8 @@ class Records:
 
             if operation != "grants.put":
                 return grants(self, operation, arguments)
-            with self._references.writing():
+            with self._references.writing(), self.db:
+                self.db.execute("BEGIN IMMEDIATE")
                 return grants(self, operation, arguments)
         if operation == "assets.record":
             from .catalog import record_asset

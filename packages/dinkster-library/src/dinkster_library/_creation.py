@@ -15,6 +15,7 @@ from ._settings import preference
 from ._workflows import WORKFLOW_MEDIA_TYPE, text
 from .asset_identity import digest_bytes, digest_file
 from .client import LibraryError
+from .media import grants
 
 if TYPE_CHECKING:
     from ._records import Records
@@ -97,6 +98,7 @@ def _create_project(
                     "name": start.get("name"),
                     "digest": digest_bytes(workflow_data),
                     "mediaType": WORKFLOW_MEDIA_TYPE,
+                    "labels": ["workflow"],
                 },
             )
         )
@@ -153,4 +155,18 @@ def _create_project(
                     raise LibraryError("invalid", "stored workflow content is corrupt") from None
             else:
                 published.append(target)
+        grants(
+            records,
+            "grants.put",
+            {
+                "scope": "local",
+                "grant": {
+                    "digest": digest,
+                    "kind": "asset/file",
+                    "mediaType": "application/octet-stream",
+                    "extension": "bin",
+                    "byteSize": len(workflow_data),
+                },
+            },
+        )
     return {"project": document}

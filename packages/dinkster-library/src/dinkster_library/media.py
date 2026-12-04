@@ -30,7 +30,7 @@ MEDIA_FORMATS = (
 
 
 def grants(records: Records, operation: str, arguments: dict[str, object]) -> dict[str, object]:
-    """Persist facts only after the owning engine has verified the supplied bytes."""
+    """Persist verified byte authority; the caller owns the write transaction."""
     from ._manifests import asset_digest
     from ._records import object_value
     from ._workflows import text
@@ -79,19 +79,17 @@ def grants(records: Records, operation: str, arguments: dict[str, object]) -> di
             "invalid", f"media grant byte size must be a SQLite integer >= {minimum}"
         )
     encoded = json.dumps(document, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    with records.db:
-        records.db.execute("BEGIN IMMEDIATE")
-        row = records.db.execute(
-            "SELECT document FROM media_grants WHERE scope=? AND digest=? AND kind=?", key
-        ).fetchone()
-        if row is not None:
-            if row[0] != encoded:
-                raise LibraryError(
-                    "conflict", "media authority is immutable for this scope, digest and kind"
-                )
-            return {"grant": json.loads(row[0]), "created": False}
-        records.db.execute("INSERT INTO media_grants VALUES (?,?,?,?)", (*key, encoded))
-        records.db.execute(
-            "INSERT INTO changes(kind,id,revision) VALUES ('grant',?,1)", (json.dumps(key),)
-        )
+    row = records.db.execute(
+        "SELECT document FROM media_grants WHERE scope=? AND digest=? AND kind=?", key
+    ).fetchone()
+    if row is not None:
+        if row[0] != encoded:
+            raise LibraryError(
+                "conflict", "media authority is immutable for this scope, digest and kind"
+            )
+        return {"grant": json.loads(row[0]), "created": False}
+    records.db.execute("INSERT INTO media_grants VALUES (?,?,?,?)", (*key, encoded))
+    records.db.execute(
+        "INSERT INTO changes(kind,id,revision) VALUES ('grant',?,1)", (json.dumps(key),)
+    )
     return {"grant": document, "created": True}
