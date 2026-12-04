@@ -100,7 +100,25 @@ def model_preferences(operation: str, arguments: dict[str, object]) -> dict[str,
                     raise LibraryError(
                         "stale", "model settings changed; read them again before saving"
                     )
+                # Account-wide selections remain protected after removal or helper restart.
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS selected_directories (path TEXT PRIMARY KEY)"
+                )
+                selected = [
+                    object_value(raw, "location").get("path")
+                    for raw in object_value(values.get("locations", {}), "locations").values()
+                ]
                 _apply(values, patch, paths)
+                selected.extend(
+                    object_value(raw, "location").get("path")
+                    for raw in object_value(values.get("locations", {}), "locations").values()
+                )
+                for path in selected:
+                    if isinstance(path, str):
+                        db.execute(
+                            "INSERT OR IGNORE INTO selected_directories VALUES (?)",
+                            (str(Path(path).expanduser().resolve()),),
+                        )
                 revision += 1
                 db.execute(
                     "INSERT INTO preferences VALUES (1,?,?) ON CONFLICT(id) DO UPDATE SET "
@@ -108,6 +126,16 @@ def model_preferences(operation: str, arguments: dict[str, object]) -> dict[str,
                     (revision, json.dumps(values, allow_nan=False)),
                 )
         return {"folders": {"revision": revision, "values": values}}
+
+
+def selected_model_directories() -> list[Path]:
+    home = Path(os.environ.get("DINKSTER_HOME", Path.home() / ".dinkster")).expanduser()
+    with model_settings_lock(), closing(sqlite3.connect(home / "model-settings.sqlite")) as db:
+        if not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='selected_directories'"
+        ).fetchone():
+            return []
+        return [Path(row[0]) for row in db.execute("SELECT path FROM selected_directories")]
 
 
 def _changes(

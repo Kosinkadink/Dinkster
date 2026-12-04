@@ -5185,11 +5185,13 @@ def test_folder_removal_keeps_enabled_model_locations(
 
 
 @pytest.mark.parametrize(
-    "folder_case", ["default", "later", "chosen", "existing", "nonempty", "grant", "replaced"]
+    "folder_case",
+    ["default", "later", "chosen", "existing", "nonempty", "grant", "model", "replaced"],
 )
 def test_project_folder_cleanup_removes_only_its_empty_default_directory(
-    tmp_path: Path, folder_case: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder_case: str
 ) -> None:
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "account"))
     parent = tmp_path / "projects" / "film"
     if folder_case == "existing":
         parent.mkdir(parents=True)
@@ -5214,6 +5216,16 @@ def test_project_folder_cleanup_removes_only_its_empty_default_directory(
                 revision=cast(int, grants["revision"]) + 1,
                 remove=[["mounts", "chosen"]],
             )
+        if folder_case == "model":
+            # A different library can select the same account-wide model folder.
+            with LibraryClient(tmp_path / "other-library") as other:
+                other.call(
+                    "folders.models.patch",
+                    revision=0,
+                    patch={"locations": {"chosen": {"path": str(parent), "mode": "readwrite"}}},
+                )
+                other.call("folders.models.patch", revision=1, remove=[["locations", "chosen"]])
+    with LibraryClient(tmp_path / "library") as helper:
         preview = helper.call("projects.removal", id="film")
         if folder_case in ("later", "replaced"):
             helper.call("projects.delete", id="film", revision=1)
