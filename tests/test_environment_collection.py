@@ -36,9 +36,10 @@ from tests.fixtures.environments.build import read_channel
 pytestmark = pytest.mark.usefixtures("signed_channels")
 
 
+@pytest.mark.parametrize("unpublished", [False, True])
 @pytest.mark.parametrize("damaged_library", ["source", "target"])
 def test_move_recovery_keeps_committed_source_after_interrupted_control_append(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damaged_library: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damaged_library: str, unpublished: bool
 ) -> None:
     from dinkster_library import LibraryClient
     from dinkster_library._helper_locks import Coordination
@@ -49,9 +50,11 @@ def test_move_recovery_keeps_committed_source_after_interrupted_control_append(
     move.registry_path().parent.mkdir(parents=True)
     source, target, store = tmp_path / "source", tmp_path / "target", tmp_path / "store"
     first, second = source / "dinkster-library", target / "dinkster-library"
+    destination = target.parent / ".dinkster-move-move" if unpublished else target
+    physical = destination / "dinkster-library"
     with LibraryClient(first) as helper:
         committed = helper.call("projects.register", id="saved", name="Committed source")
-    second.mkdir(parents=True)
+    physical.mkdir(parents=True)
     journal = Journal(
         "move",
         1,
@@ -66,19 +69,21 @@ def test_move_recovery_keeps_committed_source_after_interrupted_control_append(
             "targetLibrary": str(second),
             "transaction": "c" * 32,
             "sourceLibraryIdentity": [first.stat().st_dev, first.stat().st_ino],
-            "targetLibraryIdentity": [second.stat().st_dev, second.stat().st_ino],
+            "targetLibraryIdentity": [physical.stat().st_dev, physical.stat().st_ino],
         },
     )
     path = source / "journal" / "move.json"
     journal.write(path)
-    journal.write(target / "journal" / path.name)
-    with move._library_ownership(path, journal, prepare=True):
+    journal.write(destination / "journal" / path.name)
+    with move._library_ownership(
+        path, journal, prepare=True, unpublished=physical if unpublished else None
+    ):
         pass
     authority = move._move_authorization(path, journal)
     assert authority is not None
     identities = {
         entry: (entry.stat().st_dev, entry.stat().st_ino)
-        for library in (first, second)
+        for library in (first, physical)
         for entry in library.glob("*.lock")
     }
     write = os.write
@@ -91,7 +96,7 @@ def test_move_recovery_keeps_committed_source_after_interrupted_control_append(
             raise RuntimeError("interrupted coordination append")
         return write(fd, data)
 
-    owner = Coordination(first if damaged_library == "source" else second)
+    owner = Coordination(first if damaged_library == "source" else physical)
     with owner.gate, monkeypatch.context() as patch:
         patch.setattr(os, "write", interrupted)
         with pytest.raises(RuntimeError, match="interrupted coordination append"):
@@ -113,11 +118,14 @@ def test_move_recovery_keeps_committed_source_after_interrupted_control_append(
     with LibraryClient(first) as helper:
         assert helper.call("projects.get", id="saved") == committed
     assert Journal.read(path).stage == "rolled-back"
+    if unpublished:
+        assert not target.exists()
+        move.recover_moves(source)
 
 
-@pytest.mark.parametrize("competing_destination", [False, True])
+@pytest.mark.parametrize("publication", ["before", "after", "competitor"])
 def test_move_publication_refuses_competing_paths_and_keeps_destination_fenced(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, competing_destination: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, publication: str
 ) -> None:
     from dinkster_library import LibraryClient, LibraryError
     from dinkster_supervisor import environment_move as move
@@ -153,8 +161,13 @@ def test_move_publication_refuses_competing_paths_and_keeps_destination_fenced(
     def interrupted(staging: Path, destination: Path, *, replace_existing: bool = True) -> None:
         nonlocal competitor
         for entry in (staging / "dinkster-library").glob("*.lock"):
-            identities[second / entry.name] = (entry.stat().st_dev, entry.stat().st_ino)
-        if competing_destination:
+            identities[entry if publication == "before" else second / entry.name] = (
+                entry.stat().st_dev,
+                entry.stat().st_ino,
+            )
+        if publication == "before":
+            raise RuntimeError("interrupted before publication")
+        if publication == "competitor":
             target.mkdir()
             competitor = (target.stat().st_dev, target.stat().st_ino)
         rename(staging, destination, replace_existing=replace_existing)
@@ -162,11 +175,11 @@ def test_move_publication_refuses_competing_paths_and_keeps_destination_fenced(
 
     with monkeypatch.context() as patch:
         patch.setattr(move, "durable_rename", interrupted)
-        with pytest.raises(FileExistsError if competing_destination else RuntimeError):
+        with pytest.raises(FileExistsError if publication == "competitor" else RuntimeError):
             move._prepare(
                 move.MovePlan(source, target, store, store, 1, {}, first, second), path, journal
             )
-    if competing_destination:
+    if publication == "competitor":
         assert (target.stat().st_dev, target.stat().st_ino) == competitor
         assert not list(target.iterdir())
         with LibraryClient(second) as helper:
@@ -176,8 +189,11 @@ def test_move_publication_refuses_competing_paths_and_keeps_destination_fenced(
             assert helper.call("projects.get", id="saved") == acknowledged
         return
     assert len(identities) == 2
-    with pytest.raises(LibraryError, match="recovered"):
-        LibraryClient(second)
+    if publication == "before":
+        assert not target.exists()
+    else:
+        with pytest.raises(LibraryError, match="recovered"):
+            LibraryClient(second)
     move.recover_moves(source)
     assert all(
         (entry.stat().st_dev, entry.stat().st_ino) == identity

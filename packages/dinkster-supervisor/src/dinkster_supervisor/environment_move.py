@@ -511,7 +511,9 @@ def _checked_move(path: Path, expected: Journal, *, allow_progress: bool = False
     if not target.exists():
         if current.stage == "complete":
             raise EnvironmentError("committed move destination disappeared")
-        return current
+        target = target.parent / (".dinkster-move-" + path.stem)
+        if not target.exists():
+            return current
     marker = target / "journal" / path.name
     if marker.is_symlink() or marker.is_junction() or marker.resolve() != marker:
         raise EnvironmentError("move destination journal must not be linked")
@@ -580,7 +582,10 @@ def _recover(path: Path) -> None:
         return
     if journal.stage == "rolled-back" and relocation.get("rollbackComplete") is True:
         return
+    reservation = target.parent / (".dinkster-move-" + path.stem)
     if target.exists():
+        if reservation.exists() or reservation.is_symlink():
+            raise EnvironmentError("published move has an unexpected reservation")
         _checked_move(path, journal)
         marker = target / "journal" / path.name
         for binding in journal.bindings:
@@ -598,14 +603,38 @@ def _recover(path: Path) -> None:
             journal.write(marker)
     else:
         if _move_authorization(path, journal) is not None:
-            raise EnvironmentError("move destination disappeared; library recovery is required")
-        journal = replace(journal, stage="rolled-back")
-        journal.write(path)
-    reservation = target.parent / (".dinkster-move-" + path.stem)
-    if reservation.is_symlink():
-        raise EnvironmentError("move reservation must not be linked")
-    if reservation.exists():
-        shutil.rmtree(reservation)
+            library = reservation / Path(cast("str", relocation["targetLibrary"])).relative_to(
+                target
+            )
+            marker = reservation / "journal" / path.name
+            with _library_ownership(path, journal, unpublished=library) as owners:
+                # Unpublished preparation owns only its marker and native skeleton.
+                # Retain them: waiters may already have opened these same inodes.
+                retained = {
+                    marker,
+                    library / "records-format.lock",
+                    library / "records-lifetime.lock",
+                }
+                directories = {reservation, *marker.parents, *library.parents, library}
+                if any(
+                    entry.is_symlink()
+                    or entry.is_junction()
+                    or entry not in (directories if entry.is_dir() else retained)
+                    for entry in reservation.rglob("*")
+                ):
+                    raise EnvironmentError("unpublished move reservation contains unexpected data")
+                journal = replace(journal, stage="rolled-back")
+                journal.write(path)
+                journal.write(marker)
+                _publish_move_outcome(path, journal, owners, committed=False)
+                journal = replace(journal, relocation=relocation | {"rollbackComplete": True})
+                journal.write(path)
+                journal.write(marker)
+        else:
+            if reservation.exists() or reservation.is_symlink():
+                raise EnvironmentError("unpublished move reservation ownership cannot be verified")
+            journal = replace(journal, stage="rolled-back")
+            journal.write(path)
     _resume(source, journal)
 
 

@@ -213,15 +213,55 @@ def _move_history(
             or re.fullmatch("[0-9a-f]{32}", cast("str", move["transaction"])) is None
         ):
             raise ValueError("changed move authority")
-        for key in ("sourceLibrary", "targetLibrary"):
-            library = Path(cast("str", move[key]))
+        libraries = {
+            key: Path(cast("str", move[key])) for key in ("sourceLibrary", "targetLibrary")
+        }
+        destination = libraries["targetLibrary"]
+        if not destination.exists() or move["targetLibraryIdentity"] != [
+            destination.stat(follow_symlinks=False).st_dev,
+            destination.stat(follow_symlinks=False).st_ino,
+        ]:
+            target = Path(relocation["targetRoot"])
+            reservation = target.parent / (".dinkster-move-" + journal.stem)
+            marker = reservation / "journal" / journal.name
+            claimed = json.loads(marker.read_text("utf-8"))
+            if (
+                document["stage"] == "complete"
+                or marker.resolve() != marker
+                or any(
+                    claimed.get(key) != document.get(key)
+                    for key in (
+                        "format",
+                        "operation",
+                        "previous",
+                        "target",
+                        "bindings",
+                        "setupRegistration",
+                    )
+                )
+                or any(
+                    claimed["relocation"].get(key) != value
+                    for key, value in relocation.items()
+                    if key not in {"sourceFiles", "rollbackComplete", "cleanupComplete"}
+                )
+                or claimed.get("stage")
+                not in {
+                    "planned": {"planned"},
+                    "building": {"planned", "building"},
+                    "starting": {"planned", "building", "starting"},
+                    "rolled-back": {"planned", "building", "starting", "rolled-back"},
+                }.get(document["stage"], set())
+            ):
+                raise ValueError("unproven unpublished destination")
+            libraries["targetLibrary"] = reservation / destination.relative_to(target)
+        for key, library in libraries.items():
             entry = library.stat(follow_symlinks=False)
             if library.resolve() != library or move[key + "Identity"] != [
                 entry.st_dev,
                 entry.st_ino,
             ]:
                 raise ValueError("changed move identity")
-        if root not in {Path(cast("str", move[key])) for key in ("sourceLibrary", "targetLibrary")}:
+        if root not in libraries.values():
             raise ValueError("unrelated library")
         gate = (root / "records-format.lock").stat(follow_symlinks=False)
         held = os.fstat(fd)
