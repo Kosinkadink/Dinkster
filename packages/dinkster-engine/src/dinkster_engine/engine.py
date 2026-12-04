@@ -21,6 +21,7 @@ import contextlib
 import itertools
 import json
 import logging
+import math
 import time
 import uuid
 from collections import OrderedDict
@@ -418,12 +419,38 @@ def output_summary(
     count badges on intermediate edges mid-run instead of waiting for job
     completion.
 
-    Cheap by construction: reads only the envelope's type id and its length
-    meta (present exactly when the value is a list) - plus, given a
-    registry, the inline scalar for types that declared one (an int/short
-    string decode, never a rich payload; see TypeRegistry.inline_of).
+    Reads envelope metadata and, given a registry, registered inline scalars
+    or bounded lists of them. Rich payloads are never loaded for a preview.
     ``value`` omitted means "not inline", never absence - absence rides
     node_skipped and typed core.absent envelopes."""
+
+    def inline_list(value: Value) -> object | None:
+        remaining = 256
+
+        def read(item: Value, depth: int) -> object | None:
+            nonlocal remaining
+            remaining -= 1
+            if remaining < 0 or depth > 16:
+                return None
+            children = list_children(item)
+            if children is None:
+                scalar = registry.inline_of(item) if registry is not None else None
+                return None if isinstance(scalar, float) and not math.isfinite(scalar) else scalar
+            if len(children) > remaining:
+                return None
+            result: list[object] = []
+            for child in children:
+                inline = read(child, depth + 1)
+                if inline is None:
+                    return None
+                result.append(inline)
+            return result
+
+        result = read(value, 0)
+        if result is not None and len(json.dumps(result, ensure_ascii=True)) <= 16384:
+            return result
+        return None
+
     summary: dict[str, dict[str, object]] = {}
     for output_id, value in outputs.items():
         entry: dict[str, object] = {"typeId": value.type_id}
@@ -448,7 +475,11 @@ def output_summary(
         if isinstance(length, int):
             entry["length"] = length
         if registry is not None:
-            scalar = registry.inline_of(value)
+            scalar = (
+                inline_list(value)
+                if list_children(value) is not None
+                else registry.inline_of(value)
+            )
             if scalar is not None:
                 entry["value"] = scalar
         summary[output_id] = entry
