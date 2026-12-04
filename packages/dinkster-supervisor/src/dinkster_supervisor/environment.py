@@ -66,7 +66,14 @@ from .environment_hardware import detect_graphics_cards, hardware_selection
 from .environment_history import activation_entries, attempts, history, import_generation
 from .environment_library import library_api_impact, library_list, library_plan, project_environment
 from .environment_listener import PublicListener, read_response_compression, read_runtime_offline
-from .environment_move import MoveRefused, execute_move, moved_to, plan_move, recover_moves
+from .environment_move import (
+    MoveRefused,
+    execute_move,
+    moved_library_to,
+    moved_to,
+    plan_move,
+    recover_moves,
+)
 from .environment_nodes import read_node_exclusions
 from .environment_pack_install import apply_pack_install, inspect_pack_install, plan_pack_install
 from .environment_packs import read_pack_selection
@@ -187,6 +194,24 @@ def _query(args: argparse.Namespace, result: dict[str, object]) -> int:
         if args.operation == "project-get":
             result.update(project_environment(root, args.project))
         else:
+            already_noticed = False
+            configured_library = library_root(root)
+            if configured_library and (Path(configured_library) / "records-format.lock").is_file():
+                import os
+
+                from dinkster_library import LibraryError
+                from dinkster_library._helper_locks import Coordination
+
+                try:
+                    coord = Coordination(
+                        Path(configured_library),
+                        environment={**os.environ, "DINKSTER_LIBRARY_WAIT_NOTICE": "1"},
+                    )
+                    with coord.admission():
+                        pass
+                    already_noticed = coord.wait_noticed
+                except LibraryError as error:
+                    raise EnvironmentError(str(error)) from error
             with writer_lock(root):
                 result.update(
                     project_environment(
@@ -195,6 +220,7 @@ def _query(args: argparse.Namespace, result: dict[str, object]) -> int:
                         preflight=args.operation == "project-check",
                         revision=args.revision if args.operation == "project-select" else None,
                         apply=args.operation == "project-select" and args.yes,
+                        wait_notice=not already_noticed,
                     )
                 )
             if args.operation == "project-select":
@@ -2964,6 +2990,23 @@ def _run(args: argparse.Namespace) -> int:
         if destination is not None:
             if getattr(args, "yes", False) and args.operation != "project-select":
                 recover_moves(args.root)
+            if args.operation in {
+                "library-list",
+                "project-get",
+                "project-check",
+                "project-select",
+                "library-api-impact",
+            }:
+                from dinkster_library import LibraryError
+
+                try:
+                    moved_library = moved_library_to(args.root)
+                except LibraryError as error:
+                    raise EnvironmentError(str(error)) from error
+                if moved_library is not None:
+                    raise EnvironmentError(
+                        f"This library moved to {moved_library}. Use that path instead."
+                    )
             raise EnvironmentError(f"environment moved to {destination}")
         if args.operation not in {
             "stop",
@@ -3156,7 +3199,11 @@ def _run(args: argparse.Namespace) -> int:
             admission = applied_root / "builds" / str(result["current"]) / "inference-process.json"
             if admission.is_file():
                 result["inferenceAdmission"] = read_document(admission)
-    except (OSError, ValueError, PreparationCancelled) as exc:
+    except (OSError, ValueError, RuntimeError, PreparationCancelled) as exc:
+        from dinkster_library import LibraryError
+
+        if isinstance(exc, RuntimeError) and not isinstance(exc, LibraryError):
+            raise
         code = 1
         result.update(
             status="cancelled" if isinstance(exc, PreparationCancelled) else "error",
@@ -3203,8 +3250,37 @@ def _run(args: argparse.Namespace) -> int:
         }
     ):
         result["cleanupAttempt"] = automatic_generation_collection(args.root)
+    library_error = (
+        code != 0
+        and "error" in result
+        and (
+            args.operation
+            in {
+                "library-list",
+                "project-get",
+                "project-check",
+                "project-select",
+                "library-api-impact",
+            }
+            or result.get("errorCode") == "library-busy"
+            or str(result["error"]).startswith(
+                (
+                    "Library update ",
+                    "Library move ",
+                    "This library cannot be opened",
+                    "This library moved to ",
+                    "Lost the library connection.",
+                    "The library is still in use",
+                )
+            )
+        )
+    )
     if args.json:
+        if library_error:
+            print(result["error"], file=sys.stderr)
         print(json.dumps(result, sort_keys=True, ensure_ascii=True))
+    elif library_error:
+        print(result["error"], file=sys.stderr)
     else:
         operation = "restore-previous" if args.operation == "rollback" else args.operation
         print(f"{operation}: {result['status']}")
