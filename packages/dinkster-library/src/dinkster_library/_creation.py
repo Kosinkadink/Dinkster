@@ -98,6 +98,7 @@ def _create_project(
                     "name": start.get("name"),
                     "digest": digest_bytes(workflow_data),
                     "mediaType": WORKFLOW_MEDIA_TYPE,
+                    "labels": ["workflow"],
                 },
             )
         )

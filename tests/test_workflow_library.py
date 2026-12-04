@@ -2913,7 +2913,9 @@ def test_project_starting_workflow_opens_from_shared_library_after_restart(tmp_p
                             },
                         )
                         assert created.status == 200, await created.text()
-                    listed = await client.get("/api/library?scope=local&project=film")
+                    listed = await client.get(
+                        "/api/library?scope=local&project=film&label=workflow"
+                    )
                     assert listed.status == 200, await listed.text()
                     records = (await listed.json())["records"]
                     assert [(r["name"], r["digest"]) for r in records] == [("Scene", digest)]
