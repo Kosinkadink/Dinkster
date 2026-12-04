@@ -10,7 +10,7 @@ import re
 from collections.abc import AsyncIterator, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import cast
+from typing import Protocol, cast
 
 from aiohttp import web
 from dinkster_assets import AssetError, AssetRef, LibraryRecord
@@ -22,19 +22,42 @@ from .library import json_body
 PROJECTS_KEY: web.AppKey[AsyncLibraryClient] = web.AppKey("library_helper", AsyncLibraryClient)
 ACTIVE_ENVIRONMENT_KEY: web.AppKey[dict[str, str] | None] = web.AppKey("active_environment")
 INSTALLATION_ENVIRONMENTS_KEY: web.AppKey[frozenset[str]] = web.AppKey("installation_environments")
+_DELETING_PROJECTS_KEY: web.AppKey[set[str]] = web.AppKey("deleting_projects")
+
+
+class ProjectSessions(Protocol):
+    def count(self, identifier: str) -> int: ...
+
+    async def close(self, identifier: str) -> None: ...
+
+    async def prune(self) -> None: ...
+
+
+PROJECT_SESSIONS_KEY: web.AppKey[ProjectSessions] = web.AppKey("project_sessions")
+
+
+def project_is_deleting(app: web.Application, identifier: object) -> bool:
+    return isinstance(identifier, str) and identifier in app.get(_DELETING_PROJECTS_KEY, set[str]())
 
 
 class ProjectEnvironmentError(ValueError):
     """The project must be opened on its assigned installation before running."""
 
 
-async def project_for_run(app: web.Application, identifier: str) -> dict[str, object] | None:
+async def project_for_run(
+    app: web.Application, identifier: str, *, project_uid: str | None
+) -> dict[str, object] | None:
     client = app.get(PROJECTS_KEY)
     if client is None:
         return None
     result = await client.call("projects.get", id=identifier)
     project = cast("dict[str, object] | None", result["project"])
-    if project is None or project["deleted"]:
+    if (
+        project is None
+        or project["deleted"]
+        or project["uid"] != project_uid
+        or project_is_deleting(app, identifier)
+    ):
         raise ValueError("project is unavailable")
     previous = cast("dict[str, object] | None", project["environment"])
     environment = app.get(ACTIVE_ENVIRONMENT_KEY)
@@ -54,8 +77,12 @@ async def project_for_run(app: web.Application, identifier: str) -> dict[str, ob
     return project
 
 
-async def record_project_run(app: web.Application, identifier: str, started_at: float) -> None:
-    while (project := await project_for_run(app, identifier)) is not None:
+async def record_project_run(
+    app: web.Application, identifier: str, started_at: float, *, project_uid: str | None
+) -> None:
+    if project_is_deleting(app, identifier):
+        return
+    while (project := await project_for_run(app, identifier, project_uid=project_uid)) is not None:
         environment = app[ACTIVE_ENVIRONMENT_KEY]
         if environment is None:
             return
@@ -77,6 +104,7 @@ async def record_project_run(app: web.Application, identifier: str, started_at: 
                 "projects.patch",
                 id=identifier,
                 revision=project["revision"],
+                expectedUid=project_uid,
                 patch={
                     "environment": {
                         "id": environment["id"],
@@ -91,15 +119,20 @@ async def record_project_run(app: web.Application, identifier: str, started_at: 
                 raise
 
 
-async def validate_project(request: web.Request, project: object) -> None:
+async def validate_project(request: web.Request, project: object) -> str | None:
     client = request.app.get(PROJECTS_KEY)
     if client is None:
         return
     try:
         result = await client.call("projects.get", id=project)
         selected = result["project"]
-        if selected is None or cast("dict[str, object]", selected)["deleted"]:
+        if (
+            selected is None
+            or cast("dict[str, object]", selected)["deleted"]
+            or project_is_deleting(request.app, project)
+        ):
             raise web.HTTPBadRequest(text="project is unavailable")
+        return cast(str, cast("dict[str, object]", selected)["uid"])
     except LibraryError as error:
         if error.code == "invalid":
             raise web.HTTPBadRequest(text=str(error)) from error
@@ -265,7 +298,6 @@ async def project_request(request: web.Request) -> web.Response:
         ERROR_STATUS,
         outputs_call,
         project_call,
-        restore_call,
     )
 
     client = request.app[PROJECTS_KEY]
@@ -285,6 +317,18 @@ async def project_request(request: web.Request) -> web.Response:
         if route.endswith("/usage"):
             assert identifier is not None
             return web.json_response(await client.call("projects.usage", id=identifier))
+        if route.endswith("/removal"):
+            assert identifier is not None
+            from .app import STATE_KEY
+
+            result = await client.call("projects.removal", id=identifier)
+            result["runs"] = sum(
+                job.project == identifier and job.state in ("queued", "running")
+                for job in request.app[STATE_KEY].queue.jobs()
+            )
+            sessions = request.app.get(PROJECT_SESSIONS_KEY)
+            result["sessions"] = sessions.count(identifier) if sessions is not None else 0
+            return web.json_response(result, headers={"Cache-Control": "no-store"})
         if route.endswith("/outputs"):
             assert identifier is not None
             result = await client.call("assets.list", **outputs_call(identifier, request.query))
@@ -292,11 +336,48 @@ async def project_request(request: web.Request) -> web.Response:
         if request.method == "POST" and identifier is None:
             request = request.clone(client_max_size=MAX_MESSAGE)
         body = {} if request.method == "GET" else await json_body(request)
-        if route.endswith("/restore"):
+        operation, arguments = project_call(request.method, identifier, request.query, body)
+        if request.method != "GET" and project_is_deleting(request.app, identifier):
+            return web.json_response({"error": "project deletion is in progress"}, status=409)
+        if operation == "projects.delete":
             assert identifier is not None
-            operation, arguments = restore_call(identifier, body)
-        else:
-            operation, arguments = project_call(request.method, identifier, request.query, body)
+            from .auth import principal_for
+
+            if body.get("deleteFolders") is True and not principal_for(request).is_operator:
+                return web.json_response({"error": "operator-required"}, status=403)
+            deleting = request.app[_DELETING_PROJECTS_KEY]
+            if identifier in deleting:
+                return web.json_response({"error": "project deletion is in progress"}, status=409)
+            project = cast(
+                "dict[str, object] | None",
+                (await client.call("projects.get", id=identifier))["project"],
+            )
+            if project is None:
+                return web.json_response({"error": "project does not exist"}, status=404)
+            if identifier == "default":
+                return web.json_response(
+                    {"error": "the default project cannot be deleted"}, status=400
+                )
+            if type(body.get("revision")) is not int or body["revision"] != project["revision"]:
+                return web.json_response(
+                    {"error": "project changed; read it again before deleting"}, status=409
+                )
+            arguments["expectedUid"] = project["uid"]
+            if identifier in deleting:
+                return web.json_response({"error": "project deletion is in progress"}, status=409)
+            deleting.add(identifier)
+            try:
+                from .app import STATE_KEY
+
+                state = request.app[STATE_KEY]
+                await state.queue.remove_project(identifier)
+                state.prune_job_state()
+                sessions = request.app.get(PROJECT_SESSIONS_KEY)
+                if sessions is not None:
+                    await sessions.close(identifier)
+                return web.json_response(await client.call(operation, **arguments))
+            finally:
+                deleting.discard(identifier)
         result = await client.call(operation, **arguments)
         return web.json_response(result)
     except ValueError as error:
@@ -310,6 +391,7 @@ def add_project_routes(
     app: web.Application, root: Path | LibraryClient, *, engine_version: str
 ) -> None:
     environment: dict[str, str] | None = None
+    app[_DELETING_PROJECTS_KEY] = set()
 
     async def active_environment(request: web.Request) -> web.Response:
         return web.json_response({"environment": environment})
@@ -332,12 +414,32 @@ def add_project_routes(
             unavailable = False
             cursor = cast(int, page["cursor"])
             items = cast("list[dict[str, object]]", page["items"])
+            for identifier in {
+                cast(str, item["id"]) for item in items if item["kind"] == "project"
+            }:
+                if project_is_deleting(app, identifier):
+                    continue
+                project = (await client.call("projects.get", id=identifier))["project"]
+                created = (
+                    cast("dict[str, object]", project)["created"] if project is not None else None
+                )
+                await app[STATE_KEY].queue.remove_project(
+                    identifier,
+                    submitted_before=datetime.fromisoformat(cast(str, created)).timestamp()
+                    if created is not None
+                    else None,
+                )
+                app[STATE_KEY].prune_job_state()
+            sessions = app.get(PROJECT_SESSIONS_KEY)
+            if sessions is not None and any(item["kind"] == "project" for item in items):
+                await sessions.prune()
             # Working-reference publications do not change a library view. No
             # record identities or scope details cross the broadcast; subscribers
             # refetch through their authorized HTTP routes.
-            if any(item["kind"] != "engine-references" for item in items):
+            kinds = sorted({cast(str, item["kind"]) for item in items} - {"engine-references"})
+            if kinds:
                 app[STATE_KEY].hub.publish(
-                    {"type": "library_changed"}, client_id=None, droppable=False
+                    {"type": "library_changed", "kinds": kinds}, client_id=None, droppable=False
                 )
             if len(items) < 1000:
                 await asyncio.sleep(0.5)
@@ -387,6 +489,9 @@ def add_project_routes(
                 )
             app[PROJECTS_KEY] = client
             app[ACTIVE_ENVIRONMENT_KEY] = environment
+            sessions = app.get(PROJECT_SESSIONS_KEY)
+            if sessions is not None:
+                await sessions.prune()
             cursor = cast(int, (await client.call("changes.head"))["cursor"])
             relay = asyncio.create_task(relay_changes(client, cursor))
             yield
@@ -414,8 +519,8 @@ def add_project_routes(
     app.router.add_get("/api/projects/{project}", project_request)
     app.router.add_patch("/api/projects/{project}", project_request)
     app.router.add_delete("/api/projects/{project}", project_request)
-    app.router.add_post("/api/projects/{project}/restore", project_request)
     app.router.add_get("/api/projects/{project}/needs", project_request)
     app.router.add_get("/api/projects/{project}/usage", project_request)
+    app.router.add_get("/api/projects/{project}/removal", project_request)
     app.router.add_post("/api/projects/{project}/opened", project_request)
     app.router.add_get("/api/projects/{project}/outputs", project_request)

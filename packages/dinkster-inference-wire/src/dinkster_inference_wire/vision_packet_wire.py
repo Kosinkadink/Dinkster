@@ -9,7 +9,6 @@ from functools import partial
 from typing import Any, cast
 
 from dinkster_values import (
-    DA3_GEOMETRY_TYPE,
     FACE_LANDMARKS_TYPE,
     GEOMETRY_TYPE,
     KIMODO_POSE_DATA_TYPE,
@@ -26,7 +25,6 @@ from .media_wire import materialize_latent
 
 _PACKET_TYPES = (
     GEOMETRY_TYPE,
-    DA3_GEOMETRY_TYPE,
     FACE_LANDMARKS_TYPE,
     MHR_POSE_DATA_TYPE,
     KIMODO_POSE_DATA_TYPE,
@@ -147,12 +145,6 @@ def _validate_packet(type_id: str, value: Any) -> dict[str, object]:
     packet = cast("dict[str, Any]", value)
     if type_id == GEOMETRY_TYPE:
         _validate_geometry(packet)
-    elif type_id == DA3_GEOMETRY_TYPE:
-        if not {"depth", "image", "mode"} <= packet.keys() or packet["mode"] not in {
-            "mono",
-            "multiview",
-        }:
-            raise ValueError("DA3_GEOMETRY requires depth, source image and mode")
     else:
         if not {"frames", "image_size"} <= packet.keys() or type(packet["frames"]) is not list:
             raise ValueError(f"{type_id} requires frames and image_size")

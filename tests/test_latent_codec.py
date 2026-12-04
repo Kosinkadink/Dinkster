@@ -26,6 +26,7 @@ from dinkster_values import (
     EncodedMultiStreamLatent,
     decode_latent,
     encode_latent,
+    latent_meta,
     validate_latent_encoded,
 )
 
@@ -348,6 +349,13 @@ def test_structural_latent_codec_is_deterministic_and_round_trips_streams() -> N
     assert samples.streams[0][1] == video
     assert decoded["batch_index"] == (0,)
     assert decoded["metadata"] == {"enabled": True, "name": "value"}
+
+
+def test_latent_meta_states_the_size_of_its_samples() -> None:
+    assert latent_meta({"samples": _tensor(fill=0, shape=(2, 64, 216))}) == {"shape": [2, 64, 216]}
+    streams = EncodedMultiStreamLatent((("video", _tensor(fill=0, shape=(1, 2, 3))),))
+    assert latent_meta({"samples": streams}) == {}
+    assert latent_meta({}) == {}
 
 
 @pytest.mark.parametrize(

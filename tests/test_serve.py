@@ -2044,20 +2044,38 @@ def test_helper_engines_share_library_and_survive_peer_exit(
                             assert response.status == 201, await response.text()
                             return await response.json()
 
-                    async def changed(socket: aiohttp.ClientWebSocketResponse) -> None:
+                    async def changed(
+                        socket: aiohttp.ClientWebSocketResponse, expected: set[str]
+                    ) -> None:
+                        seen: set[str] = set()
                         async with asyncio.timeout(5):
                             while True:
                                 event = await socket.receive_json()
                                 if event["type"] == "library_changed":
-                                    assert event == {"type": "library_changed"}
-                                    return
+                                    assert set(event) == {"type", "kinds"}
+                                    seen.update(event["kinds"])
+                                    assert seen <= expected
+                                    if seen == expected:
+                                        return
 
                     async with (
                         session.ws_connect(bases[0] + "/api/events") as first_socket,
                         session.ws_connect(bases[1] + "/api/events") as second_socket,
                     ):
                         await save(bases[0], "Peer notification")
-                        await asyncio.gather(changed(first_socket), changed(second_socket))
+                        await asyncio.gather(
+                            changed(first_socket, {"grant", "record", "workflow"}),
+                            changed(second_socket, {"grant", "record", "workflow"}),
+                        )
+                        async with session.post(
+                            bases[0] + "/api/projects",
+                            json={"id": "another-project", "name": "Another project"},
+                        ) as response:
+                            assert response.status == 200, await response.text()
+                        await asyncio.gather(
+                            changed(first_socket, {"project"}),
+                            changed(second_socket, {"project"}),
+                        )
                     alpha, beta = await asyncio.gather(
                         save(bases[0], "Alpha workflow"), save(bases[1], "Beta workflow")
                     )
@@ -2186,7 +2204,7 @@ def wait_for_composition(
                             report = await response.json()
                         if not complete or "composing" not in report:
                             return report
-                    except aiohttp.ClientError:
+                    except (aiohttp.ClientError, TimeoutError):
                         pass
                     await asyncio.sleep(0.05)
 

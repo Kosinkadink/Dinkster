@@ -259,6 +259,7 @@ def work_out_automatic(
     answers: Mapping[LookupCall, LookupAnswer] | None = None,
     file_facts: Mapping[str, Mapping[str, object]] | None = None,
     list_count_of: Callable[[str], int | None] | None = None,
+    linked_list_of: Callable[[str], bool | None] | None = None,
     known_only: bool = False,
     input_ids: set[str] | None = None,
 ) -> dict[str, AutomaticOutcome]:
@@ -284,6 +285,7 @@ def work_out_automatic(
             literal=literal,
             in_use=previous,
             list_count_of=list_count_of,
+            linked_list_of=linked_list_of,
         )
         sites = {site.input.id: site for site in flat.automatic}
         working = _WorkingOut(sites, answers, known_only)
@@ -299,6 +301,7 @@ def work_out_automatic(
             in_use=_InUse(working.in_use, tuple(sites)),
             file_facts=file_facts,
             list_count_of=list_count_of,
+            linked_list_of=linked_list_of,
             known_only=known_only,
         )
         outcomes = {}

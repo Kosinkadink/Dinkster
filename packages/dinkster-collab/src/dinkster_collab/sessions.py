@@ -538,8 +538,8 @@ class SessionService:
     def get(self, session_id: str) -> DocumentSession:
         return deepcopy(self._get_authoritative(session_id))
 
-    def sessions(self, scope: str) -> list[DocumentSession]:
-        return [deepcopy(s) for s in self._sessions.values() if s.scope == scope]
+    def sessions(self, scope: str | None = None) -> list[DocumentSession]:
+        return [deepcopy(s) for s in self._sessions.values() if scope is None or s.scope == scope]
 
     def rename(
         self, session_id: str, title: str, *, principal_id: str = "local"
@@ -596,6 +596,20 @@ class SessionService:
         session = self._get_authoritative(session_id)
         minimum_role = "owner" if "owner" in session.acl.values() else "editor"
         self.require_role(session_id, principal_id, minimum_role)
+        return self._remove(session_id)
+
+    def close_scope(
+        self, scope: str, *, created_before: float | None = None
+    ) -> list[DocumentSession]:
+        """Retire a host-owned scope when its containing resource is removed."""
+        return [
+            self._remove(session.session_id)
+            for session in self.sessions(scope)
+            if created_before is None or session.created_at < created_before
+        ]
+
+    def _remove(self, session_id: str) -> DocumentSession:
+        session = self._get_authoritative(session_id)
         del self._sessions[session_id]
         self._documents.pop(session_id, None)
         if self._store is not None:

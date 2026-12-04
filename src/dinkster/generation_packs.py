@@ -35,6 +35,7 @@ from dinkster_store import pack_archive_path
 from dinkster_workers import ManifestError, PackManifest, load_manifest
 from dinkster_workers.accelerator import AcceleratorError, resolve_accelerator
 from dinkster_workers.catalog import read_catalog
+from dinkster_workers.manifest import add_pack_root_to_import_path
 from dinkster_workers.pack_environment import provision_pack, venv_python
 from dinkster_workers.pack_lock import (
     GenerationPackages,
@@ -395,6 +396,7 @@ def generation_pack_specs(
             )
         )
     entries = {entry.pack: entry for entry in lock.packs}
+    reachable_packs: dict[str, tuple[str, ...]] = {}
     for index, entry in enumerate(lock.packs):
         reachable = [entry.pack]
         for name in reachable:
@@ -407,14 +409,15 @@ def generation_pack_specs(
                     )
                 if dependency.pack not in reachable:
                     reachable.append(dependency.pack)
+        reachable_packs[entry.pack] = tuple(reachable)
+        import_paths: list[str] = []
+        for name in reachable:
+            roots: list[str] = []
+            add_pack_root_to_import_path(manifests[name], roots)
+            import_paths.extend(root for root in roots if root not in import_paths)
         specs[index] = replace(
             specs[index],
-            env={
-                "PYTHONPATH": os.pathsep.join(
-                    str(live_sources.get(entries[name].source, generation / "pack-sources" / name))
-                    for name in reachable
-                )
-            },
+            env={"PYTHONPATH": os.pathsep.join(import_paths)},
         )
     project = generation.parent.parent
     if (project / "security.sqlite3").is_file() or (project / "security.toml").is_file():
@@ -462,9 +465,9 @@ def generation_pack_specs(
                     provider.version,
                     provider.artifact_digest,
                 )
-                for path in spec.env["PYTHONPATH"].split(os.pathsep)
-                if Path(path).name != entry.pack
-                for provider in (entries[Path(path).name],)
+                for name in reachable_packs[entry.pack]
+                if name != entry.pack
+                for provider in (entries[name],)
             }
             artifacts.append(
                 SecurityArtifact(
@@ -481,8 +484,8 @@ def generation_pack_specs(
                             dependencies
                             | {
                                 dependency
-                                for path in spec.env["PYTHONPATH"].split(os.pathsep)
-                                for dependency in libraries[Path(path).name]
+                                for name in reachable_packs[entry.pack]
+                                for dependency in libraries[name]
                             },
                             key=lambda item: (item.registry, item.name, item.version, item.digest),
                         )

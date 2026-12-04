@@ -365,11 +365,15 @@ def _converted_records(
                 closing(sqlite3.connect(stage / "records.sqlite")) as target,
             ):
                 source.backup(target)
-        records = Records(stage)
+        records = Records(stage, retire_deleted=False)
         try:
             convert_databases(backup, records.db, engine)
             convert_preferences(backup, records, environment)
             convert_sources(backup, records)
+            from ._project_removal import retire_deleted_projects
+
+            with records.db:
+                retire_deleted_projects(records)
             _stage_working_state(backup, stage / "engine-state")
             yield records
         finally:

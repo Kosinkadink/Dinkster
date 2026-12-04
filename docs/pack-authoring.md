@@ -517,9 +517,9 @@ or none of them.
 Contracts and requirements are checked before execution. A host/API contract
 mismatch, missing or incompatible capability, duplicate capability provider,
 or dependency cycle refuses the candidate composition.
-Dependencies determine provider ordering but do not grant Python imports
-between pack implementations; share behavior through registered ids or a
-deliberately versioned library.
+Pack dependencies determine provider ordering and permit imports of public
+helpers. Capability requirements do not grant Python imports between pack
+implementations.
 
 Every resolved composition has one canonical digest over its mode, pack
 versions, artifact digests, and requirement-to-provider mapping. Production
@@ -903,7 +903,7 @@ ownership; removing the provider does not retract the built-in identity.
 Import built-in type constants from `dinkster_values.builtin_types` (or the
 public `dinkster_api.v1` exports) rather than spelling socket ids in schemas,
 validators, codecs or generators. Dinkster-specific built-ins use bare
-uppercase names, for example `ASSET`, `CURVE` and `VIDEO_DOCUMENT`. Node ids,
+uppercase names, for example `ASSET`, `CURVE` and `VIDEO`. Node ids,
 widget tags and external ComfyUI protocol labels keep their own identities.
 `core.absent` remains an internal execution envelope, not a socket type.
 

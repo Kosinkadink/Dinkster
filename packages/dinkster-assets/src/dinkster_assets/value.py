@@ -111,6 +111,36 @@ def value_asset_references(
     return references
 
 
+def bind_asset_reference(
+    obj: object,
+    resolver: AssetResolver | None = None,
+) -> AssetRef | LocalAssetRef:
+    """Bind a stored identity to the receiving process's asset authority, never a path."""
+    if isinstance(obj, LocalAssetRef):
+        if obj.resolver is None and isinstance(resolver, LocalAssetResolver):
+            obj = replace(obj, resolver=resolver)
+        obj.local_path()
+        return obj.verified() or obj
+    if isinstance(obj, AssetRef):
+        if obj.resolver is None and resolver is not None:
+            return replace(obj, resolver=resolver)
+        return obj
+    if isinstance(obj, Mapping):
+        wire = cast("Mapping[str, object]", obj)
+        if wire.get("verification") == "unverified":
+            return bind_asset_reference(
+                LocalAssetRef.from_wire(
+                    wire, resolver=resolver if isinstance(resolver, LocalAssetResolver) else None
+                ),
+                resolver,
+            )
+        return AssetRef.from_wire(wire, resolver=resolver)
+    raise AssetError(
+        "asset inputs must be an AssetRef or a mapping with a 'digest' - "
+        f"got {type(obj).__name__} (asset literals carry identity, never filesystem paths)"
+    )
+
+
 def register_asset_type(
     registry: TypeRegistry,
     resolver: AssetResolver | None = None,
@@ -122,36 +152,7 @@ def register_asset_type(
     resolver where bytes are actually read)."""
 
     def coerce(obj: object) -> object:
-        if isinstance(obj, LocalAssetRef):
-            if obj.resolver is None and isinstance(resolver, LocalAssetResolver):
-                obj = replace(obj, resolver=resolver)
-            obj.local_path()
-            return obj.verified() or obj
-        if isinstance(obj, AssetRef):
-            if obj.resolver is None and resolver is not None:
-                return AssetRef(
-                    digest=obj.digest,
-                    name=obj.name,
-                    size=obj.size,
-                    media_type=obj.media_type,
-                    virtual_path=obj.virtual_path,
-                    resolver=resolver,
-                )
-            return obj
-        if isinstance(obj, Mapping):
-            if cast("Mapping[str, object]", obj).get("verification") == "unverified":
-                return coerce(
-                    LocalAssetRef.from_wire(
-                        cast("Mapping[str, object]", obj),
-                        resolver=resolver if isinstance(resolver, LocalAssetResolver) else None,
-                    )
-                )
-            return AssetRef.from_wire(cast("Mapping[str, object]", obj), resolver=resolver)
-        raise AssetError(
-            "asset inputs must be an AssetRef or a mapping with a 'digest' - "
-            f"got {type(obj).__name__} (asset literals carry identity, never "
-            "filesystem paths)"
-        )
+        return bind_asset_reference(obj, resolver)
 
     def encode(obj: object) -> bytes:
         if not isinstance(obj, AssetRef | LocalAssetRef):

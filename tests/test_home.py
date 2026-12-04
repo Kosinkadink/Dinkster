@@ -432,6 +432,59 @@ def test_frontend_and_status_answer_with_no_engine(
     run_scenario(scenario())
 
 
+def test_overlapping_home_readers_share_discovery_but_later_reads_are_fresh(
+    tmp_path: Path,
+) -> None:
+    import threading
+
+    async def scenario() -> None:
+        entered, release = threading.Event(), threading.Event()
+        roots = frozenset({tmp_path / "first"})
+        calls = 0
+        broken = False
+
+        def discover() -> frozenset[Path]:
+            nonlocal calls
+            calls += 1
+            entered.set()
+            if not release.wait(10):
+                raise AssertionError("discovery was not released")
+            if broken:
+                raise ValueError("registry unavailable")
+            return roots
+
+        home = Home(installations=discover)
+        first = asyncio.create_task(home.installations())
+        try:
+            assert await asyncio.to_thread(entered.wait, 10)
+            second = asyncio.create_task(home.installations())
+            third = asyncio.create_task(home.installation_count())
+            # Run both readers up to their first await before releasing discovery.
+            await asyncio.sleep(0)
+            assert calls == 1
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+        finally:
+            release.set()
+        assert await asyncio.wait_for(second, 10) == roots
+        assert await asyncio.wait_for(third, 10) == 1
+        assert calls == 1
+
+        roots = frozenset({tmp_path / "second", tmp_path / "third"})
+        assert await home.installations() == roots
+        assert calls == 2
+        broken = True
+        with pytest.raises(ValueError, match="registry unavailable"):
+            await home.installations()
+        broken = False
+        roots = frozenset()
+        assert await home.installations() == roots
+        assert calls == 4
+
+    run_scenario(scenario())
+
+
 def test_home_status_answers_when_the_wsl_transport_cannot_start(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1003,7 +1056,7 @@ def observation(
     }
 
 
-def test_a_deleted_project_is_listed_and_restored_with_its_workflows_and_outputs(
+def test_a_deleted_project_and_its_contents_stay_unavailable_without_an_engine(
     tmp_path: Path,
 ) -> None:
     from dinkster_library import LibraryClient
@@ -1055,11 +1108,8 @@ def test_a_deleted_project_is_listed_and_restored_with_its_workflows_and_outputs
             ] == [saved["id"]]
             assert before[0] == before[2] == 200
 
-            restore = "/api/projects/film/restore"
-            refused = await client.post(restore, json={"revision": 1})
-            assert refused.status == 400, await refused.text()
             deleted = await client.delete("/api/projects/film", json={"revision": 1})
-            assert (await deleted.json())["project"]["deleted"] is True
+            assert await deleted.json() == {"deleted": True}
             gone = await contents()
             assert gone[0] == 400 and gone[2] == 404
             listed = await (await client.get("/api/projects")).json()
@@ -1067,19 +1117,7 @@ def test_a_deleted_project_is_listed_and_restored_with_its_workflows_and_outputs
             every = await (await client.get("/api/projects?includeDeleted=true")).json()
             assert {item["id"]: item["deleted"] for item in every["items"]} == {
                 "default": False,
-                "film": True,
             }
-
-            assert (await client.post(restore, json={"revision": 1})).status == 409
-            assert (
-                await client.post("/api/projects/absent/restore", json={"revision": 1})
-            ).status == 404
-            restored = await client.post(restore, json={"revision": 2})
-            assert restored.status == 200, await restored.text()
-            project = (await restored.json())["project"]
-            assert project["deleted"] is False and project["revision"] == 3
-            assert await contents() == before
-            assert (await client.post(restore, json={"revision": 3})).status == 400
         finally:
             await client.close()
 
@@ -1134,7 +1172,7 @@ def test_projects_and_outputs_answer_from_the_library_until_an_engine_is_ready(
             needs = await client.get("/api/projects/film/needs")
             assert needs.status == 200 and "installed" not in await needs.json()
             deleted = await client.delete("/api/projects/music", json={"revision": 1})
-            assert deleted.status == 200 and (await deleted.json())["project"]["deleted"]
+            assert deleted.status == 200 and await deleted.json() == {"deleted": True}
             listed = await (await client.get("/api/projects")).json()
             assert [item["id"] for item in listed["items"]] == ["default", "film"]
 
@@ -2204,7 +2242,7 @@ def test_projects_page_data_answers_from_the_library_with_no_engine(tmp_path: Pa
                     assert project["id"] == identifier and project["lastOpenedAt"] is None
                 removed = await engine.delete(f"/api/projects/{identifier}", json={"revision": 1})
                 assert removed.status == 200
-                assert (await removed.json())["project"]["deleted"] is True
+                assert await removed.json() == {"deleted": True}
 
     run_scenario(scenario())
 
@@ -3255,7 +3293,13 @@ def test_saved_projects_follow_their_installation_through_update_and_rollback(
     import shutil
 
     from dinkster_library import LibraryClient
-    from dinkster_supervisor.environment_stores import installation_roots, register_installation
+    from dinkster_supervisor.environment_stores import (
+        installation_roots,
+        register_installation,
+        store_installations,
+        store_projects,
+    )
+    from test_environment_cli import _run
 
     monkeypatch.delenv("DINKSTER_LIBRARY_ROOT", raising=False)
     library, store = tmp_path / "library", tmp_path / "store"
@@ -3318,11 +3362,59 @@ def test_saved_projects_follow_their_installation_through_update_and_rollback(
                     )
                     assert response.status == 200
                     assert (await response.json())["projects"] == count
-            shutil.rmtree(new)
-            register_installation(store, pointer, [old])
+            (new / "environment-id").write_text("f" * 32)
+            register_installation(store, pointer, [old, new])
             response = await client.get("/supervisor/projects/new-project/installation")
             assert response.status == 200
             assert (await response.json())["root"] == str(old)
+            shutil.rmtree(new)
+            for _ in range(2):
+                code, result = _run(
+                    old,
+                    "installation",
+                    "--current",
+                    str(pointer),
+                    "--prune-missing-under",
+                    str(tmp_path),
+                    "--yes",
+                )
+                assert code == 0, result
+                assert set(store_projects(store)) == {str(old), str(independent)}
+                assert store_installations(store)[str(pointer)] == [str(old)]
+                response = await client.get("/supervisor/projects/new-project/installation")
+                assert response.status == 200
+                choice = await response.json()
+                assert choice["root"] == str(old)
+                assert choice["project"]["environment"]["id"] == "b" * 32
+                assert choice["project"]["revision"] == 2
+
+            # A different environment at the old pathname is an independent installation.
+            new.mkdir()
+            (new / "environment-id").write_text("e" * 32)
+            (new / "environment.json").write_text(json.dumps({"libraryRoot": str(library)}))
+            (new / "store").write_text(str(store))
+            (store / "projects.json").write_text(
+                json.dumps(
+                    {
+                        "format": "dinkster.store/1",
+                        "projects": list(map(str, (old, new, independent))),
+                    }
+                )
+            )
+            with LibraryClient(library) as helper:
+                helper.call("projects.register", id="reused-project")
+                helper.call(
+                    "projects.patch",
+                    id="reused-project",
+                    revision=1,
+                    patch={"environment": {"id": "e" * 32}},
+                )
+            response = await client.get("/supervisor/projects/new-project/installation")
+            assert response.status == 200
+            assert (await response.json())["root"] == str(old)
+            response = await client.get("/supervisor/projects/reused-project/installation")
+            assert response.status == 200
+            assert (await response.json())["root"] == str(new)
 
     run_scenario(scenario())
 

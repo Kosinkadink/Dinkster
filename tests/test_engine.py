@@ -136,6 +136,70 @@ def InProcessWorkerFactory(registry: TypeRegistry):
     return InProcessWorker(build_node_types([*SCAFFOLD_NODES, ListLength, IntegerPair]), registry)
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ({"q": [7, False], "a": 2}, '{"q": [7, false], "a": 2}'),
+        ([9, {"x": False}], '[9, {"x": false}]'),
+    ],
+)
+def test_replacement_container_literals_execute_on_json_union(value: object, expected: str) -> None:
+    class Serialize(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                "test.serialize",
+                body=(
+                    Input("value", TypeExpr.union("STRING", "json")),
+                    Input("indent", TypeExpr.concrete("INT"), default=2),
+                    Output("text", TypeExpr.concrete("STRING")),
+                ),
+                replacements=(
+                    ReplacementRule(
+                        from_type="test.old_container",
+                        cases=(
+                            ReplacementCase.build(
+                                "test.serialize",
+                                inputs={
+                                    "value": MappingSource.copy("container"),
+                                    "indent": MappingSource.copy("indent"),
+                                },
+                                outputs={"text": "STRING"},
+                            ),
+                        ),
+                    ),
+                ),
+            )
+
+        @classmethod
+        def execute(cls, *, value: object, indent: int) -> Mapping[str, object]:
+            return cls.outputs(text=json.dumps(value, indent=indent or None))
+
+    registry = TypeRegistry()
+    register_core_types(registry)
+    schemas = build_schemas((Serialize,))
+    engine = Engine(
+        schemas=schemas,
+        registry=registry,
+        worker=InProcessWorkerFactoryFor((Serialize,), registry),
+        cache=MemoryLRUCache(),
+    )
+    graph = Graph(
+        {
+            "old": GraphNode("test.old_container", {"container": value, "indent": 0}),
+            "sink": GraphNode("test.serialize", {"value": Link("old", "STRING"), "indent": 0}),
+        }
+    )
+
+    async def scenario() -> None:
+        migrated = migrate_node_replacements(graph, schemas)
+        reopened = graph_from_wire(json.loads(json.dumps(graph_to_wire(migrated))))
+        result = await engine.run(reopened, ["sink"])
+        assert result.outputs["sink"]["text"].resolve() == json.dumps(expected)
+
+    run_scenario(scenario())
+
+
 def test_saved_retired_node_executes_with_mapped_values_outputs_and_added_defaults() -> None:
     class Percent(Node):
         @classmethod
@@ -1206,6 +1270,38 @@ def test_default_inputs_applied() -> None:
         assert result.outputs["m"]["value"].resolve() == 4
 
     run_scenario(scenario())
+
+
+def test_output_summary_inlines_complete_bounded_lists() -> None:
+    from dinkster_engine.engine import output_summary
+
+    registry = TypeRegistry()
+    register_core_types(registry)
+    for type_id, items in (
+        ("list<INT>", [4, 19, 8]),
+        ("list<FLOAT>", [4.5, 19.25, 8.0]),
+        ("list<STRING>", ["four", "nineteen", "eight"]),
+        ("list<INT>", []),
+        ("list<list<INT>>", [[4, 19, 8], [8, 4]]),
+        ("list<list<STRING>>", [[], ["second"]]),
+        ("list<INT>", list(range(255))),
+    ):
+        value = registry.wrap(type_id, items)
+        assert output_summary({"value": value}, registry) == {
+            "value": {"typeId": type_id, "length": len(items), "value": items}
+        }
+        assert output_summary({"value": value}) == {
+            "value": {"typeId": type_id, "length": len(items)}
+        }
+    for type_id, items in (
+        ("list<INT>", list(range(256))),
+        ("list<STRING>", ["x" * 1024] * 17),
+        ("list<STRING>", ["x" * 10000]),
+        ("list<DICT>", [{"hidden": 4}]),
+    ):
+        assert output_summary({"value": registry.wrap(type_id, items)}, registry) == {
+            "value": {"typeId": type_id, "length": len(items)}
+        }
 
 
 @pytest.mark.parametrize(

@@ -1108,10 +1108,11 @@ def test_named_media_upload_uses_project_folder_without_vault_copy(
             mounts.scan(mount_id)
         client, library = await _media_client(tmp_path, mounts=mounts)
         try:
-            for destination, folder, expected in (
-                (None, None, "mounts/imports/portrait.png"),
-                (None, None, "mounts/imports/portrait_00001.png"),
-                ("project", "plates", "mounts/project/plates/portrait.png"),
+            # The same bytes added to a folder again reuse the copy already there.
+            for destination, folder, expected, status in (
+                (None, None, "mounts/imports/portrait.png", 201),
+                (None, None, "mounts/imports/portrait.png", 200),
+                ("project", "plates", "mounts/project/plates/portrait.png", 201),
             ):
                 params = {
                     "scope": "local",
@@ -1129,7 +1130,7 @@ def test_named_media_upload_uses_project_folder_without_vault_copy(
                     data=data,
                     headers=_media_headers(media_type),
                 )
-                assert response.status == 201, await response.text()
+                assert response.status == status, await response.text()
                 body = await response.json()
                 assert body["asset"]["virtualPath"] == expected
                 assert body["asset"]["digest"] == digest_bytes(data)
@@ -1151,10 +1152,9 @@ def test_named_media_upload_uses_project_folder_without_vault_copy(
             assert len(catalog["assets"]) == 1
             asset = catalog["assets"][0]
             assert asset["asset"]["digest"] == digest_bytes(data)
-            assert asset["aliases"] == ["portrait.png", "portrait_00001.png"]
+            assert asset["aliases"] == ["portrait.png"]
             assert [item["asset"]["virtualPath"] for item in asset["observations"]] == [
                 "mounts/imports/portrait.png",
-                "mounts/imports/portrait_00001.png",
                 "mounts/project/plates/portrait.png",
             ]
             assert str(tmp_path) not in json.dumps(catalog)

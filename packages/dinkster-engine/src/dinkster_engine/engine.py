@@ -21,6 +21,7 @@ import contextlib
 import itertools
 import json
 import logging
+import math
 import time
 import uuid
 from collections import OrderedDict
@@ -418,18 +419,54 @@ def output_summary(
     count badges on intermediate edges mid-run instead of waiting for job
     completion.
 
-    Cheap by construction: reads only the envelope's type id and its length
-    meta (present exactly when the value is a list) - plus, given a
-    registry, the inline scalar for types that declared one (an int/short
-    string decode, never a rich payload; see TypeRegistry.inline_of).
+    Reads envelope metadata and, given a registry, registered inline scalars
+    or bounded lists of them. Rich payloads are never loaded for a preview.
     ``value`` omitted means "not inline", never absence - absence rides
     node_skipped and typed core.absent envelopes."""
+
+    def inline_list(value: Value) -> object | None:
+        remaining = 256
+
+        def read(item: Value, depth: int) -> object | None:
+            nonlocal remaining
+            remaining -= 1
+            if remaining < 0 or depth > 16:
+                return None
+            children = list_children(item)
+            if children is None:
+                scalar = registry.inline_of(item) if registry is not None else None
+                return None if isinstance(scalar, float) and not math.isfinite(scalar) else scalar
+            if len(children) > remaining:
+                return None
+            result: list[object] = []
+            for child in children:
+                inline = read(child, depth + 1)
+                if inline is None:
+                    return None
+                result.append(inline)
+            return result
+
+        result = read(value, 0)
+        if result is not None and len(json.dumps(result, ensure_ascii=True)) <= 16384:
+            return result
+        return None
+
     summary: dict[str, dict[str, object]] = {}
     for output_id, value in outputs.items():
         entry: dict[str, object] = {"typeId": value.type_id}
         media_meta = {
             key: value.meta.get(key)
-            for key in ("shape", "dtype", "channels", "color", "polarity", "semantic")
+            for key in (
+                "shape",
+                "dtype",
+                "channels",
+                "color",
+                "polarity",
+                "semantic",
+                "region_count",
+                "region_frames",
+                "region_fields",
+            )
             if value.meta.get(key) is not None
         }
         if media_meta:
@@ -438,7 +475,11 @@ def output_summary(
         if isinstance(length, int):
             entry["length"] = length
         if registry is not None:
-            scalar = registry.inline_of(value)
+            scalar = (
+                inline_list(value)
+                if list_children(value) is not None
+                else registry.inline_of(value)
+            )
             if scalar is not None:
                 entry["value"] = scalar
         summary[output_id] = entry
@@ -3652,9 +3693,8 @@ class Engine:
         else:  # pragma: no cover - validation rejects this
             raise region_error(f"unknown region kind {region.kind!r}")
 
-        # Assemble region outputs. A gather or flatten with an absent child
-        # makes the WHOLE collection absent with the child's root provenance.
-        # Compact is the explicit opt-in that omits typed-absent children.
+        # Repeat gather keeps absent round positions; compact omits them.
+        # Other profiles and flatten keep whole-collection absence.
         outputs: dict[str, Value] = {}
         for out_id, out in selected_outputs.items():
             if out.mode == "state":
@@ -3681,7 +3721,8 @@ class Engine:
             assert element_type is not None
             iteration_values = gathered[out_id]
             absent_child = next((c for c in iteration_values if is_absent(c)), None)
-            if absent_child is not None and out.mode != "compact":
+            keep_positions = region.kind == "repeat" and out.mode == "gather"
+            if absent_child is not None and out.mode != "compact" and not keep_positions:
                 outputs[out_id] = make_absent_value(
                     origin=str(absent_child.meta.get(ABSENT_ORIGIN_META_KEY, "")),
                     reason=str(absent_child.meta.get(ABSENT_REASON_META_KEY, "")),
@@ -3689,8 +3730,19 @@ class Engine:
                 )
             else:
                 collected_children: list[Value] = [
-                    child for child in iteration_values if not is_absent(child)
+                    child for child in iteration_values if keep_positions or not is_absent(child)
                 ]
+                if keep_positions:
+                    collected_children = [
+                        make_absent_value(
+                            origin=str(child.meta.get(ABSENT_ORIGIN_META_KEY, "")),
+                            reason=str(child.meta.get(ABSENT_REASON_META_KEY, "")),
+                            stands_for=element_type,
+                        )
+                        if is_absent(child) and not child.meta.get(ABSENT_STANDS_FOR_META_KEY)
+                        else child
+                        for child in collected_children
+                    ]
                 if out.mode == "flatten":
                     collected_children = []
                     for iteration_value in iteration_values:

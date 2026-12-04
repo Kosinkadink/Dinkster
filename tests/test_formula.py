@@ -25,7 +25,7 @@ from dinkster_schema.formula import (
 )
 
 VECTORS = Path(__file__).parent / "fixtures" / "formula_v1.json"
-VECTORS_SHA256 = "01491d32e4dd0d17ce33c2914b282e13a54fa89706b0b9cb1e87a4a924a68011"
+VECTORS_SHA256 = "10c79408b7e860dcd8d189e09a6197c393ca387425be1030c03c60518607f098"
 
 
 def _decode(data: object) -> object:

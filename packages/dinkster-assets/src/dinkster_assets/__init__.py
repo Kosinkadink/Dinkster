@@ -86,7 +86,6 @@ from .library import (
     LocalAssetLibrary,
     load_write_records,
 )
-from .load3d import register_load3d_type
 from .media import (
     MediaClassification,
     RasterImageFacts,
@@ -175,6 +174,7 @@ from .transport import (
 from .value import (
     ASSET_TYPE,
     admit_video_source,
+    bind_asset_reference,
     bind_video_value,
     register_asset_type,
     register_video_value_type,
@@ -333,11 +333,11 @@ __all__ = [
     "probe_handle",
     "rank_transport_candidates",
     "register_asset_type",
-    "register_load3d_type",
     "register_mount_type",
     "register_save_target_type",
     "register_audio_value_type",
     "bind_audio_value",
+    "bind_asset_reference",
     "bind_video_value",
     "register_video_value_type",
     "load_file3d",

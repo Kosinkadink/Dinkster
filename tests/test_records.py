@@ -30,7 +30,6 @@ from dinkster_schema import (
     type_expr_to_wire,
 )
 from dinkster_values import (
-    RESOURCE_HANDLE_TYPE,
     RecordPayload,
     ResourceHandle,
     TypeRegistry,
@@ -57,6 +56,7 @@ from tests.async_scenarios import run_scenario
 
 INTEGER = TypeExpr.concrete("INT")
 TEXT = TypeExpr.concrete("STRING")
+RESOURCE_HANDLE_TYPE = "test.handle"
 
 
 def _connection(source: TypeExpr, destination: TypeExpr):
@@ -885,7 +885,7 @@ def test_worker_refuses_missing_and_wrong_type_record_fields(
 def test_record_resource_children_remain_discoverable_and_cannot_enter_disk_cache() -> None:
     registry = TypeRegistry()
     register_core_types(registry)
-    register_resource_handle_type(registry)
+    register_resource_handle_type(registry, RESOURCE_HANDLE_TYPE)
     handle = ResourceHandle(
         resource_id="record-resource",
         kind="gpu",

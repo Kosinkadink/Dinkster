@@ -17,10 +17,12 @@ type ids can never drift apart.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import cast
 
+from .absent import ABSENT_STANDS_FOR_META_KEY
+from .builtin_types import CORE_ABSENT
 from .model import (
     RESOURCE_ID_META_KEY,
     RESOURCE_OWNER_META_KEY,
@@ -85,15 +87,29 @@ LENGTH_META_KEY = "length"
 without touching any payload."""
 
 
+def list_child_matches_type(
+    element_type_id: str, child_type_id: str, child_meta: Mapping[str, object]
+) -> bool:
+    return (
+        element_type_id == "*"
+        or child_type_id == element_type_id
+        or (
+            child_type_id == CORE_ABSENT
+            and child_meta.get(ABSENT_STANDS_FOR_META_KEY) == element_type_id
+        )
+    )
+
+
 def make_list_value(element_type_id: str, children: Sequence[Value]) -> Value:
     """Build a list envelope from already-wrapped children.
 
     Wrapping machinery only (worker shims, boundary decode, cache
     rehydration) - node authors never construct envelopes (hazard H9).
-    Concrete element types require matching children. The wildcard element
-    retains independently typed children without inferring types from payloads."""
+    Concrete element types require matching children or typed absent positions.
+    The wildcard element retains independently typed children without inferring
+    types from payloads."""
     for child in children:
-        if element_type_id != "*" and child.type_id != element_type_id:
+        if not list_child_matches_type(element_type_id, child.type_id, child.meta.entries):
             raise ValueError(f"list<{element_type_id}> child has type '{child.type_id}'")
     ordered = tuple(children)
     return Value(

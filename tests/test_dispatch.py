@@ -27,7 +27,6 @@ from dinkster_schema import (
     TypeExpr,
 )
 from dinkster_values import (
-    RESOURCE_HANDLE_TYPE,
     RESOURCE_PRODUCER_ARM_META_KEY,
     EncodedLatentTensor,
     ResourceHandle,
@@ -48,6 +47,7 @@ from dinkster_workers.boundary import (
 from tests.async_scenarios import run_scenario
 
 STRING = TypeExpr.concrete("STRING")
+RESOURCE_HANDLE_TYPE = "test.handle"
 
 SCHEMA = NodeSchema(
     node_type="test.produce",
@@ -60,7 +60,7 @@ LAZY_SCHEMA = replace(
 
 _REGISTRY = TypeRegistry()
 register_core_types(_REGISTRY)
-register_resource_handle_type(_REGISTRY)
+register_resource_handle_type(_REGISTRY, RESOURCE_HANDLE_TYPE)
 
 
 def _string(text: str) -> Value:

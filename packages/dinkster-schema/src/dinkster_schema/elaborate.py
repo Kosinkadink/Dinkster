@@ -16,7 +16,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
 from typing import cast
 
-from .body import Choice, Described, Group, Rule, State, TypeChoice, scope_rows
+from .body import Choice, Described, Formula, Group, Rule, State, TypeChoice, scope_rows
 from .flatten import FlattenError, flatten_body, scope_member_type
 from .model import (
     Input,
@@ -138,6 +138,7 @@ def failed_rules(
     linked: Callable[[object], bool] | None = None,
     literal: Callable[[object], object] | None = None,
     list_count_of: Callable[[str], int | None] | None = None,
+    linked_list_of: Callable[[str], bool | None] | None = None,
 ) -> list[Rule]:
     """The node's rules whose check is false for these stored inputs.
 
@@ -146,6 +147,7 @@ def failed_rules(
     not returned. Document state that does not elaborate has no failed rules."""
     if not schema.validate:
         return []
+    messages = [rule.message for rule in schema.validate if isinstance(rule.message, Formula)]
     try:
         flat = flatten_body(
             schema.body,
@@ -156,14 +158,25 @@ def failed_rules(
             derived=schema.derived,
             linked=linked,
             literal=literal,
-            rules=[rule.check for rule in schema.validate],
+            rules=[*(rule.check for rule in schema.validate), *messages],
             list_count_of=list_count_of,
+            linked_list_of=linked_list_of,
         )
     except FlattenError:
         return []
-    return [
-        rule for rule, outcome in zip(schema.validate, flat.rules, strict=True) if outcome is False
-    ]
+    checks = flat.rules[: len(schema.validate)]
+    texts = iter(flat.rules[len(schema.validate) :])
+    failed: list[Rule] = []
+    for rule, outcome in zip(schema.validate, checks, strict=True):
+        message = rule.message
+        if isinstance(message, Formula):
+            text = next(texts)
+            message = (
+                text if isinstance(text, str) and text else message.fallback
+            ) or "The input does not satisfy this rule."
+        if outcome is False:
+            failed.append(replace(rule, message=message))
+    return failed
 
 
 def _additional_inputs(

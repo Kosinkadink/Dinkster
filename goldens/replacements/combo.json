@@ -135,7 +135,7 @@
           "required": true,
           "widget": {
             "type": "NUMBER",
-            "round": 0.001
+            "precision": 3
           }
         },
         {

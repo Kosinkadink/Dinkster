@@ -67,7 +67,6 @@ from dinkster_assets import (
     PackAssetCatalog,
     register_asset_type,
     register_file3d_types,
-    register_load3d_type,
     register_mount_type,
     register_save_target_type,
     register_video_value_type,
@@ -204,9 +203,7 @@ from dinkster_server import (
     WorkerInfo,
 )
 from dinkster_values import (
-    AUDIO_RECORD_TYPE,
     COMPOSITOR_TYPE,
-    LOAD_3D_TYPE,
     MEBIBYTE,
     RESOURCE_ID_META_KEY,
     RESOURCES_META_KEY,
@@ -8305,16 +8302,10 @@ class ServingComposer:
             register_video_value_type(registry, VIDEO_TYPE, resolver_from_env())
         if ASSET_TYPE in type_ids and ASSET_TYPE not in registry:
             register_asset_type(registry, resolver_from_env())
-        if AUDIO_RECORD_TYPE in type_ids and AUDIO_RECORD_TYPE not in registry:
-            register_asset_type(registry, resolver_from_env(), type_id=AUDIO_RECORD_TYPE)
         if MOUNT_TYPE in type_ids and MOUNT_TYPE not in registry:
             register_mount_type(registry)
         if SAVE_TARGET_TYPE in type_ids and SAVE_TARGET_TYPE not in registry:
             register_save_target_type(registry)
-        if LOAD_3D_TYPE in type_ids and LOAD_3D_TYPE not in registry:
-            if ASSET_TYPE not in registry:
-                register_asset_type(registry, resolver_from_env())
-            register_load3d_type(registry)
         if any(type_id in FILE3D_FORMATS and type_id not in registry for type_id in type_ids):
             register_file3d_types(registry, resolver_from_env())
 

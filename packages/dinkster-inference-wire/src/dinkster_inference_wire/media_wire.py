@@ -30,6 +30,7 @@ from dinkster_values import (
     image_array_meta,
     image_input,
     latent_fingerprint,
+    latent_meta,
     mask_array_meta,
     merge_image_batches,
     prepare_image_array_encoding,
@@ -158,6 +159,7 @@ def register_media_types(registry: TypeRegistry) -> tuple[TypeSpec, ...]:
             encode=encode_latent,
             decode=decode_latent,
             fingerprint=latent_fingerprint(LATENT_TYPE),
+            meta=latent_meta,
             validate_encoded=validate_latent_encoded,
         )
     registered.append(registry.spec(LATENT_TYPE))
