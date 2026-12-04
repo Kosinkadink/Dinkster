@@ -195,6 +195,8 @@ class Coordination:
 
     def validate(self, *, migration: bool = False) -> None:
         state = self.state.get("state")
+        if MOVE_ENV in os.environ and state != "prepared":
+            raise LibraryError("recovery", "Library move health authorization is no longer valid")
         if "move" in self.state:
             self._validate_move()
         if state == "retired":

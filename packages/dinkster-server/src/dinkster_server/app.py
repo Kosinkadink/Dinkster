@@ -5472,6 +5472,18 @@ def create_app(
         cache_hit_valid=cache_hit_valid if has_library or export_grants is not None else None,
     )
     app = web.Application(client_max_size=ENGINE_JOB_SUBMISSION_LIMIT_BYTES)
+    if os.environ.get("DINKSTER_LIBRARY_MOVE") is not None:
+
+        @web.middleware
+        async def restrict_move_health(
+            request: web.Request,
+            handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
+        ) -> web.StreamResponse:
+            if request.method != "GET" or request.path != "/api/health":
+                return web.json_response({"error": "library-move-prepared"}, status=503)
+            return await handler(request)
+
+        app.middlewares.append(restrict_move_health)
     app[STATE_KEY] = state
     app[PACK_SETTINGS_KEY] = PackSettingsStore(pack_settings_root)
     app[CALL_BUDGETS_KEY] = call_budgets()

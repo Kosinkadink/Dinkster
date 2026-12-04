@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import socket
@@ -216,6 +217,25 @@ def _resume(root: Path, journal: Journal) -> None:
                 tuple(cast("list[str]", binding["gpus"])),
                 sandbox_packs=binding.get("sandboxPacks") is True,
             )
+
+
+def _move_authorization(path: Path, journal: Journal) -> dict[str, object] | None:
+    relocation = cast("dict[str, object]", journal.relocation)
+    if (
+        "transaction" not in relocation
+        or relocation["sourceLibrary"] == relocation["targetLibrary"]
+    ):
+        return None
+    return {"journal": str(path)} | {
+        key: relocation[key]
+        for key in (
+            "transaction",
+            "sourceLibrary",
+            "targetLibrary",
+            "sourceLibraryIdentity",
+            "targetLibraryIdentity",
+        )
+    }
 
 
 def _clean_source(path: Path, journal: Journal) -> None:
@@ -460,7 +480,7 @@ def _prepare(plan: MovePlan, path: Path, journal: Journal) -> None:
         if "libraryRoot" in document:
             document["libraryRoot"] = str(moved_library)
             write_document(settings, document)
-    library = target / "dinkster-library"
+    library = moved_library
     for marker in (target / "engine-state").glob("*/state.json"):
         record = read_document(marker)
         if (
@@ -481,7 +501,7 @@ def _prepare(plan: MovePlan, path: Path, journal: Journal) -> None:
                 raise EnvironmentError("engine working state belongs to another library")
             binding["library"] = str(moved_library)
             write_document(owner, binding)
-    if (library / "records.sqlite").is_file():
+    if source_library != moved_library and (library / "records.sqlite").is_file():
         from dinkster_library import LibraryClient
 
         from .environment_tools import library_command
@@ -491,7 +511,12 @@ def _prepare(plan: MovePlan, path: Path, journal: Journal) -> None:
             read_document(target / "builds" / str(plan.current) / "engine-manifest.json"),
             acquire=False,
         )
-        with LibraryClient(library, command=command) as helper:
+        environment = dict(os.environ)
+        environment.pop("DINKSTER_LIBRARY_MOVE", None)
+        authorization = _move_authorization(path, journal)
+        if authorization is not None:
+            environment["DINKSTER_LIBRARY_MOVE"] = json.dumps(authorization)
+        with LibraryClient(library, command=command, environment=environment) as helper:
             record = cast("dict[str, object]", helper.call("folders.grants.get")["folders"])
             values = cast("dict[str, object]", record["values"])
             grants = cast("dict[str, dict[str, object]]", values.get("mounts", {}))
@@ -511,7 +536,7 @@ def _prepare(plan: MovePlan, path: Path, journal: Journal) -> None:
                     "folders.grants.patch", revision=record["revision"], patch={"mounts": changes}
                 )
     mounts = library / "mounts.toml"
-    if mounts.is_file():
+    if source_library != moved_library and mounts.is_file():
         # The engine owns the mount schema; standalone tools do not import engine packages.
         result = subprocess.run(
             [
@@ -614,13 +639,23 @@ def execute_move(plan: MovePlan) -> None:
             register_project(target, plan.target_store)
             journal = replace(journal, stage="starting")
             journal.write(path)
-            _resume(target, journal)
             for binding in journal.bindings:
-                if binding.get("healthProbe"):
+                if binding["running"] or binding.get("healthProbe"):
                     name = cast("str", binding["name"])
-                    start_engine(target, journal.target, name, cast("int", binding["port"]))
-                    stop_engine(target, name, generation=journal.target)
-                    (target / "runtime" / str(journal.target) / f"{name}.json").unlink()
+                    try:
+                        start_engine(
+                            target,
+                            journal.target,
+                            name,
+                            cast("int", binding["port"]),
+                            tuple(cast("list[str]", binding["gpus"])),
+                            sandbox_packs=binding.get("sandboxPacks") is True,
+                            library_move=_move_authorization(path, journal),
+                        )
+                    finally:
+                        stop_engine(target, name, generation=journal.target)
+                    if binding.get("healthProbe"):
+                        (target / "runtime" / str(journal.target) / f"{name}.json").unlink()
             if (
                 _files(source, "journal/" + path.name)
                 != cast("dict[str, object]", journal.relocation)["sourceFiles"]
@@ -629,6 +664,7 @@ def execute_move(plan: MovePlan) -> None:
             preparation_progress("committing-move", 1, 1)
             journal = replace(journal, stage="complete")
             journal.write(path)
+            _resume(target, journal)
         except Exception as exc:
             replace(Journal.read(path), error=str(exc)).write(path)
             _recover(path)

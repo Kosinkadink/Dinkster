@@ -293,6 +293,7 @@ def start_engine(
     frontend_dev: str | None = None,
     sandbox_packs: bool = False,
     selected_packs: bool = False,
+    library_move: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Start one generation through its identity-bound managed supervisor."""
     root = Path(root)
@@ -317,6 +318,7 @@ def start_engine(
             frontend_dev,
             sandbox_packs,
             selected_packs,
+            library_move,
         )
 
 
@@ -331,6 +333,7 @@ def _start_engine(
     frontend_dev: str | None,
     sandbox_packs: bool,
     selected_packs: bool,
+    library_move: dict[str, object] | None,
 ) -> dict[str, object]:
     from .environment_nodes import read_node_exclusions
     from .environment_packs import read_pack_selection
@@ -372,6 +375,8 @@ def _start_engine(
         existing = _inspect(previous)
         if existing["state"] == "ready":
             if _assignment(existing) == (generation, port, gpus):
+                if previous.get("libraryMove") != library_move:
+                    raise EnvironmentError("library move admission changed; stop the engine first")
                 if runtime_offline != previous.get("runtimeOffline", False):
                     raise EnvironmentError("runtime network policy changed; stop the engine first")
                 if allow_settings_changes != previous.get("allowSettingsChanges", False):
@@ -406,6 +411,10 @@ def _start_engine(
     from .environment_tools import library_command
 
     helper = library_command(root, read_document(manifest) if manifest.is_file() else {})
+    if library_move is not None:
+        capabilities = read_document(manifest).get("capabilities") if manifest.is_file() else None
+        if not isinstance(capabilities, list) or "library-move-health/1" not in capabilities:
+            raise EnvironmentError("active engine does not support restricted move health checks")
 
     identity = read_environment_identity(root)
     if identity is None:
@@ -446,6 +455,7 @@ def _start_engine(
         "excludedNodeTypes": excluded_nodes,
         "scratchStorage": settings.get("scratchStorage", {}),
         "previewStorage": settings.get("previewStorage", {}),
+        **({"libraryMove": library_move} if library_move is not None else {}),
         **({"frontendRoot": frontend_root} if frontend_root is not None else {}),
         **({"frontendDev": frontend_dev} if frontend_dev is not None else {}),
     }
@@ -462,6 +472,13 @@ def _start_engine(
         environment["CUDA_VISIBLE_DEVICES"] = environment["HIP_VISIBLE_DEVICES"]
         environment.pop("GPU_DEVICE_ORDINAL", None)
     environment["DINKSTER_LIBRARY_COMMAND"] = json.dumps(helper)
+    environment.pop("DINKSTER_LIBRARY_MOVE", None)
+    if library_move is not None:
+        from dinkster_library import LibraryClient
+
+        environment["DINKSTER_LIBRARY_MOVE"] = json.dumps(library_move)
+        with LibraryClient(library_path, command=helper, environment=environment):
+            pass
     from .environment_stores import installation_environment_ids
 
     environment["DINKSTER_ENGINE_IDENTITY"] = json.dumps(

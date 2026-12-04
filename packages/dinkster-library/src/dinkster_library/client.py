@@ -11,7 +11,7 @@ import subprocess
 import sys
 import threading
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import TracebackType
 from typing import Self, cast
@@ -133,7 +133,12 @@ class EngineLifetime:
 
 class LibraryClient:
     def __init__(
-        self, library: Path, *, command: Sequence[str] | None = None, api: int = API_VERSION
+        self,
+        library: Path,
+        *,
+        command: Sequence[str] | None = None,
+        api: int = API_VERSION,
+        environment: Mapping[str, str] | None = None,
     ) -> None:
         self._lock = threading.Lock()
         self._api = api
@@ -147,6 +152,7 @@ class LibraryClient:
             # Diagnostics never share the wire stream, and cannot fill an unread pipe.
             stderr=None,
             close_fds=True,
+            env=environment,
         )
         try:
             self.hello = self.call("hello")
