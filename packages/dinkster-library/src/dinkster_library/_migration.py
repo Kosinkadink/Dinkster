@@ -8,9 +8,10 @@ import os
 import re
 import shutil
 import sqlite3
+import time
 import uuid
 from collections.abc import Generator
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -19,9 +20,9 @@ from typing import TYPE_CHECKING, cast
 if TYPE_CHECKING:
     from ._records import Records
 
-from filelock import FileLock
+from filelock import FileLock, Timeout
 
-from ._helper_locks import Coordination, stopped_cutover
+from ._helper_locks import WAIT_SECONDS, Coordination, stopped_cutover, update_busy_error
 from .client import LibraryError
 
 _WORKING_STORES = ("execution.sqlite", "sessions.sqlite", "worker-state", "value-store")
@@ -138,11 +139,20 @@ def record_backup(root: Path, account: Path) -> Generator[Path]:
             _regular(lock_path)
     # FileLock uses the same first-byte Windows lock or Unix flock as the tools'
     # direct-engine gate. Keep it until the stop-file and converted stores exist.
-    with (
-        FileLock(root / ".engine.lock", timeout=0, preserve_lock_file=True),
-        FileLock(account / "model-settings.lock", timeout=3, preserve_lock_file=True),
-        Coordination(root).maintenance("migration"),
-    ):
+    deadline = time.monotonic() + WAIT_SECONDS
+    with ExitStack() as held:
+        try:
+            held.enter_context(FileLock(root / ".engine.lock", timeout=0, preserve_lock_file=True))
+            held.enter_context(
+                FileLock(
+                    account / "model-settings.lock",
+                    timeout=min(3.0, max(0.0, deadline - time.monotonic())),
+                    preserve_lock_file=True,
+                )
+            )
+            held.enter_context(Coordination(root, deadline=deadline).maintenance("migration"))
+        except Timeout as error:
+            raise update_busy_error(root) from error
         account_gate = account / "model-settings-migration.json"
         if os.path.lexists(account_gate):
             _regular(account_gate)

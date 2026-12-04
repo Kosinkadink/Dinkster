@@ -548,6 +548,10 @@ class _Checker:
                 if name in ("linked", "linked_type", "linked_list", "list_count")
                 else (self.scope.assets | self.scope.inputs)
             )
+            if name in ("sizes", "kind"):
+                allowed = allowed | {
+                    name for name, kind in self.scope.names.items() if kind == "group"
+                }
             if target is None or target not in allowed:
                 if name == "selected_variant":
                     raise _refuse("selected_variant() takes the name of a closed TypeChoice input")
@@ -1249,6 +1253,12 @@ class _Evaluator:
             fact = self.values.facts.get((name, target), UNKNOWN)
             if fact is UNKNOWN:
                 raise _Stop(UNKNOWN)
+            if name == "sizes":
+                if not isinstance(fact, (list, tuple)):
+                    raise _Stop(UNKNOWN)
+                fact = tuple(cast(Sequence[object], fact))
+                if not all(isinstance(item, str) for item in fact):
+                    raise _Stop(UNKNOWN)
             return _check(fact)
         if name == "index" or name == "key":
             value = self.values.member_index if name == "index" else self.values.member_key

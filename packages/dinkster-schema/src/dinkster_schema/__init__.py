@@ -160,6 +160,7 @@ from .replace import (
     OutputFamilyMapping,
     OutputFamilyMember,
     ReplacementCase,
+    ReplacementJoin,
     ReplacementLink,
     ReplacementMigration,
     ReplacementNode,
@@ -170,6 +171,8 @@ from .replace import (
     problem_to_wire,
     validate_replacement_references,
 )
+from .replace_join import JoinReplacementRule
+from .replace_repeat import RepeatReplacementRule
 from .reporting import (
     LOG_EVENT,
     PREVIEW_EVENT,
@@ -317,12 +320,15 @@ __all__ = [
     "RecordField",
     "Output",
     "ReplacementCase",
+    "ReplacementJoin",
     "ReplacementLink",
     "ReplacementMigration",
     "ReplacementNode",
     "ReplacementPredicate",
     "ReplacementProblem",
     "ReplacementRule",
+    "JoinReplacementRule",
+    "RepeatReplacementRule",
     "Reporter",
     "SaveTargetWidget",
     "SearchVisibility",

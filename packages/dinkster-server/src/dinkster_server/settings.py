@@ -686,7 +686,9 @@ async def handle_settings(request: web.Request) -> web.Response:
     try:
         return web.json_response(settings.payload())
     except LibraryError as exc:
-        return web.json_response({"error": str(exc)}, status=503)
+        from dinkster_library.http_routes import library_error_body
+
+        return web.json_response(library_error_body(exc), status=503)
 
 
 async def handle_settings_update(request: web.Request) -> web.Response:
@@ -721,7 +723,11 @@ async def handle_settings_update(request: web.Request) -> web.Response:
                 raise SettingsError(f"invalid JSON: {exc}") from exc
             section = settings.update(category, body)
     except LibraryError as exc:
-        return web.json_response({"error": str(exc)}, status=409 if exc.code == "stale" else 503)
+        from dinkster_library.http_routes import library_error_body
+
+        return web.json_response(
+            library_error_body(exc, mutating=True), status=409 if exc.code == "stale" else 503
+        )
     except SettingsError as exc:
         error: dict[str, object] = {
             "error": "invalid-settings",
