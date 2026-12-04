@@ -176,6 +176,9 @@ class Records:
                         "id TEXT PRIMARY KEY,opened TEXT NOT NULL)"
                     )
                     db.execute(
+                        "CREATE TABLE IF NOT EXISTS deleted_project_ids (id TEXT PRIMARY KEY)"
+                    )
+                    db.execute(
                         "CREATE TABLE IF NOT EXISTS created_project_folders ("
                         "mount TEXT PRIMARY KEY,project TEXT NOT NULL,path TEXT NOT NULL,"
                         "device INTEGER NOT NULL,inode INTEGER NOT NULL)"

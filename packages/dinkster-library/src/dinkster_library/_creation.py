@@ -47,6 +47,15 @@ def _create_project(
     created: list[Path],
     published: list[Path],
 ) -> dict[str, object]:
+    if "browserImport" in arguments and arguments["browserImport"] is not True:
+        raise LibraryError("invalid", "browserImport must be true")
+    if (
+        arguments.get("browserImport") is True
+        and records.db.execute(
+            "SELECT 1 FROM deleted_project_ids WHERE id=?", (identifier,)
+        ).fetchone()
+    ):
+        raise LibraryError("retired", "this project was permanently deleted")
     existing = records.get_project(identifier)
     if existing is not None:
         return {"project": existing}

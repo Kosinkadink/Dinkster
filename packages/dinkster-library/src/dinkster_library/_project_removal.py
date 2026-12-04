@@ -147,6 +147,7 @@ def remove_project(records: Records, document: dict[str, object]) -> None:
             {"revision": folders["revision"], "remove": paths},
         )
     records.db.execute("DELETE FROM project_openings WHERE id=?", (identifier,))
+    records.db.execute("INSERT OR IGNORE INTO deleted_project_ids VALUES (?)", (identifier,))
     records.db.execute("DELETE FROM projects WHERE id=?", (identifier,))
     records.db.execute(
         "INSERT INTO changes(kind,id,revision) VALUES ('project',?,?)",
