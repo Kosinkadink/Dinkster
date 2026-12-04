@@ -17,7 +17,7 @@ from ._references import References
 from .client import LibraryError
 
 FORMAT = 2
-CODE_VERSION = 2
+CODE_VERSION = 3
 
 
 def object_value(value: object, name: str) -> dict[str, object]:
@@ -101,6 +101,7 @@ class Records:
                     ).fetchone()
                     if (
                         current == FORMAT
+                        and minimum == CODE_VERSION
                         and initialized
                         and self._coordination.state.get("state") == "ordinary"
                         and not self._coordination.state.get("backupsPending")
@@ -183,7 +184,7 @@ class Records:
                 db.execute("PRAGMA journal_mode=WAL")
                 with db:
                     db.execute("BEGIN IMMEDIATE")
-                    # Additive tables leave older helpers' project records readable.
+                    # Additive tables do not change saved project documents.
                     # When a project was last opened lives beside its document, so
                     # recording an opening never advances its revision.
                     db.execute(
@@ -330,6 +331,7 @@ class Records:
                     db.execute("CREATE TABLE IF NOT EXISTS coordination_schema (version INTEGER)")
                     db.execute("DELETE FROM coordination_schema")
                     db.execute("INSERT INTO coordination_schema VALUES (1)")
+                    db.execute("UPDATE metadata SET minimum_code=?", (CODE_VERSION,))
                 self.identity = database_identity(root)
                 self._coordination.resume(backupsPending=backups_pending)
         except BaseException:

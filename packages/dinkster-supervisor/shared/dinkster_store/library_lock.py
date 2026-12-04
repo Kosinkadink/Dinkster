@@ -228,21 +228,29 @@ def prepare_records(library: Path, state: Path) -> tuple[str, str]:
             )
         ):
             raise ValueError("DINKSTER_LIBRARY_COMMAND must be a JSON command array")
-        subprocess.run(
-            [
-                *cast("list[str]", command),
-                "--migrate-records",
-                "--library",
-                str(library),
-                "--engine",
-                engine,
-                "--engine-state",
-                str(state),
-                "--environment",
-                environment,
-            ],
-            check=True,
-        )
+        try:
+            subprocess.run(
+                [
+                    *cast("list[str]", command),
+                    "--migrate-records",
+                    "--library",
+                    str(library),
+                    "--engine",
+                    engine,
+                    "--engine-state",
+                    str(state),
+                    "--environment",
+                    environment,
+                ],
+                check=True,
+                # A total bound below managed engine startup's 600 seconds.
+                # A killed publication stays fenced by its migration journal.
+                timeout=300,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise ValueError(
+                "Library update failed: migration timed out. Your data and backup are kept."
+            ) from error
     return environment, engine
 
 

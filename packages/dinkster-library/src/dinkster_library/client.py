@@ -34,6 +34,7 @@ CAPABILITIES = (
     "records.list",
     "records",
     "records.migrate",
+    "records.coordination",
     "history",
     "dependencies",
     "derivations",

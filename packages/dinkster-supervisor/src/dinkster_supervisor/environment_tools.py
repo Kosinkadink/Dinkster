@@ -101,8 +101,10 @@ def library_command(
     needed = frozenset(cast("list[str]", requested))
     if needed and required is None:
         raise EnvironmentError("engine libraryCapabilities requires libraryApi")
+    required = API_VERSION if required is None else required
+    needed |= {"records.coordination"}
     command, low, high, capabilities = _installed_helper(root)
-    if required is None or (low <= required <= high and needed <= capabilities):
+    if low <= required <= high and needed <= capabilities:
         return command
     if not acquire:
         raise EnvironmentError(

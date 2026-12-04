@@ -3207,6 +3207,9 @@ def test_installation_facts_read_selected_records_without_starting_or_migrating(
 def test_project_installation_choice_and_usage_share_saved_and_unbound_projects(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import sqlite3
+    from contextlib import closing
+
     from dinkster_library import LibraryClient
 
     monkeypatch.delenv("DINKSTER_LIBRARY_ROOT", raising=False)
@@ -3299,6 +3302,11 @@ def test_project_installation_choice_and_usage_share_saved_and_unbound_projects(
             assert missing.status == 503
             assert (await missing.json())["error"] == "usage-unavailable"
             assert not (tmp_path / "absent-library").exists()
+            # Close/checkpoint first; a valid live WAL can answer despite damage
+            # to the main file, which would not be an unreadable-library fixture.
+            await asyncio.to_thread(home.readers.retire)
+            with closing(sqlite3.connect(libraries[1] / "records.sqlite")) as database:
+                database.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             (libraries[1] / "records.sqlite").write_bytes(b"not a SQLite database")
             unreadable = await client.get(endpoint, params={"root": str(roots[1])})
             assert unreadable.status == 503
