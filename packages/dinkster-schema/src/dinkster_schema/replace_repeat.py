@@ -159,14 +159,17 @@ def _case(value: object) -> None:
         row = _object(element, {"id", "source", "current"})
         _mapping(row["source"], helpers)
         _port(row["current"], "output", {"open"})
+    body_helpers = {name for name, helper in nodes.items() if helper["scope"] == "body"}
     for state in states:
         row = _object(state, {"id", "initial", "current", "next"})
         _mapping(row["initial"], helpers)
         _port(row["current"], "output", {"open"})
-        _port(row["next"], "input", {"close"})
+        if "input" in _record(row["next"]):
+            _port(row["next"], "input", {"close"})
+        else:
+            _port(row["next"], "output", body_helpers)
     for source in _array(recipe.get("index", [])):
         _port(source, "output", {"open"})
-    body_helpers = {name for name, helper in nodes.items() if helper["scope"] == "body"}
     for binding in _array(recipe.get("openOutputs", [])):
         row = _object(binding, {"target", "source"})
         _port(row["target"], "output", {"open"})
