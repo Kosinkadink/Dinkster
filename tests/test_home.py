@@ -3977,6 +3977,41 @@ def test_library_pause_status_cli_wait_and_disconnected_write_messages(
     assert first_line + rest_err == "Waiting for the library move to finish...\n"
     assert any(item["id"] == "saved" for item in json.loads(stdout)["library"]["items"])
 
+    # Admission-blocked and drain-blocked updates report exact busy-start refusal,
+    # while ordinary reads waiting on a live update name the library update without
+    # claiming nothing was changed, and warm readers never lock records-format.lock.
+    import time
+
+    from dinkster_library._helper_locks import NativeLock
+    from dinkster_library._records import Records
+
+    warm_records = Records(library)
+    try:
+        with NativeLock(library / "records-format.lock"):
+            assert warm_records.needs_drain() is False
+            with pytest.raises(LibraryError) as blocked_admission:
+                with Coordination(library, deadline=time.monotonic() + 0.05).maintenance("update"):
+                    pass
+            assert str(blocked_admission.value) == (
+                "Library update did not start: it is still in use. Nothing was changed."
+            )
+        # Drain-blocked update restores ordinary state on records-format.lock.
+        with pytest.raises(LibraryError) as blocked_drain:
+            with Coordination(library, deadline=time.monotonic() + 0.05).maintenance("update"):
+                pass
+        assert str(blocked_drain.value) == (
+            "Library update did not start: it is still in use. Nothing was changed."
+        )
+    finally:
+        warm_records.close()
+    with LibraryClient(library) as after_blocked_drain:
+        assert after_blocked_drain.call("projects.get", id="saved")["project"] is not None
+    with Coordination(library).maintenance("update"):
+        with pytest.raises(LibraryError) as blocked_read:
+            with Coordination(library, deadline=time.monotonic() + 0.05).admission():
+                pass
+        assert str(blocked_read.value) == "The library is still in use by the library update."
+
     # Home /supervisor/status exposes libraryPause and write loss returns exact non-replay message.
     async def scenario() -> None:
         home = Home(installations=lambda: frozenset({root.resolve()}), default_root=root.resolve())

@@ -20,6 +20,7 @@ from dinkster_library import LibraryError
 from dinkster_library._helper_locks import (
     COORDINATION_NAMES,
     Coordination,
+    pause_holder_name,
     read_move_state,
     read_state,
 )
@@ -209,9 +210,11 @@ def _library_ownership(
                 owner.gate.acquire(deadline, existing=not prepare or reuse)
             except LibraryError as error:
                 if prepare and error.code == "busy":
+                    holder = pause_holder_name(owner.root)
                     raise MoveRefused(
                         "library-busy",
-                        "Library move did not start: it is still in use. Nothing was moved.",
+                        f"Library move did not start: {holder or 'it'} is still in use. "
+                        "Nothing was moved.",
                     ) from error
                 raise
             assert owner.gate.fd is not None
