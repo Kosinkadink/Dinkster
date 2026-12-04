@@ -21,6 +21,7 @@ from .client import LibraryError
 
 WAIT_SECONDS = 30.0
 MOVE_ENV = "DINKSTER_LIBRARY_MOVE"
+WAIT_NOTICE_ENV = "DINKSTER_LIBRARY_WAIT_NOTICE"
 COORDINATION_NAMES = frozenset({"records-format.lock", "records-lifetime.lock"})
 _HISTORICAL = re.compile(r"helper-(?:owned-)?[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.lock")
 
@@ -94,7 +95,7 @@ class NativeLock:
             raise LibraryError(
                 "locking",
                 "This library cannot be opened because native file locking is unavailable: "
-                + str(error),
+                f"{str(error).rstrip('.')}.",
             ) from error
 
     def release(self) -> None:
@@ -111,7 +112,7 @@ class NativeLock:
         self.release()
 
 
-def _windows_open(path: Path, *, existing: bool) -> int:
+def _windows_open(path: Path, *, existing: bool, writable: bool = True) -> int:
     """Retain native ownership while its unpublished parent becomes public."""
     if sys.platform != "win32":
         raise OSError(errno.ENOSYS, "Windows native file access is unavailable")
@@ -134,14 +135,27 @@ def _windows_open(path: Path, *, existing: bool) -> int:
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel.CloseHandle.restype = wintypes.BOOL
     # Share deletion permits parent publication, not a product unlink/replace.
-    handle = create(str(path), 0xC0000000, 0x7, None, 3 if existing else 4, 0x00200080, None)
+    access = 0xC0000000 if writable else 0x80000000
+    handle = create(str(path), access, 0x7, None, 3 if existing else 4, 0x00200080, None)
     if handle == ctypes.c_void_p(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
-        return msvcrt.open_osfhandle(handle, os.O_BINARY)
+        flags = os.O_BINARY if writable else (os.O_RDONLY | os.O_BINARY)
+        return msvcrt.open_osfhandle(handle, flags)
     except BaseException:
         kernel.CloseHandle(handle)
         raise
+
+
+def _open_readonly(path: Path) -> int:
+    if path.is_symlink() or path.is_junction():
+        raise LibraryError("storage", "Library coordination must not use linked files")
+    if os.name == "nt":
+        return _windows_open(path, existing=True, writable=False)
+    return os.open(
+        path,
+        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0),
+    )
 
 
 def _windows_shared(fd: int) -> bool:
@@ -277,7 +291,7 @@ def _move_history(
             previous = record.get("move")
             state = record.get("state")
             if pending_predecessor is not None and previous != pending_predecessor[0]:
-                if pending_predecessor[1] not in {"ordinary", "rolled-back"}:
+                if pending_predecessor[1] not in {"ordinary", "rolled-back", "maintenance"}:
                     raise ValueError("incomplete predecessor move")
                 pending_predecessor = None
             if previous is None:
@@ -339,11 +353,16 @@ def _move_history(
         if pending_predecessor is not None and pending_predecessor[1] not in {
             "ordinary",
             "rolled-back",
+            "maintenance",
         }:
             raise ValueError("incomplete predecessor move")
         return cast("str", decision)
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
-        raise LibraryError("recovery", "Library coordination history cannot be verified") from error
+        raise LibraryError(
+            "recovery",
+            "Library move did not finish: library coordination history cannot be verified. "
+            "It must be recovered first.",
+        ) from error
 
 
 def _move_checkpoint(data: bytes, move: dict[str, object], root: Path) -> dict[str, object]:
@@ -391,7 +410,11 @@ def _check_fragments(
         ]
         candidates.append(_control_frame(_move_checkpoint(data[:offset], move, root)))
         if authority not in fragment or not any(frame.startswith(fragment) for frame in candidates):
-            raise LibraryError("recovery", "Library coordination has an unproven damaged record")
+            raise LibraryError(
+                "recovery",
+                "Library move did not finish: library coordination has an unproven damaged record. "
+                "It must be recovered first.",
+            )
 
 
 def read_move_state(
@@ -448,42 +471,246 @@ def read_move_state(
             state = document
             offset += len(line)
         except (ValueError, TypeError, KeyError) as error:
-            raise LibraryError("recovery", "Library coordination needs recovery") from error
+            raise LibraryError(
+                "recovery",
+                "Library move did not finish: coordination state is damaged. "
+                "It must be recovered first.",
+            ) from error
     if fragments:
         if move is None or root is None:
-            raise LibraryError("recovery", "Library coordination needs recovery")
+            raise LibraryError(
+                "recovery",
+                "Library move did not finish: coordination state is incomplete. "
+                "It must be recovered first.",
+            )
         _check_fragments(fd, data, fragments, records, move, root)
     elif move is not None and root is not None:
         _move_history(fd, records, move, root)
     elif checkpoint_root is not None and state is not None:
         authority = state.get("move")
         if not isinstance(authority, dict):
-            raise LibraryError("recovery", "Library checkpoint lost its move authority")
+            raise LibraryError(
+                "recovery",
+                "Library move did not finish: checkpoint lost its move authority. "
+                "It must be recovered first.",
+            )
         _move_history(fd, records, cast("dict[str, object]", authority), checkpoint_root)
     return state, bool(fragments)
 
 
+def _lock_held(path: Path) -> bool:
+    probe = NativeLock(path)
+    try:
+        probe.acquire(time.monotonic(), existing=True)
+    except LibraryError as error:
+        return error.code == "busy"
+    except OSError:
+        return False
+    else:
+        probe.release()
+        return False
+
+
+def _active_move_lock(state: dict[str, object]) -> bool:
+    move = state.get("move")
+    if not isinstance(move, dict):
+        return False
+    move = cast("dict[str, object]", move)
+    try:
+        journal = Path(cast("str", move["journal"]))
+        if not journal.is_absolute() or journal.is_symlink():
+            return False
+        document = json.loads(journal.read_text("utf-8"))
+        if document.get("stage") not in {
+            "planned",
+            "building",
+            "starting",
+            "complete",
+            "rolled-back",
+        }:
+            return False
+        source_root = Path(cast("str", document["relocation"]["sourceRoot"]))
+        if journal.parent != source_root / "journal":
+            return False
+        return _lock_held(source_root / ".lock")
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return False
+
+
+def inspect_pause(root: Path) -> str | None:
+    """Return 'updating' or 'moving' while a live maintenance owner holds the library."""
+    gate_path = root / "records-format.lock"
+    if not os.path.lexists(gate_path):
+        return None
+    try:
+        fd = _open_readonly(gate_path)
+        try:
+            state = read_state(fd) or {}
+        finally:
+            os.close(fd)
+    except (OSError, LibraryError):
+        return None
+    kind = state.get("state")
+    if kind in {"moving", "prepared"}:
+        if (
+            _lock_held(gate_path)
+            or _lock_held(root / "records-lifetime.lock")
+            or _active_move_lock(state)
+        ):
+            return "moving"
+        return None
+    if kind == "maintenance" and state.get("operation") in {"update", "migration"}:
+        if (
+            _lock_held(gate_path)
+            or _lock_held(root / "records-lifetime.lock")
+            or _lock_held(root / ".engine.lock")
+        ):
+            return "updating"
+    return None
+
+
+def pause_holder_name(root: Path) -> str | None:
+    kind = inspect_pause(root)
+    if kind == "updating":
+        return "the library update"
+    if kind == "moving":
+        return "the library move"
+    return None
+
+
+def _incomplete_migration(root: Path) -> bool:
+    journal = root / "record-migration.json"
+    if not os.path.lexists(journal) or journal.is_symlink() or journal.is_junction():
+        return False
+    try:
+        raw: object = json.loads(journal.read_text("utf-8"))
+    except (OSError, ValueError):
+        return True
+    return not isinstance(raw, dict) or cast("dict[str, object]", raw).get("complete") is not True
+
+
+def update_busy_error(root: Path, *, self_holds_gate: bool = False) -> LibraryError:
+    holder = None if self_holds_gate else pause_holder_name(root)
+    if _incomplete_migration(root):
+        subject = holder or "another operation"
+        return LibraryError(
+            "busy",
+            f"Library update failed: {subject} is still using the library. "
+            "Your data and backup are kept.",
+        )
+    if holder == "the library move":
+        return LibraryError("busy", "The library is still in use by the library move.")
+    return LibraryError(
+        "busy",
+        "Library update did not start: it is still in use. Nothing was changed.",
+    )
+
+
 class Coordination:
-    def __init__(self, root: Path, *, environment: Mapping[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        root: Path,
+        *,
+        environment: Mapping[str, str] | None = None,
+        deadline: float | None = None,
+        wait_noticed: bool = False,
+    ) -> None:
         self.root = root
         self.environment = os.environ if environment is None else environment
         self.gate = NativeLock(root / "records-format.lock")
         self.lifetime = NativeLock(root / "records-lifetime.lock", shared=True)
         self.deadline = 0.0
+        self._preset_deadline = deadline
         self.state: dict[str, object] = {}
+        self._gate_identity: tuple[int, int] | None = None
+        self.wait_noticed = wait_noticed
+
+    def _current_pause(self, kind: str | None = None) -> str | None:
+        if kind is not None:
+            return kind
+        detected = inspect_pause(self.root)
+        if (
+            detected is None
+            and "move" in self.state
+            and self.state.get("state")
+            in {
+                "moving",
+                "prepared",
+            }
+        ):
+            return "moving"
+        return detected
+
+    def _notify_wait(self, kind: str | None = None) -> str | None:
+        resolved = self._current_pause(kind)
+        if self.wait_noticed or self.environment.get(WAIT_NOTICE_ENV) != "1":
+            return resolved
+        line = (
+            "Waiting for the library move to finish...\n"
+            if resolved == "moving"
+            else "Waiting for the library update to finish...\n"
+        )
+        sys.stderr.write(line)
+        sys.stderr.flush()
+        self.wait_noticed = True
+        return resolved
+
+    def _busy_timeout(self, kind: str | None = None) -> LibraryError:
+        resolved = self._current_pause(kind)
+        if resolved == "updating":
+            return LibraryError("busy", "The library is still in use by the library update.")
+        if resolved == "moving":
+            return LibraryError("busy", "The library is still in use by the library move.")
+        return LibraryError("busy", "The library is still in use.")
+
+    def _acquire_with_notice(self, lock: NativeLock) -> None:
+        try:
+            lock.acquire(time.monotonic())
+        except LibraryError as error:
+            if error.code != "busy":
+                raise
+            kind = self._notify_wait()
+            try:
+                lock.acquire(self.deadline)
+            except LibraryError as timeout_error:
+                if timeout_error.code == "busy":
+                    raise self._busy_timeout(kind) from timeout_error
+                raise
 
     @contextmanager
     def admission(self, *, migration: bool = False) -> Generator[Self]:
-        self.deadline = time.monotonic() + WAIT_SECONDS
+        self.deadline = (
+            self._preset_deadline
+            if self._preset_deadline is not None
+            else time.monotonic() + WAIT_SECONDS
+        )
         self.root.mkdir(parents=True, exist_ok=True)
-        self.gate.acquire(self.deadline)
-        try:
-            assert self.gate.fd is not None
-            self.state = read_state(self.gate.fd) or {}
-            self.validate(migration=migration)
-            yield self
-        finally:
-            self.gate.release()
+        while True:
+            self._acquire_with_notice(self.gate)
+            released = False
+            try:
+                assert self.gate.fd is not None
+                entry = os.fstat(self.gate.fd)
+                self._gate_identity = (entry.st_dev, entry.st_ino)
+                self.state = read_state(self.gate.fd) or {}
+                if (
+                    MOVE_ENV not in self.environment
+                    and self.state.get("state") in {"moving", "prepared"}
+                    and _active_move_lock(self.state)
+                ):
+                    self._notify_wait("moving")
+                    if time.monotonic() >= self.deadline:
+                        raise self._busy_timeout("moving")
+                    self.gate.release()
+                    released = True
+                    time.sleep(min(0.05, max(0.0, self.deadline - time.monotonic())))
+                    continue
+                self.validate(migration=migration)
+                yield self
+                return
+            finally:
+                if not released:
+                    self.gate.release()
 
     def validate(self, *, migration: bool = False) -> None:
         state = self.state.get("state")
@@ -497,9 +724,16 @@ class Coordination:
             )
         prepared = state == "prepared" and "move" in self.state
         if state in {"moving", "prepared", "rolled-back"} and not prepared:
-            raise LibraryError("recovery", "The library move must be recovered first")
+            raise LibraryError(
+                "recovery",
+                "Library move did not finish: interrupted relocation. It must be recovered first.",
+            )
         if state not in {None, "ordinary", "maintenance"} and not prepared:
-            raise LibraryError("recovery", "Library coordination needs recovery")
+            raise LibraryError(
+                "recovery",
+                "Library move did not finish: coordination state is incomplete. "
+                "It must be recovered first.",
+            )
         if state == "maintenance" and self.state.get("operation") == "cutover":
             raise LibraryError("cutover", "Finish the stopped library tools cutover first")
         journal = self.root / "record-migration.json"
@@ -566,8 +800,15 @@ class Coordination:
                     raise LibraryError(
                         "moved", f"This library moved to {target}. Use that path instead."
                     )
-                if decision != "rolled-back" or self.state.get("state") != "ordinary":
-                    raise LibraryError("recovery", "The library move must be recovered first")
+                if decision != "rolled-back" or self.state.get("state") not in {
+                    "ordinary",
+                    "maintenance",
+                }:
+                    raise LibraryError(
+                        "recovery",
+                        "Library move did not finish: interrupted relocation. "
+                        "It must be recovered first.",
+                    )
                 return
             if self.state.get("state") == "prepared" and decision not in {
                 "complete",
@@ -575,7 +816,7 @@ class Coordination:
             }:
                 if json.loads(self.environment.get(MOVE_ENV, "null")) == move:
                     return
-            if self.state.get("state") == "ordinary" and decision == "complete":
+            if self.state.get("state") in {"ordinary", "maintenance"} and decision == "complete":
                 descriptor = os.open(
                     source / "records-format.lock",
                     os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0),
@@ -590,13 +831,29 @@ class Coordination:
                     and retired.get("move") == move
                 ):
                     return
-            raise LibraryError("recovery", "The library move must be recovered first")
+            raise LibraryError(
+                "recovery",
+                "Library move did not finish: interrupted relocation. It must be recovered first.",
+            )
+        except LibraryError:
+            raise
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
-            raise LibraryError("recovery", "Library move authority needs recovery") from error
+            detail = str(error).rstrip(".")
+            raise LibraryError(
+                "recovery",
+                f"Library move did not finish: {detail}. It must be recovered first.",
+            ) from error
 
     @contextmanager
     def maintenance(self, operation: str) -> Generator[Self]:
-        with self.admission(migration=operation == "migration"):
+        admission = self.admission(migration=operation == "migration")
+        try:
+            admission.__enter__()
+        except LibraryError as error:
+            if error.code == "busy" and operation in {"update", "migration"}:
+                raise update_busy_error(self.root) from error
+            raise
+        try:
             try:
                 self.exclusive(operation)
                 yield self
@@ -610,6 +867,11 @@ class Coordination:
                 self.publish("ordinary")
             finally:
                 self.lifetime.release()
+        except BaseException as exc:
+            admission.__exit__(type(exc), exc, exc.__traceback__)
+            raise
+        else:
+            admission.__exit__(None, None, None)
 
     def repair_move(self, move: dict[str, object]) -> None:
         """Append a checkpoint only while both move lifetimes are held exclusively."""
@@ -660,13 +922,28 @@ class Coordination:
 
     def shared(self) -> None:
         self.lifetime.shared = True
-        self.lifetime.acquire(self.deadline)
+        self._acquire_with_notice(self.lifetime)
 
     def exclusive(self, operation: str) -> None:
+        previous = dict(self.state)
         self.lifetime.release()
         self.publish("maintenance", operation=operation)
         self.lifetime.shared = False
-        self.lifetime.acquire(self.deadline)
+        try:
+            self.lifetime.acquire(self.deadline)
+        except LibraryError as error:
+            if previous.get("state") in {None, "ordinary"} and operation in {
+                "update",
+                "migration",
+            }:
+                extra = {
+                    key: value for key, value in previous.items() if key not in {"format", "state"}
+                }
+                if not _incomplete_migration(self.root):
+                    self.publish("ordinary", **extra)
+            if error.code == "busy" and operation in {"update", "migration"}:
+                raise update_busy_error(self.root, self_holds_gate=True) from error
+            raise
 
     def resume(self, **fields: object) -> None:
         self.publish("ordinary", **fields)
@@ -674,35 +951,28 @@ class Coordination:
         self.shared()
 
     def needs_drain(self) -> bool:
-        probe = NativeLock(self.gate.path)
         try:
-            probe.acquire(time.monotonic(), existing=True)
-        except LibraryError as error:
-            if error.code != "busy":
-                return True
-        else:
+            fd = _open_readonly(self.gate.path)
             try:
-                assert probe.fd is not None
-                state = read_state(probe.fd) or {}
-                if state != self.state:
+                entry = os.fstat(fd)
+                if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
                     return True
-                if self.state.get("state") == "prepared":
-                    self.validate()
-                return False
-            except LibraryError:
-                return True
-            finally:
-                probe.release()
-        try:
-            fd = os.open(
-                self.gate.path,
-                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0),
-            )
-            try:
-                state = read_state(fd)
+                current = self.gate.path.stat(follow_symlinks=False)
+                if (entry.st_dev, entry.st_ino) != (current.st_dev, current.st_ino):
+                    return True
+                if (
+                    self._gate_identity is not None
+                    and (entry.st_dev, entry.st_ino) != self._gate_identity
+                ):
+                    return True
+                state = read_state(fd) or {}
             finally:
                 os.close(fd)
-            return state is None or state.get("state") != "ordinary"
+            if state != self.state:
+                return True
+            if self.state.get("state") == "prepared":
+                self.validate()
+            return False
         except (OSError, LibraryError):
             return True
 

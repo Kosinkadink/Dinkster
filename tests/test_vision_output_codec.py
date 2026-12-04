@@ -66,7 +66,7 @@ sys.modules["torch"] = None
 sys.modules["dinkster_inference"] = None
 
 from dinkster_api.v1 import (
-    AUDIO_ENCODER_OUTPUT_TYPE, CLIP_VISION_OUTPUT_TYPE, TRACKS_TYPE,
+    AUDIO_ENCODER_OUTPUT_TYPE, CLIP_VISION_OUTPUT_TYPE,
     WAN_CAMERA_EMBEDDING_TYPE, TypeRegistry, register_inference_types,
 )
 from dinkster_inference_wire.wan_wire import register_wan_type
@@ -75,10 +75,9 @@ from dinkster_values import EncodedLatentTensor
 registry = TypeRegistry()
 register_inference_types(registry)
 with registry.registering_pack(
-    "cold-relay-fixture", (WAN_CAMERA_EMBEDDING_TYPE, TRACKS_TYPE), allow_bare=True
+    "cold-relay-fixture", (WAN_CAMERA_EMBEDDING_TYPE,), allow_bare=True
 ):
     register_wan_type(registry, WAN_CAMERA_EMBEDDING_TYPE)
-    register_wan_type(registry, TRACKS_TYPE)
 
 half = EncodedLatentTensor("float16", (1, 2), bytes.fromhex("003c00c0"))
 empty = EncodedLatentTensor("bool", (0, 3), b"")
@@ -87,7 +86,6 @@ values = (
         "image_embeds": half, "image_sizes": [(224, 336, 3)], "mm_projected": None,
     }),
     (WAN_CAMERA_EMBEDDING_TYPE, empty),
-    (TRACKS_TYPE, {"track_path": half, "track_visibility": empty}),
     (AUDIO_ENCODER_OUTPUT_TYPE, {
         "encoded_audio": half, "encoded_audio_all_layers": [empty, half],
         "audio_samples": 0,
