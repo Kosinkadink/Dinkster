@@ -1217,8 +1217,14 @@ def _exact_component_audio_length(audio: object) -> bool:
     )
 
 
-def _ping_pong_frames(
-    frames: Generator[tuple[Fraction, Any]], rate: Fraction, depth: int, alpha: bool
+def _repeat_frames(
+    frames: Generator[tuple[Fraction, Any]],
+    rate: Fraction,
+    depth: int,
+    alpha: bool,
+    *,
+    ping_pong: bool,
+    loop_count: int,
 ) -> Generator[tuple[Fraction, Any]]:
     import numpy as np
 
@@ -1234,17 +1240,35 @@ def _ping_pong_frames(
             pixels = _pixels(frame, depth, alpha)
             records.append((spool.tell(), timestamp))
             np.save(spool, pixels, allow_pickle=False)
-            yield timestamp, _frame(pixels, depth)
-            del frame, pixels, item
-        if len(records) < 3:
+            frame = _frame(pixels, depth)
+            del pixels, item
+            yield timestamp, frame
+            del frame
+        if not records:
             return
-        timestamp = records[-1][1] + 1 / rate
-        for index in range(len(records) - 2, 0, -1):
-            spool.seek(records[index][0])
-            pixels = np.load(spool, allow_pickle=False)
-            yield timestamp, _frame(pixels, depth)
-            timestamp += records[index + 1][1] - records[index][1]
-            del pixels
+        reverse = ping_pong and len(records) > 2
+        duration = records[-1][1] - records[0][1] + 1 / rate
+        if reverse:
+            duration += records[-1][1] - records[1][1]
+        for cycle in range(loop_count + 1):
+            if cycle:
+                for offset, timestamp in records:
+                    spool.seek(offset)
+                    pixels = np.load(spool, allow_pickle=False)
+                    frame = _frame(pixels, depth)
+                    del pixels
+                    yield timestamp + cycle * duration, frame
+                    del frame
+            if reverse:
+                timestamp = records[-1][1] + 1 / rate + cycle * duration
+                for index in range(len(records) - 2, 0, -1):
+                    spool.seek(records[index][0])
+                    pixels = np.load(spool, allow_pickle=False)
+                    frame = _frame(pixels, depth)
+                    del pixels
+                    yield timestamp, frame
+                    timestamp += records[index + 1][1] - records[index][1]
+                    del frame
 
 
 @encoded_diagnostics
@@ -1264,6 +1288,7 @@ def save_video_stream(
     preset: str | None = None,
     hold_first_frame: bool = False,
     ping_pong: bool = False,
+    loop_count: int = 0,
 ) -> tuple[str, str]:
     """Write one container; the caller owns bounded spooling and atomic publication."""
     import av
@@ -1329,6 +1354,8 @@ def save_video_stream(
         audio_layout = "preserve"
     if type(trim_to_audio) is not bool:
         raise ValueError("trim_to_audio must be boolean")
+    if type(loop_count) is not int or not 0 <= loop_count <= 100:
+        raise ValueError("loop_count must be a whole number in 0..100")
     if profile not in ("auto", "lt", "standard", "hq", "4444", "4444xq"):
         profile = "auto"
     if profile != "auto" and name != "prores":
@@ -1392,7 +1419,7 @@ def save_video_stream(
         and plan[0].samples is None
     )
     copy_requested = crf is None and profile == "auto" and audio_layout == "preserve"
-    copy_requested = copy_requested and not trim_to_audio and not ping_pong
+    copy_requested = copy_requested and not trim_to_audio and not ping_pong and not loop_count
     audio_aligned = timeline_stream is None and all(
         mapping(track, "audio")["duration"] == probe["duration"]
         and mapping(track, "audio")["start_time"] == probe["start_time"]
@@ -1539,6 +1566,7 @@ def save_video_stream(
             trim_to_audio=trim_to_audio,
             on_diagnostic=on_diagnostic,
             ping_pong=ping_pong,
+            loop_count=loop_count,
         )
     limit = 51 if name in ("h264", "hevc") else 63
     if crf is not None and name not in _ENCODERS:
@@ -1636,9 +1664,18 @@ def save_video_stream(
             video_items = readers.enter_context(
                 closing(timeline_stream[1] if timeline_stream else _video_frames(plan))
             )
-            if ping_pong:
+            if ping_pong or loop_count:
                 video_items = readers.enter_context(
-                    closing(_ping_pong_frames(video_items, rate, depth, alpha))
+                    closing(
+                        _repeat_frames(
+                            video_items,
+                            rate,
+                            depth,
+                            alpha,
+                            ping_pong=ping_pong,
+                            loop_count=loop_count,
+                        )
+                    )
                 )
         streams = [video]
         iterators: list[Iterator[tuple[Fraction, object]]] = [video_items]
@@ -1724,6 +1761,7 @@ def save_video_stream(
                         trim_to_audio=trim_to_audio,
                         on_diagnostic=on_diagnostic,
                         ping_pong=ping_pong,
+                        loop_count=loop_count,
                     )
                 audio_encoder = "pcm_f32le"
             audio = output.add_stream(
@@ -1806,7 +1844,7 @@ def save_video_stream(
                     samples[:, : frame.width] = np.rint(coverage * (2**component.bits - 1))
                     plane.update(samples.tobytes())
             frame = cast(Any, frame)
-            if index or not source_components or ping_pong:
+            if index or not source_components or ping_pong or loop_count:
                 frame.time_base = (
                     Fraction(1, 1_000_000) if index == 0 else Fraction(1, frame.sample_rate)
                 )

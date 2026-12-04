@@ -59,6 +59,7 @@ class Records:
         *,
         environment: Mapping[str, str] | None = None,
         retire_deleted: bool = True,
+        wait_noticed: bool = False,
     ) -> None:
         root.mkdir(parents=True, exist_ok=True)
         self.root = root
@@ -66,7 +67,7 @@ class Records:
         from ._resolvers import Resolvers
 
         self._resolvers = Resolvers(self)
-        self._coordination = Coordination(root, environment=environment)
+        self._coordination = Coordination(root, environment=environment, wait_noticed=wait_noticed)
         self._connection: sqlite3.Connection | None = None
         try:
             with self._coordination.admission():
@@ -432,7 +433,11 @@ class Records:
         self._coordination.lifetime.release()
 
     def reopen(self) -> None:
-        replacement = Records(self.root, environment=self._coordination.environment)
+        replacement = Records(
+            self.root,
+            environment=self._coordination.environment,
+            wait_noticed=self._coordination.wait_noticed,
+        )
         self._coordination = replacement._coordination
         self._connection = replacement._connection
         self.identity = replacement.identity

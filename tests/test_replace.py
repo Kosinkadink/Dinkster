@@ -58,6 +58,36 @@ FALLBACK = ReplacementCase.build("new.node")
 # -- transforms and mapping sources -------------------------------------------
 
 
+def test_internally_wired_family_member_needs_no_source_mapping() -> None:
+    source = NodeSchema("old.number", body=(Input("number", INT),))
+    number = NodeSchema("number", body=(Input("value", INT), Output("value", INT)))
+    target = NodeSchema(
+        "new.number",
+        body=(Group("values", value=Input("value", INT), keys=Named(("a",))),),
+    )
+    case = ReplacementCase.build(
+        target.node_type,
+        nodes={"number": ReplacementNode.build(number.node_type)},
+        inputs={"number:value": MappingSource.copy("number")},
+        input_families={
+            "values": InputFamilyMapping.from_members(InputFamilyMember.build("a", inputs={}))
+        },
+        links=(ReplacementLink("number:value", "values.a"),),
+    )
+    rule = ReplacementRule(source.node_type, (case,))
+    assert rule_from_wire(rule_to_wire(rule)) == rule
+    schemas = {schema.node_type: schema for schema in (source, number)}
+    schemas[target.node_type] = dataclasses.replace(target, replacements=(rule,))
+    assert validate_replacement_references(schemas) == ()
+    invalid = dataclasses.replace(case, links=(ReplacementLink("number:value", "values.missing"),))
+    schemas[target.node_type] = dataclasses.replace(
+        target, replacements=(dataclasses.replace(rule, cases=(invalid,)),)
+    )
+    assert validate_replacement_references(schemas)
+    with pytest.raises(ValueError, match="invalid input family member suffix"):
+        InputFamilyMember.build("not.a.member", inputs={})
+
+
 def test_input_family_source_template_checks_an_available_predecessor() -> None:
     mapping = InputFamilyMapping.copy(
         "operands", inputs={"value": MappingSource.copy("item")}, source_template=("item",)

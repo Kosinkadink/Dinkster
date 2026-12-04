@@ -34,8 +34,9 @@ METADATA = {
 
 @pytest.mark.parametrize("count", [1, 2, 5])
 @pytest.mark.parametrize("source_file", [False, True])
-def test_ping_pong_writes_interior_frames_backwards_and_audio_only_once(
-    count: int, source_file: bool
+@pytest.mark.parametrize("ping_pong,loop_count", [(True, 0), (False, 2), (True, 2)])
+def test_repetition_writes_complete_passes_and_audio_only_once(
+    count: int, source_file: bool, ping_pong: bool, loop_count: int
 ) -> None:
     colors = np.array([[19, 53, 101], [157, 37, 83], [61, 179, 29], [211, 73, 41], [97, 13, 233]])
     pictures = np.broadcast_to(colors[:count, None, None, :], (count, 16, 24, 3)).astype(np.uint8)
@@ -46,8 +47,11 @@ def test_ping_pong_writes_interior_frames_backwards_and_audio_only_once(
         save_video_stream(value, source, container="mkv", codec="ffv1")
         value = video_from_source(source.getvalue())
     output = io.BytesIO()
-    save_video_stream(value, output, container="mkv", codec="ffv1", ping_pong=True)
-    expected = list(range(count)) + list(range(count - 2, 0, -1))
+    save_video_stream(
+        value, output, container="mkv", codec="ffv1", ping_pong=ping_pong, loop_count=loop_count
+    )
+    pass_indexes = list(range(count)) + (list(range(count - 2, 0, -1)) if ping_pong else [])
+    expected = pass_indexes * (loop_count + 1)
     with av.open(io.BytesIO(output.getvalue()), mode="r") as decoded:
         frames = list(decoded.decode(video=0))
         np.testing.assert_array_equal(
@@ -68,15 +72,19 @@ def test_ping_pong_writes_interior_frames_backwards_and_audio_only_once(
             sound[0],
             atol=1 / 32767,
         )
-    output = io.BytesIO()
-    save_video_frames(assemble_video(pictures, fps=5), output, format="webp", ping_pong=True)
-    with Image.open(io.BytesIO(output.getvalue())) as animation:
-        np.testing.assert_array_equal(
-            np.stack(
-                [np.asarray(frame.convert("RGB")) for frame in ImageSequence.Iterator(animation)]
-            ),
-            pictures[expected],
-        )
+    if not loop_count:
+        output = io.BytesIO()
+        save_video_frames(assemble_video(pictures, fps=5), output, format="webp", ping_pong=True)
+        with Image.open(io.BytesIO(output.getvalue())) as animation:
+            np.testing.assert_array_equal(
+                np.stack(
+                    [
+                        np.asarray(frame.convert("RGB"))
+                        for frame in ImageSequence.Iterator(animation)
+                    ]
+                ),
+                pictures[expected],
+            )
 
 
 def pixels(alpha: bool = False) -> np.ndarray:
