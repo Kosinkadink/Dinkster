@@ -133,6 +133,75 @@ def test_status_and_gating_before_ready() -> None:
     run_scenario(scenario())
 
 
+def test_move_health_restricts_public_and_internal_listeners(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dinkster_server import create_app
+    from test_server import SCHEMAS, make_engine
+
+    async def scenario() -> None:
+        for mode in ("ordinary", "relocated-library", "stationary-library"):
+            prepared = mode != "ordinary"
+            if mode == "relocated-library":
+                monkeypatch.setenv("DINKSTER_LIBRARY_MOVE", "{}")
+            else:
+                monkeypatch.delenv("DINKSTER_LIBRARY_MOVE", raising=False)
+            if prepared:
+                monkeypatch.setenv("DINKSTER_MOVE_HEALTH", "1")
+            else:
+                monkeypatch.delenv("DINKSTER_MOVE_HEALTH", raising=False)
+            engine = TestClient(TestServer(create_app(make_engine, SCHEMAS)))
+            await engine.start_server()
+            link = EngineLink()
+            link.state = "ready"
+            link.base_url = str(engine.make_url("/")).rstrip("/")
+            stopped = asyncio.Event()
+            supervisor = TestClient(
+                TestServer(
+                    create_supervisor_app(
+                        link,
+                        instance="move-health",
+                        shutdown_token="health-stop",
+                        shutdown=stopped.set,
+                    )
+                )
+            )
+            await supervisor.start_server()
+            try:
+                for client in (engine, supervisor):
+                    health = await client.get("/api/health")
+                    assert health.status == 200 and (await health.json())["ok"] is True
+                    nodes = await client.get("/api/nodes")
+                    assert nodes.status == (503 if prepared else 200)
+                    if prepared:
+                        assert await nodes.json() == {"error": "library-move-prepared"}
+                        for method, path in (
+                            ("POST", "/api/jobs"),
+                            ("GET", "/api/events"),
+                            ("OPTIONS", "/api/jobs"),
+                        ):
+                            response = await client.request(method, path)
+                            assert response.status == 503
+                            assert await response.json() == {"error": "library-move-prepared"}
+                assert (await supervisor.get(STATUS_PATH)).status == 200
+                assert (await supervisor.post("/supervisor/shutdown")).status == 403
+                if prepared:
+                    assert (await supervisor.post("/supervisor/engine/restart")).status == 503
+                response = await supervisor.post(
+                    "/supervisor/shutdown",
+                    headers={
+                        "X-Dinkster-Instance": "move-health",
+                        "X-Dinkster-Shutdown-Token": "health-stop",
+                    },
+                )
+                assert response.status == 200 and stopped.is_set()
+            finally:
+                await supervisor.close()
+                await engine.close()
+
+    run_scenario(scenario())
+
+
 def test_shutdown_requires_matching_instance_and_token() -> None:
     async def scenario() -> None:
         stopped = asyncio.Event()

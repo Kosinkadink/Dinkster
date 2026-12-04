@@ -208,6 +208,17 @@ def _dispatch(root: Path, operation: str, arguments: list[object]) -> object:
     root = root.resolve()
     if root not in home.known_installations():
         raise EnvironmentError("not an installation Dinkster knows")
+    if operation == "project-roots":
+        roots, preferred = arguments
+        identities, fallback = home.project_installation_roots(
+            root,
+            frozenset(Path(value) for value in cast("list[str]", roots)),
+            Path(preferred) if isinstance(preferred, str) else None,
+        )
+        return {
+            "identities": {identity: str(path) for identity, path in identities.items()},
+            "fallback": str(fallback) if fallback is not None else None,
+        }
     if operation == "project-usage":
         roots, preferred = arguments
         return home.installation_project_usage(

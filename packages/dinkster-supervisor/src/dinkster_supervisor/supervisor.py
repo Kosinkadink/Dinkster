@@ -789,6 +789,25 @@ def create_supervisor_app(
     is the caller's (main() wires an EngineProcess; tests drive the link
     directly and point base_url at an in-process engine)."""
     app = web.Application()
+    if (
+        os.environ.get("DINKSTER_MOVE_HEALTH") is not None
+        or os.environ.get("DINKSTER_LIBRARY_MOVE") is not None
+    ):
+
+        @web.middleware
+        async def restrict_move_health(
+            request: web.Request,
+            handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
+        ) -> web.StreamResponse:
+            if (request.method, request.path) not in {
+                ("GET", STATUS_PATH),
+                ("GET", HEALTH_PATH),
+                ("POST", "/supervisor/shutdown"),
+            }:
+                return web.json_response({"error": "library-move-prepared"}, status=503)
+            return await handler(request)
+
+        app.middlewares.append(restrict_move_health)
     install_runtime_network_policy(app, offline=runtime_offline)
     app[LINK_KEY] = link
     app[WEBSOCKETS_KEY] = set()

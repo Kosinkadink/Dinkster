@@ -1,0 +1,746 @@
+"""Permanent native admission and shared/exclusive library ownership."""
+
+from __future__ import annotations
+
+import errno
+import hashlib
+import json
+import os
+import re
+import stat
+import sys
+import time
+from collections.abc import Generator, Mapping
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Self, cast
+
+from filelock import lock_descriptor, unlock_descriptor
+
+from .client import LibraryError
+
+WAIT_SECONDS = 30.0
+MOVE_ENV = "DINKSTER_LIBRARY_MOVE"
+COORDINATION_NAMES = frozenset({"records-format.lock", "records-lifetime.lock"})
+_HISTORICAL = re.compile(r"helper-(?:owned-)?[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.lock")
+
+
+class NativeLock:
+    """A retained regular inode; native errors never switch to marker locking."""
+
+    def __init__(self, path: Path, *, shared: bool = False) -> None:
+        self.path = path
+        self.shared = shared
+        self.fd: int | None = None
+
+    def acquire(self, deadline: float, *, existing: bool = False) -> Self:
+        if self.fd is not None:
+            raise RuntimeError("native lock is already held")
+        if self.path.is_symlink() or self.path.is_junction():
+            raise LibraryError("storage", "Library coordination must not use linked files")
+        try:
+            fd = (
+                _windows_open(self.path, existing=existing)
+                if os.name == "nt"
+                else os.open(
+                    self.path,
+                    os.O_RDWR
+                    | (0 if existing else os.O_CREAT)
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_NONBLOCK", 0),
+                    0o600,
+                )
+            )
+        except FileNotFoundError as error:
+            if not existing:
+                raise
+            raise LibraryError("recovery", "An established coordination file is missing") from error
+        try:
+            entry = os.fstat(fd)
+            if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
+                raise LibraryError(
+                    "storage", "Library coordination requires regular unshared files"
+                )
+            while True:
+                if self._try_lock(fd):
+                    current = self.path.stat(follow_symlinks=False)
+                    if (entry.st_dev, entry.st_ino) != (current.st_dev, current.st_ino):
+                        raise LibraryError("storage", "Library coordination identity changed")
+                    self.fd = fd
+                    return self
+                if time.monotonic() >= deadline:
+                    raise LibraryError("busy", "The library is still in use by another operation")
+                time.sleep(min(0.025, max(0, deadline - time.monotonic())))
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def _try_lock(self, fd: int) -> bool:
+        try:
+            if not self.shared:
+                return lock_descriptor(fd, blocking=False)
+            if os.name == "nt":
+                return _windows_shared(fd)
+            import fcntl
+
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except OSError as error:
+                if error.errno in (errno.EACCES, errno.EAGAIN):
+                    return False
+                raise
+            return True
+        except OSError as error:
+            raise LibraryError(
+                "locking",
+                "This library cannot be opened because native file locking is unavailable: "
+                + str(error),
+            ) from error
+
+    def release(self) -> None:
+        if self.fd is not None:
+            fd = self.fd
+            unlock_descriptor(fd)
+            os.close(fd)
+            self.fd = None
+
+    def __enter__(self) -> Self:
+        return self.acquire(time.monotonic() + WAIT_SECONDS)
+
+    def __exit__(self, *_: object) -> None:
+        self.release()
+
+
+def _windows_open(path: Path, *, existing: bool) -> int:
+    """Retain native ownership while its unpublished parent becomes public."""
+    if sys.platform != "win32":
+        raise OSError(errno.ENOSYS, "Windows native file access is unavailable")
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    create.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    # Share deletion permits parent publication, not a product unlink/replace.
+    handle = create(str(path), 0xC0000000, 0x7, None, 3 if existing else 4, 0x00200080, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return msvcrt.open_osfhandle(handle, os.O_BINARY)
+    except BaseException:
+        kernel.CloseHandle(handle)
+        raise
+
+
+def _windows_shared(fd: int) -> bool:
+    if sys.platform != "win32":
+        raise OSError(errno.ENOSYS, "Windows native locking is unavailable")
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    class Overlapped(ctypes.Structure):
+        _fields_ = [
+            ("Internal", ctypes.c_void_p),
+            ("InternalHigh", ctypes.c_void_p),
+            ("Offset", wintypes.DWORD),
+            ("OffsetHigh", wintypes.DWORD),
+            ("hEvent", wintypes.HANDLE),
+        ]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    lock = kernel.LockFileEx
+    lock.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.POINTER(Overlapped),
+    ]
+    lock.restype = wintypes.BOOL
+    overlapped = Overlapped()
+    # FAIL_IMMEDIATELY without EXCLUSIVE locks the same byte as lock_descriptor.
+    if lock(msvcrt.get_osfhandle(fd), 1, 0, 1, 0, ctypes.byref(overlapped)):
+        return True
+    error = ctypes.get_last_error()
+    if error == 33:
+        return False
+    raise ctypes.WinError(error)
+
+
+def database_identity(root: Path) -> tuple[int, int, int, int]:
+    entry = (root / "records.sqlite").stat(follow_symlinks=False)
+    if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
+        raise LibraryError("storage", "Library database must be a regular unshared file")
+    return entry.st_dev, entry.st_ino, entry.st_size, entry.st_mtime_ns
+
+
+def read_state(fd: int) -> dict[str, object] | None:
+    return read_move_state(fd)[0]
+
+
+def _control_frame(document: dict[str, object]) -> bytes:
+    raw = json.dumps(document, ensure_ascii=True, sort_keys=True).encode()
+    return hashlib.sha256(raw).hexdigest().encode() + b" " + raw + b"\n"
+
+
+def _move_history(
+    fd: int, records: list[dict[str, object]], move: dict[str, object], root: Path
+) -> str:
+    try:
+        journal = Path(cast("str", move["journal"]))
+        document = json.loads(journal.read_text("utf-8"))
+        relocation = document["relocation"]
+        if (
+            document.get("format") != "dinkster.journal/1"
+            or document.get("operation") != "move"
+            or journal.parent != Path(relocation["sourceRoot"]) / "journal"
+            or journal.resolve() != journal
+            or any(relocation[key] != value for key, value in move.items() if key != "journal")
+            or re.fullmatch("[0-9a-f]{32}", cast("str", move["transaction"])) is None
+        ):
+            raise ValueError("changed move authority")
+        libraries = {
+            key: Path(cast("str", move[key])) for key in ("sourceLibrary", "targetLibrary")
+        }
+        destination = libraries["targetLibrary"]
+        if not destination.exists() or move["targetLibraryIdentity"] != [
+            destination.stat(follow_symlinks=False).st_dev,
+            destination.stat(follow_symlinks=False).st_ino,
+        ]:
+            target = Path(relocation["targetRoot"])
+            reservation = target.parent / (".dinkster-move-" + journal.stem)
+            marker = reservation / "journal" / journal.name
+            claimed = json.loads(marker.read_text("utf-8"))
+            if (
+                document["stage"] == "complete"
+                or marker.resolve() != marker
+                or any(
+                    claimed.get(key) != document.get(key)
+                    for key in (
+                        "format",
+                        "operation",
+                        "previous",
+                        "target",
+                        "bindings",
+                        "setupRegistration",
+                    )
+                )
+                or any(
+                    claimed["relocation"].get(key) != value
+                    for key, value in relocation.items()
+                    if key not in {"sourceFiles", "rollbackComplete", "cleanupComplete"}
+                )
+                or claimed.get("stage")
+                not in {
+                    "planned": {"planned"},
+                    "building": {"planned", "building"},
+                    "starting": {"planned", "building", "starting"},
+                    "rolled-back": {"planned", "building", "starting", "rolled-back"},
+                }.get(document["stage"], set())
+            ):
+                raise ValueError("unproven unpublished destination")
+            libraries["targetLibrary"] = reservation / destination.relative_to(target)
+        for key, library in libraries.items():
+            entry = library.stat(follow_symlinks=False)
+            if library.resolve() != library or move[key + "Identity"] != [
+                entry.st_dev,
+                entry.st_ino,
+            ]:
+                raise ValueError("changed move identity")
+        if root not in libraries.values():
+            raise ValueError("unrelated library")
+        gate = (root / "records-format.lock").stat(follow_symlinks=False)
+        held = os.fstat(fd)
+        if (gate.st_dev, gate.st_ino) != (held.st_dev, held.st_ino):
+            raise ValueError("changed coordination identity")
+        decision = document["stage"]
+        if decision not in {"planned", "building", "starting", "complete", "rolled-back"}:
+            raise ValueError("unsupported move decision")
+        source = root == Path(cast("str", move["sourceLibrary"]))
+        current = False
+        pending_predecessor: tuple[dict[str, object], str | None] | None = None
+        for record in records:
+            previous = record.get("move")
+            state = record.get("state")
+            if pending_predecessor is not None and previous != pending_predecessor[0]:
+                if pending_predecessor[1] not in {"ordinary", "rolled-back"}:
+                    raise ValueError("incomplete predecessor move")
+                pending_predecessor = None
+            if previous is None:
+                if (
+                    current
+                    or pending_predecessor is not None
+                    or not source
+                    or state
+                    not in {
+                        "ordinary",
+                        "maintenance",
+                    }
+                ):
+                    raise ValueError("destination was already admitted")
+            elif previous != move:
+                if current or not isinstance(previous, dict):
+                    raise ValueError("invalid predecessor")
+                previous = cast("dict[str, object]", previous)
+                outcome = _move_history(fd, [record], previous, root)
+                if outcome == "rolled-back":
+                    pass
+                elif outcome == "complete" and root == Path(cast("str", previous["targetLibrary"])):
+                    prior_source = Path(cast("str", previous["sourceLibrary"]))
+                    descriptor = os.open(
+                        prior_source / "records-format.lock",
+                        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0),
+                    )
+                    try:
+                        retired = read_state(descriptor)
+                    finally:
+                        os.close(descriptor)
+                    if (
+                        retired is None
+                        or retired.get("state") != "retired"
+                        or retired.get("move") != previous
+                    ):
+                        raise ValueError("unretired completed predecessor")
+                else:
+                    raise ValueError("unproven predecessor outcome")
+                pending_predecessor = (previous, cast("str | None", state))
+            elif state in {"ordinary", "retired", "rolled-back"}:
+                expected = (
+                    ("retired" if source else "ordinary")
+                    if decision == "complete"
+                    else ("ordinary" if source else "rolled-back")
+                )
+                if decision not in {"complete", "rolled-back"} or state != expected:
+                    raise ValueError("conflicting move outcome")
+            elif state != ("moving" if source else "prepared") and not (
+                state == "maintenance"
+                and (
+                    (decision == "rolled-back" and source)
+                    or (decision == "complete" and not source)
+                )
+            ):
+                raise ValueError("unsupported move state")
+            if previous == move:
+                current = True
+        if pending_predecessor is not None and pending_predecessor[1] not in {
+            "ordinary",
+            "rolled-back",
+        }:
+            raise ValueError("incomplete predecessor move")
+        return cast("str", decision)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+        raise LibraryError("recovery", "Library coordination history cannot be verified") from error
+
+
+def _move_checkpoint(data: bytes, move: dict[str, object], root: Path) -> dict[str, object]:
+    return {
+        "format": "dinkster.library-coordination/1",
+        "state": "moving" if root == Path(cast("str", move["sourceLibrary"])) else "prepared",
+        "move": move,
+        "library": str(root),
+        "checkpoint": {"length": len(data), "sha256": hashlib.sha256(data).hexdigest()},
+    }
+
+
+def _check_fragments(
+    fd: int,
+    data: bytes,
+    fragments: list[tuple[int, bytes]],
+    records: list[dict[str, object]],
+    move: dict[str, object],
+    root: Path,
+) -> None:
+    decision = _move_history(fd, records, move, root)
+    source = root == Path(cast("str", move["sourceLibrary"]))
+    states: list[dict[str, object]] = [{"state": "moving" if source else "prepared", "move": move}]
+    if not source:
+        states.extend(
+            [
+                {"state": "prepared", "move": move, "operation": "update"},
+                {"state": "prepared", "move": move, "backupsPending": False},
+            ]
+        )
+    if decision in {"complete", "rolled-back"}:
+        outcome = (
+            ("retired" if source else "ordinary")
+            if decision == "complete"
+            else ("ordinary" if source else "rolled-back")
+        )
+        states.append({"state": outcome, "move": move, "target": move["targetLibrary"]})
+    authority = b'"move": ' + json.dumps(move, ensure_ascii=True, sort_keys=True).encode()
+    for offset, fragment in fragments:
+        if not fragment:
+            continue
+        candidates = [
+            _control_frame({"format": "dinkster.library-coordination/1", **state})
+            for state in states
+        ]
+        candidates.append(_control_frame(_move_checkpoint(data[:offset], move, root)))
+        if authority not in fragment or not any(frame.startswith(fragment) for frame in candidates):
+            raise LibraryError("recovery", "Library coordination has an unproven damaged record")
+
+
+def read_move_state(
+    fd: int, *, move: dict[str, object] | None = None, root: Path | None = None
+) -> tuple[dict[str, object] | None, bool]:
+    """Only explicit move recovery may inspect an eligible uncheckpointed tail."""
+    os.lseek(fd, 1, os.SEEK_SET)
+    pending = bytearray()
+    while chunk := os.read(fd, 64 * 1024):
+        pending.extend(chunk)
+    data = bytes(pending)
+    records: list[dict[str, object]] = []
+    fragments: list[tuple[int, bytes]] = []
+    state: dict[str, object] | None = None
+    checkpoint_root: Path | None = None
+    offset = 0
+    for line in data.splitlines(keepends=True):
+        try:
+            digest, raw = line[:-1].split(b" ", 1)
+            if not line.endswith(b"\n") or hashlib.sha256(raw).hexdigest().encode() != digest:
+                raise ValueError("incomplete frame")
+        except ValueError:
+            fragments.append((offset, line[:-1] if line.endswith(b"\n") else line))
+            offset += len(line)
+            continue
+        try:
+            value: object = json.loads(raw)
+            if not isinstance(value, dict):
+                raise ValueError("invalid control record")
+            document = cast("dict[str, object]", value)
+            if document.get("format") != "dinkster.library-coordination/1":
+                raise ValueError("invalid control record")
+            if "checkpoint" in document:
+                if document["checkpoint"] != {
+                    "length": offset,
+                    "sha256": hashlib.sha256(data[:offset]).hexdigest(),
+                }:
+                    raise ValueError("invalid checkpoint boundary or hash")
+                authority = document.get("move")
+                if not isinstance(authority, dict):
+                    raise ValueError("invalid checkpoint authority")
+                library = Path(cast("str", document["library"]))
+                checkpoint_root = library
+                _check_fragments(
+                    fd,
+                    data,
+                    fragments,
+                    records + [document],
+                    cast("dict[str, object]", authority),
+                    library,
+                )
+                fragments.clear()
+            records.append(document)
+            state = document
+            offset += len(line)
+        except (ValueError, TypeError, KeyError) as error:
+            raise LibraryError("recovery", "Library coordination needs recovery") from error
+    if fragments:
+        if move is None or root is None:
+            raise LibraryError("recovery", "Library coordination needs recovery")
+        _check_fragments(fd, data, fragments, records, move, root)
+    elif move is not None and root is not None:
+        _move_history(fd, records, move, root)
+    elif checkpoint_root is not None and state is not None:
+        authority = state.get("move")
+        if not isinstance(authority, dict):
+            raise LibraryError("recovery", "Library checkpoint lost its move authority")
+        _move_history(fd, records, cast("dict[str, object]", authority), checkpoint_root)
+    return state, bool(fragments)
+
+
+class Coordination:
+    def __init__(self, root: Path, *, environment: Mapping[str, str] | None = None) -> None:
+        self.root = root
+        self.environment = os.environ if environment is None else environment
+        self.gate = NativeLock(root / "records-format.lock")
+        self.lifetime = NativeLock(root / "records-lifetime.lock", shared=True)
+        self.deadline = 0.0
+        self.state: dict[str, object] = {}
+
+    @contextmanager
+    def admission(self, *, migration: bool = False) -> Generator[Self]:
+        self.deadline = time.monotonic() + WAIT_SECONDS
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.gate.acquire(self.deadline)
+        try:
+            assert self.gate.fd is not None
+            self.state = read_state(self.gate.fd) or {}
+            self.validate(migration=migration)
+            yield self
+        finally:
+            self.gate.release()
+
+    def validate(self, *, migration: bool = False) -> None:
+        state = self.state.get("state")
+        if MOVE_ENV in self.environment and state != "prepared":
+            raise LibraryError("recovery", "Library move health authorization is no longer valid")
+        if "move" in self.state:
+            self._validate_move()
+        if state == "retired":
+            raise LibraryError(
+                "moved", f"This library moved to {self.state.get('target')}. Use that path instead."
+            )
+        prepared = state == "prepared" and "move" in self.state
+        if state in {"moving", "prepared", "rolled-back"} and not prepared:
+            raise LibraryError("recovery", "The library move must be recovered first")
+        if state not in {None, "ordinary", "maintenance"} and not prepared:
+            raise LibraryError("recovery", "Library coordination needs recovery")
+        if state == "maintenance" and self.state.get("operation") == "cutover":
+            raise LibraryError("cutover", "Finish the stopped library tools cutover first")
+        journal = self.root / "record-migration.json"
+        if journal.exists():
+            document = json.loads(journal.read_text("utf-8"))
+            if not migration and document.get("complete") is not True:
+                raise LibraryError("migration", "Finish the interrupted library migration first")
+        if not self.state and os.path.lexists(self.root / "records.sqlite"):
+            raise LibraryError(
+                "cutover", "Stop and update the library tools before the first library open"
+            )
+        if not self.state and any(_HISTORICAL.fullmatch(path.name) for path in self.root.iterdir()):
+            raise LibraryError("cutover", "Finish the stopped library tools cutover first")
+
+    def _validate_move(self) -> None:
+        try:
+            move = self.state["move"]
+            if not isinstance(move, dict):
+                raise ValueError("invalid library move authority")
+            move = cast("dict[str, object]", move)
+            transaction = move.get("transaction")
+            if (
+                not isinstance(transaction, str)
+                or re.fullmatch("[0-9a-f]{32}", transaction) is None
+            ):
+                raise ValueError("invalid library move transaction")
+            journal = Path(cast("str", move["journal"]))
+            if not journal.is_absolute() or journal.is_symlink():
+                raise ValueError("invalid library move journal")
+            document = json.loads(journal.read_text("utf-8"))
+            if (
+                document.get("format") != "dinkster.journal/1"
+                or document.get("operation") != "move"
+            ):
+                raise ValueError("invalid library move journal")
+            relocation = document["relocation"]
+            if journal.parent != Path(relocation["sourceRoot"]) / "journal":
+                raise ValueError("library move journal is not authoritative")
+            for key in (
+                "transaction",
+                "sourceLibrary",
+                "targetLibrary",
+                "sourceLibraryIdentity",
+                "targetLibraryIdentity",
+            ):
+                if relocation[key] != move[key]:
+                    raise ValueError("library move authority changed")
+            source = Path(cast("str", move["sourceLibrary"]))
+            target = Path(cast("str", move["targetLibrary"]))
+            root = self.root.resolve()
+            if not source.is_absolute() or not target.is_absolute() or source == target:
+                raise ValueError("invalid library move roots")
+            if root not in {source, target}:
+                raise ValueError("library move belongs to another library")
+            entry = root.stat()
+            identity = move["sourceLibraryIdentity" if root == source else "targetLibraryIdentity"]
+            if identity != [entry.st_dev, entry.st_ino]:
+                raise ValueError("library move directory identity changed")
+            decision = document["stage"]
+            if decision not in {"planned", "building", "starting", "complete", "rolled-back"}:
+                raise ValueError("invalid library move decision")
+            if root == source:
+                if decision == "complete":
+                    raise LibraryError(
+                        "moved", f"This library moved to {target}. Use that path instead."
+                    )
+                if decision != "rolled-back" or self.state.get("state") != "ordinary":
+                    raise LibraryError("recovery", "The library move must be recovered first")
+                return
+            if self.state.get("state") == "prepared" and decision not in {
+                "complete",
+                "rolled-back",
+            }:
+                if json.loads(self.environment.get(MOVE_ENV, "null")) == move:
+                    return
+            if self.state.get("state") == "ordinary" and decision == "complete":
+                descriptor = os.open(
+                    source / "records-format.lock",
+                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0),
+                )
+                try:
+                    retired = read_state(descriptor)
+                finally:
+                    os.close(descriptor)
+                if (
+                    retired is not None
+                    and retired.get("state") == "retired"
+                    and retired.get("move") == move
+                ):
+                    return
+            raise LibraryError("recovery", "The library move must be recovered first")
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+            raise LibraryError("recovery", "Library move authority needs recovery") from error
+
+    @contextmanager
+    def maintenance(self, operation: str) -> Generator[Self]:
+        with self.admission(migration=operation == "migration"):
+            try:
+                self.exclusive(operation)
+                yield self
+                self.validate(migration=operation == "migration")
+                journal = self.root / "record-migration.json"
+                if (
+                    journal.exists()
+                    and json.loads(journal.read_text("utf-8")).get("complete") is not True
+                ):
+                    return
+                self.publish("ordinary")
+            finally:
+                self.lifetime.release()
+
+    def repair_move(self, move: dict[str, object]) -> None:
+        """Append a checkpoint only while both move lifetimes are held exclusively."""
+        assert self.gate.fd is not None
+        assert self.lifetime.fd is not None and not self.lifetime.shared
+        state, damaged = read_move_state(self.gate.fd, move=move, root=self.root)
+        self.state = state or {}
+        if not damaged:
+            return
+        if time.monotonic() >= self.deadline:
+            raise LibraryError("busy", "Library recovery ownership deadline expired")
+        os.lseek(self.gate.fd, 1, os.SEEK_SET)
+        prefix = bytearray()
+        while chunk := os.read(self.gate.fd, 64 * 1024):
+            prefix.extend(chunk)
+        os.lseek(self.gate.fd, 0, os.SEEK_END)
+        os.write(self.gate.fd, b"\n")
+        document = _move_checkpoint(bytes(prefix) + b"\n", move, self.root)
+        self.publish(
+            cast("str", document["state"]),
+            move=move,
+            library=str(self.root),
+            checkpoint=document["checkpoint"],
+        )
+
+    def publish(self, state: str, **fields: object) -> None:
+        assert self.gate.fd is not None
+        if "move" in self.state and "move" not in fields:
+            fields["move"] = self.state["move"]
+            if self.state.get("state") == "prepared" and state in {"ordinary", "maintenance"}:
+                state = "prepared"
+        document = {"format": "dinkster.library-coordination/1", "state": state, **fields}
+        frame = _control_frame(document)
+        end = os.lseek(self.gate.fd, 0, os.SEEK_END)
+        if end == 0:
+            os.write(self.gate.fd, b"\0")
+        view = memoryview(frame)
+        while view:
+            view = view[os.write(self.gate.fd, view) :]
+        os.fsync(self.gate.fd)
+        if os.name != "nt":
+            descriptor = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        self.state = document
+
+    def shared(self) -> None:
+        self.lifetime.shared = True
+        self.lifetime.acquire(self.deadline)
+
+    def exclusive(self, operation: str) -> None:
+        self.lifetime.release()
+        self.publish("maintenance", operation=operation)
+        self.lifetime.shared = False
+        self.lifetime.acquire(self.deadline)
+
+    def resume(self, **fields: object) -> None:
+        self.publish("ordinary", **fields)
+        self.lifetime.release()
+        self.shared()
+
+    def needs_drain(self) -> bool:
+        probe = NativeLock(self.gate.path)
+        try:
+            probe.acquire(time.monotonic(), existing=True)
+        except LibraryError as error:
+            if error.code != "busy":
+                return True
+        else:
+            try:
+                assert probe.fd is not None
+                state = read_state(probe.fd) or {}
+                if state != self.state:
+                    return True
+                if self.state.get("state") == "prepared":
+                    self.validate()
+                return False
+            except LibraryError:
+                return True
+            finally:
+                probe.release()
+        try:
+            fd = os.open(
+                self.gate.path,
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0),
+            )
+            try:
+                state = read_state(fd)
+            finally:
+                os.close(fd)
+            return state is None or state.get("state") != "ordinary"
+        except (OSError, LibraryError):
+            return True
+
+
+def stopped_cutover(root: Path, *, environment: Mapping[str, str] | None = None) -> None:
+    """Called only behind the selected tools' stopped update/launch boundary."""
+    coordination = Coordination(root, environment=environment)
+    root.mkdir(parents=True, exist_ok=True)
+    coordination.deadline = time.monotonic() + WAIT_SECONDS
+    coordination.gate.acquire(coordination.deadline)
+    try:
+        assert coordination.gate.fd is not None
+        current = read_state(coordination.gate.fd)
+        if current is not None and not (
+            current.get("state") == "maintenance" and current.get("operation") == "cutover"
+        ):
+            coordination.state = current
+            coordination.validate(migration=True)
+            return
+        coordination.exclusive("cutover")
+        # Listing errors are not an empty census. Old tools must already be stopped.
+        candidates = list(root.iterdir())
+        for path in candidates:
+            if not _HISTORICAL.fullmatch(path.name):
+                continue
+            before = path.lstat()
+            if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size:
+                continue
+            lock = NativeLock(path)
+            lock.acquire(coordination.deadline)
+            assert lock.fd is not None
+            held = os.fstat(lock.fd)
+            lock.release()
+            after = path.lstat()
+            if (before.st_dev, before.st_ino) != (held.st_dev, held.st_ino) or before != after:
+                raise LibraryError("cutover", "Historical helper identity changed during cutover")
+            path.unlink()
+        coordination.publish("ordinary")
+    finally:
+        coordination.lifetime.release()
+        coordination.gate.release()

@@ -36,6 +36,8 @@ def library_list(
     """Read one library page and reap the tools helper before returning."""
     from dinkster_library import LibraryClient, LibraryError
 
+    from .environment_tools import library_command
+
     operations = {"projects": "projects.list", "workflows": "records.list", "assets": "assets.list"}
     keys = {"projects": "items", "workflows": "records", "assets": "assets"}
     if kind not in operations or not 1 <= limit <= 200:
@@ -58,7 +60,9 @@ def library_list(
                 (Path(configured) / "library.sqlite").stat()
             except FileNotFoundError:
                 return {"kind": kind, keys[kind]: [], "cursor": None}
-        with LibraryClient(Path(configured)) as helper:
+        with LibraryClient(
+            Path(configured), command=library_command(root, {}, acquire=False)
+        ) as helper:
             return {"kind": kind, **helper.call(operations[kind], **arguments)}
     except (LibraryError, OSError, ValueError) as error:
         raise EnvironmentError(
@@ -230,6 +234,8 @@ def library_api_impact(root: Path, low: int, high: int) -> list[str]:
     """List local restoration losses before an authorized helper API removal."""
     from dinkster_library import LibraryClient, LibraryError
 
+    from .environment_tools import library_command
+
     if not 0 < low <= high:
         raise EnvironmentError("supported API range must be positive and ordered")
     configured = library_root(root)
@@ -237,7 +243,9 @@ def library_api_impact(root: Path, low: int, high: int) -> list[str]:
         return []
     messages: list[str] = []
     try:
-        with LibraryClient(Path(configured)) as helper:
+        with LibraryClient(
+            Path(configured), command=library_command(root, {}, acquire=False)
+        ) as helper:
             cursor: object = None
             while True:
                 page = helper.call("compatibility.affected", apiMin=low, apiMax=high, cursor=cursor)
@@ -256,7 +264,7 @@ def library_api_impact(root: Path, low: int, high: int) -> list[str]:
                 cursor = page["cursor"]
                 if cursor is None:
                     break
-    except LibraryError as error:
+    except (LibraryError, EnvironmentError) as error:
         raise EnvironmentError(f"Cannot check snapshots before updating tools: {error}") from error
     return messages
 
