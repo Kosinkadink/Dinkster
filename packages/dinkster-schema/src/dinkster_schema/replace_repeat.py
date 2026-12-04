@@ -99,7 +99,9 @@ def _predicate(value: object, sources: dict[str, NodeSchema] | None = None) -> N
     data = _object(value, {"kind"}, {"node", "input", "value", "of", "type"})
     kind = data["kind"]
     if kind in ("inputConnected", "valuePresent", "valueEquals", "inputTypeIs"):
-        extra = {"value"} if kind == "valueEquals" else {"type"} if kind == "inputTypeIs" else set()
+        extra: set[str] = (
+            {"value"} if kind == "valueEquals" else {"type"} if kind == "inputTypeIs" else set()
+        )
         _object(data, {"kind", "node", "input", *extra})
         if data["node"] not in ("open", "close"):
             raise ValueError("Repeat predicates name open or close")
@@ -109,9 +111,9 @@ def _predicate(value: object, sources: dict[str, NodeSchema] | None = None) -> N
             if any(char.isspace() or char in "*," for char in type_id):
                 raise ValueError("Repeat type predicates require one concrete type id")
             if sources is not None:
-                from .replace import _is_materializable_input_path
+                from .replace import is_materializable_input_path
 
-                if not _is_materializable_input_path(sources[data["node"]], data["input"]):
+                if not is_materializable_input_path(sources[data["node"]], data["input"]):
                     raise ValueError("Repeat type predicate names an unknown historical input")
         else:
             predicate_from_wire({key: item for key, item in data.items() if key != "node"})
@@ -277,7 +279,7 @@ class RepeatReplacementRule:
         from .model import NodeSchema
         from .wire import SCHEMA_WIRE_VERSION, body_row_from_wire
 
-        sources = {}
+        sources: dict[str, NodeSchema] = {}
         for name, source, rows in (
             ("close", data["from"], data["sourceBody"]),
             ("open", data["open"], data["openBody"]),

@@ -1402,7 +1402,7 @@ def _dynamic_construct_info(schema: NodeSchema, path: str) -> tuple[frozenset[st
     return frozenset(kinds), frozenset(choices)
 
 
-def _is_materializable_input_path(schema: NodeSchema, path: str) -> bool:
+def is_materializable_input_path(schema: NodeSchema, path: str) -> bool:
     from .model import Input
 
     if any(spec.id == path for spec in schema.inputs):
@@ -1540,7 +1540,7 @@ def validate_replacement_references(
                                 if mapping.kind != "constant":
                                     refs.append(mapping.input)
                     for ref in refs:
-                        if _is_materializable_input_path(source, ref) or (
+                        if is_materializable_input_path(source, ref) or (
                             "combo" in _dynamic_construct_info(source, ref)[0]
                         ):
                             continue
@@ -1807,7 +1807,7 @@ def validate_replacement_references(
                         if local_id in _effective_input_ids:
                             selected_inputs = _effective_input_ids[local_id]
                             if selected_inputs is None:
-                                if not _is_materializable_input_path(schema, ref):
+                                if not is_materializable_input_path(schema, ref):
                                     add(
                                         ref,
                                         "input",
