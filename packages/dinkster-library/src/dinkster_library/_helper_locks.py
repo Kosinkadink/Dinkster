@@ -33,20 +33,25 @@ class NativeLock:
         self.shared = shared
         self.fd: int | None = None
 
-    def acquire(self, deadline: float) -> Self:
+    def acquire(self, deadline: float, *, existing: bool = False) -> Self:
         if self.fd is not None:
             raise RuntimeError("native lock is already held")
         if self.path.is_symlink() or self.path.is_junction():
             raise LibraryError("storage", "Library coordination must not use linked files")
-        fd = os.open(
-            self.path,
-            os.O_RDWR
-            | os.O_CREAT
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_NONBLOCK", 0)
-            | getattr(os, "O_BINARY", 0),
-            0o600,
-        )
+        try:
+            fd = os.open(
+                self.path,
+                os.O_RDWR
+                | (0 if existing else os.O_CREAT)
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+                | getattr(os, "O_BINARY", 0),
+                0o600,
+            )
+        except FileNotFoundError as error:
+            if not existing:
+                raise
+            raise LibraryError("recovery", "An established coordination file is missing") from error
         try:
             entry = os.fstat(fd)
             if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:

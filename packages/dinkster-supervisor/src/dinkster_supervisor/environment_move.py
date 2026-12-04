@@ -170,7 +170,7 @@ def _library_ownership(
             if authorization[key] != [entry.st_dev, entry.st_ino]:
                 raise EnvironmentError("move library directory identity changed")
             owner.deadline = deadline
-            owner.gate.acquire(deadline)
+            owner.gate.acquire(deadline, existing=not prepare)
             assert owner.gate.fd is not None
             owner.state = read_state(owner.gate.fd) or {}
         if prepare:
@@ -193,7 +193,7 @@ def _library_ownership(
             owners[key].publish(state, move=authorization)
         for owner in ordered:
             owner.lifetime.shared = False
-            owner.lifetime.acquire(deadline)
+            owner.lifetime.acquire(deadline, existing=not prepare)
         yield owners
     finally:
         for owner in reversed(ordered):
