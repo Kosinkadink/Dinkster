@@ -193,8 +193,9 @@ class ProviderResolutionError(ValueError):
 
 
 class ExecutionError(Exception):
-    def __init__(self, error: NodeError) -> None:
+    def __init__(self, error: NodeError, *, validation_error: Exception | None = None) -> None:
         self.error = error
+        self.validation_error = validation_error
         super().__init__(f"node {error.node_id} ({error.node_type}) failed: {error.message}")
 
 
@@ -2090,7 +2091,9 @@ class Engine:
                 await validate_inputs(schema, inputs)
             except Exception as exc:
                 self._emit(EngineEvent("node_failed", run_id, label, {"message": str(exc)}))
-                raise ExecutionError(NodeError(label, node.node_type, str(exc))) from exc
+                raise ExecutionError(
+                    NodeError(label, node.node_type, str(exc)), validation_error=exc
+                ) from exc
         # Selectors are engine-owned graph control and never enter a worker
         # residency domain. Other nodes select an implementation before the
         # cache lookup so that identity participates in the key.

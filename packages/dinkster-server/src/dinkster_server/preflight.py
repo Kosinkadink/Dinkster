@@ -52,6 +52,17 @@ from dinkster_values.builtin_types import CORE_STRING, FILE_3D_TYPE
 
 from .library import ServerLibrary, acquire_library_asset
 
+
+class ModelLicenseRequired(AssetError):
+    def __init__(self, decisions: list[dict[str, object]]) -> None:
+        self.decisions = decisions
+        super().__init__(
+            "Model license refused by this instance's rules"
+            if any(decision["action"] == "refuse" for decision in decisions)
+            else "Review the model license warning before continuing"
+        )
+
+
 __all__ = [
     "asset_preflight",
     "bind_model_names",

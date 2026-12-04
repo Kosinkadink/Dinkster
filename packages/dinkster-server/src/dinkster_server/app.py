@@ -379,6 +379,7 @@ from .pack_settings import PackSettingsStore
 from .pack_surfaces import FrontendModuleRead, PackRouteDispatch, install_pack_surfaces
 from .paging import decode_cursor, encode_cursor
 from .preflight import (
+    ModelLicenseRequired,
     asset_preflight,
     bind_model_names,
     graph_asset_names,
@@ -5386,9 +5387,7 @@ def create_app(
                     job.principal_id,
                 )
             if license_problems:
-                raise AssetError(
-                    "Model license rules changed; review the model warnings before running"
-                )
+                raise ModelLicenseRequired(license_problems)
             execution = job.execution
             validate_inputs = execution.validate_inputs
 
@@ -5403,9 +5402,7 @@ def create_app(
                         model_input_license_problems, schema, inputs, library, job.principal_id
                     )
                 if problems:
-                    raise AssetError(
-                        "Model license rules changed; review the model warnings before running"
-                    )
+                    raise ModelLicenseRequired(problems)
 
             job.execution = replace(execution, validate_inputs=validate_model_inputs)
         if export_grants is not None:

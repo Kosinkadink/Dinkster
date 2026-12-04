@@ -162,7 +162,7 @@ def test_linked_model_use_rechecks_rules_before_cached_output(
             }
         )
         async with TestClient(TestServer(app)) as client:
-            for index, action in enumerate(("refuse", "allow", "refuse")):
+            for index, action in enumerate(("refuse", "allow", "refuse", "warn")):
                 rules.update(
                     {"commercial": "allow", "non-commercial": "warn", "unknown": action},
                     index,
@@ -183,6 +183,28 @@ def test_linked_model_use_rechecks_rules_before_cached_output(
                 else:
                     assert job.error is not None
                     assert "license" in str(job.error["message"]).lower()
+                    response = await client.get(f"/api/jobs/c1/{index}")
+                    assert response.status == 200
+                    error = (await response.json())["error"]
+                    assert error["kind"] == "model-license"
+                    decision = error["models"][0]
+                    assert decision["name"] == "weights.safetensors"
+                    assert decision["action"] == action
+                    if action == "warn":
+                        rules.acknowledge("local", [decision["token"]])
+                        response = await client.post(
+                            "/api/jobs", json=submit_body(graph, ["load"], jobId="retry")
+                        )
+                        assert response.status == 202, await response.text()
+                        retried = app[STATE_KEY].queue.get("c1", "retry")
+                        assert retried is not None
+                        await wait_for_state(retried, "completed", "failed")
+                        assert retried.state == "completed"
+                        assert retried.result is not None
+                        assert (
+                            retried.result.outputs["load"]["loaded"].resolve()
+                            == "existing local weights"
+                        )
 
     run_scenario(scenario())
 
