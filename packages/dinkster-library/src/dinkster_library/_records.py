@@ -103,7 +103,7 @@ class Records:
                         current == FORMAT
                         and minimum == CODE_VERSION
                         and initialized
-                        and self._coordination.state.get("state") == "ordinary"
+                        and self._coordination.state.get("state") in {"ordinary", "prepared"}
                         and not self._coordination.state.get("backupsPending")
                     ):
                         self.identity = database_identity(root)

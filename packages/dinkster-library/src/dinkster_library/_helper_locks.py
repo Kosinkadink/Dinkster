@@ -20,6 +20,7 @@ from filelock import lock_descriptor, unlock_descriptor
 from .client import LibraryError
 
 WAIT_SECONDS = 30.0
+MOVE_ENV = "DINKSTER_LIBRARY_MOVE"
 COORDINATION_NAMES = frozenset({"records-format.lock", "records-lifetime.lock"})
 _HISTORICAL = re.compile(r"helper-(?:owned-)?[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.lock")
 
@@ -194,13 +195,16 @@ class Coordination:
 
     def validate(self, *, migration: bool = False) -> None:
         state = self.state.get("state")
+        if "move" in self.state:
+            self._validate_move()
         if state == "retired":
             raise LibraryError(
                 "moved", f"This library moved to {self.state.get('target')}. Use that path instead."
             )
-        if state in {"moving", "prepared", "rolled-back"}:
+        prepared = state == "prepared" and "move" in self.state
+        if state in {"moving", "prepared", "rolled-back"} and not prepared:
             raise LibraryError("recovery", "The library move must be recovered first")
-        if state not in {None, "ordinary", "maintenance"}:
+        if state not in {None, "ordinary", "maintenance"} and not prepared:
             raise LibraryError("recovery", "Library coordination needs recovery")
         if state == "maintenance" and self.state.get("operation") == "cutover":
             raise LibraryError("cutover", "Finish the stopped library tools cutover first")
@@ -217,6 +221,86 @@ class Coordination:
             )
         if not self.state and any(_HISTORICAL.fullmatch(path.name) for path in self.root.iterdir()):
             raise LibraryError("cutover", "Finish the stopped library tools cutover first")
+
+    def _validate_move(self) -> None:
+        try:
+            move = self.state["move"]
+            if not isinstance(move, dict):
+                raise ValueError("invalid library move authority")
+            move = cast("dict[str, object]", move)
+            transaction = move.get("transaction")
+            if (
+                not isinstance(transaction, str)
+                or re.fullmatch("[0-9a-f]{32}", transaction) is None
+            ):
+                raise ValueError("invalid library move transaction")
+            journal = Path(cast("str", move["journal"]))
+            if not journal.is_absolute() or journal.is_symlink():
+                raise ValueError("invalid library move journal")
+            document = json.loads(journal.read_text("utf-8"))
+            if (
+                document.get("format") != "dinkster.journal/1"
+                or document.get("operation") != "move"
+            ):
+                raise ValueError("invalid library move journal")
+            relocation = document["relocation"]
+            if journal.parent != Path(relocation["sourceRoot"]) / "journal":
+                raise ValueError("library move journal is not authoritative")
+            for key in (
+                "transaction",
+                "sourceLibrary",
+                "targetLibrary",
+                "sourceLibraryIdentity",
+                "targetLibraryIdentity",
+            ):
+                if relocation[key] != move[key]:
+                    raise ValueError("library move authority changed")
+            source = Path(cast("str", move["sourceLibrary"]))
+            target = Path(cast("str", move["targetLibrary"]))
+            root = self.root.resolve()
+            if not source.is_absolute() or not target.is_absolute() or source == target:
+                raise ValueError("invalid library move roots")
+            if root not in {source, target}:
+                raise ValueError("library move belongs to another library")
+            entry = root.stat()
+            identity = move["sourceLibraryIdentity" if root == source else "targetLibraryIdentity"]
+            if identity != [entry.st_dev, entry.st_ino]:
+                raise ValueError("library move directory identity changed")
+            decision = document["stage"]
+            if decision not in {"planned", "building", "starting", "complete", "rolled-back"}:
+                raise ValueError("invalid library move decision")
+            if root == source:
+                if decision == "complete":
+                    raise LibraryError(
+                        "moved", f"This library moved to {target}. Use that path instead."
+                    )
+                if decision != "rolled-back" or self.state.get("state") != "ordinary":
+                    raise LibraryError("recovery", "The library move must be recovered first")
+                return
+            if self.state.get("state") == "prepared" and decision not in {
+                "complete",
+                "rolled-back",
+            }:
+                if json.loads(os.environ.get(MOVE_ENV, "null")) == move:
+                    return
+            if self.state.get("state") == "ordinary" and decision == "complete":
+                descriptor = os.open(
+                    source / "records-format.lock",
+                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0),
+                )
+                try:
+                    retired = _read_state(descriptor)
+                finally:
+                    os.close(descriptor)
+                if (
+                    retired is not None
+                    and retired.get("state") == "retired"
+                    and retired.get("move") == move
+                ):
+                    return
+            raise LibraryError("recovery", "The library move must be recovered first")
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+            raise LibraryError("recovery", "Library move authority needs recovery") from error
 
     @contextmanager
     def maintenance(self, operation: str) -> Generator[Self]:
@@ -237,6 +321,10 @@ class Coordination:
 
     def publish(self, state: str, **fields: object) -> None:
         assert self.gate.fd is not None
+        if "move" in self.state and "move" not in fields:
+            fields["move"] = self.state["move"]
+            if self.state.get("state") == "prepared" and state in {"ordinary", "maintenance"}:
+                state = "prepared"
         document = {"format": "dinkster.library-coordination/1", "state": state, **fields}
         raw = json.dumps(document, ensure_ascii=True, sort_keys=True).encode()
         frame = hashlib.sha256(raw).hexdigest().encode() + b" " + raw + b"\n"
@@ -279,6 +367,11 @@ class Coordination:
                 raise
         else:
             probe.release()
+            if self.state.get("state") == "prepared":
+                try:
+                    self.validate()
+                except LibraryError:
+                    return True
             return False
         try:
             fd = os.open(
