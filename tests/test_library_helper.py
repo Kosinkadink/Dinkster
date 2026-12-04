@@ -6377,14 +6377,18 @@ def test_helper_reads_keep_permanent_ownership_through_drain_and_crash(
             ]
 
         if os.name != "nt":
-            os.kill(first.pid, signal.SIGSTOP)
-            _, status = os.waitpid(first.pid, os.WUNTRACED)
-            assert os.WIFSTOPPED(status)
+            stopped = False
             try:
                 with Coordination(tmp_path).admission() as coordination:
+                    # Do not suspend a helper while its background drain holds admission.
+                    os.kill(first.pid, signal.SIGSTOP)
+                    stopped = True
+                    _, status = os.waitpid(first.pid, os.WUNTRACED)
+                    assert os.WIFSTOPPED(status)
                     coordination.publish("maintenance", operation="cutover")
             finally:
-                os.kill(first.pid, signal.SIGCONT)
+                if stopped:
+                    os.kill(first.pid, signal.SIGCONT)
             with pytest.raises(LibraryError, match="cutover"):
                 first.call("projects.register", id="must-not-write")
             _stopped_cutover(tmp_path)
