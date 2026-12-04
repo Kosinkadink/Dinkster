@@ -507,9 +507,7 @@ class Coordination:
             document = json.loads(journal.read_text("utf-8"))
             if not migration and document.get("complete") is not True:
                 raise LibraryError("migration", "Finish the interrupted library migration first")
-        if not self.state and any(
-            (self.root / name).exists() for name in ("records.sqlite", "library.sqlite")
-        ):
+        if not self.state and os.path.lexists(self.root / "records.sqlite"):
             raise LibraryError(
                 "cutover", "Stop and update the library tools before the first library open"
             )
