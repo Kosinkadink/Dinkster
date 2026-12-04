@@ -516,6 +516,19 @@ def _address_local_id(address: str, local_ids: frozenset[str], helpers_enabled: 
 
 
 @dataclass(frozen=True)
+class ReplacementJoin:
+    """A source output that forwards its named source input unchanged."""
+
+    input: str
+    output: str
+
+    def __post_init__(self) -> None:
+        for value in (self.input, self.output):
+            if not isinstance(cast(object, value), str) or not value:
+                raise ValueError("replacement joins need non-empty input and output ids")
+
+
+@dataclass(frozen=True)
 class ReplacementCase:
     """One guarded migration target. The primary ``to`` node keeps the source
     document id; optional ``nodes`` are helpers addressed as ``localId:port``.
@@ -543,6 +556,7 @@ class ReplacementCase:
     slot_variants: tuple[tuple[str, str], ...] = ()
     warning: str = ""
     discard_inputs: tuple[str, ...] = ()
+    joins: tuple[ReplacementJoin, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.to:
@@ -619,6 +633,7 @@ class ReplacementCase:
             if mapping.kind == "members"
             for member in mapping.members
         )
+        source_outputs.extend(join.output for join in self.joins)
         if len(set(source_outputs)) != len(source_outputs):
             raise ValueError(
                 f"case -> {self.to}: a source output feeds two target outputs "
@@ -670,6 +685,7 @@ class ReplacementCase:
         outputs: Mapping[str, str] | None = None,
         warning: str = "",
         discard_inputs: Sequence[str] = (),
+        joins: Sequence[ReplacementJoin] = (),
     ) -> ReplacementCase:
         """Ergonomic constructor: plain dicts in, canonical tuples stored."""
         return cls(
@@ -684,6 +700,7 @@ class ReplacementCase:
             outputs=tuple((outputs or {}).items()),
             warning=warning,
             discard_inputs=tuple(discard_inputs),
+            joins=tuple(joins),
         )
 
     @property
@@ -848,6 +865,22 @@ def link_to_wire(link: ReplacementLink) -> dict[str, object]:
     return {"from": link.from_address, "to": link.to}
 
 
+def joins_from_wire(value: object) -> tuple[ReplacementJoin, ...]:
+    if not isinstance(value, list):
+        raise ValueError("replacement joins must be an array")
+    joins: list[ReplacementJoin] = []
+    for entry in cast("list[object]", value):
+        if not isinstance(entry, dict):
+            raise ValueError("replacement join must name input and output")
+        data = cast("dict[str, Any]", entry)
+        if set(data) != {"input", "output"}:
+            raise ValueError("replacement join must name input and output only")
+        joins.append(ReplacementJoin(data["input"], data["output"]))
+    if len({join.output for join in joins}) != len(joins):
+        raise ValueError("replacement joins must name each output at most once")
+    return tuple(joins)
+
+
 def case_to_wire(case: ReplacementCase) -> dict[str, object]:
     wire: dict[str, object] = {"to": case.to}
     if case.warning:
@@ -875,6 +908,8 @@ def case_to_wire(case: ReplacementCase) -> dict[str, object]:
         wire["links"] = [link_to_wire(link) for link in case.links]
     if case.outputs:
         wire["outputs"] = dict(case.outputs)
+    if case.joins:
+        wire["joins"] = [{"input": join.input, "output": join.output} for join in case.joins]
     return wire
 
 
@@ -1079,6 +1114,7 @@ def case_from_wire(wire: Any) -> ReplacementCase:
         "links",
         "outputs",
         "discardInputs",
+        "joins",
     }
     unknown = set(wire) - expected
     if unknown:
@@ -1103,6 +1139,7 @@ def case_from_wire(wire: Any) -> ReplacementCase:
         to=str(wire["to"]),
         warning=wire.get("warning", ""),
         discard_inputs=tuple(cast("list[str]", discarded)),
+        joins=joins_from_wire(wire.get("joins", [])),
         when=None if when_wire is None else predicate_from_wire(when_wire),
         nodes=(
             tuple((str(local_id), node_from_wire(node)) for local_id, node in wire["nodes"].items())
@@ -1382,7 +1419,7 @@ def _dynamic_construct_info(schema: NodeSchema, path: str) -> tuple[frozenset[st
     return frozenset(kinds), frozenset(choices)
 
 
-def _is_materializable_input_path(schema: NodeSchema, path: str) -> bool:
+def is_materializable_input_path(schema: NodeSchema, path: str) -> bool:
     from .model import Input
 
     if any(spec.id == path for spec in schema.inputs):
@@ -1538,7 +1575,7 @@ def validate_replacement_references(
                                 if mapping.kind != "constant":
                                     refs.append(mapping.input)
                     for ref in refs:
-                        if _is_materializable_input_path(source, ref) or (
+                        if is_materializable_input_path(source, ref) or (
                             "combo" in _dynamic_construct_info(source, ref)[0]
                         ):
                             continue
@@ -1812,7 +1849,7 @@ def validate_replacement_references(
                         if local_id in _effective_input_ids:
                             selected_inputs = _effective_input_ids[local_id]
                             if selected_inputs is None:
-                                if not _is_materializable_input_path(schema, ref):
+                                if not is_materializable_input_path(schema, ref):
                                     add(
                                         ref,
                                         "input",
