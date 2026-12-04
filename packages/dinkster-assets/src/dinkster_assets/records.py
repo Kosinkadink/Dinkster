@@ -1084,6 +1084,7 @@ class LibraryStore:
         *,
         project: str = "default",
         digest: str = "",
+        digests: Sequence[str] = (),
         text: str = "",
         kind: str = "",
         origin: str = "",
@@ -1098,6 +1099,7 @@ class LibraryStore:
         scope = _clean_scope(scope)
         if digest:
             digest = require_digest(digest)
+        normalized_digests = tuple(dict.fromkeys(require_digest(item) for item in digests))
         if kind:
             kind = require_asset_kind(kind)
         if self._helper is not None:
@@ -1111,6 +1113,8 @@ class LibraryStore:
                 "since": since,
                 "until": until,
             }
+            if normalized_digests:
+                arguments["digests"] = list(normalized_digests)
             if after is not None:
                 arguments["after"] = list(after)
             rows = self._pages("assets.list", "assets", limit, arguments)
@@ -1128,6 +1132,7 @@ class LibraryStore:
                 scope,
                 project=project,
                 digest=digest,
+                digests=normalized_digests,
                 text=text,
                 kind=kind,
                 origin=origin,

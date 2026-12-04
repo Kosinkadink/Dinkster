@@ -1096,6 +1096,7 @@ def required_capability(method: str, path: str) -> str | object | None:
         "/api/assets/guess",
         "/api/models/presence",
         "/api/workflows/plan",
+        "/api/mounts/locations",
         "/api/mounts/resolve-path",
     }:
         return "assets:read"

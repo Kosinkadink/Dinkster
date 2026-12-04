@@ -246,7 +246,9 @@ class LocalAssetLibrary:
             self._root.resolve()
         )
 
-    def folder_size(self, *, deadline: float) -> tuple[int, dict[tuple[int, int], int], int] | None:
+    def folder_size(
+        self, *, deadline: float, visited_dirs: list[Path] | None = None
+    ) -> tuple[int, dict[tuple[int, int], int], int] | None:
         """Observe logical file bytes and filename count without reading contents. Run off-loop.
 
         Hidden/ignored files, partial downloads, the index and child symlinks
@@ -277,6 +279,8 @@ class LocalAssetLibrary:
                     descriptor is not None and not os.path.samestat(before, os.fstat(descriptor))
                 ):
                     return None
+                if visited_dirs is not None:
+                    visited_dirs.append(directory)
                 total = 0
                 with os.scandir(descriptor if descriptor is not None else directory) as entries:
                     for entry in entries:

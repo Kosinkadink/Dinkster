@@ -38,6 +38,7 @@ class ProjectFolders:
         self._helper = path if isinstance(path, LibraryClient) else None
         self._shared_grants = shared_grants
         self._grants: MountConfiguration | None = None
+        self._grants_revision: int | None = None
         if shared_grants and (
             self._helper is None
             or "folders.transactions" not in cast("list[str]", self._helper.hello["capabilities"])
@@ -150,7 +151,17 @@ class ProjectFolders:
         try:
             if self._shared_grants:
                 state = self._helper.call("folders.get")
-                grants = MountConfiguration.from_record(self._helper, state["grants"])
+                grants_record = cast("dict[str, object]", state["grants"])
+                grants_rev = grants_record.get("revision")
+                if (
+                    self._grants is not None
+                    and isinstance(grants_rev, int)
+                    and grants_rev == self._grants_revision
+                ):
+                    grants = self._grants
+                else:
+                    grants = MountConfiguration.from_record(self._helper, grants_record)
+                    self._grants_revision = grants_rev if isinstance(grants_rev, int) else None
                 record = cast("dict[str, object]", state["projects"])
             else:
                 grants = None
@@ -186,14 +197,23 @@ class ProjectFolders:
             raise MountsError("mount ids must be unique")
         return list(raw)
 
+    @property
+    def revision(self) -> int:
+        return self._revision
+
+    def sync(self) -> None:
+        self._sync()
+
     def ordered(
         self,
         project: str,
         available: tuple[str, ...],
         *,
         modes: Mapping[str, str] | None = None,
+        sync: bool = True,
     ) -> tuple[str, ...]:
-        self._sync()
+        if sync:
+            self._sync()
         self.validate_project(project)
         modes = modes or {}
         known = set(available)
@@ -216,13 +236,15 @@ class ProjectFolders:
             )
         )
 
-    def output(self, project: str, fallback: str | None) -> str | None:
-        self._sync()
+    def output(self, project: str, fallback: str | None, *, sync: bool = True) -> str | None:
+        if sync:
+            self._sync()
         self.validate_project(project)
         return self._outputs.get(project, fallback)
 
-    def input(self, project: str, fallback: str | None) -> str | None:
-        self._sync()
+    def input(self, project: str, fallback: str | None, *, sync: bool = True) -> str | None:
+        if sync:
+            self._sync()
         self.validate_project(project)
         return self._inputs.get(project, fallback)
 
@@ -373,8 +395,9 @@ class ProjectFolders:
             self._inputs[project] = selected_input
         self._persist(state)
 
-    def hidden_models(self, project: str) -> tuple[str, ...]:
-        self._sync()
+    def hidden_models(self, project: str, *, sync: bool = True) -> tuple[str, ...]:
+        if sync:
+            self._sync()
         self.validate_project(project)
         return tuple(
             dict.fromkeys(
@@ -522,6 +545,7 @@ class ProjectFolders:
                 raise MountsError(f"cannot save project asset folders: {exc}") from exc
             return
         if self._path is None:
+            self._revision += 1
             return
         temporary: str | None = None
         try:
@@ -554,6 +578,7 @@ class ProjectFolders:
                 file.flush()
                 os.fsync(file.fileno())
             os.replace(temporary, self._path)
+            self._revision += 1
         except OSError:
             (
                 self._shared,

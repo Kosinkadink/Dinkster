@@ -80,7 +80,23 @@ def model_preferences(operation: str, arguments: dict[str, object]) -> dict[str,
             raise LibraryError(
                 "migration", "Finish the complete account model settings migration first"
             )
-        with closing(sqlite3.connect(home / "model-settings.sqlite", timeout=30)) as db, db:
+        db_path = home / "model-settings.sqlite"
+        if not writing and db_path.exists():
+            with closing(sqlite3.connect(db_path, timeout=30)) as db:
+                db.execute("BEGIN")
+                version = db.execute("PRAGMA user_version").fetchone()[0]
+                if version not in (0, 1):
+                    raise LibraryError("format", f"Unsupported model settings format: {version}")
+                if version == 1:
+                    row = db.execute(
+                        "SELECT revision,document FROM preferences WHERE id=1"
+                    ).fetchone()
+                    revision = row[0] if row else 0
+                    values = (
+                        object_value(json.loads(row[1]), "stored model settings") if row else {}
+                    )
+                    return {"folders": {"revision": revision, "values": values}}
+        with closing(sqlite3.connect(db_path, timeout=30)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version not in (0, 1):
@@ -90,7 +106,8 @@ def model_preferences(operation: str, arguments: dict[str, object]) -> dict[str,
                 "(id INTEGER PRIMARY KEY CHECK(id=1), "
                 "revision INTEGER NOT NULL, document TEXT NOT NULL)"
             )
-            db.execute("PRAGMA user_version=1")
+            if version != 1:
+                db.execute("PRAGMA user_version=1")
             row = db.execute("SELECT revision,document FROM preferences WHERE id=1").fetchone()
             revision = row[0] if row else 0
             values = object_value(json.loads(row[1]), "stored model settings") if row else {}
