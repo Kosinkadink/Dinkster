@@ -2496,6 +2496,14 @@ def test_library_startup_composes_without_pack_workers(
     extra = ("--no-default-packs",) if no_defaults else ()
     command = serve_with_library_command(port, tmp_path, *extra)
     command[1:3] = ["-c", entry]
+    trace = tmp_path / "child.stack"
+    command = [
+        command[0],
+        str(TESTS_DIR / "supervisor_subprocess.py"),
+        "async-snapshot",
+        str(trace),
+        *command[1:],
+    ]
     if launcher:
         command = [
             sys.executable,
@@ -2553,9 +2561,33 @@ def test_library_startup_composes_without_pack_workers(
         children = terminate_children(process.pid)
         if process.poll() is None:
             process.terminate()
-        process.wait(timeout=15)
-        _, alive = psutil.wait_procs(children, timeout=15)
-        assert not alive, f"server descendants survived teardown: {alive}"
+        try:
+            process.wait(timeout=15)
+            _, alive = psutil.wait_procs(children, timeout=15)
+            assert not alive, f"server descendants survived teardown: {alive}"
+        except BaseException as error:
+            if isinstance(error, subprocess.TimeoutExpired):
+                error.cmd = "direct server shutdown"
+            try:
+                error.add_note(_request_snapshot(tmp_path))
+                error.add_note(
+                    "server output:\n" + log.read_text(encoding="utf-8", errors="replace")
+                )
+                if trace.exists():
+                    error.add_note(
+                        "server stacks:\n" + trace.read_text(encoding="utf-8", errors="replace")
+                    )
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                for child in children:
+                    try:
+                        child.kill()
+                    except psutil.NoSuchProcess:
+                        pass
+                process.wait(timeout=15)
+                psutil.wait_procs(children, timeout=15)
+            raise
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX directory aliases such as macOS /var")
