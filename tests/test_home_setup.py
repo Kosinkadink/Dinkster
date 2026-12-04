@@ -66,11 +66,11 @@ def test_home_removal_guards_and_preserves_user_files(
             link.symlink_to(target, target_is_directory=True)
 
     root = cleanup_project
-    store = tmp_path.parent / (tmp_path.name + "-store")
+    store = tmp_path / "store"
     store.mkdir()
     for variable in ("XDG_DATA_HOME", "LOCALAPPDATA"):
         monkeypatch.setenv(variable, str(tmp_path / "account-data"))
-    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "account"))
+    monkeypatch.setenv("DINKSTER_HOME", str(root / "account"))
     monkeypatch.delenv("DINKSTER_LIBRARY_ROOT", raising=False)
     (root / "store").write_text(str(store))
     write_document(root / "environment.json", {"libraryRoot": str(root / "library")})
@@ -81,7 +81,7 @@ def test_home_removal_guards_and_preserves_user_files(
     protected = root / "workflows/sentinel"
     boundary = threading.Event()
     release = threading.Event()
-    peer = tmp_path.parent / (tmp_path.name + "-peer")
+    peer = tmp_path / "peer"
     original_delete = environment_removal.shutil.rmtree
     database: sqlite3.Connection | None = None
     if case in {"wal", "wal-preferences"}:
