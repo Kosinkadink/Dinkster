@@ -5106,6 +5106,14 @@ def test_folder_removal_keeps_enabled_model_locations(
                 confirmation="ordinary",
             )
         assert used.value.code == "busy"
+        with pytest.raises(LibraryError) as tracked_use:
+            helper.call(
+                "folders.removal.forget",
+                id="ordinary",
+                location="studio",
+                revision=preview["revision"],
+            )
+        assert tracked_use.value.code == "busy"
         assert (folder / "sentinel.bin").read_bytes() == b"keep model data"
         helper.call(
             "folders.projects.patch",
@@ -5149,6 +5157,18 @@ def test_folder_removal_keeps_enabled_model_locations(
             )
         assert not_created.value.code == "denied"
         assert (folder / "sentinel.bin").read_bytes() == b"keep model data"
+        helper.call(
+            "folders.removal.forget", id="ordinary", location="studio", revision=preview["revision"]
+        )
+        assert (folder / "sentinel.bin").read_bytes() == b"keep model data"
+        assert (
+            "ordinary"
+            not in cast("dict", helper.call("folders.grants.get")["folders"])["values"]["mounts"]
+        )
+        assert (
+            "studio"
+            not in cast("dict", helper.call("folders.models.get")["folders"])["values"]["locations"]
+        )
 
 
 @pytest.mark.parametrize("folder_case", ["complete", "partial", "shared", "user-added", "stale"])

@@ -1017,13 +1017,18 @@ def test_storage_folder_deletion_requires_operator_and_unused_writable_grant(
                     assert (folder / "inside.txt").read_bytes() == b"remove only this"
                     assert (outside / "kept.txt").read_bytes() == b"keep outside"
                     assert service.settings_table.get("added") is not None
-                    response = await client.delete("/api/mounts/added", headers=operator)
+                    response = await client.post(
+                        url, headers=operator, json={"revision": body["revision"]}
+                    )
                     assert response.status == 200, await response.text()
                     assert (folder / "inside.txt").read_bytes() == b"remove only this"
                     assert (outside / "kept.txt").read_bytes() == b"keep outside"
-                    assert (
-                        await (await client.get("/api/mounts/removal", headers=operator)).json()
-                    )["folders"] == []
+                    assert "added" not in {
+                        row["id"]
+                        for row in (
+                            await (await client.get("/api/mounts/removal", headers=operator)).json()
+                        )["folders"]
+                    }
                 finally:
                     await service.close()
 

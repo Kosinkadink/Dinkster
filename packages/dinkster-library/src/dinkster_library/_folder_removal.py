@@ -99,7 +99,12 @@ def _folders(records: Records) -> tuple[dict[str, object], dict[str, object]]:
 
 
 def folder_rows(
-    records: Records, *, inspect: str | None = None, for_project: dict[str, object] | None = None
+    records: Records,
+    *,
+    inspect: str | None = None,
+    for_project: dict[str, object] | None = None,
+    include_models: bool = False,
+    inspect_contents: bool = True,
 ) -> list[dict[str, object]]:
     grants, projects = _folders(records)
     mounts = object_value(object_value(grants["values"], "grants").get("mounts", {}), "mounts")
@@ -180,6 +185,11 @@ def folder_rows(
             "SELECT mount,project,path,device,inode FROM created_project_folders"
         )
     }
+    mounts = dict(mounts)
+    if include_models:
+        for location_id, raw_location in locations.items():
+            location = object_value(raw_location, "model location")
+            mounts[f"model:{location_id}"] = location
     rows: list[dict[str, object]] = []
     for identifier, raw in mounts.items():
         mount = object_value(raw, "mount")
@@ -208,7 +218,11 @@ def folder_rows(
                 and (identity.st_dev, identity.st_ino)
                 == (int(str(owner[2]), 0), int(str(owner[3]), 0))
             )
-            if safe and (created or identifier == inspect or for_project is not None):
+            if (
+                inspect_contents
+                and safe
+                and (created or identifier == inspect or for_project is not None)
+            ):
                 files, size = _contents(path)
         except OSError:
             safe = False
@@ -235,10 +249,21 @@ def folder_operation(
     *,
     created_by_project: str | None = None,
 ) -> dict[str, object]:
-    if operation not in ("folders.removal.list", "folders.removal.delete"):
+    if operation not in (
+        "folders.removal.list",
+        "folders.removal.delete",
+        "folders.removal.forget",
+    ):
         raise LibraryError("operation", f"unknown library operation: {operation}")
-    deleting = operation.endswith(".delete")
-    if set(arguments) - ({"id", "revision", "confirmation"} if deleting else {"id"}):
+    deleting = operation != "folders.removal.list"
+    allowed = {"id"} if deleting else {"id", "includeModels"}
+    if deleting:
+        allowed |= (
+            {"revision", "location"}
+            if operation.endswith(".forget")
+            else {"revision", "confirmation"}
+        )
+    if set(arguments) - allowed:
         raise LibraryError("invalid", "invalid folder removal arguments")
     identifier = arguments.get("id")
     if identifier is not None and not isinstance(identifier, str):
@@ -248,7 +273,15 @@ def folder_operation(
         records.db.execute("BEGIN IMMEDIATE" if deleting else "BEGIN")
         locks.enter_context(model_settings_lock())
         grants, _ = _folders(records)
-        rows = folder_rows(records, inspect=identifier)
+        rows = folder_rows(
+            records,
+            inspect=identifier,
+            include_models=arguments.get("includeModels") is True
+            or operation.endswith(".forget")
+            or isinstance(identifier, str)
+            and identifier.startswith("model:"),
+            inspect_contents=not operation.endswith(".forget"),
+        )
         if not deleting:
             return {"folders": rows, "revision": grants["revision"]}
         if (
@@ -261,6 +294,70 @@ def folder_operation(
             raise LibraryError("missing", "folder is not known")
         if created_by_project is not None and row["createdByProject"] != created_by_project:
             raise LibraryError("denied", "the folder was not made by this project")
+        if operation == "folders.removal.forget":
+            if row["usedBy"]:
+                raise LibraryError("busy", "a project still uses this folder")
+            location_id = arguments.get("location")
+            if location_id is not None and not isinstance(location_id, str):
+                raise LibraryError("invalid", "model location id must be a string")
+            if isinstance(identifier, str) and identifier.startswith("model:"):
+                location_id = identifier.removeprefix("model:")
+            if location_id is not None:
+                models = object_value(
+                    model_preferences("folders.models.get", {})["folders"], "models"
+                )
+                values = object_value(models["values"], "models")
+                locations = object_value(
+                    values.get(
+                        "locations", {"models": {"path": str(Path.home() / "Dinkster" / "Models")}}
+                    ),
+                    "model locations",
+                )
+                location = object_value(locations.get(location_id, {}), "model location")
+                if (
+                    not isinstance(location.get("path"), str)
+                    or Path(cast(str, location["path"])).resolve()
+                    != Path(cast(str, row["path"])).resolve()
+                ):
+                    raise LibraryError("stale", "model location changed; refresh before removing")
+                model_preferences(
+                    "folders.models.patch",
+                    {
+                        "revision": models["revision"],
+                        "patch": {
+                            "locations": {
+                                key: value for key, value in locations.items() if key != location_id
+                            },
+                            "order": [
+                                key
+                                for key in cast("list[str]", values.get("order", list(locations)))
+                                if key != location_id
+                            ],
+                            **(
+                                {"downloadLocation": None}
+                                if values.get("downloadLocation") == location_id
+                                else {}
+                            ),
+                        },
+                        "remove": [["locations", location_id]],
+                    },
+                )
+            values = object_value(grants["values"], "grants")
+            settings = object_value(values.get("settings", {}), "settings")
+            if not cast(str, identifier).startswith("model:"):
+                preference(
+                    records,
+                    "folders.grants.patch",
+                    {
+                        "revision": grants["revision"],
+                        "remove": [["mounts", row["id"]]],
+                        "patch": {"settings": {"output-mount": None}}
+                        if settings.get("output-mount") == row["id"]
+                        else {},
+                    },
+                )
+            records.db.execute("DELETE FROM created_project_folders WHERE mount=?", (row["id"],))
+            return {"removed": True, "remainingFiles": 0}
         if not row["writable"]:
             raise LibraryError("denied", "Dinkster can only read this folder")
         if row["usedBy"]:
