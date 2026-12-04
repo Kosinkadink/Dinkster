@@ -2471,6 +2471,7 @@ def body_row_to_wire(row: body.BodyRow | body.Use, wire_version: int) -> dict[st
                 "key": option.key,
                 "rows": _rows_to_wire(option.rows, wire_version),
                 **({"label": option.label} if option.label else {}),
+                **({"info": option.info} if option.info else {}),
             }
             for option in row.options
         ]
@@ -2663,12 +2664,15 @@ def body_row_from_wire(data: dict[str, Any], wire_version: int) -> body.BodyRow 
         options: list[body.Option] = []
         for raw in _expect_list(rest.get("options"), "choice.options"):
             option = _expect_object(raw, "choice.options")
-            _reject_unknown_fields(option, frozenset({"key", "rows", "label"}), "choice.options")
+            _reject_unknown_fields(
+                option, frozenset({"key", "rows", "label", "info"}), "choice.options"
+            )
             options.append(
                 body.Option(
                     _expect_str(option.get("key"), "choice.options.key"),
                     _rows_from_wire(option.get("rows", []), "choice.options.rows", wire_version),
                     _expect_str(option.get("label", ""), "choice.options.label"),
+                    _expect_str(option.get("info", ""), "choice.options.info"),
                 )
             )
         return body.Choice(
