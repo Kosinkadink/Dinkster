@@ -24,7 +24,7 @@ Routing, in order:
   development server, every path but the engine's (``/api``, ``/memory``,
   ``/cache``) goes to it, its live-reload socket included;
 - at the main address, while no engine is starting or running, the project
-  list and its create, rename, delete and restore (``/api/projects``), a project's
+  list and its create, rename and permanent delete (``/api/projects``), a project's
   workflows (``GET /api/library``), latest outputs
   (``GET /api/projects/{id}/outputs``), output count and size (``/usage``),
   packs (``/needs``) and recording an opening (``POST /opened``) answer here
@@ -180,7 +180,6 @@ from dinkster_library.http_routes import (
     library_list_call,
     outputs_call,
     project_call,
-    restore_call,
 )
 from dinkster_library.previews import (
     PREVIEW_EDGE,
@@ -1215,17 +1214,10 @@ async def _answer_from_library(request: web.Request) -> web.Response | None:
         identifier = parts[2] if len(parts) > 2 else None
         if len(parts) == 4:
             assert identifier is not None
-            if (parts[3], method) == ("restore", "POST"):
-                body = await request.json()
-                if not isinstance(body, dict):
-                    return web.json_response(
-                        {"error": "request body must be an object"}, status=400
-                    )
-                operation, arguments = restore_call(identifier, cast("dict[str, object]", body))
-                return web.json_response(await library.call(operation, **arguments))
             if (parts[3], method) not in (
                 ("outputs", "GET"),
                 ("usage", "GET"),
+                ("removal", "GET"),
                 ("needs", "GET"),
                 ("opened", "POST"),
             ):
@@ -1234,6 +1226,11 @@ async def _answer_from_library(request: web.Request) -> web.Response | None:
                 return web.json_response(await library.call("projects.opened", id=identifier))
             if parts[3] == "usage":
                 return web.json_response(await library.call("projects.usage", id=identifier))
+            if parts[3] == "removal":
+                result = await library.call("projects.removal", id=identifier)
+                return web.json_response(
+                    {**result, "runs": 0, "sessions": 0}, headers={"Cache-Control": "no-store"}
+                )
             if parts[3] == "needs":
                 return web.json_response(
                     await library.call("projects.needs", id=identifier),

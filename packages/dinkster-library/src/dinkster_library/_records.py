@@ -8,6 +8,7 @@ import sqlite3
 import time
 import uuid
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
@@ -51,7 +52,13 @@ def make_directory(path: Path, created: list[Path]) -> None:
 
 
 class Records:
-    def __init__(self, root: Path, *, environment: Mapping[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        root: Path,
+        *,
+        environment: Mapping[str, str] | None = None,
+        retire_deleted: bool = True,
+    ) -> None:
         root.mkdir(parents=True, exist_ok=True)
         self.root = root
         self._references = References(root)
@@ -95,14 +102,26 @@ class Records:
                             f"This library needs library code {minimum} or later. "
                             f"This helper carries {CODE_VERSION}.",
                         )
-                    initialized = db.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' "
-                        "AND name='coordination_schema'"
-                    ).fetchone()
+                    initialized = (
+                        db.execute(
+                            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
+                            "AND name IN ('coordination_schema','deleted_project_ids',"
+                            "'created_project_folders')"
+                        ).fetchone()[0]
+                        == 3
+                    )
+                    pending_retirement = (
+                        retire_deleted
+                        and db.execute(
+                            "SELECT 1 FROM projects WHERE json_extract(document,'$.deleted')=1 LIMIT 1"
+                        ).fetchone()
+                        is not None
+                    )
                     if (
                         current == FORMAT
                         and minimum == CODE_VERSION
                         and initialized
+                        and not pending_retirement
                         and self._coordination.state.get("state") in {"ordinary", "prepared"}
                         and not self._coordination.state.get("backupsPending")
                     ):
@@ -182,7 +201,14 @@ class Records:
                 except OSError:
                     backups_pending = True
                 db.execute("PRAGMA journal_mode=WAL")
-                with db:
+                retiring = (
+                    retire_deleted
+                    and db.execute(
+                        "SELECT 1 FROM projects WHERE json_extract(document,'$.deleted')=1 LIMIT 1"
+                    ).fetchone()
+                    is not None
+                )
+                with self._references.writing() if retiring else nullcontext(), db:
                     db.execute("BEGIN IMMEDIATE")
                     # Additive tables do not change saved project documents.
                     # When a project was last opened lives beside its document, so
@@ -190,6 +216,14 @@ class Records:
                     db.execute(
                         "CREATE TABLE IF NOT EXISTS project_openings ("
                         "id TEXT PRIMARY KEY,opened TEXT NOT NULL)"
+                    )
+                    db.execute(
+                        "CREATE TABLE IF NOT EXISTS deleted_project_ids (id TEXT PRIMARY KEY)"
+                    )
+                    db.execute(
+                        "CREATE TABLE IF NOT EXISTS created_project_folders ("
+                        "mount TEXT PRIMARY KEY,project TEXT NOT NULL,path TEXT NOT NULL,"
+                        "device INTEGER NOT NULL,inode INTEGER NOT NULL)"
                     )
                     db.execute(
                         "CREATE TABLE IF NOT EXISTS resolver_configuration ("
@@ -328,6 +362,20 @@ class Records:
                     )
                     if self.get_project("default") is None:
                         self.register_project("default", "Default")
+                    from ._legacy_records import legacy_store_exists
+
+                    if retiring and not any(
+                        legacy_store_exists(root, name)
+                        for name in (
+                            "library.sqlite",
+                            "history.sqlite",
+                            "project-folders.json",
+                            "mounts.toml",
+                        )
+                    ):
+                        from ._project_removal import retire_deleted_projects
+
+                        retire_deleted_projects(self)
                     db.execute("CREATE TABLE IF NOT EXISTS coordination_schema (version INTEGER)")
                     db.execute("DELETE FROM coordination_schema")
                     db.execute("INSERT INTO coordination_schema VALUES (1)")
@@ -478,6 +526,7 @@ class Records:
     ) -> dict[str, object]:
         if not isinstance(name, str) or not name.strip():
             raise LibraryError("invalid", "project name must be nonempty")
+        uid = str(uuid.uuid4())
         parent: Path | None = None
         if files_folder is not None:
             from ._settings import preference
@@ -494,6 +543,10 @@ class Records:
                 )
                 grant_values = cast("dict[str, object]", grants["values"])
                 mounts = cast("dict[str, dict[str, object]]", grant_values.get("mounts", {}))
+                reserved = set(mounts) | {
+                    mount
+                    for (mount,) in self.db.execute("SELECT mount FROM created_project_folders")
+                }
                 additions: dict[str, object] = {}
                 selections: dict[str, str] = {}
                 for kind in ("output", "input"):
@@ -507,7 +560,7 @@ class Records:
                         )
                     mount_id = f"{identifier}-{kind}"
                     suffix = 2
-                    while mount_id in mounts:
+                    while mount_id in reserved:
                         mount_id = f"{identifier}-{kind}-{suffix}"
                         suffix += 1
                     additions[mount_id] = {"path": str(folder), "mode": "readwrite"}
@@ -516,6 +569,20 @@ class Records:
                     make_directory(
                         parent / kind, created_folders if created_folders is not None else []
                     )
+                    folder = parent / kind
+                    if created_folders is not None and folder in created_folders:
+                        identity = folder.stat(follow_symlinks=False)
+                        # Windows file IDs exceed SQLite's signed integer range; hex stays text.
+                        self.db.execute(
+                            "INSERT INTO created_project_folders VALUES (?,?,?,?,?)",
+                            (
+                                selections[f"{kind}s"],
+                                uid,
+                                str(folder),
+                                hex(identity.st_dev),
+                                hex(identity.st_ino),
+                            ),
+                        )
             except (OSError, ValueError) as exc:
                 raise LibraryError("invalid", f"cannot create project folders: {exc}") from exc
             values = cast("dict[str, object]", projects["values"])
@@ -552,7 +619,7 @@ class Records:
         return self.save_project(
             {
                 "id": identifier,
-                "uid": str(uuid.uuid4()),
+                "uid": uid,
                 "name": name,
                 "created": now,
                 "modified": now,
@@ -636,6 +703,11 @@ class Records:
             from ._settings import model_preferences
 
             return model_preferences(operation, arguments)
+        if operation.startswith("folders.removal."):
+            from ._folder_removal import folder_operation
+
+            with self._references.writing():
+                return folder_operation(self, operation, arguments)
         if operation.startswith(("settings.", "folders.", "cleanup.policy.")):
             from ._settings import preferences
 
@@ -669,7 +741,8 @@ class Records:
 
             if operation != "grants.put":
                 return grants(self, operation, arguments)
-            with self._references.writing():
+            with self._references.writing(), self.db:
+                self.db.execute("BEGIN IMMEDIATE")
                 return grants(self, operation, arguments)
         if operation == "assets.record":
             from .catalog import record_asset
@@ -693,6 +766,14 @@ class Records:
             from ._browse import project_usage
 
             return project_usage(self, project_id(arguments.get("id")))
+        if operation == "projects.removal":
+            from ._project_removal import project_removal
+
+            if set(arguments) != {"id"}:
+                raise LibraryError("invalid", "project removal requires an id")
+            with self.db:
+                self.db.execute("BEGIN")
+                return project_removal(self, project_id(arguments["id"]))
         if operation == "records.list":
             from ._browse import list_records
 
@@ -800,28 +881,28 @@ class Records:
         if operation not in (
             "projects.patch",
             "projects.delete",
-            "projects.restore",
         ):
             raise LibraryError("operation", f"unknown library operation: {operation}")
         identifier = project_id(arguments.get("id"))
-        with self.db:
+        with (
+            self._references.writing() if operation == "projects.delete" else nullcontext(),
+            self.db,
+        ):
             self.db.execute("BEGIN IMMEDIATE")
             document = self.get_project(identifier)
             if document is None:
                 raise LibraryError("missing", "project does not exist")
+            if "expectedUid" in arguments and arguments["expectedUid"] != document["uid"]:
+                raise LibraryError("missing", "project identity changed")
             revision = arguments.get("revision")
             if type(revision) is not int or revision != document["revision"]:
                 raise LibraryError("stale", "project changed; read it again before saving")
             if operation == "projects.delete":
                 if identifier == "default":
                     raise LibraryError("invalid", "the default project cannot be deleted")
-                patch: dict[str, object] = {"deleted": True}
-            elif operation == "projects.restore":
-                # Deleting removes no workflow or output record, so clearing the
-                # mark gives the project back everything it had.
-                if not document["deleted"]:
-                    raise LibraryError("invalid", "project is not deleted")
-                patch = {"deleted": False}
+                from ._project_removal import delete_project
+
+                return delete_project(self, document, arguments)
             else:
                 patch = object_value(arguments.get("patch"), "project patch")
                 if set(patch) - {"name", "packs", "environment", "accountProject"}:

@@ -1,16 +1,20 @@
 import gc
+import json
 from typing import cast
 
 import pytest
 from dinkster_values import (
+    ARRAY_TYPE,
     CORE_COMBO,
     CORE_INT,
     CORE_STRING,
     CURVE_TYPE,
+    DICT_TYPE,
     INLINE_STRING_CAP,
     JSON_TYPE,
     Curve,
     EncodedPayload,
+    RenditionUnavailable,
     TypeRegistry,
     default_encode,
     register_core_types,
@@ -305,6 +309,23 @@ def test_long_strings_do_not_inline() -> None:
 
 
 # -- renditions (DESIGN 3.5) ---------------------------------------------------
+
+
+def test_dictionaries_arrays_and_json_render_as_json() -> None:
+    registry = make_registry()
+    document = {"zeta": [1, 2.5, None], "alpha": {"text": "\u03a9"}}
+    for type_id, obj in (
+        (DICT_TYPE, document),
+        (ARRAY_TYPE, [document, "x"]),
+        (JSON_TYPE, document),
+    ):
+        rendered = registry.render(registry.wrap(type_id, obj), "json")
+        assert rendered.mime == "application/json"
+        assert json.loads(rendered.data) == obj
+    with pytest.raises(RenditionUnavailable):
+        registry.render(registry.wrap(DICT_TYPE, {"set": {1, 2}}), "json")
+    with pytest.raises(RenditionUnavailable):
+        registry.render(registry.wrap(ARRAY_TYPE, [float("nan")]), "json")
 
 
 def test_rendition_default_negotiation() -> None:

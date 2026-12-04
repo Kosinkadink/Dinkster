@@ -34,7 +34,7 @@ from .builtin_types import (
     HISTOGRAM_TYPE,
     JSON_TYPE,
 )
-from .lists import make_list_value, parse_list_type_id, value_children
+from .lists import list_child_matches_type, make_list_value, parse_list_type_id, value_children
 from .model import (
     EncodedPayload,
     PyObjPayload,
@@ -1249,7 +1249,11 @@ class TypeRegistry:
                     raise TypeError("list<*> requires typed child envelopes")
                 return make_list_value(element_type, cast("Sequence[Value]", obj))
             children = tuple(
-                self.wrap(element_type, item) for item in cast("Sequence[object]", obj)
+                item
+                if isinstance(item, Value)
+                and list_child_matches_type(element_type, item.type_id, item.meta.entries)
+                else self.wrap(element_type, item)
+                for item in cast("Sequence[object]", obj)
             )
             return make_list_value(element_type, children)
         spec = self.spec(type_id)
@@ -1402,6 +1406,13 @@ def _coerce_absent(obj: object) -> None:
         raise TypeError("core.absent expects None")
 
 
+def _render_json(obj: object) -> bytes:
+    try:
+        return json.dumps(obj, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError) as error:
+        raise RenditionUnavailable("the value holds parts that are not JSON") from error
+
+
 def register_core_types(registry: TypeRegistry) -> None:
     """Primitives are envelope types like everything else (hazard H2)."""
     # Imported here because curve depends on this module's TypeRegistry.
@@ -1452,6 +1463,10 @@ def register_core_types(registry: TypeRegistry) -> None:
         meta=_json_meta,
         validate_encoded=_validate_json_encoded,
     )
+    # Dictionaries, arrays and json values read as a JSON document in the
+    # browser.
+    for type_id in (DICT_TYPE, ARRAY_TYPE, JSON_TYPE):
+        registry.register_rendition(type_id, "json", mime="application/json", render=_render_json)
     register_histogram_type(registry)
     register_curve_type(registry)
     register_points_type(registry)

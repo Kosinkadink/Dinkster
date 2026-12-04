@@ -2247,6 +2247,10 @@ class ServerState:
         # Run-scoped maps live exactly as long as their job is queryable.
         # Check on every transition because terminal-key resubmission retires
         # its predecessor while emitting the new job's queued transition.
+        self.prune_job_state()
+
+    def prune_job_state(self) -> None:
+        """Release replay and node state after jobs leave the queryable queue."""
         known = {j.run_id for j in self.queue.jobs()}
         for run_id in [r for r in self._node_states if r not in known]:
             del self._node_states[run_id]
@@ -3579,7 +3583,7 @@ async def handle_submit(request: web.Request) -> web.Response:
     project = body.get("project", "default")
     from .projects import validate_project
 
-    await validate_project(request, project)
+    project_uid = await validate_project(request, project)
     asset_folders = _project_asset_folders(library, project)
     parsed = parse_asset_consent(body)
     if isinstance(parsed, str):
@@ -3953,6 +3957,8 @@ async def handle_submit(request: web.Request) -> web.Response:
             resolve_secret=request.app[SECRETS_KEY].execution_resolver(principal),
             secret_deployment_allowed=principal.is_operator or principal.allows("secrets:use"),
         )
+        if await validate_project(request, project) != project_uid:
+            raise _bad_request("project is unavailable")
         try:
             job = state.queue.submit(
                 client_id,
@@ -3962,6 +3968,7 @@ async def handle_submit(request: web.Request) -> web.Response:
                 priority=priority,
                 scope=scope,
                 project=project,
+                project_uid=project_uid,
                 principal_id=principal.principal_id,
                 principal_kind=principal.kind,
                 source_document=source_document,
@@ -5254,7 +5261,9 @@ def create_app(
                 _log.warning("could not remove remote credentials for completed run")
         if job.execution_started_at is not None:
             try:
-                await record_project_run(app, job.project, job.execution_started_at)
+                await record_project_run(
+                    app, job.project, job.execution_started_at, project_uid=job.project_uid
+                )
             except (LibraryError, ValueError):
                 _log.exception("could not record project environment for job %s", job.key)
         if library is None:
@@ -5405,7 +5414,7 @@ def create_app(
                     publish_saved_file_previews if publish_saved_previews is not None else None
                 ),
             )
-        project = await project_for_run(app, job.project)
+        project = await project_for_run(app, job.project, project_uid=job.project_uid)
         if prepare_project_run is not None:
             await prepare_project_run(job.project)
         if prepare_remote_run is not None:
@@ -5413,6 +5422,8 @@ def create_app(
                 cast("Mapping[str, object] | None", project["accountProject"]) if project else None
             )
             await prepare_remote_run(job.run_id, link)
+        if prepare_project_run is not None or prepare_remote_run is not None:
+            await project_for_run(app, job.project, project_uid=job.project_uid)
 
     def prepare_engine(on_event: EventListener) -> Engine:
         nonlocal library

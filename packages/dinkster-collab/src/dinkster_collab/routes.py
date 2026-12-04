@@ -479,13 +479,13 @@ def _can_access(
     return True
 
 
-async def _broadcast(request: web.Request, session_id: str, payload: dict[str, object]) -> None:
+async def _broadcast(app: web.Application, session_id: str, payload: dict[str, object]) -> None:
     """Queue best-effort fan-out without doing socket I/O in mutation paths.
 
     Each socket has a bounded sender queue. A dead or overflowing subscriber
     is dropped and closed rather than delaying an append response.
     """
-    subscribers = request.app[_SUBSCRIBERS_KEY].get(session_id)
+    subscribers = app[_SUBSCRIBERS_KEY].get(session_id)
     if not subscribers:
         return
     encoded = json.dumps(payload)
@@ -610,7 +610,9 @@ async def handle_put_title(request: web.Request) -> web.Response:
         )
     except ValueError as exc:
         raise _bad_request(str(exc)) from exc
-    await _broadcast(request, session.session_id, {"type": "session_title", "title": updated.title})
+    await _broadcast(
+        request.app, session.session_id, {"type": "session_title", "title": updated.title}
+    )
     return web.json_response(_session_wire(updated, request))
 
 
@@ -621,8 +623,21 @@ async def handle_close_session(request: web.Request) -> web.Response:
         service.close(session.session_id, principal_id=_principal(request).principal_id)
     except SessionRoleError:
         return _error(403, {"error": "session-role"})
-    await _broadcast(request, session.session_id, {"type": "session_closed"})
-    subscribers = request.app[_SUBSCRIBERS_KEY].pop(session.session_id, set())
+    await _close_subscribers(request.app, session.session_id)
+    return web.json_response({"closed": True})
+
+
+async def close_scope(
+    app: web.Application, scope: str, *, created_before: float | None = None
+) -> None:
+    """Close a removed host resource's sessions and notify its connected clients."""
+    for session in app[SESSIONS_KEY].close_scope(scope, created_before=created_before):
+        await _close_subscribers(app, session.session_id)
+
+
+async def _close_subscribers(app: web.Application, session_id: str) -> None:
+    await _broadcast(app, session_id, {"type": "session_closed"})
+    subscribers = app[_SUBSCRIBERS_KEY].pop(session_id, set())
     if subscribers:
         await asyncio.gather(*(subscriber.queue.join() for subscriber in subscribers))
     for subscriber in list(subscribers):
@@ -631,7 +646,6 @@ async def handle_close_session(request: web.Request) -> web.Response:
             await subscriber.ws.close()
         except (ConnectionError, RuntimeError):
             pass
-    return web.json_response({"closed": True})
 
 
 async def handle_bind_actor(request: web.Request) -> web.Response:
@@ -738,7 +752,7 @@ async def handle_append_op(request: web.Request) -> web.Response:
         wire["replayed"] = True
     else:
         await _broadcast(
-            request, session.session_id, {"type": "op", **_op_wire(session.session_id, op)}
+            request.app, session.session_id, {"type": "op", **_op_wire(session.session_id, op)}
         )
     return web.json_response(wire)
 

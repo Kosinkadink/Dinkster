@@ -184,11 +184,15 @@ jobs:
             'tests/test_workflow_requirements.py::test_public_plan_is_read_only_project_filtered_and_verified[linux-nvidia-cuda]' \
             'tests/test_workflow_requirements.py::test_public_plan_is_read_only_project_filtered_and_verified[user-target-cpu]' \
             'tests/test_workflow_requirements.py::test_public_plan_is_read_only_project_filtered_and_verified[user-target-cuda]' \
+            'tests/test_library_helper.py::test_folder_removal_requires_grants_confirmation_and_no_project_use' \
+            'tests/test_library_helper.py::test_project_folder_cleanup_keeps_protected_files_and_reports_failed_removals[shared]' \
+            'tests/test_library_helper.py::test_project_folder_cleanup_keeps_protected_files_and_reports_failed_removals[user-added]' \
+            'tests/test_mounts.py::test_storage_folder_deletion_requires_operator_and_unused_writable_grant' \
             --junitxml=library-link-safety.xml
           python - <<'PY'
           import xml.etree.ElementTree as ET
           cases = ET.parse('library-link-safety.xml').findall('.//testcase')
-          assert len(cases) == 16, 'All sixteen link-safety cases must execute'
+          assert len(cases) == 20, 'All twenty link-safety cases must execute'
           for case in cases:
               assert all(case.find(kind) is None for kind in ('failure', 'error', 'skipped')), \
                   f"Link refusal did not pass: {case.attrib['name']}"

@@ -106,6 +106,7 @@ class Job:
     """Immutable admission-compiled artifact, separate from submitted graph."""
     scope: str = "local"
     project: str = field(default="default", kw_only=True)
+    project_uid: str | None = field(default=None, kw_only=True)
     principal_id: str = "local"
     principal_kind: str = "human"
     source_document: str = ""
@@ -286,6 +287,7 @@ class JobQueue:
         priority: int = 0,
         scope: str = "local",
         project: str = "default",
+        project_uid: str | None = None,
         principal_id: str = "local",
         principal_kind: str = "human",
         source_document: str = "",
@@ -395,6 +397,7 @@ class JobQueue:
             compiled_graph=compiled_graph,
             scope=scope,
             project=project,
+            project_uid=project_uid,
             principal_id=principal_id,
             principal_kind=principal_kind,
             source_document=source_document,
@@ -518,6 +521,27 @@ class JobQueue:
         elif job.task is not None:
             job.task.cancel()  # _run_job's handler marks it cancelled
         return job
+
+    async def remove_project(self, project: str, *, submitted_before: float | None = None) -> None:
+        """Stop a project's work, settle its publications, then forget its jobs."""
+        jobs = [
+            job
+            for job in self.jobs()
+            if job.project == project
+            and (submitted_before is None or job.submitted_at < submitted_before)
+        ]
+        for job in jobs:
+            self.cancel(job.key.client_id, job.key.job_id)
+        await asyncio.gather(
+            *(job.task for job in jobs if job.task is not None), return_exceptions=True
+        )
+        removed = {job.run_id for job in jobs}
+        self._history = deque(job for job in self._history if job.run_id not in removed)
+        for job in jobs:
+            self._by_run.pop(job.run_id, None)
+            if self._jobs.get(job.key) is job:
+                del self._jobs[job.key]
+                del self._order[job.key]
 
     def status(self) -> dict[str, object]:
         return {
