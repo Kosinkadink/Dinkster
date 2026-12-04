@@ -5186,7 +5186,19 @@ def test_folder_removal_keeps_enabled_model_locations(
 
 @pytest.mark.parametrize(
     "folder_case",
-    ["default", "later", "chosen", "existing", "nonempty", "grant", "model", "replaced"],
+    [
+        "default",
+        "later",
+        "chosen",
+        "existing",
+        "nonempty",
+        "grant",
+        "model",
+        "other-grant",
+        "other-grant-current",
+        "other-files",
+        "replaced",
+    ],
 )
 def test_project_folder_cleanup_removes_only_its_empty_default_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder_case: str
@@ -5225,6 +5237,19 @@ def test_project_folder_cleanup_removes_only_its_empty_default_directory(
                     patch={"locations": {"chosen": {"path": str(parent), "mode": "readwrite"}}},
                 )
                 other.call("folders.models.patch", revision=1, remove=[["locations", "chosen"]])
+        if folder_case == "other-files":
+            with LibraryClient(tmp_path / "other-library") as other:
+                other.call("projects.register", id="other", filesFolder=str(parent))
+                other.call("projects.delete", id="other", revision=1)
+        if folder_case in ("other-grant", "other-grant-current"):
+            with LibraryClient(tmp_path / "other-library") as other:
+                other.call(
+                    "folders.grants.patch",
+                    revision=0,
+                    patch={"mounts": {"chosen": {"path": str(parent), "mode": "readwrite"}}},
+                )
+                if folder_case == "other-grant":
+                    other.call("folders.grants.patch", revision=1, remove=[["mounts", "chosen"]])
     with LibraryClient(tmp_path / "library") as helper:
         preview = helper.call("projects.removal", id="film")
         if folder_case in ("later", "replaced"):

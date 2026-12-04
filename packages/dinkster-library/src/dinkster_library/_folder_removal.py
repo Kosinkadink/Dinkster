@@ -18,7 +18,7 @@ from ._settings import (
     model_settings_lock,
     preference,
     project_mount_ids,
-    selected_model_directories,
+    selected_directories,
 )
 from .client import LibraryError
 from .model_folders import model_mounts
@@ -124,7 +124,7 @@ def _remove_empty_project_directory(records: Records, path: Path) -> None:
     if any(
         _overlaps(path, Path(cast(str, object_value(raw, "folder")["path"])).resolve())
         for raw in (*mounts.values(), *locations.values())
-    ) or any(_overlaps(path, selected) for selected in selected_model_directories()):
+    ) or any(_overlaps(path, selected) for selected in selected_directories()):
         return
     original = (int(owner[1], 0), int(owner[2], 0))
     try:

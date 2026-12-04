@@ -548,7 +548,7 @@ class Records:
         uid = str(uuid.uuid4())
         parent: Path | None = None
         if files_folder is not None:
-            from ._settings import preference
+            from ._settings import preference, remember_selected_directories
 
             if not isinstance(files_folder, str) or not Path(files_folder).is_absolute():
                 raise LibraryError("invalid", "filesFolder must be an absolute folder path")
@@ -615,6 +615,7 @@ class Records:
                         (str(parent), uid, hex(identity.st_dev), hex(identity.st_ino)),
                     )
                 elif not default_files_folder:
+                    remember_selected_directories([str(parent)])
                     self.db.execute(
                         "DELETE FROM created_project_directories WHERE path=?", (str(parent),)
                     )
