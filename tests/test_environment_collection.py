@@ -123,7 +123,9 @@ def test_move_recovery_keeps_committed_source_after_interrupted_control_append(
         move.recover_moves(source)
 
 
-@pytest.mark.parametrize("publication", ["before", "after", "competitor"])
+@pytest.mark.parametrize(
+    "publication", ["before", "after", "competitor", "unexpected-file", "unexpected-directory"]
+)
 def test_move_publication_refuses_competing_paths_and_keeps_destination_fenced(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, publication: str
 ) -> None:
@@ -171,6 +173,10 @@ def test_move_publication_refuses_competing_paths_and_keeps_destination_fenced(
             target.mkdir()
             competitor = (target.stat().st_dev, target.stat().st_ino)
         rename(staging, destination, replace_existing=replace_existing)
+        if publication == "unexpected-file":
+            (target / "unrelated.txt").write_text("User data, not move data")
+        elif publication == "unexpected-directory":
+            (target / "unrelated").mkdir()
         raise RuntimeError("interrupted after publication")
 
     with monkeypatch.context() as patch:
@@ -194,7 +200,19 @@ def test_move_publication_refuses_competing_paths_and_keeps_destination_fenced(
     else:
         with pytest.raises(LibraryError, match="recovered"):
             LibraryClient(second)
+    if publication == "unexpected-file":
+        with pytest.raises(EnvironmentError, match="refusing rollback cleanup"):
+            move.recover_moves(source)
+        assert (target / "unrelated.txt").read_text() == "User data, not move data"
+        assert Journal.read(path).stage == "building"
+        assert all(
+            (entry.stat().st_dev, entry.stat().st_ino) == identity
+            for entry, identity in identities.items()
+        )
+        return
     move.recover_moves(source)
+    if publication == "unexpected-directory":
+        assert (target / "unrelated").is_dir()
     assert all(
         (entry.stat().st_dev, entry.stat().st_ino) == identity
         for entry, identity in identities.items()

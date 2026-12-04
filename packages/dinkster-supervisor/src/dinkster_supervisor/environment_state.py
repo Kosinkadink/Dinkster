@@ -982,13 +982,14 @@ class Journal:
                         )
                     ):
                         raise EnvironmentError("invalid library move directory identity")
-            files = relocation.get("sourceFiles", {})
-            if not isinstance(files, dict):
-                raise EnvironmentError("relocation sourceFiles must be an object")
-            for name, identity in cast("dict[str, object]", files).items():
-                relative_file(name)
-                if not isinstance(identity, str):
-                    raise EnvironmentError("relocation source identities must be strings")
+            for key in ("sourceFiles", "targetFiles"):
+                files = relocation.get(key, {})
+                if not isinstance(files, dict):
+                    raise EnvironmentError(f"relocation {key} must be an object")
+                for name, identity in cast("dict[str, object]", files).items():
+                    relative_file(name)
+                    if not isinstance(identity, str):
+                        raise EnvironmentError("relocation file identities must be strings")
         entry = value.get("historyEntry")
         if entry is not None:
             if not isinstance(entry, dict):

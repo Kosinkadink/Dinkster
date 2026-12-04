@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -90,14 +91,20 @@ def copy_tree(
     shutil.copystat(source, target)
 
 
+def _retained_lock(name: str) -> bool:
+    return (
+        name in COORDINATION_NAMES | {".lock", ".engine.lock"}
+        or re.fullmatch(r"\.working-[a-f0-9]{32}\.lock", name) is not None
+    )
+
+
 def _files(root: Path, journal: str = "", *, exclude: Path | None = None) -> dict[str, str]:
     files: dict[str, str] = {}
     for path in sorted(root.rglob("*")):
         name = path.relative_to(root).as_posix()
         if (
-            path.name in COORDINATION_NAMES
+            _retained_lock(path.name)
             or (exclude is not None and path.is_relative_to(exclude))
-            or name == ".lock"
             or name == journal
             or name.startswith("runtime/")
         ):
@@ -271,22 +278,28 @@ def _publish_move_outcome(
         owner.publish(state, move=authorization, target=authorization["targetLibrary"])
 
 
-def _remove_data(root: Path, *, retained: set[Path]) -> None:
-    for entry in root.iterdir():
-        if entry in retained or entry.name in COORDINATION_NAMES or entry.name == ".lock":
+def _remove_data(root: Path, *, retained: set[Path], files: dict[str, str]) -> None:
+    directories: set[Path] = {root}
+    for name in files:
+        entry = root / name
+        if any(entry == path or entry.is_relative_to(path) for path in retained):
             continue
-        if entry.is_dir() and not entry.is_symlink():
-            _remove_data(entry, retained=retained)
-            if not any(entry.iterdir()):
-                entry.rmdir()
-        else:
+        if entry.is_symlink() or entry.exists():
             entry.unlink()
-    if os.name != "nt":
-        descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
+        directories.update(
+            parent for parent in entry.parents if parent.is_relative_to(root) and parent != root
+        )
+    for directory in sorted(directories, key=lambda path: len(path.parts), reverse=True):
+        if not directory.exists():
+            continue
+        if os.name != "nt":
+            descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        if directory != root and not any(directory.iterdir()):
+            directory.rmdir()
 
 
 def _reusable_target(target: Path, *, pending: Path | None = None) -> bool:
@@ -306,9 +319,7 @@ def _reusable_target(target: Path, *, pending: Path | None = None) -> bool:
         if authority.stage != "rolled-back" or authority.relocation != journal.relocation:
             return False
     return all(
-        entry.name in COORDINATION_NAMES
-        or entry.name == ".lock"
-        or entry.is_relative_to(target / "journal")
+        _retained_lock(entry.name) or entry.is_relative_to(target / "journal")
         for entry in target.rglob("*")
         if entry.is_file() or entry.is_symlink()
     )
@@ -554,7 +565,7 @@ def _clean_source_data(path: Path, journal: Journal) -> None:
     retained = {source / "journal"}
     if relocation.get("sourceLibrary") == relocation.get("targetLibrary"):
         retained.add(Path(cast("str", relocation["sourceLibrary"])))
-    _remove_data(source, retained=retained)
+    _remove_data(source, retained=retained, files=remaining)
 
 
 def _recover(path: Path) -> None:
@@ -591,9 +602,15 @@ def _recover(path: Path) -> None:
         for binding in journal.bindings:
             stop_engine(target, cast("str", binding["name"]), generation=journal.target)
         with _library_ownership(path, journal) as owners:
+            files = _files(target, "journal/" + path.name)
+            expected = cast(
+                "dict[str, str]", relocation.get("targetFiles", relocation.get("sourceFiles", {}))
+            )
+            if any(expected.get(name) != identity for name, identity in files.items()):
+                raise EnvironmentError("move destination changed; refusing rollback cleanup")
             if journal.setup_registration is not None:
                 restore_setup_registration(target, journal.setup_registration)
-            _remove_data(target, retained={marker})
+            _remove_data(target, retained={marker}, files=files)
             journal = replace(journal, stage="rolled-back")
             journal.write(path)
             journal.write(marker)
@@ -748,11 +765,30 @@ def _prepare(plan: MovePlan, path: Path, journal: Journal) -> None:
         journal.write(target / "journal" / path.name)
         _copy_installation(plan, path, journal)
     _prepare_library(plan, path, journal)
+    journal = Journal.read(path)
+    with _library_ownership(path, journal):
+        relocation = cast("dict[str, object]", journal.relocation)
+        files = _files(target, "journal/" + path.name)
+        owned = set(cast("dict[str, str]", relocation["sourceFiles"])) | {
+            "environment.json",
+            "store",
+            "current",
+        }
+        if relocating:
+            owned.update(
+                (plan.target_library / name).relative_to(target).as_posix()
+                for name in ("records.sqlite", "library-format.json")
+            )
+        if set(files) - owned:
+            raise EnvironmentError("move destination contains unexpected files after preparation")
+        journal = replace(journal, relocation=relocation | {"targetFiles": files})
+        journal.write(path)
+        journal.write(target / "journal" / path.name)
 
 
 def _sync_tree(root: Path) -> None:
     for entry in root.rglob("*"):
-        if entry.is_file() and not entry.is_symlink() and entry.name not in COORDINATION_NAMES:
+        if entry.is_file() and not entry.is_symlink() and not _retained_lock(entry.name):
             with entry.open("r+b" if os.name == "nt" else "rb") as stream:
                 os.fsync(stream.fileno())
     if os.name != "nt":
@@ -770,11 +806,11 @@ def _copy_installation(plan: MovePlan, path: Path, journal: Journal) -> None:
 
     def ignore(directory: str, names: list[str]) -> set[str]:
         parent = Path(directory)
-        ignored = set(names) & (COORDINATION_NAMES | {".lock"})
+        ignored = {name for name in names if _retained_lock(name)}
         if plan.source_library == plan.target_library:
             ignored.update(name for name in names if parent / name == plan.source_library)
         if parent == source:
-            ignored.update({".lock", "builds", "current"} if plan.cross_volume else {".lock"})
+            ignored.update({"runtime", "builds", "current"} if plan.cross_volume else {"runtime"})
         if parent == source / "journal":
             ignored.add(path.name)
         return ignored
