@@ -438,7 +438,7 @@ def _recover(path: Path) -> None:
     source = Path(cast("str", relocation["sourceRoot"]))
     target = Path(cast("str", relocation["targetRoot"]))
     if (
-        "transaction" in relocation
+        relocation.get("sourceLibrary") != relocation.get("targetLibrary")
         and _move_authorization(path, journal) is None
         and target.exists()
     ):

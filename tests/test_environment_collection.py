@@ -36,8 +36,9 @@ from tests.fixtures.environments.build import read_channel
 pytestmark = pytest.mark.usefixtures("signed_channels")
 
 
+@pytest.mark.parametrize("transaction_recorded", [False, True])
 def test_move_recovery_preserves_destination_writes_before_library_fencing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, transaction_recorded: bool
 ) -> None:
     from dinkster_library import LibraryClient
     from dinkster_supervisor import environment_move as move
@@ -60,7 +61,7 @@ def test_move_recovery_preserves_destination_writes_before_library_fencing(
             "targetStore": str(store),
             "sourceLibrary": str(first),
             "targetLibrary": str(second),
-            "transaction": "b" * 32,
+            **({"transaction": "b" * 32} if transaction_recorded else {}),
         },
     )
     path = source / "journal" / "move.json"
