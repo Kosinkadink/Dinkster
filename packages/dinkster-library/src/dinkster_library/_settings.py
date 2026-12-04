@@ -22,6 +22,17 @@ if TYPE_CHECKING:
 MAX_SETTINGS_REPLY = 1024 * 1024
 
 
+def project_mount_ids(
+    values: dict[str, object], mounts: dict[str, object], project: str
+) -> set[str]:
+    shared = cast("list[str]", values.get("shared", list(mounts)))
+    selected = object_value(values.get("projects", {}), "projects")
+    excluded = object_value(values.get("excluded", {}), "excluded")
+    return (set(shared) | set(cast("list[str]", selected.get(project, [])))) - set(
+        cast("list[str]", excluded.get(project, []))
+    )
+
+
 def _merge(current: dict[str, object], patch: dict[str, object]) -> None:
     for name, value in patch.items():
         previous = current.get(name)

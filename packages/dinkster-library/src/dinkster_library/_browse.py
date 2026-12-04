@@ -8,10 +8,12 @@ import json
 import math
 import re
 import sqlite3
+from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from ._legacy_records import legacy_store_exists
 from ._records import object_value, project_id
+from ._settings import preference, project_mount_ids
 from ._workflows import WORKFLOW_MEDIA_TYPE, text
 from .client import LibraryError
 
@@ -160,6 +162,7 @@ def list_assets(records: Records, arguments: dict[str, object]) -> dict[str, obj
         "cursor",
         "after",
         "digest",
+        "ownedOnly",
     }:
         raise LibraryError("invalid", "unknown asset query field")
     scope = text(arguments.get("scope"), "asset scope")
@@ -167,7 +170,12 @@ def list_assets(records: Records, arguments: dict[str, object]) -> dict[str, obj
     owner = records.get_project(project)
     if owner is None or owner["deleted"]:
         raise LibraryError("missing", "project is unavailable")
+    owned_only = arguments.get("ownedOnly", False)
+    if type(owned_only) is not bool:
+        raise LibraryError("invalid", "ownedOnly must be a boolean")
     bound: dict[str, object] = {"source": "assets", "scope": scope, "project": project}
+    if owned_only:
+        bound["ownedOnly"] = True
     digest = arguments.get("digest", "")
     if digest != "":
         digest = asset_digest(digest)
@@ -200,6 +208,31 @@ def list_assets(records: Records, arguments: dict[str, object]) -> dict[str, obj
     if since is not None and until is not None and since > until:
         raise LibraryError("invalid", "asset date range is reversed")
     limit, after = record_page(arguments, bound)
+    shared_prefixes: set[str] | None = None
+    if not owned_only and not legacy_store_exists(records.root):
+        grants = object_value(preference(records, "folders.grants.get", {})["folders"], "grants")
+        values = object_value(grants["values"], "grants")
+        mounts = object_value(values.get("mounts", {}), "mounts")
+        projects = object_value(
+            preference(records, "folders.projects.get", {})["folders"], "project folders"
+        )
+        selected = project_mount_ids(
+            object_value(projects["values"], "project folders"), mounts, project
+        )
+        roots = {
+            name: Path(cast(str, object_value(mount, "mount")["path"])).resolve()
+            for name, mount in mounts.items()
+        }
+        shared_prefixes = set()
+        for name, root in roots.items():
+            for mount in selected:
+                allowed = roots.get(mount)
+                if allowed is None:
+                    continue
+                if root.is_relative_to(allowed):
+                    shared_prefixes.add(f"mounts/{name}/")
+                elif allowed.is_relative_to(root):
+                    shared_prefixes.add(f"mounts/{name}/{allowed.relative_to(root).as_posix()}/")
     connection = _asset_store(records)
     connection.row_factory = sqlite3.Row
     try:
@@ -208,6 +241,7 @@ def list_assets(records: Records, arguments: dict[str, object]) -> dict[str, obj
             connection,
             scope,
             project=project,
+            shared_prefixes=sorted(shared_prefixes) if shared_prefixes is not None else None,
             digest=cast(str, digest),
             text=filters["q"],
             kind=filters["kind"],

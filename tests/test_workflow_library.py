@@ -2192,8 +2192,9 @@ def test_project_node_catalog_defaults_to_installed_packs_and_preserves_explicit
                 (await (await client.get("/api/nodes?project=film")).json())["nodes"]
             ) == set(schemas)
             deleted = await client.delete("/api/projects/film", json={"revision": 5})
-            assert deleted.status == 200, await deleted.text()
-            assert (await client.get("/api/nodes?project=film")).status == 404
+            assert deleted.status == 503, await deleted.text()
+            assert "migration" in (await deleted.json())["error"]
+            assert (await client.get("/api/nodes?project=film")).status == 200
         empty_library = ServerLibrary(
             AssetVault(tmp_path / "empty-vault"), LibraryStore(tmp_path / "empty.sqlite")
         )
@@ -2468,6 +2469,289 @@ def test_project_runs_record_managed_snapshot_without_reassigning(
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize("delete_files", [False, True])
+def test_project_deletion_stops_runs_and_board_sessions_before_removing_records(
+    tmp_path: Path,
+    delete_files: bool,
+) -> None:
+    from dinkster_server.projects import add_project_routes
+
+    from dinkster.serve import _add_collaboration_routes
+
+    async def scenario() -> None:
+        started, cancelling, released = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def prepare(project: str) -> None:
+            if project == "film":
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    cancelling.set()
+                    await released.wait()
+                    raise
+
+        app = create_app(make_engine, SCHEMAS, prepare_project_run=prepare)
+        add_project_routes(app, tmp_path, engine_version="0.0.17")
+        assert _add_collaboration_routes(app, tmp_path / "sessions.sqlite")
+        async with TestClient(TestServer(app)) as client:
+            for identifier in ("film", "other"):
+                response = await client.post(
+                    "/api/projects",
+                    json={"id": identifier, "filesFolder": str(tmp_path / identifier)},
+                )
+                assert response.status == 200, await response.text()
+                (tmp_path / identifier / "output" / "retained.txt").write_bytes(identifier.encode())
+            body = {
+                "clientId": "client",
+                "jobId": "running",
+                "project": "film",
+                "graph": {"nodes": {"echo": {"nodeType": "test.echo", "inputs": {"text": "x"}}}},
+                "targets": ["echo"],
+            }
+            assert (await client.post("/api/jobs", json=body)).status == 202
+            await started.wait()
+            assert (await client.post("/api/queue/pause")).status == 200
+            for job, project in (("pending", "film"), ("kept", "other")):
+                assert (
+                    await client.post("/api/jobs", json=body | {"jobId": job, "project": project})
+                ).status == 202
+            board = {
+                "documentId": "board-one",
+                "documentKind": "board",
+                "snapshot": {
+                    "format": "dinkster-board",
+                    "formatVersion": 1,
+                    "lineage": "board-one",
+                    "items": {},
+                    "order": [],
+                },
+            }
+            sessions: dict[str, str] = {}
+            for project in ("film", "other"):
+                response = await client.post(
+                    "/api/sessions", json=board | {"scope": f"shared:board:{project}"}
+                )
+                assert response.status == 201, await response.text()
+                sessions[project] = (await response.json())["sessionId"]
+            socket = await client.ws_connect(f"/api/sessions/{sessions['film']}/events")
+            assert (await socket.receive_json())["type"] == "session"
+            preview = await (await client.get("/api/projects/film/removal")).json()
+            assert (preview["runs"], preview["sessions"]) == (2, 1)
+            deletion = {"revision": 1}
+            if delete_files:
+                deletion.update(
+                    {
+                        "deleteFolders": True,
+                        **{
+                            key: preview[key]
+                            for key in ("folderRevision", "projectFoldersRevision")
+                        },
+                    }
+                )
+            deleting = asyncio.ensure_future(client.delete("/api/projects/film", json=deletion))
+            try:
+                await cancelling.wait()
+                assert not deleting.done()
+                assert (await client.post("/api/jobs", json=body | {"jobId": "late"})).status == 400
+                assert (
+                    await client.post("/api/sessions", json=board | {"scope": "shared:board:film"})
+                ).status == 409
+            finally:
+                released.set()
+            response = await deleting
+            assert response.status == 200, await response.text()
+            result = await response.json()
+            assert result["deleted"] is True
+            if delete_files:
+                assert {row["id"] for row in result["folders"] if row["removed"]} == {
+                    "film-input",
+                    "film-output",
+                }
+                assert not (tmp_path / "film" / "input").exists()
+                assert not (tmp_path / "film" / "output").exists()
+            else:
+                assert result == {"deleted": True}
+                assert (tmp_path / "film" / "output" / "retained.txt").read_bytes() == b"film"
+            assert (tmp_path / "other" / "output" / "retained.txt").read_bytes() == b"other"
+            assert await socket.receive_json() == {"type": "session_closed"}
+            await socket.close()
+            for job in ("running", "pending"):
+                assert (await client.get(f"/api/jobs/client/{job}")).status == 404
+            assert (await client.get("/api/jobs/client/kept")).status == 200
+            assert (await client.get(f"/api/sessions/{sessions['film']}")).status == 404
+            assert (await client.get(f"/api/sessions/{sessions['other']}")).status == 200
+            assert (
+                await client.post("/api/sessions", json=board | {"scope": "shared:board:film"})
+            ).status == 404
+            assert await (await client.get("/api/projects/film")).json() == {"project": None}
+
+    run_scenario(scenario())
+
+
+def test_pending_project_deletion_never_removes_a_replacement(
+    tmp_path: Path,
+) -> None:
+    from dinkster_library import LibraryClient
+    from dinkster_server.projects import add_project_routes
+
+    async def scenario() -> None:
+        preparing, cancelling, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def prepare(identifier: str) -> None:
+            preparing.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelling.set()
+                await release.wait()
+                raise
+
+        primary_app = create_app(make_engine, SCHEMAS, prepare_project_run=prepare)
+        peer_app = create_app(make_engine, SCHEMAS)
+        for app in (primary_app, peer_app):
+            add_project_routes(app, tmp_path, engine_version="test")
+        async with (
+            TestClient(TestServer(primary_app)) as primary,
+            TestClient(TestServer(peer_app)) as peer,
+        ):
+            old = (await (await primary.post("/api/projects", json={"id": "film"})).json())[
+                "project"
+            ]
+            assert (
+                await primary.post(
+                    "/api/jobs",
+                    json={
+                        "clientId": "client",
+                        "jobId": "old",
+                        "project": "film",
+                        "graph": {
+                            "nodes": {"echo": {"nodeType": "test.echo", "inputs": {"text": "x"}}}
+                        },
+                        "targets": ["echo"],
+                    },
+                )
+            ).status == 202
+            async with asyncio.timeout(10):
+                await preparing.wait()
+                deleting = asyncio.ensure_future(
+                    primary.delete("/api/projects/film", json={"revision": old["revision"]})
+                )
+                try:
+                    await cancelling.wait()
+                    assert not deleting.done()
+                    assert (
+                        await peer.delete("/api/projects/film", json={"revision": old["revision"]})
+                    ).status == 200
+                    replacement = (
+                        await (await peer.post("/api/projects", json={"id": "film"})).json()
+                    )["project"]
+                    assert replacement["uid"] != old["uid"]
+                    with LibraryClient(tmp_path) as helper:
+                        workflow = helper.call(
+                            "records.create",
+                            scope="local",
+                            project="film",
+                            record={
+                                "name": "Replacement workflow",
+                                "digest": "blake3:" + "ab" * 32,
+                                "mediaType": "application/x-dinkster-workflow+json",
+                            },
+                        )["record"]
+                finally:
+                    release.set()
+                response = await deleting
+                assert response.status == 404, await response.text()
+            assert (await (await peer.get("/api/projects/film")).json())["project"] == replacement
+            assert isinstance(workflow, dict)
+            with LibraryClient(tmp_path) as helper:
+                assert helper.call("records.get", scope="local", id=workflow["id"])["record"] == (
+                    workflow
+                )
+
+    run_scenario(scenario())
+
+
+def test_project_deletion_retires_other_engines_and_cold_boards_even_after_id_reuse(
+    tmp_path: Path,
+) -> None:
+    from dinkster_server.projects import add_project_routes
+
+    from dinkster.serve import _add_collaboration_routes
+
+    def app(database: str):
+        server = create_app(make_engine, SCHEMAS)
+        add_project_routes(server, tmp_path / "library", engine_version="test")
+        assert _add_collaboration_routes(server, tmp_path / database)
+        return server
+
+    async def scenario() -> None:
+        board = {
+            "documentId": "board-one",
+            "documentKind": "board",
+            "snapshot": {
+                "format": "dinkster-board",
+                "formatVersion": 1,
+                "lineage": "board-one",
+                "items": {},
+                "order": [],
+            },
+        }
+        cold_sessions: dict[str, str] = {}
+        async with TestClient(TestServer(app("cold.sqlite"))) as cold:
+            for identifier in ("film", "other"):
+                assert (await cold.post("/api/projects", json={"id": identifier})).status == 200
+                response = await cold.post(
+                    "/api/sessions", json=board | {"scope": f"shared:board:{identifier}"}
+                )
+                assert response.status == 201, await response.text()
+                cold_sessions[identifier] = (await response.json())["sessionId"]
+        async with (
+            TestClient(TestServer(app("primary.sqlite"))) as primary,
+            TestClient(TestServer(app("peer.sqlite"))) as peer,
+        ):
+            assert (await peer.post("/api/queue/pause")).status == 200
+            body = {
+                "clientId": "client",
+                "jobId": "old",
+                "project": "film",
+                "graph": {"nodes": {"echo": {"nodeType": "test.echo", "inputs": {"text": "x"}}}},
+                "targets": ["echo"],
+            }
+            for identifier in ("film", "other"):
+                assert (
+                    await peer.post(
+                        "/api/jobs", json=body | {"jobId": identifier, "project": identifier}
+                    )
+                ).status == 202
+            response = await peer.post("/api/sessions", json=board | {"scope": "shared:board:film"})
+            assert response.status == 201, await response.text()
+            session = (await response.json())["sessionId"]
+            socket = await peer.ws_connect(f"/api/sessions/{session}/events")
+            assert (await socket.receive_json())["type"] == "session"
+            assert (await primary.delete("/api/projects/film", json={"revision": 1})).status == 200
+            assert (await primary.post("/api/projects", json={"id": "film"})).status == 200
+            async with asyncio.timeout(10):
+                assert await socket.receive_json() == {"type": "session_closed"}
+            await socket.close()
+            assert (await peer.get("/api/jobs/client/film")).status == 404
+            assert (await peer.get("/api/jobs/client/other")).status == 200
+            assert (await peer.get(f"/api/sessions/{session}")).status == 404
+            assert (await peer.post("/api/jobs", json=body | {"jobId": "new"})).status == 202
+            async with TestClient(TestServer(app("cold.sqlite"))) as restarted:
+                assert (await restarted.get(f"/api/sessions/{cold_sessions['film']}")).status == 404
+                assert (
+                    await restarted.get(f"/api/sessions/{cold_sessions['other']}")
+                ).status == 200
+                response = await restarted.post(
+                    "/api/sessions", json=board | {"scope": "shared:board:film"}
+                )
+                assert response.status == 201, await response.text()
+                assert (await response.json())["sessionId"] != cold_sessions["film"]
+
+    run_scenario(scenario())
+
+
 @pytest.mark.parametrize("change", ["cancel", "delete", "environment"])
 def test_queued_project_run_rechecks_association_before_execution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
@@ -2506,7 +2790,11 @@ def test_queued_project_run_rechecks_association_before_execution(
             elif change == "delete":
                 deleted = await client.delete("/api/projects/film", json={"revision": 1})
                 assert deleted.status == 200
-                project = (await deleted.json())["project"]
+                assert await deleted.json() == {"deleted": True}
+                assert (await client.get("/api/jobs/client/run")).status == 404
+                assert await (await client.get("/api/projects/film")).json() == {"project": None}
+                assert (await client.post("/api/queue/resume")).status == 200
+                return
             else:
                 changed = await client.patch(
                     "/api/projects/film",
@@ -2534,6 +2822,92 @@ def test_queued_project_run_rechecks_association_before_execution(
             assert job["nodeStates"] == {}
             assert "outputs" not in job
             assert (await (await client.get("/api/projects/film")).json())["project"] == project
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("stage", ["queued", "settling"])
+def test_project_run_never_retargets_a_reused_project_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    from dinkster_library import AsyncLibraryClient, LibraryClient
+    from dinkster_server.projects import add_project_routes
+
+    monkeypatch.setenv(
+        "DINKSTER_ENGINE_IDENTITY",
+        json.dumps({"environment": "a" * 32, "snapshot": "3", "identityVersion": 1}),
+    )
+
+    async def scenario() -> None:
+        relay_waiting, release_relay = asyncio.Event(), asyncio.Event()
+        settling, release_settlement = asyncio.Event(), asyncio.Event()
+        original = AsyncLibraryClient.call
+        armed = False
+
+        async def delayed_call(
+            helper: AsyncLibraryClient, operation: str, **arguments: object
+        ) -> dict[str, object]:
+            if armed and operation == "changes":
+                relay_waiting.set()
+                await release_relay.wait()
+            if armed and stage == "settling" and operation == "projects.patch":
+                settling.set()
+                await release_settlement.wait()
+            return await original(helper, operation, **arguments)
+
+        monkeypatch.setattr(AsyncLibraryClient, "call", delayed_call)
+        app = create_app(make_engine, SCHEMAS)
+        add_project_routes(app, tmp_path, engine_version="test")
+        async with TestClient(TestServer(app)) as client:
+            old = (await (await client.post("/api/projects", json={"id": "film"})).json())[
+                "project"
+            ]
+            assert (await client.post("/api/queue/pause")).status == 200
+            assert (
+                await client.post(
+                    "/api/jobs",
+                    json={
+                        "clientId": "client",
+                        "jobId": "old",
+                        "project": "film",
+                        "graph": {
+                            "nodes": {"echo": {"nodeType": "test.echo", "inputs": {"text": "x"}}}
+                        },
+                        "targets": ["echo"],
+                    },
+                )
+            ).status == 202
+            armed = True
+            try:
+                async with asyncio.timeout(5):
+                    await relay_waiting.wait()
+                    if stage == "settling":
+                        assert (await client.post("/api/queue/resume")).status == 200
+                        await settling.wait()
+                    with LibraryClient(tmp_path) as peer:
+                        peer.call("projects.delete", id="film", revision=old["revision"])
+                        replacement = peer.call("projects.register", id="film")["project"]
+                    assert isinstance(replacement, dict)
+                    assert replacement["uid"] != old["uid"]
+                    release_settlement.set()
+                    if stage == "queued":
+                        assert (await client.post("/api/queue/resume")).status == 200
+                    while True:
+                        job = await (await client.get("/api/jobs/client/old")).json()
+                        if job["state"] in ("completed", "failed", "cancelled"):
+                            break
+                        await asyncio.sleep(0)
+                assert job["state"] == ("failed" if stage == "queued" else "completed"), job
+                if stage == "queued":
+                    assert job["nodeStates"] == {}
+                    assert "outputs" not in job
+                else:
+                    assert job["outputs"]["echo"]["out"]["value"] == "x"
+                current = (await (await client.get("/api/projects/film")).json())["project"]
+                assert current == replacement
+            finally:
+                release_settlement.set()
+                release_relay.set()
 
     run_scenario(scenario())
 
@@ -2778,13 +3152,12 @@ def test_project_run_settlement_survives_cancellation(
 
 
 def test_project_http_routes_enforce_read_and_write_permissions(tmp_path: Path) -> None:
+    from dinkster_library import LibraryClient
     from dinkster_server.auth import Principal, StaticBearerAuthenticator
     from dinkster_server.projects import add_project_routes
 
     async def scenario() -> None:
-        library = ServerLibrary(
-            AssetVault(tmp_path / "vault"), LibraryStore(tmp_path / "library.sqlite")
-        )
+        library = ServerLibrary(AssetVault(tmp_path / "vault"), LibraryStore(helper))
         authenticator = StaticBearerAuthenticator(
             {
                 "reader": Principal("reader", {"local": frozenset({"assets:read"})}),
@@ -2795,7 +3168,7 @@ def test_project_http_routes_enforce_read_and_write_permissions(tmp_path: Path) 
             }
         )
         app = create_app(make_engine, SCHEMAS, library=library, authenticator=authenticator)
-        add_project_routes(app, tmp_path, engine_version="0.0.15")
+        add_project_routes(app, helper, engine_version="0.0.15")
         reader = {"Authorization": "Bearer reader"}
         writer = {"Authorization": "Bearer writer"}
         async with TestClient(TestServer(app)) as client:
@@ -2818,6 +3191,10 @@ def test_project_http_routes_enforce_read_and_write_permissions(tmp_path: Path) 
             listed = await (await client.get("/api/projects", headers=reader)).json()
             assert project in listed["items"]
             assert (await client.get("/api/projects/film/needs", headers=reader)).status == 200
+            denied = await client.delete(
+                "/api/projects/film", headers=writer, json={"revision": 1, "deleteFolders": True}
+            )
+            assert denied.status == 403
             for method, body in (
                 ("PATCH", {"revision": 1, "patch": {"name": "Forbidden"}}),
                 ("DELETE", {"revision": 1}),
@@ -2840,15 +3217,15 @@ def test_project_http_routes_enforce_read_and_write_permissions(tmp_path: Path) 
                 "/api/projects/film", headers=writer, json={"revision": 2}
             )
             assert deleted.status == 200
-            assert (await deleted.json())["project"]["deleted"] is True
-            restore = "/api/projects/film/restore"
-            denied = await client.post(restore, headers=reader, json={"revision": 3})
-            assert denied.status == 403
-            restored = await client.post(restore, headers=writer, json={"revision": 3})
-            assert restored.status == 200, await restored.text()
-            assert (await restored.json())["project"]["deleted"] is False
-            again = await client.post(restore, headers=writer, json={"revision": 4})
-            assert again.status == 400
+            assert await deleted.json() == {"deleted": True}
+            assert await (await client.get("/api/projects/film", headers=reader)).json() == {
+                "project": None
+            }
+            assert (
+                await client.post(
+                    "/api/projects/film/restore", headers=writer, json={"revision": 3}
+                )
+            ).status == 404
             # A project may be called "restore"; its own routes still read, rename and delete it.
             named = await client.post("/api/projects", headers=writer, json={"id": "restore"})
             assert named.status == 200
@@ -2858,9 +3235,10 @@ def test_project_http_routes_enforce_read_and_write_permissions(tmp_path: Path) 
                 "/api/projects/restore", headers=writer, json={"revision": 1}
             )
             assert removed.status == 200
-            assert (await removed.json())["project"]["deleted"] is True
+            assert await removed.json() == {"deleted": True}
 
-    run_scenario(scenario())
+    with LibraryClient(tmp_path) as helper:
+        run_scenario(scenario())
 
 
 def test_project_starting_workflow_opens_from_shared_library_after_restart(tmp_path: Path) -> None:
@@ -3159,19 +3537,11 @@ def test_saved_workflow_updates_project_needs_without_changing_legacy_schema(
                 "canWrite": True,
             }
             deleted = await client.delete("/api/projects/film", json={"revision": 1})
-            assert deleted.status == 200
-            refused = await client.patch(
-                f"/api/library/{copied_record['id']}",
-                json={
-                    "scope": "local",
-                    "revision": copied_record["revision"],
-                    "name": "Deleted project",
-                },
-            )
-            assert refused.status == 400
+            assert deleted.status == 503
+            assert "migration" in (await deleted.json())["error"]
             unchanged = library.store.get("local", copied_record["id"])
             assert unchanged is not None and unchanged.name == "Renamed"
-            for project in ("film", "missing"):
+            for project in ("missing",):
                 for path in ("/api/assets/catalog", "/api/assets/selections"):
                     denied = await client.get(path, params={"scope": "local", "project": project})
                     assert denied.status == 400, await denied.text()
