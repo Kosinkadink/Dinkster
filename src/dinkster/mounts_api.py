@@ -1444,24 +1444,37 @@ async def handle_folder_removal(request: web.Request) -> web.Response:
         return _json_error(503, "folder removal requires updated library tools")
     mount_id = request.match_info.get("mountId")
     deleting = request.method == "DELETE"
+    forgetting = request.method == "POST"
     try:
         service.refresh_grants()
-        if mount_id is not None and service.settings_table.source(mount_id) != "config":
+        if (
+            mount_id is not None
+            and service.settings_table.source(mount_id) != "config"
+            and not (not deleting and mount_id.startswith("model:"))
+        ):
             return _json_error(409, "only configured known folders can be deleted")
         arguments: dict[str, object] = {} if mount_id is None else {"id": mount_id}
-        if deleting:
+        if not deleting and not forgetting:
+            arguments["includeModels"] = True
+        if deleting or forgetting:
             from dinkster_server.library import json_body
 
             body = await json_body(request)
-            if set(body) - {"revision", "confirmation"}:
+            if set(body) - (
+                {"revision", "location"} if forgetting else {"revision", "confirmation"}
+            ):
                 return _json_error(400, "expected revision and optional confirmation")
             arguments.update(body)
         result = await asyncio.to_thread(
             service.library.call,
-            "folders.removal.delete" if deleting else "folders.removal.list",
+            "folders.removal.forget"
+            if forgetting
+            else "folders.removal.delete"
+            if deleting
+            else "folders.removal.list",
             **arguments,
         )
-        if deleting and result["removed"]:
+        if (deleting or forgetting) and result["removed"]:
             service.refresh_grants()
             service.refresh_resolution_store()
             service.publish(request.app)
@@ -1582,6 +1595,7 @@ def add_mount_routes(app: web.Application, service: MountService) -> None:
     app.router.add_put("/api/mounts/{mountId}/access", handle_mount_access)
     app.router.add_get("/api/mounts/{mountId}/removal", handle_folder_removal)
     app.router.add_delete("/api/mounts/{mountId}/removal", handle_folder_removal)
+    app.router.add_post("/api/mounts/{mountId}/removal", handle_folder_removal)
     app.router.add_post("/api/mounts/{mountId}/retry", handle_mount_retry)
     app.router.add_post("/api/mounts", handle_mount_add)
     app.router.add_delete("/api/mounts/{mountId}", handle_mount_remove)
