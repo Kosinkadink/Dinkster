@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import cast
 
 import numpy as np
@@ -96,3 +97,42 @@ def test_regions_survive_encoded_admission() -> None:
     blobs[cast(int, payload["blob"])] = b"invalid spatial payload"
     with pytest.raises(EncodedPayloadValidationError):
         codec.decode(wire, blobs, [])
+
+
+def test_editable_regions_preserve_masks_and_metadata() -> None:
+    registry = TypeRegistry()
+    register_region_type(registry)
+    original = Regions(
+        (
+            (
+                RegionItem(
+                    Region(1, 2, 3, 4),
+                    "sign",
+                    0.75,
+                    _mask(),
+                    "track",
+                    {"text": "hello", "colors": ["#abcdef"], "custom": True},
+                ),
+                RegionItem(Region(0, 0, 8, 1), mask=PackedRegionMask(b"\x81", 1, 8)),
+            ),
+        ),
+        (9, 13),
+    )
+    wrapped = registry.wrap(REGION_TYPE, original)
+    editable = json.loads(registry.render(wrapped, "regions").data)
+    assert registry.wrap(REGION_TYPE, editable).resolve() == original
+    assert registry.wrap(REGION_TYPE, editable).fingerprint == wrapped.fingerprint
+    assert "data" in editable["frames"][0][0]["mask"]
+    editable["frames"][0][0]["label"] = "renamed"
+    renamed = cast(Regions, registry.wrap(REGION_TYPE, editable).resolve())
+    assert renamed.frames[0][0] == original.frames[0][0].with_changes(label="renamed")
+    editable["frames"][0][0]["box"]["x"] = 5
+    editable["frames"][0][0]["mask"] = None
+    moved = cast(Regions, registry.wrap(REGION_TYPE, editable).resolve())
+    assert moved.frames[0][0] == original.frames[0][0].with_changes(
+        box=Region(5, 2, 3, 4), label="renamed", mask=None
+    )
+    assert moved.frames[0][1] == original.frames[0][1]
+    editable["frames"][0][1]["mask"]["data"] = "not-base64"
+    with pytest.raises(ValueError):
+        registry.wrap(REGION_TYPE, editable)

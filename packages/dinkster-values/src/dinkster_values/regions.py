@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 from collections.abc import Mapping
@@ -264,10 +265,61 @@ class Regions:
                 raise ValueError("region image size must be positive integer height and width")
             object.__setattr__(self, "image_size", size)
 
+    def to_record(self) -> dict[str, object]:
+        """An editable JSON value; mask bytes stay opaque to clients."""
+        header, blobs = _regions_parts(self)
+        masks = iter(blobs)
+        for frame in cast("list[list[dict[str, Any]]]", header["frames"]):
+            for item in frame:
+                if item["mask"] is not None:
+                    item["mask"]["data"] = base64.b64encode(next(masks)).decode("ascii")
+        return header
+
+
+def coerce_regions(value: object) -> Regions:
+    if isinstance(value, Regions):
+        return value
+    if not isinstance(value, Mapping):
+        raise TypeError("REGION expects Regions or an editable regions object")
+    # Copy before removing mask data, so admitting a literal never changes it.
+    header: dict[str, Any] = json.loads(
+        json.dumps(dict(cast("Mapping[str, object]", value)), allow_nan=False)
+    )
+    blobs: list[bytes] = []
+    try:
+        for frame in header["frames"]:
+            for item in frame:
+                mask = item["mask"]
+                if mask is not None:
+                    blob = base64.b64decode(mask.pop("data"), validate=True)
+                    height, width = mask["shape"]
+                    if type(height) is not int or type(width) is not int or min(height, width) <= 0:
+                        raise ValueError("invalid REGION mask dimensions")
+                    size = height * width // 8 if mask["kind"] == "packed" else height * width * 4
+                    if len(blob) != size:
+                        raise ValueError("REGION mask byte count does not match its dimensions")
+                    blobs.append(blob)
+        encoded = json.dumps(header, sort_keys=True, separators=(",", ":"), allow_nan=False).encode(
+            "ascii"
+        )
+        return decode_regions(
+            b"".join((_MAGIC, len(encoded).to_bytes(4, "little"), encoded, *blobs))
+        )
+    except (AttributeError, TypeError, KeyError) as error:
+        raise ValueError("invalid editable REGION value") from error
+
 
 def encode_regions(value: object) -> bytes:
     if not isinstance(value, Regions):
         raise TypeError("REGION expects Regions")
+    record, blobs = _regions_parts(value)
+    header = json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False).encode(
+        "ascii"
+    )
+    return b"".join((_MAGIC, len(header).to_bytes(4, "little"), header, *blobs))
+
+
+def _regions_parts(value: Regions) -> tuple[dict[str, object], list[bytes]]:
     blobs: list[bytes] = []
     frames: list[list[dict[str, object]]] = []
     for frame in value.frames:
@@ -290,13 +342,7 @@ def encode_regions(value: object) -> bytes:
                 record["mask"] = {"kind": "soft", "shape": list(item.mask.shape)}
             items.append(record)
         frames.append(items)
-    header = json.dumps(
-        {"frames": frames, "image_size": value.image_size},
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-    ).encode("ascii")
-    return b"".join((_MAGIC, len(header).to_bytes(4, "little"), header, *blobs))
+    return {"frames": frames, "image_size": value.image_size}, blobs
 
 
 def decode_regions(data: bytes) -> Regions:
@@ -403,6 +449,7 @@ def register_region_type(registry: TypeRegistry) -> TypeSpec:
         REGION_TYPE,
         encode=encode_regions,
         decode=decode_regions,
+        coerce=coerce_regions,
         meta=_regions_meta,
         validate_encoded=_validate_regions,
         asset_references_complete=True,
@@ -414,6 +461,14 @@ def register_region_type(registry: TypeRegistry) -> TypeSpec:
         render=lambda value: json.dumps(
             [[item.box.to_record() for item in frame] for frame in cast(Regions, value).frames],
             separators=(",", ":"),
+        ).encode("ascii"),
+    )
+    registry.register_rendition(
+        REGION_TYPE,
+        "regions",
+        mime="application/json",
+        render=lambda value: json.dumps(
+            cast(Regions, value).to_record(), separators=(",", ":"), allow_nan=False
         ).encode("ascii"),
     )
     return spec
