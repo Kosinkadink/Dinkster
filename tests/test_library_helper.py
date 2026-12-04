@@ -6166,6 +6166,26 @@ def test_helper_reads_keep_permanent_ownership_through_drain_and_crash(
     assert set(tmp_path.glob("helper-*.lock")) == {unrelated}
     assert unrelated.read_bytes() == b"not a helper lock"
 
+    missing_gate = tmp_path / "missing-gate"
+    with LibraryClient(missing_gate) as warm:
+        (missing_gate / "records-format.lock").unlink()
+        deadline = time.monotonic() + 5.0
+        while True:
+            try:
+                with FileLock(
+                    missing_gate / "records-lifetime.lock", preserve_lock_file=True
+                ).acquire(timeout=0):
+                    break
+            except Timeout:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.02)
+        assert not (missing_gate / "records-format.lock").exists()
+        (missing_gate / "records-format.lock").write_bytes(b"\x00corrupt\n")
+        with pytest.raises(LibraryError) as failed:
+            warm.call("projects.get", id="default")
+        assert failed.value.code == "recovery"
+
 
 @pytest.mark.parametrize("hold_backup", [False, True])
 def test_format_upgrade_backs_up_committed_records(tmp_path: Path, hold_backup: bool) -> None:

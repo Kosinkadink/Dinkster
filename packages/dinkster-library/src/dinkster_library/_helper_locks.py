@@ -270,14 +270,21 @@ def _move_history(
         decision = document["stage"]
         if decision not in {"planned", "building", "starting", "complete", "rolled-back"}:
             raise ValueError("unsupported move decision")
+        source = root == Path(cast("str", move["sourceLibrary"]))
         current = False
+        pending_predecessor: tuple[dict[str, object], str | None] | None = None
         for record in records:
             previous = record.get("move")
             state = record.get("state")
+            if pending_predecessor is not None and previous != pending_predecessor[0]:
+                if pending_predecessor[1] not in {"ordinary", "rolled-back"}:
+                    raise ValueError("incomplete predecessor move")
+                pending_predecessor = None
             if previous is None:
                 if (
                     current
-                    or root != Path(cast("str", move["sourceLibrary"]))
+                    or pending_predecessor is not None
+                    or not source
                     or state
                     not in {
                         "ordinary",
@@ -289,10 +296,29 @@ def _move_history(
                 if current or not isinstance(previous, dict):
                     raise ValueError("invalid predecessor")
                 previous = cast("dict[str, object]", previous)
-                if _move_history(fd, [record], previous, root) != "rolled-back":
-                    raise ValueError("unproven predecessor rollback")
+                outcome = _move_history(fd, [record], previous, root)
+                if outcome == "rolled-back":
+                    pass
+                elif outcome == "complete" and root == Path(cast("str", previous["targetLibrary"])):
+                    prior_source = Path(cast("str", previous["sourceLibrary"]))
+                    descriptor = os.open(
+                        prior_source / "records-format.lock",
+                        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0),
+                    )
+                    try:
+                        retired = read_state(descriptor)
+                    finally:
+                        os.close(descriptor)
+                    if (
+                        retired is None
+                        or retired.get("state") != "retired"
+                        or retired.get("move") != previous
+                    ):
+                        raise ValueError("unretired completed predecessor")
+                else:
+                    raise ValueError("unproven predecessor outcome")
+                pending_predecessor = (previous, cast("str | None", state))
             elif state in {"ordinary", "retired", "rolled-back"}:
-                source = root == Path(cast("str", move["sourceLibrary"]))
                 expected = (
                     ("retired" if source else "ordinary")
                     if decision == "complete"
@@ -300,16 +326,21 @@ def _move_history(
                 )
                 if decision not in {"complete", "rolled-back"} or state != expected:
                     raise ValueError("conflicting move outcome")
-            elif state != (
-                "moving" if root == Path(cast("str", move["sourceLibrary"])) else "prepared"
-            ) and not (
+            elif state != ("moving" if source else "prepared") and not (
                 state == "maintenance"
-                and decision == "rolled-back"
-                and root == Path(cast("str", move["sourceLibrary"]))
+                and (
+                    (decision == "rolled-back" and source)
+                    or (decision == "complete" and not source)
+                )
             ):
                 raise ValueError("unsupported move state")
             if previous == move:
                 current = True
+        if pending_predecessor is not None and pending_predecessor[1] not in {
+            "ordinary",
+            "rolled-back",
+        }:
+            raise ValueError("incomplete predecessor move")
         return cast("str", decision)
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
         raise LibraryError("recovery", "Library coordination history cannot be verified") from error
@@ -647,10 +678,10 @@ class Coordination:
     def needs_drain(self) -> bool:
         probe = NativeLock(self.gate.path)
         try:
-            probe.acquire(time.monotonic())
+            probe.acquire(time.monotonic(), existing=True)
         except LibraryError as error:
             if error.code != "busy":
-                raise
+                return True
         else:
             try:
                 assert probe.fd is not None

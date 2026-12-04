@@ -124,12 +124,20 @@ def test_move_recovery_keeps_committed_source_after_interrupted_control_append(
 
 
 @pytest.mark.parametrize(
-    "publication", ["before", "after", "competitor", "unexpected-file", "unexpected-directory"]
+    "publication",
+    [
+        "before",
+        "after",
+        "prepared-library",
+        "competitor",
+        "unexpected-file",
+        "unexpected-directory",
+    ],
 )
 def test_move_publication_refuses_competing_paths_and_keeps_destination_fenced(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, publication: str
 ) -> None:
-    from dinkster_library import LibraryClient, LibraryError
+    from dinkster_library import EngineLifetime, LibraryClient, LibraryError
     from dinkster_supervisor import environment_move as move
 
     for name in ("XDG_DATA_HOME", "LOCALAPPDATA"):
@@ -139,6 +147,9 @@ def test_move_publication_refuses_competing_paths_and_keeps_destination_fenced(
     first, second = source / "dinkster-library", target / "dinkster-library"
     with LibraryClient(first) as helper:
         committed = helper.call("projects.register", id="saved", name="Committed source")
+    if publication == "prepared-library":
+        (source / "engine-state" / "1").mkdir(parents=True)
+        (source / "engine-state" / "1" / "state.json").write_text('{"library": "source"}\n')
     journal = Journal(
         "move",
         1,
@@ -155,6 +166,12 @@ def test_move_publication_refuses_competing_paths_and_keeps_destination_fenced(
         },
     )
     path = source / "journal" / "move.json"
+    if publication == "prepared-library":
+        journal = replace(
+            journal,
+            relocation=cast("dict[str, object]", journal.relocation)
+            | {"sourceFiles": move._source_files(source, path, journal)},
+        )
     journal.write(path)
     rename = move.durable_rename
     identities: dict[Path, tuple[int, int]] = {}
@@ -173,7 +190,19 @@ def test_move_publication_refuses_competing_paths_and_keeps_destination_fenced(
             target.mkdir()
             competitor = (target.stat().st_dev, target.stat().st_ino)
         rename(staging, destination, replace_existing=replace_existing)
-        if publication == "unexpected-file":
+        if publication == "prepared-library":
+            (target / "environment.json").write_text('{"libraryRoot": "moved"}\n')
+            (target / "store").write_text(f"{store}\n")
+            (target / "engine-state" / "1").mkdir(parents=True)
+            (target / "engine-state" / "1" / "state.json").write_text('{"library": "moved"}\n')
+            for name in (
+                "records.sqlite",
+                "records.sqlite-wal",
+                "records.sqlite-shm",
+                "mounts.toml",
+            ):
+                (second / name).write_bytes(b"prepared-data")
+        elif publication == "unexpected-file":
             (target / "unrelated.txt").write_text("User data, not move data")
         elif publication == "unexpected-directory":
             (target / "unrelated").mkdir()
@@ -213,12 +242,117 @@ def test_move_publication_refuses_competing_paths_and_keeps_destination_fenced(
     move.recover_moves(source)
     if publication == "unexpected-directory":
         assert (target / "unrelated").is_dir()
+    if publication == "prepared-library":
+        assert not (second / "records.sqlite").exists()
+        assert not (second / "records.sqlite-wal").exists()
+        assert move._reusable_target(target)
+        starting = Journal(
+            "move",
+            1,
+            1,
+            "starting",
+            relocation={
+                "sourceRoot": str(source),
+                "targetRoot": str(target),
+                "sourceStore": str(store),
+                "targetStore": str(store),
+                "sourceLibrary": str(first),
+                "targetLibrary": str(second),
+                "transaction": "1" * 32,
+                "sourceLibraryIdentity": [first.stat().st_dev, first.stat().st_ino],
+                "targetLibraryIdentity": [second.stat().st_dev, second.stat().st_ino],
+                "targetFiles": {},
+            },
+        )
+        starting_path = source / "journal" / "move-starting.json"
+        starting.write(starting_path)
+        starting.write(target / "journal" / starting_path.name)
+        with move._library_ownership(starting_path, starting, prepare=True, reuse=True):
+            for name in ("records.sqlite", "records.sqlite-wal", "records.sqlite-shm"):
+                (second / name).write_bytes(b"health-engine-data")
+            engine_state = target / "engine-state" / "1" / "working-1"
+            engine_state.mkdir(parents=True)
+            (engine_state / ".state.lock").touch()
+            (engine_state / "execution.sqlite").write_bytes(b"health-engine-state")
+            with EngineLifetime(second, "a" * 32):
+                engine_lock = second / f"engine-lifetime-{'a' * 32}.lock"
+                identities[engine_lock] = (engine_lock.stat().st_dev, engine_lock.stat().st_ino)
+        move.recover_moves(source)
+        assert not (second / "records.sqlite").exists()
+        assert not (target / "engine-state" / "1" / "working-1" / "execution.sqlite").exists()
+        assert move._reusable_target(target)
     assert all(
         (entry.stat().st_dev, entry.stat().st_ino) == identity
         for entry, identity in identities.items()
     )
     with LibraryClient(first) as helper:
         assert helper.call("projects.get", id="saved") == committed
+    if publication == "after":
+        first_move = Journal(
+            "move",
+            1,
+            1,
+            "building",
+            relocation={
+                "sourceRoot": str(source),
+                "targetRoot": str(target),
+                "sourceStore": str(store),
+                "targetStore": str(store),
+                "sourceLibrary": str(first),
+                "targetLibrary": str(second),
+                "transaction": "e" * 32,
+                "sourceLibraryIdentity": [first.stat().st_dev, first.stat().st_ino],
+                "targetLibraryIdentity": [second.stat().st_dev, second.stat().st_ino],
+            },
+        )
+        first_path = source / "journal" / "move-complete.json"
+        first_move.write(first_path)
+        first_move.write(target / "journal" / first_path.name)
+        with move._library_ownership(first_path, first_move, prepare=True, reuse=True):
+            for item in first.glob("records.sqlite*"):
+                shutil.copy2(item, second / item.name)
+        with move._library_ownership(first_path, first_move) as owners:
+            first_move = replace(first_move, stage="complete")
+            first_move.write(first_path)
+            first_move.write(target / "journal" / first_path.name)
+            move._publish_move_outcome(first_path, first_move, owners, committed=True)
+        third_root = tmp_path / "third"
+        third = third_root / "dinkster-library"
+        third.mkdir(parents=True)
+        second_move = Journal(
+            "move",
+            1,
+            1,
+            "building",
+            relocation={
+                "sourceRoot": str(target),
+                "targetRoot": str(third_root),
+                "sourceStore": str(store),
+                "targetStore": str(store),
+                "sourceLibrary": str(second),
+                "targetLibrary": str(third),
+                "transaction": "f" * 32,
+                "sourceLibraryIdentity": [second.stat().st_dev, second.stat().st_ino],
+                "targetLibraryIdentity": [third.stat().st_dev, third.stat().st_ino],
+            },
+        )
+        second_path = target / "journal" / "move-second.json"
+        second_move.write(second_path)
+        second_move.write(third_root / "journal" / second_path.name)
+        with move._library_ownership(second_path, second_move, prepare=True):
+            for item in second.glob("records.sqlite*"):
+                shutil.copy2(item, third / item.name)
+        with move._library_ownership(second_path, second_move) as owners:
+            second_move = replace(second_move, stage="complete")
+            second_move.write(second_path)
+            second_move.write(third_root / "journal" / second_path.name)
+            move._publish_move_outcome(second_path, second_move, owners, committed=True)
+        for retired_library in (first, second):
+            with pytest.raises(LibraryError) as moved:
+                LibraryClient(retired_library)
+            assert moved.value.code == "moved"
+        with LibraryClient(third) as helper:
+            assert helper.call("projects.get", id="saved") == committed
 
 
 @pytest.mark.parametrize("transaction_recorded", [False, True])

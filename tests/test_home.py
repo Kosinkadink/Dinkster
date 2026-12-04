@@ -3252,14 +3252,15 @@ def test_project_installation_choice_and_usage_share_saved_and_unbound_projects(
             choice = "/supervisor/projects/unassigned-decoy/installation"
             assert (await (await client.get(choice)).json())["root"] == str(roots[0])
             ownership = {
-                path.name: path.stat().st_ino for path in libraries[0].glob("records-*.lock")
+                name: (libraries[0] / name).stat().st_ino
+                for name in ("records-format.lock", "records-lifetime.lock")
             }
-            assert len(ownership) == 2
             for response in await asyncio.gather(*(client.get(choice) for _ in range(5))):
                 assert response.status == 200
                 assert (await response.json())["root"] == str(roots[0])
             assert {
-                path.name: path.stat().st_ino for path in libraries[0].glob("records-*.lock")
+                name: (libraries[0] / name).stat().st_ino
+                for name in ("records-format.lock", "records-lifetime.lock")
             } == ownership
             assert not list(libraries[0].glob("helper-*.lock"))
             assert helper_holds(libraries[0] / "records-lifetime.lock")

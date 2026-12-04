@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 import time
@@ -78,9 +79,10 @@ class Records:
                         "libraryApi": 1,
                     }:
                         raise LibraryError("format", "This library requires newer library code")
-                if (root / "records.sqlite").exists():
+                before = None
+                if os.path.lexists(root / "records.sqlite"):
                     self._coordination.shared()
-                    database_identity(root)
+                    before = database_identity(root)
                 else:
                     self._coordination.exclusive("update")
                 self._connection = sqlite3.connect(
@@ -113,7 +115,8 @@ class Records:
                     pending_retirement = (
                         retire_deleted
                         and db.execute(
-                            "SELECT 1 FROM projects WHERE json_extract(document,'$.deleted')=1 LIMIT 1"
+                            "SELECT 1 FROM projects "
+                            "WHERE json_extract(document,'$.deleted')=1 LIMIT 1"
                         ).fetchone()
                         is not None
                     )
@@ -126,12 +129,19 @@ class Records:
                         and not self._coordination.state.get("backupsPending")
                     ):
                         self.identity = database_identity(root)
+                        if before is not None and self.identity[:2] != before[:2]:
+                            raise LibraryError(
+                                "binding", "The library database changed while opening"
+                            )
                         return
                 # Drain never waits for admission while holding database handles.
                 db.close()
                 self._connection = None
                 if self._coordination.lifetime.shared:
                     self._coordination.exclusive("update")
+                before = (
+                    database_identity(root) if os.path.lexists(root / "records.sqlite") else None
+                )
                 self._connection = sqlite3.connect(
                     root / "records.sqlite",
                     timeout=max(0, self._coordination.deadline - time.monotonic()),
@@ -381,6 +391,8 @@ class Records:
                     db.execute("INSERT INTO coordination_schema VALUES (1)")
                     db.execute("UPDATE metadata SET minimum_code=?", (CODE_VERSION,))
                 self.identity = database_identity(root)
+                if before is not None and self.identity[:2] != before[:2]:
+                    raise LibraryError("binding", "The library database changed while opening")
                 self._coordination.resume(backupsPending=backups_pending)
         except BaseException:
             self.close()
@@ -392,11 +404,12 @@ class Records:
         return self._connection
 
     def needs_drain(self) -> bool:
-        return (
-            self._connection is not None
-            and not self._references.reserved
-            and (database_identity(self.root) != self.identity or self._coordination.needs_drain())
-        )
+        if self._connection is None or self._references.reserved:
+            return False
+        try:
+            return database_identity(self.root) != self.identity or self._coordination.needs_drain()
+        except (OSError, LibraryError):
+            return True
 
     def observe_identity(self) -> None:
         current = database_identity(self.root)

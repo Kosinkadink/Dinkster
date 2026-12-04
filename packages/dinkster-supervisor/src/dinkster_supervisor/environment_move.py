@@ -93,8 +93,13 @@ def copy_tree(
 
 def _retained_lock(name: str) -> bool:
     return (
-        name in COORDINATION_NAMES | {".lock", ".engine.lock"}
-        or re.fullmatch(r"\.working-[a-f0-9]{32}\.lock", name) is not None
+        name
+        in COORDINATION_NAMES | {".lock", ".engine.lock", ".state.lock", "records-references.lock"}
+        or re.fullmatch(
+            r"(?:\.working|engine-lifetime|engine-references)-[a-f0-9]{32}(?:-[a-f0-9]{32})?\.lock",
+            name,
+        )
+        is not None
     )
 
 
@@ -302,22 +307,31 @@ def _remove_data(root: Path, *, retained: set[Path], files: dict[str, str]) -> N
             directory.rmdir()
 
 
+def _verified_rolled_back_markers(target: Path, pending: Path | None = None) -> set[str]:
+    verified: set[str] = set()
+    for marker in journal_paths(target):
+        if marker == pending:
+            continue
+        journal = Journal.read(marker)
+        if journal.stage != "rolled-back" or journal.relocation is None:
+            continue
+        if journal.relocation.get("targetRoot") != str(target):
+            continue
+        source = Path(cast("str", journal.relocation["sourceRoot"]))
+        authority = Journal.read(source / "journal" / marker.name)
+        if authority.stage == "rolled-back" and authority.relocation == journal.relocation:
+            verified.add(marker.relative_to(target).as_posix())
+    return verified
+
+
 def _reusable_target(target: Path, *, pending: Path | None = None) -> bool:
     if target.is_symlink() or not target.is_dir():
         return False
     markers = [marker for marker in journal_paths(target) if marker != pending]
     if not markers:
         return False
-    for marker in markers:
-        journal = Journal.read(marker)
-        if journal.stage != "rolled-back" or journal.relocation is None:
-            return False
-        if journal.relocation["targetRoot"] != str(target):
-            return False
-        source = Path(cast("str", journal.relocation["sourceRoot"]))
-        authority = Journal.read(source / "journal" / marker.name)
-        if authority.stage != "rolled-back" or authority.relocation != journal.relocation:
-            return False
+    if len(_verified_rolled_back_markers(target, pending=pending)) != len(markers):
+        return False
     return all(
         _retained_lock(entry.name) or entry.is_relative_to(target / "journal")
         for entry in target.rglob("*")
@@ -568,6 +582,70 @@ def _clean_source_data(path: Path, journal: Journal) -> None:
     _remove_data(source, retained=retained, files=remaining)
 
 
+def _relocated_library_files(target: Path, target_library: Path) -> set[str]:
+    relative = target_library.relative_to(target)
+    return {
+        (relative / name).as_posix()
+        for name in (
+            "records.sqlite",
+            "records.sqlite-wal",
+            "records.sqlite-shm",
+            "records.sqlite-journal",
+            "library-format.json",
+            "mounts.toml",
+        )
+    }
+
+
+def _owned_target_file(
+    name: str,
+    identity: str,
+    journal: Journal,
+    target: Path,
+    *,
+    retained_markers: set[str],
+) -> bool:
+    if name in retained_markers:
+        return True
+    relocation = cast("dict[str, object]", journal.relocation)
+    relocating = "targetLibrary" in relocation and relocation.get(
+        "sourceLibrary"
+    ) != relocation.get("targetLibrary")
+    library_files: set[str] = (
+        _relocated_library_files(target, Path(cast("str", relocation["targetLibrary"])))
+        if relocating
+        else set()
+    )
+    recorded = relocation.get("targetFiles")
+    if isinstance(recorded, dict):
+        expected = cast("dict[str, str]", recorded)
+        if expected.get(name) == identity:
+            return True
+        if Path(name).is_relative_to(f"engine-state/{journal.target}"):
+            return True
+        return name in library_files
+    source_files = cast("dict[str, str]", relocation.get("sourceFiles", {}))
+    if source_files.get(name) == identity:
+        return True
+    if name in {"environment.json", "store", "current"} | library_files:
+        return True
+    parts = Path(name).parts
+    if name in source_files and (
+        (parts[:1] == ("builds",) and parts[-1] == "pyvenv.cfg")
+        or (parts[:1] == ("engine-state",) and parts[-1] in {"state.json", "owner.json"})
+    ):
+        return True
+    if relocation.get("sourceStore") != relocation.get("targetStore") and len(parts) > 1:
+        builds = {
+            Path(entry).parts[1]
+            for entry in source_files
+            if Path(entry).parts[:1] == ("builds",) and len(Path(entry).parts) > 1
+        }
+        if parts[:1] == ("builds",) and parts[1] in builds:
+            return True
+    return False
+
+
 def _recover(path: Path) -> None:
     journal = Journal.read(path)
     journal = _checked_move(path, journal)
@@ -603,14 +681,22 @@ def _recover(path: Path) -> None:
             stop_engine(target, cast("str", binding["name"]), generation=journal.target)
         with _library_ownership(path, journal) as owners:
             files = _files(target, "journal/" + path.name)
-            expected = cast(
-                "dict[str, str]", relocation.get("targetFiles", relocation.get("sourceFiles", {}))
-            )
-            if any(expected.get(name) != identity for name, identity in files.items()):
+            retained_markers = _verified_rolled_back_markers(target, pending=marker)
+            if any(
+                not _owned_target_file(
+                    name, identity, journal, target, retained_markers=retained_markers
+                )
+                for name, identity in files.items()
+            ):
                 raise EnvironmentError("move destination changed; refusing rollback cleanup")
             if journal.setup_registration is not None:
                 restore_setup_registration(target, journal.setup_registration)
-            _remove_data(target, retained={marker}, files=files)
+            retained = {marker, *(target / entry for entry in retained_markers)}
+            if "targetLibrary" in relocation and relocation.get("sourceLibrary") == relocation.get(
+                "targetLibrary"
+            ):
+                retained.add(Path(cast("str", relocation["targetLibrary"])))
+            _remove_data(target, retained=retained, files=files)
             journal = replace(journal, stage="rolled-back")
             journal.write(path)
             journal.write(marker)
@@ -769,16 +855,26 @@ def _prepare(plan: MovePlan, path: Path, journal: Journal) -> None:
     with _library_ownership(path, journal):
         relocation = cast("dict[str, object]", journal.relocation)
         files = _files(target, "journal/" + path.name)
-        owned = set(cast("dict[str, str]", relocation["sourceFiles"])) | {
-            "environment.json",
-            "store",
-            "current",
-        }
-        if relocating:
+        owned = (
+            set(cast("dict[str, str]", relocation["sourceFiles"]))
+            | {"environment.json", "store", "current"}
+            | _verified_rolled_back_markers(target, pending=target / "journal" / path.name)
+        )
+        if plan.cross_volume:
+            builds = {
+                Path(entry).parts[1]
+                for entry in cast("dict[str, str]", relocation["sourceFiles"])
+                if Path(entry).parts[:1] == ("builds",) and len(Path(entry).parts) > 1
+            }
             owned.update(
-                (plan.target_library / name).relative_to(target).as_posix()
-                for name in ("records.sqlite", "library-format.json")
+                entry
+                for entry in files
+                if len(Path(entry).parts) > 1
+                and Path(entry).parts[0] == "builds"
+                and Path(entry).parts[1] in builds
             )
+        if relocating:
+            owned.update(_relocated_library_files(target, plan.target_library))
         if set(files) - owned:
             raise EnvironmentError("move destination contains unexpected files after preparation")
         journal = replace(journal, relocation=relocation | {"targetFiles": files})
