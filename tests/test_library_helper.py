@@ -5004,7 +5004,10 @@ def test_folder_removal_requires_grants_confirmation_and_no_project_use(
         revision = helper.call("folders.removal.list")["revision"]
         with pytest.raises(LibraryError) as readonly:
             helper.call(
-                "folders.removal.delete", id="film-output", revision=revision, confirmation="output"
+                "folders.removal.delete",
+                id="film-output",
+                revision=revision,
+                confirmation="film-output",
             )
         assert readonly.value.code == "denied"
         assert user_file.read_bytes() == b"user-owned"
@@ -5016,12 +5019,15 @@ def test_folder_removal_requires_grants_confirmation_and_no_project_use(
         revision = helper.call("folders.removal.list")["revision"]
         with pytest.raises(LibraryError) as wrong_name:
             helper.call(
-                "folders.removal.delete", id="film-output", revision=revision, confirmation="film"
+                "folders.removal.delete", id="film-output", revision=revision, confirmation="output"
             )
         assert wrong_name.value.code == "invalid"
         assert user_file.read_bytes() == b"user-owned"
         assert helper.call(
-            "folders.removal.delete", id="film-output", revision=revision, confirmation="output"
+            "folders.removal.delete",
+            id="film-output",
+            revision=revision,
+            confirmation="film-output",
         ) == {"removed": True, "remainingFiles": 0}
         assert not user_folder.exists()
         assert outside_file.read_bytes() == b"keep outside"

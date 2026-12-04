@@ -169,7 +169,7 @@ def folder_rows(
             {
                 "id": identifier,
                 "path": str(path),
-                "name": path.name or str(path),
+                "name": identifier,
                 "writable": mount.get("mode", "read") == "readwrite",
                 "createdByProject": owner[0] if created and owner is not None else None,
                 "usedBy": used_by,

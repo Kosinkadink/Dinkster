@@ -985,7 +985,7 @@ def test_storage_folder_deletion_requires_operator_and_unused_writable_grant(
                     preview = await response.json()
                     row = preview["folders"][0]
                     assert row["createdByProject"] is None and row["files"] == 2
-                    body = {"revision": preview["revision"], "confirmation": "user-added"}
+                    body = {"revision": preview["revision"], "confirmation": "added"}
                     assert (await client.delete(url, headers=operator, json=body)).status == 403
                     helper.call(
                         "folders.grants.patch",
