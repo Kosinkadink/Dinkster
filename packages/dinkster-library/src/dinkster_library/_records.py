@@ -609,7 +609,9 @@ class Records:
                 ):
                     identity = parent.stat(follow_symlinks=False)
                     self.db.execute(
-                        "INSERT INTO created_project_directories VALUES (?,?,?,?)",
+                        "INSERT INTO created_project_directories VALUES (?,?,?,?) "
+                        "ON CONFLICT(path) DO UPDATE SET project=excluded.project,"
+                        "device=excluded.device,inode=excluded.inode",
                         (str(parent), uid, hex(identity.st_dev), hex(identity.st_ino)),
                     )
                 elif not default_files_folder:
