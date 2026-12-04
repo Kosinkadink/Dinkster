@@ -266,8 +266,6 @@ class InputFamilyMember:
         if _STRUCTURAL_ID.fullmatch(self.suffix) is None:
             raise ValueError(f"invalid input family member suffix: {self.suffix!r}")
         input_ids = [input_id for input_id, _ in self.inputs]
-        if not input_ids:
-            raise ValueError(f"input family member {self.suffix!r} requires input mappings")
         if len(set(input_ids)) != len(input_ids):
             raise ValueError(f"input family member {self.suffix!r} has duplicate input mappings")
         for input_id in input_ids:
