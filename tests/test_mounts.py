@@ -1763,6 +1763,41 @@ def test_mount_entries_search_names_matching_folders_at_any_depth(tmp_path: Path
     run_scenario(scenario())
 
 
+def test_image_folder_count_includes_image_written_after_empty_listing(tmp_path: Path) -> None:
+    import io
+
+    from PIL import Image
+
+    root = tmp_path / "images"
+    root.mkdir()
+    table = MountTable(tmp_path / "mounts.json")
+    table.add(MountDef("images", root, mode="readwrite"))
+    table.scan("images")
+
+    async def scenario() -> None:
+        client = await make_client(MountService(table))
+        try:
+            params = {"kind": "media/image", "recursive": "false", "limit": "1"}
+            empty = await (await client.get("/api/mounts/images/entries", params=params)).json()
+            assert empty["total"] == 0
+            encoded = io.BytesIO()
+            Image.new("RGBA", (3, 2), (19, 37, 89, 127)).save(encoded, "PNG")
+            encoded.seek(0)
+            AssetWriter(table).save_named_stream(
+                {"mount": "images", "prefix": "alpha.png"},
+                encoded,
+                media_type="image/png",
+                limit=len(encoded.getbuffer()),
+            )
+            listed = await (await client.get("/api/mounts/images/entries", params=params)).json()
+            assert listed["total"] == 1
+            assert [entry["name"] for entry in listed["entries"]] == ["alpha.png"]
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
 def test_generic_mount_entries_read_kinds_from_files_and_folders(tmp_path: Path) -> None:
     root = tmp_path / "library"
     seed(
