@@ -2046,7 +2046,9 @@ class Output:
     """An item count, its input source, or a formula, separate from the type.
     File-derived formula answers are estimates, not document-known counts.
     Editor metadata only: never an execution value or part of cache identity."""
-    media_facts: Mapping[str, Formula] = field(default_factory=dict, hash=False)
+    media_facts: Mapping[str, Formula] = field(
+        default_factory=lambda: cast("Mapping[str, Formula]", MappingProxyType({})), hash=False
+    )
     """Pre-run media facts over held inputs, never execution values or cache identity."""
 
     def __post_init__(self) -> None:
@@ -2055,12 +2057,12 @@ class Output:
         _validate_media_policy(self.alpha_policy, self.mask_polarity, self.mask_semantic)
         check_text_or_formula(self.label, f"output {self.id} label")
         check_flag_or_formula(self.visible, f"output {self.id} visible")
-        if not isinstance(self.media_facts, Mapping):
+        if not isinstance(cast("object", self.media_facts), Mapping):
             raise ValueError(f"output {self.id}: media_facts must be a mapping")
         for name, formula in self.media_facts.items():
             if name not in {"width", "height", "frames", "fps", "duration"}:
                 raise ValueError(f"output {self.id}: unknown media fact {name}")
-            if not isinstance(formula, Formula) or formula.fallback is not None:
+            if not isinstance(cast("object", formula), Formula) or formula.fallback is not None:
                 raise ValueError(f"output {self.id}: media facts need formulas without fallbacks")
         object.__setattr__(self, "media_facts", MappingProxyType(dict(self.media_facts)))
         if type(self.preview) is not bool:
