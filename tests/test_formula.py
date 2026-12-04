@@ -25,7 +25,7 @@ from dinkster_schema.formula import (
 )
 
 VECTORS = Path(__file__).parent / "fixtures" / "formula_v1.json"
-VECTORS_SHA256 = "10c79408b7e860dcd8d189e09a6197c393ca387425be1030c03c60518607f098"
+VECTORS_SHA256 = "4c6b0f465a8befc2b00798121b76aabf12488ed9bc30a54143b1a6a3461e8687"
 
 
 def _decode(data: object) -> object:
@@ -132,6 +132,23 @@ def test_engine_gives_every_vector_answer() -> None:
         if (problem := _run(case)) is not None
     ]
     assert not mismatches, "\n".join(mismatches[:50])
+
+
+def test_sizes_rejects_malformed_host_facts_without_claiming_known_sizes() -> None:
+    scope = FormulaScope(names={"items": "group"})
+    sizes = parse_formula("sizes(items)", scope)
+    known = parse_formula("known(sizes(items))", scope)
+    second = parse_formula("sizes(items)[1]", scope)
+    for fact in ("512 x 512", 512, None, True, {}, [512, 512], [None], [["512 x 512"]], [UNKNOWN]):
+        values = FormulaValues(facts={("sizes", "items"): fact})
+        assert sizes.evaluate(values) is UNKNOWN
+        assert known.evaluate(values) is False
+        assert second.evaluate(values) is UNKNOWN
+    for fact in (["512 x 512", "768 x 512"], ("512 x 512", "768 x 512")):
+        values = FormulaValues(facts={("sizes", "items"): fact})
+        assert sizes.evaluate(values) == ("512 x 512", "768 x 512")
+        assert known.evaluate(values) is True
+        assert second.evaluate(values) == "768 x 512"
 
 
 def test_group_keys_preserve_member_identity_order_and_unknown_state() -> None:
