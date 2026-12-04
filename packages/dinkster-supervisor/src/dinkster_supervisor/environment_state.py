@@ -375,9 +375,49 @@ def write_document(path: Path, value: dict[str, object]) -> None:
     atomic_write(path, json.dumps(value, indent=2, sort_keys=True, ensure_ascii=True) + "\n")
 
 
-def durable_rename(source: Path, destination: Path) -> None:
+def durable_rename(source: Path, destination: Path, *, replace_existing: bool = True) -> None:
     """Publish a same-volume move and flush both affected directory entries."""
-    os.rename(source, destination)
+    if replace_existing:
+        os.rename(source, destination)
+    else:
+        import ctypes
+        import sys
+
+        if os.name == "nt":
+            from ctypes import wintypes
+
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            move = kernel.MoveFileExW
+            move.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
+            move.restype = wintypes.BOOL
+            # WRITE_THROUGH without REPLACE_EXISTING or COPY_ALLOWED.
+            if not move(str(source), str(destination), 0x8):
+                raise ctypes.WinError(ctypes.get_last_error())
+        else:
+            native = ctypes.CDLL(None, use_errno=True)
+            if sys.platform == "linux":
+                rename = getattr(native, "renameat2", None)
+                arguments = (-100, os.fsencode(source), -100, os.fsencode(destination), 1)
+                types = [
+                    ctypes.c_int,
+                    ctypes.c_char_p,
+                    ctypes.c_int,
+                    ctypes.c_char_p,
+                    ctypes.c_uint,
+                ]
+            elif sys.platform == "darwin":
+                rename = getattr(native, "renamex_np", None)
+                arguments = (os.fsencode(source), os.fsencode(destination), 0x4)
+                types = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+            else:
+                rename = None
+            if rename is None:
+                raise EnvironmentError("atomic no-replace directory publication is unavailable")
+            rename.argtypes = types
+            rename.restype = ctypes.c_int
+            if rename(*arguments):
+                number = ctypes.get_errno()
+                raise OSError(number, os.strerror(number), str(destination))
     if os.name != "nt":
         for parent in {source.parent, destination.parent}:
             directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)

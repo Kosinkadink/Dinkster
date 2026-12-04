@@ -152,7 +152,12 @@ def _library_binding(source: Path, target: Path) -> tuple[Path, Path]:
 
 @contextmanager
 def _library_ownership(
-    path: Path, journal: Journal, *, prepare: bool = False
+    path: Path,
+    journal: Journal,
+    *,
+    prepare: bool = False,
+    unpublished: Path | None = None,
+    reuse: bool = False,
 ) -> Generator[dict[str, Coordination]]:
     _checked_move(path, journal)
     authorization = _move_authorization(path, journal)
@@ -161,10 +166,17 @@ def _library_ownership(
         return
     deadline = time.monotonic() + 30
     owners = {
-        key: Coordination(Path(cast("str", authorization[key])))
+        key: Coordination(
+            unpublished
+            if key == "targetLibrary" and unpublished is not None
+            else Path(cast("str", authorization[key]))
+        )
         for key in ("sourceLibrary", "targetLibrary")
     }
-    ordered = sorted(owners.values(), key=lambda owner: os.path.normcase(str(owner.root)))
+    ordered = [
+        owners[key]
+        for key in sorted(owners, key=lambda key: os.path.normcase(cast("str", authorization[key])))
+    ]
     damaged: set[Path] = set()
     try:
         for owner in ordered:
@@ -180,7 +192,7 @@ def _library_ownership(
             ]:
                 raise EnvironmentError("move library directory identity changed")
             owner.deadline = deadline
-            owner.gate.acquire(deadline, existing=not prepare)
+            owner.gate.acquire(deadline, existing=not prepare or reuse)
             assert owner.gate.fd is not None
             if prepare:
                 owner.state = read_state(owner.gate.fd) or {}
@@ -192,6 +204,15 @@ def _library_ownership(
         _checked_move(path, journal)
         if prepare:
             owners["sourceLibrary"].validate()
+            target = owners["targetLibrary"]
+            if reuse:
+                previous = target.state.get("move")
+                if not isinstance(previous, dict) or target.state.get("state") != "rolled-back":
+                    raise EnvironmentError("retained move destination ownership cannot be verified")
+                assert target.gate.fd is not None
+                read_move_state(
+                    target.gate.fd, move=cast("dict[str, object]", previous), root=target.root
+                )
             if (
                 owners["targetLibrary"].state
                 and owners["targetLibrary"].state.get("state") != "rolled-back"
@@ -213,7 +234,7 @@ def _library_ownership(
                 owners[key].publish(state, move=authorization)
         for owner in ordered:
             owner.lifetime.shared = False
-            owner.lifetime.acquire(deadline, existing=not prepare)
+            owner.lifetime.acquire(deadline, existing=not prepare or reuse)
         _checked_move(path, journal)
         for key, owner in owners.items():
             entry = owner.root.stat(follow_symlinks=False)
@@ -268,10 +289,10 @@ def _remove_data(root: Path, *, retained: set[Path]) -> None:
             os.close(descriptor)
 
 
-def _reusable_target(target: Path) -> bool:
+def _reusable_target(target: Path, *, pending: Path | None = None) -> bool:
     if target.is_symlink() or not target.is_dir():
         return False
-    markers = list(journal_paths(target))
+    markers = [marker for marker in journal_paths(target) if marker != pending]
     if not markers:
         return False
     for marker in markers:
@@ -630,19 +651,23 @@ def recover_moves(root: Path) -> None:
 
 def _prepare(plan: MovePlan, path: Path, journal: Journal) -> None:
     source, target = plan.source, plan.target
-    if target.exists():
+    relocating = plan.source_library != plan.target_library
+    if relocating and not cast("dict[str, object]", journal.relocation).get("transaction"):
+        raise EnvironmentError("move preparation requires a library transaction")
+    reuse = target.exists()
+    reservation = target if reuse else target.parent / (".dinkster-move-" + path.stem)
+    if reuse:
         if not _reusable_target(target):
             raise EnvironmentError("move destination appeared after planning")
-        journal.write(target / "journal" / path.name)
     else:
-        reservation = target.parent / (".dinkster-move-" + path.stem)
         reservation.mkdir()
-        journal.write(reservation / "journal" / path.name)
-        durable_rename(reservation, target)
-    if plan.source_library != plan.target_library:
+    unpublished = None
+    if relocating:
         plan.source_library.mkdir(parents=True, exist_ok=True)
-        plan.target_library.mkdir(parents=True, exist_ok=True)
-        first, second = plan.source_library.stat(), plan.target_library.stat()
+        library = reservation / plan.target_library.relative_to(target)
+        library.mkdir(parents=True, exist_ok=True)
+        first, second = plan.source_library.stat(), library.stat()
+        unpublished = None if reuse else library
         journal = replace(
             journal,
             relocation=cast("dict[str, object]", journal.relocation)
@@ -652,8 +677,39 @@ def _prepare(plan: MovePlan, path: Path, journal: Journal) -> None:
             },
         )
         journal.write(path)
-        journal.write(target / "journal" / path.name)
-    with _library_ownership(path, journal, prepare=True):
+    journal.write(reservation / "journal" / path.name)
+    with _library_ownership(
+        path, journal, prepare=True, unpublished=unpublished, reuse=reuse
+    ) as owners:
+        if reuse:
+            if not _reusable_target(target, pending=target / "journal" / path.name):
+                raise EnvironmentError("retained move destination changed during preparation")
+        else:
+            marker = reservation / "journal" / path.name
+            staged = Journal.read(marker)
+            if (
+                marker.resolve() != marker
+                or _move_identity(staged) != _move_identity(journal)
+                or staged.stage != journal.stage
+            ):
+                raise EnvironmentError("unpublished move reservation authority changed")
+            for owner in owners.values():
+                for lock in (owner.gate, owner.lifetime):
+                    assert lock.fd is not None
+                    os.fsync(lock.fd)
+            _sync_tree(reservation)
+            durable_rename(reservation, target, replace_existing=False)
+            if relocating:
+                owner = owners["targetLibrary"]
+                owner.root = plan.target_library
+                owner.gate.path = owner.root / "records-format.lock"
+                owner.lifetime.path = owner.root / "records-lifetime.lock"
+                for lock in (owner.gate, owner.lifetime):
+                    assert lock.fd is not None
+                    held, current = os.fstat(lock.fd), lock.path.stat(follow_symlinks=False)
+                    if (held.st_dev, held.st_ino) != (current.st_dev, current.st_ino):
+                        raise EnvironmentError("published library coordination identity changed")
+            _checked_move(path, journal)
         journal = replace(
             journal,
             relocation=cast("dict[str, object]", journal.relocation)

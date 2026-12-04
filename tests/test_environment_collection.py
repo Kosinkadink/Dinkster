@@ -115,9 +115,81 @@ def test_move_recovery_keeps_committed_source_after_interrupted_control_append(
     assert Journal.read(path).stage == "rolled-back"
 
 
+@pytest.mark.parametrize("competing_destination", [False, True])
+def test_move_publication_refuses_competing_paths_and_keeps_destination_fenced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, competing_destination: bool
+) -> None:
+    from dinkster_library import LibraryClient, LibraryError
+    from dinkster_supervisor import environment_move as move
+
+    for name in ("XDG_DATA_HOME", "LOCALAPPDATA"):
+        monkeypatch.setenv(name, str(tmp_path / "account"))
+    move.registry_path().parent.mkdir(parents=True)
+    source, target, store = tmp_path / "source", tmp_path / "target", tmp_path / "store"
+    first, second = source / "dinkster-library", target / "dinkster-library"
+    with LibraryClient(first) as helper:
+        committed = helper.call("projects.register", id="saved", name="Committed source")
+    journal = Journal(
+        "move",
+        1,
+        1,
+        "building",
+        relocation={
+            "sourceRoot": str(source),
+            "targetRoot": str(target),
+            "sourceStore": str(store),
+            "targetStore": str(store),
+            "sourceLibrary": str(first),
+            "targetLibrary": str(second),
+            "transaction": "d" * 32,
+        },
+    )
+    path = source / "journal" / "move.json"
+    journal.write(path)
+    rename = move.durable_rename
+    identities: dict[Path, tuple[int, int]] = {}
+    competitor: tuple[int, int] | None = None
+
+    def interrupted(staging: Path, destination: Path, *, replace_existing: bool = True) -> None:
+        nonlocal competitor
+        for entry in (staging / "dinkster-library").glob("*.lock"):
+            identities[second / entry.name] = (entry.stat().st_dev, entry.stat().st_ino)
+        if competing_destination:
+            target.mkdir()
+            competitor = (target.stat().st_dev, target.stat().st_ino)
+        rename(staging, destination, replace_existing=replace_existing)
+        raise RuntimeError("interrupted after publication")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(move, "durable_rename", interrupted)
+        with pytest.raises(FileExistsError if competing_destination else RuntimeError):
+            move._prepare(
+                move.MovePlan(source, target, store, store, 1, {}, first, second), path, journal
+            )
+    if competing_destination:
+        assert (target.stat().st_dev, target.stat().st_ino) == competitor
+        assert not list(target.iterdir())
+        with LibraryClient(second) as helper:
+            acknowledged = helper.call("projects.register", id="saved", name="Competing owner")
+            with pytest.raises(EnvironmentError, match="cannot read"):
+                move.recover_moves(source)
+            assert helper.call("projects.get", id="saved") == acknowledged
+        return
+    assert len(identities) == 2
+    with pytest.raises(LibraryError, match="recovered"):
+        LibraryClient(second)
+    move.recover_moves(source)
+    assert all(
+        (entry.stat().st_dev, entry.stat().st_ino) == identity
+        for entry, identity in identities.items()
+    )
+    with LibraryClient(first) as helper:
+        assert helper.call("projects.get", id="saved") == committed
+
+
 @pytest.mark.parametrize("transaction_recorded", [False, True])
 def test_move_recovery_preserves_destination_writes_before_library_fencing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, transaction_recorded: bool
+    tmp_path: Path, transaction_recorded: bool
 ) -> None:
     from dinkster_library import LibraryClient
     from dinkster_supervisor import environment_move as move
@@ -127,7 +199,6 @@ def test_move_recovery_preserves_destination_writes_before_library_fencing(
     first, second = source / "dinkster-library", target / "dinkster-library"
     with LibraryClient(first) as helper:
         original = helper.call("projects.register", id="source-saved", name="Source committed")
-    plan = move.MovePlan(source, target, store, store, 1, {}, first, second)
     journal = Journal(
         "move",
         1,
@@ -145,16 +216,9 @@ def test_move_recovery_preserves_destination_writes_before_library_fencing(
     )
     path = source / "journal" / "move.json"
     journal.write(path)
-    rename = move.durable_rename
-
-    def interrupted(first: Path, second: Path) -> None:
-        rename(first, second)
-        raise RuntimeError("interrupted before library fencing")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(move, "durable_rename", interrupted)
-        with pytest.raises(RuntimeError, match="interrupted before library fencing"):
-            move._prepare(plan, path, journal)
+    # Older tools exposed this marker before recording identities or fencing.
+    target.mkdir()
+    journal.write(target / "journal" / path.name)
     with LibraryClient(second) as helper:
         committed = helper.call(
             "projects.register", id="destination-saved", name="Destination committed"

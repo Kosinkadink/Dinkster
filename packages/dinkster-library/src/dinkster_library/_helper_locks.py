@@ -39,14 +39,17 @@ class NativeLock:
         if self.path.is_symlink() or self.path.is_junction():
             raise LibraryError("storage", "Library coordination must not use linked files")
         try:
-            fd = os.open(
-                self.path,
-                os.O_RDWR
-                | (0 if existing else os.O_CREAT)
-                | getattr(os, "O_NOFOLLOW", 0)
-                | getattr(os, "O_NONBLOCK", 0)
-                | getattr(os, "O_BINARY", 0),
-                0o600,
+            fd = (
+                _windows_open(self.path, existing=existing)
+                if os.name == "nt"
+                else os.open(
+                    self.path,
+                    os.O_RDWR
+                    | (0 if existing else os.O_CREAT)
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_NONBLOCK", 0),
+                    0o600,
+                )
             )
         except FileNotFoundError as error:
             if not existing:
@@ -106,6 +109,39 @@ class NativeLock:
 
     def __exit__(self, *_: object) -> None:
         self.release()
+
+
+def _windows_open(path: Path, *, existing: bool) -> int:
+    """Retain native ownership while its unpublished parent becomes public."""
+    if sys.platform != "win32":
+        raise OSError(errno.ENOSYS, "Windows native file access is unavailable")
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    create.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    # Share deletion permits parent publication, not a product unlink/replace.
+    handle = create(str(path), 0xC0000000, 0x7, None, 3 if existing else 4, 0x00200080, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return msvcrt.open_osfhandle(handle, os.O_BINARY)
+    except BaseException:
+        kernel.CloseHandle(handle)
+        raise
 
 
 def _windows_shared(fd: int) -> bool:
