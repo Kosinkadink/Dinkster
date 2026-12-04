@@ -24,6 +24,28 @@ from .environment_state import (
     read_document,
 )
 
+_PASSTHROUGH_LIBRARY_CODES = frozenset(
+    {"moved", "recovery", "busy", "locking", "migration", "cutover"}
+)
+
+
+def _admit_without_database(library: Path, *, wait_notice: bool = True) -> bool:
+    if (library / "records-format.lock").is_file():
+        import os
+
+        from dinkster_library._helper_locks import Coordination
+
+        coord = Coordination(
+            library,
+            environment=(
+                {**os.environ, "DINKSTER_LIBRARY_WAIT_NOTICE": "1"} if wait_notice else os.environ
+            ),
+        )
+        with coord.admission():
+            pass
+        return coord.wait_noticed
+    return False
+
 
 def library_list(
     root: Path,
@@ -53,29 +75,24 @@ def library_list(
     if kind == "workflows":
         arguments["mediaType"] = "application/x-dinkster-workflow+json"
     try:
-        try:
-            (Path(configured) / "records.sqlite").stat()
-        except FileNotFoundError:
-            try:
-                (Path(configured) / "library.sqlite").stat()
-            except FileNotFoundError:
-                if (Path(configured) / "records-format.lock").is_file():
-                    import os
-
-                    from dinkster_library._helper_locks import Coordination
-
-                    with Coordination(
-                        Path(configured),
-                        environment={**os.environ, "DINKSTER_LIBRARY_WAIT_NOTICE": "1"},
-                    ).admission():
-                        pass
+        library_path = Path(configured)
+        already_noticed = False
+        if not any(
+            (library_path / name).is_file() for name in ("records.sqlite", "library.sqlite")
+        ):
+            already_noticed = _admit_without_database(library_path)
+            if not any(
+                (library_path / name).is_file() for name in ("records.sqlite", "library.sqlite")
+            ):
                 return {"kind": kind, keys[kind]: [], "cursor": None}
         with LibraryClient(
-            Path(configured), command=library_command(root, {}, acquire=False), wait_notice=True
+            library_path,
+            command=library_command(root, {}, acquire=False),
+            wait_notice=not already_noticed,
         ) as helper:
             return {"kind": kind, **helper.call(operations[kind], **arguments)}
     except LibraryError as error:
-        if error.code in {"moved", "recovery", "busy", "locking", "migration", "cutover"}:
+        if error.code in _PASSTHROUGH_LIBRARY_CODES:
             raise EnvironmentError(str(error)) from error
         raise EnvironmentError(
             "By the way, these projects and files cannot be shown with the installed tools."
@@ -163,6 +180,7 @@ def project_environment(
     preflight: bool = False,
     revision: int | None = None,
     apply: bool = False,
+    wait_notice: bool = True,
 ) -> dict[str, object]:
     """Read authoritative project ownership or select a preflighted local environment."""
     from dinkster_library import LibraryClient, LibraryError
@@ -172,22 +190,17 @@ def project_environment(
     from .environment_tools import library_command
 
     configured = library_root(root)
+    already_noticed = not wait_notice
     if configured and not any(
         (Path(configured) / name).is_file() for name in ("records.sqlite", "library.sqlite")
     ):
-        if (Path(configured) / "records-format.lock").is_file():
-            import os
-
-            from dinkster_library._helper_locks import Coordination
-
-            try:
-                with Coordination(
-                    Path(configured),
-                    environment={**os.environ, "DINKSTER_LIBRARY_WAIT_NOTICE": "1"},
-                ).admission():
-                    pass
-            except LibraryError as error:
-                raise EnvironmentError(str(error)) from error
+        try:
+            already_noticed = (
+                _admit_without_database(Path(configured), wait_notice=wait_notice)
+                or already_noticed
+            )
+        except LibraryError as error:
+            raise EnvironmentError(str(error)) from error
     if not configured or not any(
         (Path(configured) / name).is_file() for name in ("records.sqlite", "library.sqlite")
     ):
@@ -218,7 +231,9 @@ def project_environment(
         acquire=False,
     )
     try:
-        with LibraryClient(Path(configured), command=command, wait_notice=True) as helper:
+        with LibraryClient(
+            Path(configured), command=command, wait_notice=not already_noticed
+        ) as helper:
             raw = helper.call("projects.get", id=identifier)["project"]
             if raw is None or cast("dict[str, object]", raw)["deleted"]:
                 raise EnvironmentError("project is unavailable")
@@ -279,8 +294,19 @@ def library_api_impact(root: Path, low: int, high: int) -> list[str]:
     if not 0 < low <= high:
         raise EnvironmentError("supported API range must be positive and ordered")
     configured = library_root(root)
-    if not configured or not (Path(configured) / "records.sqlite").is_file():
+    if not configured:
         return []
+    if not (Path(configured) / "records.sqlite").is_file():
+        try:
+            _admit_without_database(Path(configured))
+        except LibraryError as error:
+            if error.code in _PASSTHROUGH_LIBRARY_CODES:
+                raise EnvironmentError(str(error)) from error
+            raise EnvironmentError(
+                f"Cannot check snapshots before updating tools: {error}"
+            ) from error
+        if not (Path(configured) / "records.sqlite").is_file():
+            return []
     messages: list[str] = []
     try:
         with LibraryClient(
@@ -304,7 +330,11 @@ def library_api_impact(root: Path, low: int, high: int) -> list[str]:
                 cursor = page["cursor"]
                 if cursor is None:
                     break
-    except (LibraryError, EnvironmentError) as error:
+    except LibraryError as error:
+        if error.code in _PASSTHROUGH_LIBRARY_CODES:
+            raise EnvironmentError(str(error)) from error
+        raise EnvironmentError(f"Cannot check snapshots before updating tools: {error}") from error
+    except EnvironmentError as error:
         raise EnvironmentError(f"Cannot check snapshots before updating tools: {error}") from error
     return messages
 

@@ -2601,8 +2601,10 @@ async def handle_nodes(request: web.Request) -> web.Response:
         try:
             needs = await project_needs(request, request.query["project"])
         except LibraryError as error:
+            from dinkster_library.http_routes import library_error_body
+
             status = {"missing": 404, "invalid": 400}.get(error.code, 503)
-            return web.json_response({"error": str(error)}, status=status)
+            return web.json_response(library_error_body(error), status=status)
         enabled = {
             CORE_PACK_ID,
             *cast("list[str]", needs["extra"]),
@@ -2997,7 +2999,9 @@ async def handle_pack_settings_get(request: web.Request) -> web.Response:
     try:
         values = await asyncio.to_thread(request.app[PACK_SETTINGS_KEY].read, pack_id, schema)
     except LibraryError as exc:
-        return web.json_response({"error": str(exc)}, status=503)
+        from dinkster_library.http_routes import library_error_body
+
+        return web.json_response(library_error_body(exc), status=503)
     except ValueError as exc:
         return web.json_response({"error": str(exc)}, status=500)
     return web.json_response(_pack_settings_wire(pack_id, info, schema, values))
@@ -3016,7 +3020,11 @@ async def handle_pack_settings_put(request: web.Request) -> web.Response:
             cast(Mapping[str, object], body),
         )
     except LibraryError as exc:
-        return web.json_response({"error": str(exc)}, status=409 if exc.code == "stale" else 503)
+        from dinkster_library.http_routes import library_error_body
+
+        return web.json_response(
+            library_error_body(exc, mutating=True), status=409 if exc.code == "stale" else 503
+        )
     except (json.JSONDecodeError, ValueError) as exc:
         return web.json_response({"error": str(exc)}, status=400)
     except OSError as exc:

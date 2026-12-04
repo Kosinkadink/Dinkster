@@ -1640,7 +1640,15 @@ async def handle_asset_catalog(request: web.Request) -> web.Response:
             limit=limit + 1,
             after=after,
         )
-    except AssetError:
+    except AssetError as exc:
+        from dinkster_library import LibraryError
+        from dinkster_library.http_routes import ERROR_STATUS, library_error_body
+
+        if isinstance(exc.__cause__, LibraryError):
+            return web.json_response(
+                library_error_body(exc.__cause__),
+                status=ERROR_STATUS.get(exc.__cause__.code, 503),
+            )
         return _json_error(400, "invalid asset kind")
     assets: list[dict[str, object]] = []
     for observations in groups[:limit]:
@@ -1969,6 +1977,19 @@ def _require_scope(value: object) -> str:
     return value.strip()
 
 
+def _unwrap_library_error(exc: BaseException, *, mutating: bool = False) -> web.Response | None:
+    from dinkster_library import LibraryError
+    from dinkster_library.http_routes import ERROR_STATUS, library_error_body
+
+    cause = exc if isinstance(exc, LibraryError) else exc.__cause__
+    if isinstance(cause, LibraryError):
+        return web.json_response(
+            library_error_body(cause, mutating=mutating),
+            status=ERROR_STATUS.get(cause.code, 503),
+        )
+    return None
+
+
 async def handle_library_create(request: web.Request) -> web.Response:
     library = request.app[LIBRARY_KEY]
     body = await json_body(request)
@@ -1976,11 +1997,6 @@ async def handle_library_create(request: web.Request) -> web.Response:
     digest = body.get("digest")
     if not isinstance(digest, str) or not is_digest(digest):
         return _json_error(400, "digest must be 'blake3:<64 hex>'")
-    await require_asset_read(request, digest, scope=scope)
-    if not await asyncio.to_thread(library.vault.has, digest):
-        # Membership is scoped but presence is not fabricated: a record
-        # must point at bytes this instance actually holds - upload first.
-        return _json_error(409, "digest not held here: upload the bytes first")
     name = body.get("name", "")
     media_type = body.get("mediaType", "")
     folder = body.get("folder", "")
@@ -1989,22 +2005,29 @@ async def handle_library_create(request: web.Request) -> web.Response:
     labels = _string_labels(body.get("labels", []))
     if labels is None:
         return _json_error(400, "labels must be a list of strings")
-    if (
-        _base_media_type(cast(str, media_type)) == IMAGE_DOCUMENT_MEDIA_TYPE
-        and await asyncio.to_thread(library.store.get_dependencies, digest) is None
-    ):
-        return _json_error(409, "image document must be adopted before it enters the library")
+    from dinkster_library import LibraryError
+
     from .projects import validate_project, workflow_project, workflow_record_wire
 
-    project = (
-        await workflow_project(request, body | {"scope": scope})
-        if media_type
-        in {"application/x-dinkster-workflow+json", "application/x-dinkster-board+json"}
-        else None
-    )
-    if project is None and "project" in body:
-        await validate_project(request, body["project"])
     try:
+        await require_asset_read(request, digest, scope=scope)
+        if not await asyncio.to_thread(library.vault.has, digest):
+            # Membership is scoped but presence is not fabricated: a record
+            # must point at bytes this instance actually holds - upload first.
+            return _json_error(409, "digest not held here: upload the bytes first")
+        if (
+            _base_media_type(cast(str, media_type)) == IMAGE_DOCUMENT_MEDIA_TYPE
+            and await asyncio.to_thread(library.store.get_dependencies, digest) is None
+        ):
+            return _json_error(409, "image document must be adopted before it enters the library")
+        project = (
+            await workflow_project(request, body | {"scope": scope})
+            if media_type
+            in {"application/x-dinkster-workflow+json", "application/x-dinkster-board+json"}
+            else None
+        )
+        if project is None and "project" in body:
+            await validate_project(request, body["project"])
         record = await asyncio.to_thread(
             library.store.create,
             scope,
@@ -2015,9 +2038,14 @@ async def handle_library_create(request: web.Request) -> web.Response:
             folder=cast(str, folder),
             project=project,
         )
-    except AssetError as exc:
-        return _json_error(400, str(exc))
-    wire = await workflow_record_wire(request, record, project=project)
+        wire = await workflow_record_wire(request, record, project=project)
+    except (AssetError, StaleRevision, web.HTTPException, LibraryError) as exc:
+        unwrapped = _unwrap_library_error(exc, mutating=True)
+        if unwrapped is not None:
+            return unwrapped
+        if isinstance(exc, AssetError):
+            return _json_error(400, str(exc))
+        raise
     return web.json_response(wire, status=201)
 
 
@@ -2077,12 +2105,20 @@ async def handle_library_get(request: web.Request) -> web.Response:
     scope = _require_scope(request.query.get("scope"))
     if not principal_for(request).allows_in(scope, "assets:read"):
         return _json_error(404, "no such record")
-    record = await asyncio.to_thread(library.store.get, scope, request.match_info["record_id"])
-    if record is None:
-        return _json_error(404, "no such record")
+    from dinkster_library import LibraryError
+
     from .projects import workflow_record_wire
 
-    return web.json_response(await workflow_record_wire(request, record))
+    try:
+        record = await asyncio.to_thread(library.store.get, scope, request.match_info["record_id"])
+        if record is None:
+            return _json_error(404, "no such record")
+        return web.json_response(await workflow_record_wire(request, record))
+    except (AssetError, web.HTTPException, LibraryError) as exc:
+        unwrapped = _unwrap_library_error(exc)
+        if unwrapped is not None:
+            return unwrapped
+        raise
 
 
 async def handle_library_update(request: web.Request) -> web.Response:
@@ -2093,12 +2129,8 @@ async def handle_library_update(request: web.Request) -> web.Response:
     if not isinstance(revision, int) or isinstance(revision, bool):
         return _json_error(400, "revision is required (optimistic concurrency)")
     digest = body.get("digest")
-    if digest is not None:
-        if not isinstance(digest, str) or not is_digest(digest):
-            return _json_error(400, "digest must be 'blake3:<64 hex>'")
-        await require_asset_read(request, digest, scope=scope)
-        if not await asyncio.to_thread(library.vault.has, digest):
-            return _json_error(409, "digest not held here: upload the bytes first")
+    if digest is not None and (not isinstance(digest, str) or not is_digest(digest)):
+        return _json_error(400, "digest must be 'blake3:<64 hex>'")
     name = body.get("name")
     media_type = body.get("mediaType")
     folder = body.get("folder")
@@ -2110,38 +2142,46 @@ async def handle_library_update(request: web.Request) -> web.Response:
         labels = _string_labels(body.get("labels"))
         if labels is None:
             return _json_error(400, "labels must be a list of strings")
-    current = await asyncio.to_thread(library.store.get, scope, request.match_info["record_id"])
-    if current is not None:
-        target_digest = digest if digest is not None else current.digest
-        target_media_type = media_type if media_type is not None else current.media_type
-        if (
-            _base_media_type(target_media_type) == IMAGE_DOCUMENT_MEDIA_TYPE
-            and await asyncio.to_thread(library.store.get_dependencies, target_digest) is None
-        ):
-            return _json_error(409, "image document must be adopted before it enters the library")
+    from dinkster_library import LibraryError
+
     from .projects import PROJECTS_KEY, validate_project, workflow_project, workflow_record_wire
 
-    if (
-        current is not None
-        and PROJECTS_KEY in request.app
-        and (media_type if media_type is not None else current.media_type)
-        == "application/x-dinkster-workflow+json"
-    ):
-        await require_asset_read(
-            request, digest if digest is not None else current.digest, scope=scope
-        )
-    project = (
-        await workflow_project(
-            request, body | {"scope": scope}, record_id=request.match_info["record_id"]
-        )
-        if current is not None
-        and (media_type if media_type is not None else current.media_type)
-        == "application/x-dinkster-workflow+json"
-        else None
-    )
-    if project is None and "project" in body:
-        await validate_project(request, body["project"])
     try:
+        if digest is not None:
+            await require_asset_read(request, digest, scope=scope)
+            if not await asyncio.to_thread(library.vault.has, digest):
+                return _json_error(409, "digest not held here: upload the bytes first")
+        current = await asyncio.to_thread(library.store.get, scope, request.match_info["record_id"])
+        if current is not None:
+            target_digest = digest if digest is not None else current.digest
+            target_media_type = media_type if media_type is not None else current.media_type
+            if (
+                _base_media_type(target_media_type) == IMAGE_DOCUMENT_MEDIA_TYPE
+                and await asyncio.to_thread(library.store.get_dependencies, target_digest) is None
+            ):
+                return _json_error(
+                    409, "image document must be adopted before it enters the library"
+                )
+        if (
+            current is not None
+            and PROJECTS_KEY in request.app
+            and (media_type if media_type is not None else current.media_type)
+            == "application/x-dinkster-workflow+json"
+        ):
+            await require_asset_read(
+                request, digest if digest is not None else current.digest, scope=scope
+            )
+        project = (
+            await workflow_project(
+                request, body | {"scope": scope}, record_id=request.match_info["record_id"]
+            )
+            if current is not None
+            and (media_type if media_type is not None else current.media_type)
+            == "application/x-dinkster-workflow+json"
+            else None
+        )
+        if project is None and "project" in body:
+            await validate_project(request, body["project"])
         record = await asyncio.to_thread(
             lambda: library.store.update(
                 scope,
@@ -2154,24 +2194,36 @@ async def handle_library_update(request: web.Request) -> web.Response:
                 folder=cast("str | None", folder),
             )
         )
-    except StaleRevision as exc:
-        return _json_error(409, str(exc))
-    except AssetError as exc:
-        return _json_error(400, str(exc))
-    if record is None:
-        return _json_error(404, "no such record")
-    return web.json_response(await workflow_record_wire(request, record, project=project))
+        if record is None:
+            return _json_error(404, "no such record")
+        return web.json_response(await workflow_record_wire(request, record, project=project))
+    except (StaleRevision, AssetError, web.HTTPException, LibraryError) as exc:
+        unwrapped = _unwrap_library_error(exc, mutating=True)
+        if unwrapped is not None:
+            return unwrapped
+        if isinstance(exc, StaleRevision):
+            return _json_error(409, str(exc))
+        if isinstance(exc, AssetError):
+            return _json_error(400, str(exc))
+        raise
 
 
 async def handle_library_delete(request: web.Request) -> web.Response:
     library = request.app[LIBRARY_KEY]
     scope = _require_scope(request.query.get("scope"))
+    from dinkster_library import LibraryError
+
     try:
         deleted = await asyncio.to_thread(
             library.store.delete, scope, request.match_info["record_id"]
         )
-    except StaleRevision as exc:
-        return _json_error(409, str(exc))
+    except (StaleRevision, AssetError, web.HTTPException, LibraryError) as exc:
+        unwrapped = _unwrap_library_error(exc, mutating=True)
+        if unwrapped is not None:
+            return unwrapped
+        if isinstance(exc, StaleRevision):
+            return _json_error(409, str(exc))
+        raise
     if not deleted:
         return _json_error(404, "no such record")
     return web.Response(status=204)

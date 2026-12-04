@@ -211,6 +211,19 @@ def _library_ownership(
             except LibraryError as error:
                 if prepare and error.code == "busy":
                     holder = pause_holder_name(owner.root)
+                    relocation = cast("dict[str, object]", journal.relocation)
+                    target_root = Path(cast("str", relocation["targetRoot"]))
+                    reservation = target_root.parent / (".dinkster-move-" + path.stem)
+                    rolled = replace(
+                        journal,
+                        stage="rolled-back",
+                        relocation=relocation | {"rollbackComplete": True},
+                    )
+                    rolled.write(path)
+                    if reuse:
+                        rolled.write(target_root / "journal" / path.name)
+                    elif unpublished is not None and reservation.exists():
+                        shutil.rmtree(reservation)
                     raise MoveRefused(
                         "library-busy",
                         f"Library move did not start: {holder or 'it'} is still in use. "
@@ -262,6 +275,21 @@ def _library_ownership(
                 owner.lifetime.acquire(deadline, existing=not prepare or reuse)
             except LibraryError as error:
                 if prepare and error.code == "busy":
+                    relocation = cast("dict[str, object]", journal.relocation)
+                    target_root = Path(cast("str", relocation["targetRoot"]))
+                    marker_root = (
+                        target_root
+                        if reuse
+                        else target_root.parent / (".dinkster-move-" + path.stem)
+                    )
+                    marker = marker_root / "journal" / path.name
+                    rolled = replace(journal, stage="rolled-back")
+                    rolled.write(path)
+                    rolled.write(marker)
+                    _publish_move_outcome(path, rolled, owners, committed=False)
+                    finished = replace(rolled, relocation=relocation | {"rollbackComplete": True})
+                    finished.write(path)
+                    finished.write(marker)
                     raise MoveRefused(
                         "library-busy",
                         "Library move did not start: it is still in use. Nothing was moved.",
@@ -472,16 +500,22 @@ def moved_library_to(root: Path) -> Path | None:
         if record.relocation is not None and record.stage == "complete":
             if record.relocation["sourceRoot"] == str(root.resolve()):
                 source_lib = record.relocation.get("sourceLibrary")
-                if (
-                    isinstance(source_lib, str)
-                    and source_lib
-                    and (Path(source_lib) / "records-format.lock").is_file()
-                ):
-                    with Coordination(Path(source_lib)).admission():
-                        pass
                 target_lib = record.relocation.get("targetLibrary")
-                if isinstance(target_lib, str) and target_lib:
-                    return Path(target_lib)
+                if (
+                    not isinstance(source_lib, str)
+                    or not isinstance(target_lib, str)
+                    or not source_lib
+                    or not target_lib
+                    or source_lib == target_lib
+                ):
+                    return None
+                if (Path(source_lib) / "records-format.lock").is_file():
+                    with Coordination(
+                        Path(source_lib),
+                        environment={**os.environ, "DINKSTER_LIBRARY_WAIT_NOTICE": "1"},
+                    ).admission():
+                        pass
+                return Path(target_lib)
     return None
 
 
@@ -1297,8 +1331,18 @@ def execute_move(plan: MovePlan) -> None:
                 _publish_move_outcome(path, journal, owners, committed=True)
                 register_project(target, plan.target_store)
         except Exception as exc:
-            replace(Journal.read(path), error=str(exc)).write(path)
-            _recover(path)
+            current_journal = Journal.read(path)
+            replace(current_journal, error=str(exc)).write(path)
+            if (
+                current_journal.stage == "rolled-back"
+                and isinstance(current_journal.relocation, dict)
+                and current_journal.relocation.get("rollbackComplete") is True
+            ):
+                _resume(source, current_journal)
+            else:
+                _recover(path)
+            if isinstance(exc, LibraryError):
+                raise EnvironmentError(str(exc)) from exc
             raise
         try:
             _clean_source(path, journal)

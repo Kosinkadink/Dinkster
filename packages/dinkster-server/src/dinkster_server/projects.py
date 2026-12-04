@@ -385,9 +385,7 @@ async def project_request(request: web.Request) -> web.Response:
     except LibraryError as error:
         from dinkster_library.http_routes import library_error_body
 
-        mutating = request.method in {"POST", "PATCH", "DELETE"} and not request.path.endswith(
-            "/opened"
-        )
+        mutating = request.method in {"POST", "PATCH", "DELETE"} and not route.endswith("/opened")
         status = ERROR_STATUS.get(error.code, 503)
         return web.json_response(library_error_body(error, mutating=mutating), status=status)
 

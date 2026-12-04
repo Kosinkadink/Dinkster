@@ -4074,25 +4074,92 @@ def test_library_pause_status_cli_wait_and_disconnected_write_messages(
 
     run_scenario(scenario())
 
-    # JSON CLI failure also emits the library diagnostic on stderr while keeping stdout valid JSON.
-    crashed_cli = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "dinkster_supervisor.environment",
-            "--root",
-            str(root),
-            "library-list",
-            "projects",
-            "--json",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
-    assert crashed_cli.returncode == 1
-    assert "It must be recovered first." in crashed_cli.stderr
-    assert "It must be recovered first." in json.loads(crashed_cli.stdout)["error"]
+    # Plain and JSON CLI failures emit diagnostics only on stderr (plain stdout stays empty).
+    for extra in ((), ("--json",)):
+        crashed_cli = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "dinkster_supervisor.environment",
+                "--root",
+                str(root),
+                "library-list",
+                "projects",
+                *extra,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert crashed_cli.returncode == 1
+        assert "It must be recovered first." in crashed_cli.stderr
+        if extra:
+            assert "It must be recovered first." in json.loads(crashed_cli.stdout)["error"]
+        else:
+            assert crashed_cli.stdout == ""
+
+    # Running-engine Home project folder route preserves upstream LibraryError code.
+    Journal(
+        "move",
+        1,
+        1,
+        "rolled-back",
+        relocation={
+            "sourceRoot": str(root),
+            "targetRoot": str(target),
+            "sourceStore": str(tmp_path / "store"),
+            "targetStore": str(tmp_path / "store"),
+            "rollbackComplete": True,
+            **{k: v for k, v in move_meta.items() if k != "journal"},
+        },
+    ).write(journal_path)
+    with coordination.gate:
+        coordination.publish("ordinary", move=move_meta)
+
+    async def folder_scenario() -> None:
+        import contextlib
+
+        from dinkster_server.projects import add_project_routes
+
+        engine_app = create_app(make_execution_engine, SCHEMAS)
+        add_project_routes(engine_app, library, engine_version="0.0.20")
+
+        async def opener(_path: Path) -> None:
+            raise AssertionError("must not open folder on library error")
+
+        home = Home(installations=frozenset)
+        async with TestClient(TestServer(engine_app)) as engine:
+            home.link.state = "ready"
+            home.link.base_url = str(engine.make_url("")).rstrip("/")
+            running_task = asyncio.create_task(asyncio.sleep(3600))
+            home._task = running_task
+            app = create_home_app(home, frontend=None, library=library, open_folder=opener)
+            async with TestClient(TestServer(app)) as client:
+                Journal(
+                    "move",
+                    1,
+                    1,
+                    "building",
+                    relocation={
+                        "sourceRoot": str(root),
+                        "targetRoot": str(target),
+                        "sourceStore": str(tmp_path / "store"),
+                        "targetStore": str(tmp_path / "store"),
+                        **{k: v for k, v in move_meta.items() if k != "journal"},
+                    },
+                ).write(journal_path)
+                with coordination.gate:
+                    coordination.publish("moving", move=move_meta)
+                folder_resp = await client.post("/supervisor/projects/saved/folder")
+                folder_body = await folder_resp.json()
+                assert folder_resp.status == 503
+                assert folder_body["code"] == "recovery"
+                assert "It must be recovered first." in folder_body["message"]
+            running_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await running_task
+
+    run_scenario(folder_scenario())
 
     # Retired path on CLI fails with exact moved message and nonzero exit in plain and JSON modes.
     Journal(
@@ -4134,3 +4201,5 @@ def test_library_pause_status_cli_wait_and_disconnected_write_messages(
         assert moved_cli.stderr.strip() == expected_moved
         if extra:
             assert json.loads(moved_cli.stdout)["error"] == expected_moved
+        else:
+            assert moved_cli.stdout == ""

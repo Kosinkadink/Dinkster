@@ -1589,6 +1589,23 @@ async def _handle_open_folder(request: web.Request) -> web.Response:
             async with request.app[SESSION_KEY].get(url) as response:
                 if response.status == 200:
                     project = (await response.json())["project"]
+                elif response.status != 404:
+                    upstream: object = await response.json(content_type=None)
+                    if isinstance(upstream, dict):
+                        upstream_map = cast("dict[str, object]", upstream)
+                        upstream_code = upstream_map.get("code")
+                        if isinstance(upstream_code, str) and upstream_code != "missing":
+                            detail = str(
+                                upstream_map.get("message") or upstream_map.get("error") or ""
+                            )
+                            return web.json_response(
+                                {
+                                    "error": "folder-unavailable",
+                                    "code": upstream_code,
+                                    "message": detail,
+                                },
+                                status=response.status,
+                            )
         else:
             return web.json_response({"error": "engine-not-ready"}, status=503)
     except LibraryError as error:
@@ -1598,7 +1615,11 @@ async def _handle_open_folder(request: web.Request) -> web.Response:
                 status=ERROR_STATUS.get(error.code, 503),
             )
         project = None
-    except (_EngineOpening, aiohttp.ClientError, ValueError, KeyError):
+    except _EngineOpening:
+        return web.json_response({"error": "engine-not-ready"}, status=503)
+    except aiohttp.ClientError as error:
+        return web.json_response({"error": "folder-unavailable", "message": str(error)}, status=503)
+    except (ValueError, KeyError):
         project = None
     record = cast("dict[str, object]", project) if isinstance(project, dict) else {}
     folder = record.get("filesFolder", record.get("folder"))
@@ -1863,7 +1884,13 @@ def installation_project_usage(
         return {"root": str(root), "projects": None}
     library = installation_library(root)
     if not (library / "records.sqlite").is_file():
-        raise FileNotFoundError("the installation's project library is missing")
+        if (library / "records-format.lock").is_file():
+            from dinkster_library._helper_locks import Coordination
+
+            with Coordination(library).admission():
+                pass
+        if not (library / "records.sqlite").is_file():
+            raise FileNotFoundError("the installation's project library is missing")
     identities, fallback = project_installation_roots(root, known or frozenset({root}), preferred)
     count = 0
     cursor = ""
@@ -1942,7 +1969,13 @@ def project_installation_choice(
         return result
     library = installation_library(root)
     if not (library / "records.sqlite").is_file():
-        raise FileNotFoundError("the installation's project library is missing")
+        if (library / "records-format.lock").is_file():
+            from dinkster_library._helper_locks import Coordination
+
+            with Coordination(library).admission():
+                pass
+        if not (library / "records.sqlite").is_file():
+            raise FileNotFoundError("the installation's project library is missing")
     identities, fallback = project_installation_roots(root, known, preferred)
     with (
         readers.borrow(library, root)

@@ -95,7 +95,7 @@ class NativeLock:
             raise LibraryError(
                 "locking",
                 "This library cannot be opened because native file locking is unavailable: "
-                f"{error}.",
+                f"{str(error).rstrip('.')}.",
             ) from error
 
     def release(self) -> None:
@@ -291,7 +291,7 @@ def _move_history(
             previous = record.get("move")
             state = record.get("state")
             if pending_predecessor is not None and previous != pending_predecessor[0]:
-                if pending_predecessor[1] not in {"ordinary", "rolled-back"}:
+                if pending_predecessor[1] not in {"ordinary", "rolled-back", "maintenance"}:
                     raise ValueError("incomplete predecessor move")
                 pending_predecessor = None
             if previous is None:
@@ -353,11 +353,16 @@ def _move_history(
         if pending_predecessor is not None and pending_predecessor[1] not in {
             "ordinary",
             "rolled-back",
+            "maintenance",
         }:
             raise ValueError("incomplete predecessor move")
         return cast("str", decision)
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
-        raise LibraryError("recovery", "Library coordination history cannot be verified") from error
+        raise LibraryError(
+            "recovery",
+            "Library move did not finish: library coordination history cannot be verified. "
+            "It must be recovered first.",
+        ) from error
 
 
 def _move_checkpoint(data: bytes, move: dict[str, object], root: Path) -> dict[str, object]:
@@ -405,7 +410,11 @@ def _check_fragments(
         ]
         candidates.append(_control_frame(_move_checkpoint(data[:offset], move, root)))
         if authority not in fragment or not any(frame.startswith(fragment) for frame in candidates):
-            raise LibraryError("recovery", "Library coordination has an unproven damaged record")
+            raise LibraryError(
+                "recovery",
+                "Library move did not finish: library coordination has an unproven damaged record. "
+                "It must be recovered first.",
+            )
 
 
 def read_move_state(
@@ -462,17 +471,29 @@ def read_move_state(
             state = document
             offset += len(line)
         except (ValueError, TypeError, KeyError) as error:
-            raise LibraryError("recovery", "Library coordination needs recovery") from error
+            raise LibraryError(
+                "recovery",
+                "Library move did not finish: coordination state is damaged. "
+                "It must be recovered first.",
+            ) from error
     if fragments:
         if move is None or root is None:
-            raise LibraryError("recovery", "Library coordination needs recovery")
+            raise LibraryError(
+                "recovery",
+                "Library move did not finish: coordination state is incomplete. "
+                "It must be recovered first.",
+            )
         _check_fragments(fd, data, fragments, records, move, root)
     elif move is not None and root is not None:
         _move_history(fd, records, move, root)
     elif checkpoint_root is not None and state is not None:
         authority = state.get("move")
         if not isinstance(authority, dict):
-            raise LibraryError("recovery", "Library checkpoint lost its move authority")
+            raise LibraryError(
+                "recovery",
+                "Library move did not finish: checkpoint lost its move authority. "
+                "It must be recovered first.",
+            )
         _move_history(fd, records, cast("dict[str, object]", authority), checkpoint_root)
     return state, bool(fragments)
 
@@ -500,9 +521,17 @@ def _active_move_lock(state: dict[str, object]) -> bool:
         if not journal.is_absolute() or journal.is_symlink():
             return False
         document = json.loads(journal.read_text("utf-8"))
-        if document.get("stage") not in {"planned", "building", "starting"}:
+        if document.get("stage") not in {
+            "planned",
+            "building",
+            "starting",
+            "complete",
+            "rolled-back",
+        }:
             return False
         source_root = Path(cast("str", document["relocation"]["sourceRoot"]))
+        if journal.parent != source_root / "journal":
+            return False
         return _lock_held(source_root / ".lock")
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return False
@@ -560,8 +589,8 @@ def _incomplete_migration(root: Path) -> bool:
     return not isinstance(raw, dict) or cast("dict[str, object]", raw).get("complete") is not True
 
 
-def update_busy_error(root: Path) -> LibraryError:
-    holder = pause_holder_name(root)
+def update_busy_error(root: Path, *, self_holds_gate: bool = False) -> LibraryError:
+    holder = None if self_holds_gate else pause_holder_name(root)
     if _incomplete_migration(root):
         subject = holder or "another operation"
         return LibraryError(
@@ -584,6 +613,7 @@ class Coordination:
         *,
         environment: Mapping[str, str] | None = None,
         deadline: float | None = None,
+        wait_noticed: bool = False,
     ) -> None:
         self.root = root
         self.environment = os.environ if environment is None else environment
@@ -593,7 +623,7 @@ class Coordination:
         self._preset_deadline = deadline
         self.state: dict[str, object] = {}
         self._gate_identity: tuple[int, int] | None = None
-        self._wait_noticed = False
+        self.wait_noticed = wait_noticed
 
     def _current_pause(self, kind: str | None = None) -> str | None:
         if kind is not None:
@@ -613,7 +643,7 @@ class Coordination:
 
     def _notify_wait(self, kind: str | None = None) -> str | None:
         resolved = self._current_pause(kind)
-        if self._wait_noticed or self.environment.get(WAIT_NOTICE_ENV) != "1":
+        if self.wait_noticed or self.environment.get(WAIT_NOTICE_ENV) != "1":
             return resolved
         line = (
             "Waiting for the library move to finish...\n"
@@ -622,7 +652,7 @@ class Coordination:
         )
         sys.stderr.write(line)
         sys.stderr.flush()
-        self._wait_noticed = True
+        self.wait_noticed = True
         return resolved
 
     def _busy_timeout(self, kind: str | None = None) -> LibraryError:
@@ -808,9 +838,10 @@ class Coordination:
         except LibraryError:
             raise
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+            detail = str(error).rstrip(".")
             raise LibraryError(
                 "recovery",
-                f"Library move did not finish: {error}. It must be recovered first.",
+                f"Library move did not finish: {detail}. It must be recovered first.",
             ) from error
 
     @contextmanager
@@ -901,14 +932,17 @@ class Coordination:
         try:
             self.lifetime.acquire(self.deadline)
         except LibraryError as error:
-            if previous.get("state") == "ordinary" and operation in {"update", "migration"}:
+            if previous.get("state") in {None, "ordinary"} and operation in {
+                "update",
+                "migration",
+            }:
                 extra = {
                     key: value for key, value in previous.items() if key not in {"format", "state"}
                 }
                 if not _incomplete_migration(self.root):
                     self.publish("ordinary", **extra)
             if error.code == "busy" and operation in {"update", "migration"}:
-                raise update_busy_error(self.root) from error
+                raise update_busy_error(self.root, self_holds_gate=True) from error
             raise
 
     def resume(self, **fields: object) -> None:

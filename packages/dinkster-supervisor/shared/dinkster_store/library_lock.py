@@ -252,7 +252,15 @@ def prepare_records(library: Path, state: Path) -> tuple[str, str]:
         except subprocess.CalledProcessError as error:
             lines = [line.strip() for line in (error.stderr or "").splitlines() if line.strip()]
             reason = lines[-1] if lines else f"exit status {error.returncode}"
-            if reason.startswith("Library update "):
+            if reason.startswith(
+                (
+                    "Library update ",
+                    "Library move ",
+                    "This library cannot be opened",
+                    "This library moved to ",
+                    "The library is still in use",
+                )
+            ):
                 raise ValueError(reason) from error
             raise ValueError(
                 f"Library update failed: {reason.rstrip('.')}. Your data and backup are kept."
