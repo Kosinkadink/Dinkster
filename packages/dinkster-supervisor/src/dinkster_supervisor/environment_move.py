@@ -16,6 +16,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
 
+from dinkster_library import LibraryError
 from dinkster_library._helper_locks import (
     COORDINATION_NAMES,
     Coordination,
@@ -204,7 +205,15 @@ def _library_ownership(
             ]:
                 raise EnvironmentError("move library directory identity changed")
             owner.deadline = deadline
-            owner.gate.acquire(deadline, existing=not prepare or reuse)
+            try:
+                owner.gate.acquire(deadline, existing=not prepare or reuse)
+            except LibraryError as error:
+                if prepare and error.code == "busy":
+                    raise MoveRefused(
+                        "library-busy",
+                        "Library move did not start: it is still in use. Nothing was moved.",
+                    ) from error
+                raise
             assert owner.gate.fd is not None
             if prepare:
                 owner.state = read_state(owner.gate.fd) or {}
@@ -246,7 +255,15 @@ def _library_ownership(
                 owners[key].publish(state, move=authorization)
         for owner in ordered:
             owner.lifetime.shared = False
-            owner.lifetime.acquire(deadline, existing=not prepare or reuse)
+            try:
+                owner.lifetime.acquire(deadline, existing=not prepare or reuse)
+            except LibraryError as error:
+                if prepare and error.code == "busy":
+                    raise MoveRefused(
+                        "library-busy",
+                        "Library move did not start: it is still in use. Nothing was moved.",
+                    ) from error
+                raise
         _checked_move(path, journal)
         for key, owner in owners.items():
             entry = owner.root.stat(follow_symlinks=False)

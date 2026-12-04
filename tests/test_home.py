@@ -3853,3 +3853,185 @@ def test_provisional_nodes_for_a_project_come_from_its_installation(tmp_path: Pa
         {"default": {}},
         {"default": {}},
     ]
+
+
+def test_library_pause_status_cli_wait_and_disconnected_write_messages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster_library import LibraryClient, LibraryError
+    from dinkster_library._helper_locks import Coordination
+    from dinkster_supervisor.environment_state import Journal, writer_lock
+    from dinkster_supervisor.home import LIBRARY_KEY
+
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
+    root = tmp_path / "install"
+    library = root / "dinkster-library"
+    root.mkdir()
+    (root / "environment.json").write_text(
+        json.dumps(
+            {
+                "format": "dinkster.project/1",
+                "channel": "nightly",
+                "variant": "linux-cpu",
+                "mirrors": ["https://releases.dinkster.org"],
+                "packageIndex": None,
+                "port": 3639,
+                "libraryRoot": str(library),
+            }
+        )
+    )
+    (root / "environment-id").write_text("a" * 32)
+    with LibraryClient(library) as helper:
+        helper.call("projects.register", id="saved", name="Saved")
+
+    # CLI wait notice prints once to stderr during update and keeps stdout pure JSON.
+    coordination = Coordination(library)
+    with coordination.maintenance("update"):
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "dinkster_supervisor.environment",
+                "--root",
+                str(root),
+                "library-list",
+                "projects",
+                "--json",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc.stderr is not None
+        first_line = proc.stderr.readline()
+    stdout, rest_err = proc.communicate(timeout=15)
+    assert proc.returncode == 0
+    assert first_line + rest_err == "Waiting for the library update to finish...\n"
+    assert any(item["id"] == "saved" for item in json.loads(stdout)["library"]["items"])
+
+    # CLI wait notice during an active move continues automatically once rolled back.
+    target = tmp_path / "moved"
+    target_library = target / "dinkster-library"
+    target_library.mkdir(parents=True)
+    journal_path = root / "journal" / "move.json"
+    move_meta = {
+        "journal": str(journal_path),
+        "transaction": "b" * 32,
+        "sourceLibrary": str(library),
+        "targetLibrary": str(target_library),
+        "sourceLibraryIdentity": [library.stat().st_dev, library.stat().st_ino],
+        "targetLibraryIdentity": [target_library.stat().st_dev, target_library.stat().st_ino],
+    }
+    Journal(
+        "move",
+        1,
+        1,
+        "building",
+        relocation={
+            "sourceRoot": str(root),
+            "targetRoot": str(target),
+            "sourceStore": str(tmp_path / "store"),
+            "targetStore": str(tmp_path / "store"),
+            **{k: v for k, v in move_meta.items() if k != "journal"},
+        },
+    ).write(journal_path)
+    with writer_lock(root):
+        with coordination.gate:
+            coordination.publish("moving", move=move_meta)
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "dinkster_supervisor.environment",
+                "--root",
+                str(root),
+                "library-list",
+                "projects",
+                "--json",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc.stderr is not None
+        first_line = proc.stderr.readline()
+        Journal(
+            "move",
+            1,
+            1,
+            "rolled-back",
+            relocation={
+                "sourceRoot": str(root),
+                "targetRoot": str(target),
+                "sourceStore": str(tmp_path / "store"),
+                "targetStore": str(tmp_path / "store"),
+                "rollbackComplete": True,
+                **{k: v for k, v in move_meta.items() if k != "journal"},
+            },
+        ).write(journal_path)
+        with coordination.gate:
+            coordination.publish("ordinary", move=move_meta)
+    stdout, rest_err = proc.communicate(timeout=15)
+    assert proc.returncode == 0
+    assert first_line + rest_err == "Waiting for the library move to finish...\n"
+    assert any(item["id"] == "saved" for item in json.loads(stdout)["library"]["items"])
+
+    # Home /supervisor/status exposes libraryPause and write loss returns exact non-replay message.
+    async def scenario() -> None:
+        home = Home(installations=lambda: frozenset({root.resolve()}), default_root=root.resolve())
+        app = create_home_app(home, frontend=None, library=library)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            assert "libraryPause" not in await (await client.get("/supervisor/status")).json()
+            # Warm up HomeLibrary helper, then kill it mid-write simulation (before PATCH).
+            assert (await client.get("/api/projects/saved")).status == 200
+            shared = app[LIBRARY_KEY]
+            assert shared is not None and shared._client is not None
+            shared._client.sync._process.kill()
+            shared._client.sync._process.wait(timeout=5)
+            failed = await client.patch(
+                "/api/projects/saved", json={"revision": 1, "patch": {"name": "Uncertain"}}
+            )
+            assert failed.status == 503
+            payload = await failed.json()
+            assert payload["code"] == "disconnected"
+            assert payload["error"] == (
+                "Lost the library connection. Your last change may have saved; "
+                "check it before trying again."
+            )
+            # Reconnects on the next request without replaying the failed write.
+            reconnected = await (await client.get("/api/projects/saved")).json()
+            assert reconnected["project"]["name"] == "Saved"
+            await shared.close()
+
+            home.link.state = "starting"
+            with Coordination(library).maintenance("migration"):
+                status = await (await client.get("/supervisor/status")).json()
+                assert status["libraryPause"] == "updating"
+                assert status["detail"] == "Updating library..."
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+    # Retired path on CLI fails with exact moved message and nonzero exit.
+    Journal(
+        "move",
+        1,
+        1,
+        "complete",
+        relocation={
+            "sourceRoot": str(root),
+            "targetRoot": str(target),
+            "sourceStore": str(tmp_path / "store"),
+            "targetStore": str(tmp_path / "store"),
+            **{k: v for k, v in move_meta.items() if k != "journal"},
+        },
+    ).write(journal_path)
+    with coordination.gate:
+        coordination.publish("retired", move=move_meta, target=str(target_library))
+    with pytest.raises(LibraryError) as moved_err:
+        LibraryClient(library)
+    assert str(moved_err.value) == f"This library moved to {target_library}. Use that path instead."

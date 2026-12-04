@@ -61,10 +61,16 @@ def library_list(
             except FileNotFoundError:
                 return {"kind": kind, keys[kind]: [], "cursor": None}
         with LibraryClient(
-            Path(configured), command=library_command(root, {}, acquire=False)
+            Path(configured), command=library_command(root, {}, acquire=False), wait_notice=True
         ) as helper:
             return {"kind": kind, **helper.call(operations[kind], **arguments)}
-    except (LibraryError, OSError, ValueError) as error:
+    except LibraryError as error:
+        if error.code in {"moved", "recovery", "busy", "locking", "migration", "cutover"}:
+            raise EnvironmentError(str(error)) from error
+        raise EnvironmentError(
+            "By the way, these projects and files cannot be shown with the installed tools."
+        ) from error
+    except (OSError, ValueError) as error:
         raise EnvironmentError(
             "By the way, these projects and files cannot be shown with the installed tools."
         ) from error
@@ -92,7 +98,7 @@ def project_software_review(root: Path, identifier: str, revision: int) -> dict[
     manifest = root / "builds" / str(read_current(root)) / "engine-manifest.json"
     command = library_command(root, read_document(manifest), acquire=False)
     try:
-        with LibraryClient(Path(configured), command=command) as helper:
+        with LibraryClient(Path(configured), command=command, wait_notice=True) as helper:
             if "projects.needs.workflows" not in cast("list[str]", helper.hello["capabilities"]):
                 raise EnvironmentError("update library tools before reviewing project software")
             selected = cast(
@@ -186,7 +192,7 @@ def project_environment(
         acquire=False,
     )
     try:
-        with LibraryClient(Path(configured), command=command) as helper:
+        with LibraryClient(Path(configured), command=command, wait_notice=True) as helper:
             raw = helper.call("projects.get", id=identifier)["project"]
             if raw is None or cast("dict[str, object]", raw)["deleted"]:
                 raise EnvironmentError("project is unavailable")
@@ -216,15 +222,23 @@ def project_environment(
                         "update library tools before selecting a project environment"
                     )
                 if apply and (previous is None or previous["id"] != identity):
-                    project = cast(
-                        "dict[str, object]",
-                        helper.call(
-                            "projects.patch",
-                            id=identifier,
-                            revision=revision,
-                            patch={"environment": {"id": identity}},
-                        )["project"],
-                    )
+                    try:
+                        project = cast(
+                            "dict[str, object]",
+                            helper.call(
+                                "projects.patch",
+                                id=identifier,
+                                revision=revision,
+                                patch={"environment": {"id": identity}},
+                            )["project"],
+                        )
+                    except LibraryError as error:
+                        if error.code in {"disconnected", "timeout"}:
+                            raise EnvironmentError(
+                                "Lost the library connection. Your last change may have saved; "
+                                "check it before trying again."
+                            ) from error
+                        raise
             return {"project": project, "environment": candidate}
     except LibraryError as error:
         raise EnvironmentError(str(error)) from error
@@ -244,7 +258,7 @@ def library_api_impact(root: Path, low: int, high: int) -> list[str]:
     messages: list[str] = []
     try:
         with LibraryClient(
-            Path(configured), command=library_command(root, {}, acquire=False)
+            Path(configured), command=library_command(root, {}, acquire=False), wait_notice=True
         ) as helper:
             cursor: object = None
             while True:

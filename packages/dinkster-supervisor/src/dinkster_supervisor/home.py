@@ -172,6 +172,7 @@ from uuid import uuid4
 import aiohttp
 from aiohttp import web
 from dinkster_library import AsyncLibraryClient, LibraryClient, LibraryError
+from dinkster_library._helper_locks import inspect_pause
 from dinkster_library.asset_identity import digest_bytes
 from dinkster_library.client import API_VERSION, MAX_MESSAGE, helper_command
 from dinkster_library.http_routes import (
@@ -1257,7 +1258,17 @@ async def _answer_from_library(request: web.Request) -> web.Response | None:
     except ValueError as error:
         return web.json_response({"error": str(error)}, status=400)
     except LibraryError as error:
-        return web.json_response({"error": str(error)}, status=statuses.get(error.code, 503))
+        mutating = method in {"POST", "PATCH", "DELETE"} and parts[3:] != ["opened"]
+        detail = (
+            "Lost the library connection. Your last change may have saved; "
+            "check it before trying again."
+            if mutating and error.code in {"disconnected", "timeout"}
+            else str(error)
+        )
+        return web.json_response(
+            {"error": detail, "code": error.code, "message": detail},
+            status=statuses.get(error.code, 503),
+        )
     except _EngineOpening:
         return None
 
@@ -1493,6 +1504,32 @@ async def _handle_status(request: web.Request) -> web.Response:
         status["instance"] = instance
     status["openFolder"] = _can_open_folder(request)
     status["projectsFolder"] = str((dinkster_home() / "projects").resolve())
+    library_pause: str | None = None
+    if (
+        home.setup.busy
+        and home.setup.active_job is not None
+        and home.setup.active_job.get("operation") == "move"
+    ):
+        library_pause = "moving"
+    else:
+        library_service = request.app[LIBRARY_KEY]
+        inspected: Path | None = None
+        if home.target is not None:
+            with contextlib.suppress(OSError, ValueError):
+                if installation_context(home.target.root) is None:
+                    inspected = await asyncio.to_thread(installation_library, home.target.root)
+        elif library_service is not None:
+            inspected = library_service.root
+        if inspected is not None:
+            library_pause = await asyncio.to_thread(inspect_pause, inspected)
+    if library_pause is not None:
+        status["libraryPause"] = library_pause
+        if (
+            library_pause == "updating"
+            and status.get("state") == "starting"
+            and not status.get("detail")
+        ):
+            status["detail"] = "Updating library..."
     return web.json_response(status)
 
 
@@ -1987,7 +2024,16 @@ async def _handle_project_installation(request: web.Request) -> web.Response:
         )
         return web.json_response(result, headers={"Cache-Control": "no-store"})
     except LibraryError as error:
-        return web.json_response({"error": str(error)}, status=ERROR_STATUS.get(error.code, 503))
+        detail = (
+            "Lost the library connection. Your last change may have saved; "
+            "check it before trying again."
+            if request.method == "PUT" and error.code in {"disconnected", "timeout"}
+            else str(error)
+        )
+        return web.json_response(
+            {"error": detail, "code": error.code, "message": detail},
+            status=ERROR_STATUS.get(error.code, 503),
+        )
     except (OSError, ValueError) as error:
         return web.json_response(
             {"error": str(error)}, status=400 if isinstance(error, ValueError) else 503
