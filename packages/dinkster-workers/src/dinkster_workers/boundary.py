@@ -1610,7 +1610,10 @@ def _preflight_value_tree(root: Value, budget: list[int]) -> None:
             elif not record and (
                 not isinstance(value.payload, ListPayload)
                 or element_type is None
-                or any(not list_child_matches_type(element_type, child) for child in children)
+                or any(
+                    not list_child_matches_type(element_type, child.type_id, child.meta.entries)
+                    for child in children
+                )
             ):
                 raise BoundaryError("result algebra list child type does not match its envelope")
             pending.extend((child, depth + 1) for child in children)
@@ -1800,6 +1803,7 @@ def _validate_value_descriptor(
     budget: list[int],
     depth: int = 0,
     expected_type: str | None = None,
+    allow_absent: bool = False,
 ) -> None:
     """Validate the exact ValueCodec wire shape before invoking its permissive decoder."""
     from dinkster_protocol import RESULT_ALGEBRA_MAX_COUNT, RESULT_ALGEBRA_MAX_NESTING
@@ -1813,9 +1817,13 @@ def _validate_value_descriptor(
         or type(wire.get("fingerprint")) is not str
     ):
         raise BoundaryError("invalid result algebra value descriptor")
-    if expected_type is not None and wire["typeId"] != expected_type:
-        raise BoundaryError("result algebra list child type does not match its envelope")
     _blob_index(wire.get("metaBlob"), blobs, used)
+    if expected_type is not None and wire["typeId"] != expected_type:
+        meta = default_decode(blobs[wire["metaBlob"]]) if allow_absent else None
+        if not isinstance(meta, Mapping) or not list_child_matches_type(
+            expected_type, wire["typeId"], meta
+        ):
+            raise BoundaryError("result algebra list child type does not match its envelope")
     element_type = parse_list_type_id(wire["typeId"])
     positions = parse_tuple_type_id(wire["typeId"])
     if "elements" in wire:
@@ -1855,6 +1863,7 @@ def _validate_value_descriptor(
                 used,
                 budget=budget,
                 depth=depth + 1,
+                allow_absent=element_type is not None,
                 expected_type=(
                     positions[index]
                     if positions is not None

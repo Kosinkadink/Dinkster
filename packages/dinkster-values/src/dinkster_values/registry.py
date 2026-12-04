@@ -1250,7 +1250,8 @@ class TypeRegistry:
                 return make_list_value(element_type, cast("Sequence[Value]", obj))
             children = tuple(
                 item
-                if isinstance(item, Value) and list_child_matches_type(element_type, item)
+                if isinstance(item, Value)
+                and list_child_matches_type(element_type, item.type_id, item.meta.entries)
                 else self.wrap(element_type, item)
                 for item in cast("Sequence[object]", obj)
             )

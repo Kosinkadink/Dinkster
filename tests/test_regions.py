@@ -2088,16 +2088,25 @@ def test_region_input_whose_wire_gives_nothing_skips_the_whole_region() -> None:
 
 
 @pytest.mark.parametrize("kind", ["map", "repeat"])
-def test_gather_absence_preserves_repeat_positions(kind: Literal["map", "repeat"]) -> None:
+@pytest.mark.parametrize("generic_gate", [False, True])
+def test_gather_absence_preserves_repeat_positions(
+    kind: Literal["map", "repeat"], generic_gate: bool
+) -> None:
     async def scenario() -> None:
-        engine = make_engine(extra_nodes=(ListElement,))
+        engine = make_engine(extra_nodes=(ListElement, RouteGate))
+        body = (
+            GraphNode("dinkster.route.gate", {"value": port("item"), "condition": port("keep")})
+            if generic_gate
+            else GraphNode("test.maybe_double", {"value": port("item")})
+        )
+        output = "value" if generic_gate else "out"
         region = RegionNode(
             kind=kind,
-            body=Graph(nodes={"maybe": GraphNode("test.maybe_double", {"value": port("item")})}),
-            ports={"item": INT},
-            inputs={"item": [2, 3, 4]},  # 3 is odd: its output is absent
-            element_ports=("item",),
-            outputs={"results": RegionOutput(Link("maybe", "out"))},
+            body=Graph(nodes={"maybe": body}),
+            ports={"item": INT, "keep": BOOL},
+            inputs={"item": [2, 3, 4], "keep": [True, False, True]},
+            element_ports=("item", "keep"),
+            outputs={"results": RegionOutput(Link("maybe", output))},
         )
         graph = Graph(
             nodes={
@@ -2113,15 +2122,16 @@ def test_gather_absence_preserves_repeat_positions(kind: Literal["map", "repeat"
         out = result.outputs["m"]["results"]
         if kind == "map":
             assert is_absent(out)
-            assert out.meta.get(ABSENT_ORIGIN_META_KEY) == "m[1]/maybe/out"
+            assert out.meta.get(ABSENT_ORIGIN_META_KEY) == f"m[1]/maybe/{output}"
         else:
+            first, last = (2, 4) if generic_gate else (4, 8)
             assert out.type_id == "list<INT>"
-            assert out.resolve() == [4, None, 8]
-            assert result.outputs["first"]["item"].resolve() == 4
-            assert result.outputs["last"]["item"].resolve() == 8
+            assert out.resolve() == [first, None, last]
+            assert result.outputs["first"]["item"].resolve() == first
+            assert result.outputs["last"]["item"].resolve() == last
             missing = result.outputs["missing"]["item"]
             assert is_absent(missing)
-            assert missing.meta.get(ABSENT_ORIGIN_META_KEY) == "m[1]/maybe/out"
+            assert missing.meta.get(ABSENT_ORIGIN_META_KEY) == f"m[1]/maybe/{output}"
             assert missing.meta.get(ABSENT_STANDS_FOR_META_KEY) == "INT"
 
     run_scenario(scenario())

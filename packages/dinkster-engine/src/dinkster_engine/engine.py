@@ -3701,6 +3701,17 @@ class Engine:
                 collected_children: list[Value] = [
                     child for child in iteration_values if keep_positions or not is_absent(child)
                 ]
+                if keep_positions:
+                    collected_children = [
+                        make_absent_value(
+                            origin=str(child.meta.get(ABSENT_ORIGIN_META_KEY, "")),
+                            reason=str(child.meta.get(ABSENT_REASON_META_KEY, "")),
+                            stands_for=element_type,
+                        )
+                        if is_absent(child) and not child.meta.get(ABSENT_STANDS_FOR_META_KEY)
+                        else child
+                        for child in collected_children
+                    ]
                 if out.mode == "flatten":
                     collected_children = []
                     for iteration_value in iteration_values:
