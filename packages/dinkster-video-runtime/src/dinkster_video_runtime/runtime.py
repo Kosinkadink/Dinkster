@@ -1240,8 +1240,10 @@ def _repeat_frames(
             pixels = _pixels(frame, depth, alpha)
             records.append((spool.tell(), timestamp))
             np.save(spool, pixels, allow_pickle=False)
-            yield timestamp, _frame(pixels, depth)
-            del frame, pixels, item
+            frame = _frame(pixels, depth)
+            del pixels, item
+            yield timestamp, frame
+            del frame
         if not records:
             return
         reverse = ping_pong and len(records) > 2
@@ -1253,16 +1255,20 @@ def _repeat_frames(
                 for offset, timestamp in records:
                     spool.seek(offset)
                     pixels = np.load(spool, allow_pickle=False)
-                    yield timestamp + cycle * duration, _frame(pixels, depth)
+                    frame = _frame(pixels, depth)
                     del pixels
+                    yield timestamp + cycle * duration, frame
+                    del frame
             if reverse:
                 timestamp = records[-1][1] + 1 / rate + cycle * duration
                 for index in range(len(records) - 2, 0, -1):
                     spool.seek(records[index][0])
                     pixels = np.load(spool, allow_pickle=False)
-                    yield timestamp, _frame(pixels, depth)
-                    timestamp += records[index + 1][1] - records[index][1]
+                    frame = _frame(pixels, depth)
                     del pixels
+                    yield timestamp, frame
+                    timestamp += records[index + 1][1] - records[index][1]
+                    del frame
 
 
 @encoded_diagnostics
