@@ -186,14 +186,23 @@ class ProjectFolders:
             raise MountsError("mount ids must be unique")
         return list(raw)
 
+    @property
+    def revision(self) -> int:
+        return self._revision
+
+    def sync(self) -> None:
+        self._sync()
+
     def ordered(
         self,
         project: str,
         available: tuple[str, ...],
         *,
         modes: Mapping[str, str] | None = None,
+        sync: bool = True,
     ) -> tuple[str, ...]:
-        self._sync()
+        if sync:
+            self._sync()
         self.validate_project(project)
         modes = modes or {}
         known = set(available)
@@ -216,13 +225,15 @@ class ProjectFolders:
             )
         )
 
-    def output(self, project: str, fallback: str | None) -> str | None:
-        self._sync()
+    def output(self, project: str, fallback: str | None, *, sync: bool = True) -> str | None:
+        if sync:
+            self._sync()
         self.validate_project(project)
         return self._outputs.get(project, fallback)
 
-    def input(self, project: str, fallback: str | None) -> str | None:
-        self._sync()
+    def input(self, project: str, fallback: str | None, *, sync: bool = True) -> str | None:
+        if sync:
+            self._sync()
         self.validate_project(project)
         return self._inputs.get(project, fallback)
 
@@ -373,8 +384,9 @@ class ProjectFolders:
             self._inputs[project] = selected_input
         self._persist(state)
 
-    def hidden_models(self, project: str) -> tuple[str, ...]:
-        self._sync()
+    def hidden_models(self, project: str, *, sync: bool = True) -> tuple[str, ...]:
+        if sync:
+            self._sync()
         self.validate_project(project)
         return tuple(
             dict.fromkeys(
@@ -522,6 +534,7 @@ class ProjectFolders:
                 raise MountsError(f"cannot save project asset folders: {exc}") from exc
             return
         if self._path is None:
+            self._revision += 1
             return
         temporary: str | None = None
         try:
@@ -554,6 +567,7 @@ class ProjectFolders:
                 file.flush()
                 os.fsync(file.fileno())
             os.replace(temporary, self._path)
+            self._revision += 1
         except OSError:
             (
                 self._shared,
