@@ -9,9 +9,8 @@
   node is not registered; positional workflow import remains a frontend concern.
 - Native EmptyImage supports CPU-only execution as the first image node in a
   fresh worker, preserving its dimensions, batch size and RGB color values.
-- Native POSE_KEYPOINT values preserve frame canvas dimensions, people and flat
-  body, foot, face and hand keypoints across isolated hosts, including absent
-  and empty optional fields. This is distinct from the existing POSE format.
+- Body and face poses use `POSE`; the separate `POSE_KEYPOINT` and
+  `FACE_LANDMARKS` kinds are not registered.
 - Native schemas can opt into typed additional input names and editable COMBO
   vocabularies. Ordinary nodes remain closed; this declaration alone does not
   provide a CustomCombo authoring editor or workflow projection.
