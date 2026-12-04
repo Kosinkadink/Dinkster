@@ -239,6 +239,7 @@ def folder_rows(
         for location_id, raw_location in locations.items():
             location = object_value(raw_location, "model location")
             mounts[f"model:{location_id}"] = location
+    selections = selected_directories()
     rows: list[dict[str, object]] = []
     for identifier, raw in mounts.items():
         mount = object_value(raw, "mount")
@@ -256,7 +257,14 @@ def folder_rows(
             or str(path) == for_project.get("folder")
         ):
             continue
-        created = owner is not None and str(path) == owner[1]
+        created = (
+            owner is not None
+            and str(path) == owner[1]
+            and not any(
+                selected == path.resolve() or path.resolve() in selected.parents
+                for selected in selections
+            )
+        )
         files = size = None
         try:
             identity = path.stat(follow_symlinks=False)

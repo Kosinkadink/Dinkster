@@ -5001,11 +5001,12 @@ def test_folder_removal_requires_provenance_and_no_project_use(
             helper.call("folders.removal.delete", id="film-input", revision=revision)
         assert stale.value.code == "stale"
         revision = helper.call("folders.removal.list")["revision"]
-        assert helper.call("folders.removal.delete", id="film-input", revision=revision) == {
-            "removed": True,
-            "remainingFiles": 0,
-        }
-        assert not own_folder.exists()
+        with pytest.raises(LibraryError) as selected_again:
+            helper.call("folders.removal.delete", id="film-input", revision=revision)
+        assert selected_again.value.code == "denied"
+        assert (own_folder / "inside.txt").read_bytes() == b"remove inside"
+        assert helper.call("folders.removal.forget", id="film-input", revision=revision)["removed"]
+        assert own_folder.is_dir()
         assert outside_file.read_bytes() == b"keep outside"
         assert user_file.read_bytes() == b"user-owned"
         grants = cast("dict[str, object]", helper.call("folders.grants.get")["folders"])
@@ -5196,6 +5197,7 @@ def test_folder_removal_keeps_enabled_model_locations(
         "model",
         "other-grant",
         "other-grant-current",
+        "other-child",
         "other-files",
         "replaced",
     ],
@@ -5241,17 +5243,23 @@ def test_project_folder_cleanup_removes_only_its_empty_default_directory(
             with LibraryClient(tmp_path / "other-library") as other:
                 other.call("projects.register", id="other", filesFolder=str(parent))
                 other.call("projects.delete", id="other", revision=1)
-        if folder_case in ("other-grant", "other-grant-current"):
+        if folder_case in ("other-grant", "other-grant-current", "other-child"):
+            selected = parent / "input" if folder_case == "other-child" else parent
             with LibraryClient(tmp_path / "other-library") as other:
                 other.call(
                     "folders.grants.patch",
                     revision=0,
-                    patch={"mounts": {"chosen": {"path": str(parent), "mode": "readwrite"}}},
+                    patch={"mounts": {"chosen": {"path": str(selected), "mode": "readwrite"}}},
                 )
-                if folder_case == "other-grant":
+                if folder_case in ("other-grant", "other-child"):
                     other.call("folders.grants.patch", revision=1, remove=[["mounts", "chosen"]])
+            if folder_case == "other-child":
+                (selected / "keep.txt").write_bytes(b"selected folder contents")
     with LibraryClient(tmp_path / "library") as helper:
         preview = helper.call("projects.removal", id="film")
+        if folder_case == "other-child":
+            folders = cast("list[dict[str, object]]", preview["folders"])
+            assert not next(row for row in folders if row["id"] == "film-input")["canDelete"]
         if folder_case in ("later", "replaced"):
             helper.call("projects.delete", id="film", revision=1)
             assert parent.is_dir()
@@ -5280,6 +5288,8 @@ def test_project_folder_cleanup_removes_only_its_empty_default_directory(
     assert parent.parent.is_dir()
     if folder_case == "nonempty":
         assert (parent / "keep.txt").read_bytes() == b"not a project folder"
+    if folder_case == "other-child":
+        assert (parent / "input" / "keep.txt").read_bytes() == b"selected folder contents"
 
 
 @pytest.mark.parametrize("folder_case", ["complete", "partial", "shared", "user-added", "stale"])
