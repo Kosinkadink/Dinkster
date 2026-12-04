@@ -403,7 +403,7 @@ def model_license_problems(
         ).items():
             if need.kind.startswith("model/"):
                 check(
-                    AssetRef(digest, need.name, need.size or 0, resolver=library.resolver),
+                    AssetRef(digest, need.name, max(0, need.size), resolver=library.resolver),
                     need.kind,
                 )
     return list(problems.values())

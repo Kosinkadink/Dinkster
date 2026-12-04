@@ -337,3 +337,122 @@ def test_http_license_authority_and_acknowledgements_follow_current_policy(
             assert (await review("alice"))["permitted"] is True
 
     run_scenario(scenario())
+
+
+def test_queued_compiled_internal_model_uses_current_license_rules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from collections.abc import Mapping
+
+    from aiohttp.test_utils import TestClient, TestServer
+    from dinkster_assets import AssetNeed, AssetVault, DeclaredAsset, LibraryStore, digest_bytes
+    from dinkster_assets.pack_assets import PackAssetCatalog
+    from dinkster_caches import MemoryLRUCache
+    from dinkster_engine import CompiledGraph, Engine, EventListener
+    from dinkster_graph import Graph, GraphNode
+    from dinkster_schema import Node, NodeSchema, Output, TypeExpr, build_node_types, build_schemas
+    from dinkster_server import STATE_KEY, ServerLibrary, create_app
+    from dinkster_values import TypeRegistry, register_core_types
+    from dinkster_workers import InProcessWorker
+
+    from tests.async_scenarios import run_scenario
+    from tests.test_server import wait_for_state
+
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "home"))
+    path = tmp_path / "internal.safetensors"
+    path.write_bytes(b"compiled internal model")
+    digest = digest_bytes(path.read_bytes())
+    vault = AssetVault(tmp_path / "vault")
+    with vault.writer(digest) as writer:
+        writer.write(path.read_bytes())
+        writer.commit()
+
+    class Read(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                "license.internal",
+                body=(Output("loaded", TypeExpr.concrete("STRING")),),
+            )
+
+        @classmethod
+        async def execute(cls) -> Mapping[str, object]:
+            return cls.outputs(loaded=path.read_bytes().decode())
+
+    schemas = build_schemas([Read])
+
+    def factory(on_event: EventListener) -> Engine:
+        registry = TypeRegistry()
+        register_core_types(registry)
+        return Engine(
+            schemas=schemas,
+            registry=registry,
+            worker=InProcessWorker(build_node_types([Read]), registry),
+            cache=MemoryLRUCache(),
+            on_event=on_event,
+        )
+
+    async def scenario() -> None:
+        rules = ModelLicenseRules()
+        catalog = PackAssetCatalog()
+        catalog.replace_all(
+            [
+                (
+                    "compiled",
+                    None,
+                    (
+                        DeclaredAsset(
+                            "internal",
+                            AssetNeed("Internal model", digest, "model/checkpoint"),
+                            nodes=("license.internal",),
+                        ),
+                    ),
+                )
+            ]
+        )
+        library = ServerLibrary(
+            vault,
+            LibraryStore(tmp_path / "library.sqlite"),
+            pack_assets=catalog,
+            model_license_review=rules.review_selection,
+        )
+        app = create_app(factory, schemas, library=library)
+        async with TestClient(TestServer(app)):
+            queue = app[STATE_KEY].queue
+            runtime = app[STATE_KEY].engine.pin_execution()
+            compiled = CompiledGraph(
+                Graph({"read": GraphNode("license.internal", {})}),
+                ["read"],
+                runtime.extension_snapshot_digest,
+                {},
+            )
+            for revision, action in enumerate(("allow", "refuse")):
+                queue.pause()
+                job = queue.submit(
+                    "c1",
+                    str(revision),
+                    Graph({}),
+                    [],
+                    principal_id="local",
+                    execution=runtime,
+                    compiled_graph=compiled,
+                )
+                rules.update(
+                    {"commercial": "allow", "non-commercial": "warn", "unknown": action},
+                    revision,
+                )
+                queue.resume()
+                await wait_for_state(job, "completed", "failed")
+                if action == "allow":
+                    assert job.state == "completed"
+                    assert job.result is not None
+                    assert (
+                        job.result.outputs["read"]["loaded"].resolve() == "compiled internal model"
+                    )
+                else:
+                    assert job.state == "failed"
+                    assert job.error is not None
+                    assert job.error["kind"] == "model-license"
+                    assert job.error["models"][0]["action"] == "refuse"
+
+    run_scenario(scenario())

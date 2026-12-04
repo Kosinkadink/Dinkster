@@ -5379,9 +5379,12 @@ def create_app(
             and job.execution.schemas is not None
         ):
             with use_asset_folders(job.execution.asset_folders):
+                license_graph = job.compiled_graph.graph if job.compiled_graph else job.graph
+                if job.execution.resolve_providers is not None:
+                    license_graph = job.execution.resolve_providers(license_graph)
                 license_problems = await asyncio.to_thread(
                     model_license_problems,
-                    job.graph,
+                    license_graph,
                     job.execution.schemas,
                     library,
                     job.principal_id,
