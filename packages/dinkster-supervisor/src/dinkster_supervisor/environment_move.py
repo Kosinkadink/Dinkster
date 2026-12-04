@@ -149,6 +149,7 @@ def _library_binding(source: Path, target: Path) -> tuple[Path, Path]:
 def _library_ownership(
     path: Path, journal: Journal, *, prepare: bool = False
 ) -> Generator[dict[str, Coordination]]:
+    _checked_move(path, journal)
     authorization = _move_authorization(path, journal)
     if authorization is None:
         yield {}
@@ -161,18 +162,22 @@ def _library_ownership(
     ordered = sorted(owners.values(), key=lambda owner: os.path.normcase(str(owner.root)))
     try:
         for owner in ordered:
-            entry = owner.root.stat()
+            entry = owner.root.stat(follow_symlinks=False)
             key = (
                 "sourceLibraryIdentity"
                 if owner is owners["sourceLibrary"]
                 else "targetLibraryIdentity"
             )
-            if authorization[key] != [entry.st_dev, entry.st_ino]:
+            if owner.root.resolve() != owner.root or authorization[key] != [
+                entry.st_dev,
+                entry.st_ino,
+            ]:
                 raise EnvironmentError("move library directory identity changed")
             owner.deadline = deadline
             owner.gate.acquire(deadline, existing=not prepare)
             assert owner.gate.fd is not None
             owner.state = read_state(owner.gate.fd) or {}
+        _checked_move(path, journal)
         if prepare:
             owners["sourceLibrary"].validate()
             if (
@@ -194,6 +199,14 @@ def _library_ownership(
         for owner in ordered:
             owner.lifetime.shared = False
             owner.lifetime.acquire(deadline, existing=not prepare)
+        _checked_move(path, journal)
+        for key, owner in owners.items():
+            entry = owner.root.stat(follow_symlinks=False)
+            if owner.root.resolve() != owner.root or authorization[key + "Identity"] != [
+                entry.st_dev,
+                entry.st_ino,
+            ]:
+                raise EnvironmentError("move library directory identity changed")
         yield owners
     finally:
         for owner in reversed(ordered):
@@ -400,6 +413,74 @@ def _move_authorization(path: Path, journal: Journal) -> dict[str, object] | Non
     }
 
 
+def _move_identity(journal: Journal) -> tuple[object, ...]:
+    if journal.operation != "move" or journal.relocation is None:
+        raise EnvironmentError("move journal authority cannot be verified")
+    return (
+        journal.operation,
+        journal.previous,
+        journal.target,
+        journal.bindings,
+        journal.setup_registration,
+        *(
+            journal.relocation.get(key)
+            for key in (
+                "sourceRoot",
+                "targetRoot",
+                "sourceStore",
+                "targetStore",
+                "transaction",
+                "sourceLibrary",
+                "targetLibrary",
+                "sourceLibraryIdentity",
+                "targetLibraryIdentity",
+            )
+        ),
+    )
+
+
+def _checked_move(path: Path, expected: Journal, *, allow_progress: bool = False) -> Journal:
+    current = Journal.read(path)
+    if _move_identity(current) != _move_identity(expected):
+        raise EnvironmentError("move journal authority changed; retry recovery")
+    relocation = cast("dict[str, object]", current.relocation)
+    source = Path(cast("str", relocation["sourceRoot"]))
+    target = Path(cast("str", relocation["targetRoot"]))
+    if (
+        path.parent != source / "journal"
+        or path.is_symlink()
+        or path.is_junction()
+        or path.resolve() != path
+        or source.resolve() != source
+        or target.resolve() != target
+    ):
+        raise EnvironmentError("move journal is not at its authoritative unlinked path")
+    predecessors = {
+        "planned": {"planned"},
+        "building": {"planned", "building"},
+        "starting": {"planned", "building", "starting"},
+        "complete": {"planned", "building", "starting", "complete"},
+        "rolled-back": {"planned", "building", "starting", "rolled-back"},
+    }.get(current.stage, set())
+    if expected.stage not in predecessors or (
+        not allow_progress and current.stage != expected.stage
+    ):
+        raise EnvironmentError("move journal decision changed; retry recovery")
+    if not target.exists():
+        if current.stage == "complete":
+            raise EnvironmentError("committed move destination disappeared")
+        return current
+    marker = target / "journal" / path.name
+    if marker.is_symlink() or marker.is_junction() or marker.resolve() != marker:
+        raise EnvironmentError("move destination journal must not be linked")
+    claimed = Journal.read(marker)
+    if _move_identity(claimed) != _move_identity(current):
+        raise EnvironmentError("move destination journal authority cannot be verified")
+    if claimed.stage not in predecessors:
+        raise EnvironmentError("move destination journal decision conflicts with source")
+    return current
+
+
 def _clean_source(path: Path, journal: Journal) -> None:
     with _library_ownership(path, journal) as owners:
         try:
@@ -434,6 +515,7 @@ def _clean_source_data(path: Path, journal: Journal) -> None:
 
 def _recover(path: Path) -> None:
     journal = Journal.read(path)
+    journal = _checked_move(path, journal)
     relocation = cast("dict[str, object]", journal.relocation)
     source = Path(cast("str", relocation["sourceRoot"]))
     target = Path(cast("str", relocation["targetRoot"]))
@@ -457,17 +539,10 @@ def _recover(path: Path) -> None:
     if journal.stage == "rolled-back" and relocation.get("rollbackComplete") is True:
         return
     if target.exists():
+        _checked_move(path, journal)
         marker = target / "journal" / path.name
-        claimed = Journal.read(marker).relocation if marker.is_file() else None
-        if claimed is None or any(
-            claimed.get(key) != relocation.get(key)
-            for key in ("sourceRoot", "targetRoot", "transaction")
-        ):
-            if any(target.iterdir()):
-                raise EnvironmentError("move destination ownership cannot be verified")
-        else:
-            for binding in journal.bindings:
-                stop_engine(target, cast("str", binding["name"]), generation=journal.target)
+        for binding in journal.bindings:
+            stop_engine(target, cast("str", binding["name"]), generation=journal.target)
         with _library_ownership(path, journal) as owners:
             if journal.setup_registration is not None:
                 restore_setup_registration(target, journal.setup_registration)
@@ -508,17 +583,21 @@ def recover_moves(root: Path) -> None:
             if not record.incomplete:
                 continue
             raise EnvironmentError("move journal belongs to another environment")
-        authoritative = Journal.read(path)
+        discovered = Journal.read(path)
+        if _move_identity(discovered) != _move_identity(record):
+            raise EnvironmentError("move destination journal authority cannot be verified")
         stores = {
-            Path(cast("str", record.relocation[key])) for key in ("sourceStore", "targetStore")
+            Path(cast("str", cast("dict[str, object]", discovered.relocation)[key]))
+            for key in ("sourceStore", "targetStore")
         }
         with ExitStack() as locks:
             locks.enter_context(writer_lock(registry_path().parent))
-            for store in sorted(stores):
+            for store in sorted(stores, key=lambda path: os.path.normcase(str(path))):
                 if store.exists():
                     locks.enter_context(writer_lock(store))
                     recover_store_collection(store)
             locks.enter_context(writer_lock(source))
+            authoritative = _checked_move(path, discovered, allow_progress=True)
             if (
                 authoritative.relocation is None
                 or authoritative.relocation.get("cleanupComplete") is not True
@@ -848,7 +927,9 @@ def execute_move(plan: MovePlan) -> None:
     registry_path().parent.mkdir(parents=True, exist_ok=True)
     with ExitStack() as locks:
         locks.enter_context(writer_lock(registry_path().parent))
-        for store in sorted({plan.source_store, plan.target_store}):
+        for store in sorted(
+            {plan.source_store, plan.target_store}, key=lambda path: os.path.normcase(str(path))
+        ):
             store.mkdir(parents=True, exist_ok=True)
             locks.enter_context(writer_lock(store))
             recover_store_collection(store)

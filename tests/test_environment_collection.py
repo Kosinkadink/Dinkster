@@ -100,6 +100,92 @@ def test_move_recovery_preserves_destination_writes_before_library_fencing(
     assert Journal.read(path).stage == "building"
 
 
+@pytest.mark.parametrize("change", ["store", "commit"])
+def test_move_recovery_preserves_committed_data_when_source_authority_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    from contextlib import contextmanager
+
+    from dinkster_library import LibraryClient
+    from dinkster_library._helper_locks import MOVE_ENV, NativeLock
+    from dinkster_supervisor import environment_move as move
+
+    for name in ("XDG_DATA_HOME", "LOCALAPPDATA"):
+        monkeypatch.setenv(name, str(tmp_path / "account"))
+    move.registry_path().parent.mkdir(parents=True)
+    source, target, store = tmp_path / "source", tmp_path / "target", tmp_path / "store"
+    first, second = source / "dinkster-library", target / "dinkster-library"
+    with LibraryClient(first) as helper:
+        helper.call("projects.register", id="source-saved", name="Committed source")
+    second.mkdir(parents=True)
+    journal = Journal(
+        "move",
+        1,
+        1,
+        "building",
+        relocation={
+            "sourceRoot": str(source),
+            "targetRoot": str(target),
+            "sourceStore": str(store),
+            "targetStore": str(store),
+            "sourceLibrary": str(first),
+            "targetLibrary": str(second),
+            "transaction": "b" * 32,
+            "sourceLibraryIdentity": [first.stat().st_dev, first.stat().st_ino],
+            "targetLibraryIdentity": [second.stat().st_dev, second.stat().st_ino],
+        },
+    )
+    path = source / "journal" / "move.json"
+    journal.write(path)
+    journal.write(target / "journal" / path.name)
+    with move._library_ownership(path, journal, prepare=True):
+        pass
+    environment = os.environ | {MOVE_ENV: json.dumps(move._move_authorization(path, journal))}
+    with LibraryClient(second, environment=environment) as helper:
+        helper.call("projects.register", id="destination-saved", name="Committed destination")
+    saved = {
+        root / "records.sqlite": (root / "records.sqlite").read_bytes() for root in (first, second)
+    }
+    identities = {
+        entry: (entry.stat().st_dev, entry.stat().st_ino)
+        for root in (first, second)
+        for entry in root.glob("*.lock")
+    }
+    if change == "store":
+        writer = move.writer_lock
+
+        @contextmanager
+        def changed_store(root: Path, **kwargs):
+            with writer(root, **kwargs):
+                if root == source:
+                    replace(
+                        journal,
+                        relocation=cast("dict[str, object]", journal.relocation)
+                        | {"targetStore": str(tmp_path / "other")},
+                    ).write(path)
+                yield
+
+        monkeypatch.setattr(move, "writer_lock", changed_store)
+    else:
+        acquire = NativeLock.acquire
+
+        def committed(lock: NativeLock, deadline: float, *, existing: bool = False) -> NativeLock:
+            result = acquire(lock, deadline, existing=existing)
+            if lock.path == second / "records-lifetime.lock":
+                replace(journal, stage="complete").write(path)
+            return result
+
+        monkeypatch.setattr(NativeLock, "acquire", committed)
+    with pytest.raises(EnvironmentError, match="authority|decision"):
+        move.recover_moves(source)
+    assert all(entry.read_bytes() == data for entry, data in saved.items())
+    assert all(
+        (entry.stat().st_dev, entry.stat().st_ino) == identity
+        for entry, identity in identities.items()
+    )
+    assert Journal.read(path).stage == ("complete" if change == "commit" else "building")
+
+
 @pytest.mark.parametrize("cleanup_project", [True], indirect=True)
 @pytest.mark.parametrize("command", ["gc", "cleanup"])
 @pytest.mark.parametrize("worker_kind", ["isolated", "grouped", "descendant"])
