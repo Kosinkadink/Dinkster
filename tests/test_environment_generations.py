@@ -1400,7 +1400,7 @@ def test_generation_requires_dependency_locks_for_the_complete_admitted_catalog(
                     for category in ("bases", "engines", "wheels"):
                         environment_move.copy_tree(store / category, target_store / category)
                 if problem == "move-cross-volume-corrupt-wheel-cache":
-                    warm = tmp_path / "warm-cache-project"
+                    warm = target_store.with_name("warm-cache-project")
                     warm.mkdir()
                     invoke(root=warm, store=target_store)
                     cached = next((target_store / "uv-cache").rglob("stable_fixture.py"))
