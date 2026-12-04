@@ -137,6 +137,9 @@ class ListCounts:
                         linked=is_link,
                         literal=literal_value,
                         list_count_of=lambda path: self.structure_counts.input(node_id, path),
+                        linked_list_of=lambda path: self.structure_counts.linked_list(
+                            node_id, path
+                        ),
                         known_only=True,
                     )
                     # Keep the declared inputs available while group counts read
@@ -155,6 +158,9 @@ class ListCounts:
                             for key, outcome in outcomes.items()
                         },
                         list_count_of=lambda path: self.structure_counts.input(node_id, path),
+                        linked_list_of=lambda path: self.structure_counts.linked_list(
+                            node_id, path
+                        ),
                     )
                 except FlattenError:
                     self.flat[node_id] = None
@@ -162,6 +168,25 @@ class ListCounts:
                     del self.flat[node_id]
                     raise
         return self.flat[node_id]
+
+    def linked_list(self, path: str, input_id: str) -> bool | None:
+        """The source wire's outer shape, without reading its value or count."""
+        node_id, separator, rest = path.partition("/")
+        node = self.graph.nodes.get(node_id)
+        if separator:
+            return (
+                self._child(node_id, node).linked_list(rest, input_id)
+                if isinstance(node, RegionNode)
+                else None
+            )
+        if not isinstance(node, (GraphNode, RegionNode)):
+            return None
+        value = node.inputs.get(input_id)
+        if not isinstance(value, Link):
+            return False
+        expr = self.output_types.get(value.node_id, {}).get(value.output_id)
+        cardinality = "unknown" if expr is None else expr.cardinality()
+        return None if cardinality == "unknown" else cardinality == "list"
 
     def input(self, path: str, input_id: str) -> int | None:
         node_id, separator, rest = path.partition("/")
@@ -463,6 +488,7 @@ class ListCounts:
                 literal=literal_value,
                 in_use=in_use,
                 list_count_of=lambda path: self.input(node_id, path),
+                linked_list_of=lambda path: self.linked_list(node_id, path),
                 known_only=True,
             )
             dependencies = evaluator.dependencies(formula, site)
@@ -476,6 +502,7 @@ class ListCounts:
                 linked=is_link,
                 literal=literal_value,
                 list_count_of=lambda path: self.input(node_id, path),
+                linked_list_of=lambda path: self.linked_list(node_id, path),
                 known_only=True,
                 input_ids=dependencies,
             )

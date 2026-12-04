@@ -225,6 +225,7 @@ REFERENCE: Mapping[str, Callable[..., object]] = {
 _FACTS = {
     "linked",
     "linked_type",
+    "linked_list",
     "index",
     "key",
     "known",
