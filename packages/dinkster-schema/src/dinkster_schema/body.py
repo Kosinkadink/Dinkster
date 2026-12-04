@@ -1077,6 +1077,7 @@ class Option:
     key: str
     rows: tuple[BodyRow | Use, ...] = ()
     label: str = ""
+    info: str = ""
 
     def __post_init__(self) -> None:
         check_option_key(self.key, "option key")
@@ -1339,6 +1340,7 @@ class Described:
                 kind.represents is not None
                 or kind.known_value is not None
                 or kind.mirror is not None
+                or bool(kind.media_facts)
             ):
                 raise ValueError(f"described {self.id}: kind {kind.id} cannot carry estimates")
         check_flag_or_formula(self.visible, f"described {self.id} visible")

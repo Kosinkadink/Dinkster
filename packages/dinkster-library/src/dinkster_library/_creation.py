@@ -50,6 +50,8 @@ def _create_project(
 ) -> dict[str, object]:
     if "browserImport" in arguments and arguments["browserImport"] is not True:
         raise LibraryError("invalid", "browserImport must be true")
+    if "defaultFilesFolder" in arguments and type(arguments["defaultFilesFolder"]) is not bool:
+        raise LibraryError("invalid", "defaultFilesFolder must be a boolean")
     if (
         arguments.get("browserImport") is True
         and records.db.execute(
@@ -120,6 +122,7 @@ def _create_project(
         arguments.get("name", identifier),
         files_folder=arguments.get("filesFolder"),
         created_folders=created,
+        default_files_folder=arguments.get("defaultFilesFolder") is True,
     )
     if source is not None:
         document["packs"] = dict(object_value(source["packs"], "packs"))

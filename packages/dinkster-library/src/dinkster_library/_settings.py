@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-from collections.abc import Generator
+from collections.abc import Generator, Iterable
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -117,7 +117,16 @@ def model_preferences(operation: str, arguments: dict[str, object]) -> dict[str,
                     raise LibraryError(
                         "stale", "model settings changed; read them again before saving"
                     )
+                selected = [
+                    object_value(raw, "location").get("path")
+                    for raw in object_value(values.get("locations", {}), "locations").values()
+                ]
                 _apply(values, patch, paths)
+                selected.extend(
+                    object_value(raw, "location").get("path")
+                    for raw in object_value(values.get("locations", {}), "locations").values()
+                )
+                _remember_directories(db, selected)
                 revision += 1
                 db.execute(
                     "INSERT INTO preferences VALUES (1,?,?) ON CONFLICT(id) DO UPDATE SET "
@@ -125,6 +134,33 @@ def model_preferences(operation: str, arguments: dict[str, object]) -> dict[str,
                     (revision, json.dumps(values, allow_nan=False)),
                 )
         return {"folders": {"revision": revision, "values": values}}
+
+
+def _remember_directories(db: sqlite3.Connection, paths: Iterable[object]) -> None:
+    # Account-wide selections remain protected after removal or helper restart.
+    db.execute("CREATE TABLE IF NOT EXISTS selected_directories (path TEXT PRIMARY KEY)")
+    for path in paths:
+        if isinstance(path, str):
+            db.execute(
+                "INSERT OR IGNORE INTO selected_directories VALUES (?)",
+                (str(Path(path).expanduser().resolve()),),
+            )
+
+
+def selected_directories() -> list[Path]:
+    home = Path(os.environ.get("DINKSTER_HOME", Path.home() / ".dinkster")).expanduser()
+    with model_settings_lock(), closing(sqlite3.connect(home / "model-settings.sqlite")) as db:
+        if not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='selected_directories'"
+        ).fetchone():
+            return []
+        return [Path(row[0]) for row in db.execute("SELECT path FROM selected_directories")]
+
+
+def remember_selected_directories(paths: Iterable[object]) -> None:
+    home = Path(os.environ.get("DINKSTER_HOME", Path.home() / ".dinkster")).expanduser()
+    with model_settings_lock(), closing(sqlite3.connect(home / "model-settings.sqlite")) as db, db:
+        _remember_directories(db, paths)
 
 
 def _changes(
@@ -167,8 +203,31 @@ def preferences(
     with records.db:
         # Paired reads need one snapshot; paired writes must roll back both records.
         records.db.execute("BEGIN IMMEDIATE" if writing else "BEGIN")
+        selected: list[object] = []
+        grants_patch = arguments.get("grants", {}) if paired else arguments
+        if writing and (paired or operation == "folders.grants.patch"):
+            patch, removed = _changes(object_value(grants_patch, "grants"), writing=True)
+            changed = object_value(patch.get("mounts", {}), "mounts")
+            old = object_value(preference(records, "folders.grants.get", {})["folders"], "grants")
+            mounts = object_value(object_value(old["values"], "grants").get("mounts", {}), "mounts")
+            for identifier in changed:
+                selected.append(object_value(mounts.get(identifier, {}), "mount").get("path"))
+            for path in removed:
+                if path[0] == "mounts":
+                    identifiers = [path[1]] if len(path) > 1 else mounts
+                    selected.extend(
+                        object_value(mounts.get(identifier, {}), "mount").get("path")
+                        for identifier in identifiers
+                    )
+            # Only explicit selections count; project creation calls preference directly.
+            for identifier, raw in changed.items():
+                mount = {
+                    **object_value(mounts.get(identifier, {}), "mount"),
+                    **object_value(raw, "mount"),
+                }
+                selected.append(mount.get("path"))
         if paired:
-            return {
+            result = {
                 name: preference(
                     records,
                     f"folders.{name}.{'patch' if writing else 'get'}",
@@ -176,7 +235,11 @@ def preferences(
                 )["folders"]
                 for name in ("grants", "projects")
             }
-        return preference(records, operation, arguments)
+        else:
+            result = preference(records, operation, arguments)
+        if selected:
+            remember_selected_directories(selected)
+        return result
 
 
 def preference(records: Records, operation: str, arguments: dict[str, object]) -> dict[str, object]:

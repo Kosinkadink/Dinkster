@@ -13,7 +13,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from ._records import object_value
-from ._settings import model_preferences, model_settings_lock, preference, project_mount_ids
+from ._settings import (
+    model_preferences,
+    model_settings_lock,
+    preference,
+    project_mount_ids,
+    selected_directories,
+)
 from .client import LibraryError
 from .model_folders import model_mounts
 from .produced_scratch import is_link_or_junction
@@ -96,6 +102,49 @@ def _folders(records: Records) -> tuple[dict[str, object], dict[str, object]]:
         preference(records, "folders.projects.get", {})["folders"], "project folders"
     )
     return grants, projects
+
+
+def _remove_empty_project_directory(records: Records, path: Path) -> None:
+    owner = records.db.execute(
+        "SELECT project,device,inode FROM created_project_directories WHERE path=?", (str(path),)
+    ).fetchone()
+    if owner is None:
+        return
+    if records.db.execute(
+        "SELECT 1 FROM projects WHERE json_extract(document,'$.uid')=?", (owner[0],)
+    ).fetchone():
+        return
+    # A mount is a selected folder even when it is missing or no project uses it.
+    grants, _ = _folders(records)
+    mounts = object_value(object_value(grants["values"], "grants").get("mounts", {}), "mounts")
+    models = object_value(model_preferences("folders.models.get", {})["folders"], "models")
+    locations = object_value(
+        object_value(models["values"], "models").get("locations", {}), "locations"
+    )
+    if any(
+        _overlaps(path, Path(cast(str, object_value(raw, "folder")["path"])).resolve())
+        for raw in (*mounts.values(), *locations.values())
+    ) or any(_overlaps(path, selected) for selected in selected_directories()):
+        return
+    original = (int(owner[1], 0), int(owner[2], 0))
+    try:
+        if not _unlinked(path):
+            return
+        if shutil.rmtree.avoids_symlink_attacks:
+            with _directory(path.parent) as parent:
+                identity = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+                if (identity.st_dev, identity.st_ino) != original:
+                    return
+                os.rmdir(path.name, dir_fd=parent)
+        else:
+            identity = path.stat(follow_symlinks=False)
+            if (identity.st_dev, identity.st_ino) != original:
+                return
+            path.rmdir()
+    except OSError:
+        # rmdir never removes other contents, including a concurrent writer's file.
+        return
+    records.db.execute("DELETE FROM created_project_directories WHERE path=?", (str(path),))
 
 
 def folder_rows(
@@ -190,6 +239,7 @@ def folder_rows(
         for location_id, raw_location in locations.items():
             location = object_value(raw_location, "model location")
             mounts[f"model:{location_id}"] = location
+    selections = selected_directories()
     rows: list[dict[str, object]] = []
     for identifier, raw in mounts.items():
         mount = object_value(raw, "mount")
@@ -207,7 +257,14 @@ def folder_rows(
             or str(path) == for_project.get("folder")
         ):
             continue
-        created = owner is not None and str(path) == owner[1]
+        created = (
+            owner is not None
+            and str(path) == owner[1]
+            and not any(
+                selected == path.resolve() or path.resolve() in selected.parents
+                for selected in selections
+            )
+        )
         files = size = None
         try:
             identity = path.stat(follow_symlinks=False)
@@ -423,4 +480,5 @@ def folder_operation(
             },
         )
         records.db.execute("DELETE FROM created_project_folders WHERE mount=?", (row["id"],))
+        _remove_empty_project_directory(records, path.parent)
         return {"removed": True, "remainingFiles": 0}

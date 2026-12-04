@@ -943,6 +943,8 @@ def _input_entry_to_wire(spec: Input, wire_version: int) -> dict[str, object]:
         entry["automatic"] = {"upstream": spec.automatic.setting, "input": spec.automatic.input}
     elif spec.automatic is not None:
         entry["automatic"] = _formula_to_wire(spec.automatic)
+    if spec.automatic_fallback_safe:
+        entry["automaticFallbackSafe"] = True
     if spec.hidden:
         entry["hidden"] = True
     if spec.lazy:
@@ -1002,6 +1004,10 @@ def _output_entry_to_wire(out: Output, wire_version: int) -> dict[str, object]:
         out_entry["knownValue"] = known_value
     if out.mirror is not None:
         out_entry["mirror"] = _formula_to_wire(out.mirror)
+    if out.media_facts:
+        out_entry["mediaFacts"] = {
+            name: _formula_to_wire(formula) for name, formula in out.media_facts.items()
+        }
     if out.list_count is not None:
         if isinstance(out.list_count, OutputListCount):
             count: dict[str, object] = {"input": out.list_count.input}
@@ -1185,7 +1191,8 @@ def schema_signature(schema: NodeSchema) -> str:
             inputs=tuple(strip_editor_widget(input_spec) for input_spec in schema.inputs),
             replacements=(),
             outputs=tuple(
-                replace(output, known_value=None, mirror=None) for output in schema.outputs
+                replace(output, known_value=None, mirror=None, media_facts={})
+                for output in schema.outputs
             ),
         )
     )
@@ -1247,6 +1254,7 @@ def schema_signature(schema: NodeSchema) -> str:
         entry.pop("readOnly", None)
         entry.pop("disabled", None)
         entry.pop("disabledReason", None)
+        entry.pop("automaticFallbackSafe", None)
         # A lookup's name and arguments, or the setting found upstream, join no
         # signature; the value given does, as a stored value.
         automatic = entry.get("automatic")
@@ -1257,6 +1265,7 @@ def schema_signature(schema: NodeSchema) -> str:
         entry.pop("represents", None)
         entry.pop("knownValue", None)
         entry.pop("mirror", None)
+        entry.pop("mediaFacts", None)
         entry.pop("listCount", None)
         entry.pop("listCountOf", None)
 
@@ -1614,6 +1623,7 @@ _INPUT_FIELDS = _MEDIA_POLICY_FIELDS | {
     "disabledReason",
     "onEdit",
     "automatic",
+    "automaticFallbackSafe",
     "hidden",
     "lazy",
     "acceptsStorage",
@@ -1634,6 +1644,7 @@ _OUTPUT_FIELDS = _MEDIA_POLICY_FIELDS | {
     "represents",
     "knownValue",
     "mirror",
+    "mediaFacts",
     "listCount",
 }
 
@@ -1694,6 +1705,9 @@ def _input_entry_from_wire(entry: dict[str, Any], wire_version: int) -> Input:
         if "afterRun" not in entry
         else cast("AfterRunMode", _expect_str(entry["afterRun"], "input.afterRun")),
         automatic=_automatic_from_wire(entry.get("automatic")),
+        automatic_fallback_safe=_expect_bool(
+            entry.get("automaticFallbackSafe", False), "input.automaticFallbackSafe"
+        ),
         hidden=_expect_bool(entry.get("hidden", False), "input.hidden"),
         lazy=_expect_bool(entry.get("lazy", False), "input.lazy"),
         source_filename=source_filename,
@@ -1794,6 +1808,12 @@ def _output_entry_from_wire(entry: dict[str, Any], wire_version: int) -> Output:
         mirror=None
         if "mirror" not in entry
         else cast("body.Formula", _formula_from_wire(entry["mirror"], "output.mirror")),
+        media_facts={
+            name: cast("body.Formula", _formula_from_wire(formula, f"output.mediaFacts.{name}"))
+            for name, formula in _expect_object(
+                entry.get("mediaFacts", {}), "output.mediaFacts"
+            ).items()
+        },
         list_count=list_count,
         label=_text_or_formula_from_wire(entry.get("label", ""), "output.label"),
         visible=True
@@ -2471,6 +2491,7 @@ def body_row_to_wire(row: body.BodyRow | body.Use, wire_version: int) -> dict[st
                 "key": option.key,
                 "rows": _rows_to_wire(option.rows, wire_version),
                 **({"label": option.label} if option.label else {}),
+                **({"info": option.info} if option.info else {}),
             }
             for option in row.options
         ]
@@ -2663,12 +2684,15 @@ def body_row_from_wire(data: dict[str, Any], wire_version: int) -> body.BodyRow 
         options: list[body.Option] = []
         for raw in _expect_list(rest.get("options"), "choice.options"):
             option = _expect_object(raw, "choice.options")
-            _reject_unknown_fields(option, frozenset({"key", "rows", "label"}), "choice.options")
+            _reject_unknown_fields(
+                option, frozenset({"key", "rows", "label", "info"}), "choice.options"
+            )
             options.append(
                 body.Option(
                     _expect_str(option.get("key"), "choice.options.key"),
                     _rows_from_wire(option.get("rows", []), "choice.options.rows", wire_version),
                     _expect_str(option.get("label", ""), "choice.options.label"),
+                    _expect_str(option.get("info", ""), "choice.options.info"),
                 )
             )
         return body.Choice(
