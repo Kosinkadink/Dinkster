@@ -2033,7 +2033,11 @@ async def handle_library_list(request: web.Request) -> web.Response:
     except ValueError:
         return _json_error(400, "limit must be an integer")
     from dinkster_library import LibraryError
-    from dinkster_library.http_routes import LIST_ERROR_STATUS, library_list_call
+    from dinkster_library.http_routes import (
+        LIST_ERROR_STATUS,
+        library_error_body,
+        library_list_call,
+    )
 
     from .projects import PROJECTS_KEY
 
@@ -2042,7 +2046,9 @@ async def handle_library_list(request: web.Request) -> web.Response:
         try:
             result = await helper.call("records.list", **library_list_call(request.query))
         except LibraryError as error:
-            return _json_error(LIST_ERROR_STATUS.get(error.code, 503), str(error))
+            return web.json_response(
+                library_error_body(error), status=LIST_ERROR_STATUS.get(error.code, 503)
+            )
         if result["cursor"] is None:
             del result["cursor"]
         return web.json_response(result)

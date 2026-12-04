@@ -178,6 +178,7 @@ from dinkster_library.client import API_VERSION, MAX_MESSAGE, helper_command
 from dinkster_library.http_routes import (
     ERROR_STATUS,
     LIST_ERROR_STATUS,
+    library_error_body,
     library_list_call,
     outputs_call,
     project_call,
@@ -1259,14 +1260,8 @@ async def _answer_from_library(request: web.Request) -> web.Response | None:
         return web.json_response({"error": str(error)}, status=400)
     except LibraryError as error:
         mutating = method in {"POST", "PATCH", "DELETE"} and parts[3:] != ["opened"]
-        detail = (
-            "Lost the library connection. Your last change may have saved; "
-            "check it before trying again."
-            if mutating and error.code in {"disconnected", "timeout"}
-            else str(error)
-        )
         return web.json_response(
-            {"error": detail, "code": error.code, "message": detail},
+            library_error_body(error, mutating=mutating),
             status=statuses.get(error.code, 503),
         )
     except _EngineOpening:
@@ -1596,7 +1591,14 @@ async def _handle_open_folder(request: web.Request) -> web.Response:
                     project = (await response.json())["project"]
         else:
             return web.json_response({"error": "engine-not-ready"}, status=503)
-    except (LibraryError, _EngineOpening, aiohttp.ClientError, ValueError, KeyError):
+    except LibraryError as error:
+        if error.code != "missing":
+            return web.json_response(
+                {"error": "folder-unavailable", "code": error.code, "message": str(error)},
+                status=ERROR_STATUS.get(error.code, 503),
+            )
+        project = None
+    except (_EngineOpening, aiohttp.ClientError, ValueError, KeyError):
         project = None
     record = cast("dict[str, object]", project) if isinstance(project, dict) else {}
     folder = record.get("filesFolder", record.get("folder"))
@@ -1836,24 +1838,24 @@ def installation_project_usage(
 
     context = installation_context(root)
     if context is not None and readers is None:
-        return {
-            **cast(
-                "dict[str, object]",
-                context.call(
-                    root,
-                    "project-usage",
-                    [
-                        context.guest_path(str(path))
-                        for path in known or {root}
-                        if installation_context(path) == context
-                    ],
-                    context.guest_path(str(preferred))
-                    if preferred is not None and installation_context(preferred) == context
-                    else None,
-                ),
+        result = cast(
+            "dict[str, object]",
+            context.call(
+                root,
+                "project-usage",
+                [
+                    context.guest_path(str(path))
+                    for path in known or {root}
+                    if installation_context(path) == context
+                ],
+                context.guest_path(str(preferred))
+                if preferred is not None and installation_context(preferred) == context
+                else None,
             ),
-            "root": str(root),
-        }
+        )
+        if "errorCode" in result:
+            raise LibraryError(str(result["errorCode"]), str(result["message"]))
+        return {**result, "root": str(root)}
     if not root.is_dir():
         raise FileNotFoundError("the installation folder is missing")
     identity = read_environment_identity(root)
@@ -1895,7 +1897,11 @@ async def _handle_installation_usage(request: web.Request) -> web.Response:
                 installation_project_usage, root, known, preferred, home.readers
             )
         )
-    except (LibraryError, OSError, ValueError) as error:
+    except LibraryError as error:
+        return web.json_response(
+            {"error": "usage-unavailable", "code": error.code, "message": str(error)}, status=503
+        )
+    except (OSError, ValueError) as error:
         return web.json_response({"error": "usage-unavailable", "message": str(error)}, status=503)
 
 
@@ -2024,14 +2030,8 @@ async def _handle_project_installation(request: web.Request) -> web.Response:
         )
         return web.json_response(result, headers={"Cache-Control": "no-store"})
     except LibraryError as error:
-        detail = (
-            "Lost the library connection. Your last change may have saved; "
-            "check it before trying again."
-            if request.method == "PUT" and error.code in {"disconnected", "timeout"}
-            else str(error)
-        )
         return web.json_response(
-            {"error": detail, "code": error.code, "message": detail},
+            library_error_body(error, mutating=request.method == "PUT"),
             status=ERROR_STATUS.get(error.code, 503),
         )
     except (OSError, ValueError) as error:

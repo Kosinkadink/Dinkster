@@ -4046,10 +4046,53 @@ def test_library_pause_status_cli_wait_and_disconnected_write_messages(
                 status = await (await client.get("/supervisor/status")).json()
                 assert status["libraryPause"] == "updating"
                 assert status["detail"] == "Updating library..."
+            home.link.state = "stopped"
+
+            # Incomplete unheld move exposes LibraryError code on /supervisor/installations/usage.
+            Journal(
+                "move",
+                1,
+                1,
+                "building",
+                relocation={
+                    "sourceRoot": str(root),
+                    "targetRoot": str(target),
+                    "sourceStore": str(tmp_path / "store"),
+                    "targetStore": str(tmp_path / "store"),
+                    **{k: v for k, v in move_meta.items() if k != "journal"},
+                },
+            ).write(journal_path)
+            with coordination.gate:
+                coordination.publish("moving", move=move_meta)
+            usage = await client.get(f"/supervisor/installations/usage?root={root.resolve()}")
+            assert usage.status == 503
+            usage_payload = await usage.json()
+            assert usage_payload["code"] == "recovery"
+            assert "It must be recovered first." in usage_payload["message"]
         finally:
             await client.close()
 
     run_scenario(scenario())
+
+    # JSON CLI failure also emits the library diagnostic on stderr while keeping stdout valid JSON.
+    crashed_cli = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "dinkster_supervisor.environment",
+            "--root",
+            str(root),
+            "library-list",
+            "projects",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert crashed_cli.returncode == 1
+    assert "It must be recovered first." in crashed_cli.stderr
+    assert "It must be recovered first." in json.loads(crashed_cli.stdout)["error"]
 
     # Retired path on CLI fails with exact moved message and nonzero exit.
     Journal(

@@ -220,12 +220,17 @@ def _dispatch(root: Path, operation: str, arguments: list[object]) -> object:
             "fallback": str(fallback) if fallback is not None else None,
         }
     if operation == "project-usage":
+        from dinkster_library import LibraryError
+
         roots, preferred = arguments
-        return home.installation_project_usage(
-            root,
-            frozenset(Path(value) for value in cast("list[str]", roots)),
-            Path(preferred) if isinstance(preferred, str) else None,
-        )
+        try:
+            return home.installation_project_usage(
+                root,
+                frozenset(Path(value) for value in cast("list[str]", roots)),
+                Path(preferred) if isinstance(preferred, str) else None,
+            )
+        except LibraryError as error:
+            return {"errorCode": error.code, "message": str(error)}
     if operation == "project-choice":
         from dinkster_library import LibraryError
 

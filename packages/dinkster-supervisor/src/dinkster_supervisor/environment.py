@@ -3204,6 +3204,32 @@ def _run(args: argparse.Namespace) -> int:
     ):
         result["cleanupAttempt"] = automatic_generation_collection(args.root)
     if args.json:
+        if (
+            code != 0
+            and "error" in result
+            and (
+                args.operation
+                in {
+                    "library-list",
+                    "project-get",
+                    "project-check",
+                    "project-select",
+                    "library-api-impact",
+                }
+                or result.get("errorCode") == "library-busy"
+                or str(result["error"]).startswith(
+                    (
+                        "Library update ",
+                        "Library move ",
+                        "This library cannot be opened",
+                        "This library moved to ",
+                        "Lost the library connection.",
+                        "The library is still in use",
+                    )
+                )
+            )
+        ):
+            print(result["error"], file=sys.stderr)
         print(json.dumps(result, sort_keys=True, ensure_ascii=True))
     else:
         operation = "restore-previous" if args.operation == "rollback" else args.operation
