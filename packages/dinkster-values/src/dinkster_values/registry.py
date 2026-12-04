@@ -34,7 +34,7 @@ from .builtin_types import (
     HISTOGRAM_TYPE,
     JSON_TYPE,
 )
-from .lists import make_list_value, parse_list_type_id, value_children
+from .lists import list_child_matches_type, make_list_value, parse_list_type_id, value_children
 from .model import (
     EncodedPayload,
     PyObjPayload,
@@ -1249,7 +1249,11 @@ class TypeRegistry:
                     raise TypeError("list<*> requires typed child envelopes")
                 return make_list_value(element_type, cast("Sequence[Value]", obj))
             children = tuple(
-                self.wrap(element_type, item) for item in cast("Sequence[object]", obj)
+                item
+                if isinstance(item, Value)
+                and list_child_matches_type(element_type, item.type_id, item.meta.entries)
+                else self.wrap(element_type, item)
+                for item in cast("Sequence[object]", obj)
             )
             return make_list_value(element_type, children)
         spec = self.spec(type_id)
