@@ -61,6 +61,8 @@ from .model import (
     WidgetRepresentations,
 )
 from .replace import rule_from_wire, rule_to_wire
+from .replace_join import join_rule_from_wire
+from .replace_repeat import repeat_rule_from_wire
 
 SCHEMA_WIRE_VERSION = 2
 """Version 2 carries the node body tree and speaks formula language version 1."""
@@ -1069,10 +1071,11 @@ def schema_to_wire(
         wire["searchVisibility"] = schema.search_visibility
     if schema.search_terms:
         wire["searchTerms"] = list(schema.search_terms)
-    if schema.replacements:
-        replacements = schema.replacements
-        if replacements:
-            wire["replacements"] = [rule_to_wire(rule) for rule in replacements]
+    if schema.replacements or schema.import_rules:
+        wire["replacements"] = [
+            *(rule_to_wire(rule) for rule in schema.replacements),
+            *(rule.to_wire() for rule in schema.import_rules),
+        ]
     if schema.output_node:
         wire["outputNode"] = True
     if schema.chunk_safe is not None:
@@ -1842,9 +1845,19 @@ def schema_from_wire(wire: dict[str, Any]) -> NodeSchema:
             _expect_str(data.get("group"), "selector.group"),
             _expect_str(data["names"], "selector.names") if "names" in data else None,
         )
-    replacements = tuple(
-        rule_from_wire(_expect_object(rule, "replacements entry"))
+    replacement_data = [
+        _expect_object(rule, "replacements entry")
         for rule in _expect_list(wire.get("replacements", []), "replacements")
+    ]
+    replacements = tuple(
+        rule_from_wire(rule)
+        for rule in replacement_data
+        if rule.get("kind") not in ("repeat", "join")
+    )
+    import_rules = tuple(
+        repeat_rule_from_wire(rule) if rule["kind"] == "repeat" else join_rule_from_wire(rule)
+        for rule in replacement_data
+        if rule.get("kind") in ("repeat", "join")
     )
     chunk_safe = None
     chunk_safe_applies = None
@@ -1893,6 +1906,7 @@ def schema_from_wire(wire: dict[str, Any]) -> NodeSchema:
         ),
         search_terms=_expect_strings(wire.get("searchTerms", []), "searchTerms"),
         replacements=replacements,
+        import_rules=import_rules,
         output_node=_expect_bool(wire.get("outputNode", False), "outputNode"),
         emits_previews=_expect_bool(wire.get("emitsPreviews", False), "emitsPreviews"),
         preview_section=_expect_bool(wire.get("previewSection", True), "previewSection"),
