@@ -134,6 +134,7 @@ class _Node:
             answers=self.answers,
             file_facts=file_facts,
             list_count_of=lambda port: counts.input(self.path, port),
+            linked_list_of=lambda port: counts.linked_list(self.path, port),
         )
 
 
@@ -350,6 +351,7 @@ def _correction_order(
                 linked=is_link,
                 literal=literal_value,
                 list_count_of=lambda port, path=node.path: counts.input(path, port),
+                linked_list_of=lambda port, path=node.path: counts.linked_list(path, port),
             )
         ):
             continue
@@ -476,6 +478,7 @@ async def _resolve_numeric_corrections(
             in_use=in_use,
             file_facts=file_facts,
             list_count_of=lambda port, path=node.path: counts.input(path, port),
+            linked_list_of=lambda port, path=node.path: counts.linked_list(path, port),
         )
         known_inputs = dict(node.node.inputs)
         declared_automatic = {
@@ -496,6 +499,7 @@ async def _resolve_numeric_corrections(
             linked=is_link,
             literal=literal_value,
             list_count_of=lambda port, path=node.path: counts.input(path, port),
+            linked_list_of=lambda port, path=node.path: counts.linked_list(path, port),
             known_only=True,
         )
         known_evaluator = site_evaluator(
@@ -518,6 +522,7 @@ async def _resolve_numeric_corrections(
                 for key, outcome in known_outcomes.items()
             },
             list_count_of=lambda port, path=node.path: counts.input(path, port),
+            linked_list_of=lambda port, path=node.path: counts.linked_list(path, port),
             known_only=True,
         )
         for site in flat.sites:

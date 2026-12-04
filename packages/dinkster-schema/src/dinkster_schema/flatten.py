@@ -115,6 +115,7 @@ def site_evaluator(
     in_use: Mapping[str, object],
     file_facts: Mapping[str, Mapping[str, object]] | None = None,
     list_count_of: Callable[[str], int | None] | None = None,
+    linked_list_of: Callable[[str], bool | None] | None = None,
     known_only: bool = False,
 ) -> SiteEvaluator:
     """Evaluates a formula in a row's declaration scope, over the stored
@@ -135,6 +136,7 @@ def site_evaluator(
         in_use=in_use,
         file_facts=None if known_only else file_facts or {},
         list_count_of=list_count_of,
+        linked_list_of=linked_list_of,
         known_only=known_only,
     )
     flattener.chosen = dict(chosen)
@@ -165,6 +167,7 @@ def flatten_body(
     in_use: Mapping[str, object] | None = None,
     rules: Sequence[Formula] = (),
     list_count_of: Callable[[str], int | None] | None = None,
+    linked_list_of: Callable[[str], bool | None] | None = None,
 ) -> Flattened:
     """Flatten ``body`` against one node's document state.
 
@@ -193,6 +196,7 @@ def flatten_body(
         formulas=formulas,
         in_use=in_use or {},
         list_count_of=list_count_of,
+        linked_list_of=linked_list_of,
     )
     flattener.frames.append(_Frame("", tuple(body)))
     flattener.rows(body, "")
@@ -412,6 +416,7 @@ class _Flattener:
         in_use: Mapping[str, object],
         file_facts: Mapping[str, Mapping[str, object]] | None = None,
         list_count_of: Callable[[str], int | None] | None = None,
+        linked_list_of: Callable[[str], bool | None] | None = None,
         known_only: bool = False,
     ) -> None:
         self.stored_ids = stored_ids
@@ -428,6 +433,7 @@ class _Flattener:
         # Structural walks leave facts unknown; only automatic sites receive them.
         self.file_facts = file_facts
         self.list_count_of = list_count_of
+        self.linked_list_of = linked_list_of
         self.known_only = known_only
         self.frames: list[_Frame] = []
         self.chosen: dict[str, str] = {}
@@ -946,6 +952,13 @@ class _Flattener:
             fact_reads["selected_variant", name] = lambda path=path: self.selected_variant(
                 path, frames
             )
+        if self.linked_list_of is not None:
+            read_list = self.linked_list_of
+            for name in inputs - unknown:
+                flat_id = where[name]
+                fact_reads["linked_list", name] = lambda flat_id=flat_id: (
+                    UNKNOWN if (is_list := read_list(flat_id)) is None else is_list
+                )
         if self.list_count_of is not None:
             read_count = self.list_count_of
             for name in inputs - unknown:

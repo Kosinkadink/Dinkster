@@ -2794,7 +2794,11 @@ def numeric_limit_diagnostics(schema: NodeSchema) -> list[dict[str, object]]:
                     found.update(scope.resolve(name))
                 return
             if isinstance(node, ast.Call):
-                if isinstance(node.func, ast.Name) and node.func.id in {"linked", "linked_type"}:
+                if isinstance(node.func, ast.Name) and node.func.id in {
+                    "linked",
+                    "linked_type",
+                    "linked_list",
+                }:
                     return
                 for argument in node.args:
                     visit(argument, compiled)

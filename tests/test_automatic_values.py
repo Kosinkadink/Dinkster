@@ -1977,6 +1977,42 @@ def test_circular_numeric_limit_is_unknown_and_other_limits_settle_first() -> No
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize(
+    ("source_type", "wired", "expected", "worked_out"),
+    [
+        (FLOAT, False, 5, True),
+        (FLOAT, True, 5, True),
+        (TypeExpr.list_of(TypeExpr.variable("T")), True, 13, True),
+        (TypeExpr.asset_of(TypeExpr.list_of(FLOAT)), True, 5, True),
+        (TypeExpr.wildcard(), True, 99, False),
+    ],
+)
+def test_automatic_values_read_wire_cardinality_without_a_payload(
+    source_type: TypeExpr, wired: bool, expected: int, worked_out: bool
+) -> None:
+    schemas = {
+        "source": NodeSchema("source", body=(Output("out", source_type),)),
+        "reader": NodeSchema(
+            "reader",
+            body=(
+                Input("values", TypeExpr.wildcard(), required=False),
+                Input(
+                    "answer", INT, default=99, automatic=Formula("13 if linked_list(values) else 5")
+                ),
+            ),
+        ),
+    }
+    graph = Graph(
+        {
+            "source": GraphNode("source", {}),
+            "reader": GraphNode("reader", {"values": Link("source", "out")} if wired else {}),
+        }
+    )
+    resolved, records = asyncio.run(resolve_automatic(graph, ["reader"], schemas))
+    assert resolved.nodes["reader"].inputs["answer"] == expected
+    assert [(record.value, record.worked_out) for record in records] == [(expected, worked_out)]
+
+
 def test_only_nodes_of_the_requested_run_are_worked_out() -> None:
     graph = Graph(
         {
