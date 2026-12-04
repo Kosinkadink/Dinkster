@@ -153,28 +153,207 @@ def database_identity(root: Path) -> tuple[int, int, int, int]:
 
 
 def read_state(fd: int) -> dict[str, object] | None:
+    return read_move_state(fd)[0]
+
+
+def _control_frame(document: dict[str, object]) -> bytes:
+    raw = json.dumps(document, ensure_ascii=True, sort_keys=True).encode()
+    return hashlib.sha256(raw).hexdigest().encode() + b" " + raw + b"\n"
+
+
+def _move_history(
+    fd: int, records: list[dict[str, object]], move: dict[str, object], root: Path
+) -> str:
+    try:
+        journal = Path(cast("str", move["journal"]))
+        document = json.loads(journal.read_text("utf-8"))
+        relocation = document["relocation"]
+        if (
+            document.get("format") != "dinkster.journal/1"
+            or document.get("operation") != "move"
+            or journal.parent != Path(relocation["sourceRoot"]) / "journal"
+            or journal.resolve() != journal
+            or any(relocation[key] != value for key, value in move.items() if key != "journal")
+            or re.fullmatch("[0-9a-f]{32}", cast("str", move["transaction"])) is None
+        ):
+            raise ValueError("changed move authority")
+        for key in ("sourceLibrary", "targetLibrary"):
+            library = Path(cast("str", move[key]))
+            entry = library.stat(follow_symlinks=False)
+            if library.resolve() != library or move[key + "Identity"] != [
+                entry.st_dev,
+                entry.st_ino,
+            ]:
+                raise ValueError("changed move identity")
+        if root not in {Path(cast("str", move[key])) for key in ("sourceLibrary", "targetLibrary")}:
+            raise ValueError("unrelated library")
+        gate = (root / "records-format.lock").stat(follow_symlinks=False)
+        held = os.fstat(fd)
+        if (gate.st_dev, gate.st_ino) != (held.st_dev, held.st_ino):
+            raise ValueError("changed coordination identity")
+        decision = document["stage"]
+        if decision not in {"planned", "building", "starting", "complete", "rolled-back"}:
+            raise ValueError("unsupported move decision")
+        current = False
+        for record in records:
+            previous = record.get("move")
+            state = record.get("state")
+            if previous is None:
+                if (
+                    current
+                    or root != Path(cast("str", move["sourceLibrary"]))
+                    or state
+                    not in {
+                        "ordinary",
+                        "maintenance",
+                    }
+                ):
+                    raise ValueError("destination was already admitted")
+            elif previous != move:
+                if current or not isinstance(previous, dict):
+                    raise ValueError("invalid predecessor")
+                previous = cast("dict[str, object]", previous)
+                if _move_history(fd, [record], previous, root) != "rolled-back":
+                    raise ValueError("unproven predecessor rollback")
+            elif state in {"ordinary", "retired", "rolled-back"}:
+                source = root == Path(cast("str", move["sourceLibrary"]))
+                expected = (
+                    ("retired" if source else "ordinary")
+                    if decision == "complete"
+                    else ("ordinary" if source else "rolled-back")
+                )
+                if decision not in {"complete", "rolled-back"} or state != expected:
+                    raise ValueError("conflicting move outcome")
+            elif state != (
+                "moving" if root == Path(cast("str", move["sourceLibrary"])) else "prepared"
+            ) and not (
+                state == "maintenance"
+                and decision == "rolled-back"
+                and root == Path(cast("str", move["sourceLibrary"]))
+            ):
+                raise ValueError("unsupported move state")
+            if previous == move:
+                current = True
+        return cast("str", decision)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+        raise LibraryError("recovery", "Library coordination history cannot be verified") from error
+
+
+def _move_checkpoint(data: bytes, move: dict[str, object], root: Path) -> dict[str, object]:
+    return {
+        "format": "dinkster.library-coordination/1",
+        "state": "moving" if root == Path(cast("str", move["sourceLibrary"])) else "prepared",
+        "move": move,
+        "library": str(root),
+        "checkpoint": {"length": len(data), "sha256": hashlib.sha256(data).hexdigest()},
+    }
+
+
+def _check_fragments(
+    fd: int,
+    data: bytes,
+    fragments: list[tuple[int, bytes]],
+    records: list[dict[str, object]],
+    move: dict[str, object],
+    root: Path,
+) -> None:
+    decision = _move_history(fd, records, move, root)
+    source = root == Path(cast("str", move["sourceLibrary"]))
+    states: list[dict[str, object]] = [{"state": "moving" if source else "prepared", "move": move}]
+    if not source:
+        states.extend(
+            [
+                {"state": "prepared", "move": move, "operation": "update"},
+                {"state": "prepared", "move": move, "backupsPending": False},
+            ]
+        )
+    if decision in {"complete", "rolled-back"}:
+        outcome = (
+            ("retired" if source else "ordinary")
+            if decision == "complete"
+            else ("ordinary" if source else "rolled-back")
+        )
+        states.append({"state": outcome, "move": move, "target": move["targetLibrary"]})
+    authority = b'"move": ' + json.dumps(move, ensure_ascii=True, sort_keys=True).encode()
+    for offset, fragment in fragments:
+        if not fragment:
+            continue
+        candidates = [
+            _control_frame({"format": "dinkster.library-coordination/1", **state})
+            for state in states
+        ]
+        candidates.append(_control_frame(_move_checkpoint(data[:offset], move, root)))
+        if authority not in fragment or not any(frame.startswith(fragment) for frame in candidates):
+            raise LibraryError("recovery", "Library coordination has an unproven damaged record")
+
+
+def read_move_state(
+    fd: int, *, move: dict[str, object] | None = None, root: Path | None = None
+) -> tuple[dict[str, object] | None, bool]:
+    """Only explicit move recovery may inspect an eligible uncheckpointed tail."""
     os.lseek(fd, 1, os.SEEK_SET)
     pending = bytearray()
     while chunk := os.read(fd, 64 * 1024):
         pending.extend(chunk)
-    if not pending:
-        return None
+    data = bytes(pending)
+    records: list[dict[str, object]] = []
+    fragments: list[tuple[int, bytes]] = []
     state: dict[str, object] | None = None
-    for line in bytes(pending).splitlines(keepends=True):
+    checkpoint_root: Path | None = None
+    offset = 0
+    for line in data.splitlines(keepends=True):
         try:
             digest, raw = line[:-1].split(b" ", 1)
             if not line.endswith(b"\n") or hashlib.sha256(raw).hexdigest().encode() != digest:
-                raise ValueError("incomplete control record")
+                raise ValueError("incomplete frame")
+        except ValueError:
+            fragments.append((offset, line[:-1] if line.endswith(b"\n") else line))
+            offset += len(line)
+            continue
+        try:
             value: object = json.loads(raw)
             if not isinstance(value, dict):
                 raise ValueError("invalid control record")
             document = cast("dict[str, object]", value)
             if document.get("format") != "dinkster.library-coordination/1":
                 raise ValueError("invalid control record")
+            if "checkpoint" in document:
+                if document["checkpoint"] != {
+                    "length": offset,
+                    "sha256": hashlib.sha256(data[:offset]).hexdigest(),
+                }:
+                    raise ValueError("invalid checkpoint boundary or hash")
+                authority = document.get("move")
+                if not isinstance(authority, dict):
+                    raise ValueError("invalid checkpoint authority")
+                library = Path(cast("str", document["library"]))
+                checkpoint_root = library
+                _check_fragments(
+                    fd,
+                    data,
+                    fragments,
+                    records + [document],
+                    cast("dict[str, object]", authority),
+                    library,
+                )
+                fragments.clear()
+            records.append(document)
             state = document
-        except (ValueError, TypeError) as error:
+            offset += len(line)
+        except (ValueError, TypeError, KeyError) as error:
             raise LibraryError("recovery", "Library coordination needs recovery") from error
-    return state
+    if fragments:
+        if move is None or root is None:
+            raise LibraryError("recovery", "Library coordination needs recovery")
+        _check_fragments(fd, data, fragments, records, move, root)
+    elif move is not None and root is not None:
+        _move_history(fd, records, move, root)
+    elif checkpoint_root is not None and state is not None:
+        authority = state.get("move")
+        if not isinstance(authority, dict):
+            raise LibraryError("recovery", "Library checkpoint lost its move authority")
+        _move_history(fd, records, cast("dict[str, object]", authority), checkpoint_root)
+    return state, bool(fragments)
 
 
 class Coordination:
@@ -327,6 +506,30 @@ class Coordination:
             finally:
                 self.lifetime.release()
 
+    def repair_move(self, move: dict[str, object]) -> None:
+        """Append a checkpoint only while both move lifetimes are held exclusively."""
+        assert self.gate.fd is not None
+        assert self.lifetime.fd is not None and not self.lifetime.shared
+        state, damaged = read_move_state(self.gate.fd, move=move, root=self.root)
+        self.state = state or {}
+        if not damaged:
+            return
+        if time.monotonic() >= self.deadline:
+            raise LibraryError("busy", "Library recovery ownership deadline expired")
+        os.lseek(self.gate.fd, 1, os.SEEK_SET)
+        prefix = bytearray()
+        while chunk := os.read(self.gate.fd, 64 * 1024):
+            prefix.extend(chunk)
+        os.lseek(self.gate.fd, 0, os.SEEK_END)
+        os.write(self.gate.fd, b"\n")
+        document = _move_checkpoint(bytes(prefix) + b"\n", move, self.root)
+        self.publish(
+            cast("str", document["state"]),
+            move=move,
+            library=str(self.root),
+            checkpoint=document["checkpoint"],
+        )
+
     def publish(self, state: str, **fields: object) -> None:
         assert self.gate.fd is not None
         if "move" in self.state and "move" not in fields:
@@ -334,8 +537,7 @@ class Coordination:
             if self.state.get("state") == "prepared" and state in {"ordinary", "maintenance"}:
                 state = "prepared"
         document = {"format": "dinkster.library-coordination/1", "state": state, **fields}
-        raw = json.dumps(document, ensure_ascii=True, sort_keys=True).encode()
-        frame = hashlib.sha256(raw).hexdigest().encode() + b" " + raw + b"\n"
+        frame = _control_frame(document)
         end = os.lseek(self.gate.fd, 0, os.SEEK_END)
         if end == 0:
             os.write(self.gate.fd, b"\0")

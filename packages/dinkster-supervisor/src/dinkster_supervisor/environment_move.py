@@ -15,7 +15,12 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
 
-from dinkster_library._helper_locks import COORDINATION_NAMES, Coordination, read_state
+from dinkster_library._helper_locks import (
+    COORDINATION_NAMES,
+    Coordination,
+    read_move_state,
+    read_state,
+)
 from dinkster_store import object_path
 
 from .environment_collection import recover_store_collection
@@ -160,6 +165,7 @@ def _library_ownership(
         for key in ("sourceLibrary", "targetLibrary")
     }
     ordered = sorted(owners.values(), key=lambda owner: os.path.normcase(str(owner.root)))
+    damaged: set[Path] = set()
     try:
         for owner in ordered:
             entry = owner.root.stat(follow_symlinks=False)
@@ -176,7 +182,13 @@ def _library_ownership(
             owner.deadline = deadline
             owner.gate.acquire(deadline, existing=not prepare)
             assert owner.gate.fd is not None
-            owner.state = read_state(owner.gate.fd) or {}
+            if prepare:
+                owner.state = read_state(owner.gate.fd) or {}
+            else:
+                state, torn = read_move_state(owner.gate.fd, move=authorization, root=owner.root)
+                owner.state = state or {}
+                if torn:
+                    damaged.add(owner.root)
         _checked_move(path, journal)
         if prepare:
             owners["sourceLibrary"].validate()
@@ -187,6 +199,8 @@ def _library_ownership(
                 raise EnvironmentError("move destination library was already admitted")
         else:
             for key, owner in owners.items():
+                if owner.root in damaged:
+                    continue
                 if owner.state.get("move") != authorization:
                     if journal.stage == "complete":
                         raise EnvironmentError("move library ownership cannot be verified")
@@ -195,7 +209,8 @@ def _library_ownership(
                     elif owner.state and owner.state.get("state") != "rolled-back":
                         raise EnvironmentError("move destination library was already admitted")
         for key, state in (("sourceLibrary", "moving"), ("targetLibrary", "prepared")):
-            owners[key].publish(state, move=authorization)
+            if owners[key].root not in damaged:
+                owners[key].publish(state, move=authorization)
         for owner in ordered:
             owner.lifetime.shared = False
             owner.lifetime.acquire(deadline, existing=not prepare)
@@ -207,6 +222,12 @@ def _library_ownership(
                 entry.st_ino,
             ]:
                 raise EnvironmentError("move library directory identity changed")
+        if not prepare:
+            for owner in ordered:
+                assert owner.gate.fd is not None
+                read_move_state(owner.gate.fd, move=authorization, root=owner.root)
+            for owner in ordered:
+                owner.repair_move(authorization)
         yield owners
     finally:
         for owner in reversed(ordered):

@@ -36,6 +36,85 @@ from tests.fixtures.environments.build import read_channel
 pytestmark = pytest.mark.usefixtures("signed_channels")
 
 
+@pytest.mark.parametrize("damaged_library", ["source", "target"])
+def test_move_recovery_keeps_committed_source_after_interrupted_control_append(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damaged_library: str
+) -> None:
+    from dinkster_library import LibraryClient
+    from dinkster_library._helper_locks import Coordination
+    from dinkster_supervisor import environment_move as move
+
+    for name in ("XDG_DATA_HOME", "LOCALAPPDATA"):
+        monkeypatch.setenv(name, str(tmp_path / "account"))
+    move.registry_path().parent.mkdir(parents=True)
+    source, target, store = tmp_path / "source", tmp_path / "target", tmp_path / "store"
+    first, second = source / "dinkster-library", target / "dinkster-library"
+    with LibraryClient(first) as helper:
+        committed = helper.call("projects.register", id="saved", name="Committed source")
+    second.mkdir(parents=True)
+    journal = Journal(
+        "move",
+        1,
+        1,
+        "building",
+        relocation={
+            "sourceRoot": str(source),
+            "targetRoot": str(target),
+            "sourceStore": str(store),
+            "targetStore": str(store),
+            "sourceLibrary": str(first),
+            "targetLibrary": str(second),
+            "transaction": "c" * 32,
+            "sourceLibraryIdentity": [first.stat().st_dev, first.stat().st_ino],
+            "targetLibraryIdentity": [second.stat().st_dev, second.stat().st_ino],
+        },
+    )
+    path = source / "journal" / "move.json"
+    journal.write(path)
+    journal.write(target / "journal" / path.name)
+    with move._library_ownership(path, journal, prepare=True):
+        pass
+    authority = move._move_authorization(path, journal)
+    assert authority is not None
+    identities = {
+        entry: (entry.stat().st_dev, entry.stat().st_ino)
+        for library in (first, second)
+        for entry in library.glob("*.lock")
+    }
+    write = os.write
+    checkpoint_only = False
+
+    def interrupted(fd: int, data: bytes | memoryview) -> int:
+        raw = bytes(data)
+        if b'"move":' in raw and (not checkpoint_only or b'"checkpoint":' in raw):
+            write(fd, raw[: raw.index(b', "state":') + 1])
+            raise RuntimeError("interrupted coordination append")
+        return write(fd, data)
+
+    owner = Coordination(first if damaged_library == "source" else second)
+    with owner.gate, monkeypatch.context() as patch:
+        patch.setattr(os, "write", interrupted)
+        with pytest.raises(RuntimeError, match="interrupted coordination append"):
+            owner.publish("moving" if damaged_library == "source" else "prepared", move=authority)
+    prefix = owner.gate.path.read_bytes()
+    checkpoint_only = True
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "write", interrupted)
+        with pytest.raises(RuntimeError, match="interrupted coordination append"):
+            move.recover_moves(source)
+    interrupted_prefix = owner.gate.path.read_bytes()
+    assert interrupted_prefix.startswith(prefix)
+    move.recover_moves(source)
+    assert owner.gate.path.read_bytes().startswith(interrupted_prefix)
+    assert all(
+        (entry.stat().st_dev, entry.stat().st_ino) == identity
+        for entry, identity in identities.items()
+    )
+    with LibraryClient(first) as helper:
+        assert helper.call("projects.get", id="saved") == committed
+    assert Journal.read(path).stage == "rolled-back"
+
+
 @pytest.mark.parametrize("transaction_recorded", [False, True])
 def test_move_recovery_preserves_destination_writes_before_library_fencing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, transaction_recorded: bool
