@@ -45,7 +45,7 @@ if TYPE_CHECKING:
 PredicateKind = Literal[
     "always", "inputConnected", "valuePresent", "valueEquals", "not", "all", "any"
 ]
-TransformKind = Literal["enumRename", "scale", "field"]
+TransformKind = Literal["enumRename", "scale", "field", "prefix"]
 MappingSourceKind = Literal["copy", "value", "link", "constant"]
 InputFamilyMappingKind = Literal["copy", "members", "spread"]
 OutputFamilyMappingKind = Literal["copy", "members"]
@@ -131,18 +131,27 @@ class ValueTransform:
     silent pass-through). ``scale``: ``value * factor + offset``; a
     non-number source is an ERROR. ``field``: the member at ``path`` inside a
     stored object, such as one number of a box; a path the value does not
-    hold leaves the target at its default."""
+    hold leaves the target at its default. ``prefix``: fixed text before a
+    stored string; a non-string source is an ERROR."""
 
     kind: TransformKind
     map: tuple[tuple[str, str], ...] = ()
     factor: float = 1.0
     offset: float = 0.0
     path: tuple[str, ...] = ()
+    text: str = ""
 
     def __post_init__(self) -> None:
+        if self.kind != "prefix" and self.text:
+            raise ValueError(f"{self.kind} carries no text")
         if self.kind != "field" and self.path:
             raise ValueError(f"{self.kind} carries no path")
-        if self.kind == "field":
+        if self.kind == "prefix":
+            if self.map or self.factor != 1.0 or self.offset != 0.0:
+                raise ValueError("prefix carries only text")
+            if not isinstance(self.text, str):  # pyright: ignore[reportUnnecessaryIsInstance]
+                raise ValueError("prefix text must be a string")
+        elif self.kind == "field":
             if self.map or self.factor != 1.0 or self.offset != 0.0:
                 raise ValueError("field carries only a path")
             # Author data may arrive untyped despite the annotations.
@@ -188,6 +197,10 @@ class ValueTransform:
     @classmethod
     def field(cls, *path: str) -> ValueTransform:
         return cls(kind="field", path=path)
+
+    @classmethod
+    def prefix(cls, text: str) -> ValueTransform:
+        return cls(kind="prefix", text=text)
 
     def pick(self, value: object) -> tuple[bool, object]:
         """The member at ``path``, and whether the value holds it."""
@@ -760,6 +773,8 @@ def predicate_to_wire(predicate: ReplacementPredicate) -> dict[str, object]:
 
 
 def transform_to_wire(transform: ValueTransform) -> dict[str, object]:
+    if transform.kind == "prefix":
+        return {"kind": "prefix", "text": transform.text}
     if transform.kind == "enumRename":
         return {"kind": "enumRename", "map": dict(transform.map)}
     if transform.kind == "field":
@@ -902,6 +917,8 @@ def predicate_from_wire(wire: Any) -> ReplacementPredicate:
 
 def transform_from_wire(wire: Any) -> ValueTransform:
     kind = str(wire["kind"])
+    if kind == "prefix":
+        return ValueTransform.prefix(wire.get("text"))
     if kind == "enumRename":
         return ValueTransform.enum_rename({str(k): str(v) for k, v in wire["map"].items()})
     if kind == "scale":

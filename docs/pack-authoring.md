@@ -838,7 +838,8 @@ from signatures:
   workflows.
 - `NodeSchema(replacements=(ReplacementRule(...),))` on the *successor*
   schema ships declarative migration rules (guarded cases, copy/value/link/
-  constant mappings, enumRename/scale transforms). Rules are closed data,
+  constant mappings, enumRename/scale/field/prefix transforms). `prefix` prepends
+  its fixed `text` string to a copied string and refuses non-text values. Rules are closed data,
   never code; the frontend auto-applies unambiguous ordinary replacements and
   offers ambiguous ones for review. `slot_variants` maps materialized combo or
   slot construct paths to literal declared keys. Source-dependent selections
