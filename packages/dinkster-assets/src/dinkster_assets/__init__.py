@@ -42,6 +42,14 @@ from .identity import (
     new_hasher,
     require_digest,
 )
+from .image import (
+    bind_image_value,
+    bind_mask_value,
+    bind_media_value,
+    publish_array_source,
+    register_image_value_type,
+    register_mask_value_type,
+)
 from .image_places import image_place_files
 from .integrity import (
     AssetIntegrityError,
@@ -337,6 +345,12 @@ __all__ = [
     "register_save_target_type",
     "register_audio_value_type",
     "bind_audio_value",
+    "bind_image_value",
+    "bind_mask_value",
+    "bind_media_value",
+    "publish_array_source",
+    "register_image_value_type",
+    "register_mask_value_type",
     "bind_asset_reference",
     "bind_video_value",
     "register_video_value_type",

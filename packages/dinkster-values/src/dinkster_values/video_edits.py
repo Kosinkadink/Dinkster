@@ -9,6 +9,7 @@ from fractions import Fraction
 from typing import cast
 
 from .builtin_types import VIDEO_EDIT_TYPE
+from .media_edits import rotate_90_dimensions, validate_flip, validate_rotate_90
 from .registry import TypeRegistry
 
 VIDEO_TREE_CLIP_LIMIT = 256
@@ -237,7 +238,7 @@ def effective_video_facts(
         raise ValueError("VIDEO tree exceeds 256 operations")
     for raw in cast("list[object]", edits):
         edit = mapping(raw, "VIDEO edit")
-        operations = set(edit) & {"trim", "crop", "scale", "concat", "frames"}
+        operations = set(edit) & {"trim", "crop", "scale", "concat", "frames", "flip", "rotate_90"}
         if len(operations) != 1:
             raise ValueError("VIDEO edit must contain exactly one operation")
         op = next(iter(operations))
@@ -259,6 +260,11 @@ def effective_video_facts(
             _, _, width, height = crop_rectangle(width, height, mapping(edit[op], "crop"))
         elif op == "scale":
             *_, width, height = scale_geometry(width, height, mapping(edit[op], "scale"))
+        elif op == "flip":
+            validate_flip(mapping(edit[op], "flip"))
+        elif op == "rotate_90":
+            rot = validate_rotate_90(mapping(edit[op], "rotate_90"))
+            width, height = rotate_90_dimensions(width, height, rot["clockwise"])
         elif op == "frames":
             if count is None or rate is None:
                 raise ValueError("frame selection requires recorded frame count and rate")
