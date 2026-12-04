@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-from contextlib import closing
+from collections.abc import Generator
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -42,6 +43,23 @@ def _merge(current: dict[str, object], patch: dict[str, object]) -> None:
             current[name] = value
 
 
+@contextmanager
+def model_settings_lock() -> Generator[None]:
+    home = Path(os.environ.get("DINKSTER_HOME", Path.home() / ".dinkster")).expanduser()
+    home.mkdir(parents=True, exist_ok=True)
+    lock = FileLock(
+        home / "model-settings.lock", timeout=3, preserve_lock_file=True, is_singleton=True
+    )
+    try:
+        lock.acquire()
+    except Timeout as error:
+        raise LibraryError("busy", "Account model settings are in use") from error
+    try:
+        yield
+    finally:
+        lock.release()
+
+
 def model_preferences(operation: str, arguments: dict[str, object]) -> dict[str, object]:
     if operation not in ("folders.models.get", "folders.models.patch"):
         raise LibraryError("operation", f"unknown library operation: {operation}")
@@ -50,13 +68,7 @@ def model_preferences(operation: str, arguments: dict[str, object]) -> dict[str,
     if set(arguments) - ({"revision", "patch", "remove"} if writing else set()):
         raise LibraryError("invalid", "unknown model preference field")
     patch, paths = _changes(arguments, writing=writing)
-    home.mkdir(parents=True, exist_ok=True)
-    lock = FileLock(home / "model-settings.lock", timeout=3, preserve_lock_file=True)
-    try:
-        lock.acquire()
-    except Timeout as error:
-        raise LibraryError("busy", "Account model settings are in use") from error
-    try:
+    with model_settings_lock():
         if any(
             os.path.lexists(home / name)
             for name in (
@@ -96,8 +108,6 @@ def model_preferences(operation: str, arguments: dict[str, object]) -> dict[str,
                     (revision, json.dumps(values, allow_nan=False)),
                 )
         return {"folders": {"revision": revision, "values": values}}
-    finally:
-        lock.release()
 
 
 def _changes(

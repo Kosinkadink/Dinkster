@@ -1022,10 +1022,10 @@ def test_shutdown_stops_every_engine_it_opened_then_exits(tmp_path: Path) -> Non
 
 
 def helper_holds(lock: Path) -> bool:
-    """Whether a running library helper holds this helper lock."""
+    """Whether a running library helper holds native lifetime ownership."""
     from filelock import FileLock, Timeout
 
-    probe = FileLock(lock)
+    probe = FileLock(lock, preserve_lock_file=True)
     try:
         probe.acquire(timeout=0)
     except Timeout:
@@ -1141,8 +1141,7 @@ def test_projects_and_outputs_answer_from_the_library_until_an_engine_is_ready(
         held: list[bool] = []
 
         async def start(target: OpenTarget, found: Callable[[str], None]) -> str:
-            # An engine's start refuses a library another helper holds.
-            held.append(any(helper_holds(lock) for lock in library.glob("helper-*.lock")))
+            held.append(helper_holds(library / "records-lifetime.lock"))
             return str(engine.make_url("")).rstrip("/")
 
         home = Home(installations=lambda: frozenset({root.resolve()}), start=start)
@@ -3193,6 +3192,9 @@ def test_installation_facts_read_selected_records_without_starting_or_migrating(
 def test_project_installation_choice_and_usage_share_saved_and_unbound_projects(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import sqlite3
+    from contextlib import closing
+
     from dinkster_library import LibraryClient
 
     monkeypatch.delenv("DINKSTER_LIBRARY_ROOT", raising=False)
@@ -3249,6 +3251,19 @@ def test_project_installation_choice_and_usage_share_saved_and_unbound_projects(
                 assert await response.json() == {"root": str(root), "projects": expected}
             choice = "/supervisor/projects/unassigned-decoy/installation"
             assert (await (await client.get(choice)).json())["root"] == str(roots[0])
+            ownership = {
+                name: (libraries[0] / name).stat().st_ino
+                for name in ("records-format.lock", "records-lifetime.lock")
+            }
+            for response in await asyncio.gather(*(client.get(choice) for _ in range(5))):
+                assert response.status == 200
+                assert (await response.json())["root"] == str(roots[0])
+            assert {
+                name: (libraries[0] / name).stat().st_ino
+                for name in ("records-format.lock", "records-lifetime.lock")
+            } == ownership
+            assert not list(libraries[0].glob("helper-*.lock"))
+            assert helper_holds(libraries[0] / "records-lifetime.lock")
             changed = await client.put(choice, json={"root": str(roots[2]), "revision": 1})
             assert changed.status == 200
             saved = await changed.json()
@@ -3273,6 +3288,11 @@ def test_project_installation_choice_and_usage_share_saved_and_unbound_projects(
             assert missing.status == 503
             assert (await missing.json())["error"] == "usage-unavailable"
             assert not (tmp_path / "absent-library").exists()
+            # Close/checkpoint first; a valid live WAL can answer despite damage
+            # to the main file, which would not be an unreadable-library fixture.
+            await asyncio.to_thread(home.readers.retire)
+            with closing(sqlite3.connect(libraries[1] / "records.sqlite")) as database:
+                database.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             (libraries[1] / "records.sqlite").write_bytes(b"not a SQLite database")
             unreadable = await client.get(endpoint, params={"root": str(roots[1])})
             assert unreadable.status == 503

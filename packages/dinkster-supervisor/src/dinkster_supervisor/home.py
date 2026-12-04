@@ -162,7 +162,8 @@ import re
 import shutil
 import signal
 import sys
-from collections.abc import Awaitable, Callable, Coroutine, Sequence
+import threading
+from collections.abc import Awaitable, Callable, Coroutine, Generator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
@@ -170,9 +171,9 @@ from uuid import uuid4
 
 import aiohttp
 from aiohttp import web
-from dinkster_library import AsyncLibraryClient, LibraryError
+from dinkster_library import AsyncLibraryClient, LibraryClient, LibraryError
 from dinkster_library.asset_identity import digest_bytes
-from dinkster_library.client import MAX_MESSAGE
+from dinkster_library.client import API_VERSION, MAX_MESSAGE, helper_command
 from dinkster_library.http_routes import (
     ERROR_STATUS,
     LIST_ERROR_STATUS,
@@ -193,7 +194,12 @@ from filelock import FileLock
 from yarl import URL
 
 from .environment_state import dinkster_home, shared_library, write_document
-from .home_context import configured_wsl, installation_context, resolve_installation_root
+from .home_context import (
+    WslContext,
+    configured_wsl,
+    installation_context,
+    resolve_installation_root,
+)
 from .home_folders import handle_create_folder, handle_folders, handle_places
 from .home_frontend import (
     FrontendSource,
@@ -434,15 +440,102 @@ def supersede_from_catalogs(table: dict[str, object], generation: Path) -> dict[
     }
 
 
-def project_installation(project: str, known: frozenset[Path]) -> Path | None:
+def _reader_command(context: WslContext | None) -> list[str]:
+    from .environment_state import EnvironmentError
+    from .environment_tools import describe_library_helper
+
+    command = (
+        context.command("dinkster_supervisor.home_context", "--library-owner", context.distribution)
+        if context is not None
+        else helper_command()
+    )
+    try:
+        low, high, capabilities = describe_library_helper(command)
+        if not low <= API_VERSION <= high or "records.coordination" not in capabilities:
+            raise EnvironmentError("Update the selected library helper before opening")
+    except EnvironmentError as error:
+        raise LibraryError("api", str(error)) from error
+    return command
+
+
+class LibraryReaders:
+    """Supervisor-owned helpers; a borrow covers an entire read or checked write."""
+
+    def __init__(
+        self,
+        usable: Callable[[], bool],
+        installations: Callable[[], frozenset[Path]] = known_installations,
+    ) -> None:
+        self._usable = usable
+        self._installations = installations
+        self._clients: dict[tuple[Path, WslContext | None], LibraryClient] = {}
+        self._lock = threading.RLock()
+        self._closed = False
+
+    @contextlib.contextmanager
+    def borrow(self, library: Path, installation: Path) -> Generator[LibraryClient]:
+        context = installation_context(library)
+        key = (library, context)
+        with self._lock:
+            if self._closed or not self._usable():
+                raise LibraryError(
+                    "attached", "The library is unavailable during installation maintenance."
+                )
+            # Build the whole replacement first: a registry error must not evict
+            # live bindings as though the registry were empty.
+            bindings = {
+                root: (bound, installation_context(bound))
+                for root in self._installations()
+                for bound in (installation_library(root),)
+            }
+            if bindings.get(installation) != key:
+                raise LibraryError("binding", "The installation's library binding changed")
+            for obsolete in self._clients.keys() - set(bindings.values()) - {key}:
+                self._clients.pop(obsolete).close()
+            kept = self._clients.get(key)
+            if kept is None:
+                command = _reader_command(context)
+                helper = LibraryClient(library, command=command)
+                try:
+                    if helper.database_identity is None:
+                        raise LibraryError(
+                            "api", "Update the selected library helper before opening"
+                        )
+                    self._clients[key] = helper
+                except BaseException:
+                    helper.close()
+                    raise
+            else:
+                helper = kept
+            try:
+                yield helper
+            except LibraryError as error:
+                if error.code in {"disconnected", "timeout", "binding", "message"}:
+                    self._clients.pop(key).close()
+                raise
+
+    def retire(self) -> None:
+        with self._lock:
+            clients, self._clients = self._clients, {}
+            with contextlib.ExitStack() as closing:
+                for helper in clients.values():
+                    closing.callback(helper.close)
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self.retire()
+
+
+def project_installation(
+    project: str, known: frozenset[Path], readers: LibraryReaders | None = None
+) -> Path | None:
     """The installation whose environment the library names for ``project``."""
-    from dinkster_library import LibraryClient, LibraryError
+    from .environment_state import EnvironmentError
 
-    from .environment_state import EnvironmentError, library_root
-
-    libraries: dict[str, dict[str, Path]] = {}
+    libraries: dict[str, tuple[dict[str, Path], Path]] = {}
     guest_roots = [root for root in known if installation_context(root) is not None]
-    if guest_roots:
+    if guest_roots and readers is None:
         context = installation_context(guest_roots[0])
         assert context is not None
         found = context.call(
@@ -454,23 +547,26 @@ def project_installation(project: str, known: frozenset[Path]) -> Path | None:
         if isinstance(found, str):
             return context.windows_path(found)
     for root in sorted(known):
-        if installation_context(root) is not None:
+        if installation_context(root) is not None and readers is None:
             continue
         with contextlib.suppress(OSError, EnvironmentError):
-            library = library_root(root)
+            library = str(installation_library(root))
             if library not in libraries:
-                libraries[library] = project_installation_roots(root, known, None)[0]
+                libraries[library] = (project_installation_roots(root, known, None)[0], root)
     for library in sorted(libraries):
         with contextlib.suppress(LibraryError, OSError, ValueError, KeyError, TypeError):
-            with LibraryClient(Path(library)) as helper:
+            identities, source = libraries[library]
+            with (
+                readers.borrow(Path(library), source)
+                if readers is not None
+                else LibraryClient(Path(library), command=_reader_command(None))
+            ) as helper:
                 selected = cast(
                     "dict[str, object] | None", helper.call("projects.get", id=project)["project"]
                 )
             environment = selected.get("environment") if selected is not None else None
             if isinstance(environment, dict):
-                found = libraries[library].get(
-                    str(cast("dict[str, object]", environment).get("id"))
-                )
+                found = identities.get(str(cast("dict[str, object]", environment).get("id")))
                 if found is not None:
                     return found
     return None
@@ -614,6 +710,10 @@ class Home:
         self._watch_interval = watch_interval
         self._task: asyncio.Task[None] | None = None
         self._on_change: list[Callable[[], Awaitable[None]]] = []
+        self.readers = LibraryReaders(
+            lambda: not self.setup.busy and self.link.state != "starting", self._installations
+        )
+        self.on_change(self._retire_readers)
         self._changing = asyncio.Lock()
         self.setup = SetupJobs(
             lambda root: self.open(root, "main"),
@@ -677,6 +777,9 @@ class Home:
 
     def on_change(self, callback: Callable[[], Awaitable[None]]) -> None:
         self._on_change.append(callback)
+
+    async def _retire_readers(self) -> None:
+        await asyncio.to_thread(self.readers.retire)
 
     async def _prepare_setup(self) -> None:
         # The setup transaction starts and health-checks its engine before Home opens it.
@@ -771,7 +874,7 @@ class Home:
                         ]
                     )
                 root = (
-                    await asyncio.to_thread(project_installation, project, known)
+                    await asyncio.to_thread(project_installation, project, known, self.readers)
                     if project is not None
                     else None
                 ) or self._default_installation(known)
@@ -816,6 +919,7 @@ class Home:
     async def close(self) -> None:
         await self.setup.close()
         await self._cancel()
+        await asyncio.to_thread(self.readers.close)
 
     async def _cancel(self) -> None:
         if self._task is not None:
@@ -975,10 +1079,8 @@ class _EngineOpening(Exception):
 class HomeLibrary:
     """The shared library, through a helper started on first use.
 
-    An engine refuses to start while another helper holds its library, so the
-    helper runs only while ``usable`` says no engine is starting or running
-    and no setup transaction owns the library. The process closes it before
-    starting either one.
+    The process closes it before handing library routes to an engine or
+    installation maintenance. A failed operation is never replayed.
     """
 
     def __init__(
@@ -992,6 +1094,7 @@ class HomeLibrary:
         self._target = target
         self._usable = usable
         self._client: AsyncLibraryClient | None = None
+        self._binding: tuple[Path, WslContext | None] | None = None
         self._lock = asyncio.Lock()
 
     async def call(self, operation: str, **arguments: object) -> dict[str, object]:
@@ -999,31 +1102,36 @@ class HomeLibrary:
         async with self._lock:
             if not self._usable():
                 raise _EngineOpening
+            target = self._target()
+            context = None if target is None else installation_context(target.root)
+            root = self._native_root
+            if context is not None and target is not None:
+                guest = await asyncio.to_thread(context.call, target.root, "library-root")
+                root = context.windows_path(cast("str", guest))
+            binding = (root, context)
+            if self._client is not None and self._binding != binding:
+                old, self._client = self._client, None
+                await old.close()
             if self._client is None:
-                target = self._target()
-                context = None if target is None else installation_context(target.root)
-                if context is not None and target is not None:
-                    guest = await asyncio.to_thread(context.call, target.root, "library-root")
-                    self.root = context.windows_path(cast("str", guest))
-                    self._client = await AsyncLibraryClient.start(
-                        self.root,
-                        command=context.command(
-                            "dinkster_supervisor.home_context",
-                            "--library-owner",
-                            context.distribution,
-                        ),
-                    )
-                else:
-                    self.root = self._native_root
+                self.root = root
+                command = await asyncio.to_thread(_reader_command, context)
+                if context is None:
                     await asyncio.to_thread(self.root.mkdir, parents=True, exist_ok=True)
-                    self._client = await AsyncLibraryClient.start(self.root)
-            return await self._client.call(operation, **arguments)
+                self._client = await AsyncLibraryClient.start(self.root, command=command)
+                self._binding = binding
+            try:
+                return await self._client.call(operation, **arguments)
+            except LibraryError as error:
+                if error.code in {"disconnected", "timeout", "binding", "message"}:
+                    failed, self._client = self._client, None
+                    await failed.close()
+                raise
 
     async def close(self) -> None:
         async with self._lock:
             if self._client is not None:
-                await self._client.close()
-                self._client = None
+                old, self._client = self._client, None
+                await old.close()
 
 
 async def _served_bytes(
@@ -1634,6 +1742,31 @@ def project_installation_roots(
     from .environment_state import library_root
     from .environment_stores import installation_environment_ids
 
+    if (context := installation_context(root)) is not None:
+        found = cast(
+            "dict[str, object]",
+            context.call(
+                root,
+                "project-roots",
+                [
+                    context.guest_path(str(path))
+                    for path in known
+                    if installation_context(path) == context
+                ],
+                context.guest_path(str(preferred))
+                if preferred is not None and installation_context(preferred) == context
+                else None,
+            ),
+        )
+        return (
+            {
+                identity: context.windows_path(path)
+                for identity, path in cast("dict[str, str]", found["identities"]).items()
+            },
+            context.windows_path(cast("str", found["fallback"]))
+            if found["fallback"] is not None
+            else None,
+        )
     library = Path(library_root(root)).resolve()
     identities: dict[str, Path] = {}
     for candidate in sorted(known):
@@ -1657,14 +1790,15 @@ def effective_project_installation(
 
 
 def installation_project_usage(
-    root: Path, known: frozenset[Path] | None = None, preferred: Path | None = None
+    root: Path,
+    known: frozenset[Path] | None = None,
+    preferred: Path | None = None,
+    readers: LibraryReaders | None = None,
 ) -> dict[str, object]:
-    from dinkster_library import LibraryClient
-
-    from .environment_state import EnvironmentError, library_root, read_environment_identity
+    from .environment_state import EnvironmentError, read_environment_identity
 
     context = installation_context(root)
-    if context is not None:
+    if context is not None and readers is None:
         return {
             **cast(
                 "dict[str, object]",
@@ -1688,13 +1822,17 @@ def installation_project_usage(
     identity = read_environment_identity(root)
     if identity is None:
         return {"root": str(root), "projects": None}
-    library = Path(library_root(root)).resolve()
+    library = installation_library(root)
     if not (library / "records.sqlite").is_file():
         raise FileNotFoundError("the installation's project library is missing")
     identities, fallback = project_installation_roots(root, known or frozenset({root}), preferred)
     count = 0
     cursor = ""
-    with LibraryClient(library) as helper:
+    with (
+        readers.borrow(library, root)
+        if readers is not None
+        else LibraryClient(library, command=_reader_command(None))
+    ) as helper:
         while True:
             page = helper.call("projects.list", cursor=cursor, limit=1000)
             count += sum(
@@ -1704,7 +1842,7 @@ def installation_project_usage(
             if page["cursor"] is None:
                 break
             cursor = cast("str", page["cursor"])
-    if read_environment_identity(root) != identity or Path(library_root(root)).resolve() != library:
+    if read_environment_identity(root) != identity or installation_library(root) != library:
         raise EnvironmentError("the installation's project library binding changed while reading")
     return {"root": str(root), "projects": count}
 
@@ -1716,7 +1854,9 @@ async def _handle_installation_usage(request: web.Request) -> web.Response:
         known = await home.installations()
         preferred = home.target.root if home.target is not None else home.default_root
         return web.json_response(
-            await asyncio.to_thread(installation_project_usage, root, known, preferred)
+            await asyncio.to_thread(
+                installation_project_usage, root, known, preferred, home.readers
+            )
         )
     except (LibraryError, OSError, ValueError) as error:
         return web.json_response({"error": "usage-unavailable", "message": str(error)}, status=503)
@@ -1728,14 +1868,13 @@ def project_installation_choice(
     known: frozenset[Path],
     preferred: Path | None,
     revision: int | None = None,
+    readers: LibraryReaders | None = None,
 ) -> dict[str, object]:
     """Read a project's effective installation, or save an observed-revision selection."""
-    from dinkster_library import LibraryClient
-
-    from .environment_state import library_root, read_environment_identity
+    from .environment_state import read_environment_identity
 
     context = installation_context(root)
-    if context is not None:
+    if context is not None and readers is None:
         result = cast(
             "dict[str, object]",
             context.call(
@@ -1758,11 +1897,15 @@ def project_installation_choice(
         if isinstance(result.get("root"), str):
             result["root"] = str(context.windows_path(cast("str", result["root"])))
         return result
-    library = Path(library_root(root)).resolve()
+    library = installation_library(root)
     if not (library / "records.sqlite").is_file():
         raise FileNotFoundError("the installation's project library is missing")
     identities, fallback = project_installation_roots(root, known, preferred)
-    with LibraryClient(library) as helper:
+    with (
+        readers.borrow(library, root)
+        if readers is not None
+        else LibraryClient(library, command=_reader_command(None))
+    ) as helper:
         selected = cast(
             "dict[str, object] | None", helper.call("projects.get", id=project)["project"]
         )
@@ -1840,6 +1983,7 @@ async def _handle_project_installation(request: web.Request) -> web.Response:
             known,
             preferred,
             revision,
+            home.readers,
         )
         return web.json_response(result, headers={"Cache-Control": "no-store"})
     except LibraryError as error:

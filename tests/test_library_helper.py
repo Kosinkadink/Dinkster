@@ -22,6 +22,13 @@ import pytest
 from dinkster_library import LibraryClient, LibraryError
 
 
+def _stopped_cutover(root: Path) -> None:
+    subprocess.run(
+        [sys.executable, "-m", "dinkster_library", "--library", str(root), "--stopped-cutover"],
+        check=True,
+    )
+
+
 @pytest.mark.parametrize("exit_kind", ("graceful", "killed"))
 def test_engine_lifetime_outlives_helper_and_blocks_premature_reattachment(
     tmp_path: Path, exit_kind: str
@@ -1577,6 +1584,7 @@ def test_recorded_asset_membership_is_global_bounded_and_read_only(
             store.delete("private", removed.id)
         finally:
             store.close()
+        _stopped_cutover(tmp_path)
     with LibraryClient(tmp_path) as helper:
         if not legacy:
             helper.call(
@@ -3579,6 +3587,7 @@ def test_resolver_bootstrap_persists_user_unsubscribe_and_guards_provider_identi
 @pytest.mark.parametrize("filename", ["library.sqlite", "provenance.json", "resolver-indexes.json"])
 def test_resolvers_refuse_unmigrated_state(tmp_path: Path, filename: str) -> None:
     (tmp_path / filename).write_bytes(b"legacy resolver state")
+    _stopped_cutover(tmp_path)
     with LibraryClient(tmp_path) as helper:
         for action in (
             "begin",
@@ -4137,6 +4146,7 @@ def test_provenance_refuses_legacy_sources_without_hiding_them(
             pytest.skip("symlink creation is unavailable")
     else:
         legacy.write_bytes(original)
+    _stopped_cutover(tmp_path)
     with LibraryClient(tmp_path) as helper:
         for action in ("add", "replace", "remove", "get", "list", "layers"):
             with pytest.raises(LibraryError) as failure:
@@ -4570,6 +4580,7 @@ def test_helper_records_refuse_to_hide_unmigrated_data(
             database.execute("INSERT INTO history VALUES ('existing-run')")
             database.commit()
         before = legacy.read_bytes()
+    _stopped_cutover(tmp_path)
     with LibraryClient(tmp_path) as helper:
         if filename == "history.sqlite":
             operations = [
@@ -4669,6 +4680,7 @@ def test_record_browse_keeps_scope_ownership_filters_and_query_bound_pages(tmp_p
     finally:
         store.close()
     before = (library / "library.sqlite").read_bytes()
+    _stopped_cutover(library)
     with LibraryClient(library) as helper:
         helper.call("projects.register", id="film")
         helper.call("workflows.record", scope="local", id=first.id, revision=0, project="film")
@@ -4813,6 +4825,7 @@ def test_asset_browse_groups_aliases_and_binds_scope_project_and_filters(tmp_pat
     finally:
         store.close()
     before = (library / "library.sqlite").read_bytes()
+    _stopped_cutover(library)
     with LibraryClient(library) as helper:
         helper.call("projects.register", id="film")
         page = helper.call("assets.list", scope="local", project="film", limit=1)
@@ -4915,7 +4928,7 @@ def test_asset_browse_groups_aliases_and_binds_scope_project_and_filters(tmp_pat
     assert not (tmp_path / "empty-assets" / "library.sqlite").exists()
 
 
-def test_folder_removal_requires_grants_confirmation_and_no_project_use(
+def test_folder_removal_requires_provenance_and_no_project_use(
     tmp_path: Path,
 ) -> None:
     project_root = tmp_path / "film"
@@ -4965,7 +4978,7 @@ def test_folder_removal_requires_grants_confirmation_and_no_project_use(
         )
         with pytest.raises(LibraryError) as not_created:
             helper.call("folders.removal.delete", id="film-output", revision=revision)
-        assert not_created.value.code == "invalid"
+        assert not_created.value.code == "denied"
         assert user_file.read_bytes() == b"user-owned"
         grants = cast("dict[str, object]", helper.call("folders.grants.get")["folders"])
         helper.call(
@@ -4976,7 +4989,7 @@ def test_folder_removal_requires_grants_confirmation_and_no_project_use(
         revision = helper.call("folders.removal.list")["revision"]
         with pytest.raises(LibraryError) as redirected:
             helper.call("folders.removal.delete", id="film-input", revision=revision)
-        assert redirected.value.code == "invalid"
+        assert redirected.value.code == "denied"
         assert user_file.read_bytes() == b"user-owned"
         grants = cast("dict[str, object]", helper.call("folders.grants.get")["folders"])
         helper.call(
@@ -5004,7 +5017,10 @@ def test_folder_removal_requires_grants_confirmation_and_no_project_use(
         revision = helper.call("folders.removal.list")["revision"]
         with pytest.raises(LibraryError) as readonly:
             helper.call(
-                "folders.removal.delete", id="film-output", revision=revision, confirmation="output"
+                "folders.removal.delete",
+                id="film-output",
+                revision=revision,
+                confirmation="film-output",
             )
         assert readonly.value.code == "denied"
         assert user_file.read_bytes() == b"user-owned"
@@ -5016,14 +5032,19 @@ def test_folder_removal_requires_grants_confirmation_and_no_project_use(
         revision = helper.call("folders.removal.list")["revision"]
         with pytest.raises(LibraryError) as wrong_name:
             helper.call(
-                "folders.removal.delete", id="film-output", revision=revision, confirmation="film"
+                "folders.removal.delete", id="film-output", revision=revision, confirmation="output"
             )
-        assert wrong_name.value.code == "invalid"
+        assert wrong_name.value.code == "denied"
         assert user_file.read_bytes() == b"user-owned"
-        assert helper.call(
-            "folders.removal.delete", id="film-output", revision=revision, confirmation="output"
-        ) == {"removed": True, "remainingFiles": 0}
-        assert not user_folder.exists()
+        with pytest.raises(LibraryError) as confirmed:
+            helper.call(
+                "folders.removal.delete",
+                id="film-output",
+                revision=revision,
+                confirmation="film-output",
+            )
+        assert confirmed.value.code == "denied"
+        assert user_file.read_bytes() == b"user-owned"
         assert outside_file.read_bytes() == b"keep outside"
     with LibraryClient(tmp_path / "library") as helper:
         assert "film-input" not in {
@@ -5032,7 +5053,135 @@ def test_folder_removal_requires_grants_confirmation_and_no_project_use(
                 "list[dict[str, object]]", helper.call("folders.removal.list")["folders"]
             )
         }
-        assert not user_folder.exists()
+        assert user_file.read_bytes() == b"user-owned"
+
+
+@pytest.mark.parametrize("kind", ["", "model/lora"])
+@pytest.mark.parametrize("visibility", ["always-on", "default-on", "opt-in"])
+@pytest.mark.parametrize("alias", [False, True])
+def test_folder_removal_keeps_enabled_model_locations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, visibility: str, alias: bool
+) -> None:
+    from dinkster.model_settings import ModelLocation
+
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "account"))
+    folder = tmp_path / "models"
+    folder.mkdir()
+    (folder / "sentinel.bin").write_bytes(b"keep model data")
+    (folder / "custom_weights").mkdir()
+    location_path = folder
+    if alias:
+        location_path = tmp_path / "alias"
+        location_path.symlink_to(folder, target_is_directory=True)
+    location = ModelLocation("studio", location_path, "read", visibility, kind)
+    ids = [mount.id for mount in location.mounts(0, include_absent=True)]
+    with LibraryClient(tmp_path / "library") as helper:
+        helper.call("projects.register", id="model-user", name="Model project")
+        helper.call(
+            "folders.grants.patch",
+            revision=0,
+            patch={"mounts": {"ordinary": {"path": str(folder), "mode": "readwrite"}}},
+        )
+        helper.call(
+            "folders.projects.patch",
+            revision=0,
+            patch={"shared": [], "projects": {"model-user": ids}},
+        )
+        helper.call(
+            "folders.models.patch",
+            revision=0,
+            patch={
+                "locations": {
+                    "studio": {
+                        "path": str(location_path),
+                        "mode": "read",
+                        "visibility": visibility,
+                        "kind": kind,
+                    }
+                }
+            },
+        )
+        preview = helper.call("folders.removal.list", id="ordinary")
+        row = next(
+            row
+            for row in cast("list[dict[str, object]]", preview["folders"])
+            if row["id"] == "ordinary"
+        )
+        expected = ([{"id": "default", "name": "Default"}] if visibility != "opt-in" else []) + [
+            {"id": "model-user", "name": "Model project"}
+        ]
+        assert row["usedBy"] == expected
+        with pytest.raises(LibraryError) as used:
+            helper.call(
+                "folders.removal.delete",
+                id="ordinary",
+                revision=preview["revision"],
+                confirmation="ordinary",
+            )
+        assert used.value.code == "busy"
+        with pytest.raises(LibraryError) as tracked_use:
+            helper.call(
+                "folders.removal.forget",
+                id="ordinary",
+                location="studio",
+                revision=preview["revision"],
+            )
+        assert tracked_use.value.code == "busy"
+        assert (folder / "sentinel.bin").read_bytes() == b"keep model data"
+        helper.call(
+            "folders.projects.patch",
+            revision=1,
+            patch={
+                "projects": {"model-user": []},
+                "excluded": {"model-user": ids, "default": ids},
+            },
+        )
+        if visibility == "always-on":
+            assert (
+                next(
+                    row
+                    for row in cast(
+                        "list[dict[str, object]]", helper.call("folders.removal.list")["folders"]
+                    )
+                    if row["id"] == "ordinary"
+                )["usedBy"]
+                == expected
+            )
+            helper.call(
+                "folders.models.patch",
+                revision=1,
+                patch={"locations": {"studio": {"visibility": "opt-in"}}},
+            )
+        preview = helper.call("folders.removal.list", id="ordinary")
+        assert (
+            next(
+                row
+                for row in cast("list[dict[str, object]]", preview["folders"])
+                if row["id"] == "ordinary"
+            )["usedBy"]
+            == []
+        )
+        with pytest.raises(LibraryError) as not_created:
+            helper.call(
+                "folders.removal.delete",
+                id="ordinary",
+                revision=preview["revision"],
+                confirmation="ordinary",
+            )
+        assert not_created.value.code == "denied"
+        assert (folder / "sentinel.bin").read_bytes() == b"keep model data"
+        helper.call(
+            "folders.removal.forget", id="ordinary", location="studio", revision=preview["revision"]
+        )
+        assert (folder / "sentinel.bin").read_bytes() == b"keep model data"
+        assert (
+            "ordinary"
+            not in cast("dict", helper.call("folders.grants.get")["folders"])["values"]["mounts"]
+        )
+        assert (
+            "studio"
+            not in cast("dict", helper.call("folders.models.get")["folders"])["values"]["locations"]
+        )
 
 
 @pytest.mark.parametrize("folder_case", ["complete", "partial", "shared", "user-added", "stale"])
@@ -6083,12 +6232,99 @@ def test_rejected_api_does_not_open_library(tmp_path: Path) -> None:
     assert not (tmp_path / "records.sqlite").exists()
 
 
-@pytest.mark.parametrize("hold_backup", [False, True])
-def test_format_upgrade_waits_for_detach_and_backs_up_committed_records(
-    tmp_path: Path, hold_backup: bool
+@pytest.mark.parametrize("exit_kind", ("graceful", "killed"))
+def test_helper_reads_keep_permanent_ownership_through_drain_and_crash(
+    tmp_path: Path, exit_kind: str
 ) -> None:
-    from filelock import FileLock
+    from dinkster_library._helper_locks import Coordination
+    from filelock import FileLock, Timeout
 
+    unrelated = tmp_path / f"helper-{uuid.uuid4()}.lock"
+    unrelated.write_bytes(b"not a helper lock")
+    idle = tmp_path / f"helper-{uuid.uuid4()}.lock"
+    idle.touch()
+    legacy = tmp_path / f"helper-{uuid.uuid4()}.lock"
+    legacy.touch()
+    _stopped_cutover(tmp_path)
+    assert not idle.exists() and not legacy.exists()
+
+    with LibraryClient(tmp_path) as first, LibraryClient(tmp_path) as second:
+        lifetime = tmp_path / "records-lifetime.lock"
+        gate = tmp_path / "records-format.lock"
+        identities = [(path.stat().st_dev, path.stat().st_ino) for path in (gate, lifetime)]
+        with pytest.raises(Timeout):
+            FileLock(lifetime, preserve_lock_file=True).acquire(timeout=0)
+        if exit_kind == "killed":
+            os.kill(second.pid, signal.SIGTERM)
+        second.close()
+        with pytest.raises(Timeout):
+            FileLock(lifetime, preserve_lock_file=True).acquire(timeout=0)
+        for _ in range(5):
+            with LibraryClient(tmp_path) as replacement:
+                assert replacement.call("projects.get", id="default")["project"] is not None
+                assert set(tmp_path.glob("helper-*.lock")) == {unrelated}
+            assert first.call("projects.get", id="default")["project"] is not None
+            assert identities == [
+                (path.stat().st_dev, path.stat().st_ino) for path in (gate, lifetime)
+            ]
+
+        if os.name != "nt":
+            os.kill(first.pid, signal.SIGSTOP)
+            _, status = os.waitpid(first.pid, os.WUNTRACED)
+            assert os.WIFSTOPPED(status)
+            try:
+                with Coordination(tmp_path).admission() as coordination:
+                    coordination.publish("maintenance", operation="cutover")
+            finally:
+                os.kill(first.pid, signal.SIGCONT)
+            with pytest.raises(LibraryError, match="cutover"):
+                first.call("projects.register", id="must-not-write")
+            _stopped_cutover(tmp_path)
+            assert first.call("projects.get", id="must-not-write")["project"] is None
+
+        # The live helper must drain before the new helper can upgrade this fixture.
+        with closing(sqlite3.connect(tmp_path / "records.sqlite")) as database, database:
+            database.executescript(
+                "DROP INDEX projects_uid; DROP INDEX workflow_project;"
+                "UPDATE metadata SET minimum_code=1; PRAGMA user_version=1;"
+            )
+        with LibraryClient(tmp_path) as upgraded:
+            assert upgraded.hello["format"] == 2
+            assert upgraded.call("projects.get", id="default")["project"] is not None
+        assert first.call("projects.get", id="default")["project"] is not None
+        assert identities == [(path.stat().st_dev, path.stat().st_ino) for path in (gate, lifetime)]
+        if exit_kind == "killed":
+            os.kill(first.pid, signal.SIGTERM)
+        first.close()
+
+    with FileLock(lifetime, preserve_lock_file=True):
+        pass
+    assert set(tmp_path.glob("helper-*.lock")) == {unrelated}
+    assert unrelated.read_bytes() == b"not a helper lock"
+
+    missing_gate = tmp_path / "missing-gate"
+    with LibraryClient(missing_gate) as warm:
+        (missing_gate / "records-format.lock").unlink()
+        deadline = time.monotonic() + 5.0
+        while True:
+            try:
+                with FileLock(
+                    missing_gate / "records-lifetime.lock", preserve_lock_file=True
+                ).acquire(timeout=0):
+                    break
+            except Timeout:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.02)
+        assert not (missing_gate / "records-format.lock").exists()
+        (missing_gate / "records-format.lock").write_bytes(b"\x00corrupt\n")
+        with pytest.raises(LibraryError) as failed:
+            warm.call("projects.get", id="default")
+        assert failed.value.code == "recovery"
+
+
+@pytest.mark.parametrize("hold_backup", [False, True])
+def test_format_upgrade_backs_up_committed_records(tmp_path: Path, hold_backup: bool) -> None:
     document = {
         "id": "film",
         "uid": "42145cb2-30fd-43b6-a2bd-9abb20bcae86",
@@ -6112,11 +6348,7 @@ def test_format_upgrade_waits_for_detach_and_backs_up_committed_records(
             "PRAGMA user_version=1;"
         )
         database.execute("INSERT INTO projects VALUES (?,?)", ("film", json.dumps(document)))
-    with FileLock(tmp_path / "helper-older.lock"):
-        with pytest.raises(LibraryError) as attached:
-            LibraryClient(tmp_path)
-        assert attached.value.code == "attached"
-        assert not (tmp_path / "backups").exists()
+    _stopped_cutover(tmp_path)
     previous_backups = []
     for index in range(3):
         previous = tmp_path / "backups" / f"before-format-1-{index}" / "records.sqlite"

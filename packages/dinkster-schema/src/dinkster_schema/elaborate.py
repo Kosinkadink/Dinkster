@@ -138,6 +138,7 @@ def failed_rules(
     linked: Callable[[object], bool] | None = None,
     literal: Callable[[object], object] | None = None,
     list_count_of: Callable[[str], int | None] | None = None,
+    linked_list_of: Callable[[str], bool | None] | None = None,
 ) -> list[Rule]:
     """The node's rules whose check is false for these stored inputs.
 
@@ -159,6 +160,7 @@ def failed_rules(
             literal=literal,
             rules=[*(rule.check for rule in schema.validate), *messages],
             list_count_of=list_count_of,
+            linked_list_of=linked_list_of,
         )
     except FlattenError:
         return []

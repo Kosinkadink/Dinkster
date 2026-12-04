@@ -1603,6 +1603,7 @@ def _validate_graph_node(
         linked=is_link,
         literal=literal_value,
         list_count_of=lambda port: counts.input(f"{level.prefix}{node_id}", port),
+        linked_list_of=lambda port: counts.linked_list(f"{level.prefix}{node_id}", port),
     ):
         diags.append(
             Diagnostic(

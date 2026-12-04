@@ -95,7 +95,8 @@ class FormulaScope:
 
     ``names`` maps each visible name (a dotted name is one name) to its kind,
     one of :data:`NAME_KINDS`. ``inputs`` are the names ``linked``,
-    ``linked_type`` and ``list_count`` may ask about; ``assets`` the names the asset facts may.
+    ``linked_type``, ``linked_list`` and ``list_count`` may ask about;
+    ``assets`` the names the asset facts may.
     ``derived`` holds the node's named formulas; ``in_member`` allows
     ``index()`` and ``key()``; ``in_on_edit`` allows ``previous()``, in the
     formulas of steps applied with the user's own change of a field.
@@ -345,6 +346,7 @@ _ARITY: Final[Mapping[str, tuple[int, int | None]]] = {
     "get": (3, 3),
     "linked": (1, 1),
     "linked_type": (1, 1),
+    "linked_list": (1, 1),
     "selected_variant": (1, 1),
     "list_count": (1, 1),
     "index": (0, 0),
@@ -354,7 +356,7 @@ _ARITY: Final[Mapping[str, tuple[int, int | None]]] = {
     **{fact: (1, 1) for fact in ASSET_FACTS},
 }
 _NAME_ARGUMENT_FACTS: Final = frozenset(
-    {"linked", "linked_type", "selected_variant", "list_count", *ASSET_FACTS}
+    {"linked", "linked_type", "linked_list", "selected_variant", "list_count", *ASSET_FACTS}
 )
 
 
@@ -543,7 +545,7 @@ class _Checker:
                 self.scope.type_choices
                 if name == "selected_variant"
                 else self.scope.inputs
-                if name in ("linked", "linked_type", "list_count")
+                if name in ("linked", "linked_type", "linked_list", "list_count")
                 else (self.scope.assets | self.scope.inputs)
             )
             if target is None or target not in allowed:
@@ -573,7 +575,8 @@ class _Checker:
             if not (
                 isinstance(argument, ast.Call)
                 and isinstance(argument.func, ast.Name)
-                and argument.func.id in (*ASSET_FACTS, "list_count", "selected_variant")
+                and argument.func.id
+                in (*ASSET_FACTS, "linked_list", "list_count", "selected_variant")
             ):
                 raise _refuse("known() takes a name or a fact")
         for argument in node.args:
@@ -1241,6 +1244,8 @@ class _Evaluator:
                 return bool(self.values.linked.get(target, False))
             if name == "linked_type":
                 return self.values.linked_types.get(target)
+            if name == "linked_list" and not self.values.linked.get(target, False):
+                return False
             fact = self.values.facts.get((name, target), UNKNOWN)
             if fact is UNKNOWN:
                 raise _Stop(UNKNOWN)

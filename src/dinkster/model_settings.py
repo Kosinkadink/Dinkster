@@ -16,42 +16,12 @@ from pathlib import Path
 from typing import Any, cast
 
 from dinkster_assets import AssetError, MountDef, MountsError
-from dinkster_assets.kind import canonical_asset_kind, is_asset_kind
+from dinkster_assets.kind import is_asset_kind
 from dinkster_assets.mounts import ModelFileSelection
 from dinkster_library import LibraryClient, LibraryError
+from dinkster_library.model_folders import MODEL_FOLDER_ALIASES, MODEL_FOLDERS, model_mounts
 
 from .storelock import hold_lock
-
-MODEL_FOLDERS = {
-    "model/checkpoint": "checkpoints",
-    "model/lora": "loras",
-    "model/vae": "vae",
-    "model/text-encoder": "text_encoders",
-    "model/diffusion": "diffusion_models",
-    "model/controlnet": "controlnet",
-    "model/upscaler": "upscale_models",
-    "model/embedding": "embeddings",
-    "model/clip-vision": "clip_vision",
-    "model/audio-encoder": "audio_encoders",
-    "model/background-removal": "background_removal",
-    "model/config": "configs",
-    "model/detection": "detection",
-    "model/diffusers": "diffusers",
-    "model/frame-interpolation": "frame_interpolation",
-    "model/geometry-estimation": "geometry_estimation",
-    "model/gligen": "gligen",
-    "model/latent-upscaler": "latent_upscale_models",
-    "model/optical-flow": "optical_flow",
-    "model/patch": "model_patches",
-    "model/style": "style_models",
-    "model/hypernetwork": "hypernetworks",
-    "model/photomaker": "photomaker",
-}
-
-MODEL_FOLDER_ALIASES = {
-    "clip": "model/text-encoder",
-    "unet": "model/diffusion",
-}
 
 FOLDER_MODES = frozenset({"always-on", "default-on", "opt-in"})
 
@@ -302,74 +272,15 @@ class ModelLocation:
         return folder_children(self.path)
 
     def mounts(self, priority: int, *, include_absent: bool = False) -> tuple[MountDef, ...]:
-        if self.kind:
-            kind = canonical_asset_kind(self.kind)
-            return (
-                MountDef(
-                    f"{self.id}-{kind.split('/')[1]}",
-                    self.path,
-                    self.mode,
-                    priority=priority,
-                    kind=kind,
-                ),
-            )
-        folders = dict(MODEL_FOLDERS)
-        # Unrecognized folders use the open kind vocabulary: custom_model -> model/custom-model.
-        present: set[str] | None = None
-        deadline = time.monotonic() + 1.0
-        children: list[Path] = []
         try:
-            with os.scandir(self.path) as entries:
-                for index, entry in enumerate(entries):
-                    if index >= 4096 or time.monotonic() >= deadline:
-                        raise MountsError("model folder read limit exceeded; retry")
-                    children.append(self.path / entry.name)
-        except OSError:
-            # Failed root reads still declare grants so scanning exposes the failure.
-            children = []
-        else:
-            if not include_absent:
-                present = set()
-        known = {*folders.values(), *MODEL_FOLDER_ALIASES}
-        for child in sorted(children):
-            if time.monotonic() >= deadline:
-                raise MountsError("model folder read limit exceeded; retry")
-            try:
-                if not stat.S_ISDIR(child.stat().st_mode):
-                    continue
-            except OSError:
-                # Keep unreadable children so scanning can report their failure.
-                pass
-            if present is not None:
-                present.add(child.name)
-            kind = f"model/{child.name.replace('_', '-')}"
-            if child.name not in known and is_asset_kind(kind):
-                folders.setdefault(kind, child.name)
-        if time.monotonic() >= deadline:
-            raise MountsError("model folder read limit exceeded; retry")
-        mounts = (
-            *(
-                MountDef(
-                    f"{self.id}-{kind.split('/')[1]}",
-                    self.path / folder,
-                    self.mode,
-                    priority=priority,
-                    kind=kind,
+            return tuple(
+                MountDef(identifier, path, self.mode, priority=priority + offset, kind=kind)
+                for identifier, path, kind, offset in model_mounts(
+                    self.id, self.path, self.kind, include_absent=include_absent
                 )
-                for kind, folder in folders.items()
-            ),
-            *(
-                MountDef(
-                    f"{self.id}-{folder}",
-                    self.path / folder,
-                    self.mode,
-                    priority=priority + 1,
-                    kind=kind,
-                )
-                for folder, kind in MODEL_FOLDER_ALIASES.items()
-            ),
-        )
-        return tuple(mount for mount in mounts if present is None or mount.path.name in present)
+            )
+        except LibraryError as error:
+            raise MountsError(str(error)) from None
 
 
 @dataclass(frozen=True)

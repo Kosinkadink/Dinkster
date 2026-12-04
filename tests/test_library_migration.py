@@ -14,6 +14,7 @@ from typing import cast
 import pytest
 from dinkster_assets import AssetRef, LibraryStore, digest_bytes
 from dinkster_library import LibraryClient, LibraryError
+from dinkster_library._helper_locks import stopped_cutover
 from dinkster_library._migration import stage_records
 from dinkster_server import HistoryRecord, HistoryStore
 from filelock import FileLock
@@ -55,6 +56,7 @@ def test_publication_moves_records_once_and_keeps_later_edits(
         "example",
     ]
     environment = dict(os.environ, DINKSTER_HOME=str(account))
+    subprocess.run([*command[:5], "--stopped-cutover"], env=environment, check=True)
     if interrupted is not None:
         target = {
             "backup": root / "record-migration.json",
@@ -342,6 +344,7 @@ def test_staging_preserves_legacy_records_and_does_not_activate(tmp_path: Path) 
     settings = b'{"version": 1, "locations": [], "downloadLocation": null, "disabled": true}\n'
     (account / "model-settings.json").write_bytes(settings)
     sources = {p.name: p.read_bytes() for p in root.glob("*.sqlite")}
+    stopped_cutover(root)
     with stage_records(root, account, "engine-one") as (staged, backup):
         saved = staged.db.execute("SELECT id,revision,document FROM saved_records").fetchone()
         assert saved[:2] == (record.id, 1)
@@ -353,16 +356,11 @@ def test_staging_preserves_legacy_records_and_does_not_activate(tmp_path: Path) 
         )
         assert (backup / "account/model-settings.json").read_bytes() == settings
     assert {p.name: p.read_bytes() for p in root.glob("*.sqlite")} == sources
-    # Helper startup may create empty tables, but cannot publish staged records.
-    with LibraryClient(root) as helper:
-        capabilities = helper.hello["capabilities"]
-        assert isinstance(capabilities, list) and "projects" in capabilities
-        with pytest.raises(LibraryError) as legacy:
-            helper.call("records.get", scope="private", id=record.id)
-        assert legacy.value.code == "migration"
-    with closing(sqlite3.connect(root / "records.sqlite")) as db:
-        for table in ("saved_records", "finished_history", "permission_records"):
-            assert db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
+    # Reopening writes after the frozen snapshot would let publication lose them.
+    with pytest.raises(LibraryError) as legacy:
+        LibraryClient(root)
+    assert legacy.value.code == "migration"
+    assert not (root / "records.sqlite").exists()
     assert {
         p.name: p.read_bytes() for p in root.glob("*.sqlite") if p.name != "records.sqlite"
     } == sources
@@ -381,6 +379,7 @@ def test_killed_staging_retries_the_verified_wal_snapshot(
         db.execute("CREATE TABLE committed (value TEXT)")
         db.execute("INSERT INTO committed VALUES ('original')")
         db.commit()
+        stopped_cutover(root)
         script = """
 import sys
 from pathlib import Path
@@ -592,12 +591,14 @@ except LibraryInUse:
         assert subprocess.run([sys.executable, "-c", script, str(tmp_path)]).returncode == 0
 
 
-def test_staging_refuses_attached_helper_and_competing_direct_engine(tmp_path: Path) -> None:
+def test_staging_drains_attached_helper_and_refuses_competing_direct_engine(tmp_path: Path) -> None:
     root, account = tmp_path / "library", tmp_path / "account"
-    with LibraryClient(root):
-        with pytest.raises(LibraryError, match="Stop library helpers"):
-            with stage_records(root, account, "engine"):
-                pytest.fail("attached helper accepted")
+    with LibraryClient(root) as helper:
+        with stage_records(root, account, "engine") as (records, _):
+            assert records.dispatch("projects.get", {"id": "default"})["project"] is not None
+        with pytest.raises(LibraryError) as incomplete:
+            helper.call("projects.get", id="default")
+        assert incomplete.value.code == "migration"
     with stage_records(root, account, "engine"):
         script = """
 import sys
