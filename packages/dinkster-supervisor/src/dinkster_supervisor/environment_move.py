@@ -437,6 +437,14 @@ def _recover(path: Path) -> None:
     relocation = cast("dict[str, object]", journal.relocation)
     source = Path(cast("str", relocation["sourceRoot"]))
     target = Path(cast("str", relocation["targetRoot"]))
+    if (
+        "transaction" in relocation
+        and _move_authorization(path, journal) is None
+        and target.exists()
+    ):
+        # Publication may have preceded fencing; even a matching marker cannot
+        # prove that data subsequently written here belongs to the move.
+        raise EnvironmentError("move destination library ownership cannot be verified")
     if journal.stage == "complete":
         with _library_ownership(path, journal) as owners:
             _publish_move_outcome(path, journal, owners, committed=True)

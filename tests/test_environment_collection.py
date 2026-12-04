@@ -36,6 +36,69 @@ from tests.fixtures.environments.build import read_channel
 pytestmark = pytest.mark.usefixtures("signed_channels")
 
 
+def test_move_recovery_preserves_destination_writes_before_library_fencing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster_library import LibraryClient
+    from dinkster_supervisor import environment_move as move
+
+    source, target, store = tmp_path / "source", tmp_path / "target", tmp_path / "store"
+    source.mkdir()
+    first, second = source / "dinkster-library", target / "dinkster-library"
+    with LibraryClient(first) as helper:
+        original = helper.call("projects.register", id="source-saved", name="Source committed")
+    plan = move.MovePlan(source, target, store, store, 1, {}, first, second)
+    journal = Journal(
+        "move",
+        1,
+        1,
+        "building",
+        relocation={
+            "sourceRoot": str(source),
+            "targetRoot": str(target),
+            "sourceStore": str(store),
+            "targetStore": str(store),
+            "sourceLibrary": str(first),
+            "targetLibrary": str(second),
+            "transaction": "b" * 32,
+        },
+    )
+    path = source / "journal" / "move.json"
+    journal.write(path)
+    rename = move.durable_rename
+
+    def interrupted(first: Path, second: Path) -> None:
+        rename(first, second)
+        raise RuntimeError("interrupted before library fencing")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(move, "durable_rename", interrupted)
+        with pytest.raises(RuntimeError, match="interrupted before library fencing"):
+            move._prepare(plan, path, journal)
+    with LibraryClient(second) as helper:
+        committed = helper.call(
+            "projects.register", id="destination-saved", name="Destination committed"
+        )
+        identities = {
+            entry: (entry.stat().st_dev, entry.stat().st_ino)
+            for library in (first, second)
+            for entry in library.glob("*.lock")
+        }
+        with pytest.raises(EnvironmentError, match="library ownership cannot be verified"):
+            move.recover_moves(source)
+        assert (second / "records.sqlite").is_file()
+        assert helper.call("projects.get", id="destination-saved") == committed
+        assert all(
+            (entry.stat().st_dev, entry.stat().st_ino) == identity
+            for entry, identity in identities.items()
+        )
+    with LibraryClient(second) as reopened:
+        assert reopened.call("projects.get", id="destination-saved") == committed
+    with LibraryClient(first) as reopened:
+        assert reopened.call("projects.get", id="source-saved") == original
+    assert Journal.read(path).stage == "building"
+
+
 @pytest.mark.parametrize("cleanup_project", [True], indirect=True)
 @pytest.mark.parametrize("command", ["gc", "cleanup"])
 @pytest.mark.parametrize("worker_kind", ["isolated", "grouped", "descendant"])
