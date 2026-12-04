@@ -52,4 +52,4 @@ the production encode/decode path.
 | `test_photomaker_torch.py::test_photo_identity_crosses_ordinary_resident_hosts[False]` | PHOTOMAKER resource identity, CLIP, MODEL and IMAGE |
 | `test_rtdetr_torch.py::test_ordinary_manifest_detects_and_draws_twice[False]` | BOUNDING_BOX and IMAGE |
 | `test_sam3_track_transport_torch.py::test_public_sam3_track_producer_consumer_repeats_through_ordinary_hosts[False-asymmetric-present-scores]` | SAM3_TRACK_DATA packed masks, scores and cache replay |
-| `test_wan_portable_values_torch.py::test_wan_portable_values_cross_ordinary_hosts_twice_with_cache[False]` | Byte-exact WAN_CAMERA_EMBEDDING, TRACKS and AUDIO_ENCODER_OUTPUT through layered cache |
+| `test_wan_portable_values_torch.py::test_wan_portable_values_cross_ordinary_hosts_twice_with_cache[False]` | Byte-exact WAN_CAMERA_EMBEDDING and AUDIO_ENCODER_OUTPUT through layered cache |
