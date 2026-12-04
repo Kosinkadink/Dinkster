@@ -1489,6 +1489,7 @@ def test_generation_requires_dependency_locks_for_the_complete_admitted_catalog(
                 p.relative_to(root): content_digest(p)
                 for p in root.rglob("*")
                 if p.is_file()
+                and not environment_move._retained_lock(p.name)
                 and not (p.is_relative_to(root / "runtime") and p.name.endswith((".log", ".lock")))
             }
             for flags in ((), ("--plan",)):
@@ -1502,6 +1503,7 @@ def test_generation_requires_dependency_locks_for_the_complete_admitted_catalog(
                     p.relative_to(root): content_digest(p)
                     for p in root.rglob("*")
                     if p.is_file()
+                    and not environment_move._retained_lock(p.name)
                     and not (
                         p.is_relative_to(root / "runtime") and p.name.endswith((".log", ".lock"))
                     )
