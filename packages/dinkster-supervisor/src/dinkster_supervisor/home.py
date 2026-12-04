@@ -172,11 +172,13 @@ from uuid import uuid4
 import aiohttp
 from aiohttp import web
 from dinkster_library import AsyncLibraryClient, LibraryClient, LibraryError
+from dinkster_library._helper_locks import inspect_pause
 from dinkster_library.asset_identity import digest_bytes
 from dinkster_library.client import API_VERSION, MAX_MESSAGE, helper_command
 from dinkster_library.http_routes import (
     ERROR_STATUS,
     LIST_ERROR_STATUS,
+    library_error_body,
     library_list_call,
     outputs_call,
     project_call,
@@ -193,6 +195,7 @@ from dinkster_library.previews import (
 from filelock import FileLock
 from yarl import URL
 
+from .compression import install_response_compression
 from .environment_state import dinkster_home, shared_library, write_document
 from .home_context import (
     WslContext,
@@ -990,7 +993,10 @@ class Home:
             try:
                 while not starting.done():
                     if self.link.base_url and (status := await engine_status()) is not None:
-                        # Composition narration while the start is still running.
+                        # The launcher may still be collecting composition or validation
+                        # results after the public listener is already usable.
+                        if installation_context(target.root) is None:
+                            self.link.state = cast(str, status["state"])
                         self.link.progress = progress_from_health(
                             {"composition": status.get("progress")}
                         )
@@ -1257,7 +1263,11 @@ async def _answer_from_library(request: web.Request) -> web.Response | None:
     except ValueError as error:
         return web.json_response({"error": str(error)}, status=400)
     except LibraryError as error:
-        return web.json_response({"error": str(error)}, status=statuses.get(error.code, 503))
+        mutating = method in {"POST", "PATCH", "DELETE"} and parts[3:] != ["opened"]
+        return web.json_response(
+            library_error_body(error, mutating=mutating),
+            status=statuses.get(error.code, 503),
+        )
     except _EngineOpening:
         return None
 
@@ -1493,6 +1503,32 @@ async def _handle_status(request: web.Request) -> web.Response:
         status["instance"] = instance
     status["openFolder"] = _can_open_folder(request)
     status["projectsFolder"] = str((dinkster_home() / "projects").resolve())
+    library_pause: str | None = None
+    if (
+        home.setup.busy
+        and home.setup.active_job is not None
+        and home.setup.active_job.get("operation") == "move"
+    ):
+        library_pause = "moving"
+    else:
+        library_service = request.app[LIBRARY_KEY]
+        inspected: Path | None = None
+        if home.target is not None:
+            with contextlib.suppress(OSError, ValueError):
+                if installation_context(home.target.root) is None:
+                    inspected = await asyncio.to_thread(installation_library, home.target.root)
+        elif library_service is not None:
+            inspected = library_service.root
+        if inspected is not None:
+            library_pause = await asyncio.to_thread(inspect_pause, inspected)
+    if library_pause is not None:
+        status["libraryPause"] = library_pause
+        if (
+            library_pause == "updating"
+            and status.get("state") == "starting"
+            and not status.get("detail")
+        ):
+            status["detail"] = "Updating library..."
     return web.json_response(status)
 
 
@@ -1557,9 +1593,37 @@ async def _handle_open_folder(request: web.Request) -> web.Response:
             async with request.app[SESSION_KEY].get(url) as response:
                 if response.status == 200:
                     project = (await response.json())["project"]
+                elif response.status != 404:
+                    upstream: object = await response.json(content_type=None)
+                    if isinstance(upstream, dict):
+                        upstream_map = cast("dict[str, object]", upstream)
+                        upstream_code = upstream_map.get("code")
+                        if isinstance(upstream_code, str) and upstream_code != "missing":
+                            detail = str(
+                                upstream_map.get("message") or upstream_map.get("error") or ""
+                            )
+                            return web.json_response(
+                                {
+                                    "error": "folder-unavailable",
+                                    "code": upstream_code,
+                                    "message": detail,
+                                },
+                                status=response.status,
+                            )
         else:
             return web.json_response({"error": "engine-not-ready"}, status=503)
-    except (LibraryError, _EngineOpening, aiohttp.ClientError, ValueError, KeyError):
+    except LibraryError as error:
+        if error.code != "missing":
+            return web.json_response(
+                {"error": "folder-unavailable", "code": error.code, "message": str(error)},
+                status=ERROR_STATUS.get(error.code, 503),
+            )
+        project = None
+    except _EngineOpening:
+        return web.json_response({"error": "engine-not-ready"}, status=503)
+    except aiohttp.ClientError as error:
+        return web.json_response({"error": "folder-unavailable", "message": str(error)}, status=503)
+    except (ValueError, KeyError):
         project = None
     record = cast("dict[str, object]", project) if isinstance(project, dict) else {}
     folder = record.get("filesFolder", record.get("folder"))
@@ -1799,24 +1863,24 @@ def installation_project_usage(
 
     context = installation_context(root)
     if context is not None and readers is None:
-        return {
-            **cast(
-                "dict[str, object]",
-                context.call(
-                    root,
-                    "project-usage",
-                    [
-                        context.guest_path(str(path))
-                        for path in known or {root}
-                        if installation_context(path) == context
-                    ],
-                    context.guest_path(str(preferred))
-                    if preferred is not None and installation_context(preferred) == context
-                    else None,
-                ),
+        result = cast(
+            "dict[str, object]",
+            context.call(
+                root,
+                "project-usage",
+                [
+                    context.guest_path(str(path))
+                    for path in known or {root}
+                    if installation_context(path) == context
+                ],
+                context.guest_path(str(preferred))
+                if preferred is not None and installation_context(preferred) == context
+                else None,
             ),
-            "root": str(root),
-        }
+        )
+        if "errorCode" in result:
+            raise LibraryError(str(result["errorCode"]), str(result["message"]))
+        return {**result, "root": str(root)}
     if not root.is_dir():
         raise FileNotFoundError("the installation folder is missing")
     identity = read_environment_identity(root)
@@ -1824,7 +1888,13 @@ def installation_project_usage(
         return {"root": str(root), "projects": None}
     library = installation_library(root)
     if not (library / "records.sqlite").is_file():
-        raise FileNotFoundError("the installation's project library is missing")
+        if (library / "records-format.lock").is_file():
+            from dinkster_library._helper_locks import Coordination
+
+            with Coordination(library).admission():
+                pass
+        if not (library / "records.sqlite").is_file():
+            raise FileNotFoundError("the installation's project library is missing")
     identities, fallback = project_installation_roots(root, known or frozenset({root}), preferred)
     count = 0
     cursor = ""
@@ -1858,7 +1928,11 @@ async def _handle_installation_usage(request: web.Request) -> web.Response:
                 installation_project_usage, root, known, preferred, home.readers
             )
         )
-    except (LibraryError, OSError, ValueError) as error:
+    except LibraryError as error:
+        return web.json_response(
+            {"error": "usage-unavailable", "code": error.code, "message": str(error)}, status=503
+        )
+    except (OSError, ValueError) as error:
         return web.json_response({"error": "usage-unavailable", "message": str(error)}, status=503)
 
 
@@ -1899,7 +1973,13 @@ def project_installation_choice(
         return result
     library = installation_library(root)
     if not (library / "records.sqlite").is_file():
-        raise FileNotFoundError("the installation's project library is missing")
+        if (library / "records-format.lock").is_file():
+            from dinkster_library._helper_locks import Coordination
+
+            with Coordination(library).admission():
+                pass
+        if not (library / "records.sqlite").is_file():
+            raise FileNotFoundError("the installation's project library is missing")
     identities, fallback = project_installation_roots(root, known, preferred)
     with (
         readers.borrow(library, root)
@@ -1987,7 +2067,10 @@ async def _handle_project_installation(request: web.Request) -> web.Response:
         )
         return web.json_response(result, headers={"Cache-Control": "no-store"})
     except LibraryError as error:
-        return web.json_response({"error": str(error)}, status=ERROR_STATUS.get(error.code, 503))
+        return web.json_response(
+            library_error_body(error, mutating=request.method == "PUT"),
+            status=ERROR_STATUS.get(error.code, 503),
+        )
     except (OSError, ValueError) as error:
         return web.json_response(
             {"error": str(error)}, status=400 if isinstance(error, ValueError) else 503
@@ -2341,6 +2424,7 @@ def create_home_app(
     app[CORS_KEY] = frozenset(allow_origins)
     app[INSTANCE_KEY] = instance
     install_host_validation(app, (host, *allow_hosts))
+    install_response_compression(app)
 
     @web.middleware
     async def browser_boundary(
@@ -2377,6 +2461,8 @@ def create_home_app(
             auto_decompress=False,
             skip_auto_headers={"Accept-Encoding"},
         )
+        # The proxy owns the one fresh-connection retry, including replaying request bodies.
+        app[SESSION_KEY]._retry_connection = False  # pyright: ignore[reportPrivateUsage]
         app[DEV_SESSION_KEY] = dev_session()
 
     async def close(app: web.Application) -> None:
