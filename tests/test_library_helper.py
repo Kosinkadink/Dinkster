@@ -5041,6 +5041,115 @@ def test_folder_removal_requires_grants_confirmation_and_no_project_use(
         assert not user_folder.exists()
 
 
+@pytest.mark.parametrize("kind", ["", "model/lora"])
+@pytest.mark.parametrize("visibility", ["always-on", "default-on", "opt-in"])
+@pytest.mark.parametrize("alias", [False, True])
+def test_folder_removal_keeps_enabled_model_locations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, visibility: str, alias: bool
+) -> None:
+    from dinkster.model_settings import ModelLocation
+
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "account"))
+    folder = tmp_path / "models"
+    folder.mkdir()
+    (folder / "sentinel.bin").write_bytes(b"keep model data")
+    (folder / "custom_weights").mkdir()
+    location_path = folder
+    if alias:
+        location_path = tmp_path / "alias"
+        location_path.symlink_to(folder, target_is_directory=True)
+    location = ModelLocation("studio", location_path, "read", visibility, kind)
+    ids = [mount.id for mount in location.mounts(0, include_absent=True)]
+    with LibraryClient(tmp_path / "library") as helper:
+        helper.call("projects.register", id="model-user", name="Model project")
+        helper.call(
+            "folders.grants.patch",
+            revision=0,
+            patch={"mounts": {"ordinary": {"path": str(folder), "mode": "readwrite"}}},
+        )
+        helper.call(
+            "folders.projects.patch",
+            revision=0,
+            patch={"shared": [], "projects": {"model-user": ids}},
+        )
+        helper.call(
+            "folders.models.patch",
+            revision=0,
+            patch={
+                "locations": {
+                    "studio": {
+                        "path": str(location_path),
+                        "mode": "read",
+                        "visibility": visibility,
+                        "kind": kind,
+                    }
+                }
+            },
+        )
+        preview = helper.call("folders.removal.list", id="ordinary")
+        row = next(
+            row
+            for row in cast("list[dict[str, object]]", preview["folders"])
+            if row["id"] == "ordinary"
+        )
+        expected = ([{"id": "default", "name": "Default"}] if visibility != "opt-in" else []) + [
+            {"id": "model-user", "name": "Model project"}
+        ]
+        assert row["usedBy"] == expected
+        with pytest.raises(LibraryError) as used:
+            helper.call(
+                "folders.removal.delete",
+                id="ordinary",
+                revision=preview["revision"],
+                confirmation="ordinary",
+            )
+        assert used.value.code == "busy"
+        assert (folder / "sentinel.bin").read_bytes() == b"keep model data"
+        helper.call(
+            "folders.projects.patch",
+            revision=1,
+            patch={
+                "projects": {"model-user": []},
+                "excluded": {"model-user": ids, "default": ids},
+            },
+        )
+        if visibility == "always-on":
+            assert (
+                next(
+                    row
+                    for row in cast(
+                        "list[dict[str, object]]", helper.call("folders.removal.list")["folders"]
+                    )
+                    if row["id"] == "ordinary"
+                )["usedBy"]
+                == expected
+            )
+            helper.call(
+                "folders.models.patch",
+                revision=1,
+                patch={"locations": {"studio": {"visibility": "opt-in"}}},
+            )
+        preview = helper.call("folders.removal.list", id="ordinary")
+        assert (
+            next(
+                row
+                for row in cast("list[dict[str, object]]", preview["folders"])
+                if row["id"] == "ordinary"
+            )["usedBy"]
+            == []
+        )
+        assert (
+            helper.call(
+                "folders.removal.delete",
+                id="ordinary",
+                revision=preview["revision"],
+                confirmation="ordinary",
+            )["removed"]
+            is True
+        )
+        assert not folder.exists()
+
+
 @pytest.mark.parametrize("folder_case", ["complete", "partial", "shared", "user-added", "stale"])
 def test_project_folder_cleanup_keeps_protected_files_and_reports_failed_removals(
     tmp_path: Path,

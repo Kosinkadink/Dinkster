@@ -8,13 +8,14 @@ import shutil
 import stat
 import sys
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from ._records import object_value
-from ._settings import preference, project_mount_ids
+from ._settings import model_preferences, model_settings_lock, preference, project_mount_ids
 from .client import LibraryError
+from .model_folders import model_mounts
 from .produced_scratch import is_link_or_junction
 
 if TYPE_CHECKING:
@@ -105,6 +106,27 @@ def folder_rows(
     memberships = object_value(projects["values"], "project folders")
     outputs = object_value(memberships.get("outputs", {}), "outputs")
     inputs = object_value(memberships.get("inputs", {}), "inputs")
+    model_record = object_value(model_preferences("folders.models.get", {})["folders"], "models")
+    model_values = object_value(model_record["values"], "models")
+    locations = object_value(
+        model_values.get(
+            "locations", {"models": {"path": str(Path.home() / "Dinkster" / "Models")}}
+        ),
+        "model locations",
+    )
+    model_paths: dict[str, tuple[Path, str]] = {}
+    for location_id, raw_location in locations.items():
+        location = object_value(raw_location, "model location")
+        for mount_id, model_path, _, _ in model_mounts(
+            location_id,
+            Path(cast(str, location["path"])).expanduser(),
+            cast(str, location.get("kind", "")),
+            include_absent=True,
+        ):
+            model_paths[mount_id] = (
+                model_path.resolve(),
+                cast(str, location.get("visibility", "default-on")),
+            )
     users: list[tuple[dict[str, object], list[Path]]] = []
     for (raw,) in records.db.execute("SELECT document FROM projects"):
         project = object_value(json.loads(raw), "project")
@@ -117,10 +139,35 @@ def folder_rows(
             for value in (outputs.get(identifier), inputs.get(identifier))
             if isinstance(value, str)
         )
+        selected = set(
+            cast(
+                "list[str]",
+                object_value(memberships.get("projects", {}), "projects").get(identifier, []),
+            )
+        )
+        excluded = set(
+            cast(
+                "list[str]",
+                object_value(memberships.get("excluded", {}), "excluded").get(identifier, []),
+            )
+        )
+        shared = set(cast("list[str]", memberships.get("shared", [])))
+        enabled_models = [
+            model_path
+            for mount_id, (model_path, visibility) in model_paths.items()
+            if visibility == "always-on"
+            or mount_id not in excluded
+            and (
+                mount_id in selected
+                if visibility == "opt-in"
+                else visibility == "default-on" or mount_id in selected | shared
+            )
+        ]
         users.append(
             (
                 {"id": identifier, "name": project["name"]},
-                [
+                enabled_models
+                + [
                     Path(cast(str, object_value(mounts[mount], "mount")["path"])).resolve()
                     for mount in ids
                     if mount in mounts
@@ -196,9 +243,10 @@ def folder_operation(
     identifier = arguments.get("id")
     if identifier is not None and not isinstance(identifier, str):
         raise LibraryError("invalid", "folder id must be a string")
-    with records.db:
-        # Folder membership cannot change between the refusal check and removal.
+    with records.db, ExitStack() as locks:
+        # Acquire the library before account settings, as project deletion does.
         records.db.execute("BEGIN IMMEDIATE" if deleting else "BEGIN")
+        locks.enter_context(model_settings_lock())
         grants, _ = _folders(records)
         rows = folder_rows(records, inspect=identifier)
         if not deleting:
