@@ -362,6 +362,7 @@ async def project_request(request: web.Request) -> web.Response:
                 return web.json_response(
                     {"error": "project changed; read it again before deleting"}, status=409
                 )
+            arguments["expectedUid"] = project["uid"]
             if identifier in deleting:
                 return web.json_response({"error": "project deletion is in progress"}, status=409)
             deleting.add(identifier)

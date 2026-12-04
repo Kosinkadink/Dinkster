@@ -2589,6 +2589,89 @@ def test_project_deletion_stops_runs_and_board_sessions_before_removing_records(
     run_scenario(scenario())
 
 
+def test_pending_project_deletion_never_removes_a_replacement(
+    tmp_path: Path,
+) -> None:
+    from dinkster_library import LibraryClient
+    from dinkster_server.projects import add_project_routes
+
+    async def scenario() -> None:
+        preparing, cancelling, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def prepare(identifier: str) -> None:
+            preparing.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelling.set()
+                await release.wait()
+                raise
+
+        primary_app = create_app(make_engine, SCHEMAS, prepare_project_run=prepare)
+        peer_app = create_app(make_engine, SCHEMAS)
+        for app in (primary_app, peer_app):
+            add_project_routes(app, tmp_path, engine_version="test")
+        async with (
+            TestClient(TestServer(primary_app)) as primary,
+            TestClient(TestServer(peer_app)) as peer,
+        ):
+            old = (await (await primary.post("/api/projects", json={"id": "film"})).json())[
+                "project"
+            ]
+            assert (
+                await primary.post(
+                    "/api/jobs",
+                    json={
+                        "clientId": "client",
+                        "jobId": "old",
+                        "project": "film",
+                        "graph": {
+                            "nodes": {"echo": {"nodeType": "test.echo", "inputs": {"text": "x"}}}
+                        },
+                        "targets": ["echo"],
+                    },
+                )
+            ).status == 202
+            async with asyncio.timeout(10):
+                await preparing.wait()
+                deleting = asyncio.ensure_future(
+                    primary.delete("/api/projects/film", json={"revision": old["revision"]})
+                )
+                try:
+                    await cancelling.wait()
+                    assert not deleting.done()
+                    assert (
+                        await peer.delete("/api/projects/film", json={"revision": old["revision"]})
+                    ).status == 200
+                    replacement = (
+                        await (await peer.post("/api/projects", json={"id": "film"})).json()
+                    )["project"]
+                    assert replacement["uid"] != old["uid"]
+                    with LibraryClient(tmp_path) as helper:
+                        workflow = helper.call(
+                            "records.create",
+                            scope="local",
+                            project="film",
+                            record={
+                                "name": "Replacement workflow",
+                                "digest": "blake3:" + "ab" * 32,
+                                "mediaType": "application/x-dinkster-workflow+json",
+                            },
+                        )["record"]
+                finally:
+                    release.set()
+                response = await deleting
+                assert response.status == 404, await response.text()
+            assert (await (await peer.get("/api/projects/film")).json())["project"] == replacement
+            assert isinstance(workflow, dict)
+            with LibraryClient(tmp_path) as helper:
+                assert helper.call("records.get", scope="local", id=workflow["id"])["record"] == (
+                    workflow
+                )
+
+    run_scenario(scenario())
+
+
 def test_project_deletion_retires_other_engines_and_cold_boards_even_after_id_reuse(
     tmp_path: Path,
 ) -> None:

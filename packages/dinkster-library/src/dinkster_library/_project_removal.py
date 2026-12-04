@@ -66,6 +66,7 @@ def delete_project(
     if set(arguments) - {
         "id",
         "revision",
+        "expectedUid",
         "deleteFolders",
         "folderRevision",
         "projectFoldersRevision",
