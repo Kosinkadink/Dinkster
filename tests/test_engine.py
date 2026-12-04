@@ -1272,6 +1272,38 @@ def test_default_inputs_applied() -> None:
     run_scenario(scenario())
 
 
+def test_output_summary_inlines_complete_bounded_lists() -> None:
+    from dinkster_engine.engine import output_summary
+
+    registry = TypeRegistry()
+    register_core_types(registry)
+    for type_id, items in (
+        ("list<INT>", [4, 19, 8]),
+        ("list<FLOAT>", [4.5, 19.25, 8.0]),
+        ("list<STRING>", ["four", "nineteen", "eight"]),
+        ("list<INT>", []),
+        ("list<list<INT>>", [[4, 19, 8], [8, 4]]),
+        ("list<list<STRING>>", [[], ["second"]]),
+        ("list<INT>", list(range(255))),
+    ):
+        value = registry.wrap(type_id, items)
+        assert output_summary({"value": value}, registry) == {
+            "value": {"typeId": type_id, "length": len(items), "value": items}
+        }
+        assert output_summary({"value": value}) == {
+            "value": {"typeId": type_id, "length": len(items)}
+        }
+    for type_id, items in (
+        ("list<INT>", list(range(256))),
+        ("list<STRING>", ["x" * 1024] * 17),
+        ("list<STRING>", ["x" * 10000]),
+        ("list<DICT>", [{"hidden": 4}]),
+    ):
+        assert output_summary({"value": registry.wrap(type_id, items)}, registry) == {
+            "value": {"typeId": type_id, "length": len(items)}
+        }
+
+
 @pytest.mark.parametrize(
     ("node_id", "input_id", "value"), [("b", "ratio", "normal"), ("g", "width", True)]
 )
