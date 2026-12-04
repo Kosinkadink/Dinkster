@@ -66,7 +66,14 @@ from .environment_hardware import detect_graphics_cards, hardware_selection
 from .environment_history import activation_entries, attempts, history, import_generation
 from .environment_library import library_api_impact, library_list, library_plan, project_environment
 from .environment_listener import PublicListener, read_response_compression, read_runtime_offline
-from .environment_move import MoveRefused, execute_move, moved_to, plan_move, recover_moves
+from .environment_move import (
+    MoveRefused,
+    execute_move,
+    moved_library_to,
+    moved_to,
+    plan_move,
+    recover_moves,
+)
 from .environment_nodes import read_node_exclusions
 from .environment_pack_install import apply_pack_install, inspect_pack_install, plan_pack_install
 from .environment_packs import read_pack_selection
@@ -2964,6 +2971,23 @@ def _run(args: argparse.Namespace) -> int:
         if destination is not None:
             if getattr(args, "yes", False) and args.operation != "project-select":
                 recover_moves(args.root)
+            if args.operation in {
+                "library-list",
+                "project-get",
+                "project-check",
+                "project-select",
+                "library-api-impact",
+            }:
+                from dinkster_library import LibraryError
+
+                try:
+                    moved_library = moved_library_to(args.root)
+                except LibraryError as error:
+                    raise EnvironmentError(str(error)) from error
+                if moved_library is not None:
+                    raise EnvironmentError(
+                        f"This library moved to {moved_library}. Use that path instead."
+                    )
             raise EnvironmentError(f"environment moved to {destination}")
         if args.operation not in {
             "stop",

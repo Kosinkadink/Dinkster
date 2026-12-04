@@ -4094,15 +4094,15 @@ def test_library_pause_status_cli_wait_and_disconnected_write_messages(
     assert "It must be recovered first." in crashed_cli.stderr
     assert "It must be recovered first." in json.loads(crashed_cli.stdout)["error"]
 
-    # Retired path on CLI fails with exact moved message and nonzero exit.
+    # Retired path on CLI fails with exact moved message and nonzero exit in plain and JSON modes.
     Journal(
         "move",
         1,
         1,
         "complete",
         relocation={
-            "sourceRoot": str(root),
-            "targetRoot": str(target),
+            "sourceRoot": str(root.resolve()),
+            "targetRoot": str(target.resolve()),
             "sourceStore": str(tmp_path / "store"),
             "targetStore": str(tmp_path / "store"),
             **{k: v for k, v in move_meta.items() if k != "journal"},
@@ -4110,6 +4110,27 @@ def test_library_pause_status_cli_wait_and_disconnected_write_messages(
     ).write(journal_path)
     with coordination.gate:
         coordination.publish("retired", move=move_meta, target=str(target_library))
+    expected_moved = f"This library moved to {target_library}. Use that path instead."
     with pytest.raises(LibraryError) as moved_err:
         LibraryClient(library)
-    assert str(moved_err.value) == f"This library moved to {target_library}. Use that path instead."
+    assert str(moved_err.value) == expected_moved
+    for extra in ((), ("--json",)):
+        moved_cli = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "dinkster_supervisor.environment",
+                "--root",
+                str(root.resolve()),
+                "library-list",
+                "projects",
+                *extra,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert moved_cli.returncode == 1
+        assert moved_cli.stderr.strip() == expected_moved
+        if extra:
+            assert json.loads(moved_cli.stdout)["error"] == expected_moved

@@ -59,6 +59,16 @@ def library_list(
             try:
                 (Path(configured) / "library.sqlite").stat()
             except FileNotFoundError:
+                if (Path(configured) / "records-format.lock").is_file():
+                    import os
+
+                    from dinkster_library._helper_locks import Coordination
+
+                    with Coordination(
+                        Path(configured),
+                        environment={**os.environ, "DINKSTER_LIBRARY_WAIT_NOTICE": "1"},
+                    ).admission():
+                        pass
                 return {"kind": kind, keys[kind]: [], "cursor": None}
         with LibraryClient(
             Path(configured), command=library_command(root, {}, acquire=False), wait_notice=True
@@ -162,6 +172,22 @@ def project_environment(
     from .environment_tools import library_command
 
     configured = library_root(root)
+    if configured and not any(
+        (Path(configured) / name).is_file() for name in ("records.sqlite", "library.sqlite")
+    ):
+        if (Path(configured) / "records-format.lock").is_file():
+            import os
+
+            from dinkster_library._helper_locks import Coordination
+
+            try:
+                with Coordination(
+                    Path(configured),
+                    environment={**os.environ, "DINKSTER_LIBRARY_WAIT_NOTICE": "1"},
+                ).admission():
+                    pass
+            except LibraryError as error:
+                raise EnvironmentError(str(error)) from error
     if not configured or not any(
         (Path(configured) / name).is_file() for name in ("records.sqlite", "library.sqlite")
     ):

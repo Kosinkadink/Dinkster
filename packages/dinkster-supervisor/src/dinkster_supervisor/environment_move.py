@@ -466,6 +466,25 @@ def moved_to(root: Path) -> Path | None:
     return None
 
 
+def moved_library_to(root: Path) -> Path | None:
+    for path in sorted(journal_paths(root)):
+        record = Journal.read(path)
+        if record.relocation is not None and record.stage == "complete":
+            if record.relocation["sourceRoot"] == str(root.resolve()):
+                source_lib = record.relocation.get("sourceLibrary")
+                if (
+                    isinstance(source_lib, str)
+                    and source_lib
+                    and (Path(source_lib) / "records-format.lock").is_file()
+                ):
+                    with Coordination(Path(source_lib)).admission():
+                        pass
+                target_lib = record.relocation.get("targetLibrary")
+                if isinstance(target_lib, str) and target_lib:
+                    return Path(target_lib)
+    return None
+
+
 def _resume(root: Path, journal: Journal) -> None:
     for binding in journal.bindings:
         if binding["running"]:
