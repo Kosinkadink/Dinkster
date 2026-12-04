@@ -146,7 +146,9 @@ def _case(value: object) -> None:
         for source in inputs.values():
             _mapping(source, helpers)
     recipe = _object(
-        case["repeat"], {"outputs"}, {"count", "elements", "state", "index", "openOutputs", "until"}
+        case["repeat"],
+        {"outputs"},
+        {"count", "elements", "state", "index", "openOutputs", "closeOutputs", "until"},
     )
     if "count" in recipe:
         _mapping(recipe["count"], helpers)
@@ -169,6 +171,11 @@ def _case(value: object) -> None:
         row = _object(binding, {"target", "source"})
         _port(row["target"], "output", {"open"})
         _port(row["source"], "output", body_helpers)
+    outside_helpers = {name for name, helper in nodes.items() if helper["scope"] == "outside"}
+    for binding in _array(recipe.get("closeOutputs", [])):
+        row = _object(binding, {"target", "source"})
+        _port(row["target"], "output", {"close"})
+        _port(row["source"], "output", outside_helpers)
     outputs = _array(recipe["outputs"])
     _unique_ids(outputs)
     for output in outputs:
