@@ -12,7 +12,6 @@ from dinkster_values import (
     AUDIO_ENCODER_TYPE,
     AUDIO_TYPE,
     BACKGROUND_REMOVAL_TYPE,
-    BOUNDING_BOXES_TYPE,
     CLIP_TYPE,
     CLIP_VISION_OUTPUT_TYPE,
     CLIP_VISION_TYPE,
@@ -149,13 +148,9 @@ def register_inference_types(registry: TypeRegistry) -> tuple[TypeSpec, ...]:
         )
     registered.extend(register_box_types(registry))
     registered.extend(register_vision_packet_types(registry, type_ids=(KIMODO_POSE_DATA_TYPE,)))
-    for type_id in (
-        BOUNDING_BOXES_TYPE,
-        COLOR_TYPE,
-    ):
-        registered.append(
-            registry.spec(type_id) if type_id in registry else registry.register(type_id)
-        )
+    registered.append(
+        registry.spec(COLOR_TYPE) if COLOR_TYPE in registry else registry.register(COLOR_TYPE)
+    )
     registered.append(
         registry.spec(TIMESTEPS_RANGE_TYPE)
         if TIMESTEPS_RANGE_TYPE in registry

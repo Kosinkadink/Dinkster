@@ -32,7 +32,6 @@ from .audio_codec import (
 from .audio_lazy import channel_layout as audio_channel_layout
 from .box_codec import (
     register_box_types,
-    validate_bounding_box_encoded,
     validate_placement_array_encoded,
 )
 from .builtin_types import (
@@ -42,8 +41,6 @@ from .builtin_types import (
     AUDIO_ENCODER_TYPE,
     AUDIO_TYPE,
     BACKGROUND_REMOVAL_TYPE,
-    BOUNDING_BOX_TYPE,
-    BOUNDING_BOXES_TYPE,
     CLIP_TYPE,
     CLIP_VISION_OUTPUT_TYPE,
     CLIP_VISION_TYPE,
@@ -60,7 +57,6 @@ from .builtin_types import (
     CORE_STRING,
     CURVE_TYPE,
     DA3_MODEL_TYPE,
-    DETECTION_TYPE,
     DICT_TYPE,
     FACE_DETECTION_MODEL_TYPE,
     FACE_LANDMARKS_TYPE,
@@ -110,11 +106,9 @@ from .builtin_types import (
     POSE_KEYPOINT_TYPE,
     POSE_TYPE,
     REGION_TYPE,
-    SAM3_TRACK_DATA_TYPE,
     SAM3D_BODY_MODEL_TYPE,
     SAMPLER_TYPE,
     SAVE_TARGET_TYPE,
-    SEGMENTATION_TYPE,
     SHAPE_SUBDIVIDES_TYPE,
     SIGMAS_TYPE,
     SPLAT_TYPE,
@@ -130,20 +124,6 @@ from .builtin_types import (
     WAN_CAMERA_EMBEDDING_TYPE,
 )
 from .curve import MAX_CURVE_POINTS, Curve, register_curve_type
-from .detection_codec import (
-    Detection,
-    Region,
-    coerce_detection,
-    coerce_region,
-    decode_detection,
-    decode_region,
-    detection_meta,
-    encode_detection,
-    encode_region,
-    region_meta,
-    validate_detection_encoded,
-    validate_region_encoded,
-)
 from .image_codec import (
     IMAGE_BATCH_MERGER_ID,
     IMAGE_FILE_DECODER_ID,
@@ -267,7 +247,7 @@ from .model3d_codec import (
 from .pins import ResourcePins
 from .points import Point, Points, coerce_points, register_points_type
 from .records import RecordPayload, make_record_value
-from .regions import PackedRegionMask, RegionItem, Regions, register_region_type
+from .regions import PackedRegionMask, Region, RegionItem, Regions, register_region_type
 from .registry import (
     INLINE_STRING_CAP,
     BufferEncoding,
@@ -385,12 +365,10 @@ __all__ = [
     "COST_META_KEY",
     "CURVE_TYPE",
     "CustomWidgetDescriptor",
-    "DETECTION_TYPE",
     "DEVICE_MEMORY_RECONCILIATION_BOUND_BYTES",
     "DICT_TYPE",
     "JSON_TYPE",
     "HISTOGRAM_TYPE",
-    "Detection",
     "EncodedPayload",
     "EncodedLatentTensor",
     "EncodedMultiStreamLatent",
@@ -457,9 +435,7 @@ __all__ = [
     "RESOURCE_PRODUCER_ARM_META_KEY",
     "RESOURCE_REFS_META_KEY",
     "SAMPLER_TYPE",
-    "SAM3_TRACK_DATA_TYPE",
     "SAVE_TARGET_TYPE",
-    "SEGMENTATION_TYPE",
     "SIGMAS_TYPE",
     "SPLAT_CODEC_MAGIC",
     "SPLAT_CODEC_VERSION",
@@ -492,8 +468,6 @@ __all__ = [
     "VAE_TYPE",
     "VIDEO_TYPE",
     "BACKGROUND_REMOVAL_TYPE",
-    "BOUNDING_BOX_TYPE",
-    "BOUNDING_BOXES_TYPE",
     "COMFY_ARRAY_TYPE",
     "MESH_TYPE",
     "GEOMETRY_TYPE",
@@ -544,14 +518,7 @@ __all__ = [
     "coerce_audio",
     "effective_audio_facts",
     "iter_audio_chunks",
-    "coerce_detection",
-    "coerce_region",
     "decode_audio",
-    "decode_detection",
-    "decode_region",
-    "detection_meta",
-    "validate_detection_encoded",
-    "validate_region_encoded",
     "decode_image_array",
     "decode_image_components",
     "open_image_components",
@@ -572,11 +539,9 @@ __all__ = [
     "decode_latent",
     "encode_audio",
     "encode_canonical_png",
-    "encode_detection",
     "encode_latent",
     "encode_image_array",
     "encode_model3d",
-    "encode_region",
     "encode_splat",
     "encode_svg",
     "encode_video",
@@ -618,7 +583,6 @@ __all__ = [
     "register_resident_type",
     "register_splat_type",
     "resident_owners",
-    "region_meta",
     "register_resource_handle_type",
     "render_image_png",
     "render_mask_png",
@@ -651,7 +615,6 @@ __all__ = [
     "video_source",
     "validate_latent_encoded",
     "register_box_types",
-    "validate_bounding_box_encoded",
     "validate_placement_array_encoded",
     "CURVE_TYPE",
     "IC_LORA_PARAMETERS_TYPE",

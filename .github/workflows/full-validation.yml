@@ -17,8 +17,8 @@ permissions:
 env:
   # Additive wire changes land backend-first; move this pin in a routine PR.
   # Removed, renamed or retyped fields require a wire-version bump and frontend-first landing.
-  FRONTEND_REF: e19234e8e666d86a381c9dcc55216c39c37c46f8
-  DEFAULT_PACKS_REF: 24e68efe0674e6166258907276308a40276404e5
+  FRONTEND_REF: 12f899e16b91b42175731f69e17b3ed0cdbc4174
+  DEFAULT_PACKS_REF: 13500f74c7e60f763e3812ad6eb787cc024bd48e
   # Jobs already run in parallel; shared catalogs and process-state fixtures require serial shards.
   PYTEST_ADDOPTS: "-n0"
 

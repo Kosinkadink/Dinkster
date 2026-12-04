@@ -45,18 +45,19 @@
   face topology, masks, canonical colors and external rig state without dropping
   optional fields or converting NumPy arrays to tensors. Numeric dtypes, scalar
   arrays, frame order and unsigned rig indices survive transport.
-- `BOUNDING_BOX` transports single, flat or per-frame pixel boxes; `comfy.ARRAY`
-  transports flat or per-frame pixel boxes and normalized prompt elements.
-  Both accept JSON only, retaining frame order, integer/float coordinates,
+- `REGION` transports per-frame regions with pixel boxes and optional labels,
+  scores, soft or packed masks, tracked ids and properties. `comfy.ARRAY`
+  transports flat or per-frame pixel boxes and normalized prompt elements,
+  accepting JSON only, retaining frame order, integer/float coordinates,
   negative origins, zero dimensions, labels, scores and declared metadata.
   Normalized elements retain thousandths in ymin/xmin/ymax/xmax order, text
   and palettes. Unknown fields, embedded references, nonfinite coordinates
   and pickle payloads are refused before reconstruction. Global `ARRAY`
   remains unrestricted by the placement contract. Layer placement retains
   first-frame selection, source-size zero fallback and canvas-based conversion.
-  `CropByBBoxes` broadcasts a single box or flat box list across image frames;
-  per-frame lists retain last-frame repetition and per-frame union cropping.
-  Box and placement payloads have no external resource fields; declared
+  Crop broadcasts single-frame regions across image frames and handles
+  each region or their union. Region and placement payloads have no external
+  resource fields; declared
   auxiliary asset references remain retained across worker boundaries.
   Conflicting sizes for one identity refuse reference accounting. Cleanup
   remains disabled.
@@ -260,7 +261,7 @@
   rounding/outside policies; mask-aware uncrop with opacity, clipping, resize,
   and singleton batch broadcast
 - Per-frame tracked crop and uncrop for IMAGE and VIDEO from masks or
-  Region/Detection lists, with fixed largest-visible pixel windows, empty-frame
+  regions, with fixed largest-visible pixel windows, empty-frame
   preservation, soft-mask and opacity compositing, and processed-crop resizing.
   VIDEO retains frame rate, audio, bit depth, and color metadata; encoded or
   edited inputs require 8/10-bit sRGB, HDR, or HDR PQ metadata.

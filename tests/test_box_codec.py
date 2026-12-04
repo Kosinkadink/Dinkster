@@ -9,7 +9,6 @@ from pathlib import Path
 
 import pytest
 from dinkster_api.v1 import (
-    BOUNDING_BOX_TYPE,
     COMFY_ARRAY_TYPE,
     TypeRegistry,
     register_box_types,
@@ -31,27 +30,6 @@ ELEMENT = {
 @pytest.mark.parametrize(
     "type_id,value",
     [
-        (BOUNDING_BOX_TYPE, BOX),
-        (BOUNDING_BOX_TYPE, []),
-        (BOUNDING_BOX_TYPE, [BOX]),
-        (BOUNDING_BOX_TYPE, [[], [BOX], []]),
-        (
-            BOUNDING_BOX_TYPE,
-            {
-                **BOX,
-                "label": "person",
-                "score": 0.75,
-                "metadata": {
-                    "name": "Subject",
-                    "desc": "First",
-                    "z_index": -2,
-                    "content_rect": [-1, 2.5, 0, 4],
-                    "type": "obj",
-                    "text": "",
-                    "palette": ["#FFFFFF"],
-                },
-            },
-        ),
         (COMFY_ARRAY_TYPE, []),
         (COMFY_ARRAY_TYPE, [ELEMENT, BOX]),
         (COMFY_ARRAY_TYPE, [[], [ELEMENT, BOX], []]),
@@ -82,11 +60,6 @@ def test_box_contract_preserves_values_nesting_numeric_kinds_and_canonical_ident
         == {}
     )
     assert value == before
-    if type_id == BOUNDING_BOX_TYPE:
-        # A browser reads pixel boxes as plain JSON, without the codec's framing.
-        rendition = registry.render(registry.wrap(type_id, value))
-        assert (rendition.kind, rendition.mime) == ("boxes", "application/json")
-        assert json.loads(rendition.data) == before
 
 
 def _reconstruct(marker: str) -> list[object]:
@@ -102,8 +75,8 @@ class OpaqueBoxes:
         return _reconstruct, (str(self.marker),)
 
 
-@pytest.mark.parametrize("type_id", (BOUNDING_BOX_TYPE, COMFY_ARRAY_TYPE))
-def test_box_codec_refuses_pickle_at_real_boundary_admission(tmp_path: Path, type_id: str) -> None:
+def test_box_codec_refuses_pickle_at_real_boundary_admission(tmp_path: Path) -> None:
+    type_id = COMFY_ARRAY_TYPE
     registry = TypeRegistry()
     register_box_types(registry)
     spec = registry.spec(type_id)
