@@ -656,8 +656,10 @@ class InProcessWorker:
             cancelled=(outer_context.cancelled if outer_context is not None else lambda: False),
         )
         try:
+            base_schema = self._schemas[invocation.node_type]
+            decoded_inputs = self._decoded_inputs(base_schema, hook)
             with self._pack_context(), use_execution_context(execution):
-                kwargs = self._build_kwargs(self._schemas[invocation.node_type], ordinary)
+                kwargs = self._build_kwargs(base_schema, ordinary, decoded_inputs=decoded_inputs)
                 raw = hook(**kwargs)
                 if inspect.isawaitable(raw):
                     raw = await raw
@@ -744,11 +746,7 @@ class InProcessWorker:
         coercion_diagnostics: list[dict[str, object]] = []
         media_inputs = dict(invocation.inputs)
         try:
-            decoded_inputs: frozenset[str] | None = None
-            if base_schema.input_values:
-                parameters = inspect.signature(cls.execute).parameters
-                if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
-                    decoded_inputs = frozenset(parameters)
+            decoded_inputs = self._decoded_inputs(base_schema, cls.execute)
             kwargs = self._build_kwargs(
                 base_schema, invocation, coercion_diagnostics, media_inputs, decoded_inputs
             )
@@ -1105,6 +1103,17 @@ class InProcessWorker:
             kwargs["input_types"] = MappingProxyType(dict(invocation.input_types))
         return kwargs
 
+    @staticmethod
+    def _decoded_inputs(
+        base_schema: NodeSchema, target: Callable[..., object]
+    ) -> frozenset[str] | None:
+        if not base_schema.input_values:
+            return None
+        parameters = inspect.signature(target).parameters
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
+            return None
+        return frozenset(parameters)
+
     def _unwrap(
         self,
         invocation: Invocation,
@@ -1112,12 +1121,24 @@ class InProcessWorker:
         value: Value,
         diagnostics: list[dict[str, object]] | None = None,
         media_inputs: dict[str, Value] | None = None,
+        *,
+        allow_unresolved: bool = False,
     ) -> object:
+        spec = invocation.effective_schema.input(input_id)
         try:
             obj = self._unwrap_value(invocation, input_id, value)
         except UnresolvablePayload as exc:
+            # Envelope-aware nodes (input_values=True) may still declare body
+            # parameters such as group Members[Item] for member ordering or
+            # lazy presence checks while forwarding unregistered cross-process
+            # payloads untouched through input_values.
+            if allow_unresolved and (
+                spec is None
+                or spec.type.accepts_concrete(value.type_id)
+                or plan_asset_coercion(value.type_id, spec.type) is None
+            ):
+                return value
             raise InputCoercionError(f"input '{input_id}': {exc}") from exc
-        spec = invocation.effective_schema.input(input_id)
         if spec is None or is_absent(value):
             return obj
         if (
@@ -1224,7 +1245,14 @@ class InProcessWorker:
         body's tree of values, as ``_build_body_kwargs`` builds it."""
 
         def unwrap(input_id: str, value: Value) -> object:
-            return self._unwrap(invocation, input_id, value, diagnostics, media_inputs)
+            return self._unwrap(
+                invocation,
+                input_id,
+                value,
+                diagnostics,
+                media_inputs,
+                allow_unresolved=base_schema.input_values,
+            )
 
         def wants(name: str) -> bool:
             return decoded_inputs is None or name in decoded_inputs
