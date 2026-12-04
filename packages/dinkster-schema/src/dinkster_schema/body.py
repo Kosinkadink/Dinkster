@@ -1077,6 +1077,7 @@ class Option:
     key: str
     rows: tuple[BodyRow | Use, ...] = ()
     label: str = ""
+    info: str = ""
 
     def __post_init__(self) -> None:
         check_option_key(self.key, "option key")
