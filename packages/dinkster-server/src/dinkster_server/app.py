@@ -385,6 +385,7 @@ from .preflight import (
     graph_model_assets,
     graph_node_types,
     graph_provider_selections,
+    model_license_problems,
     parse_asset_consent,
 )
 from .queue import TERMINAL_STATES, Job, JobGraphAdmissionError, JobQueue, JobState
@@ -3878,6 +3879,19 @@ async def handle_submit(request: web.Request) -> web.Response:
                     },
                     status=400,
                 )
+        if library is not None:
+            with use_asset_folders(asset_folders):
+                license_problems = await asyncio.to_thread(
+                    model_license_problems,
+                    preflight_graph,
+                    execution.schemas,
+                    library,
+                    principal.principal_id,
+                )
+            if license_problems:
+                return web.json_response(
+                    {"error": "model-license-required", "models": license_problems}, status=409
+                )
         remote_provider_digests = frozenset[str]()
         remote_provider_plan: list[dict[str, object]] = []
         if execution.preflight_provider_assets is not None:
@@ -3949,6 +3963,19 @@ async def handle_submit(request: web.Request) -> web.Response:
             return web.json_response(
                 {"error": "assets-missing", "assets": missing_assets}, status=409
             )
+        if library is not None:
+            with use_asset_folders(asset_folders):
+                license_problems = await asyncio.to_thread(
+                    model_license_problems,
+                    preflight_graph,
+                    execution.schemas,
+                    library,
+                    principal.principal_id,
+                )
+            if license_problems:
+                return web.json_response(
+                    {"error": "model-license-required", "models": license_problems}, status=409
+                )
         export_snapshot = await _with_source_document(
             request, library, export_snapshot, source_document, scope
         )
@@ -5343,6 +5370,19 @@ def create_app(
     async def prepare_job(job: Job) -> None:
         from .projects import project_for_run
 
+        if library is not None and job.execution is not None and job.execution.schemas is not None:
+            with use_asset_folders(job.execution.asset_folders):
+                license_problems = await asyncio.to_thread(
+                    model_license_problems,
+                    job.graph,
+                    job.execution.schemas,
+                    library,
+                    job.principal_id,
+                )
+            if license_problems:
+                raise AssetError(
+                    "Model license rules changed; review the model warnings before running"
+                )
         if export_grants is not None:
             assert job.execution is not None
             store = export_grants

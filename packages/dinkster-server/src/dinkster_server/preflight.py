@@ -321,6 +321,63 @@ def graph_model_assets(
     return found
 
 
+def model_license_problems(
+    graph: Graph,
+    schemas: Mapping[str, NodeSchema],
+    library: ServerLibrary,
+    principal: str,
+) -> list[dict[str, object]]:
+    """Review selected model files, including local names and intrinsic pack assets."""
+    review = library.model_license_review
+    if review is None:
+        return []
+    problems: dict[str, dict[str, object]] = {}
+
+    def check(ref: AssetRef | LocalAssetRef) -> None:
+        decision = review(ref, principal)
+        if not decision["permitted"]:
+            problems[str(decision["token"])] = decision
+
+    effective, _ = elaborate_graph(graph, schemas)
+    for node_id, node in graph.nodes.items():
+        if isinstance(node, RegionNode):
+            for problem in model_license_problems(node.body, schemas, library, principal):
+                problems[str(problem["token"])] = problem
+            continue
+        schema = effective.get(node_id)
+        if schema is None:
+            continue
+        for spec in schema.inputs:
+            widget = spec.widget
+            if isinstance(widget, WidgetRepresentations):
+                widget = widget.representations[0].widget
+            if not isinstance(widget, AssetWidget) or not widget.kind.startswith("model/"):
+                continue
+            raw = node.inputs.get(spec.id, spec.default)
+            value = raw.value if isinstance(raw, TypedLiteral) else raw
+            resolver = library.resolver
+            if isinstance(value, str) and isinstance(resolver, NamedAssetResolver):
+                ref = resolver.bind_name(value, widget.kind)
+                if ref is not None:
+                    check(ref)
+            elif isinstance(value, Mapping):
+                wire = cast("Mapping[str, object]", value)
+                if wire.get("verification") == "unverified" and isinstance(
+                    resolver, LocalAssetResolver
+                ):
+                    check(LocalAssetRef.from_wire(wire, resolver))
+                elif isinstance(wire.get("digest"), str):
+                    check(AssetRef.from_wire(wire, resolver))
+    if library.pack_assets is not None:
+        selections, linked = graph_provider_selections(graph)
+        for digest, need in library.pack_assets.needs_for_nodes(
+            graph_node_types(graph), provider_selections=selections, linked_provider_nodes=linked
+        ).items():
+            if need.kind.startswith("model/"):
+                check(AssetRef(digest, need.name, need.size or 0, resolver=library.resolver))
+    return list(problems.values())
+
+
 def graph_node_types(graph: Graph) -> set[str]:
     """Every node type a graph instantiates, at every nesting level.
 
