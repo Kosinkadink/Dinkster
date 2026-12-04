@@ -193,6 +193,7 @@ from dinkster_library.previews import (
 from filelock import FileLock
 from yarl import URL
 
+from .compression import install_response_compression
 from .environment_state import dinkster_home, shared_library, write_document
 from .home_context import (
     WslContext,
@@ -990,7 +991,9 @@ class Home:
             try:
                 while not starting.done():
                     if self.link.base_url and (status := await engine_status()) is not None:
-                        # Composition narration while the start is still running.
+                        # The launcher may still be collecting composition or validation
+                        # results after the public listener is already usable.
+                        self.link.state = cast(str, status["state"])
                         self.link.progress = progress_from_health(
                             {"composition": status.get("progress")}
                         )
@@ -2341,6 +2344,7 @@ def create_home_app(
     app[CORS_KEY] = frozenset(allow_origins)
     app[INSTANCE_KEY] = instance
     install_host_validation(app, (host, *allow_hosts))
+    install_response_compression(app)
 
     @web.middleware
     async def browser_boundary(
@@ -2377,6 +2381,8 @@ def create_home_app(
             auto_decompress=False,
             skip_auto_headers={"Accept-Encoding"},
         )
+        # The proxy owns the one fresh-connection retry, including replaying request bodies.
+        app[SESSION_KEY]._retry_connection = False  # pyright: ignore[reportPrivateUsage]
         app[DEV_SESSION_KEY] = dev_session()
 
     async def close(app: web.Application) -> None:

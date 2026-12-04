@@ -282,6 +282,52 @@ def test_shutdown_closes_backpressured_http_response() -> None:
     run_scenario(scenario())
 
 
+def test_proxy_retries_disconnections_once_without_replaying_mutations() -> None:
+    async def scenario() -> None:
+        attempts: list[tuple[str, bytes, object]] = []
+        remaining = 0
+
+        async def flaky(request: web.Request) -> web.Response:
+            nonlocal remaining
+            body = await request.read()
+            attempts.append((request.method, body, request.transport))
+            if remaining:
+                remaining -= 1
+                assert request.transport is not None
+                request.transport.close()
+                return web.Response()
+            return web.Response(body=b"recovered:" + body)
+
+        engine = web.Application()
+        engine.router.add_route("*", "/flaky", flaky)
+        async with TestServer(engine) as upstream:
+            link = EngineLink(state="ready", base_url=str(upstream.make_url("")).rstrip("/"))
+            async with TestClient(TestServer(create_supervisor_app(link))) as client:
+                # Hold a reusable upstream connection before each simulated disconnect.
+                for method in ("GET", "HEAD", "OPTIONS", "POST", "PUT", "DELETE"):
+                    await (await client.get("/flaky")).read()
+                    attempts.clear()
+                    remaining = 1
+                    response = await client.request(method, "/flaky", data=b"original body")
+                    assert response.status == (200 if method in {"GET", "HEAD", "OPTIONS"} else 502)
+                    body = await response.read()
+                    if response.status == 200:
+                        assert body == (b"" if method == "HEAD" else b"recovered:original body")
+                        assert len(attempts) == 2
+                        assert attempts[0][2] is not attempts[1][2]
+                        assert [row[1] for row in attempts] == [b"original body"] * 2
+                    else:
+                        assert len(attempts) == 1
+                attempts.clear()
+                remaining = 10
+                response = await client.get("/flaky")
+                assert response.status == 502
+                assert (await response.json())["error"] == "engine-unreachable"
+                assert len(attempts) == 2
+
+    run_scenario(scenario())
+
+
 def test_proxy_is_transparent_when_ready() -> None:
     """Once the link is ready, HTTP crosses verbatim in both directions:
     method, path, query, body, content type, response headers, status

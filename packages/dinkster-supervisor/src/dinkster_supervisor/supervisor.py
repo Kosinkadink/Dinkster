@@ -680,13 +680,42 @@ async def proxy_to_engine(request: web.Request) -> web.StreamResponse:
     headers = {
         name: value for name, value in request.headers.items() if name.lower() not in _HOP_BY_HOP
     }
-    data = request.content if request.body_exists else None
+    replayable = request.method in {"GET", "HEAD", "OPTIONS"}
+    data = (
+        (await request.read() if replayable else request.content) if request.body_exists else None
+    )
     tasks = request.app[HTTP_TASKS_KEY]
     tasks.add(request.task)
     try:
-        async with session.request(
-            request.method, url, headers=headers, data=data, allow_redirects=False
-        ) as upstream:
+        async with contextlib.AsyncExitStack() as stack:
+            try:
+                upstream = await stack.enter_async_context(
+                    session.request(
+                        request.method, url, headers=headers, data=data, allow_redirects=False
+                    )
+                )
+            except aiohttp.ClientConnectionError as error:
+                if not replayable or isinstance(
+                    error, (aiohttp.ClientConnectorError, aiohttp.ServerTimeoutError)
+                ):
+                    raise
+                # A second pooled socket may be closing too. Retry before headers only,
+                # with a private connector, and keep mutations and response streams single-shot.
+                fresh = await stack.enter_async_context(
+                    aiohttp.ClientSession(
+                        connector=aiohttp.TCPConnector(force_close=True),
+                        timeout=session.timeout,
+                        auto_decompress=False,
+                        skip_auto_headers={"Accept-Encoding"},
+                    )
+                )
+                # aiohttp has no public switch for its own implicit connection retry.
+                fresh._retry_connection = False  # pyright: ignore[reportPrivateUsage]
+                upstream = await stack.enter_async_context(
+                    fresh.request(
+                        request.method, url, headers=headers, data=data, allow_redirects=False
+                    )
+                )
             response = web.StreamResponse(status=upstream.status)
             # When the supervisor owns CORS, upstream CORS headers are
             # stripped: the stamp hook is the single writer, so a child
@@ -844,6 +873,8 @@ def create_supervisor_app(
             auto_decompress=False,
             skip_auto_headers={"Accept-Encoding"},
         )
+        # The proxy owns the one fresh-connection retry, including replaying request bodies.
+        app[SESSION_KEY]._retry_connection = False  # pyright: ignore[reportPrivateUsage]
 
     async def close_session(app: web.Application) -> None:
         await app[SESSION_KEY].close()

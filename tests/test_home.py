@@ -8,6 +8,7 @@ opens a real managed snapshot through ``dinkster-env start``.
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import subprocess
 import sys
@@ -397,6 +398,13 @@ def test_frontend_and_status_answer_with_no_engine(
     async def scenario() -> None:
         frontend = make_frontend(tmp_path / "frontend")
         (tmp_path / "secret.txt").write_text("outside")
+        for name, body in (
+            ("large.js", b"j" * 1024),
+            ("large.svg", b"s" * 1024),
+            ("small.css", b"c" * 1023),
+            ("font.woff2", b"w" * 1024),
+        ):
+            (frontend / "assets" / name).write_bytes(body)
         home = Home(installations=frozenset)
         client = TestClient(TestServer(create_home_app(home, frontend=frontend)))
         await client.start_server()
@@ -407,6 +415,25 @@ def test_frontend_and_status_answer_with_no_engine(
             assert script.status == 200
             assert script.headers["Content-Type"].startswith("text/javascript")
             assert await script.text() == "export const built = true\n"
+            for name, expected, compressed in (
+                ("large.js", b"j" * 1024, True),
+                ("large.svg", b"s" * 1024, True),
+                ("small.css", b"c" * 1023, False),
+                ("font.woff2", b"w" * 1024, False),
+            ):
+                for method in ("GET", "HEAD"):
+                    response = await client.request(
+                        method,
+                        "/assets/" + name,
+                        headers={"Accept-Encoding": "gzip"},
+                        auto_decompress=False,
+                    )
+                    assert response.status == 200
+                    assert (response.headers.get("Content-Encoding") == "gzip") == compressed
+                    body = await response.read()
+                    assert (
+                        body if method == "HEAD" or not compressed else gzip.decompress(body)
+                    ) == (b"" if method == "HEAD" else expected)
             assert (await client.get("/assets/..%2F..%2Fsecret.txt")).status == 503
 
             status = await (await client.get("/supervisor/status")).json()
@@ -565,8 +592,14 @@ def test_open_engine_receives_the_api_and_events_until_another_opens(tmp_path: P
         for server in engines.values():
             await server.start_server()
 
+        finish_start = asyncio.Event()
+
         async def start(target: OpenTarget, found: Callable[[str], None]) -> str:
-            return str(engines[target.root].make_url("")).rstrip("/")
+            url = str(engines[target.root].make_url("")).rstrip("/")
+            found(url)
+            if target.root == first_root:
+                await finish_start.wait()
+            return url
 
         home = Home(
             installations=lambda: frozenset(path.resolve() for path in engines),
@@ -590,6 +623,8 @@ def test_open_engine_receives_the_api_and_events_until_another_opens(tmp_path: P
             assert unverified["host"] == {"kind": "unknown", "distribution": None}
             assert unverified["filesystem"] is None
             assert await (await client.get("/api/nodes")).json() == {"engine": "first"}
+            assert not finish_start.is_set()
+            finish_start.set()
             # A built frontend file wins over an engine path of the same shape.
             assert await (await client.get("/assets/index-abc.js")).text() == (
                 "export const built = true\n"
