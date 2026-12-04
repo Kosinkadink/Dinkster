@@ -1253,7 +1253,13 @@ class _Evaluator:
             fact = self.values.facts.get((name, target), UNKNOWN)
             if fact is UNKNOWN:
                 raise _Stop(UNKNOWN)
-            return _check(_bind("text[]", fact) if name == "sizes" else fact)
+            if name == "sizes":
+                if not isinstance(fact, (list, tuple)):
+                    raise _Stop(UNKNOWN)
+                fact = tuple(cast(Sequence[object], fact))
+                if not all(isinstance(item, str) for item in fact):
+                    raise _Stop(UNKNOWN)
+            return _check(fact)
         if name == "index" or name == "key":
             value = self.values.member_index if name == "index" else self.values.member_key
             if value is None:

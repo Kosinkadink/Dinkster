@@ -134,6 +134,23 @@ def test_engine_gives_every_vector_answer() -> None:
     assert not mismatches, "\n".join(mismatches[:50])
 
 
+def test_sizes_rejects_malformed_host_facts_without_claiming_known_sizes() -> None:
+    scope = FormulaScope(names={"items": "group"})
+    sizes = parse_formula("sizes(items)", scope)
+    known = parse_formula("known(sizes(items))", scope)
+    second = parse_formula("sizes(items)[1]", scope)
+    for fact in ("512 x 512", 512, None, True, {}, [512, 512], [None], [["512 x 512"]], [UNKNOWN]):
+        values = FormulaValues(facts={("sizes", "items"): fact})
+        assert sizes.evaluate(values) is UNKNOWN
+        assert known.evaluate(values) is False
+        assert second.evaluate(values) is UNKNOWN
+    for fact in (["512 x 512", "768 x 512"], ("512 x 512", "768 x 512")):
+        values = FormulaValues(facts={("sizes", "items"): fact})
+        assert sizes.evaluate(values) == ("512 x 512", "768 x 512")
+        assert known.evaluate(values) is True
+        assert second.evaluate(values) == "768 x 512"
+
+
 def test_group_keys_preserve_member_identity_order_and_unknown_state() -> None:
     scope = FormulaScope(names={"layers": "group", "mode.layers": "group", "count": "int"})
     formula = parse_formula('join(",", keys(layers))', scope)
