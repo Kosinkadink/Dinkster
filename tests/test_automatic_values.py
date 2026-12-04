@@ -1990,27 +1990,49 @@ def test_circular_numeric_limit_is_unknown_and_other_limits_settle_first() -> No
 def test_automatic_values_read_wire_cardinality_without_a_payload(
     source_type: TypeExpr, wired: bool, expected: int, worked_out: bool
 ) -> None:
-    schemas = {
-        "source": NodeSchema("source", body=(Output("out", source_type),)),
-        "reader": NodeSchema(
-            "reader",
-            body=(
-                Input("values", TypeExpr.wildcard(), required=False),
-                Input(
-                    "answer", INT, default=99, automatic=Formula("13 if linked_list(values) else 5")
-                ),
-            ),
+    from dinkster_graph.counts import ListCounts
+    from dinkster_schema import Choice, Group, Numbered, Option
+
+    rows = (
+        Input("values", TypeExpr.wildcard(), required=False),
+        Input("answer", INT, default=99, automatic=Formula("13 if linked_list(values) else 5")),
+        Output(
+            "out", TypeExpr.list_of(INT), list_count=Formula("13 if linked_list(values) else 5")
         ),
-    }
-    graph = Graph(
-        {
-            "source": GraphNode("source", {}),
-            "reader": GraphNode("reader", {"values": Link("source", "out")} if wired else {}),
-        }
     )
-    resolved, records = asyncio.run(resolve_automatic(graph, ["reader"], schemas))
-    assert resolved.nodes["reader"].inputs["answer"] == expected
-    assert [(record.value, record.worked_out) for record in records] == [(expected, worked_out)]
+    for body, prefix, members, choices in (
+        (rows, "", {}, {}),
+        (
+            (Group("parts", keys=Numbered("part"), member=rows),),
+            "parts.part1.",
+            {"parts": ("part1",)},
+            {},
+        ),
+        ((Choice("mode", options=(Option("on", rows=rows),)),), "mode.", {}, {"mode": "on"}),
+    ):
+        schemas = {
+            "source": NodeSchema("source", body=(Output("out", source_type),)),
+            "reader": NodeSchema("reader", body=body),
+            "sink": NodeSchema("sink", body=(Input("items", TypeExpr.list_of(INT)),)),
+        }
+        graph = Graph(
+            {
+                "source": GraphNode("source", {}),
+                "reader": GraphNode(
+                    "reader",
+                    {prefix + "values": Link("source", "out")} if wired else {},
+                    output_members=members,
+                    slot_variants=choices,
+                ),
+                "sink": GraphNode("sink", {"items": Link("reader", prefix + "out")}),
+            }
+        )
+        resolved, records = asyncio.run(resolve_automatic(graph, ["reader"], schemas))
+        assert resolved.nodes["reader"].inputs[prefix + "answer"] == expected
+        assert [(record.value, record.worked_out) for record in records] == [(expected, worked_out)]
+        assert ListCounts(graph, schemas).input("sink", "items") == (
+            expected if worked_out else None
+        )
 
 
 def test_only_nodes_of_the_requested_run_are_worked_out() -> None:
