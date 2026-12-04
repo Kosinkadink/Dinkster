@@ -5184,6 +5184,67 @@ def test_folder_removal_keeps_enabled_model_locations(
         )
 
 
+@pytest.mark.parametrize(
+    "folder_case", ["default", "later", "chosen", "existing", "nonempty", "grant", "replaced"]
+)
+def test_project_folder_cleanup_removes_only_its_empty_default_directory(
+    tmp_path: Path, folder_case: str
+) -> None:
+    parent = tmp_path / "projects" / "film"
+    if folder_case == "existing":
+        parent.mkdir(parents=True)
+    with LibraryClient(tmp_path / "library") as helper:
+        helper.call(
+            "projects.register",
+            id="film",
+            filesFolder=str(parent),
+            defaultFilesFolder=folder_case != "chosen",
+        )
+        if folder_case == "nonempty":
+            (parent / "keep.txt").write_bytes(b"not a project folder")
+        if folder_case == "grant":
+            grants = cast("dict[str, object]", helper.call("folders.grants.get")["folders"])
+            helper.call(
+                "folders.grants.patch",
+                revision=grants["revision"],
+                patch={"mounts": {"chosen": {"path": str(parent), "mode": "readwrite"}}},
+            )
+            helper.call(
+                "folders.grants.patch",
+                revision=cast(int, grants["revision"]) + 1,
+                remove=[["mounts", "chosen"]],
+            )
+        preview = helper.call("projects.removal", id="film")
+        if folder_case in ("later", "replaced"):
+            helper.call("projects.delete", id="film", revision=1)
+            assert parent.is_dir()
+            if folder_case == "replaced":
+                original = parent.with_name("original")
+                parent.rename(original)
+                parent.mkdir()
+                for child in original.iterdir():
+                    child.rename(parent / child.name)
+            for mount in ("film-output", "film-input"):
+                listing = helper.call("folders.removal.list")
+                assert helper.call(
+                    "folders.removal.delete", id=mount, revision=listing["revision"]
+                )["removed"]
+        else:
+            result = helper.call(
+                "projects.delete",
+                id="film",
+                revision=1,
+                deleteFolders=True,
+                folderRevision=preview["folderRevision"],
+                projectFoldersRevision=preview["projectFoldersRevision"],
+            )
+            assert all(row["removed"] for row in cast("list[dict[str, object]]", result["folders"]))
+    assert parent.exists() == (folder_case not in ("default", "later"))
+    assert parent.parent.is_dir()
+    if folder_case == "nonempty":
+        assert (parent / "keep.txt").read_bytes() == b"not a project folder"
+
+
 @pytest.mark.parametrize("folder_case", ["complete", "partial", "shared", "user-added", "stale"])
 def test_project_folder_cleanup_keeps_protected_files_and_reports_failed_removals(
     tmp_path: Path,

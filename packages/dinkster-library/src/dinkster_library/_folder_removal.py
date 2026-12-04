@@ -98,6 +98,49 @@ def _folders(records: Records) -> tuple[dict[str, object], dict[str, object]]:
     return grants, projects
 
 
+def _remove_empty_project_directory(records: Records, path: Path) -> None:
+    owner = records.db.execute(
+        "SELECT project,device,inode FROM created_project_directories WHERE path=?", (str(path),)
+    ).fetchone()
+    if owner is None:
+        return
+    if records.db.execute(
+        "SELECT 1 FROM projects WHERE json_extract(document,'$.uid')=?", (owner[0],)
+    ).fetchone():
+        return
+    # A mount is a selected folder even when it is missing or no project uses it.
+    grants, _ = _folders(records)
+    mounts = object_value(object_value(grants["values"], "grants").get("mounts", {}), "mounts")
+    models = object_value(model_preferences("folders.models.get", {})["folders"], "models")
+    locations = object_value(
+        object_value(models["values"], "models").get("locations", {}), "locations"
+    )
+    if any(
+        _overlaps(path, Path(cast(str, object_value(raw, "folder")["path"])).resolve())
+        for raw in (*mounts.values(), *locations.values())
+    ):
+        return
+    original = (int(owner[1], 0), int(owner[2], 0))
+    try:
+        if not _unlinked(path):
+            return
+        if shutil.rmtree.avoids_symlink_attacks:
+            with _directory(path.parent) as parent:
+                identity = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+                if (identity.st_dev, identity.st_ino) != original:
+                    return
+                os.rmdir(path.name, dir_fd=parent)
+        else:
+            identity = path.stat(follow_symlinks=False)
+            if (identity.st_dev, identity.st_ino) != original:
+                return
+            path.rmdir()
+    except OSError:
+        # rmdir never removes other contents, including a concurrent writer's file.
+        return
+    records.db.execute("DELETE FROM created_project_directories WHERE path=?", (str(path),))
+
+
 def folder_rows(
     records: Records,
     *,
@@ -423,4 +466,5 @@ def folder_operation(
             },
         )
         records.db.execute("DELETE FROM created_project_folders WHERE mount=?", (row["id"],))
+        _remove_empty_project_directory(records, path.parent)
         return {"removed": True, "remainingFiles": 0}

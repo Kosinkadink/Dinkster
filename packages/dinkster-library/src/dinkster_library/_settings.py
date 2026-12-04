@@ -221,6 +221,14 @@ def preference(records: Records, operation: str, arguments: dict[str, object]) -
         if type(expected) is not int or expected != revision:
             raise LibraryError("stale", "settings changed; read them again before saving")
         _apply(values, patch, paths)
+        if prefix == "folders.grants":
+            for raw in object_value(values.get("mounts", {}), "mounts").values():
+                path = object_value(raw, "mount").get("path")
+                if isinstance(path, str):
+                    records.db.execute(
+                        "DELETE FROM created_project_directories WHERE path=?",
+                        (str(Path(path).resolve()),),
+                    )
     if policy:
         limit = values.get("limitBytes")
         if "limitBytes" not in values or (
