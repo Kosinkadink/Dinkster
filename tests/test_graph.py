@@ -190,6 +190,49 @@ def test_replacement_explicitly_discards_only_the_lower_priority_connection() ->
     assert migrated.nodes["unused"] == original.nodes["unused"]
 
 
+def test_replacement_prefix_preserves_text_and_refuses_nontext() -> None:
+    from dinkster_schema.replace import rule_from_wire, rule_to_wire
+
+    rule = rule_from_wire(
+        {
+            "from": "retired",
+            "cases": [
+                {
+                    "to": "current",
+                    "inputs": {
+                        "path": {
+                            "kind": "value",
+                            "input": "directory",
+                            "transform": {"kind": "prefix", "text": "mounts/input/"},
+                        }
+                    },
+                }
+            ],
+        }
+    )
+    schema = NodeSchema(
+        "current", body=(Input("path", TypeExpr.concrete("STRING")),), replacements=(rule,)
+    )
+    schemas = {"current": schema}
+    for source, expected in (("frames/shot1", "mounts/input/frames/shot1"), ("", "mounts/input/")):
+        result = migrate_node_replacements(
+            Graph({"old": GraphNode("retired", {"directory": source})}), schemas
+        )
+        assert result.nodes["old"].inputs == {"path": expected}
+    missing = migrate_node_replacements(Graph({"old": GraphNode("retired")}), schemas)
+    assert missing.nodes["old"].inputs == {}
+    for value in (None, False, 3, [], {}):
+        with pytest.raises(ValueError, match="must be text to prefix"):
+            migrate_node_replacements(
+                Graph({"old": GraphNode("retired", {"directory": value})}), schemas
+            )
+    wire: Any = rule_to_wire(rule)
+    for invalid in (None, False, 3, [], {}):
+        wire["cases"][0]["inputs"]["path"]["transform"]["text"] = invalid
+        with pytest.raises(ValueError, match="prefix text must be a string"):
+            rule_from_wire(wire)
+
+
 def test_replacement_guards_and_values_read_stored_slot_choices_alongside_connections() -> None:
     string = TypeExpr.concrete("STRING")
     case = ReplacementCase.build(

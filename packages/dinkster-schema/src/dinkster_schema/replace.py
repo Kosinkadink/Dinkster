@@ -45,7 +45,7 @@ if TYPE_CHECKING:
 PredicateKind = Literal[
     "always", "inputConnected", "valuePresent", "valueEquals", "not", "all", "any"
 ]
-TransformKind = Literal["enumRename", "scale", "field"]
+TransformKind = Literal["enumRename", "scale", "field", "prefix"]
 MappingSourceKind = Literal["copy", "value", "link", "constant"]
 InputFamilyMappingKind = Literal["copy", "members", "spread"]
 OutputFamilyMappingKind = Literal["copy", "members"]
@@ -131,18 +131,27 @@ class ValueTransform:
     silent pass-through). ``scale``: ``value * factor + offset``; a
     non-number source is an ERROR. ``field``: the member at ``path`` inside a
     stored object, such as one number of a box; a path the value does not
-    hold leaves the target at its default."""
+    hold leaves the target at its default. ``prefix``: fixed text before a
+    stored string; a non-string source is an ERROR."""
 
     kind: TransformKind
     map: tuple[tuple[str, str], ...] = ()
     factor: float = 1.0
     offset: float = 0.0
     path: tuple[str, ...] = ()
+    text: str = ""
 
     def __post_init__(self) -> None:
+        if self.kind != "prefix" and self.text:
+            raise ValueError(f"{self.kind} carries no text")
         if self.kind != "field" and self.path:
             raise ValueError(f"{self.kind} carries no path")
-        if self.kind == "field":
+        if self.kind == "prefix":
+            if self.map or self.factor != 1.0 or self.offset != 0.0:
+                raise ValueError("prefix carries only text")
+            if not isinstance(self.text, str):  # pyright: ignore[reportUnnecessaryIsInstance]
+                raise ValueError("prefix text must be a string")
+        elif self.kind == "field":
             if self.map or self.factor != 1.0 or self.offset != 0.0:
                 raise ValueError("field carries only a path")
             # Author data may arrive untyped despite the annotations.
@@ -188,6 +197,10 @@ class ValueTransform:
     @classmethod
     def field(cls, *path: str) -> ValueTransform:
         return cls(kind="field", path=path)
+
+    @classmethod
+    def prefix(cls, text: str) -> ValueTransform:
+        return cls(kind="prefix", text=text)
 
     def pick(self, value: object) -> tuple[bool, object]:
         """The member at ``path``, and whether the value holds it."""
@@ -253,8 +266,6 @@ class InputFamilyMember:
         if _STRUCTURAL_ID.fullmatch(self.suffix) is None:
             raise ValueError(f"invalid input family member suffix: {self.suffix!r}")
         input_ids = [input_id for input_id, _ in self.inputs]
-        if not input_ids:
-            raise ValueError(f"input family member {self.suffix!r} requires input mappings")
         if len(set(input_ids)) != len(input_ids):
             raise ValueError(f"input family member {self.suffix!r} has duplicate input mappings")
         for input_id in input_ids:
@@ -503,6 +514,19 @@ def _address_local_id(address: str, local_ids: frozenset[str], helpers_enabled: 
 
 
 @dataclass(frozen=True)
+class ReplacementJoin:
+    """A source output that forwards its named source input unchanged."""
+
+    input: str
+    output: str
+
+    def __post_init__(self) -> None:
+        for value in (self.input, self.output):
+            if not isinstance(cast(object, value), str) or not value:
+                raise ValueError("replacement joins need non-empty input and output ids")
+
+
+@dataclass(frozen=True)
 class ReplacementCase:
     """One guarded migration target. The primary ``to`` node keeps the source
     document id; optional ``nodes`` are helpers addressed as ``localId:port``.
@@ -530,6 +554,7 @@ class ReplacementCase:
     slot_variants: tuple[tuple[str, str], ...] = ()
     warning: str = ""
     discard_inputs: tuple[str, ...] = ()
+    joins: tuple[ReplacementJoin, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.to:
@@ -606,6 +631,7 @@ class ReplacementCase:
             if mapping.kind == "members"
             for member in mapping.members
         )
+        source_outputs.extend(join.output for join in self.joins)
         if len(set(source_outputs)) != len(source_outputs):
             raise ValueError(
                 f"case -> {self.to}: a source output feeds two target outputs "
@@ -657,6 +683,7 @@ class ReplacementCase:
         outputs: Mapping[str, str] | None = None,
         warning: str = "",
         discard_inputs: Sequence[str] = (),
+        joins: Sequence[ReplacementJoin] = (),
     ) -> ReplacementCase:
         """Ergonomic constructor: plain dicts in, canonical tuples stored."""
         return cls(
@@ -671,6 +698,7 @@ class ReplacementCase:
             outputs=tuple((outputs or {}).items()),
             warning=warning,
             discard_inputs=tuple(discard_inputs),
+            joins=tuple(joins),
         )
 
     @property
@@ -760,6 +788,8 @@ def predicate_to_wire(predicate: ReplacementPredicate) -> dict[str, object]:
 
 
 def transform_to_wire(transform: ValueTransform) -> dict[str, object]:
+    if transform.kind == "prefix":
+        return {"kind": "prefix", "text": transform.text}
     if transform.kind == "enumRename":
         return {"kind": "enumRename", "map": dict(transform.map)}
     if transform.kind == "field":
@@ -833,6 +863,22 @@ def link_to_wire(link: ReplacementLink) -> dict[str, object]:
     return {"from": link.from_address, "to": link.to}
 
 
+def joins_from_wire(value: object) -> tuple[ReplacementJoin, ...]:
+    if not isinstance(value, list):
+        raise ValueError("replacement joins must be an array")
+    joins: list[ReplacementJoin] = []
+    for entry in cast("list[object]", value):
+        if not isinstance(entry, dict):
+            raise ValueError("replacement join must name input and output")
+        data = cast("dict[str, Any]", entry)
+        if set(data) != {"input", "output"}:
+            raise ValueError("replacement join must name input and output only")
+        joins.append(ReplacementJoin(data["input"], data["output"]))
+    if len({join.output for join in joins}) != len(joins):
+        raise ValueError("replacement joins must name each output at most once")
+    return tuple(joins)
+
+
 def case_to_wire(case: ReplacementCase) -> dict[str, object]:
     wire: dict[str, object] = {"to": case.to}
     if case.warning:
@@ -860,6 +906,8 @@ def case_to_wire(case: ReplacementCase) -> dict[str, object]:
         wire["links"] = [link_to_wire(link) for link in case.links]
     if case.outputs:
         wire["outputs"] = dict(case.outputs)
+    if case.joins:
+        wire["joins"] = [{"input": join.input, "output": join.output} for join in case.joins]
     return wire
 
 
@@ -902,6 +950,8 @@ def predicate_from_wire(wire: Any) -> ReplacementPredicate:
 
 def transform_from_wire(wire: Any) -> ValueTransform:
     kind = str(wire["kind"])
+    if kind == "prefix":
+        return ValueTransform.prefix(wire.get("text"))
     if kind == "enumRename":
         return ValueTransform.enum_rename({str(k): str(v) for k, v in wire["map"].items()})
     if kind == "scale":
@@ -1062,6 +1112,7 @@ def case_from_wire(wire: Any) -> ReplacementCase:
         "links",
         "outputs",
         "discardInputs",
+        "joins",
     }
     unknown = set(wire) - expected
     if unknown:
@@ -1086,6 +1137,7 @@ def case_from_wire(wire: Any) -> ReplacementCase:
         to=str(wire["to"]),
         warning=wire.get("warning", ""),
         discard_inputs=tuple(cast("list[str]", discarded)),
+        joins=joins_from_wire(wire.get("joins", [])),
         when=None if when_wire is None else predicate_from_wire(when_wire),
         nodes=(
             tuple((str(local_id), node_from_wire(node)) for local_id, node in wire["nodes"].items())
@@ -1365,7 +1417,7 @@ def _dynamic_construct_info(schema: NodeSchema, path: str) -> tuple[frozenset[st
     return frozenset(kinds), frozenset(choices)
 
 
-def _is_materializable_input_path(schema: NodeSchema, path: str) -> bool:
+def is_materializable_input_path(schema: NodeSchema, path: str) -> bool:
     from .model import Input
 
     if any(spec.id == path for spec in schema.inputs):
@@ -1521,7 +1573,7 @@ def validate_replacement_references(
                                 if mapping.kind != "constant":
                                     refs.append(mapping.input)
                     for ref in refs:
-                        if _is_materializable_input_path(source, ref) or (
+                        if is_materializable_input_path(source, ref) or (
                             "combo" in _dynamic_construct_info(source, ref)[0]
                         ):
                             continue
@@ -1795,7 +1847,7 @@ def validate_replacement_references(
                         if local_id in _effective_input_ids:
                             selected_inputs = _effective_input_ids[local_id]
                             if selected_inputs is None:
-                                if not _is_materializable_input_path(schema, ref):
+                                if not is_materializable_input_path(schema, ref):
                                     add(
                                         ref,
                                         "input",

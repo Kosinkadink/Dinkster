@@ -831,6 +831,7 @@ class MountTable:
                             {
                                 "status": "available",
                                 "bytes": size[0],
+                                "files": size[2],
                                 **(
                                     {
                                         "hardlinks": {

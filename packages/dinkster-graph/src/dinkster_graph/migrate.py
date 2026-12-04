@@ -109,6 +109,10 @@ def _mapped_value(mapping: MappingSource, node: GraphNode) -> tuple[bool, object
     transform = mapping.transform
     if transform.kind == "field":
         return transform.pick(value)
+    if transform.kind == "prefix":
+        if not isinstance(value, str):
+            raise ValueError(f"replacement value {mapping.input!r} must be text to prefix")
+        return True, transform.text + value
     if transform.kind == "enumRename":
         names = dict(transform.map)
         if not isinstance(value, str) or value not in names:

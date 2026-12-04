@@ -407,7 +407,7 @@ def save_video_frames(
 ) -> tuple[str, str]:
     """Write an animation or a ZIP of numbered PNGs, never a new VIDEO source type."""
     from .runtime import (
-        _ping_pong_frames,  # pyright: ignore[reportPrivateUsage]
+        _repeat_frames,  # pyright: ignore[reportPrivateUsage]
         iter_export_frames,
         save_video_stream,
     )
@@ -445,7 +445,9 @@ def save_video_frames(
     target_depth = 16 if format == "png16" or depth > 8 else 8
     frames = iter_export_frames(value, target_depth)
     if ping_pong:
-        frames = _ping_pong_frames(frames, rate, target_depth, bool(probe["alpha"]))
+        frames = _repeat_frames(
+            frames, rate, target_depth, bool(probe["alpha"]), ping_pong=True, loop_count=0
+        )
     with closing(frames):
         return save_frame_records(
             _frame_durations(
