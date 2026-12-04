@@ -214,3 +214,104 @@ def test_multi_file_model_selections_review_each_current_member(
     changed.write_bytes(b"replacement with different terms and bytes")
     current = rules.review_selection(name, kind, "alice")
     assert sum(not item["permitted"] for item in current) == 1
+
+
+def test_http_license_authority_and_acknowledgements_follow_current_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aiohttp.test_utils import TestClient, TestServer
+    from dinkster_assets.provenance import ProvenanceStore
+    from dinkster_server import create_app
+    from dinkster_server.auth import Principal, StaticBearerAuthenticator
+
+    from dinkster.model_downloads import ModelDownloads
+    from dinkster.model_licenses_api import add_model_license_routes
+    from dinkster.mounts_api import MountService
+    from tests.async_scenarios import run_scenario
+    from tests.test_mounts import SCHEMAS, make_engine
+
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "home"))
+    folder = tmp_path / "models"
+    folder.mkdir()
+    (folder / "weights.safetensors").write_bytes(b"local weights")
+    table = MountTable(tmp_path / "mounts.json", index_root=tmp_path / "indexes")
+    table.add(MountDef("models", folder, kind="model/checkpoint"))
+    downloads = ModelDownloads(
+        MountService(table, tmp_path / "mounts.toml"),
+        ProvenanceStore(tmp_path / "provenance.json"),
+    )
+    reader = frozenset({"assets:read", "settings:read", "jobs:submit"})
+    operator = reader | {"settings:write"}
+    auth = StaticBearerAuthenticator(
+        {
+            "operator": Principal("owner", {"local": operator}),
+            "alice": Principal("alice", {"local": reader}),
+            "bob": Principal("bob", {"local": reader}),
+            "agent": Principal("agent", {"local": operator}, kind="agent"),
+        }
+    )
+    review_body = {
+        "models": [{"name": "weights.safetensors", "kind": "model/checkpoint"}],
+        "project": "default",
+        "scope": "local",
+    }
+
+    async def scenario() -> None:
+        app = create_app(make_engine, SCHEMAS, authenticator=auth)
+        add_model_license_routes(app, downloads)
+        async with TestClient(TestServer(app)) as client:
+
+            async def review(who: str) -> dict[str, object]:
+                response = await client.post(
+                    "/api/models/licenses/review",
+                    json=review_body,
+                    headers={"Authorization": f"Bearer {who}"},
+                )
+                assert response.status == 200, await response.text()
+                return (await response.json())["models"][0]
+
+            async def save(who: str, revision: int, action: str) -> int:
+                response = await client.put(
+                    "/api/models/licenses",
+                    json={
+                        "revision": revision,
+                        "rules": {
+                            "commercial": "allow",
+                            "non-commercial": "warn",
+                            "unknown": action,
+                        },
+                    },
+                    headers={"Authorization": f"Bearer {who}"},
+                )
+                return response.status
+
+            async def acknowledge(who: str, token: object) -> None:
+                response = await client.post(
+                    "/api/models/licenses/acknowledge?scope=local",
+                    json={"tokens": [token]},
+                    headers={"Authorization": f"Bearer {who}"},
+                )
+                assert response.status == 200, await response.text()
+
+            warning = await review("alice")
+            assert warning["permitted"] is False
+            await acknowledge("alice", warning["token"])
+            assert (await review("alice"))["permitted"] is True
+            assert (await review("bob"))["permitted"] is False
+            assert await save("alice", 0, "allow") == 403
+            assert await save("agent", 0, "allow") == 403
+            assert await save("operator", 0, "refuse") == 200
+            assert await save("operator", 0, "allow") == 409
+            refused = await review("alice")
+            assert refused["action"] == "refuse"
+            assert refused["permitted"] is False
+            await acknowledge("alice", refused["token"])
+            assert (await review("alice"))["permitted"] is False
+            assert await save("operator", 1, "warn") == 200
+            current = await review("alice")
+            assert current["token"] != warning["token"]
+            assert current["permitted"] is False
+            await acknowledge("alice", current["token"])
+            assert (await review("alice"))["permitted"] is True
+
+    run_scenario(scenario())
