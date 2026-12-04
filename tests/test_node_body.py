@@ -259,7 +259,8 @@ def test_identity_replacement_offers_only_the_options_a_use_names() -> None:
 
 
 def test_a_fields_change_applies_only_steps_that_set_fields_and_may_read_previous() -> None:
-    from dinkster_schema.body import Button, Choice, Formula, Option, Reset, Set, Toggle
+    from dinkster_schema import elaborate
+    from dinkster_schema.body import Button, Choice, Formula, Option, Reset, Set, Toggle, Use
     from dinkster_schema.model import Input, NodeSchema, TypeExpr
     from dinkster_schema.wire import schema_from_wire, schema_signature, schema_to_wire
 
@@ -277,6 +278,59 @@ def test_a_fields_change_applies_only_steps_that_set_fields_and_may_read_previou
         NodeSchema("test.toggle", body=(x, Choice("unit", unit.options, on_edit=(Toggle("x"),))))
     with pytest.raises(ValueError, match="previous"):
         NodeSchema("test.button", body=(x, Button("convert", "Convert", steps=convert)))
+
+    inherited = (Reset("x"),)
+    replaced = (Set("x", Formula("previous(x) + x")),)
+    shared = Input("unit", float_type, default=1.0, on_edit=inherited)
+    placed = Choice(
+        "box",
+        shared=(shared, x),
+        options=(
+            Option("inherit", rows=(Use("unit"), Use("x"))),
+            Option("replace", rows=(Use("unit", on_edit=replaced), Use("x"))),
+            Option("clear", rows=(Use("unit", on_edit=()), Use("x"))),
+        ),
+        default="replace",
+    )
+    for selection, expected in (("inherit", inherited), ("replace", replaced), ("clear", ())):
+        restored = schema_from_wire(schema_to_wire(NodeSchema("test.placed", body=(placed,))))
+        effective = elaborate(restored, {}, slot_variants={"box": selection})
+        assert (
+            next(field for field in effective.inputs if field.id == "box.unit").on_edit == expected
+        )
+
+    for override, expected in (
+        (Use("unit"), replaced),
+        (Use("unit", on_edit=()), ()),
+        (Use("unit", on_edit=inherited), inherited),
+    ):
+        outer = Choice(
+            "mode",
+            shared=(placed,),
+            options=(Option("crop", rows=(Use("box", inside=(override,)),)),),
+        )
+        restored = schema_from_wire(schema_to_wire(NodeSchema("test.inner", body=(outer,))))
+        effective = elaborate(restored, {}, slot_variants={"mode": "crop", "mode.box": "replace"})
+        assert (
+            next(field for field in effective.inputs if field.id == "mode.box.unit").on_edit
+            == expected
+        )
+
+    for target in (Input("field", float_type), Choice("field", (Option("one"),))):
+        steps = (Toggle("field"),) if isinstance(target, Input) else ()
+        with pytest.raises(
+            ValueError, match="Toggle is not allowed|on_edit applies to a shared input"
+        ):
+            NodeSchema(
+                "test.refused",
+                body=(
+                    Choice(
+                        "mode",
+                        shared=(target,),
+                        options=(Option("one", rows=(Use("field", on_edit=steps),)),),
+                    ),
+                ),
+            )
 
 
 def test_input_and_output_labels_and_visible_take_formulas_outside_the_signature() -> None:
@@ -895,6 +949,47 @@ def takes_asset(image: AssetRef) -> dict[str, object]:
 @lookup
 def looks_with_context(context: CallContext, folder: str) -> list[str]:
     return [folder]
+
+
+def test_rule_messages_report_the_values_that_failed_and_keep_unknown_checks_quiet() -> None:
+    from dinkster_graph import Graph, GraphNode, Link, validate
+    from dinkster_schema import Formula, Input, NodeSchema, Output, Rule, TypeExpr
+    from dinkster_schema.wire import schema_from_wire, schema_to_wire
+
+    integer = TypeExpr.concrete("INT")
+    schema = NodeSchema(
+        "test.sizes",
+        body=(Input("width", integer), Input("height", integer)),
+        validate=(
+            Rule(Formula("width == height"), Formula("str(width) + ' x ' + str(height)")),
+            Rule(Formula("width > 0"), "Width must be positive."),
+            Rule(Formula("height > 0"), Formula("str(1 // 0)", fallback="Height is invalid.")),
+        ),
+    )
+    decoded = schema_from_wire(schema_to_wire(schema))
+    source = NodeSchema("test.source", body=(Output("out", integer),))
+
+    def messages(width: object, height: int) -> list[str]:
+        graph = Graph(
+            {
+                "sizes": GraphNode("test.sizes", {"width": width, "height": height}),
+                "source": GraphNode("test.source", {}),
+            }
+        )
+        return [
+            item.message
+            for item in validate(graph, {"test.sizes": decoded, "test.source": source}, ["sizes"])
+            if item.code == "rule-failed"
+        ]
+
+    assert messages(512, 312) == ["test.sizes: 512 x 312"]
+    assert messages(312, 312) == []
+    assert messages(-2, -3) == [
+        "test.sizes: -2 x -3",
+        "test.sizes: Width must be positive.",
+        "test.sizes: Height is invalid.",
+    ]
+    assert messages(Link("source", "out"), 312) == []
 
 
 def test_rule_fixes_keep_their_declared_button_label_and_refuse_unlabeled_fixes() -> None:

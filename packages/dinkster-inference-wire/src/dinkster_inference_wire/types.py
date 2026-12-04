@@ -13,7 +13,6 @@ from dinkster_values import (
     AUDIO_TYPE,
     BACKGROUND_REMOVAL_TYPE,
     BOUNDING_BOXES_TYPE,
-    CAMERA_INFO_STATE_TYPE,
     CLIP_TYPE,
     CLIP_VISION_OUTPUT_TYPE,
     CLIP_VISION_TYPE,
@@ -23,7 +22,6 @@ from dinkster_values import (
     GUIDER_TYPE,
     HOOK_KEYFRAMES_TYPE,
     HOOKS_TYPE,
-    IMAGECOMPARE_TYPE,
     INFERENCE_LATENT_OPERATION_TYPE,
     KIMODO_POSE_DATA_TYPE,
     LATENT_UPSCALE_MODEL_TYPE,
@@ -153,9 +151,7 @@ def register_inference_types(registry: TypeRegistry) -> tuple[TypeSpec, ...]:
     registered.extend(register_vision_packet_types(registry, type_ids=(KIMODO_POSE_DATA_TYPE,)))
     for type_id in (
         BOUNDING_BOXES_TYPE,
-        CAMERA_INFO_STATE_TYPE,
         COLOR_TYPE,
-        IMAGECOMPARE_TYPE,
     ):
         registered.append(
             registry.spec(type_id) if type_id in registry else registry.register(type_id)

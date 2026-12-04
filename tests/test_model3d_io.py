@@ -17,7 +17,6 @@ from dinkster_api.v1 import (
     FILE_3D_GLB_TYPE,
     FILE_3D_GLTF_TYPE,
     FILE_3D_TYPE,
-    LOAD_3D_TYPE,
     AssetWidget,
     Input,
     Node,
@@ -39,7 +38,6 @@ from dinkster_assets import (
     load_file3d,
     register_asset_type,
     register_file3d_types,
-    register_load3d_type,
     resolver_from_env,
 )
 from dinkster_assets.declared import produced_output_scratch
@@ -655,133 +653,5 @@ def test_file3d_sources_and_sidecars_survive_workers_and_persistent_cache(
             assert source.read_bytes() == FILE3D_SOURCE
             assert sidecar.read_bytes() == FILE3D_SIDECAR
             assert vault.has(source.digest) and vault.has(sidecar.digest)
-
-    run_scenario(scenario())
-
-
-VIEWPORT_CAPTURE = b"\x01\xff\x03\x00asymmetric capture"
-VIEWPORT_CAMERA = {"position": {"x": 3, "y": -7, "z": 2}, "zoom": 1.25}
-
-
-def register_viewport_fixture_types(registry: TypeRegistry) -> None:
-    register_asset_type(registry, resolver_from_env())
-    register_load3d_type(registry)
-
-
-class ViewportCaptureProducer(Node):
-    @classmethod
-    def define_schema(cls) -> NodeSchema:
-        return NodeSchema(
-            node_type="viewport-source.make",
-            body=(Output("viewport", TypeExpr.concrete(LOAD_3D_TYPE)),),
-        )
-
-    @classmethod
-    def execute(cls) -> Mapping[str, object]:
-        vault = produced_output_scratch()
-        assert vault is not None
-        digest = digest_bytes(VIEWPORT_CAPTURE)
-        with vault.writer(digest) as writer:
-            writer.write(VIEWPORT_CAPTURE)
-            writer.commit()
-        return cls.outputs(
-            viewport={
-                "image": AssetRef(digest, "frame.png", len(VIEWPORT_CAPTURE), resolver=vault),
-                "camera_info": VIEWPORT_CAMERA,
-                "recording": "",
-            }
-        )
-
-
-class ViewportCaptureConsumer(Node):
-    @classmethod
-    def define_schema(cls) -> NodeSchema:
-        return NodeSchema(
-            node_type="viewport-consumer.read",
-            body=(
-                Input("viewport", TypeExpr.concrete(LOAD_3D_TYPE)),
-                Output("viewport", TypeExpr.concrete(LOAD_3D_TYPE)),
-            ),
-        )
-
-    @classmethod
-    def execute(cls, *, viewport: dict[str, object]) -> Mapping[str, object]:
-        assert cast(AssetRef, viewport["image"]).read_bytes() == VIEWPORT_CAPTURE
-        assert viewport["camera_info"] == VIEWPORT_CAMERA
-        assert viewport["recording"] == ""
-        return cls.outputs(viewport=viewport)
-
-
-def test_viewport_capture_survives_workers_and_persistent_cache(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    vault = AssetVault(tmp_path / "engine-vault")
-    monkeypatch.setenv("DINKSTER_ASSET_VAULT", str(vault.root))
-    manifests = []
-    for name, node in (
-        ("source", "ViewportCaptureProducer"),
-        ("consumer", "ViewportCaptureConsumer"),
-    ):
-        module = f"viewport_{name}"
-        (tmp_path / f"{module}.py").write_text(
-            f"from test_model3d_io import {node}, register_viewport_fixture_types\n"
-            f"NODES = ({node},)\n",
-            encoding="ascii",
-        )
-        manifest = tmp_path / f"{name}.toml"
-        manifest.write_text(
-            f'[pack]\nname="viewport-{name}"\npublisher="dinkster"\n'
-            f'namespaces=["viewport-{name}"]\n[pack.entry]\n'
-            f'nodes="{module}:NODES"\ntypes="{module}:register_viewport_fixture_types"\n',
-            encoding="ascii",
-        )
-        manifests.append(manifest)
-
-    async def scenario() -> None:
-        graph = Graph(
-            nodes={
-                "source": GraphNode("viewport-source.make"),
-                "consumer": GraphNode(
-                    "viewport-consumer.read", {"viewport": Link("source", "viewport")}
-                ),
-            }
-        )
-        for replay in (False, True):
-            registry = TypeRegistry()
-            register_core_types(registry)
-            register_asset_type(registry, vault)
-            register_load3d_type(registry)
-            composer = ServingComposer(
-                registry=registry,
-                cache_mode="layered",
-                cache_dir=tmp_path / "cache",
-                pack_scratch_root=tmp_path / "scratch",
-                worker_env={
-                    "DINKSTER_ACCELERATOR": "cpu",
-                    "PYTHONPATH": os.pathsep.join((str(tmp_path), str(Path(__file__).parent))),
-                },
-            )
-            try:
-                for manifest in manifests:
-                    await composer.add_pack(
-                        PackSpec(
-                            manifest=manifest,
-                            worker_group=manifest.stem,
-                            group_manifests=(manifest,),
-                        )
-                    )
-                result = await composer.composition.make_engine(lambda _event: None).run(
-                    graph, ["consumer"]
-                )
-                value = result.outputs["consumer"]["viewport"]
-                assert set(result.cached if replay else result.executed) == {"source", "consumer"}
-            finally:
-                await composer.close()
-            shutil.rmtree(tmp_path / "scratch")
-            restored = cast(dict[str, object], value.resolve())
-            capture = cast(AssetRef, restored["image"])
-            assert capture.read_bytes() == VIEWPORT_CAPTURE
-            assert restored["camera_info"] == VIEWPORT_CAMERA
-            assert vault.has(capture.digest)
 
     run_scenario(scenario())

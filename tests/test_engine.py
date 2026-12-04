@@ -136,6 +136,70 @@ def InProcessWorkerFactory(registry: TypeRegistry):
     return InProcessWorker(build_node_types([*SCAFFOLD_NODES, ListLength, IntegerPair]), registry)
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ({"q": [7, False], "a": 2}, '{"q": [7, false], "a": 2}'),
+        ([9, {"x": False}], '[9, {"x": false}]'),
+    ],
+)
+def test_replacement_container_literals_execute_on_json_union(value: object, expected: str) -> None:
+    class Serialize(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                "test.serialize",
+                body=(
+                    Input("value", TypeExpr.union("STRING", "json")),
+                    Input("indent", TypeExpr.concrete("INT"), default=2),
+                    Output("text", TypeExpr.concrete("STRING")),
+                ),
+                replacements=(
+                    ReplacementRule(
+                        from_type="test.old_container",
+                        cases=(
+                            ReplacementCase.build(
+                                "test.serialize",
+                                inputs={
+                                    "value": MappingSource.copy("container"),
+                                    "indent": MappingSource.copy("indent"),
+                                },
+                                outputs={"text": "STRING"},
+                            ),
+                        ),
+                    ),
+                ),
+            )
+
+        @classmethod
+        def execute(cls, *, value: object, indent: int) -> Mapping[str, object]:
+            return cls.outputs(text=json.dumps(value, indent=indent or None))
+
+    registry = TypeRegistry()
+    register_core_types(registry)
+    schemas = build_schemas((Serialize,))
+    engine = Engine(
+        schemas=schemas,
+        registry=registry,
+        worker=InProcessWorkerFactoryFor((Serialize,), registry),
+        cache=MemoryLRUCache(),
+    )
+    graph = Graph(
+        {
+            "old": GraphNode("test.old_container", {"container": value, "indent": 0}),
+            "sink": GraphNode("test.serialize", {"value": Link("old", "STRING"), "indent": 0}),
+        }
+    )
+
+    async def scenario() -> None:
+        migrated = migrate_node_replacements(graph, schemas)
+        reopened = graph_from_wire(json.loads(json.dumps(graph_to_wire(migrated))))
+        result = await engine.run(reopened, ["sink"])
+        assert result.outputs["sink"]["text"].resolve() == json.dumps(expected)
+
+    run_scenario(scenario())
+
+
 def test_saved_retired_node_executes_with_mapped_values_outputs_and_added_defaults() -> None:
     class Percent(Node):
         @classmethod

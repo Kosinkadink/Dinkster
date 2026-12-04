@@ -1390,6 +1390,20 @@ def _is_materializable_input_path(schema: NodeSchema, path: str) -> bool:
     return matches_body(schema.body, path.split("."))
 
 
+def _is_non_family_output_path(rows: Sequence[object], path: str) -> bool:
+    from .model import Output
+
+    head, _, tail = path.partition(".")
+    for row in _body_scope(rows):
+        if getattr(row, "id", None) != head:
+            continue
+        if isinstance(row, Output):
+            return not tail
+        if tail and any(_is_non_family_output_path(inner, tail) for _, inner in _body_inner(row)):
+            return True
+    return False
+
+
 def validate_replacement_references(
     schemas: Mapping[str, NodeSchema],
 ) -> tuple[ReplacementProblem, ...]:
@@ -1399,22 +1413,26 @@ def validate_replacement_references(
     migrate nodes from never-installed packs). Source input references name
     static ids, materializable paths or combo selectors declared in any branch,
     plus the rule's declared historical inputs. Active source
-    branches and values are the importer's responsibility. Source output
-    references name static ids.
+    branches and values are the importer's responsibility. For an installed
+    predecessor, source_body describes its historical interface instead of today's schema.
+    Source output references name static ids.
     ``inputFamilies`` additionally checks top-level family ids and static
     template-local input ids. ``outputFamilies`` checks top-level family ids,
     source outputs, and target member bounds. A case with ``slotVariants`` is
-    elaborated before its target input paths are checked. Returns structured
-    problems (``problem_to_wire`` gives the /api/diagnostics shape); empty
+    elaborated before its target input and non-family output paths are checked.
+    Returns structured problems (``problem_to_wire`` gives the /api/diagnostics shape); empty
     means clean. Doctor surfaces these as errors (code
     ``schema.replacement-invalid``)."""
     from .body import MAX_MEMBERS
     from .elaborate import ElaborationError, elaborate
+    from .model import NodeSchema
 
     problems: list[ReplacementProblem] = []
     for carrier_type, carrier in schemas.items():
         for rule in carrier.replacements:
             source: NodeSchema | None = schemas.get(rule.from_type)
+            if source is not None and rule.source_body is not None:
+                source = NodeSchema(rule.from_type, body=rule.source_body)
             for index, case in enumerate(rule.cases):
                 where = f"{carrier_type}: rule from {rule.from_type}, case {index} -> {case.to}"
 
@@ -1594,6 +1612,7 @@ def validate_replacement_references(
                                 add(member.output, "output", rule.from_type, detail)
                 helper_types = {local_id: node.type for local_id, node in case.nodes or ()}
                 effective_input_ids: dict[str, frozenset[str] | None] = {}
+                effective_output_ids: dict[str, frozenset[str]] = {}
 
                 def split_target_address(
                     address: str, *, _helpers_enabled: bool = case.nodes is not None
@@ -1744,6 +1763,11 @@ def validate_replacement_references(
                             effective_input_ids[local_id] = frozenset(
                                 spec.id for spec in effective.inputs
                             )
+                            effective_output_ids[local_id] = frozenset(
+                                spec.id
+                                for spec in effective.outputs
+                                if _is_non_family_output_path(schema.body, spec.id)
+                            )
 
                 def check_target_ref(
                     address: str,
@@ -1753,6 +1777,7 @@ def validate_replacement_references(
                     _helpers_enabled: bool = case.nodes is not None,
                     _helper_types: Mapping[str, str] = helper_types,
                     _effective_input_ids: Mapping[str, frozenset[str] | None] = effective_input_ids,
+                    _effective_output_ids: Mapping[str, frozenset[str]] = effective_output_ids,
                     _family_owned_inputs: Mapping[str, set[str]] = family_owned_inputs,
                     _primary_type: str = case.to,
                 ) -> None:
@@ -1802,7 +1827,9 @@ def validate_replacement_references(
                         family_ids = frozenset(_input_families(schema))
                         role = "input"
                     else:
-                        static_ids = frozenset(spec.id for spec in schema.outputs)
+                        static_ids = _effective_output_ids.get(
+                            local_id, frozenset(spec.id for spec in schema.outputs)
+                        )
                         family_ids = frozenset(_output_families(schema))
                         role = "output"
                     detail = _check_static_id(ref, static_ids, family_ids, schema_type, role)
