@@ -874,17 +874,29 @@ async def handle_mount_locations(request: web.Request) -> web.Response:
                 }
                 locations.append(location)
         body["locations"] = locations
+    async with service._folder_size_lock:
+        grants = {
+            str(row["id"]): service.table.get(str(row["id"]))
+            for row in service.table.descriptors()
+            if row["state"] == "ready"
+        }
+        sizes = await run_owned_thread(lambda: service.table.folder_sizes(tuple(grants)))
+    await validate_project(request, project)
+    service.refresh_grants()
     table = service.settings_table
     rows = service.settings_descriptors()
-    for row in rows:
-        mount = table.get(str(row["id"]))
-        if mount is not None:
-            row["path"] = str(mount.path)
     active_rows = service.table.descriptors()
-    for row in active_rows:
-        mount = service.table.get(str(row["id"]))
-        if mount is not None:
-            row["path"] = str(mount.path)
+    for current_table, current_rows in ((table, rows), (service.table, active_rows)):
+        for row in current_rows:
+            mount_id = str(row["id"])
+            mount = current_table.get(mount_id)
+            if mount is not None:
+                row["path"] = str(mount.path)
+            row["folderSize"] = (
+                sizes.get(mount_id, {"status": "unavailable"})
+                if row["state"] == "ready" and mount == grants.get(mount_id)
+                else {"status": "unavailable"}
+            )
     body.update(mounts=rows, activeMounts=active_rows, **service.pending_changes())
     return web.json_response(body, headers={"Cache-Control": "no-store"})
 

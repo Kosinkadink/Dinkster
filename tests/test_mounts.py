@@ -1112,6 +1112,9 @@ def test_mount_folder_sizes_count_hardlinks_without_removing_names(tmp_path: Pat
             assert rows["models"]["folderSize"]["bytes"] == 10
             assert rows["checkpoints"]["folderSize"]["bytes"] == 7
             assert rows["loras"]["folderSize"]["bytes"] == 10
+            assert [
+                rows[key]["folderSize"]["files"] for key in ("models", "checkpoints", "loras")
+            ] == [4, 2, 2]
             shared = rows["checkpoints"]["folderSize"]["hardlinks"]
             assert len(shared) == 1 and list(shared.values()) == [7]
             assert rows["loras"]["folderSize"]["hardlinks"] == shared
@@ -1155,7 +1158,7 @@ def test_mount_folder_sizes_observe_current_files_without_hashing(
     monkeypatch.setattr("dinkster_assets.library.digest_file_with_record", no_hash)
 
     async def scenario() -> None:
-        client = await make_client(MountService(table))
+        client = await make_client(MountService(table, allow_changes=True))
 
         async def sizes() -> dict[str, object]:
             response = await client.get("/api/mounts")
@@ -1168,18 +1171,30 @@ def test_mount_folder_sizes_observe_current_files_without_hashing(
             assert isinstance(available, dict)
             assert available["status"] == "available"
             assert available["bytes"] == 14
+            assert available["files"] == 2
             assert isinstance(available["folder"], str)
             assert str(root) not in available["folder"]
             assert observed["alias"] == available
             assert observed["pending"] == {"status": "unavailable"}
             (root / "one.bin").write_bytes(b"12345")
             (root / "added.bin").write_bytes(b"seven!!")
-            assert (await sizes())["models"] == {**available, "bytes": 23}
+            assert (await sizes())["models"] == {**available, "bytes": 23, "files": 3}
+            response = await client.put(
+                "/api/mounts/projects/default", json={"mounts": ["models"], "outputMount": None}
+            )
+            assert response.status == 200
+            response = await client.get("/api/mounts/locations")
+            assert response.status == 200
+            locations = {row["id"]: row for row in (await response.json())["mounts"]}
+            assert locations["alias"]["folderSize"] == {**available, "bytes": 23, "files": 3}
             (root / "nested/two.bin").unlink()
-            assert (await sizes())["models"] == {**available, "bytes": 12}
+            assert (await sizes())["models"] == {**available, "bytes": 12, "files": 2}
+            response = await client.get("/api/mounts/locations")
+            locations = {row["id"]: row for row in (await response.json())["mounts"]}
+            assert locations["alias"]["folderSize"] == {**available, "bytes": 12, "files": 2}
             (root / "one.bin").unlink()
             (root / "added.bin").unlink()
-            assert (await sizes())["models"] == {**available, "bytes": 0}
+            assert (await sizes())["models"] == {**available, "bytes": 0, "files": 0}
             private = tmp_path / "private"
             seed(private, {"secret.bin": b"private contents outside the grant"})
             nested = root / "nested"
