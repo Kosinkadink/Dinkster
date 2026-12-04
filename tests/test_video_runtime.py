@@ -659,6 +659,18 @@ def test_full_frame_edits_keep_source_copy(
     assert output.getvalue() == data
 
 
+def test_stretched_video_keeps_odd_dimensions() -> None:
+    images = np.broadcast_to(np.array([13, 71, 203], dtype=np.uint8), (2, 4, 6, 3)).copy()
+    value = edit_video(
+        assemble_video(images, fps=8),
+        {"scale": {"width": 7, "height": 5, "fit": "stretch", "interpolation": "nearest"}},
+    )
+    result = disassemble_video(value)["images"]
+    np.testing.assert_array_equal(result, np.broadcast_to([13, 71, 203], (2, 5, 7, 3)))
+    facts = effective_video_facts(value)
+    assert (facts["width"], facts["height"]) == (7, 5)
+
+
 def test_deferred_components_are_exact_across_codec_and_cropped() -> None:
     images = np.random.default_rng(5).random((8, 32, 64, 4), dtype=np.float32)
     value = assemble_video(images, fps=8, bit_depth="10", color_space="HDR PQ")

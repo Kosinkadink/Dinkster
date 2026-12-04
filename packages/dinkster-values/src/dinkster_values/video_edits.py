@@ -109,13 +109,13 @@ def scale_geometry(
     """Return resized size, centered offset, and final size for one scale."""
     if set(scale) - {"width", "height", "fit", "interpolation", "pad_color"}:
         raise ValueError("scale contains unknown fields")
-    out_w = integer(scale.get("width"), "scale width", 2)
-    out_h = integer(scale.get("height"), "scale height", 2)
-    if out_w % 2 or out_h % 2:
-        raise ValueError("scale dimensions must be even")
+    out_w = integer(scale.get("width"), "scale width", 1)
+    out_h = integer(scale.get("height"), "scale height", 1)
     fit = scale.get("fit", "stretch")
     if fit not in ("stretch", "crop", "pad"):
         raise ValueError("scale fit must be stretch, crop, or pad")
+    if fit != "stretch" and (out_w % 2 or out_h % 2):
+        raise ValueError("crop and pad scale dimensions must be even")
     if scale.get("interpolation", "bilinear") not in (
         "nearest",
         "bilinear",
