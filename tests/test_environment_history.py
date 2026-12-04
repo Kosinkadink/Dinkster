@@ -3129,6 +3129,7 @@ def test_project_restore_binds_scope_and_rechecks_affected_projects(
     monkeypatch.setattr(publisher, "canonical_json", canonical_json)
     for variable in ("XDG_DATA_HOME", "LOCALAPPDATA"):
         monkeypatch.setenv(variable, str(tmp_path / "user-data"))
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "account"))
     monkeypatch.delenv("DINKSTER_LIBRARY_ROOT", raising=False)
     monkeypatch.setenv("DINKSTER_TEST_FORBID_RESOLUTION", "1")
     fixture = publisher.build(tmp_path / "fixture", "fixture-cpu", free_port())

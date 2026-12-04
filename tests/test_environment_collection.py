@@ -696,6 +696,8 @@ def cleanup_project(tmp_path: Path, request: pytest.FixtureRequest) -> Path:
     from dinkster_supervisor.environment_history import prepare_entry, publish_entry
     from dinkster_supervisor.environment_state import interpreter
 
+    tmp_path = tmp_path / "installation"
+    tmp_path.mkdir()
     for index, number in enumerate((2, 7, 1, 3), 1):
         if getattr(request, "param", False):
             from test_environment_transactions import _target
