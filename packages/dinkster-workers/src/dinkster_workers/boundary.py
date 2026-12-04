@@ -83,6 +83,7 @@ from dinkster_values import (
     stable_hash,
     value_children,
 )
+from dinkster_values.lists import list_child_matches_type
 from dinkster_values.records import record_fields
 from dinkster_values.storage import encoded_storage_meta
 
@@ -1608,7 +1609,8 @@ def _preflight_value_tree(root: Value, budget: list[int]) -> None:
                     raise BoundaryError("result algebra tuple child types do not match positions")
             elif not record and (
                 not isinstance(value.payload, ListPayload)
-                or any(element_type != "*" and child.type_id != element_type for child in children)
+                or element_type is None
+                or any(not list_child_matches_type(element_type, child) for child in children)
             ):
                 raise BoundaryError("result algebra list child type does not match its envelope")
             pending.extend((child, depth + 1) for child in children)
