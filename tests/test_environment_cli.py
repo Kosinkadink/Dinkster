@@ -141,6 +141,9 @@ def test_library_api_impact_lists_only_affected_local_records(
 def test_library_list_pages_without_environment_changes_and_reaps_helper(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import sqlite3
+    from contextlib import closing
+
     from dinkster_library import LibraryClient
     from psutil import pid_exists
 
@@ -243,6 +246,8 @@ def test_library_list_pages_without_environment_changes_and_reaps_helper(
         assert code == 1 and wrong_cursor["status"] == "error"
         assert not pid_exists(int(pid_file.read_text()))
     assert database.read_bytes() == original_database
+    with closing(sqlite3.connect(library / "records.sqlite")) as connection:
+        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     (library / "records.sqlite").write_bytes(b"not a database")
     code, unreadable = _run(root, "library-list", "projects")
     assert code == 1 and unreadable["status"] == "error"
@@ -4139,6 +4144,7 @@ def test_update_workflow_plan_uses_core_adapter_without_mutating_project_or_cach
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bound_library: bool
 ):
     from dinkster_library import LibraryClient
+    from dinkster_library._helper_locks import stopped_cutover
 
     for variable in ("XDG_DATA_HOME", "LOCALAPPDATA"):
         monkeypatch.setenv(variable, str(tmp_path / "user-data"))
@@ -4202,6 +4208,7 @@ def test_update_workflow_plan_uses_core_adapter_without_mutating_project_or_cach
         )
     finally:
         library.close()
+    stopped_cutover(library_root)
     with LibraryClient(library_root):
         pass
     settings["workflows"] = [{"scope": "local", "id": record.id}]
