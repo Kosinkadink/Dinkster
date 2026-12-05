@@ -67,6 +67,8 @@ class ModelLicenseRules:
             Path(os.environ.get("DINKSTER_HOME", Path.home() / ".dinkster")).expanduser()
             / "model-license-rules.sqlite"
         )
+        # Maintainer-reviewed source list, bundled without a mutable runtime fetch:
+        # https://github.com/Kosinkadink/dinkster-model-provider/blob/109f03c19b66b5d68b5283da31095ef2513ffd58/curated/license-sources.json
         bundle = Path(__file__).with_name("model-license-sources.json").read_bytes()
         self.catalog = cast("dict[str, object]", json.loads(bundle))
         self.catalog_revision = hashlib.sha256(bundle).hexdigest()
