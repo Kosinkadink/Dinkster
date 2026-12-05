@@ -1002,8 +1002,10 @@ def disassemble_video(
                 "bit_depth": probe["bit_depth"],
                 "color_space": probe["color_space"],
             }
+        # VIDEO trim/sampling selects by PTS, not the IMAGE bridge's ordinal indices.
         if "source" in value and not any(
-            "concat" in mapping(edit, "edit") for edit in cast("list[object]", value["edits"])
+            mapping(edit, "edit").keys() & {"concat", "trim", "frames"}
+            for edit in cast("list[object]", value["edits"])
         ):
             exact_count: int | None = None
             if probe.get("frame_count_kind") == "estimated":

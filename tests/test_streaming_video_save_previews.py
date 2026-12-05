@@ -133,10 +133,15 @@ def _publish_bytes(vault: AssetVault, data: bytes, name: str) -> AssetRef:
 
 
 @pytest.mark.parametrize(
-    "timestamps", [[0, 10, 20, 30, 40, 50, 60, 70, 80], [0, 10, 21, 35, 46, 57, 67, 78, 91]]
+    ("timestamps", "selected_indices"),
+    [
+        ([0, 10, 20, 30, 40, 50, 60, 70, 80], [4, 7]),
+        ([0, 10, 21, 35, 46, 57, 67, 78, 91], [3, 6]),
+    ],
 )
 def test_deferred_extraction_preserves_frames_beyond_probe_estimate(
     timestamps: list[int],
+    selected_indices: list[int],
 ) -> None:
     import av
 
@@ -153,20 +158,22 @@ def test_deferred_extraction_preserves_frames_beyond_probe_estimate(
         out.mux(stream.encode())
     source = video_from_source(buf.getvalue())
     assert cast(int, cast(Mapping[str, object], source["probe"])["frame_count"]) < len(frames)
-    for start in (0, 1):
-        video = edit_video(source, {"frames": {"start_frame": start}}) if start else source
+    for video, expected in (
+        (source, frames),
+        (edit_video(source, {"frames": {"start_frame": 1}}), frames[selected_indices]),
+        (edit_video(source, {"trim": {"start_time": 0.04, "duration": 0.04}}), frames[4:8]),
+    ):
         parts = disassemble_video(video, deferred=True)
-        images = cast(EditedImage, parts["images"])
-        assert parts["frame_count"] == len(frames) - start
-        # Persisted recipes must admit selected indices beyond the original estimate too.
+        images = parts["images"]
+        assert parts["frame_count"] == len(expected)
         assembled = decode_video(encode_video(assemble_video(images, fps=30)))
         output = io.BytesIO()
         save_video_stream(assembled, output, container="mkv", codec="ffv1")
-        np.testing.assert_array_equal(_decode_mkv_frames(output.getvalue()), frames[start:])
+        np.testing.assert_array_equal(_decode_mkv_frames(output.getvalue()), expected)
         with Image.open(
-            io.BytesIO(render_image_png(images, {"batch": str(len(frames) - start - 1)}))
+            io.BytesIO(render_image_png(images, {"batch": str(len(expected) - 1)}))
         ) as preview:
-            np.testing.assert_array_equal(np.asarray(preview), frames[-1])
+            np.testing.assert_array_equal(np.asarray(preview), expected[-1])
 
 
 def test_file_backed_streaming_video_save_matches_eager_and_preserves_alpha(
