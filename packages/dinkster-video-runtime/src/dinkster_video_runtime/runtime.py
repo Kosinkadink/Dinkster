@@ -956,7 +956,13 @@ def disassemble_video(obj: object, *, images: bool = True) -> dict[str, object]:
         probe = mapping(
             value["probe"]
             if "probe" in value
-            else {"bit_depth": 8, "color_space": "sRGB", "primaries": 1, "transfer": 13, "matrix": 1},
+            else {
+                "bit_depth": 8,
+                "color_space": "sRGB",
+                "primaries": 1,
+                "transfer": 13,
+                "matrix": 1,
+            },
             "probe",
         )
         if not images:
@@ -976,9 +982,7 @@ def disassemble_video(obj: object, *, images: bool = True) -> dict[str, object]:
         with closing(temporal_video_frames(value)) as frames:
             for timestamp, array in frames:
                 frame_duration = (
-                    1 / cast(Fraction, facts["fps"])
-                    if facts["fps"] is not None
-                    else Fraction(0)
+                    1 / cast(Fraction, facts["fps"]) if facts["fps"] is not None else Fraction(0)
                 )
                 measured_end = max(measured_end, timestamp + frame_duration)
                 size += array.nbytes

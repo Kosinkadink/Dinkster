@@ -202,9 +202,7 @@ def frame_window(
     return source_indices, selected_rate, Fraction(start) / target, Fraction(length) / target
 
 
-def _audio_policy(
-    raw: object, *, field: str, allowed: tuple[str, ...], default: str
-) -> str:
+def _audio_policy(raw: object, *, field: str, allowed: tuple[str, ...], default: str) -> str:
     value = default if raw is None else raw
     if not isinstance(value, str) or value not in allowed:
         opts = ", ".join(repr(a) for a in allowed)
@@ -224,9 +222,7 @@ def validate_video_select_range(
     step = integer(params.get("step", 1), "select_range step", 1)
     timing = params.get("timing", "preserve")
     if not isinstance(timing, str) or timing not in ("preserve", "pack"):
-        raise ValueError(
-            f"select_range timing must be 'preserve' or 'pack'; got {timing!r}"
-        )
+        raise ValueError(f"select_range timing must be 'preserve' or 'pack'; got {timing!r}")
     if timing == "pack":
         audio = _audio_policy(
             params.get("audio"),
@@ -299,9 +295,7 @@ def validate_video_repeat(
     times = integer(params["times"], "repeat times", 1)
     order = params.get("order", "whole_clip")
     if not isinstance(order, str) or order not in ("whole_clip", "each_frame"):
-        raise ValueError(
-            f"repeat order must be 'whole_clip' or 'each_frame'; got {order!r}"
-        )
+        raise ValueError(f"repeat order must be 'whole_clip' or 'each_frame'; got {order!r}")
     if order == "each_frame":
         audio = _audio_policy(
             params.get("audio"),
@@ -501,9 +495,7 @@ def effective_video_facts(
             if length is not None:
                 length = length * times
         elif op == "resample_fps":
-            res = validate_video_resample_fps(
-                mapping(edit[op], "resample_fps"), duration=length
-            )
+            res = validate_video_resample_fps(mapping(edit[op], "resample_fps"), duration=length)
             rate = cast(Fraction, res["fps"])
             count = math.ceil(length * rate) if length is not None else None
             count_kind = "estimated" if count is not None else "unknown"

@@ -83,7 +83,9 @@ def temporal_audio_dropped(value: Mapping[str, object]) -> bool:
     return False
 
 
-def _slice_value(value: Mapping[str, object], edits: list[Mapping[str, object]]) -> dict[str, object]:
+def _slice_value(
+    value: Mapping[str, object], edits: list[Mapping[str, object]]
+) -> dict[str, object]:
     if "timeline" in value:
         from dinkster_values.timeline_video import TimelineVideo
         from dinkster_values.video_document import document, set_extension
@@ -121,9 +123,7 @@ def _positive_last_duration(
     return Fraction(1, 30)
 
 
-def _apply_single_spatial(
-    array: np.ndarray, edit: Mapping[str, object], depth: int
-) -> np.ndarray:
+def _apply_single_spatial(array: np.ndarray, edit: Mapping[str, object], depth: int) -> np.ndarray:
     from .runtime import _frame, _pixels
 
     height, width = array.shape[:2]
@@ -330,7 +330,11 @@ def _iter_timed_frames(
             first_pts: Fraction | None = None
             with closing(_iter_timed_frames(prefix)) as src:
                 for t, d, pixels in src:
-                    if total >= start and (stop is None or total < stop) and (total - start) % step == 0:
+                    if (
+                        total >= start
+                        and (stop is None or total < stop)
+                        and (total - start) % step == 0
+                    ):
                         if emitted >= MEDIA_MAX_BATCH:
                             raise ValueError(
                                 f"select_range output frame count exceeds MEDIA_MAX_BATCH ({MEDIA_MAX_BATCH})"
@@ -349,9 +353,7 @@ def _iter_timed_frames(
                     f"select_range start={start} is outside allowed range [0, {total}]"
                 )
             if stop is not None and stop > total:
-                raise ValueError(
-                    f"select_range stop={stop} is outside allowed range [0, {total}]"
-                )
+                raise ValueError(f"select_range stop={stop} is outside allowed range [0, {total}]")
             if emitted == 0:
                 eff_stop = total if stop is None else stop
                 raise ValueError(
@@ -602,7 +604,9 @@ def _measure_select_range_span(
                 last_kept = t
                 last_kept_d = d
                 next_after_last = None
-            elif last_kept is not None and next_after_last is None and (stop is None or idx >= stop):
+            elif (
+                last_kept is not None and next_after_last is None and (stop is None or idx >= stop)
+            ):
                 next_after_last = t
             idx += 1
     if first_kept is None or last_kept is None:

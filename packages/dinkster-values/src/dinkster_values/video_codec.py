@@ -559,7 +559,8 @@ def edit_video(obj: object, edit: Mapping[str, object]) -> dict[str, object]:
             audio, {"trim": {"start_sample": first, "sample_count": max(0, last - first)}}
         )
     elif "complete_audio" in value and any(
-        op in edit for op in ("select_range", "reverse", "repeat", "resample_fps", "reinterpret_fps")
+        op in edit
+        for op in ("select_range", "reverse", "repeat", "resample_fps", "reinterpret_fps")
     ):
         audio = value["complete_audio"]
         if "reinterpret_fps" in edit:
@@ -601,7 +602,8 @@ def edit_video(obj: object, edit: Mapping[str, object]) -> dict[str, object]:
                     if afacts["frames"] is not None:
                         last = min(last, afacts["frames"])
                     value["complete_audio"] = append_audio_edit(
-                        audio, {"trim": {"start_sample": first, "sample_count": max(0, last - first)}}
+                        audio,
+                        {"trim": {"start_sample": first, "sample_count": max(0, last - first)}},
                     )
     value["edits"] = [*cast("list[object]", value["edits"]), dict(edit)]
     return coerce_video(value)

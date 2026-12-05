@@ -1371,6 +1371,89 @@ def _vfr_audio_clip(
     return buf.getvalue(), stacked
 
 
+@pytest.mark.parametrize(
+    ("edit", "indices", "times", "duration", "audio_indices"),
+    [
+        (
+            {"select_range": {"start": 1, "stop": 4, "step": 2}},
+            [1, 3],
+            [Fraction(0), Fraction(1, 5)],
+            Fraction(3, 10),
+            list(range(10, 40)),
+        ),
+        (
+            {"select_range": {"start": 1, "stop": 4, "step": 2, "timing": "pack"}},
+            [1, 3],
+            [Fraction(0), Fraction(1, 10)],
+            Fraction(1, 5),
+            [],
+        ),
+        (
+            {"reverse": {}},
+            [4, 3, 2, 1, 0],
+            [Fraction(k, 10) for k in range(5)],
+            Fraction(1, 2),
+            list(range(49, -1, -1)),
+        ),
+        (
+            {"repeat": {"times": 2}},
+            [0, 1, 2, 3, 4, 0, 1, 2, 3, 4],
+            [Fraction(k, 10) for k in range(10)],
+            Fraction(1),
+            list(range(50)) * 2,
+        ),
+        (
+            {"repeat": {"times": 2, "order": "each_frame"}},
+            [0, 0, 1, 1, 2, 2, 3, 3, 4, 4],
+            [Fraction(k, 10) for k in range(10)],
+            Fraction(1),
+            [],
+        ),
+        (
+            {"resample_fps": {"fps": Fraction(5)}},
+            [0, 2, 4],
+            [Fraction(0), Fraction(1, 5), Fraction(2, 5)],
+            Fraction(1, 2),
+            list(range(50)),
+        ),
+        (
+            {"reinterpret_fps": {"fps": Fraction(5)}},
+            [0, 1, 2, 3, 4],
+            [Fraction(k, 5) for k in range(5)],
+            Fraction(1),
+            [],
+        ),
+    ],
+)
+def test_temporal_video_edits_keep_pixels_timing_and_audio_in_sync(
+    edit: dict[str, object],
+    indices: list[int],
+    times: list[Fraction],
+    duration: Fraction,
+    audio_indices: list[int],
+) -> None:
+    from dinkster_video_runtime.runtime import iter_video_audio, iter_video_pixels
+
+    pixels = np.arange(5 * 4 * 6 * 3, dtype=np.float32).reshape(5, 4, 6, 3) / 512
+    waveform = np.arange(50, dtype=np.float32)[None, None] / 64
+    base = assemble_video(
+        pixels, fps=Fraction(10), audio={"waveform": waveform, "sample_rate": 100}
+    )
+    edited = edit_video(base, edit)
+    decoded = list(iter_video_pixels(edited))
+    assert [time for time, _ in decoded] == times
+    np.testing.assert_array_equal(np.stack([frame for _, frame in decoded]), pixels[indices])
+    assert effective_video_facts(edited)["duration"] == duration
+    audio_frames = list(iter_video_audio(edited))
+    if audio_indices:
+        np.testing.assert_array_equal(
+            np.concatenate([frame.to_ndarray() for _, frame in audio_frames], axis=1),
+            waveform[0][:, audio_indices],
+        )
+    else:
+        assert audio_frames == []
+
+
 def test_video_flip_and_quarter_turns_preserve_vfr_timestamps_and_audio() -> None:
     from dinkster_values import (
         apply_media_edits_eager,
