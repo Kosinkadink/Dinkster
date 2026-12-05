@@ -61,6 +61,8 @@ from .model import (
     WidgetRepresentations,
 )
 from .replace import rule_from_wire, rule_to_wire
+from .replace_join import join_rule_from_wire
+from .replace_repeat import repeat_rule_from_wire
 
 SCHEMA_WIRE_VERSION = 2
 """Version 2 carries the node body tree and speaks formula language version 1."""
@@ -941,12 +943,16 @@ def _input_entry_to_wire(spec: Input, wire_version: int) -> dict[str, object]:
         entry["automatic"] = {"upstream": spec.automatic.setting, "input": spec.automatic.input}
     elif spec.automatic is not None:
         entry["automatic"] = _formula_to_wire(spec.automatic)
+    if spec.automatic_fallback_safe:
+        entry["automaticFallbackSafe"] = True
     if spec.hidden:
         entry["hidden"] = True
     if spec.lazy:
         entry["lazy"] = True
     if spec.accepts_storage:
         entry["acceptsStorage"] = True
+    if spec.accepts_edits:
+        entry["acceptsEdits"] = True
     if spec.accepts_stream:
         entry["acceptsStream"] = True
     if spec.accepts_list:
@@ -1000,6 +1006,10 @@ def _output_entry_to_wire(out: Output, wire_version: int) -> dict[str, object]:
         out_entry["knownValue"] = known_value
     if out.mirror is not None:
         out_entry["mirror"] = _formula_to_wire(out.mirror)
+    if out.media_facts:
+        out_entry["mediaFacts"] = {
+            name: _formula_to_wire(formula) for name, formula in out.media_facts.items()
+        }
     if out.list_count is not None:
         if isinstance(out.list_count, OutputListCount):
             count: dict[str, object] = {"input": out.list_count.input}
@@ -1069,10 +1079,11 @@ def schema_to_wire(
         wire["searchVisibility"] = schema.search_visibility
     if schema.search_terms:
         wire["searchTerms"] = list(schema.search_terms)
-    if schema.replacements:
-        replacements = schema.replacements
-        if replacements:
-            wire["replacements"] = [rule_to_wire(rule) for rule in replacements]
+    if schema.replacements or schema.import_rules:
+        wire["replacements"] = [
+            *(rule_to_wire(rule) for rule in schema.replacements),
+            *(rule.to_wire() for rule in schema.import_rules),
+        ]
     if schema.output_node:
         wire["outputNode"] = True
     if schema.chunk_safe is not None:
@@ -1182,7 +1193,8 @@ def schema_signature(schema: NodeSchema) -> str:
             inputs=tuple(strip_editor_widget(input_spec) for input_spec in schema.inputs),
             replacements=(),
             outputs=tuple(
-                replace(output, known_value=None, mirror=None) for output in schema.outputs
+                replace(output, known_value=None, mirror=None, media_facts={})
+                for output in schema.outputs
             ),
         )
     )
@@ -1244,6 +1256,7 @@ def schema_signature(schema: NodeSchema) -> str:
         entry.pop("readOnly", None)
         entry.pop("disabled", None)
         entry.pop("disabledReason", None)
+        entry.pop("automaticFallbackSafe", None)
         # A lookup's name and arguments, or the setting found upstream, join no
         # signature; the value given does, as a stored value.
         automatic = entry.get("automatic")
@@ -1254,6 +1267,7 @@ def schema_signature(schema: NodeSchema) -> str:
         entry.pop("represents", None)
         entry.pop("knownValue", None)
         entry.pop("mirror", None)
+        entry.pop("mediaFacts", None)
         entry.pop("listCount", None)
         entry.pop("listCountOf", None)
 
@@ -1611,9 +1625,11 @@ _INPUT_FIELDS = _MEDIA_POLICY_FIELDS | {
     "disabledReason",
     "onEdit",
     "automatic",
+    "automaticFallbackSafe",
     "hidden",
     "lazy",
     "acceptsStorage",
+    "acceptsEdits",
     "acceptsStream",
     "acceptsList",
     "sourceFilename",
@@ -1631,6 +1647,7 @@ _OUTPUT_FIELDS = _MEDIA_POLICY_FIELDS | {
     "represents",
     "knownValue",
     "mirror",
+    "mediaFacts",
     "listCount",
 }
 
@@ -1691,11 +1708,15 @@ def _input_entry_from_wire(entry: dict[str, Any], wire_version: int) -> Input:
         if "afterRun" not in entry
         else cast("AfterRunMode", _expect_str(entry["afterRun"], "input.afterRun")),
         automatic=_automatic_from_wire(entry.get("automatic")),
+        automatic_fallback_safe=_expect_bool(
+            entry.get("automaticFallbackSafe", False), "input.automaticFallbackSafe"
+        ),
         hidden=_expect_bool(entry.get("hidden", False), "input.hidden"),
         lazy=_expect_bool(entry.get("lazy", False), "input.lazy"),
         source_filename=source_filename,
         file_reader=file_reader,
         accepts_storage=_expect_bool(entry.get("acceptsStorage", False), "input.acceptsStorage"),
+        accepts_edits=_expect_bool(entry.get("acceptsEdits", False), "input.acceptsEdits"),
         accepts_stream=_expect_bool(entry.get("acceptsStream", False), "input.acceptsStream"),
         accepts_list=_expect_bool(entry.get("acceptsList", False), "input.acceptsList"),
         list_count_of=None
@@ -1791,6 +1812,12 @@ def _output_entry_from_wire(entry: dict[str, Any], wire_version: int) -> Output:
         mirror=None
         if "mirror" not in entry
         else cast("body.Formula", _formula_from_wire(entry["mirror"], "output.mirror")),
+        media_facts={
+            name: cast("body.Formula", _formula_from_wire(formula, f"output.mediaFacts.{name}"))
+            for name, formula in _expect_object(
+                entry.get("mediaFacts", {}), "output.mediaFacts"
+            ).items()
+        },
         list_count=list_count,
         label=_text_or_formula_from_wire(entry.get("label", ""), "output.label"),
         visible=True
@@ -1842,9 +1869,19 @@ def schema_from_wire(wire: dict[str, Any]) -> NodeSchema:
             _expect_str(data.get("group"), "selector.group"),
             _expect_str(data["names"], "selector.names") if "names" in data else None,
         )
-    replacements = tuple(
-        rule_from_wire(_expect_object(rule, "replacements entry"))
+    replacement_data = [
+        _expect_object(rule, "replacements entry")
         for rule in _expect_list(wire.get("replacements", []), "replacements")
+    ]
+    replacements = tuple(
+        rule_from_wire(rule)
+        for rule in replacement_data
+        if rule.get("kind") not in ("repeat", "join")
+    )
+    import_rules = tuple(
+        repeat_rule_from_wire(rule) if rule["kind"] == "repeat" else join_rule_from_wire(rule)
+        for rule in replacement_data
+        if rule.get("kind") in ("repeat", "join")
     )
     chunk_safe = None
     chunk_safe_applies = None
@@ -1893,6 +1930,7 @@ def schema_from_wire(wire: dict[str, Any]) -> NodeSchema:
         ),
         search_terms=_expect_strings(wire.get("searchTerms", []), "searchTerms"),
         replacements=replacements,
+        import_rules=import_rules,
         output_node=_expect_bool(wire.get("outputNode", False), "outputNode"),
         emits_previews=_expect_bool(wire.get("emitsPreviews", False), "emitsPreviews"),
         preview_section=_expect_bool(wire.get("previewSection", True), "previewSection"),
@@ -2457,6 +2495,7 @@ def body_row_to_wire(row: body.BodyRow | body.Use, wire_version: int) -> dict[st
                 "key": option.key,
                 "rows": _rows_to_wire(option.rows, wire_version),
                 **({"label": option.label} if option.label else {}),
+                **({"info": option.info} if option.info else {}),
             }
             for option in row.options
         ]
@@ -2495,6 +2534,8 @@ def body_row_to_wire(row: body.BodyRow | body.Use, wire_version: int) -> dict[st
             wire["typeVariable"] = row.type_variable
         if row.default is not None:
             wire["default"] = row.default
+        if row.accepts_edits:
+            wire["acceptsEdits"] = True
         return wire
     assert isinstance(row, body.Described)
     wire = _common_to_wire(row, {"kind": "described", "id": row.id})
@@ -2649,12 +2690,15 @@ def body_row_from_wire(data: dict[str, Any], wire_version: int) -> body.BodyRow 
         options: list[body.Option] = []
         for raw in _expect_list(rest.get("options"), "choice.options"):
             option = _expect_object(raw, "choice.options")
-            _reject_unknown_fields(option, frozenset({"key", "rows", "label"}), "choice.options")
+            _reject_unknown_fields(
+                option, frozenset({"key", "rows", "label", "info"}), "choice.options"
+            )
             options.append(
                 body.Option(
                     _expect_str(option.get("key"), "choice.options.key"),
                     _rows_from_wire(option.get("rows", []), "choice.options.rows", wire_version),
                     _expect_str(option.get("label", ""), "choice.options.label"),
+                    _expect_str(option.get("info", ""), "choice.options.info"),
                 )
             )
         return body.Choice(
@@ -2681,6 +2725,7 @@ def body_row_from_wire(data: dict[str, Any], wire_version: int) -> body.BodyRow 
             "required",
             "typeVariable",
             "default",
+            "acceptsEdits",
         }
         _reject_unknown_fields(rest, frozenset(allowed), "typeChoice")
         variants: list[body.Variant] | None = None
@@ -2716,6 +2761,7 @@ def body_row_from_wire(data: dict[str, Any], wire_version: int) -> body.BodyRow 
             default=None
             if "default" not in rest
             else _expect_str(rest["default"], "typeChoice.default"),
+            accepts_edits=_expect_bool(rest.get("acceptsEdits", False), "typeChoice.acceptsEdits"),
             **cast("Any", _common_from_wire(rest, "typeChoice")),
         )
     if kind == "described":

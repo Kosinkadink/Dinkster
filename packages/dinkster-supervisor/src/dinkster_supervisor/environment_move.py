@@ -16,9 +16,11 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
 
+from dinkster_library import LibraryError
 from dinkster_library._helper_locks import (
     COORDINATION_NAMES,
     Coordination,
+    pause_holder_name,
     read_move_state,
     read_state,
 )
@@ -28,7 +30,13 @@ from .environment_collection import recover_store_collection
 from .environment_constraints import requirement_hashes
 from .environment_generations import build_generation, link_file, pack_operation, verify_base_inputs
 from .environment_progress import preparation_progress
-from .environment_runtime import engine_assignments, require_idle, start_engine, stop_engine
+from .environment_runtime import (
+    engine_assignments,
+    record_stopped_engine,
+    require_idle,
+    start_engine,
+    stop_engine,
+)
 from .environment_state import (
     EnvironmentError,
     Generation,
@@ -204,7 +212,30 @@ def _library_ownership(
             ]:
                 raise EnvironmentError("move library directory identity changed")
             owner.deadline = deadline
-            owner.gate.acquire(deadline, existing=not prepare or reuse)
+            try:
+                owner.gate.acquire(deadline, existing=not prepare or reuse)
+            except LibraryError as error:
+                if prepare and error.code == "busy":
+                    holder = pause_holder_name(owner.root)
+                    relocation = cast("dict[str, object]", journal.relocation)
+                    target_root = Path(cast("str", relocation["targetRoot"]))
+                    reservation = target_root.parent / (".dinkster-move-" + path.stem)
+                    rolled = replace(
+                        journal,
+                        stage="rolled-back",
+                        relocation=relocation | {"rollbackComplete": True},
+                    )
+                    rolled.write(path)
+                    if reuse:
+                        rolled.write(target_root / "journal" / path.name)
+                    elif unpublished is not None and reservation.exists():
+                        shutil.rmtree(reservation)
+                    raise MoveRefused(
+                        "library-busy",
+                        f"Library move did not start: {holder or 'it'} is still in use. "
+                        "Nothing was moved.",
+                    ) from error
+                raise
             assert owner.gate.fd is not None
             if prepare:
                 owner.state = read_state(owner.gate.fd) or {}
@@ -246,7 +277,30 @@ def _library_ownership(
                 owners[key].publish(state, move=authorization)
         for owner in ordered:
             owner.lifetime.shared = False
-            owner.lifetime.acquire(deadline, existing=not prepare or reuse)
+            try:
+                owner.lifetime.acquire(deadline, existing=not prepare or reuse)
+            except LibraryError as error:
+                if prepare and error.code == "busy":
+                    relocation = cast("dict[str, object]", journal.relocation)
+                    target_root = Path(cast("str", relocation["targetRoot"]))
+                    marker_root = (
+                        target_root
+                        if reuse
+                        else target_root.parent / (".dinkster-move-" + path.stem)
+                    )
+                    marker = marker_root / "journal" / path.name
+                    rolled = replace(journal, stage="rolled-back")
+                    rolled.write(path)
+                    rolled.write(marker)
+                    _publish_move_outcome(path, rolled, owners, committed=False)
+                    finished = replace(rolled, relocation=relocation | {"rollbackComplete": True})
+                    finished.write(path)
+                    finished.write(marker)
+                    raise MoveRefused(
+                        "library-busy",
+                        "Library move did not start: it is still in use. Nothing was moved.",
+                    ) from error
+                raise
         _checked_move(path, journal)
         for key, owner in owners.items():
             entry = owner.root.stat(follow_symlinks=False)
@@ -446,10 +500,44 @@ def moved_to(root: Path) -> Path | None:
     return None
 
 
+def moved_library_to(root: Path) -> Path | None:
+    for path in sorted(journal_paths(root)):
+        record = Journal.read(path)
+        if record.relocation is not None and record.stage == "complete":
+            if record.relocation["sourceRoot"] == str(root.resolve()):
+                source_lib = record.relocation.get("sourceLibrary")
+                target_lib = record.relocation.get("targetLibrary")
+                if (
+                    not isinstance(source_lib, str)
+                    or not isinstance(target_lib, str)
+                    or not source_lib
+                    or not target_lib
+                    or source_lib == target_lib
+                ):
+                    return None
+                if (Path(source_lib) / "records-format.lock").is_file():
+                    with Coordination(
+                        Path(source_lib),
+                        environment={**os.environ, "DINKSTER_LIBRARY_WAIT_NOTICE": "1"},
+                    ).admission():
+                        pass
+                return Path(target_lib)
+    return None
+
+
 def _resume(root: Path, journal: Journal) -> None:
     for binding in journal.bindings:
         if binding["running"]:
             start_engine(
+                root,
+                journal.target,
+                cast("str", binding["name"]),
+                cast("int", binding["port"]),
+                tuple(cast("list[str]", binding["gpus"])),
+                sandbox_packs=binding.get("sandboxPacks") is True,
+            )
+        elif not binding.get("healthProbe"):
+            record_stopped_engine(
                 root,
                 journal.target,
                 cast("str", binding["name"]),
@@ -593,6 +681,11 @@ def _relocated_library_files(target: Path, target_library: Path) -> set[str]:
             "records.sqlite-journal",
             "library-format.json",
             "mounts.toml",
+            "vault/.produced-assets.sqlite",
+            "vault/.produced-assets.sqlite-wal",
+            "vault/.produced-assets.sqlite-shm",
+            "vault/.produced-assets.sqlite-journal",
+            "vault/.leases/.produced-collection/gate.lock",
         )
     }
 
@@ -621,8 +714,29 @@ def _owned_target_file(
         expected = cast("dict[str, str]", recorded)
         if expected.get(name) == identity:
             return True
-        if Path(name).is_relative_to(f"engine-state/{journal.target}"):
+        if name == "environment-id" and name not in expected:
             return True
+        started = {
+            cast("str", binding["name"])
+            for binding in journal.bindings
+            if binding["running"] or binding.get("healthProbe")
+        }
+        if Path(name).is_relative_to(f"engine-state/{journal.target}") or any(
+            Path(name).is_relative_to(f"engine-state/{engine}")
+            or name in {f"node-tables/{engine}.json", f"node-tables/.{engine}.json.pending"}
+            for engine in started
+        ):
+            return True
+        if relocating:
+            leases = (
+                Path(cast("str", relocation["targetLibrary"])).relative_to(target)
+                / "vault/.leases/.produced-collection"
+            )
+            if (
+                Path(name).parent == leases
+                and re.fullmatch(r"owner-[a-f0-9]{32}\.lock", Path(name).name) is not None
+            ):
+                return True
         return name in library_files
     source_files = cast("dict[str, str]", relocation.get("sourceFiles", {}))
     if source_files.get(name) == identity:
@@ -696,7 +810,23 @@ def _recover(path: Path) -> None:
                 "targetLibrary"
             ):
                 retained.add(Path(cast("str", relocation["targetLibrary"])))
-            _remove_data(target, retained=retained, files=files)
+            runtime = target / "runtime"
+            runtime_files: dict[str, str] = {}
+            if os.path.lexists(runtime):
+                for entry in (runtime, *runtime.rglob("*")):
+                    if entry.is_symlink() or entry.is_junction():
+                        raise EnvironmentError("move destination runtime must not be linked")
+                    if entry.is_file() and not _retained_lock(entry.name):
+                        runtime_files[entry.relative_to(target).as_posix()] = ""
+            _remove_data(target, retained=retained, files=files | runtime_files)
+            if runtime.is_dir():
+                for directory in sorted(
+                    (runtime, *(entry for entry in runtime.rglob("*") if entry.is_dir())),
+                    key=lambda entry: len(entry.parts),
+                    reverse=True,
+                ):
+                    if not any(directory.iterdir()):
+                        directory.rmdir()
             journal = replace(journal, stage="rolled-back")
             journal.write(path)
             journal.write(marker)
@@ -764,6 +894,7 @@ def recover_moves(root: Path) -> None:
             Path(cast("str", cast("dict[str, object]", discovered.relocation)[key]))
             for key in ("sourceStore", "targetStore")
         }
+        registry_path().parent.mkdir(parents=True, exist_ok=True)
         with ExitStack() as locks:
             locks.enter_context(writer_lock(registry_path().parent))
             for store in sorted(stores, key=lambda path: os.path.normcase(str(path))):
@@ -830,16 +961,35 @@ def _prepare(plan: MovePlan, path: Path, journal: Journal) -> None:
                     assert lock.fd is not None
                     os.fsync(lock.fd)
             _sync_tree(reservation)
+            held_identities: dict[str, tuple[int, int]] = {}
+            if relocating and os.name == "nt":
+                owner = owners["targetLibrary"]
+                for name, lock in (("gate", owner.gate), ("lifetime", owner.lifetime)):
+                    assert lock.fd is not None
+                    before = os.fstat(lock.fd)
+                    held_identities[name] = (before.st_dev, before.st_ino)
+                # Windows forbids renaming an ancestor directory while any child handle is open.
+                owner.lifetime.release()
+                owner.gate.release()
             durable_rename(reservation, target, replace_existing=False)
             if relocating:
                 owner = owners["targetLibrary"]
                 owner.root = plan.target_library
                 owner.gate.path = owner.root / "records-format.lock"
                 owner.lifetime.path = owner.root / "records-lifetime.lock"
-                for lock in (owner.gate, owner.lifetime):
+                if os.name == "nt":
+                    owner.gate.acquire(owner.deadline, existing=True)
+                    owner.lifetime.acquire(owner.deadline, existing=True)
+                    assert owner.gate.fd is not None
+                    if read_state(owner.gate.fd) != owner.state:
+                        raise EnvironmentError("published library coordination state changed")
+                for name, lock in (("gate", owner.gate), ("lifetime", owner.lifetime)):
                     assert lock.fd is not None
                     held, current = os.fstat(lock.fd), lock.path.stat(follow_symlinks=False)
-                    if (held.st_dev, held.st_ino) != (current.st_dev, current.st_ino):
+                    identity = (held.st_dev, held.st_ino)
+                    if identity != (current.st_dev, current.st_ino) or (
+                        name in held_identities and identity != held_identities[name]
+                    ):
                         raise EnvironmentError("published library coordination identity changed")
             _checked_move(path, journal)
         journal = replace(
@@ -1258,8 +1408,18 @@ def execute_move(plan: MovePlan) -> None:
                 _publish_move_outcome(path, journal, owners, committed=True)
                 register_project(target, plan.target_store)
         except Exception as exc:
-            replace(Journal.read(path), error=str(exc)).write(path)
-            _recover(path)
+            current_journal = Journal.read(path)
+            replace(current_journal, error=str(exc)).write(path)
+            if (
+                current_journal.stage == "rolled-back"
+                and isinstance(current_journal.relocation, dict)
+                and current_journal.relocation.get("rollbackComplete") is True
+            ):
+                _resume(source, current_journal)
+            else:
+                _recover(path)
+            if isinstance(exc, LibraryError):
+                raise EnvironmentError(str(exc)) from exc
             raise
         try:
             _clean_source(path, journal)

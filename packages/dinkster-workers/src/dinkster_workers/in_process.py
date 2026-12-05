@@ -656,8 +656,10 @@ class InProcessWorker:
             cancelled=(outer_context.cancelled if outer_context is not None else lambda: False),
         )
         try:
+            base_schema = self._schemas[invocation.node_type]
+            decoded_inputs = self._decoded_inputs(base_schema, hook)
             with self._pack_context(), use_execution_context(execution):
-                kwargs = self._build_kwargs(self._schemas[invocation.node_type], ordinary)
+                kwargs = self._build_kwargs(base_schema, ordinary, decoded_inputs=decoded_inputs)
                 raw = hook(**kwargs)
                 if inspect.isawaitable(raw):
                     raw = await raw
@@ -744,11 +746,7 @@ class InProcessWorker:
         coercion_diagnostics: list[dict[str, object]] = []
         media_inputs = dict(invocation.inputs)
         try:
-            decoded_inputs: frozenset[str] | None = None
-            if base_schema.input_values:
-                parameters = inspect.signature(cls.execute).parameters
-                if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
-                    decoded_inputs = frozenset(parameters)
+            decoded_inputs = self._decoded_inputs(base_schema, cls.execute)
             kwargs = self._build_kwargs(
                 base_schema, invocation, coercion_diagnostics, media_inputs, decoded_inputs
             )
@@ -1105,6 +1103,17 @@ class InProcessWorker:
             kwargs["input_types"] = MappingProxyType(dict(invocation.input_types))
         return kwargs
 
+    @staticmethod
+    def _decoded_inputs(
+        base_schema: NodeSchema, target: Callable[..., object]
+    ) -> frozenset[str] | None:
+        if not base_schema.input_values:
+            return None
+        parameters = inspect.signature(target).parameters
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
+            return None
+        return frozenset(parameters)
+
     def _unwrap(
         self,
         invocation: Invocation,
@@ -1112,12 +1121,24 @@ class InProcessWorker:
         value: Value,
         diagnostics: list[dict[str, object]] | None = None,
         media_inputs: dict[str, Value] | None = None,
+        *,
+        allow_unresolved: bool = False,
     ) -> object:
+        spec = invocation.effective_schema.input(input_id)
         try:
             obj = self._unwrap_value(invocation, input_id, value)
         except UnresolvablePayload as exc:
+            # Envelope-aware nodes (input_values=True) may still declare body
+            # parameters such as group Members[Item] for member ordering or
+            # lazy presence checks while forwarding unregistered cross-process
+            # payloads untouched through input_values.
+            if allow_unresolved and (
+                spec is None
+                or spec.type.accepts_concrete(value.type_id)
+                or plan_asset_coercion(value.type_id, spec.type) is None
+            ):
+                return value
             raise InputCoercionError(f"input '{input_id}': {exc}") from exc
-        spec = invocation.effective_schema.input(input_id)
         if spec is None or is_absent(value):
             return obj
         if (
@@ -1136,6 +1157,41 @@ class InProcessWorker:
         except ValueError as exc:
             raise InputCoercionError(f"input '{input_id}': {exc}") from exc
 
+    def _convert_input_object(
+        self,
+        type_id: str,
+        obj: object,
+        *,
+        accepts_storage: bool,
+        accepts_edits: bool,
+    ) -> object:
+        from dinkster_values import parse_list_type_id
+        from dinkster_values.image_edits import is_edited_media
+        from dinkster_values.storage import image_storage_input
+
+        if accepts_edits:
+            if accepts_storage:
+                return obj.resolve() if isinstance(obj, Value) else obj
+            resolved = obj.resolve() if isinstance(obj, Value) else obj
+            if is_edited_media(resolved):
+                return resolved
+            if isinstance(resolved, (list, tuple)):
+                items = cast("list[object] | tuple[object, ...]", resolved)
+                if any(is_edited_media(item) for item in items):
+                    element_type = parse_list_type_id(type_id) or type_id
+                    converted: list[object] = [
+                        item
+                        if is_edited_media(item)
+                        else self._registry.input_object(element_type, item)
+                        for item in items
+                    ]
+                    return tuple(converted) if isinstance(resolved, tuple) else converted
+            return self._registry.input_object(type_id, obj)
+        if accepts_storage:
+            resolved = obj.resolve() if isinstance(obj, Value) else obj
+            return image_storage_input(resolved)
+        return self._registry.input_object(type_id, obj)
+
     def _unwrap_value(self, invocation: Invocation, input_id: str, value: Value) -> object:
         """The plain object node code receives for one input: the resolved
         payload - or, when the value is asset-typed and the declared input
@@ -1152,18 +1208,22 @@ class InProcessWorker:
         if contains_records(spec.type):
             try:
                 projected = project_record_value(spec.type, value)
-                return (
-                    projected.resolve()
-                    if spec.accepts_storage
-                    else self._registry.input_object(projected.type_id, projected)
+                return self._convert_input_object(
+                    projected.type_id,
+                    projected,
+                    accepts_storage=spec.accepts_storage,
+                    accepts_edits=spec.accepts_edits,
                 )
             except TypeError as exc:
                 raise InputCoercionError(f"input '{input_id}': {exc}") from exc
 
         def input_object(type_id: str, obj: object) -> object:
-            if spec.accepts_storage:
-                return obj.resolve() if isinstance(obj, Value) else obj
-            return self._registry.input_object(type_id, obj)
+            return self._convert_input_object(
+                type_id,
+                obj,
+                accepts_storage=spec.accepts_storage,
+                accepts_edits=spec.accepts_edits,
+            )
 
         if spec.type.accepts_concrete(value.type_id):
             return input_object(value.type_id, value)
@@ -1224,7 +1284,14 @@ class InProcessWorker:
         body's tree of values, as ``_build_body_kwargs`` builds it."""
 
         def unwrap(input_id: str, value: Value) -> object:
-            return self._unwrap(invocation, input_id, value, diagnostics, media_inputs)
+            return self._unwrap(
+                invocation,
+                input_id,
+                value,
+                diagnostics,
+                media_inputs,
+                allow_unresolved=base_schema.input_values,
+            )
 
         def wants(name: str) -> bool:
             return decoded_inputs is None or name in decoded_inputs

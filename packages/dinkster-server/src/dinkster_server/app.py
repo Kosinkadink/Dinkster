@@ -232,9 +232,11 @@ from aiohttp.web_response import ContentCoding
 from dinkster_assets import (
     AssetError,
     AssetIntegrityError,
+    AssetNeed,
     DeclaredAsset,
     LibraryStore,
     MountsError,
+    RemoteSource,
     asset_selection_options,
     digest_bytes,
     is_digest,
@@ -379,12 +381,15 @@ from .pack_settings import PackSettingsStore
 from .pack_surfaces import FrontendModuleRead, PackRouteDispatch, install_pack_surfaces
 from .paging import decode_cursor, encode_cursor
 from .preflight import (
+    ModelLicenseRequired,
     asset_preflight,
     bind_model_names,
     graph_asset_names,
     graph_model_assets,
     graph_node_types,
     graph_provider_selections,
+    model_input_license_problems,
+    model_license_problems,
     parse_asset_consent,
 )
 from .queue import TERMINAL_STATES, Job, JobGraphAdmissionError, JobQueue, JobState
@@ -2429,7 +2434,7 @@ def install_response_compression(app: web.Application) -> None:
         if (
             response.prepared
             or not isinstance(response, (web.Response, web.FileResponse))
-            or request.method != "GET"
+            or request.method not in {"GET", "HEAD"}
             or response.status != 200
             or "Range" in request.headers
             or "Content-Encoding" in response.headers
@@ -2444,9 +2449,15 @@ def install_response_compression(app: web.Application) -> None:
             or media_type.endswith(("+json", "+xml"))
         ):
             return response
-        if isinstance(response, web.Response) and (
-            not isinstance(response.body, bytes) or len(response.body) < 1024
-        ):
+        if isinstance(response, web.FileResponse):
+            try:
+                # aiohttp exposes no public path or size until FileResponse prepares.
+                size = (await asyncio.to_thread(response._path.stat)).st_size  # pyright: ignore[reportPrivateUsage]
+            except OSError:
+                return response
+            if size < 1024:
+                return response
+        elif not isinstance(response.body, bytes) or len(response.body) < 1024:
             return response
         if not any(
             item.strip().lower() in {"accept-encoding", "*"}
@@ -2469,11 +2480,18 @@ def install_response_compression(app: web.Application) -> None:
                 qualities[coding.strip()] = quality if 0 <= quality <= 1 else 0.0
         gzip_quality = qualities.get("gzip", qualities.get("*", 0.0))
         if gzip_quality > 0 and gzip_quality >= qualities.get("identity", 0.0):
-            response.enable_compression(force=ContentCoding.gzip)
+            if request.method == "HEAD":
+                response.headers["Content-Encoding"] = "gzip"
+            else:
+                response.enable_compression(force=ContentCoding.gzip)
         return response
 
-    async def weaken_etag(_request: web.Request, response: web.StreamResponse) -> None:
+    async def weaken_etag(request: web.Request, response: web.StreamResponse) -> None:
         if response.headers.get("Content-Encoding") == "gzip":
+            # HEAD advertises GET's encoding without flushing a gzip body or claiming
+            # the uncompressed file length is its encoded length.
+            if request.method == "HEAD":
+                response.headers.popall("Content-Length", None)
             etag = response.headers.get("ETag")
             if etag and not etag.startswith("W/"):
                 response.headers["ETag"] = "W/" + etag
@@ -2601,8 +2619,10 @@ async def handle_nodes(request: web.Request) -> web.Response:
         try:
             needs = await project_needs(request, request.query["project"])
         except LibraryError as error:
+            from dinkster_library.http_routes import library_error_body
+
             status = {"missing": 404, "invalid": 400}.get(error.code, 503)
-            return web.json_response({"error": str(error)}, status=status)
+            return web.json_response(library_error_body(error), status=status)
         enabled = {
             CORE_PACK_ID,
             *cast("list[str]", needs["extra"]),
@@ -2997,7 +3017,9 @@ async def handle_pack_settings_get(request: web.Request) -> web.Response:
     try:
         values = await asyncio.to_thread(request.app[PACK_SETTINGS_KEY].read, pack_id, schema)
     except LibraryError as exc:
-        return web.json_response({"error": str(exc)}, status=503)
+        from dinkster_library.http_routes import library_error_body
+
+        return web.json_response(library_error_body(exc), status=503)
     except ValueError as exc:
         return web.json_response({"error": str(exc)}, status=500)
     return web.json_response(_pack_settings_wire(pack_id, info, schema, values))
@@ -3016,7 +3038,11 @@ async def handle_pack_settings_put(request: web.Request) -> web.Response:
             cast(Mapping[str, object], body),
         )
     except LibraryError as exc:
-        return web.json_response({"error": str(exc)}, status=409 if exc.code == "stale" else 503)
+        from dinkster_library.http_routes import library_error_body
+
+        return web.json_response(
+            library_error_body(exc, mutating=True), status=409 if exc.code == "stale" else 503
+        )
     except (json.JSONDecodeError, ValueError) as exc:
         return web.json_response({"error": str(exc)}, status=400)
     except OSError as exc:
@@ -3772,6 +3798,26 @@ async def handle_submit(request: web.Request) -> web.Response:
                 {"error": "assets-missing", "assets": missing_names}, status=409
             )
         execution = state.place_execution(execution, placement)
+        if (remote_model_needs := execution.remote_model_needs) is not None and hinted_sources:
+            source_hints = {digest: tuple(urls) for digest, urls in hinted_sources.items()}
+
+            def review_remote_sources(current: Graph) -> list[dict[str, object]]:
+                needs: list[dict[str, object]] = []
+                for wire in remote_model_needs(current):
+                    need = AssetNeed.from_wire(wire)
+                    sources = tuple(
+                        dict.fromkeys(
+                            (
+                                *need.sources,
+                                *(RemoteSource(url) for url in source_hints.get(need.digest, ())),
+                            )
+                        )
+                    )
+                    needs.append(replace(need, sources=sources).to_wire())
+                return needs
+
+            # Queued and resolved-input review must retain the admitted source set.
+            execution = replace(execution, remote_model_needs=review_remote_sources)
         if asset_folders is not None:
             execution = replace(execution, asset_folders=asset_folders)
         execution_graph = graph
@@ -3878,6 +3924,22 @@ async def handle_submit(request: web.Request) -> web.Response:
                     },
                     status=400,
                 )
+        if library is not None:
+            with use_asset_folders(asset_folders):
+                license_problems = await asyncio.to_thread(
+                    model_license_problems,
+                    preflight_graph,
+                    execution.schemas,
+                    library,
+                    principal.principal_id,
+                    execution.remote_model_needs(preflight_graph)
+                    if execution.remote_model_needs is not None
+                    else (),
+                )
+            if license_problems:
+                return web.json_response(
+                    {"error": "model-license-required", "models": license_problems}, status=409
+                )
         remote_provider_digests = frozenset[str]()
         remote_provider_plan: list[dict[str, object]] = []
         if execution.preflight_provider_assets is not None:
@@ -3949,6 +4011,22 @@ async def handle_submit(request: web.Request) -> web.Response:
             return web.json_response(
                 {"error": "assets-missing", "assets": missing_assets}, status=409
             )
+        if library is not None:
+            with use_asset_folders(asset_folders):
+                license_problems = await asyncio.to_thread(
+                    model_license_problems,
+                    preflight_graph,
+                    execution.schemas,
+                    library,
+                    principal.principal_id,
+                    execution.remote_model_needs(preflight_graph)
+                    if execution.remote_model_needs is not None
+                    else (),
+                )
+            if license_problems:
+                return web.json_response(
+                    {"error": "model-license-required", "models": license_problems}, status=409
+                )
         export_snapshot = await _with_source_document(
             request, library, export_snapshot, source_document, scope
         )
@@ -5343,6 +5421,63 @@ def create_app(
     async def prepare_job(job: Job) -> None:
         from .projects import project_for_run
 
+        if (
+            library is not None
+            and library.model_license_review is not None
+            and job.execution is not None
+            and job.execution.schemas is not None
+        ):
+            with use_asset_folders(job.execution.asset_folders):
+                license_graph = job.compiled_graph.graph if job.compiled_graph else job.graph
+                if job.execution.resolve_providers is not None:
+                    license_graph = job.execution.resolve_providers(license_graph)
+                license_problems = await asyncio.to_thread(
+                    model_license_problems,
+                    license_graph,
+                    job.execution.schemas,
+                    library,
+                    job.principal_id,
+                    job.execution.remote_model_needs(license_graph)
+                    if job.execution.remote_model_needs is not None
+                    else (),
+                )
+            if license_problems:
+                raise ModelLicenseRequired(license_problems)
+            execution = job.execution
+            validate_inputs = execution.validate_inputs
+
+            async def validate_model_inputs(
+                node_id: str, schema: NodeSchema, inputs: Mapping[str, Value]
+            ) -> None:
+                assert library is not None
+                if validate_inputs is not None:
+                    await validate_inputs(node_id, schema, inputs)
+                selectors: dict[str, str] = {}
+                for key in ("provider", "model"):
+                    value = inputs.get(key)
+                    resolved = value.resolve() if value is not None else None
+                    if isinstance(resolved, str):
+                        selectors[key] = resolved
+                remote_needs = (
+                    execution.remote_model_needs(
+                        Graph({node_id: GraphNode(schema.node_type, selectors)})
+                    )
+                    if execution.remote_model_needs is not None
+                    else ()
+                )
+                with use_asset_folders(execution.asset_folders):
+                    problems = await asyncio.to_thread(
+                        model_input_license_problems,
+                        schema,
+                        inputs,
+                        library,
+                        job.principal_id,
+                        remote_needs,
+                    )
+                if problems:
+                    raise ModelLicenseRequired(problems)
+
+            job.execution = replace(execution, validate_inputs=validate_model_inputs)
         if export_grants is not None:
             assert job.execution is not None
             store = export_grants
