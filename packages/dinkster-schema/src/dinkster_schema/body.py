@@ -628,11 +628,13 @@ class Keep:
     reason: str
 
     def __post_init__(self) -> None:
-        if not self.fields or any(not isinstance(name, str) or not name for name in self.fields):
+        if not self.fields or any(
+            not isinstance(cast("object", name), str) or not name for name in self.fields
+        ):
             raise ValueError("Keep needs at least one field")
-        if not isinstance(self.when, (bool, Formula)):
+        if not isinstance(cast("object", self.when), (bool, Formula)):
             raise ValueError("Keep when must be a boolean or Formula")
-        if not isinstance(self.reason, str) or not self.reason.strip():
+        if not isinstance(cast("object", self.reason), str) or not self.reason.strip():
             raise ValueError("Keep needs a reason")
         object.__setattr__(self, "fields", tuple(self.fields))
 
@@ -2308,7 +2310,7 @@ class _FormulaCheck:
         """Check a button's steps in order; a ``Pick`` or ``Ask`` adds names for later steps.
 
         ``on_edit`` names the field whose change applies the steps: they only
-        set fields, and their formulas may read ``previous()``."""
+        set fields or explain kept values; formulas may read ``previous()``."""
         if on_edit is not None:
             for step in steps:
                 if not isinstance(cast("object", step), ON_EDIT_STEPS):
