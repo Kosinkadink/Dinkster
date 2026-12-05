@@ -220,7 +220,7 @@ import ipaddress
 import json
 import os
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -232,9 +232,11 @@ from aiohttp.web_response import ContentCoding
 from dinkster_assets import (
     AssetError,
     AssetIntegrityError,
+    AssetNeed,
     DeclaredAsset,
     LibraryStore,
     MountsError,
+    RemoteSource,
     asset_selection_options,
     digest_bytes,
     is_digest,
@@ -320,6 +322,7 @@ from dinkster_values import (
     ENGINE_JOB_SUBMISSION_LIMIT_BYTES,
     MEBIBYTE,
     InvalidRenditionRequest,
+    Rendition,
     RenditionUnavailable,
     TypeRegistry,
     UnresolvablePayload,
@@ -379,12 +382,15 @@ from .pack_settings import PackSettingsStore
 from .pack_surfaces import FrontendModuleRead, PackRouteDispatch, install_pack_surfaces
 from .paging import decode_cursor, encode_cursor
 from .preflight import (
+    ModelLicenseRequired,
     asset_preflight,
     bind_model_names,
     graph_asset_names,
     graph_model_assets,
     graph_node_types,
     graph_provider_selections,
+    model_input_license_problems,
+    model_license_problems,
     parse_asset_consent,
 )
 from .queue import TERMINAL_STATES, Job, JobGraphAdmissionError, JobQueue, JobState
@@ -1310,6 +1316,10 @@ class ServerState:
         for problem in self.replacement_problems:
             _log.warning("replacement rule problem: %s", problem.message)
         self.hub = EventHub()
+        self._rendition_cache: OrderedDict[str, Rendition] = OrderedDict()
+        self._rendition_cache_bytes = 0
+        self._rendition_cache_max_entries = 64
+        self._rendition_cache_max_bytes = 16 * MEBIBYTE
         self.governor = governor
         # Leases exist exactly when a governor does: the broker adds TTL
         # mortality to reservations for holders on the other end of a wire.
@@ -2128,6 +2138,27 @@ class ServerState:
 
     def run_cache_key(self, run_id: str, node_id: str) -> str | None:
         return self._run_keys.get(run_id, {}).get(node_id)
+
+    def cached_rendition(self, key: str) -> Rendition | None:
+        cached = self._rendition_cache.get(key)
+        if cached is not None:
+            self._rendition_cache.move_to_end(key)
+        return cached
+
+    def store_rendition(self, key: str, rendition: Rendition) -> None:
+        if len(rendition.data) > self._rendition_cache_max_bytes:
+            return
+        previous = self._rendition_cache.pop(key, None)
+        if previous is not None:
+            self._rendition_cache_bytes -= len(previous.data)
+        self._rendition_cache[key] = rendition
+        self._rendition_cache_bytes += len(rendition.data)
+        while (
+            len(self._rendition_cache) > self._rendition_cache_max_entries
+            or self._rendition_cache_bytes > self._rendition_cache_max_bytes
+        ):
+            _, evicted = self._rendition_cache.popitem(last=False)
+            self._rendition_cache_bytes -= len(evicted.data)
 
     def _on_engine_event(self, event: EngineEvent) -> None:  # listener is sync
         if event.kind == "node_event" and event.detail.get("name") == PROGRESS_EVENT:
@@ -3793,6 +3824,26 @@ async def handle_submit(request: web.Request) -> web.Response:
                 {"error": "assets-missing", "assets": missing_names}, status=409
             )
         execution = state.place_execution(execution, placement)
+        if (remote_model_needs := execution.remote_model_needs) is not None and hinted_sources:
+            source_hints = {digest: tuple(urls) for digest, urls in hinted_sources.items()}
+
+            def review_remote_sources(current: Graph) -> list[dict[str, object]]:
+                needs: list[dict[str, object]] = []
+                for wire in remote_model_needs(current):
+                    need = AssetNeed.from_wire(wire)
+                    sources = tuple(
+                        dict.fromkeys(
+                            (
+                                *need.sources,
+                                *(RemoteSource(url) for url in source_hints.get(need.digest, ())),
+                            )
+                        )
+                    )
+                    needs.append(replace(need, sources=sources).to_wire())
+                return needs
+
+            # Queued and resolved-input review must retain the admitted source set.
+            execution = replace(execution, remote_model_needs=review_remote_sources)
         if asset_folders is not None:
             execution = replace(execution, asset_folders=asset_folders)
         execution_graph = graph
@@ -3899,6 +3950,22 @@ async def handle_submit(request: web.Request) -> web.Response:
                     },
                     status=400,
                 )
+        if library is not None:
+            with use_asset_folders(asset_folders):
+                license_problems = await asyncio.to_thread(
+                    model_license_problems,
+                    preflight_graph,
+                    execution.schemas,
+                    library,
+                    principal.principal_id,
+                    execution.remote_model_needs(preflight_graph)
+                    if execution.remote_model_needs is not None
+                    else (),
+                )
+            if license_problems:
+                return web.json_response(
+                    {"error": "model-license-required", "models": license_problems}, status=409
+                )
         remote_provider_digests = frozenset[str]()
         remote_provider_plan: list[dict[str, object]] = []
         if execution.preflight_provider_assets is not None:
@@ -3970,6 +4037,22 @@ async def handle_submit(request: web.Request) -> web.Response:
             return web.json_response(
                 {"error": "assets-missing", "assets": missing_assets}, status=409
             )
+        if library is not None:
+            with use_asset_folders(asset_folders):
+                license_problems = await asyncio.to_thread(
+                    model_license_problems,
+                    preflight_graph,
+                    execution.schemas,
+                    library,
+                    principal.principal_id,
+                    execution.remote_model_needs(preflight_graph)
+                    if execution.remote_model_needs is not None
+                    else (),
+                )
+            if license_problems:
+                return web.json_response(
+                    {"error": "model-license-required", "models": license_problems}, status=409
+                )
         export_snapshot = await _with_source_document(
             request, library, export_snapshot, source_document, scope
         )
@@ -4291,9 +4374,35 @@ async def handle_value(request: web.Request) -> web.Response:
                 "Vary": "Authorization",
             },
         )
+    cacheable_thumbnail = not document_rendition and spec.kind in ("png", "frame", "poster")
+
+    async def _render_value() -> Rendition:
+        if spec.render_async is not None:
+            return await registry.render_async(value, spec.kind, normalized_parameters or None)
+        return await asyncio.to_thread(
+            registry.render, value, spec.kind, normalized_parameters or None
+        )
+
     try:
         if library is None:
-            rendition = await registry.render_async(value, spec.kind, normalized_parameters or None)
+            cached_rendition = state.cached_rendition(etag_value) if cacheable_thumbnail else None
+            if cached_rendition is not None:
+                rendition = cached_rendition
+            else:
+                rendering = asyncio.create_task(_render_value())
+                cancelled = False
+                while not rendering.done():
+                    try:
+                        await asyncio.wait({rendering})
+                    except asyncio.CancelledError:
+                        cancelled = True
+                if cancelled:
+                    if not rendering.cancelled():
+                        rendering.exception()
+                    raise asyncio.CancelledError
+                rendition = rendering.result()
+                if cacheable_thumbnail:
+                    state.store_rendition(etag_value, rendition)
         else:
             from dinkster_assets.scratch import hold_produced_vault
 
@@ -4307,21 +4416,27 @@ async def handle_value(request: web.Request) -> web.Response:
                     )
                 ):
                     raise AssetError("rendition source data is unavailable")
-                rendering = asyncio.create_task(
-                    registry.render_async(value, spec.kind, normalized_parameters or None)
+                cached_rendition = (
+                    state.cached_rendition(etag_value) if cacheable_thumbnail else None
                 )
-                cancelled = False
-                while not rendering.done():
-                    try:
-                        # Request cancellation must not interrupt a worker's source read.
-                        await asyncio.wait({rendering})
-                    except asyncio.CancelledError:
-                        cancelled = True
-                if cancelled:
-                    if not rendering.cancelled():
-                        rendering.exception()
-                    raise asyncio.CancelledError
-                rendition = rendering.result()
+                if cached_rendition is not None:
+                    rendition = cached_rendition
+                else:
+                    rendering = asyncio.create_task(_render_value())
+                    cancelled = False
+                    while not rendering.done():
+                        try:
+                            # Request cancellation must not interrupt a worker's source read.
+                            await asyncio.wait({rendering})
+                        except asyncio.CancelledError:
+                            cancelled = True
+                    if cancelled:
+                        if not rendering.cancelled():
+                            rendering.exception()
+                        raise asyncio.CancelledError
+                    rendition = rendering.result()
+                    if cacheable_thumbnail:
+                        state.store_rendition(etag_value, rendition)
                 if rendition.mime == IMAGE_DOCUMENT_MEDIA_TYPE:
                     if offer is None:
                         raise AssetError("rendition source has no retained publication")
@@ -5364,6 +5479,63 @@ def create_app(
     async def prepare_job(job: Job) -> None:
         from .projects import project_for_run
 
+        if (
+            library is not None
+            and library.model_license_review is not None
+            and job.execution is not None
+            and job.execution.schemas is not None
+        ):
+            with use_asset_folders(job.execution.asset_folders):
+                license_graph = job.compiled_graph.graph if job.compiled_graph else job.graph
+                if job.execution.resolve_providers is not None:
+                    license_graph = job.execution.resolve_providers(license_graph)
+                license_problems = await asyncio.to_thread(
+                    model_license_problems,
+                    license_graph,
+                    job.execution.schemas,
+                    library,
+                    job.principal_id,
+                    job.execution.remote_model_needs(license_graph)
+                    if job.execution.remote_model_needs is not None
+                    else (),
+                )
+            if license_problems:
+                raise ModelLicenseRequired(license_problems)
+            execution = job.execution
+            validate_inputs = execution.validate_inputs
+
+            async def validate_model_inputs(
+                node_id: str, schema: NodeSchema, inputs: Mapping[str, Value]
+            ) -> None:
+                assert library is not None
+                if validate_inputs is not None:
+                    await validate_inputs(node_id, schema, inputs)
+                selectors: dict[str, str] = {}
+                for key in ("provider", "model"):
+                    value = inputs.get(key)
+                    resolved = value.resolve() if value is not None else None
+                    if isinstance(resolved, str):
+                        selectors[key] = resolved
+                remote_needs = (
+                    execution.remote_model_needs(
+                        Graph({node_id: GraphNode(schema.node_type, selectors)})
+                    )
+                    if execution.remote_model_needs is not None
+                    else ()
+                )
+                with use_asset_folders(execution.asset_folders):
+                    problems = await asyncio.to_thread(
+                        model_input_license_problems,
+                        schema,
+                        inputs,
+                        library,
+                        job.principal_id,
+                        remote_needs,
+                    )
+                if problems:
+                    raise ModelLicenseRequired(problems)
+
+            job.execution = replace(execution, validate_inputs=validate_model_inputs)
         if export_grants is not None:
             assert job.execution is not None
             store = export_grants

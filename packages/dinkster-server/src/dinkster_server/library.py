@@ -236,6 +236,12 @@ class ServerLibrary:
     disabled_model_locations: Callable[[str, str], tuple[str, ...]] | None = None
     hidden_model_name: Callable[[str, str], bool] | None = None
     hidden_model: Callable[[str, str], bool] | None = None
+    model_license_review: (
+        Callable[
+            [AssetNeed | AssetRef | LocalAssetRef | str, str, str], Sequence[dict[str, object]]
+        ]
+        | None
+    ) = None
     #: Host-owned metadata classifier; this package does not depend on inference.
     model_output_profile: Callable[[Path, BinaryIO, str, int], Mapping[str, object]] | None = None
     #: Explicit host configuration, never a client-selected filesystem target.

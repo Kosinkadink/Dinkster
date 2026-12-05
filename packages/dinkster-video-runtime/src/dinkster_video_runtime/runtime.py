@@ -15,17 +15,21 @@ from typing import TYPE_CHECKING, Any, BinaryIO, cast
 
 from dinkster_values import (
     MEBIBYTE,
+    MEDIA_DEFAULT_WINDOW_BYTES,
     VIDEO_DECODE_WORKING_SET_LIMIT_BYTES,
     AudioWindowReader,
+    EditedImage,
     annotate_image,
     append_audio_edit,
     audio_from_source,
     coerce_video,
     copy_media_semantics,
+    edited_image_from_video,
     effective_audio_facts,
     effective_video_facts,
     image_array_meta,
     media_semantics,
+    open_media_window,
     open_video_source,
     video_source,
 )
@@ -82,12 +86,16 @@ def assemble_video(
     bit_depth: str = "auto",
     color_space: str | None = None,
 ) -> dict[str, object]:
-    """Retain component storage; declaring a VIDEO never invokes an encoder."""
+    """Retain component storage or recorded edits; declaring a VIDEO never invokes an encoder."""
     import numpy as np
 
-    if not isinstance(images, np.ndarray) or images.ndim != 4:
-        raise ValueError("images must be a [B,H,W,3|4] array")
-    images = cast(np.ndarray, images)
+    if isinstance(images, EditedImage):
+        if images.batch_size is None or images.batch_size < 1 or images.channels not in (3, 4):
+            raise ValueError("images must be a [B,H,W,3|4] array or EditedImage")
+    else:
+        if not isinstance(images, np.ndarray) or images.ndim != 4:
+            raise ValueError("images must be a [B,H,W,3|4] array")
+        images = cast(np.ndarray, images)
     rate = seconds(fps, "fps")
     if rate <= 0:
         raise ValueError("fps must be positive")
@@ -621,13 +629,42 @@ def _video_frames(segments: list[_Segment]) -> Generator[tuple[Fraction, Any]]:
         elif "components" in value:
             components = mapping(value["components"], "components")
             rate = cast(Fraction, components["fps"])
-            images = cast("np.ndarray", components["images"])
-            for index, raw in enumerate(images):
-                t = Fraction(index) / rate
-                if t >= segment.start and (end is None or t < end):
-                    array = copy_media_semantics(images, raw)
-                    transformed = _transform(array, segment, depth)
-                    yield offset + t - segment.start, copy_media_semantics(array, transformed)
+            raw_images = components["images"]
+            if isinstance(raw_images, EditedImage):
+                total_frames = raw_images.batch_size
+                if total_frames is None:
+                    raise ValueError("EditedImage VIDEO component requires a known batch length")
+                first_index = max(0, math.ceil(segment.start * rate))
+                stop_index = (
+                    min(total_frames, math.ceil(end * rate)) if end is not None else total_frames
+                )
+                if first_index < stop_index:
+                    frame_bytes = max(1, raw_images.max_stage_frame_bytes)
+                    window_bytes = max(MEDIA_DEFAULT_WINDOW_BYTES, frame_bytes)
+                    chunk_size = max(1, MEDIA_DEFAULT_WINDOW_BYTES // frame_bytes)
+                    with open_media_window(raw_images, max_window_bytes=window_bytes) as reader:
+                        for chunk_start in range(first_index, stop_index, chunk_size):
+                            count = min(chunk_size, stop_index - chunk_start)
+                            chunk = reader.read(chunk_start, count, normalize=False)
+                            for local_idx in range(count):
+                                index = chunk_start + local_idx
+                                t = Fraction(index) / rate
+                                if t >= segment.start and (end is None or t < end):
+                                    array = copy_media_semantics(raw_images, chunk[local_idx])
+                                    transformed = _transform(array, segment, depth)
+                                    yield (
+                                        offset + t - segment.start,
+                                        copy_media_semantics(array, transformed),
+                                    )
+                            del chunk
+            else:
+                images = cast("np.ndarray", raw_images)
+                for index, raw in enumerate(images):
+                    t = Fraction(index) / rate
+                    if t >= segment.start and (end is None or t < end):
+                        array = copy_media_semantics(images, raw)
+                        transformed = _transform(array, segment, depth)
+                        yield offset + t - segment.start, copy_media_semantics(array, transformed)
         else:
             with open_video_source(video_source(value)) as handle, av.open(handle) as opened:
                 container = cast(Any, opened)
@@ -927,7 +964,9 @@ def iter_video_audio(obj: object, index: int = 0) -> Generator[tuple[Fraction, A
         yield from frames
 
 
-def disassemble_video(obj: object, *, images: bool = True) -> dict[str, object]:
+def disassemble_video(
+    obj: object, *, images: bool = True, deferred: bool = False
+) -> dict[str, object]:
     import numpy as np
 
     value = coerce_video(obj)
@@ -1015,6 +1054,58 @@ def disassemble_video(obj: object, *, images: bool = True) -> dict[str, object]:
             "bit_depth": probe["bit_depth"],
             "color_space": probe["color_space"],
         }
+    if deferred and all(facts[key] is not None for key in ("duration", "fps", "frame_count")):
+        if (
+            "components" in value
+            and not value["edits"]
+            and isinstance(mapping(value["components"], "components")["images"], EditedImage)
+        ):
+            edited = cast(EditedImage, mapping(value["components"], "components")["images"])
+            return {
+                "images": edited,
+                "audio": _extract_audio(
+                    _plan(value, audio=True),
+                    cast(Fraction, facts["duration"]),
+                    value.get("complete_audio"),
+                ),
+                "frame_count": edited.batch_size,
+                "fps": float(cast(Fraction, facts["fps"])),
+                "duration": float(cast(Fraction, facts["duration"])),
+                "bit_depth": probe["bit_depth"],
+                "color_space": probe["color_space"],
+            }
+        # VIDEO trim/sampling selects by PTS, not the IMAGE bridge's ordinal indices.
+        if "source" in value and not any(
+            mapping(edit, "edit").keys() & {"concat", "trim", "frames"}
+            for edit in cast("list[object]", value["edits"])
+        ):
+            exact_count: int | None = None
+            if probe.get("frame_count_kind") == "estimated":
+                import av
+
+                with open_video_source(video_source(value)) as handle, av.open(handle) as opened:
+                    stream = cast(Any, opened).streams.video[0]
+                    count = sum(1 for pkt in cast(Any, opened).demux(stream) if pkt.size > 0)
+                    if count > 0:
+                        exact_count = count
+            try:
+                edited = edited_image_from_video(value, exact_frame_count=exact_count)
+            except ValueError:
+                pass
+            else:
+                return {
+                    "images": edited,
+                    "audio": _extract_audio(
+                        _plan(value, audio=True),
+                        cast(Fraction, facts["duration"]),
+                        value.get("complete_audio"),
+                    ),
+                    "frame_count": edited.batch_size,
+                    "fps": float(cast(Fraction, facts["fps"])),
+                    "duration": float(cast(Fraction, facts["duration"])),
+                    "bit_depth": probe["bit_depth"],
+                    "color_space": probe["color_space"],
+                }
     arrays: list[np.ndarray] = []
     size = 0
     measured_end = Fraction(0)
@@ -1711,8 +1802,7 @@ def save_video_stream(
     if temporal_mode and audio_count:
         _, audio_duration = _measure_clip_span(value)
     if source_components:
-        components = mapping(value["components"], "components")
-        audio_duration = Fraction(len(cast(np.ndarray, components["images"])), rate)
+        audio_duration = Fraction(cast(int, facts["frame_count"]), rate)
         audio_plan = [replace(plan[0], duration=audio_duration)]
     color = {key: probe[key] for key in _COLOR_KEYS}
     if pixel.is_rgb:

@@ -64,6 +64,7 @@ from dinkster_protocol import (
 from dinkster_schema.reporting import ImageDocumentArtifact
 from dinkster_values import Value
 
+from .preflight import ModelLicenseRequired
 from .projects import ProjectEnvironmentError
 from .redaction import PathRedactor
 
@@ -667,6 +668,13 @@ class JobQueue:
         except asyncio.CancelledError:
             terminal_state = "cancelled"
             raise
+        except ModelLicenseRequired as exc:
+            terminal_state = "failed"
+            error = {
+                "kind": "model-license",
+                "message": str(exc),
+                "models": exc.decisions,
+            }
         except GraphCompileError as exc:
             terminal_state = "failed"
             error = {"kind": "compile", "code": exc.code, "message": self._clean(str(exc))}
@@ -704,6 +712,8 @@ class JobQueue:
                 # boundary, and the terminal log above keeps the raw form.
                 "traceback": self._clean(exc.error.traceback),
             }
+            if isinstance(exc.validation_error, ModelLicenseRequired):
+                error.update(kind="model-license", models=exc.validation_error.decisions)
             if exc.error.hints:
                 error["hints"] = [
                     {

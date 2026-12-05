@@ -47,10 +47,21 @@ from dinkster_assets.model import LocalAssetResolver, NamedAssetResolver, model_
 from dinkster_assets.vault import AssetPublicationError
 from dinkster_graph import Graph, Link, RegionNode, TypedLiteral, elaborate_graph
 from dinkster_schema import AssetWidget, NodeSchema, WidgetRepresentations
-from dinkster_values import TypeRegistry
+from dinkster_values import TypeRegistry, Value
 from dinkster_values.builtin_types import CORE_STRING, FILE_3D_TYPE
 
 from .library import ServerLibrary, acquire_library_asset
+
+
+class ModelLicenseRequired(AssetError):
+    def __init__(self, decisions: list[dict[str, object]]) -> None:
+        self.decisions = decisions
+        super().__init__(
+            "Model license refused by this instance's rules"
+            if any(decision["action"] == "refuse" for decision in decisions)
+            else "Review the model license warning before continuing"
+        )
+
 
 __all__ = [
     "asset_preflight",
@@ -319,6 +330,100 @@ def graph_model_assets(
             _scan_inputs({spec.id: node.inputs.get(spec.id, spec.default)}, names, True)
             found.update((digest, (name, widget.kind)) for digest, name in names.items())
     return found
+
+
+def model_input_license_problems(
+    schema: NodeSchema,
+    inputs: Mapping[str, object],
+    library: ServerLibrary,
+    principal: str,
+    remote_needs: Sequence[Mapping[str, object]] = (),
+) -> list[dict[str, object]]:
+    review = library.model_license_review
+    if review is None:
+        return []
+    problems: dict[str, dict[str, object]] = {}
+    for spec in schema.inputs:
+        widget = spec.widget
+        if isinstance(widget, WidgetRepresentations):
+            widget = widget.representations[0].widget
+        if not isinstance(widget, AssetWidget) or not widget.kind.startswith("model/"):
+            continue
+        raw = inputs.get(spec.id, spec.default)
+        value = raw.resolve() if isinstance(raw, Value) else raw
+        if isinstance(value, TypedLiteral):
+            value = value.value
+        resolver = library.resolver
+        if isinstance(value, Mapping):
+            wire = cast("Mapping[str, object]", value)
+            if wire.get("verification") == "unverified" and isinstance(
+                resolver, LocalAssetResolver
+            ):
+                value = LocalAssetRef.from_wire(wire, resolver)
+            elif isinstance(wire.get("digest"), str):
+                value = AssetRef.from_wire(wire, resolver)
+        if isinstance(value, str | AssetRef | LocalAssetRef):
+            for decision in review(value, widget.kind, principal):
+                if not decision["permitted"]:
+                    problems[str(decision["token"])] = decision
+    if library.pack_assets is not None:
+        provider = inputs.get("provider")
+        if isinstance(provider, Value):
+            provider = provider.resolve()
+        if isinstance(provider, TypedLiteral):
+            provider = provider.value
+        selected = ((schema.node_type, provider),) if isinstance(provider, str) else ()
+        linked = (
+            (schema.node_type,)
+            if isinstance(provider, Link) or isinstance(inputs.get("model"), Link)
+            else ()
+        )
+        for digest, need in library.pack_assets.needs_for_nodes(
+            (schema.node_type,), provider_selections=selected, linked_provider_nodes=linked
+        ).items():
+            if need.kind.startswith("model/"):
+                ref = AssetRef(digest, need.name, max(0, need.size), resolver=library.resolver)
+                for decision in review(ref, need.kind, principal):
+                    if not decision["permitted"]:
+                        problems[str(decision["token"])] = decision
+    for wire in remote_needs:
+        need = AssetNeed.from_wire(wire)
+        for decision in review(need, need.kind, principal):
+            if not decision["permitted"]:
+                problems[str(decision["token"])] = decision
+    return list(problems.values())
+
+
+def model_license_problems(
+    graph: Graph,
+    schemas: Mapping[str, NodeSchema],
+    library: ServerLibrary,
+    principal: str,
+    remote_needs: Sequence[Mapping[str, object]] = (),
+) -> list[dict[str, object]]:
+    """Review selected model files, including local names and intrinsic pack assets."""
+    if library.model_license_review is None:
+        return []
+    problems: dict[str, dict[str, object]] = {}
+
+    effective, _ = elaborate_graph(graph, schemas)
+    for node_id, node in graph.nodes.items():
+        if isinstance(node, RegionNode):
+            for problem in model_license_problems(node.body, schemas, library, principal):
+                problems[str(problem["token"])] = problem
+            continue
+        schema = effective.get(node_id)
+        if schema is None:
+            continue
+        for problem in model_input_license_problems(schema, node.inputs, library, principal):
+            problems[str(problem["token"])] = problem
+    review = library.model_license_review
+    for wire in remote_needs:
+        need = AssetNeed.from_wire(wire)
+        for decision in review(need, need.kind, principal):
+            if not decision["permitted"]:
+                problems[str(decision["token"])] = decision
+    return list(problems.values())
 
 
 def graph_node_types(graph: Graph) -> set[str]:
