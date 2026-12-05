@@ -1310,3 +1310,180 @@ def test_nested_video_source_preflight_and_remote_staging_fetch_once(
             await stop_service(proc)
 
     run_scenario(scenario())
+
+
+def _vfr_audio_clip(
+    pts_ms: tuple[int, ...] = (0, 40, 140, 190, 350),
+    width: int = 12,
+    height: int = 8,
+) -> tuple[bytes, np.ndarray]:
+    """Build a real irregular-timestamp FFV1 MKV clip with asymmetric RGB frames and mono FLAC."""
+    import av
+
+    frames = []
+    for idx in range(len(pts_ms)):
+        arr = np.zeros((height, width, 3), dtype=np.uint8)
+        for y in range(height):
+            for x in range(width):
+                arr[y, x, 0] = (idx * 41 + y * 19 + x * 7) % 256
+                arr[y, x, 1] = (idx * 17 + y * 29 + x * 11 + 50) % 256
+                arr[y, x, 2] = (idx * 23 + y * 13 + x * 31 + 100) % 256
+        frames.append(arr)
+    stacked = np.stack(frames)
+
+    sample_rate = 48_000
+    total_samples = sample_rate // 2
+    samples_i16 = (
+        np.sin(2 * np.pi * 440.0 * np.arange(total_samples) / sample_rate) * 16_000
+    ).astype(np.int16)
+
+    buf = io.BytesIO()
+    with av.open(buf, mode="w", format="matroska") as out:
+        vstream = cast(Any, out.add_stream("ffv1", rate=25))
+        vstream.width = width
+        vstream.height = height
+        vstream.pix_fmt = "bgr0"
+        vstream.codec_context.time_base = Fraction(1, 1000)
+        astream = cast(Any, out.add_stream("flac", rate=sample_rate))
+        astream.layout = "mono"
+
+        for t_ms, arr in zip(pts_ms, stacked, strict=True):
+            vf = av.VideoFrame.from_ndarray(arr, format="rgb24").reformat(format="bgr0")
+            vf.time_base = Fraction(1, 1000)
+            vf.pts = t_ms
+            for pkt in vstream.encode(vf):
+                out.mux(pkt)
+        for pkt in vstream.encode():
+            out.mux(pkt)
+
+        pos = 0
+        while pos < total_samples:
+            chunk = samples_i16[pos : pos + 1024]
+            af = av.AudioFrame.from_ndarray(chunk[None, :], format="s16", layout="mono")
+            af.sample_rate = sample_rate
+            af.time_base = Fraction(1, sample_rate)
+            af.pts = pos
+            for pkt in astream.encode(af):
+                out.mux(pkt)
+            pos += len(chunk)
+        for pkt in astream.encode():
+            out.mux(pkt)
+    return buf.getvalue(), stacked
+
+
+def test_video_flip_and_quarter_turns_preserve_vfr_timestamps_and_audio() -> None:
+    from dinkster_values import (
+        apply_media_edits_eager,
+        crop_edit,
+        decode_video,
+        encode_video,
+        flip_edit,
+        rotate_90_edit,
+        video_fingerprint,
+    )
+    from dinkster_video_runtime.renditions import render_frame, render_preview
+    from dinkster_video_runtime.runtime import iter_video_audio, iter_video_pixels
+    from PIL import Image
+
+    mkv_bytes, frames_u8 = _vfr_audio_clip()
+    base = video_from_source(mkv_bytes)
+    base_facts = effective_video_facts(base)
+    base_pts = [t for t, _ in iter_video_pixels(base)]
+    assert base_pts == [Fraction(ms, 1000) for ms in (0, 40, 140, 190, 350)]
+    base_audio = [(t, f.to_ndarray()) for t, f in iter_video_audio(base)]
+    base_audio_cat = np.concatenate([chunk for _, chunk in base_audio], axis=1)
+
+    # Noncommuting chain: crop -> flip(H) -> rotate_90(1) swaps (10, 6) -> (6, 10).
+    edited = edit_video(base, {"crop": {"x": 2, "y": 2, "width": 10, "height": 6}})
+    edited = edit_video(edited, {"flip": {"horizontal": True}})
+    edited = edit_video(edited, {"rotate_90": {"clockwise": 1}})
+
+    facts = effective_video_facts(edited)
+    assert (facts["width"], facts["height"]) == (6, 10)
+    assert facts["duration"] == base_facts["duration"]
+    assert facts["fps"] == base_facts["fps"]
+    assert facts["frame_count"] == base_facts["frame_count"]
+
+    expected = apply_media_edits_eager(
+        frames_u8.astype(np.float32) / 255.0,
+        [crop_edit(2, 2, 10, 6), flip_edit(horizontal=True), rotate_90_edit(1)],
+    )
+    edit_frames = list(iter_video_pixels(edited))
+    assert [t for t, _ in edit_frames] == base_pts
+    np.testing.assert_array_equal(np.stack([p for _, p in edit_frames]), expected)
+
+    edit_audio = [(t, f.to_ndarray()) for t, f in iter_video_audio(edited)]
+    assert [t for t, _ in edit_audio] == [t for t, _ in base_audio]
+    np.testing.assert_array_equal(
+        np.concatenate([chunk for _, chunk in edit_audio], axis=1), base_audio_cat
+    )
+
+    # Opposite order (rotate_90 -> flip -> crop) must yield distinct pixels on asymmetric input.
+    swapped = edit_video(base, {"rotate_90": {"clockwise": 1}})
+    swapped = edit_video(swapped, {"flip": {"horizontal": True}})
+    swapped = edit_video(swapped, {"crop": {"x": 2, "y": 2, "width": 6, "height": 10}})
+    swapped_pixels = np.stack([p for _, p in iter_video_pixels(swapped)])
+    assert not np.array_equal(swapped_pixels, expected)
+
+    # Lossless save preserves exact irregular timestamps, oriented pixels, and audio.
+    saved = io.BytesIO()
+    save_video_stream(edited, saved, container="mkv", codec="ffv1")
+    reloaded = video_from_source(saved.getvalue())
+    reloaded_frames = list(iter_video_pixels(reloaded))
+    assert [t for t, _ in reloaded_frames] == base_pts
+    np.testing.assert_array_equal(np.stack([p for _, p in reloaded_frames]), expected)
+    reloaded_audio = np.concatenate([f.to_ndarray() for _, f in iter_video_audio(reloaded)], axis=1)
+    assert reloaded_audio.shape[1] >= base_audio_cat.shape[1]
+    np.testing.assert_allclose(
+        reloaded_audio[:, : base_audio_cat.shape[1]], base_audio_cat, atol=1e-4
+    )
+
+    # Wire round-trip, canonical fingerprint, and frame/preview renditions.
+    decoded = decode_video(encode_video(edited))
+    fp = video_fingerprint(VIDEO_TYPE)
+    assert fp(edited) == fp(decoded)
+    assert fp(edit_video(base, {"flip": {"horizontal": True}})) == fp(
+        edit_video(base, {"flip": {"horizontal": True, "vertical": False}})
+    )
+    rendition = render_frame(edited, {"frame": "2"})
+    assert rendition.frame_index == 2
+    assert rendition.frame_time == float(Fraction(140, 1000))
+    with Image.open(io.BytesIO(rendition.data)) as img:
+        assert img.size == (6, 10)
+    assert len(render_preview(edited)) > 0
+
+
+def test_timeline_video_flip_and_rotate_90_canonicalize_and_validate(tmp_path: Path) -> None:
+    from dinkster_assets import AssetRef, AssetVault, digest_bytes
+    from dinkster_values import video_fingerprint
+    from dinkster_values.timeline_video import TimelineVideo
+    from dinkster_values.video_document import video_reference
+    from dinkster_video_runtime.document import clip, make, mutate
+
+    mkv_bytes, _ = _vfr_audio_clip()
+    vault = AssetVault(tmp_path / "vault")
+    digest = digest_bytes(mkv_bytes)
+    with vault.writer(digest) as writer:
+        writer.write(mkv_bytes)
+        writer.commit()
+    ref = AssetRef(digest, "clip.mkv", len(mkv_bytes), resolver=vault)
+    video = video_from_source(ref)
+
+    doc = make(width=12, height=8, rate=25, clips=[clip("video", duration=0.5)])
+    doc = mutate(doc, "bind_source", {"source": "video", "reference": video_reference(video)})
+    tl = TimelineVideo(doc, lambda wire: AssetRef.from_wire(wire, vault))
+
+    fp = video_fingerprint(VIDEO_TYPE)
+    short_flip = edit_video(tl, {"flip": {"horizontal": True}})
+    full_flip = edit_video(tl, {"flip": {"horizontal": True, "vertical": False}})
+    assert fp(short_flip) == fp(full_flip)
+
+    rotated = edit_video(short_flip, {"rotate_90": {"clockwise": 3}})
+    facts = effective_video_facts(rotated)
+    assert (facts["width"], facts["height"]) == (8, 12)
+    assert facts["duration"] == Fraction(1, 2)
+
+    with pytest.raises(ValueError):
+        edit_video(tl, {"rotate_90": {"clockwise": 4}})
+    with pytest.raises(ValueError):
+        edit_video(tl, {"flip": {"unknown": True}})

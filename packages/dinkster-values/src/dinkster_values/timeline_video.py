@@ -49,7 +49,9 @@ def timeline_plan(value: object) -> dict[str, object]:
     if not isinstance(edits, list) or any(
         "concat" in mapping(edit, "edit") for edit in cast(list[object], edits)
     ):
-        raise ValueError("timeline presentation edits require trim, frames, crop or scale")
+        raise ValueError(
+            "timeline presentation edits require trim, frames, crop, scale, flip or rotate_90"
+        )
     normalized: list[dict[str, object]] = []
     for raw in cast(list[object], edits):
         edit = dict(mapping(raw, "edit"))
