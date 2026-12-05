@@ -1157,6 +1157,41 @@ class InProcessWorker:
         except ValueError as exc:
             raise InputCoercionError(f"input '{input_id}': {exc}") from exc
 
+    def _convert_input_object(
+        self,
+        type_id: str,
+        obj: object,
+        *,
+        accepts_storage: bool,
+        accepts_edits: bool,
+    ) -> object:
+        from dinkster_values import parse_list_type_id
+        from dinkster_values.image_edits import is_edited_media
+        from dinkster_values.storage import image_storage_input
+
+        if accepts_edits:
+            if accepts_storage:
+                return obj.resolve() if isinstance(obj, Value) else obj
+            resolved = obj.resolve() if isinstance(obj, Value) else obj
+            if is_edited_media(resolved):
+                return resolved
+            if isinstance(resolved, (list, tuple)):
+                items = cast("list[object] | tuple[object, ...]", resolved)
+                if any(is_edited_media(item) for item in items):
+                    element_type = parse_list_type_id(type_id) or type_id
+                    converted: list[object] = [
+                        item
+                        if is_edited_media(item)
+                        else self._registry.input_object(element_type, item)
+                        for item in items
+                    ]
+                    return tuple(converted) if isinstance(resolved, tuple) else converted
+            return self._registry.input_object(type_id, obj)
+        if accepts_storage:
+            resolved = obj.resolve() if isinstance(obj, Value) else obj
+            return image_storage_input(resolved)
+        return self._registry.input_object(type_id, obj)
+
     def _unwrap_value(self, invocation: Invocation, input_id: str, value: Value) -> object:
         """The plain object node code receives for one input: the resolved
         payload - or, when the value is asset-typed and the declared input
@@ -1173,18 +1208,22 @@ class InProcessWorker:
         if contains_records(spec.type):
             try:
                 projected = project_record_value(spec.type, value)
-                return (
-                    projected.resolve()
-                    if spec.accepts_storage
-                    else self._registry.input_object(projected.type_id, projected)
+                return self._convert_input_object(
+                    projected.type_id,
+                    projected,
+                    accepts_storage=spec.accepts_storage,
+                    accepts_edits=spec.accepts_edits,
                 )
             except TypeError as exc:
                 raise InputCoercionError(f"input '{input_id}': {exc}") from exc
 
         def input_object(type_id: str, obj: object) -> object:
-            if spec.accepts_storage:
-                return obj.resolve() if isinstance(obj, Value) else obj
-            return self._registry.input_object(type_id, obj)
+            return self._convert_input_object(
+                type_id,
+                obj,
+                accepts_storage=spec.accepts_storage,
+                accepts_edits=spec.accepts_edits,
+            )
 
         if spec.type.accepts_concrete(value.type_id):
             return input_object(value.type_id, value)

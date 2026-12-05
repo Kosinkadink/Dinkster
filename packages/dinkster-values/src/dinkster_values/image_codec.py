@@ -35,32 +35,48 @@ import zlib
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, cast
 
+from .limits import MEDIA_HEADER_LIMIT, MEDIA_INLINE_LIMIT
+from .media_edits import (
+    MASK_INTERPRETATIONS,
+    MEDIA_INTERPRETER_VERSION,
+    MEDIA_RECIPE_VERSION,
+)
 from .model import stable_hash
 from .registry import BufferEncoding, InvalidRenditionRequest
+from .resources import COST_META_KEY
 from .storage import array_storage_meta, image_input, storage_array, storage_dtype
 
 __all__ = [
     "IMAGE_BATCH_MERGER_ID",
+    "IMAGE_EDIT_MAGIC",
     "IMAGE_FILE_DECODER_ID",
+    "MASK_EDIT_MAGIC",
     "PNG_CONTAINER_VERSION",
     "annotate_image",
     "annotate_mask",
     "copy_media_semantics",
     "decode_image_array",
     "decode_image_file",
+    "decode_mask_array",
     "encode_canonical_png",
     "encode_image_array",
     "image_array_fingerprint",
     "image_array_meta",
+    "image_encoded_meta",
     "mask_array_meta",
     "media_semantics",
     "merge_image_batches",
     "prepare_image_array_encoding",
     "render_image_png",
     "render_mask_png",
+    "validate_image_encoded",
 ]
 
 PNG_CONTAINER_VERSION = "stored-v1"
+IMAGE_EDIT_MAGIC = b"DINKSTER-IMAGE\x02"
+MASK_EDIT_MAGIC = b"DINKSTER-MASK\x02"
+_IMAGE_EDIT_PREFIX = b"DINKSTER-IMAGE"
+_MASK_EDIT_PREFIX = b"DINKSTER-MASK"
 
 
 def _numpy() -> Any:
@@ -98,11 +114,11 @@ def image_color(value: object = None) -> dict[str, object]:
     return color
 
 
-def _canonical_semantics(value: object, shape: tuple[int, ...]) -> dict[str, object]:
+def canonical_media_semantics(value: object, shape: tuple[int, ...]) -> dict[str, object]:
     if not isinstance(value, Mapping):
         raise ValueError("media semantics must be an object")
     metadata = dict(cast("Mapping[str, object]", value))
-    if set(metadata) - {"alpha", "color", "polarity", "semantic"}:
+    if set(metadata) - {"alpha", "color", "polarity", "semantic", "interpretation"}:
         raise ValueError("unknown media semantic field")
     alpha = metadata.get("alpha")
     if alpha is not None:
@@ -128,25 +144,43 @@ def _canonical_semantics(value: object, shape: tuple[int, ...]) -> dict[str, obj
             raise ValueError("invalid mask semantic")
         if metadata["semantic"] == "selection":
             metadata.pop("semantic")
-    if ("polarity" in metadata or "semantic" in metadata) and (
+    if "interpretation" in metadata:
+        if metadata["interpretation"] not in MASK_INTERPRETATIONS:
+            raise ValueError("invalid mask interpretation")
+        if metadata["interpretation"] == "soft":
+            metadata.pop("interpretation")
+    if ("polarity" in metadata or "semantic" in metadata or "interpretation" in metadata) and (
         "alpha" in metadata or "color" in metadata
     ):
         raise ValueError("image and mask semantics cannot be combined")
     return metadata
 
 
+_canonical_semantics = canonical_media_semantics
+
+
 def _shape(obj: object) -> tuple[int, ...]:
     shape = getattr(obj, "shape", None)
-    return tuple(int(n) for n in (_as_array(obj).shape if shape is None else shape))
+    if shape is None:
+        return tuple(int(n) for n in _as_array(obj).shape)
+    return tuple(0 if n is None else int(n) for n in shape)
 
 
 def media_semantics(obj: object) -> dict[str, object]:
     """Explicit semantics of this object; array operations do not infer new claims."""
+    from .image_edits import EditedMedia
+
+    if isinstance(obj, EditedMedia):
+        return obj.plain_semantics()
     return _canonical_semantics(getattr(obj, "_dinkster_media", {}), _shape(obj))
 
 
 def _annotate(obj: object, metadata: Mapping[str, object]) -> Any:
+    from .image_edits import EditedMedia
+
     canonical = _canonical_semantics(metadata, _shape(obj))
+    if isinstance(obj, EditedMedia):
+        return obj.with_semantics(canonical)
     if hasattr(obj, "detach"):
         # A new tensor view avoids changing annotations on an aliased input.
         result = cast("Any", obj).view_as(obj)
@@ -169,8 +203,17 @@ def annotate_image(
     return _annotate(obj, metadata)
 
 
-def annotate_mask(obj: object, *, polarity: str = "coverage", semantic: str = "selection") -> Any:
-    return _annotate(obj, {"polarity": polarity, "semantic": semantic})
+def annotate_mask(
+    obj: object,
+    *,
+    polarity: str = "coverage",
+    semantic: str = "selection",
+    interpretation: str = "soft",
+) -> Any:
+    return _annotate(
+        obj,
+        {"polarity": polarity, "semantic": semantic, "interpretation": interpretation},
+    )
 
 
 def copy_media_semantics(source: object, result: object) -> Any:
@@ -196,8 +239,351 @@ def _media_trailer(obj: object) -> bytes:
     return _MEDIA_MAGIC + struct.pack("<I", len(data)) + data if data else b""
 
 
+def _reject_nonfinite(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant in media recipe: {token}")
+
+
+def _is_v2_recipe_bytes(data: bytes | memoryview) -> bool:
+    prefix = bytes(data[: len(IMAGE_EDIT_MAGIC)])
+    return prefix.startswith(_IMAGE_EDIT_PREFIX) or prefix.startswith(_MASK_EDIT_PREFIX)
+
+
+def _v2_magic_and_kind(data: bytes | memoryview) -> tuple[bytes, str]:
+    prefix = bytes(data[: len(IMAGE_EDIT_MAGIC)])
+    if prefix.startswith(IMAGE_EDIT_MAGIC):
+        return IMAGE_EDIT_MAGIC, "image"
+    if prefix.startswith(MASK_EDIT_MAGIC):
+        return MASK_EDIT_MAGIC, "mask"
+    raise ValueError("unsupported media recipe wire version")
+
+
+def _encode_probe_value(value: object) -> object:
+    from fractions import Fraction
+
+    if isinstance(value, Fraction):
+        return [value.numerator, value.denominator]
+    if isinstance(value, Mapping):
+        return {
+            str(k): _encode_probe_value(v)
+            for k, v in cast("Mapping[object, object]", value).items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_encode_probe_value(item) for item in cast("Sequence[object]", value)]
+    return value
+
+
+def _encode_probe_wire(probe: Mapping[str, object]) -> dict[str, object]:
+    return cast("dict[str, object]", _encode_probe_value(probe))
+
+
+def _decode_rational_field(val: object, field: str) -> object:
+    from fractions import Fraction
+
+    if val is None:
+        return None
+    if isinstance(val, list):
+        pair = cast("list[object]", val)
+        if len(pair) == 2:
+            num, den = pair[0], pair[1]
+            if type(num) is not int or type(den) is not int or den <= 0:
+                raise ValueError(f"invalid rational probe field {field}")
+            return Fraction(num, den)
+        raise ValueError(f"invalid rational probe field {field}")
+    if type(val) is int:
+        return Fraction(val, 1)
+    raise ValueError(f"invalid rational probe field {field}")
+
+
+def _decode_probe_wire(raw: Mapping[str, object]) -> dict[str, object]:
+    result = dict(raw)
+    for key in ("duration", "fps", "start_time", "time_base"):
+        if key in result:
+            result[key] = _decode_rational_field(result[key], key)
+    if "audio" in result:
+        raw_audio = result["audio"]
+        if not isinstance(raw_audio, list):
+            raise ValueError("VIDEO audio probe must be a list")
+        decoded_audio: list[dict[str, object]] = []
+        for item in cast("list[object]", raw_audio):
+            if not isinstance(item, Mapping):
+                raise ValueError("VIDEO audio probe entry must be an object")
+            stream = {str(k): v for k, v in cast("Mapping[object, object]", item).items()}
+            for key in ("time_base", "start_time", "duration"):
+                if key in stream:
+                    stream[key] = _decode_rational_field(stream[key], f"audio.{key}")
+            decoded_audio.append(stream)
+        result["audio"] = decoded_audio
+    return result
+
+
+def _encode_edited_media(obj: Any) -> bytes:
+    from .image_edits import ArrayPixelSource, EditedMedia, VideoFileSource
+
+    assert isinstance(obj, EditedMedia)
+    magic = MASK_EDIT_MAGIC if obj.kind == "mask" else IMAGE_EDIT_MAGIC
+    source = obj.source
+    tail = b""
+
+    if isinstance(source, VideoFileSource):
+        src_wire: dict[str, object] = {
+            "kind": "video",
+            "probe": _encode_probe_wire(source.probe),
+            "channel": source.channel,
+        }
+        if source.clip_start_frame:
+            src_wire["clip_start_frame"] = source.clip_start_frame
+        if source.clip_frame_count is not None:
+            src_wire["clip_frame_count"] = source.clip_frame_count
+        if source.source_indices is not None:
+            src_wire["source_indices"] = list(source.source_indices)
+        if isinstance(source.source, bytes):
+            if len(source.source) > MEDIA_INLINE_LIMIT:
+                raise ValueError(f"inline video source exceeds {MEDIA_INLINE_LIMIT} bytes")
+            src_wire["inline_bytes"] = len(source.source)
+            tail = source.source
+        else:
+            src_wire["asset"] = source.asset_wire()
+    else:
+        assert isinstance(source, ArrayPixelSource)
+        src_wire = {
+            "kind": "array",
+            "shape": list(source.shape),
+            "storage_dtype": source.storage_dtype,
+            "dtype": source.dtype,
+            "fortran_order": source.fortran_order,
+        }
+        if source.asset is not None:
+            src_wire["asset"] = source.asset_wire()
+            src_wire["data_offset"] = source.data_offset
+        elif source.inline_npy is not None:
+            src_wire["inline_npy"] = len(source.inline_npy)
+            src_wire["data_offset"] = source.data_offset
+            tail = source.inline_npy
+        else:
+            if source.nbytes > MEDIA_INLINE_LIMIT:
+                raise ValueError(
+                    "large array-backed edited media must be published "
+                    "to an AssetRef before encoding"
+                )
+            np = _numpy()
+            from .image_edits import storage_numpy_dtype
+
+            assert source.raw_bytes is not None
+            arr_view = np.frombuffer(
+                source.raw_bytes, dtype=storage_numpy_dtype(source.storage_dtype)
+            ).reshape(source.shape)
+            buf = io.BytesIO()
+            np.save(buf, arr_view, allow_pickle=False)
+            tail = buf.getvalue()
+            if len(tail) > MEDIA_INLINE_LIMIT:
+                raise ValueError(
+                    "inline array-backed edited media exceeds "
+                    "MEDIA_INLINE_LIMIT; publish to an AssetRef"
+                )
+            _, _, _, offset = _array_header(tail)
+            src_wire["inline_npy"] = len(tail)
+            src_wire["data_offset"] = offset
+
+    header: dict[str, object] = {
+        "version": MEDIA_RECIPE_VERSION,
+        "kind": obj.kind,
+        "interpreter_version": MEDIA_INTERPRETER_VERSION,
+        "source": src_wire,
+        "semantics": obj.plain_semantics(),
+        "edits": obj.plain_edits(),
+    }
+    header_bytes = json.dumps(
+        header, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode("utf-8")
+    if len(header_bytes) > MEDIA_HEADER_LIMIT:
+        raise ValueError(f"media recipe header exceeds {MEDIA_HEADER_LIMIT} bytes")
+    return magic + struct.pack("<I", len(header_bytes)) + header_bytes + tail
+
+
+def _decode_edited_media(data: bytes | memoryview, *, expected_kind: str | None = None) -> Any:
+    from .image_edits import (
+        ArrayPixelSource,
+        EditedImage,
+        EditedMask,
+        VideoFileSource,
+        storage_numpy_dtype,
+    )
+
+    magic, magic_kind = _v2_magic_and_kind(data)
+    if expected_kind is not None and magic_kind != expected_kind:
+        raise ValueError(
+            f"encoded media kind '{magic_kind}' does not match expected '{expected_kind}'"
+        )
+    header_prefix = len(magic) + 4
+    if len(data) < header_prefix:
+        raise ValueError("truncated media recipe header")
+    header_len = struct.unpack("<I", bytes(data[len(magic) : header_prefix]))[0]
+    if header_len > MEDIA_HEADER_LIMIT or header_prefix + header_len > len(data):
+        raise ValueError("media recipe header length is out of bounds")
+    try:
+        raw_header = cast(
+            object,
+            json.loads(
+                bytes(data[header_prefix : header_prefix + header_len]).decode("utf-8"),
+                object_pairs_hook=_unique_pairs,
+                parse_constant=_reject_nonfinite,
+            ),
+        )
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ValueError("invalid media recipe JSON") from exc
+    if not isinstance(raw_header, dict):
+        raise ValueError("media recipe header must be an object")
+    header = cast("dict[str, object]", raw_header)
+    required = {"version", "kind", "interpreter_version", "source", "semantics", "edits"}
+    if set(header) != required:
+        raise ValueError("media recipe header has missing or unknown fields")
+    if type(header["version"]) is not int or header["version"] != MEDIA_RECIPE_VERSION:
+        raise ValueError(f"unsupported media recipe version: {header['version']!r}")
+    if (
+        type(header["interpreter_version"]) is not int
+        or header["interpreter_version"] != MEDIA_INTERPRETER_VERSION
+    ):
+        raise ValueError(
+            f"unsupported media interpreter version: {header['interpreter_version']!r}"
+        )
+    if header["kind"] != magic_kind:
+        raise ValueError("media recipe kind does not match wire magic")
+
+    tail = bytes(data[header_prefix + header_len :])
+    raw_src = header["source"]
+    if not isinstance(raw_src, dict):
+        raise ValueError("media recipe source must be an object")
+    src_obj = cast("dict[str, object]", raw_src)
+    src_kind = src_obj.get("kind")
+    if src_kind == "video":
+        allowed = {
+            "kind",
+            "asset",
+            "inline_bytes",
+            "probe",
+            "channel",
+            "clip_start_frame",
+            "clip_frame_count",
+            "source_indices",
+        }
+        if set(src_obj) - allowed:
+            raise ValueError("video media source contains unknown fields")
+        has_asset = "asset" in src_obj
+        has_inline = "inline_bytes" in src_obj
+        if has_asset == has_inline:
+            raise ValueError("video media source requires exactly one of asset or inline_bytes")
+        if has_inline:
+            n = src_obj["inline_bytes"]
+            if type(n) is not int or n < 0 or n > MEDIA_INLINE_LIMIT or len(tail) != n:
+                raise ValueError("invalid inline video payload size")
+            raw_source: object = tail
+        else:
+            if tail:
+                raise ValueError("asset-backed media recipe must not carry trailing bytes")
+            raw_source = src_obj["asset"]
+        raw_probe = src_obj.get("probe")
+        if not isinstance(raw_probe, dict):
+            raise ValueError("video media source requires probe object")
+        raw_indices = src_obj.get("source_indices")
+        if raw_indices is not None:
+            if not isinstance(raw_indices, list):
+                raise ValueError("source_indices must be a list")
+            indices_list = cast("list[object]", raw_indices)
+            if any(type(item) is not int for item in indices_list):
+                raise ValueError("source_indices entries must be integers")
+            indices_tuple: tuple[int, ...] | None = tuple(cast("list[int]", indices_list))
+        else:
+            indices_tuple = None
+        source: VideoFileSource | ArrayPixelSource = VideoFileSource(
+            source=raw_source,
+            probe=_decode_probe_wire(cast("dict[str, object]", raw_probe)),
+            channel=cast(str, src_obj.get("channel", "rgb")),
+            clip_start_frame=cast(int, src_obj.get("clip_start_frame", 0)),
+            clip_frame_count=cast("int | None", src_obj.get("clip_frame_count")),
+            source_indices=indices_tuple,
+        )
+    elif src_kind == "array":
+        allowed = {
+            "kind",
+            "asset",
+            "inline_npy",
+            "shape",
+            "storage_dtype",
+            "dtype",
+            "data_offset",
+            "fortran_order",
+        }
+        if set(src_obj) - allowed:
+            raise ValueError("array media source contains unknown fields")
+        has_asset = "asset" in src_obj
+        has_inline = "inline_npy" in src_obj
+        if has_asset == has_inline:
+            raise ValueError("array media source requires exactly one of asset or inline_npy")
+        raw_shape = src_obj.get("shape")
+        if not isinstance(raw_shape, list):
+            raise ValueError("array media source requires shape list")
+        shape_list = cast("list[object]", raw_shape)
+        if any(type(item) is not int for item in shape_list):
+            raise ValueError("array media source shape must contain integers")
+        shape = tuple(cast("list[int]", shape_list))
+        storage_kind = src_obj.get("storage_dtype")
+        dtype_name = src_obj.get("dtype")
+        data_offset = src_obj.get("data_offset")
+        fortran_order = src_obj.get("fortran_order")
+        if not isinstance(storage_kind, str) or not isinstance(dtype_name, str):
+            raise ValueError("array media source requires string storage_dtype and dtype")
+        if type(fortran_order) is not bool or type(data_offset) is not int:
+            raise ValueError("array media source requires bool fortran_order and int data_offset")
+        if has_inline:
+            n = src_obj["inline_npy"]
+            if type(n) is not int or n < 16 or n > MEDIA_INLINE_LIMIT or len(tail) != n:
+                raise ValueError("invalid inline_npy payload size")
+            hdr_shape, hdr_fortran, hdr_dtype, hdr_offset = read_npy_header(tail)
+            if (
+                hdr_shape != shape
+                or hdr_fortran != fortran_order
+                or hdr_dtype != storage_numpy_dtype(storage_kind)
+                or hdr_offset != data_offset
+            ):
+                raise ValueError("inline .npy header does not match array source descriptor")
+            source = ArrayPixelSource(
+                shape=shape,
+                storage_dtype=storage_kind,
+                dtype=dtype_name,
+                inline_npy=tail,
+                data_offset=data_offset,
+                fortran_order=fortran_order,
+            )
+        else:
+            if tail:
+                raise ValueError("asset-backed media recipe must not carry trailing bytes")
+            source = ArrayPixelSource(
+                shape=shape,
+                storage_dtype=storage_kind,
+                dtype=dtype_name,
+                asset=src_obj["asset"],
+                data_offset=data_offset,
+                fortran_order=fortran_order,
+            )
+    else:
+        raise ValueError(f"unsupported media source kind: {src_kind!r}")
+
+    raw_edits = header["edits"]
+    raw_semantics = header["semantics"]
+    if not isinstance(raw_edits, list) or not isinstance(raw_semantics, dict):
+        raise ValueError("media recipe edits must be a list and semantics must be an object")
+    edits = cast("list[Mapping[str, object]]", raw_edits)
+    semantics = cast("dict[str, object]", raw_semantics)
+    cls = EditedMask if magic_kind == "mask" else EditedImage
+    return cls(source=source, edits=tuple(edits), semantics=semantics)
+
+
 def encode_image_array(obj: object) -> bytes:
-    """Image array (numpy, or any torch-tensor-shaped object) -> npy bytes."""
+    """Image/mask array or EditedImage/EditedMask -> portable wire bytes."""
+    from .image_edits import EditedMedia
+
+    if isinstance(obj, EditedMedia):
+        return _encode_edited_media(obj)
     np = _numpy()
     buffer = io.BytesIO()
     np.save(buffer, _as_array(obj), allow_pickle=False)  # pyright: ignore[reportUnknownMemberType]
@@ -231,7 +617,23 @@ class _BufferSink:
 
 
 def prepare_image_array_encoding(obj: object) -> BufferEncoding:
-    """Prepare the exact npy encoding for a direct caller-owned write."""
+    """Prepare the exact wire encoding for a direct caller-owned write."""
+    from .image_edits import EditedMedia
+
+    if isinstance(obj, EditedMedia):
+        encoded = _encode_edited_media(obj)
+        size = len(encoded)
+
+        def write_v2(buffer: memoryview) -> int:
+            if buffer.nbytes != size:
+                raise ValueError(
+                    f"media recipe encoding needs a {size}-byte buffer, got {buffer.nbytes}"
+                )
+            buffer[:] = encoded
+            return size
+
+        return BufferEncoding(size=size, write=write_v2)
+
     np = _numpy()
     array = _as_array(obj)
     if array.dtype.hasobject:
@@ -287,7 +689,7 @@ def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def _array_header(data: bytes | memoryview) -> tuple[tuple[int, ...], bool, Any, int]:
+def read_npy_header(data: bytes | memoryview) -> tuple[tuple[int, ...], bool, Any, int]:
     np = _numpy()
     stream = io.BytesIO(data[:10_032])
     version = np.lib.format.read_magic(stream)
@@ -298,6 +700,9 @@ def _array_header(data: bytes | memoryview) -> tuple[tuple[int, ...], bool, Any,
     if dtype.hasobject or any(type(n) is not int or n < 0 for n in shape):
         raise ValueError("invalid media array header")
     return tuple(shape), bool(fortran), dtype, stream.tell()
+
+
+_array_header = read_npy_header
 
 
 def _encoded_parts(data: bytes | memoryview) -> tuple[tuple[int, ...], Any, dict[str, object]]:
@@ -324,19 +729,158 @@ def _encoded_parts(data: bytes | memoryview) -> tuple[tuple[int, ...], Any, dict
 
 
 def decode_image_array(data: bytes) -> object:
-    """Validate header and semantics before allocating the array."""
+    """Validate header and semantics before allocating the array or recipe."""
+    if _is_v2_recipe_bytes(data):
+        return _decode_edited_media(data)
     _, _, metadata = _encoded_parts(data)
     array = _numpy().load(io.BytesIO(data), allow_pickle=False)
     return _annotate(array, metadata) if metadata else array
 
 
+def decode_mask_array(data: bytes) -> object:
+    """Validate and decode a MASK payload, enforcing mask kind on v2 recipes."""
+    if _is_v2_recipe_bytes(data):
+        return _decode_edited_media(data, expected_kind="mask")
+    _, _, metadata = _encoded_parts(data)
+    array = _numpy().load(io.BytesIO(data), allow_pickle=False)
+    return _annotate(array, metadata) if metadata else array
+
+
+def _edited_media_fingerprint(type_id: str, obj: Any) -> str:
+    from .image_edits import ArrayPixelSource, VideoFileSource
+
+    source = obj.source
+    parts: list[bytes | memoryview] = [
+        b"dinkster-media-v2",
+        type_id.encode("utf-8"),
+        obj.kind.encode("utf-8"),
+        f"rv={MEDIA_RECIPE_VERSION};iv={MEDIA_INTERPRETER_VERSION}".encode(),
+    ]
+    if isinstance(source, VideoFileSource):
+        parts.append(b"video")
+        if isinstance(source.source, bytes):
+            parts.append(stable_hash([source.source]).encode("utf-8"))
+        else:
+            wire = source.asset_wire()
+            assert wire is not None
+            parts.append(cast(str, wire["digest"]).encode("utf-8"))
+        meta_json = json.dumps(
+            {
+                "probe": _encode_probe_wire(source.probe),
+                "channel": source.channel,
+                "clip_start_frame": source.clip_start_frame,
+                "clip_frame_count": source.clip_frame_count,
+                "source_indices": list(source.source_indices)
+                if source.source_indices is not None
+                else None,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+        parts.append(meta_json)
+    else:
+        assert isinstance(source, ArrayPixelSource)
+        parts.append(b"array")
+        if source.asset is not None:
+            wire = source.asset_wire()
+            assert wire is not None
+            parts.append(cast(str, wire["digest"]).encode("utf-8"))
+            parts.append(
+                json.dumps(
+                    {
+                        "shape": list(source.shape),
+                        "storage_dtype": source.storage_dtype,
+                        "dtype": source.dtype,
+                        "data_offset": source.data_offset,
+                        "fortran_order": source.fortran_order,
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            )
+        elif source.inline_npy is not None:
+            parts.append(b"inline")
+            parts.append(stable_hash([source.inline_npy]).encode("utf-8"))
+            parts.append(
+                json.dumps(
+                    {
+                        "shape": list(source.shape),
+                        "storage_dtype": source.storage_dtype,
+                        "dtype": source.dtype,
+                        "data_offset": source.data_offset,
+                        "fortran_order": source.fortran_order,
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            )
+        else:
+            # Small in-memory arrays hash the exact inline .npy representation so
+            # fingerprints are identical before and after wire round-trip.
+            np = _numpy()
+            from .image_edits import storage_numpy_dtype
+
+            assert source.raw_bytes is not None
+            arr = np.frombuffer(
+                source.raw_bytes, dtype=storage_numpy_dtype(source.storage_dtype)
+            ).reshape(source.shape)
+            if source.nbytes <= MEDIA_INLINE_LIMIT:
+                buf = io.BytesIO()
+                np.save(buf, arr, allow_pickle=False)
+                npy_bytes = buf.getvalue()
+                if len(npy_bytes) <= MEDIA_INLINE_LIMIT:
+                    _, _, _, offset = _array_header(npy_bytes)
+                    parts.append(b"inline")
+                    parts.append(stable_hash([npy_bytes]).encode("utf-8"))
+                    parts.append(
+                        json.dumps(
+                            {
+                                "shape": list(source.shape),
+                                "storage_dtype": source.storage_dtype,
+                                "dtype": source.dtype,
+                                "data_offset": offset,
+                                "fortran_order": source.fortran_order,
+                            },
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        ).encode("utf-8")
+                    )
+                else:
+                    parts.append(b"mem")
+                    parts.append(str(arr.dtype).encode("utf-8"))
+                    parts.append(repr(arr.shape).encode("utf-8"))
+                    parts.append(memoryview(arr).cast("B"))
+            else:
+                parts.append(b"mem")
+                parts.append(str(arr.dtype).encode("utf-8"))
+                parts.append(repr(arr.shape).encode("utf-8"))
+                parts.append(memoryview(arr).cast("B"))
+
+    recipe_json = json.dumps(
+        {
+            "semantics": obj.plain_semantics(),
+            "edits": obj.plain_edits(),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    parts.append(recipe_json)
+    return stable_hash(parts)
+
+
 def image_array_fingerprint(type_id: str) -> Callable[[object], str]:
-    """A FingerprintFn hashing dtype, shape and raw data under ``type_id``.
+    """A FingerprintFn hashing dtype, shape and raw data (or v2 recipe) under ``type_id``.
 
     Faster than the default (no npy header round trip per wrap) and
     identical whichever runtime form (torch or numpy) the process holds."""
 
     def fingerprint(obj: object) -> str:
+        from .image_edits import EditedMedia
+
+        if isinstance(obj, EditedMedia):
+            return _edited_media_fingerprint(type_id, obj)
         np = _numpy()
         array = np.ascontiguousarray(_as_array(obj))
         semantics = _semantic_bytes(obj)
@@ -364,7 +908,30 @@ def image_array_meta(obj: object) -> Mapping[str, object]:
     return _resident_array_meta(obj, mask=False)
 
 
+def _edited_media_meta(obj: Any, *, mask: bool) -> dict[str, object]:
+    if (obj.kind == "mask") != mask:
+        raise ValueError(
+            f"media kind '{obj.kind}' does not match expected {'mask' if mask else 'image'}"
+        )
+    sem = obj.plain_semantics()
+    base = _array_meta(obj.shape, "float32", sem, mask=mask)
+    if mask:
+        base["interpretation"] = obj.mask_interpretation or "soft"
+    base["storage_dtype"] = obj.storage_dtype
+    base["value_range"] = [0.0, 1.0]
+    base["codec_version"] = 2
+    base["source_kind"] = obj.source_kind
+    base["edit_count"] = len(obj.edits)
+    base["asset_refs"] = obj.asset_refs
+    base[COST_META_KEY] = {"ram": obj.recipe_ram_bytes() + obj.source.resident_ram_bytes()}
+    return base
+
+
 def _resident_array_meta(obj: object, *, mask: bool) -> dict[str, object]:
+    from .image_edits import EditedMedia
+
+    if isinstance(obj, EditedMedia):
+        return _edited_media_meta(obj, mask=mask)
     array = cast("Any", obj) if hasattr(obj, "dtype") and hasattr(obj, "shape") else _as_array(obj)
     storage = array_storage_meta(array)
     dtype = (
@@ -377,21 +944,26 @@ def _resident_array_meta(obj: object, *, mask: bool) -> dict[str, object]:
 
 
 def _array_meta(
-    shape: tuple[int, ...], dtype: str, semantics: Mapping[str, object], *, mask: bool
+    shape: tuple[int | None, ...], dtype: str, semantics: Mapping[str, object], *, mask: bool
 ) -> dict[str, object]:
     if mask:
-        return {
+        result: dict[str, object] = {
             "shape": shape,
             "dtype": dtype,
             "polarity": semantics.get("polarity", "coverage"),
             "semantic": semantics.get("semantic", "selection"),
         }
+        if semantics.get("interpretation") == "categorical":
+            result["interpretation"] = "categorical"
+        return result
     channels = shape[-1] if len(shape) in (3, 4) else 1
     return {
         "shape": shape,
         "dtype": dtype,
         "channels": {
-            "layout": {1: "gray", 2: "gray_alpha", 3: "rgb", 4: "rgba"}.get(channels, "planes"),
+            "layout": {1: "gray", 2: "gray_alpha", 3: "rgb", 4: "rgba"}.get(
+                cast(int, channels), "planes"
+            ),
             "alpha": semantics.get("alpha", "straight") if channels in (2, 4) else "none",
         },
         "color": semantics.get("color", dict(_DEFAULT_COLOR)),
@@ -403,6 +975,11 @@ def mask_array_meta(obj: object) -> Mapping[str, object]:
 
 
 def image_encoded_meta(data: bytes | memoryview, *, mask: bool = False) -> dict[str, object]:
+    if _is_v2_recipe_bytes(data):
+        edited = _decode_edited_media(data, expected_kind="mask" if mask else "image")
+        meta = _edited_media_meta(edited, mask=mask)
+        meta[COST_META_KEY] = {"ram": len(data)}
+        return meta
     shape, dtype, semantics = _encoded_parts(data)
     kind = storage_dtype(_numpy().empty(0, dtype=dtype))
     return {
@@ -411,8 +988,38 @@ def image_encoded_meta(data: bytes | memoryview, *, mask: bool = False) -> dict[
     }
 
 
-def validate_image_encoded(data: bytes | memoryview, meta: Mapping[str, object]) -> None:
-    expected = image_encoded_meta(data, mask="polarity" in meta or "semantic" in meta)
+def validate_image_encoded(
+    data: bytes | memoryview,
+    meta: Mapping[str, object],
+    *,
+    expected_kind: str | None = None,
+) -> None:
+    is_mask = "polarity" in meta or "semantic" in meta or "interpretation" in meta
+    if _is_v2_recipe_bytes(data):
+        _, magic_kind = _v2_magic_and_kind(data)
+        if expected_kind is not None and magic_kind != expected_kind:
+            raise ValueError(f"expected encoded {expected_kind} recipe, got {magic_kind}")
+        if meta:
+            expected_mask = is_mask
+            if (magic_kind == "mask") != expected_mask:
+                if "channels" in meta or "color" in meta or is_mask:
+                    raise ValueError("media metadata kind does not match encoded recipe kind")
+            expected = image_encoded_meta(data, mask=magic_kind == "mask")
+        else:
+            expected = image_encoded_meta(data, mask=magic_kind == "mask")
+        if meta.get("asset_refs", []) != expected.get("asset_refs", []):
+            raise ValueError("media asset_refs metadata does not match recipe")
+        for key, value in expected.items():
+            if key in (COST_META_KEY, "asset_refs"):
+                continue
+            if key in meta and json.dumps(meta[key], sort_keys=True) != json.dumps(
+                value, sort_keys=True
+            ):
+                raise ValueError(f"media {key} metadata does not match its payload")
+        return
+    expected = image_encoded_meta(
+        data, mask=(expected_kind == "mask") if expected_kind else is_mask
+    )
     if meta.get("asset_refs", []) != []:
         raise ValueError("inline media asset_refs must be empty")
     for key, value in expected.items():
@@ -668,13 +1275,23 @@ def render_image_png(obj: object, parameters: Mapping[str, str] | None = None) -
     Hand-rolled (zlib + struct) so the rendition costs no dependency
     beyond numpy: the browser-renderable form of an image is core
     contract (DESIGN 3.5), not an optional nicety."""
+    from .image_edits import EditedMedia
+
     np = _numpy()
-    array = _as_array(obj)
-    if array.ndim == 4:
-        if array.shape[0] < 1:
+    if isinstance(obj, EditedMedia):
+        if obj.batch_size is None or obj.batch_size < 1:
             raise ValueError("cannot render an empty image batch as PNG")
-        array = array[int(parameters.get("batch", "0")) if parameters else 0]
-    array = np.asarray(image_input(array))
+        index = int(parameters.get("batch", "0")) if parameters else 0
+        with obj.open_window() as reader:
+            frame_batch = reader.read(index, 1, normalize=True)
+        array = frame_batch[0]
+    else:
+        array = _as_array(obj)
+        if array.ndim == 4:
+            if array.shape[0] < 1:
+                raise ValueError("cannot render an empty image batch as PNG")
+            array = array[int(parameters.get("batch", "0")) if parameters else 0]
+        array = np.asarray(image_input(array))
     if media_semantics(obj).get("alpha") == "premultiplied":
         array = array.copy()
         alpha = array[..., -1:]
@@ -702,6 +1319,14 @@ def render_image_png(obj: object, parameters: Mapping[str, str] | None = None) -
 
 def render_mask_png(obj: object) -> bytes:
     """Encode a mask array (HxW or BxHxW) as a grayscale PNG."""
+    from .image_edits import EditedMedia
+
+    if isinstance(obj, EditedMedia):
+        if obj.batch_size is None or obj.batch_size < 1:
+            raise ValueError("cannot render an empty mask batch as PNG")
+        with obj.open_window() as reader:
+            frame_batch = reader.read(0, 1, normalize=True)
+        return render_image_png(frame_batch[0])
     array = _as_array(image_input(obj))
     if array.ndim == 3:
         if array.shape[0] < 1:

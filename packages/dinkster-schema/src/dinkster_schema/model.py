@@ -1570,6 +1570,7 @@ class Input:
     source_filename: SourceFilenameSpec | None = None
     file_reader: FileReader | None = None
     accepts_storage: bool = False
+    accepts_edits: bool = False
     accepts_stream: bool = False
     accepts_list: bool = False
     alpha_policy: Literal["preserve", "require", "create_if_missing", "drop"] = "preserve"
@@ -1763,6 +1764,8 @@ class Input:
                 raise ValueError(f"input {self.id}: seed limits contain no step-grid value")
         if type(self.accepts_storage) is not bool:
             raise ValueError(f"input {self.id}: accepts_storage must be a bool")
+        if type(self.accepts_edits) is not bool:
+            raise ValueError(f"input {self.id}: accepts_edits must be a bool")
         if type(self.accepts_stream) is not bool:
             raise ValueError(f"input {self.id}: accepts_stream must be a bool")
         if type(self.accepts_list) is not bool:

@@ -951,6 +951,8 @@ def _input_entry_to_wire(spec: Input, wire_version: int) -> dict[str, object]:
         entry["lazy"] = True
     if spec.accepts_storage:
         entry["acceptsStorage"] = True
+    if spec.accepts_edits:
+        entry["acceptsEdits"] = True
     if spec.accepts_stream:
         entry["acceptsStream"] = True
     if spec.accepts_list:
@@ -1627,6 +1629,7 @@ _INPUT_FIELDS = _MEDIA_POLICY_FIELDS | {
     "hidden",
     "lazy",
     "acceptsStorage",
+    "acceptsEdits",
     "acceptsStream",
     "acceptsList",
     "sourceFilename",
@@ -1713,6 +1716,7 @@ def _input_entry_from_wire(entry: dict[str, Any], wire_version: int) -> Input:
         source_filename=source_filename,
         file_reader=file_reader,
         accepts_storage=_expect_bool(entry.get("acceptsStorage", False), "input.acceptsStorage"),
+        accepts_edits=_expect_bool(entry.get("acceptsEdits", False), "input.acceptsEdits"),
         accepts_stream=_expect_bool(entry.get("acceptsStream", False), "input.acceptsStream"),
         accepts_list=_expect_bool(entry.get("acceptsList", False), "input.acceptsList"),
         list_count_of=None

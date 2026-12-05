@@ -357,7 +357,11 @@ def coerce_video(obj: object) -> dict[str, object]:
         if "concat" in edit:
             edit["concat"] = [coerce_video(child) for child in cast("list[object]", edit["concat"])]
         else:
-            key = next(key for key in ("trim", "crop", "scale", "frames") if key in edit)
+            key = next(
+                key
+                for key in ("trim", "crop", "scale", "frames", "flip", "rotate_90")
+                if key in edit
+            )
             params = dict(mapping(edit[key], key))
             if key == "trim":
                 params = {k: seconds(params.get(k, 0), k) for k in ("start_time", "duration")}
@@ -368,12 +372,30 @@ def coerce_video(obj: object) -> dict[str, object]:
                     params["pick"] = dict(mapping(params["pick"], "pick"))
             elif key == "scale" and "pad_color" in params:
                 params["pad_color"] = list(cast("list[object]", params["pad_color"]))
+            elif key == "flip":
+                from .media_edits import validate_flip
+
+                params = dict(validate_flip(params))
+            elif key == "rotate_90":
+                from .media_edits import validate_rotate_90
+
+                params = dict(validate_rotate_90(params))
             edit[key] = params
         edits.append(edit)
     result["edits"] = edits
     if isinstance(result.get("source"), bytes):
         cast(_SourceProbe, result["probe"]).verify(cast(bytes, result["source"]))
     return result
+
+
+def video_asset_wire(value: object) -> dict[str, object]:
+    """Validate and normalize an AssetRef or wire asset dict for video/media sources."""
+    return _asset_wire(value)
+
+
+def validate_video_probe(value: object, *, components: bool) -> dict[str, object]:
+    """Validate a video source probe dictionary."""
+    return _probe(value, components=components)
 
 
 def video_source(obj: object) -> bytes | VideoAssetSource:

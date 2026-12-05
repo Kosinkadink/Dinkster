@@ -30,6 +30,12 @@ from dinkster_values import (
     video_source,
 )
 from dinkster_values.audio_codec import coerce_audio
+from dinkster_values.media_edits import (
+    apply_flip_array,
+    apply_rotate_90_array,
+    validate_flip,
+    validate_rotate_90,
+)
 from dinkster_values.storage import image_input
 from dinkster_values.video_edits import (
     crop_rectangle,
@@ -322,6 +328,14 @@ def _plan(value: Mapping[str, object], *, audio: bool = False) -> list[_Segment]
                     - sum(cast(Fraction, segment.duration) for segment in kept),
                 )
             segments = kept
+        elif "flip" in edit:
+            params = validate_flip(mapping(edit["flip"], "flip"))
+            if params["horizontal"] or params["vertical"]:
+                segments = [replace(s, spatial=(*s.spatial, edit)) for s in segments]
+        elif "rotate_90" in edit:
+            params = validate_rotate_90(mapping(edit["rotate_90"], "rotate_90"))
+            if params["clockwise"] != 0:
+                segments = [replace(s, spatial=(*s.spatial, edit)) for s in segments]
         else:
             facts = effective_video_facts(current)
             width, height = cast(int, facts["width"]), cast(int, facts["height"])
@@ -459,6 +473,17 @@ def _transform(array: np.ndarray, segment: _Segment, depth: int) -> np.ndarray:
         if "crop" in edit:
             x, y, w, h = crop_rectangle(width, height, mapping(edit["crop"], "crop"))
             array = array[y : y + h, x : x + w]
+        elif "flip" in edit:
+            flip_params = validate_flip(mapping(edit["flip"], "flip"))
+            array = apply_flip_array(
+                array,
+                horizontal=flip_params["horizontal"],
+                vertical=flip_params["vertical"],
+                batched=False,
+            )
+        elif "rotate_90" in edit:
+            rot_params = validate_rotate_90(mapping(edit["rotate_90"], "rotate_90"))
+            array = apply_rotate_90_array(array, rot_params["clockwise"], batched=False)
         else:
             params = mapping(edit["scale"], "scale")
             w, h, x, y, out_w, out_h = scale_geometry(width, height, params)
