@@ -622,8 +622,7 @@ def _video_frames(segments: list[_Segment]) -> Generator[tuple[Fraction, Any]]:
                     min(total_frames, math.ceil(end * rate)) if end is not None else total_frames
                 )
                 if first_index < stop_index:
-                    channels = raw_images.channels or 3
-                    frame_bytes = max(1, raw_images.height * raw_images.width * channels * 4)
+                    frame_bytes = max(1, raw_images.max_stage_frame_bytes)
                     window_bytes = max(MEDIA_DEFAULT_WINDOW_BYTES, frame_bytes)
                     chunk_size = max(1, MEDIA_DEFAULT_WINDOW_BYTES // frame_bytes)
                     with open_media_window(raw_images, max_window_bytes=window_bytes) as reader:

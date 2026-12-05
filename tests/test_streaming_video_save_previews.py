@@ -268,6 +268,47 @@ def test_recorded_component_source_encoding_matches_selected_pixels(file_backed:
     )
 
 
+@pytest.mark.parametrize("file_backed", [False, True])
+def test_large_source_resize_streams_and_previews_selected_frame(file_backed: bool) -> None:
+    from dinkster_video_runtime.renditions import render_frame
+
+    frames = np.full((2, 2160, 3840, 3), 77, dtype=np.uint8)
+    frames[1] = 153
+    if file_backed:
+        source = cast(
+            EditedImage,
+            disassemble_video(video_from_source(_make_lossless_mkv(frames)), deferred=True)[
+                "images"
+            ],
+        )
+    else:
+        source = edited_image_from_array(frames)
+    edited = source.with_edit(
+        {
+            "op": "resize",
+            "width": 80,
+            "height": 64,
+            "method": "bilinear",
+            "kernel": "torch",
+            "antialias": False,
+            "align_corners": None,
+            "fit": "stretch",
+        }
+    ).with_edit({"op": "reverse"})
+    video = assemble_video(edited, fps=30, color_space="sRGB")
+    output = io.BytesIO()
+    save_video_stream(video, output, container="mkv", codec="ffv1")
+    expected = np.full((2, 64, 80, 3), 153, dtype=np.uint8)
+    expected[1] = 77
+    np.testing.assert_array_equal(_decode_mkv_frames(output.getvalue()), expected)
+    for index in range(2):
+        rendition = render_frame(video, {"frame": str(index)})
+        with Image.open(io.BytesIO(rendition.data)) as preview:
+            np.testing.assert_array_equal(np.asarray(preview), expected[index])
+        with Image.open(io.BytesIO(render_image_png(edited, {"batch": str(index)}))) as preview:
+            np.testing.assert_array_equal(np.asarray(preview), expected[index])
+
+
 def test_array_backed_recipe_streams_through_same_video_sink(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

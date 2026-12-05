@@ -38,6 +38,7 @@ from typing import Any, cast
 from .limits import MEDIA_HEADER_LIMIT, MEDIA_INLINE_LIMIT
 from .media_edits import (
     MASK_INTERPRETATIONS,
+    MEDIA_DEFAULT_WINDOW_BYTES,
     MEDIA_INTERPRETER_VERSION,
     MEDIA_RECIPE_VERSION,
 )
@@ -1282,7 +1283,8 @@ def render_image_png(obj: object, parameters: Mapping[str, str] | None = None) -
         if obj.batch_size is None or obj.batch_size < 1:
             raise ValueError("cannot render an empty image batch as PNG")
         index = int(parameters.get("batch", "0")) if parameters else 0
-        with obj.open_window() as reader:
+        window_bytes = max(MEDIA_DEFAULT_WINDOW_BYTES, obj.max_stage_frame_bytes)
+        with obj.open_window(max_window_bytes=window_bytes) as reader:
             frame_batch = reader.read(index, 1, normalize=True)
         array = frame_batch[0]
     else:
@@ -1346,7 +1348,8 @@ def render_mask_png(obj: object, parameters: Mapping[str, str] | None = None) ->
         if obj.batch_size is None or obj.batch_size < 1:
             raise ValueError("cannot render an empty mask batch as PNG")
         index = int(parameters.get("batch", "0")) if parameters else 0
-        with obj.open_window() as reader:
+        window_bytes = max(MEDIA_DEFAULT_WINDOW_BYTES, obj.max_stage_frame_bytes)
+        with obj.open_window(max_window_bytes=window_bytes) as reader:
             frame_batch = reader.read(index, 1, normalize=True)
         return render_image_png(frame_batch[0])
     array = _as_array(image_input(obj))

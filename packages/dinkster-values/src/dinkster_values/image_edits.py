@@ -645,6 +645,12 @@ class EditedMedia:
     def max_stage_frame_pixels(self) -> int:
         return cast(int, self._facts["max_stage_frame_pixels"])
 
+    @property
+    def max_stage_frame_bytes(self) -> int:
+        """Window bound for one source/intermediate frame, including normalized samples."""
+        channels = 1 if self.kind == "mask" else cast(int, self.channels)
+        return self.max_stage_frame_pixels * channels * max(4, _dtype_itemsize(self.storage_dtype))
+
     def recipe_ram_bytes(self) -> int:
         """Small host-memory overhead for the recipe wrapper itself."""
         return 256 + len(self.edits) * 96
@@ -1614,8 +1620,7 @@ def materialize_media(
         return copy_media_semantics(value, empty) if value.semantics else empty
 
     # Ensure reader window budget accommodates at least one frame up to MEDIA_MAX_WINDOW_BYTES.
-    c = 1 if is_mask else cast(int, value.channels)
-    single_stage = value.max_stage_frame_pixels * c * 4
+    single_stage = value.max_stage_frame_bytes
     effective_window = min(MEDIA_MAX_WINDOW_BYTES, max(chunk_bytes, single_stage))
     if single_stage > MEDIA_MAX_WINDOW_BYTES:
         raise ValueError(

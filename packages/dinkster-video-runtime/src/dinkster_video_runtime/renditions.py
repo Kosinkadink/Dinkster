@@ -10,6 +10,7 @@ from fractions import Fraction
 from typing import cast
 
 from dinkster_values import (
+    MEDIA_DEFAULT_WINDOW_BYTES,
     EditedImage,
     coerce_video,
     edit_video,
@@ -113,7 +114,8 @@ def render_frame(obj: object, parameters: Mapping[str, str]) -> Rendition:
                 else:
                     assert target is not None
                     idx = min(batch - 1, target)
-                with open_media_window(images) as reader:
+                window_bytes = max(MEDIA_DEFAULT_WINDOW_BYTES, images.max_stage_frame_bytes)
+                with open_media_window(images, max_window_bytes=window_bytes) as reader:
                     frame_batch = reader.read(idx, 1, normalize=True)
                 selected = (idx, Fraction(idx) / rate, frame_batch[0])
         else:
