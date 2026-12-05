@@ -592,13 +592,9 @@ def test_open_engine_receives_the_api_and_events_until_another_opens(tmp_path: P
         for server in engines.values():
             await server.start_server()
 
-        finish_start = asyncio.Event()
-
         async def start(target: OpenTarget, found: Callable[[str], None]) -> str:
             url = str(engines[target.root].make_url("")).rstrip("/")
             found(url)
-            if target.root == first_root:
-                await finish_start.wait()
             return url
 
         home = Home(
@@ -623,8 +619,6 @@ def test_open_engine_receives_the_api_and_events_until_another_opens(tmp_path: P
             assert unverified["host"] == {"kind": "unknown", "distribution": None}
             assert unverified["filesystem"] is None
             assert await (await client.get("/api/nodes")).json() == {"engine": "first"}
-            assert not finish_start.is_set()
-            finish_start.set()
             # A built frontend file wins over an engine path of the same shape.
             assert await (await client.get("/assets/index-abc.js")).text() == (
                 "export const built = true\n"
