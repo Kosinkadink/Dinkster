@@ -38,6 +38,11 @@ from .video_edits import (
     mapping,
     seconds,
     trim_window,
+    validate_video_reinterpret_fps,
+    validate_video_repeat,
+    validate_video_resample_fps,
+    validate_video_reverse,
+    validate_video_select_range,
 )
 from .video_probe import VideoSource, color_space_label, open_video_source, probe_video
 
@@ -359,7 +364,19 @@ def coerce_video(obj: object) -> dict[str, object]:
         else:
             key = next(
                 key
-                for key in ("trim", "crop", "scale", "frames", "flip", "rotate_90")
+                for key in (
+                    "trim",
+                    "crop",
+                    "scale",
+                    "frames",
+                    "flip",
+                    "rotate_90",
+                    "select_range",
+                    "reverse",
+                    "repeat",
+                    "resample_fps",
+                    "reinterpret_fps",
+                )
                 if key in edit
             )
             params = dict(mapping(edit[key], key))
@@ -380,6 +397,16 @@ def coerce_video(obj: object) -> dict[str, object]:
                 from .media_edits import validate_rotate_90
 
                 params = dict(validate_rotate_90(params))
+            elif key == "select_range":
+                params = validate_video_select_range(params)
+            elif key == "reverse":
+                params = validate_video_reverse(params)
+            elif key == "repeat":
+                params = validate_video_repeat(params)
+            elif key == "resample_fps":
+                params = validate_video_resample_fps(params)
+            elif key == "reinterpret_fps":
+                params = validate_video_reinterpret_fps(params)
             edit[key] = params
         edits.append(edit)
     result["edits"] = edits
@@ -468,6 +495,32 @@ def edit_video(obj: object, edit: Mapping[str, object]) -> dict[str, object]:
             normalized["rotate_90"] = dict(
                 validate_rotate_90(mapping(normalized["rotate_90"], "rotate_90"))
             )
+        elif "select_range" in normalized:
+            normalized["select_range"] = validate_video_select_range(
+                mapping(normalized["select_range"], "select_range")
+            )
+        elif "reverse" in normalized:
+            normalized["reverse"] = validate_video_reverse(
+                mapping(normalized["reverse"], "reverse")
+            )
+        elif "repeat" in normalized:
+            normalized["repeat"] = validate_video_repeat(mapping(normalized["repeat"], "repeat"))
+        elif "resample_fps" in normalized:
+            res = validate_video_resample_fps(mapping(normalized["resample_fps"], "resample_fps"))
+            fps_val = cast(Fraction, res["fps"])
+            normalized["resample_fps"] = {
+                **res,
+                "fps": rational_time(fps_val.numerator, fps_val.denominator),
+            }
+        elif "reinterpret_fps" in normalized:
+            rei = validate_video_reinterpret_fps(
+                mapping(normalized["reinterpret_fps"], "reinterpret_fps")
+            )
+            fps_val = cast(Fraction, rei["fps"])
+            normalized["reinterpret_fps"] = {
+                **rei,
+                "fps": rational_time(fps_val.numerator, fps_val.denominator),
+            }
         set_extension(
             timeline["timeline"],
             presentation_edits=[
@@ -505,6 +558,51 @@ def edit_video(obj: object, edit: Mapping[str, object]) -> dict[str, object]:
         value["complete_audio"] = append_audio_edit(
             audio, {"trim": {"start_sample": first, "sample_count": max(0, last - first)}}
         )
+    elif "complete_audio" in value and any(
+        op in edit for op in ("select_range", "reverse", "repeat", "resample_fps", "reinterpret_fps")
+    ):
+        audio = value["complete_audio"]
+        if "reinterpret_fps" in edit:
+            validate_video_reinterpret_fps(mapping(edit["reinterpret_fps"], "reinterpret_fps"))
+            value.pop("complete_audio", None)
+        elif "resample_fps" in edit:
+            res = validate_video_resample_fps(mapping(edit["resample_fps"], "resample_fps"))
+            if res["audio"] == "drop":
+                value.pop("complete_audio", None)
+        elif "reverse" in edit:
+            rev = validate_video_reverse(mapping(edit["reverse"], "reverse"))
+            if rev["audio"] == "drop":
+                value.pop("complete_audio", None)
+            else:
+                value["complete_audio"] = append_audio_edit(audio, {"reverse": True})
+        elif "repeat" in edit:
+            rep = validate_video_repeat(mapping(edit["repeat"], "repeat"))
+            if rep["audio"] == "drop":
+                value.pop("complete_audio", None)
+            elif cast(int, rep["times"]) > 1:
+                value["complete_audio"] = append_audio_edit(
+                    audio, {"concat": [audio] * (cast(int, rep["times"]) - 1)}
+                )
+        elif "select_range" in edit:
+            sel = validate_video_select_range(mapping(edit["select_range"], "select_range"))
+            if sel["audio"] == "drop":
+                value.pop("complete_audio", None)
+            else:
+                vfacts = effective_video_facts(value)
+                vrate = cast("Fraction | None", vfacts["fps"])
+                vcount = cast("int | None", vfacts["frame_count"])
+                if vrate is not None and vcount is not None:
+                    start_idx = cast(int, sel["start"])
+                    stop_idx = vcount if sel["stop"] is None else cast(int, sel["stop"])
+                    afacts = effective_audio_facts(audio)
+                    arate = afacts["sample_rate"]
+                    first = math.ceil((Fraction(start_idx) / vrate) * arate)
+                    last = math.ceil((Fraction(stop_idx) / vrate) * arate)
+                    if afacts["frames"] is not None:
+                        last = min(last, afacts["frames"])
+                    value["complete_audio"] = append_audio_edit(
+                        audio, {"trim": {"start_sample": first, "sample_count": max(0, last - first)}}
+                    )
     value["edits"] = [*cast("list[object]", value["edits"]), dict(edit)]
     return coerce_video(value)
 
@@ -764,6 +862,12 @@ def _unpack_video(
                 if isinstance(trim.get(key), list):
                     trim[key] = _read_rational(trim[key])
             edit["trim"] = trim
+        for rate_op in ("resample_fps", "reinterpret_fps"):
+            if rate_op in edit:
+                rate_params = dict(mapping(edit[rate_op], rate_op))
+                if isinstance(rate_params.get("fps"), list):
+                    rate_params["fps"] = _read_rational(rate_params["fps"])
+                edit[rate_op] = rate_params
         decoded_edits.append(edit)
     wire["edits"] = decoded_edits
     effective_video_facts(wire)

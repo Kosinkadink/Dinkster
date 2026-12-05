@@ -268,6 +268,11 @@ def _edit_facts(
         )
     elif "gain" in edit:
         number(edit["gain"], "AUDIO gain")
+    elif "reverse" in edit:
+        if edit["reverse"] is not True:
+            raise ValueError("AUDIO reverse must be True")
+        if facts["frames"] is None:
+            raise ValueError("AUDIO reverse requires known frames; trim unknown durations first")
     elif "concat" in edit:
         children = edit["concat"]
         if not isinstance(children, list) or not children:
@@ -816,6 +821,14 @@ def _audio_window(
             return read(stage - 1, begin + edit["trim"]["start_sample"], length)
         if "gain" in edit:
             return read(stage - 1, begin, length) * np.float32(edit["gain"])
+        if "reverse" in edit:
+            total = cast(int, stages[stage - 1]["frames"])
+            if begin >= total or length <= 0:
+                return np.empty((batch, info["channels"], 0), dtype=np.float32)
+            end = min(total, begin + length)
+            src_begin = total - end
+            src_len = end - begin
+            return np.ascontiguousarray(read(stage - 1, src_begin, src_len)[..., ::-1])
         if "concat" in edit:
             result = np.empty((batch, info["channels"], length), dtype=np.float32)
             offset = 0

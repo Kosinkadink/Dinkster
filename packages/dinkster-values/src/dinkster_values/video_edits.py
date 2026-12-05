@@ -9,10 +9,14 @@ from fractions import Fraction
 from typing import cast
 
 from .builtin_types import VIDEO_EDIT_TYPE
+from .limits import MEDIA_MAX_BATCH
 from .media_edits import rotate_90_dimensions, validate_flip, validate_rotate_90
 from .registry import TypeRegistry
 
 VIDEO_TREE_CLIP_LIMIT = 256
+VIDEO_TEMPORAL_OPS = frozenset(
+    {"select_range", "reverse", "repeat", "resample_fps", "reinterpret_fps"}
+)
 
 
 def register_video_edit_type(registry: TypeRegistry) -> None:
@@ -198,6 +202,177 @@ def frame_window(
     return source_indices, selected_rate, Fraction(start) / target, Fraction(length) / target
 
 
+def _audio_policy(
+    raw: object, *, field: str, allowed: tuple[str, ...], default: str
+) -> str:
+    value = default if raw is None else raw
+    if not isinstance(value, str) or value not in allowed:
+        opts = ", ".join(repr(a) for a in allowed)
+        raise ValueError(f"{field} must be one of {opts}; got {value!r}")
+    return value
+
+
+def validate_video_select_range(
+    params: Mapping[str, object], *, frame_count: int | None = None
+) -> dict[str, object]:
+    """Validate and canonicalize a VIDEO select_range edit."""
+    if set(params) - {"start", "stop", "step", "timing", "audio"}:
+        raise ValueError("select_range contains unknown fields")
+    start = integer(params.get("start", 0), "select_range start", 0)
+    raw_stop = params.get("stop")
+    stop = None if raw_stop is None else integer(raw_stop, "select_range stop", 0)
+    step = integer(params.get("step", 1), "select_range step", 1)
+    timing = params.get("timing", "preserve")
+    if not isinstance(timing, str) or timing not in ("preserve", "pack"):
+        raise ValueError(
+            f"select_range timing must be 'preserve' or 'pack'; got {timing!r}"
+        )
+    if timing == "pack":
+        audio = _audio_policy(
+            params.get("audio"),
+            field="select_range audio (timing='pack')",
+            allowed=("drop",),
+            default="drop",
+        )
+    else:
+        audio = _audio_policy(
+            params.get("audio"),
+            field="select_range audio",
+            allowed=("follow", "drop"),
+            default="follow",
+        )
+    if frame_count is not None:
+        if start > frame_count:
+            raise ValueError(
+                f"select_range start={start} is outside allowed range [0, {frame_count}]"
+            )
+        if stop is not None and stop > frame_count:
+            raise ValueError(
+                f"select_range stop={stop} is outside allowed range [0, {frame_count}]"
+            )
+        eff_stop = frame_count if stop is None else stop
+        selected = len(range(start, eff_stop, step))
+        if selected == 0:
+            raise ValueError(
+                f"select_range [{start}, {eff_stop}) step {step} produces an empty selection"
+            )
+        if selected > MEDIA_MAX_BATCH:
+            raise ValueError(
+                f"select_range output frame count {selected} exceeds MEDIA_MAX_BATCH "
+                f"({MEDIA_MAX_BATCH})"
+            )
+    elif stop is not None and start >= stop:
+        raise ValueError(
+            f"select_range [{start}, {stop}) step {step} produces an empty selection "
+            "(start must be less than stop)"
+        )
+    return {
+        "start": start,
+        "stop": stop,
+        "step": step,
+        "timing": timing,
+        "audio": audio,
+    }
+
+
+def validate_video_reverse(params: Mapping[str, object]) -> dict[str, object]:
+    """Validate and canonicalize a VIDEO reverse edit."""
+    if set(params) - {"audio"}:
+        raise ValueError("reverse contains unknown fields")
+    audio = _audio_policy(
+        params.get("audio"),
+        field="reverse audio",
+        allowed=("follow", "drop"),
+        default="follow",
+    )
+    return {"audio": audio}
+
+
+def validate_video_repeat(
+    params: Mapping[str, object], *, frame_count: int | None = None
+) -> dict[str, object]:
+    """Validate and canonicalize a VIDEO repeat edit."""
+    if set(params) - {"times", "order", "audio"}:
+        raise ValueError("repeat contains unknown fields")
+    if "times" not in params:
+        raise ValueError("repeat times is required and must be an integer >= 1")
+    times = integer(params["times"], "repeat times", 1)
+    order = params.get("order", "whole_clip")
+    if not isinstance(order, str) or order not in ("whole_clip", "each_frame"):
+        raise ValueError(
+            f"repeat order must be 'whole_clip' or 'each_frame'; got {order!r}"
+        )
+    if order == "each_frame":
+        audio = _audio_policy(
+            params.get("audio"),
+            field="repeat audio (order='each_frame')",
+            allowed=("drop",),
+            default="drop",
+        )
+    else:
+        audio = _audio_policy(
+            params.get("audio"),
+            field="repeat audio",
+            allowed=("follow", "drop"),
+            default="follow",
+        )
+    if times > MEDIA_MAX_BATCH:
+        raise ValueError(f"repeat times={times} exceeds allowed maximum {MEDIA_MAX_BATCH}")
+    if frame_count is not None and frame_count * times > MEDIA_MAX_BATCH:
+        raise ValueError(
+            f"repeat times={times} on {frame_count} frames produces {frame_count * times} frames, "
+            f"exceeding MEDIA_MAX_BATCH ({MEDIA_MAX_BATCH})"
+        )
+    return {"times": times, "order": order, "audio": audio}
+
+
+def validate_video_resample_fps(
+    params: Mapping[str, object], *, duration: Fraction | None = None
+) -> dict[str, object]:
+    """Validate and canonicalize a duration-preserving VIDEO resample_fps edit."""
+    if set(params) - {"fps", "audio"}:
+        raise ValueError("resample_fps contains unknown fields")
+    if "fps" not in params:
+        raise ValueError("resample_fps fps is required and must be > 0")
+    target = seconds(params["fps"], "resample_fps fps")
+    if target <= 0:
+        raise ValueError(f"resample_fps fps must be > 0; got {target}")
+    audio = _audio_policy(
+        params.get("audio"),
+        field="resample_fps audio",
+        allowed=("follow", "drop"),
+        default="follow",
+    )
+    if duration is not None:
+        if duration <= 0:
+            raise ValueError("resample_fps requires positive duration")
+        out_count = math.ceil(duration * target)
+        if out_count > MEDIA_MAX_BATCH:
+            raise ValueError(
+                f"resample_fps fps={target} over duration {duration} produces {out_count} frames, "
+                f"exceeding MEDIA_MAX_BATCH ({MEDIA_MAX_BATCH})"
+            )
+    return {"fps": target, "audio": audio}
+
+
+def validate_video_reinterpret_fps(params: Mapping[str, object]) -> dict[str, object]:
+    """Validate and canonicalize a speed-changing VIDEO reinterpret_fps edit."""
+    if set(params) - {"fps", "audio"}:
+        raise ValueError("reinterpret_fps contains unknown fields")
+    if "fps" not in params:
+        raise ValueError("reinterpret_fps fps is required and must be > 0")
+    target = seconds(params["fps"], "reinterpret_fps fps")
+    if target <= 0:
+        raise ValueError(f"reinterpret_fps fps must be > 0; got {target}")
+    audio = _audio_policy(
+        params.get("audio"),
+        field="reinterpret_fps audio",
+        allowed=("drop",),
+        default="drop",
+    )
+    return {"fps": target, "audio": audio}
+
+
 def effective_video_facts(
     video: Mapping[str, object], *, _depth: int = 0, _budget: list[int] | None = None
 ) -> dict[str, object]:
@@ -238,7 +413,20 @@ def effective_video_facts(
         raise ValueError("VIDEO tree exceeds 256 operations")
     for raw in cast("list[object]", edits):
         edit = mapping(raw, "VIDEO edit")
-        operations = set(edit) & {"trim", "crop", "scale", "concat", "frames", "flip", "rotate_90"}
+        operations = set(edit) & {
+            "trim",
+            "crop",
+            "scale",
+            "concat",
+            "frames",
+            "flip",
+            "rotate_90",
+            "select_range",
+            "reverse",
+            "repeat",
+            "resample_fps",
+            "reinterpret_fps",
+        }
         if len(operations) != 1:
             raise ValueError("VIDEO edit must contain exactly one operation")
         op = next(iter(operations))
@@ -265,6 +453,64 @@ def effective_video_facts(
         elif op == "rotate_90":
             rot = validate_rotate_90(mapping(edit[op], "rotate_90"))
             width, height = rotate_90_dimensions(width, height, rot["clockwise"])
+        elif op == "select_range":
+            known_count = cast("int | None", count) if count_kind == "header" else None
+            sel = validate_video_select_range(
+                mapping(edit[op], "select_range"), frame_count=known_count
+            )
+            start = cast(int, sel["start"])
+            stop = cast("int | None", sel["stop"])
+            step = cast(int, sel["step"])
+            timing = cast(str, sel["timing"])
+            if timing == "pack":
+                if rate is None:
+                    raise ValueError("select_range with timing='pack' requires a known frame rate")
+                if count is not None:
+                    eff_stop = cast(int, count) if stop is None else min(cast(int, count), stop)
+                    if known_count is None and eff_stop <= start:
+                        raise ValueError(
+                            f"select_range [{start}, {eff_stop}) step {step} produces an empty selection"
+                        )
+                    count = len(range(start, eff_stop, step))
+                    length = Fraction(count) / rate
+                else:
+                    length = None
+            else:
+                if rate is not None:
+                    rate = rate / step
+                if count is not None:
+                    eff_stop = cast(int, count) if stop is None else min(cast(int, count), stop)
+                    if known_count is None and eff_stop <= start:
+                        raise ValueError(
+                            f"select_range [{start}, {eff_stop}) step {step} produces an empty selection"
+                        )
+                    count = len(range(start, eff_stop, step))
+                    length = Fraction(count) / rate if rate is not None else None
+                else:
+                    length = None
+        elif op == "reverse":
+            validate_video_reverse(mapping(edit[op], "reverse"))
+        elif op == "repeat":
+            rep = validate_video_repeat(
+                mapping(edit[op], "repeat"),
+                frame_count=cast("int | None", count),
+            )
+            times = cast(int, rep["times"])
+            if count is not None:
+                count = cast(int, count) * times
+            if length is not None:
+                length = length * times
+        elif op == "resample_fps":
+            res = validate_video_resample_fps(
+                mapping(edit[op], "resample_fps"), duration=length
+            )
+            rate = cast(Fraction, res["fps"])
+            count = math.ceil(length * rate) if length is not None else None
+            count_kind = "estimated" if count is not None else "unknown"
+        elif op == "reinterpret_fps":
+            rei = validate_video_reinterpret_fps(mapping(edit[op], "reinterpret_fps"))
+            rate = cast(Fraction, rei["fps"])
+            length = Fraction(cast(int, count)) / rate if count is not None else None
         elif op == "frames":
             if count is None or rate is None:
                 raise ValueError("frame selection requires recorded frame count and rate")

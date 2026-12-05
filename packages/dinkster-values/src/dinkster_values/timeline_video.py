@@ -62,6 +62,12 @@ def timeline_plan(value: object) -> dict[str, object]:
                 else item
                 for key, item in mapping(edit["trim"], "trim").items()
             }
+        for rate_op in ("resample_fps", "reinterpret_fps"):
+            if rate_op in edit:
+                rate_params = dict(mapping(edit[rate_op], rate_op))
+                if isinstance(rate_params.get("fps"), Mapping):
+                    rate_params["fps"] = time_seconds(cast(Mapping[str, object], rate_params["fps"]))
+                edit[rate_op] = rate_params
         normalized.append(edit)
     return {
         "probe": {
