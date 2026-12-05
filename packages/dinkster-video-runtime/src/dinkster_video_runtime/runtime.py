@@ -1699,8 +1699,7 @@ def save_video_stream(
     audio_plan = [] if timeline_stream is not None else _plan(value, audio=True)
     audio_duration = cast("Fraction | None", facts["duration"])
     if source_components:
-        components = mapping(value["components"], "components")
-        audio_duration = Fraction(len(cast(np.ndarray, components["images"])), rate)
+        audio_duration = Fraction(cast(int, facts["frame_count"]), rate)
         audio_plan = [replace(plan[0], duration=audio_duration)]
     color = {key: probe[key] for key in _COLOR_KEYS}
     if pixel.is_rgb:

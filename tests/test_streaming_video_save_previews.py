@@ -237,6 +237,37 @@ def test_file_backed_streaming_video_save_matches_eager_and_preserves_alpha(
     assert np.array_equal(decoded_rgba, rgba_src[:, ::-1, :, :])
 
 
+@pytest.mark.parametrize("file_backed", [False, True])
+def test_recorded_component_source_encoding_matches_selected_pixels(file_backed: bool) -> None:
+    frames = _asymmetric_rgb_frames(6, 64, 64)
+    if file_backed:
+        parts = disassemble_video(
+            video_from_source(_make_lossless_mkv(frames)), images=True, deferred=True
+        )
+        source = cast(EditedImage, parts["images"])
+    else:
+        source = edited_image_from_array(frames)
+    selected = source.with_edit({"op": "select_range", "start": 1, "stop": 6, "step": 2})
+    rate = Fraction(30000, 1001)
+    actual, expected = io.BytesIO(), io.BytesIO()
+    for images, output in (
+        (selected, actual),
+        (frames[1:6:2].astype(np.float32) / 255, expected),
+    ):
+        save_video_stream(
+            assemble_video(images, fps=rate, color_space="sRGB"),
+            output,
+            codec="h264",
+            source_components=True,
+        )
+    actual_frames = _decode_mkv_frames(actual.getvalue())
+    assert actual_frames.shape == (3, 64, 64, 3)
+    np.testing.assert_array_equal(actual_frames, _decode_mkv_frames(expected.getvalue()))
+    assert effective_video_facts(video_from_source(actual.getvalue()))["duration"] == Fraction(
+        100, 999
+    )
+
+
 def test_array_backed_recipe_streams_through_same_video_sink(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
