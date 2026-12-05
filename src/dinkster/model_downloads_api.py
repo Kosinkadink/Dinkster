@@ -27,6 +27,7 @@ from dinkster_server.lookups import announce_asset_kinds
 from dinkster_values.asset_folders import use_asset_folders
 
 from .model_downloads import ModelDownloads, ModelDownloadSpaceError
+from .model_licenses import LicenseSource, ModelLicenseError
 from .model_settings import filesystem_space
 from .project_folders import ProjectFolders
 from .provider_credentials import ProviderCredentialsError, ProviderCredentialsExpired
@@ -553,6 +554,12 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
                 "status": "consent-required",
                 "planId": plan_id,
                 "destinationSpace": result.destination_space,
+                "licenseDecision": await asyncio.to_thread(
+                    downloads.licenses.decision,
+                    LicenseSource.selected(result.selected),
+                    result.selected.url,
+                    owner,
+                ),
             }
         else:
             document = result
@@ -576,6 +583,7 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
                 progress=job.progress,
                 expected_root=job.plan.root,
                 expected_credential_revision=job.plan.credential_revision,
+                principal=job.plan.owner,
             )
             job.progress("indexing", ref.size)
             if ref.virtual_path.startswith("model-files/"):
@@ -645,6 +653,17 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
         selected = plans.get(body["planId"])
         if selected is None or (selected.owner, selected.scope) != (owner, scope):
             return web.json_response({"error": "download-plan-unavailable"}, status=404)
+        try:
+            await asyncio.to_thread(
+                downloads.licenses.require,
+                LicenseSource.selected(selected.selected),
+                selected.selected.url,
+                owner,
+            )
+        except ModelLicenseError as error:
+            return web.json_response(
+                {"error": "model-license-required", "models": [error.decision]}, status=409
+            )
         with use_asset_folders(downloads.mounts.project_context(selected.project)):
             if (
                 downloads.hidden_digest(selected.digest, selected.project)

@@ -1088,6 +1088,12 @@ def required_capability(method: str, path: str) -> str | object | None:
         return "assets:read" if read else "settings:write"
     if path.startswith("/api/models/hidden/") or path == "/api/models/inspect":
         return "settings:write"
+    if path == "/api/models/licenses":
+        return "settings:read" if read else "settings:write"
+    if path == "/api/models/licenses/acknowledge":
+        return "jobs:submit"
+    if path == "/api/models/licenses/review":
+        return "assets:read"
     if path == "/api/models/settings" or path.startswith("/api/models/locations/"):
         return "settings:read" if read else "settings:write"
     if path.startswith("/api/models/downloads"):

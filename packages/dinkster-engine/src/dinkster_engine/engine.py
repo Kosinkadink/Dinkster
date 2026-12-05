@@ -193,8 +193,9 @@ class ProviderResolutionError(ValueError):
 
 
 class ExecutionError(Exception):
-    def __init__(self, error: NodeError) -> None:
+    def __init__(self, error: NodeError, *, validation_error: Exception | None = None) -> None:
         self.error = error
+        self.validation_error = validation_error
         super().__init__(f"node {error.node_id} ({error.node_type}) failed: {error.message}")
 
 
@@ -299,11 +300,15 @@ class ExecutionRuntime:
     plan_execution: PlanExecution | None = None
     resolve_providers: ResolveProviders | None = None
     preflight_provider_assets: PreflightProviderAssets | None = None
+    remote_model_needs: Callable[[Graph], Sequence[Mapping[str, object]]] | None = None
+    """Source declarations for host policy review, without acquisition or digest rebinding."""
     run_finished: Callable[[str], None] | None = None
     run_context: Callable[[str], AbstractContextManager[None]] | None = None
     owner_alive: Callable[[str], bool] | None = None
     cache_hit_valid: Callable[[Mapping[str, Value]], bool] | None = None
     """Host-side validator for external references in a cached result."""
+    validate_inputs: Callable[[str, NodeSchema, Mapping[str, Value]], Awaitable[None]] | None = None
+    """Host authority check on resolved inputs, before dispatch or cache reuse."""
     secret_account_id: str | None = None
     """Host-authenticated account partition for secret-node results, never a credential."""
     secret_deployment_allowed: bool = False
@@ -2083,6 +2088,14 @@ class Engine:
                         },
                     ),
                 )
+        if validate_inputs := self._runtime().validate_inputs:
+            try:
+                await validate_inputs(label, schema, inputs)
+            except Exception as exc:
+                self._emit(EngineEvent("node_failed", run_id, label, {"message": str(exc)}))
+                raise ExecutionError(
+                    NodeError(label, node.node_type, str(exc)), validation_error=exc
+                ) from exc
         # Selectors are engine-owned graph control and never enter a worker
         # residency domain. Other nodes select an implementation before the
         # cache lookup so that identity participates in the key.
