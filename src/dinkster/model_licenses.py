@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, cast
 
-from dinkster_assets import AssetError, AssetRef, LocalAssetRef
+from dinkster_assets import AssetError, AssetNeed, AssetRef, LocalAssetRef
 from dinkster_assets.civitai import CivitaiFile
 from dinkster_assets.huggingface import HuggingFaceFile
 from dinkster_assets.model import AssetLocationResolver, NamedAssetResolver, model_visibility_ids
@@ -234,8 +234,12 @@ class ModelLicenseRules:
             connection.execute("INSERT OR REPLACE INTO bindings VALUES (?, ?)", (identity, encoded))
 
     def review_selection(
-        self, value: AssetRef | LocalAssetRef | str, kind: str, principal: str
+        self, value: AssetNeed | AssetRef | LocalAssetRef | str, kind: str, principal: str
     ) -> list[dict[str, object]]:
+        if isinstance(value, AssetNeed):
+            # Remote declarations are source leads, not the origin of a local digest.
+            identity = "declared:" + json.dumps(value.to_wire(), sort_keys=True)
+            return [{"name": value.name, **self.decision(None, identity, principal)}]
         if isinstance(value, str):
             if kind in SELECTION_KINDS:
                 selected = resolve_asset_selection(kind, value)

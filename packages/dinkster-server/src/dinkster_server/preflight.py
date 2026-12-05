@@ -337,6 +337,7 @@ def model_input_license_problems(
     inputs: Mapping[str, object],
     library: ServerLibrary,
     principal: str,
+    remote_needs: Sequence[Mapping[str, object]] = (),
 ) -> list[dict[str, object]]:
     review = library.model_license_review
     if review is None:
@@ -385,6 +386,11 @@ def model_input_license_problems(
                 for decision in review(ref, need.kind, principal):
                     if not decision["permitted"]:
                         problems[str(decision["token"])] = decision
+    for wire in remote_needs:
+        need = AssetNeed.from_wire(wire)
+        for decision in review(need, need.kind, principal):
+            if not decision["permitted"]:
+                problems[str(decision["token"])] = decision
     return list(problems.values())
 
 
@@ -393,6 +399,7 @@ def model_license_problems(
     schemas: Mapping[str, NodeSchema],
     library: ServerLibrary,
     principal: str,
+    remote_needs: Sequence[Mapping[str, object]] = (),
 ) -> list[dict[str, object]]:
     """Review selected model files, including local names and intrinsic pack assets."""
     if library.model_license_review is None:
@@ -410,6 +417,12 @@ def model_license_problems(
             continue
         for problem in model_input_license_problems(schema, node.inputs, library, principal):
             problems[str(problem["token"])] = problem
+    review = library.model_license_review
+    for wire in remote_needs:
+        need = AssetNeed.from_wire(wire)
+        for decision in review(need, need.kind, principal):
+            if not decision["permitted"]:
+                problems[str(decision["token"])] = decision
     return list(problems.values())
 
 

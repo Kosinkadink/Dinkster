@@ -3889,6 +3889,9 @@ async def handle_submit(request: web.Request) -> web.Response:
                     execution.schemas,
                     library,
                     principal.principal_id,
+                    execution.remote_model_needs(preflight_graph)
+                    if execution.remote_model_needs is not None
+                    else (),
                 )
             if license_problems:
                 return web.json_response(
@@ -3973,6 +3976,9 @@ async def handle_submit(request: web.Request) -> web.Response:
                     execution.schemas,
                     library,
                     principal.principal_id,
+                    execution.remote_model_needs(preflight_graph)
+                    if execution.remote_model_needs is not None
+                    else (),
                 )
             if license_problems:
                 return web.json_response(
@@ -5388,6 +5394,9 @@ def create_app(
                     job.execution.schemas,
                     library,
                     job.principal_id,
+                    job.execution.remote_model_needs(license_graph)
+                    if job.execution.remote_model_needs is not None
+                    else (),
                 )
             if license_problems:
                 raise ModelLicenseRequired(license_problems)
@@ -5395,14 +5404,32 @@ def create_app(
             validate_inputs = execution.validate_inputs
 
             async def validate_model_inputs(
-                schema: NodeSchema, inputs: Mapping[str, Value]
+                node_id: str, schema: NodeSchema, inputs: Mapping[str, Value]
             ) -> None:
                 assert library is not None
                 if validate_inputs is not None:
-                    await validate_inputs(schema, inputs)
+                    await validate_inputs(node_id, schema, inputs)
+                selectors: dict[str, str] = {}
+                for key in ("provider", "model"):
+                    value = inputs.get(key)
+                    resolved = value.resolve() if value is not None else None
+                    if isinstance(resolved, str):
+                        selectors[key] = resolved
+                remote_needs = (
+                    execution.remote_model_needs(
+                        Graph({node_id: GraphNode(schema.node_type, selectors)})
+                    )
+                    if execution.remote_model_needs is not None
+                    else ()
+                )
                 with use_asset_folders(execution.asset_folders):
                     problems = await asyncio.to_thread(
-                        model_input_license_problems, schema, inputs, library, job.principal_id
+                        model_input_license_problems,
+                        schema,
+                        inputs,
+                        library,
+                        job.principal_id,
+                        remote_needs,
                     )
                 if problems:
                     raise ModelLicenseRequired(problems)
