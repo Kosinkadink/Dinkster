@@ -7,9 +7,8 @@ import tempfile
 from collections.abc import Generator, Mapping
 from contextlib import closing
 from fractions import Fraction
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
-import numpy as np
 from dinkster_values import (
     MEDIA_MAX_BATCH,
     annotate_image,
@@ -34,6 +33,9 @@ from dinkster_values.video_edits import (
     validate_video_reverse,
     validate_video_select_range,
 )
+
+if TYPE_CHECKING:
+    import numpy as np
 
 
 def _edits_list(value: Mapping[str, object]) -> list[Mapping[str, object]]:
@@ -147,6 +149,7 @@ def _base_timed_frames(
 ) -> Generator[tuple[Fraction, Fraction | None, np.ndarray]]:
     """Yield (timestamp, packet_duration_or_none, pixels_ndarray) for a non-temporal value."""
     import av
+    import numpy as np
 
     from .runtime import (
         _decoded_video,  # pyright: ignore[reportPrivateUsage]
@@ -230,6 +233,8 @@ def _base_timed_frames(
 def temporal_timed_frames(
     value: Mapping[str, object],
 ) -> Generator[tuple[Fraction, Fraction | None, np.ndarray]]:
+    import numpy as np
+
     value = coerce_video(value)
     edits = _edits_list(value)
     idx = _last_temporal_index(edits)
@@ -690,6 +695,7 @@ def _trim_audio_stream(
     frames: Generator[tuple[Fraction, Any]], start: Fraction, end: Fraction
 ) -> Generator[tuple[Fraction, Any]]:
     import av
+    import numpy as np
 
     with closing(frames) as src:
         for t, frame in src:
@@ -715,6 +721,7 @@ def _trim_audio_stream(
 
 def _complete_audio_frames(audio: object) -> Generator[tuple[Fraction, Any]]:
     import av
+    import numpy as np
     from dinkster_values import AudioWindowReader, effective_audio_facts
 
     facts = effective_audio_facts(audio)
@@ -738,6 +745,7 @@ def temporal_audio_frames(
 ) -> Generator[tuple[Fraction, Any]]:
     """Yield edited audio frames for a VIDEO with temporal edits."""
     import av
+    import numpy as np
 
     from .runtime import (
         _audio_count,  # pyright: ignore[reportPrivateUsage]
@@ -921,6 +929,8 @@ def temporal_audio_frames(
 
 def temporal_extract_audio(value: Mapping[str, object], measured_end: Fraction) -> object:
     """Extract edited AUDIO dict for disassemble_video on temporal VIDEO."""
+    import numpy as np
+
     from .runtime import _audio_count, _fit_audio  # pyright: ignore[reportPrivateUsage]
 
     if not _audio_count(value):
