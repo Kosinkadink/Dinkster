@@ -963,10 +963,11 @@ def apply_resize_array(
     color = list(pad_color or [0.0, 0.0, 0.0, 1.0])
     if len(color) == 3:
         color.append(1.0)
-    if premultiplied and channels == 4:
+    if premultiplied and channels in (2, 4):
         color[:3] = [sample * color[3] for sample in color[:3]]
+    fill_channels = [color[0], color[3]] if channels == 2 else color[:channels]
     padded = np.empty((batch, out_h, out_w, channels), dtype=np.float32)
-    padded[:] = np.asarray(color[:channels], dtype=np.float32)
+    padded[:] = np.asarray(fill_channels, dtype=np.float32)
     padded[:, off_y : off_y + target_h, off_x : off_x + target_w, :] = resized
     return padded
 

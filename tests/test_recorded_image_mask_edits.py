@@ -109,6 +109,14 @@ def test_immutability_source_sharing_and_mutation_isolation() -> None:
         np.testing.assert_array_equal(materialize_media(wrapped), backing_snapshot)
         np.testing.assert_array_equal(materialize_media(sibling), expected_sibling)
         assert image_array_fingerprint(IMAGE_TYPE)(wrapped) == fp_before
+        # Mutating exposed source.array (via setflags or torch.from_numpy) cannot alter backing.
+        exposed = cast(ArrayPixelSource, wrapped.source).array
+        exposed.setflags(write=True)
+        exposed[:] = 0.75
+        torch.from_numpy(cast(ArrayPixelSource, wrapped.source).array).zero_()
+        np.testing.assert_array_equal(materialize_media(wrapped), backing_snapshot)
+        np.testing.assert_array_equal(materialize_media(sibling), expected_sibling)
+        assert image_array_fingerprint(IMAGE_TYPE)(wrapped) == fp_before
         backing[:] = backing_snapshot
 
     # Appending edits returns a new value sharing the exact same immutable source.
@@ -591,6 +599,41 @@ def test_video_file_source_and_video_v2_v3_share_common_interpreter(tmp_path: Pa
         cast(np.ndarray, image_input(dis_alpha)),
     )
 
+    # 4e. Impossible source_indices or clip extents against known frame_count fail before decode.
+    alpha_probe = cast(dict[str, object], alpha_video["probe"])
+    with pytest.raises(ValueError, match="out of bounds for frame_count"):
+        VideoFileSource(source=alpha_ref, probe=alpha_probe, source_indices=(1_000_000,))
+    with pytest.raises(ValueError, match="exceeds frame_count"):
+        VideoFileSource(
+            source=alpha_ref, probe=alpha_probe, clip_start_frame=1_000_000, clip_frame_count=2
+        )
+    # Tampered v2 wire descriptor with out-of-bounds video extents also fails validate/decode.
+    import json
+    import struct
+
+    from dinkster_api.v1 import (
+        IMAGE_EDIT_MAGIC,
+        decode_image_array,
+        encode_image_array,
+        validate_image_encoded,
+    )
+
+    valid_wire = encode_image_array(bridged_alpha)
+    hdr_start = len(IMAGE_EDIT_MAGIC) + 4
+    hdr_len = struct.unpack("<I", valid_wire[len(IMAGE_EDIT_MAGIC) : hdr_start])[0]
+    wire_hdr = json.loads(valid_wire[hdr_start : hdr_start + hdr_len])
+    for bad_fields in (
+        {"source_indices": [1_000_000]},
+        {"clip_start_frame": 1_000_000, "clip_frame_count": 2},
+    ):
+        tampered = {**wire_hdr, "source": {**wire_hdr["source"], **bad_fields}}
+        raw_h = json.dumps(tampered, separators=(",", ":")).encode()
+        bad_wire = IMAGE_EDIT_MAGIC + struct.pack("<I", len(raw_h)) + raw_h
+        with pytest.raises(ValueError, match="frame_count"):
+            validate_image_encoded(bad_wire, {})
+        with pytest.raises(ValueError, match="frame_count"):
+            decode_image_array(bad_wire)
+
 
 # ---------------------------------------------------------------------------
 # 5. Published limits and pre-allocation rejection
@@ -688,6 +731,33 @@ def test_pyav_vs_torch_resize_kernels_stay_distinct() -> None:
         )
         expected_ga = np.concatenate((rgba_out[..., :1], rgba_out[..., 3:4]), axis=-1)[None, ...]
         np.testing.assert_array_equal(materialize_media(edited_ga, normalize=False), expected_ga)
+
+    # Gray-alpha pad uses [gray, alpha] (not green as alpha) for both Torch and PyAV,
+    # including premultiplied alpha.
+    ga_src = np.full((1, 4, 8, 2), 0.5, dtype=np.float32)
+    pad_op_torch = resize_edit(
+        8,
+        8,
+        method="nearest",
+        kernel="torch",
+        antialias=False,
+        fit="pad",
+        pad_color=[0.2, 0.4, 0.6, 1.0],
+    )
+    pad_torch = materialize_media(edited_image_from_array(ga_src, edits=[pad_op_torch]))
+    np.testing.assert_allclose(pad_torch[0, 0, 0], [0.2, 1.0], atol=1e-6)
+    pad_op_premul = resize_edit(
+        8,
+        8,
+        method="nearest",
+        kernel="torch",
+        antialias=False,
+        fit="pad",
+        pad_color=[0.2, 0.4, 0.6, 0.5],
+    )
+    ga_premul = annotate_image(ga_src, alpha="premultiplied")
+    pad_premul = materialize_media(edited_image_from_array(ga_premul, edits=[pad_op_premul]))
+    np.testing.assert_allclose(pad_premul[0, 0, 0], [0.1, 0.5], atol=1e-6)
 
     # Explicit image alpha semantics survive edited wrap and materialization.
     rgba = annotate_image(

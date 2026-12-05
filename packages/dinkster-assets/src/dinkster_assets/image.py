@@ -60,7 +60,7 @@ def publish_array_source(
     """Stream an in-memory ArrayPixelSource once into content-addressed .npy storage."""
     if source.asset is not None:
         return source
-    if source.array is None:
+    if source.raw_bytes is None:
         raise ValueError("publish_array_source requires an in-memory array source")
     target_vault = produced_output_scratch() if vault is None else vault
     if target_vault is None:
@@ -69,7 +69,11 @@ def publish_array_source(
             "DINKSTER_PACK_SCRATCH or DINKSTER_ASSET_VAULT"
         )
     np = importlib.import_module("numpy")
-    arr = np.ascontiguousarray(source.array)
+    from dinkster_values.image_edits import storage_numpy_dtype
+
+    arr = np.frombuffer(source.raw_bytes, dtype=storage_numpy_dtype(source.storage_dtype)).reshape(
+        source.shape
+    )
     with tempfile.TemporaryFile() as handle:
         # Stream contiguous array directly to disk rather than duplicating in BytesIO.
         np.save(handle, arr, allow_pickle=False)
@@ -134,7 +138,7 @@ def bind_media_value(
             new_source = source.bind(lambda wire: AssetRef.from_wire(wire, active_resolver))
     else:
         if (
-            source.array is not None
+            source.raw_bytes is not None
             and publish_large
             and source.nbytes > _INLINE_ARRAY_NBYTES_THRESHOLD
         ):

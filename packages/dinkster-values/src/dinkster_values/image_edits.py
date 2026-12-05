@@ -201,6 +201,9 @@ class VideoFileSource:
         if disp_w < 1 or disp_w > MEDIA_MAX_DIMENSION or disp_h < 1 or disp_h > MEDIA_MAX_DIMENSION:
             raise ValueError("video dimensions exceed media limits")
 
+        probe_count = validated_probe.get("frame_count")
+        known_count = probe_count if type(probe_count) is int else None
+
         if type(self.clip_start_frame) is not int:
             raise ValueError("clip_start_frame must be an integer")
         if self.clip_start_frame < 0:
@@ -216,6 +219,24 @@ class VideoFileSource:
             for idx in self.source_indices:
                 if type(idx) is not int or idx < 0:
                     raise ValueError("source_indices entries must be nonnegative integers")
+                if known_count is not None and idx >= known_count:
+                    raise ValueError(
+                        f"source_indices entry {idx} is out of bounds for frame_count {known_count}"
+                    )
+        elif known_count is not None:
+            if self.clip_start_frame > known_count:
+                raise ValueError(
+                    f"clip_start_frame {self.clip_start_frame} exceeds frame_count {known_count}"
+                )
+            if (
+                self.clip_frame_count is not None
+                and self.clip_start_frame + self.clip_frame_count > known_count
+            ):
+                raise ValueError(
+                    f"clip window [{self.clip_start_frame}, "
+                    f"{self.clip_start_frame + self.clip_frame_count}) "
+                    f"exceeds frame_count {known_count}"
+                )
 
         object.__setattr__(self, "probe", MappingProxyType(dict(validated_probe)))
         if self.residency_id is None:
@@ -292,23 +313,25 @@ class VideoFileSource:
 
 @dataclass(frozen=True)
 class ArrayPixelSource:
-    """Immutable array pixel source (AssetRef .npy, inline .npy <= 256 KiB, or host array)."""
+    """Immutable array pixel source (AssetRef .npy, inline .npy <= 256 KiB, or immutable bytes)."""
 
     shape: tuple[int, ...]
     storage_dtype: str
     dtype: str
     asset: object | None = None
     inline_npy: bytes | None = None
-    array: Any = None
+    raw_bytes: bytes | None = None
     data_offset: int = 0
     fortran_order: bool = False
     residency_id: object = None
     content_digest: str | None = None
 
     def __post_init__(self) -> None:
-        present = sum(x is not None for x in (self.asset, self.inline_npy, self.array))
+        present = sum(x is not None for x in (self.asset, self.inline_npy, self.raw_bytes))
         if present != 1:
-            raise ValueError("ArrayPixelSource requires exactly one of asset, inline_npy, or array")
+            raise ValueError(
+                "ArrayPixelSource requires exactly one of asset, inline_npy, or raw_bytes"
+            )
         if len(self.shape) not in (3, 4):
             raise ValueError(
                 f"ArrayPixelSource shape must be 3D (mask) or 4D (image), got {self.shape}"
@@ -361,12 +384,23 @@ class ArrayPixelSource:
                     "inline ArrayPixelSource data_offset + payload size "
                     "does not match inline_npy length"
                 )
+        elif self.raw_bytes is not None:
+            if type(self.raw_bytes) is not bytes:
+                raise TypeError("raw_bytes must be immutable bytes")
+            if len(self.raw_bytes) != expected_nbytes:
+                raise ValueError(
+                    f"raw_bytes length ({len(self.raw_bytes)}) does not match "
+                    f"expected payload size ({expected_nbytes})"
+                )
+            if self.fortran_order:
+                raise ValueError("raw_bytes ArrayPixelSource must be C-contiguous")
 
         if self.residency_id is None:
             object.__setattr__(self, "residency_id", object())
 
     @classmethod
     def from_array(cls, obj: object, *, is_mask: bool, own: bool = False) -> ArrayPixelSource:
+        del own  # Host backing is stored as immutable bytes so no caller/Torch view can mutate it.
         np = _numpy()
         raw = storage_array(obj)
         if is_mask:
@@ -381,23 +415,25 @@ class ArrayPixelSource:
                 raise ValueError(f"IMAGE array must be 3D or 4D, got shape {tuple(raw.shape)}")
         kind = storage_dtype(raw)
         _dtype_itemsize(kind)
-        if own and raw.flags.c_contiguous and raw.base is None:
-            arr = raw
-        else:
-            # Always copy unless the caller explicitly transfers exclusive ownership
-            # of an unaliased C-contiguous array; a read-only view can still share
-            # a writable base buffer.
-            arr = np.array(raw, order="C", copy=True)
-        arr.flags.writeable = False
+        arr = np.ascontiguousarray(raw)
         dtype_name = "float32" if kind == "bf16" else str(arr.dtype)
         return cls(
             shape=tuple(int(n) for n in arr.shape),
             storage_dtype=kind,
             dtype=dtype_name,
-            array=arr,
+            raw_bytes=arr.tobytes(),
             data_offset=0,
             fortran_order=False,
         )
+
+    @property
+    def array(self) -> Any:
+        """Return a fresh caller-owned writable numpy copy, or None if not host-backed."""
+        if self.raw_bytes is None:
+            return None
+        np = _numpy()
+        dtype = _numpy_dtype(self.storage_dtype)
+        return np.frombuffer(self.raw_bytes, dtype=dtype).reshape(self.shape).copy()
 
     @property
     def source_kind(self) -> str:
@@ -441,8 +477,8 @@ class ArrayPixelSource:
         return _asset_wire(self.asset)
 
     def resident_ram_bytes(self) -> int:
-        if self.array is not None:
-            return int(self.array.nbytes)
+        if self.raw_bytes is not None:
+            return len(self.raw_bytes)
         if self.inline_npy is not None:
             return len(self.inline_npy)
         return 0
@@ -1315,8 +1351,22 @@ class MediaWindowReader:
             return {idx: decoded_raw[raw_idx] for idx, raw_idx in raw_map.items()}
 
         # ArrayPixelSource
-        if source.array is not None:
-            return {idx: source.array[idx] for idx in unique_indices}
+        if source.raw_bytes is not None:
+            dtype = _numpy_dtype(source.storage_dtype)
+            frame_shape = source.shape[1:]
+            frame_elems = math.prod(frame_shape)
+            frame_bytes = frame_elems * int(dtype.itemsize)
+            return {
+                idx: np.frombuffer(
+                    source.raw_bytes,
+                    dtype=dtype,
+                    count=frame_elems,
+                    offset=idx * frame_bytes,
+                )
+                .reshape(frame_shape)
+                .copy()
+                for idx in unique_indices
+            }
         if source.inline_npy is not None:
             arr = np.load(io.BytesIO(source.inline_npy), allow_pickle=False)
             return {idx: arr[idx] for idx in unique_indices}

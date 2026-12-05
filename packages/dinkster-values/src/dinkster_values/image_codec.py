@@ -337,8 +337,14 @@ def _encode_edited_media(obj: Any) -> bytes:
                     "to an AssetRef before encoding"
                 )
             np = _numpy()
+            from .image_edits import storage_numpy_dtype
+
+            assert source.raw_bytes is not None
+            arr_view = np.frombuffer(
+                source.raw_bytes, dtype=storage_numpy_dtype(source.storage_dtype)
+            ).reshape(source.shape)
             buf = io.BytesIO()
-            np.save(buf, source.array, allow_pickle=False)
+            np.save(buf, arr_view, allow_pickle=False)
             tail = buf.getvalue()
             if len(tail) > MEDIA_INLINE_LIMIT:
                 raise ValueError(
@@ -784,7 +790,12 @@ def _edited_media_fingerprint(type_id: str, obj: Any) -> str:
             # Small in-memory arrays hash the exact inline .npy representation so
             # fingerprints are identical before and after wire round-trip.
             np = _numpy()
-            arr = np.ascontiguousarray(source.array)
+            from .image_edits import storage_numpy_dtype
+
+            assert source.raw_bytes is not None
+            arr = np.frombuffer(
+                source.raw_bytes, dtype=storage_numpy_dtype(source.storage_dtype)
+            ).reshape(source.shape)
             if source.nbytes <= MEDIA_INLINE_LIMIT:
                 buf = io.BytesIO()
                 np.save(buf, arr, allow_pickle=False)
