@@ -32,6 +32,7 @@ from dinkster_video_runtime import (
     assemble_video,
     concatenate_video,
     disassemble_video,
+    iter_video_pixels,
     save_video_stream,
 )
 
@@ -949,11 +950,25 @@ def test_native_video_values_cross_ordinary_hosts_twice_with_layered_cache(
                             "video_edit": Link("source", "video_edit"),
                         },
                     ),
+                    "reverse": GraphNode(
+                        "video-native-value-fixture.consumer",
+                        {
+                            "video": Link("consumer", "edited"),
+                            "video_edit": {"reverse": {"audio": "drop"}},
+                        },
+                    ),
+                    "resample": GraphNode(
+                        "video-native-value-fixture.consumer",
+                        {
+                            "video": Link("reverse", "edited"),
+                            "video_edit": {"resample_fps": {"fps": 7.5}},
+                        },
+                    ),
                 }
             )
             engine = composer.composition.make_engine(lambda _event: None)
             for repeat in range(2):
-                result = await engine.run(graph, ["consumer"])
+                result = await engine.run(graph, ["consumer", "resample"])
                 assert result.outputs["consumer"]["video_edit"].resolve() == edit
                 assert result.outputs["consumer"]["facts"].resolve() == json.dumps(
                     expected_facts, default=str, sort_keys=True
@@ -965,10 +980,19 @@ def test_native_video_values_cross_ordinary_hosts_twice_with_layered_cache(
                 assert encode_video(result.outputs["consumer"]["edited"].resolve()) == encode_video(
                     expected
                 )
+                temporal = result.outputs["resample"]["edited"].resolve()
+                frames = list(iter_video_pixels(temporal))
+                assert [time for time, _ in frames] == [Fraction(2 * k, 15) for k in range(8)]
+                source_pixels = cast(np.ndarray, disassemble_video(source)["images"])
+                np.testing.assert_array_equal(
+                    np.stack([pixels for _, pixels in frames]),
+                    source_pixels[[14, 13, 12, 10, 9, 8, 6, 5]].astype(np.float32) / 65535,
+                )
+                assert disassemble_video(temporal)["duration"] == 1.0
                 if repeat:
-                    assert set(result.cached) == {"source", "consumer"}
+                    assert set(result.cached) == {"source", "consumer", "reverse", "resample"}
                 else:
-                    assert set(result.executed) == {"source", "consumer"}
+                    assert set(result.executed) == {"source", "consumer", "reverse", "resample"}
         finally:
             await composer.close()
 

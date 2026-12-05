@@ -69,7 +69,9 @@ class VideoConsumer(Node):
     @classmethod
     def execute(cls, *, video: object, video_edit: object) -> Mapping[str, object]:
         assert isinstance(video_edit, Mapping)
-        edited = edit_video(video, {"trim": video_edit["trim"]})
+        edited = edit_video(
+            video, {key: value for key, value in video_edit.items() if key != "unused"}
+        )
         return cls.outputs(
             source=video,
             edited=edited,

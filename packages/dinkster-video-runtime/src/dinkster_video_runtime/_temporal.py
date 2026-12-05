@@ -12,9 +12,11 @@ from typing import Any, cast
 import numpy as np
 from dinkster_values import (
     MEDIA_MAX_BATCH,
+    annotate_image,
     coerce_video,
     copy_media_semantics,
     effective_video_facts,
+    media_semantics,
     open_video_source,
     video_source,
 )
@@ -420,7 +422,7 @@ def temporal_timed_frames(
         validate_video_reverse(mapping(op_edit["reverse"], "reverse"))
 
         def _run_reverse() -> Generator[tuple[Fraction, Fraction | None, np.ndarray]]:
-            records: list[tuple[int, Fraction, Fraction | None]] = []
+            records: list[tuple[int, Fraction, Fraction | None, dict[str, object]]] = []
             with tempfile.TemporaryFile(mode="w+b") as spool:
                 with closing(temporal_timed_frames(prefix)) as src:
                     for t, d, pixels in src:
@@ -428,7 +430,7 @@ def temporal_timed_frames(
                             raise ValueError(
                                 f"reverse frame count exceeds allowed maximum {MEDIA_MAX_BATCH}"
                             )
-                        records.append((spool.tell(), t, d))
+                        records.append((spool.tell(), t, d, media_semantics(pixels)))
                         np.save(spool, pixels, allow_pickle=False)
                 if not records:
                     raise ValueError("video selection contains no frames")
@@ -455,7 +457,12 @@ def temporal_timed_frames(
                 out_t = Fraction(0)
                 for k in range(n - 1, -1, -1):
                     spool.seek(records[k][0])
-                    pixels = np.load(spool, allow_pickle=False)
+                    semantics = records[k][3]
+                    pixels = annotate_image(
+                        np.load(spool, allow_pickle=False),
+                        alpha=cast(str | None, semantics.get("alpha")),
+                        color=cast(Mapping[str, object] | None, semantics.get("color")),
+                    )
                     d_k = durations[k]
                     yield out_t, d_k, pixels
                     out_t += d_k
