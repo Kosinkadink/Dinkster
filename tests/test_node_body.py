@@ -260,13 +260,16 @@ def test_identity_replacement_offers_only_the_options_a_use_names() -> None:
 
 def test_a_fields_change_applies_only_steps_that_set_fields_and_may_read_previous() -> None:
     from dinkster_schema import elaborate
-    from dinkster_schema.body import Button, Choice, Formula, Option, Reset, Set, Toggle, Use
+    from dinkster_schema.body import Button, Choice, Formula, Keep, Option, Reset, Set, Toggle, Use
     from dinkster_schema.model import Input, NodeSchema, TypeExpr
     from dinkster_schema.wire import schema_from_wire, schema_signature, schema_to_wire
 
     float_type = TypeExpr.concrete("FLOAT")
     x = Input("x", float_type, default=0.0)
-    convert = (Set("x", Formula('x / 100 if previous(unit) == "percent" else x * 100')),)
+    convert = (
+        Set("x", Formula('x / 100 if previous(unit) == "percent" else x * 100')),
+        Keep(("x",), Formula('previous(unit) == "pixels"'), "No conversion is available."),
+    )
     unit = Choice("unit", (Option("pixels"), Option("percent")), on_edit=convert)
     schema = NodeSchema("test.crop", body=(x, unit, Input("y", float_type, on_edit=(Reset("x"),))))
     back = schema_from_wire(schema_to_wire(schema))

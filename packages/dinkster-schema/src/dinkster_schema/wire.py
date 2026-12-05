@@ -2031,6 +2031,7 @@ def _deprecation_from_wire(wire: Any) -> Deprecation | None:
 
 _STEP_KINDS: Final = {
     "set": body.Set,
+    "keep": body.Keep,
     "toggle": body.Toggle,
     "reset": body.Reset,
     "swap": body.Swap,
@@ -2192,7 +2193,7 @@ def _step_to_wire(step: body.Step, wire_version: int) -> dict[str, object]:
             wire["function"] = step.name
         elif isinstance(step, body.Call) and item.name == "args":
             wire["args"] = _arguments_to_wire(step.args)
-        elif item.name in ("value", "low", "high", "url", "options"):
+        elif item.name in ("value", "low", "high", "url", "options", "when"):
             wire[key] = _step_value_to_wire(value)
         elif item.name == "values":
             values = cast("Mapping[str, object]", value)
@@ -2229,7 +2230,7 @@ def _step_from_wire(value: object, wire_version: int) -> body.Step:
             kwargs[field_name] = _expect_str(raw, where)
         elif cls is body.Call and field_name == "args":
             kwargs[field_name] = _arguments_from_wire(raw, where)
-        elif field_name in ("value", "low", "high", "url", "options"):
+        elif field_name in ("value", "low", "high", "url", "options", "when"):
             kwargs[field_name] = _step_value_from_wire(raw, where)
         elif field_name == "values":
             kwargs[field_name] = {
