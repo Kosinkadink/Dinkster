@@ -490,6 +490,16 @@ def validate_latent_encoded(
     )
 
 
+def latent_meta(value: object) -> Mapping[str, object]:
+    """The size of a latent's samples, so clients can state it without the payload."""
+    if not isinstance(value, Mapping):
+        return {}
+    shape = getattr(cast("Mapping[str, object]", value).get("samples"), "shape", None)
+    if shape is None:
+        return {}
+    return {"shape": [int(n) for n in shape]}
+
+
 def latent_fingerprint(type_id: str) -> Callable[[object], str]:
     def fingerprint(value: object) -> str:
         return stable_hash(
@@ -512,5 +522,6 @@ __all__ = [
     "decode_latent",
     "encode_latent",
     "latent_fingerprint",
+    "latent_meta",
     "validate_latent_encoded",
 ]

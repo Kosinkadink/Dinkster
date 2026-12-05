@@ -403,9 +403,14 @@ def save_video_frames(
     quality: int = 80,
     metadata: Mapping[str, object] | None = None,
     on_diagnostic: Callable[[Mapping[str, object]], None] | None = None,
+    ping_pong: bool = False,
 ) -> tuple[str, str]:
     """Write an animation or a ZIP of numbered PNGs, never a new VIDEO source type."""
-    from .runtime import iter_export_frames, save_video_stream
+    from .runtime import (
+        _repeat_frames,  # pyright: ignore[reportPrivateUsage]
+        iter_export_frames,
+        save_video_stream,
+    )
 
     if any(token in format for token in ("{", "[", "\n")):
         raise ValueError("custom FFmpeg JSON is refused")
@@ -435,11 +440,19 @@ def save_video_frames(
             codec="ffv1",
             metadata=metadata,
             on_diagnostic=on_diagnostic,
+            ping_pong=ping_pong,
         )
     target_depth = 16 if format == "png16" or depth > 8 else 8
-    with closing(iter_export_frames(value, target_depth)) as frames:
+    frames = iter_export_frames(value, target_depth)
+    if ping_pong:
+        frames = _repeat_frames(
+            frames, rate, target_depth, bool(probe["alpha"]), ping_pong=True, loop_count=0
+        )
+    with closing(frames):
         return save_frame_records(
-            _frame_durations(frames, rate, cast(Fraction | None, facts["duration"])),
+            _frame_durations(
+                frames, rate, None if ping_pong else cast(Fraction | None, facts["duration"])
+            ),
             destination,
             format=format,
             bit_depth=depth,

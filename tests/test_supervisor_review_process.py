@@ -63,6 +63,7 @@ def test_startup_timeout_reaps_stalled_health_process(tmp_path: Path, bound_endp
         assert link.state == "failed"
         assert link.exit_code == process.returncode
         assert "did not become healthy" in link.detail
+        assert link.status_wire()["reason"] == {"code": "startup-timeout"}
         await engine.close()
 
     run_scenario(scenario())

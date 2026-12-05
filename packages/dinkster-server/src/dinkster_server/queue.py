@@ -49,7 +49,9 @@ from dinkster_engine import (
     GraphValidationError,
     RunResult,
 )
+from dinkster_engine.automatic import AutomaticRecord, CorrectedRecord
 from dinkster_graph import Graph, graph_to_wire, lower_selectors
+from dinkster_library.reading import executing_workflow
 from dinkster_protocol import (
     AttentionPolicyConfig,
     ExportSnapshot,
@@ -62,6 +64,8 @@ from dinkster_protocol import (
 from dinkster_schema.reporting import ImageDocumentArtifact
 from dinkster_values import Value
 
+from .preflight import ModelLicenseRequired
+from .projects import ProjectEnvironmentError
 from .redaction import PathRedactor
 
 JobState = Literal["queued", "running", "completed", "failed", "cancelled"]
@@ -103,6 +107,7 @@ class Job:
     """Immutable admission-compiled artifact, separate from submitted graph."""
     scope: str = "local"
     project: str = field(default="default", kw_only=True)
+    project_uid: str | None = field(default=None, kw_only=True)
     principal_id: str = "local"
     principal_kind: str = "human"
     source_document: str = ""
@@ -112,6 +117,11 @@ class Job:
     graph execution or cache identity; it rides the job wire and history
     so any run can answer "what exact document produced this". Empty
     means unset (omitted on the wire, never null)."""
+    workflow_name: str = field(default="", kw_only=True)
+    """The workflow's name as it read when the job was submitted. Like
+    ``source_document`` it is execution-opaque, and history keeps it, so a
+    later rename leaves past runs as they were. Empty means none was sent
+    (omitted on the wire, never null)."""
     export_snapshot: ExportSnapshot | None = None
     """Opaque compat export payload carried only to output-node invocations."""
     execution: ExecutionRuntime | None = None
@@ -127,6 +137,11 @@ class Job:
     """Effective run-scoped single-job multi-GPU mode and CUDA lanes."""
     cache_enabled: bool = True
     """Whether native result reuse and single-flight coalescing apply."""
+    automatic: tuple[AutomaticRecord, ...] = ()
+    """Each automatic field the run uses: the value written into ``graph`` and
+    whether it was worked out or was the field's default."""
+    corrected: tuple[CorrectedRecord, ...] = ()
+    """Stored numeric fields corrected in the run, not in its source document."""
     attempt: int = 1
     """Engine-side execution attempt for this jobRef. Retry plumbing is not
     implemented yet, so every current job has exactly one attempt."""
@@ -139,9 +154,13 @@ class Job:
     finished_at: float | None = None
     result: RunResult | None = None
     error: dict[str, Any] | None = None  # heterogeneous JSON error payload
+    unmade_outputs: dict[str, list[str]] = field(default_factory=lambda: {})
     node_receipts: dict[str, dict[str, str]] = field(default_factory=lambda: {})
     result_offers: dict[str, dict[str, dict[str, object]]] = field(default_factory=lambda: {})
     artifact_offers: list[dict[str, object]] = field(default_factory=lambda: [])
+    artifacts: tuple[SavedArtifact, ...] = ()
+    artifacts_publication_started: bool = False
+    artifacts_published: bool = False
     task: asyncio.Task[None] | None = None
 
 
@@ -190,7 +209,7 @@ class JobQueue:
             Callable[[str, Sequence[ImageDocumentArtifact]], Awaitable[tuple[SavedArtifact, ...]]]
             | None
         ) = None,
-        cache_hit_valid: Callable[[Mapping[str, Value]], bool] | None = None,
+        cache_hit_valid: Callable[[str, Mapping[str, Value]], bool] | None = None,
     ) -> None:
         if max_running_jobs < 1:
             raise ValueError("max_running_jobs must be >= 1")
@@ -269,9 +288,11 @@ class JobQueue:
         priority: int = 0,
         scope: str = "local",
         project: str = "default",
+        project_uid: str | None = None,
         principal_id: str = "local",
         principal_kind: str = "human",
         source_document: str = "",
+        workflow_name: str = "",
         fingerprint: str = "",
         execution: ExecutionRuntime | None = None,
         compiled_graph: CompiledGraph | None = None,
@@ -280,19 +301,26 @@ class JobQueue:
         attention_config: AttentionPolicyConfig | None = None,
         single_job_multi_gpu: SingleJobMultiGpuConfig | None = None,
         cache_enabled: bool = True,
+        automatic: tuple[AutomaticRecord, ...] = (),
+        corrected: tuple[CorrectedRecord, ...] = (),
     ) -> Job:
         """Queue a lowered graph under an optional pre-pinned execution."""
         if self._closed:
             raise RuntimeError("queue is closed")
         execution = execution or self._engine.pin_execution()
-        if self._cache_hit_valid is not None:
-            execution = replace(execution, cache_hit_valid=self._cache_hit_valid)
+        if (validate_cached := self._cache_hit_valid) is not None:
+
+            def cache_hit_valid(outputs: Mapping[str, Value]) -> bool:
+                return validate_cached(scope, outputs)
+
+            execution = replace(execution, cache_hit_valid=cache_hit_valid)
         if self._publish_outputs is not None:
             execution = replace(execution, publish_outputs=self._publish_outputs)
         execution = replace(
             execution,
             publish_image_documents=self._publish_image_documents,
             require_image_document_publication=True,
+            secret_account_id=principal_id,
         )
         assert execution.schemas is not None
         schemas = execution.schemas
@@ -355,7 +383,7 @@ class JobQueue:
         key = JobKey(client_id, job_id)
         existing = self._jobs.get(key)
         if existing is not None and existing.state not in TERMINAL_STATES:
-            if existing.fingerprint == fingerprint:
+            if existing.principal_id == principal_id and existing.fingerprint == fingerprint:
                 return existing
             raise ValueError(
                 f"job key {key} is in use by {existing.state} job with different content"
@@ -370,15 +398,19 @@ class JobQueue:
             compiled_graph=compiled_graph,
             scope=scope,
             project=project,
+            project_uid=project_uid,
             principal_id=principal_id,
             principal_kind=principal_kind,
             source_document=source_document,
+            workflow_name=workflow_name,
             export_snapshot=export_snapshot,
             execution=execution,
             preview_policy=previews,
             attention_config=attention_config,
             single_job_multi_gpu=single_job_multi_gpu,
             cache_enabled=cache_enabled,
+            automatic=automatic,
+            corrected=corrected,
         )
         if self._store is not None:
             # Durability before acknowledgment: if the accepted-job record
@@ -491,6 +523,27 @@ class JobQueue:
             job.task.cancel()  # _run_job's handler marks it cancelled
         return job
 
+    async def remove_project(self, project: str, *, submitted_before: float | None = None) -> None:
+        """Stop a project's work, settle its publications, then forget its jobs."""
+        jobs = [
+            job
+            for job in self.jobs()
+            if job.project == project
+            and (submitted_before is None or job.submitted_at < submitted_before)
+        ]
+        for job in jobs:
+            self.cancel(job.key.client_id, job.key.job_id)
+        await asyncio.gather(
+            *(job.task for job in jobs if job.task is not None), return_exceptions=True
+        )
+        removed = {job.run_id for job in jobs}
+        self._history = deque(job for job in self._history if job.run_id not in removed)
+        for job in jobs:
+            self._by_run.pop(job.run_id, None)
+            if self._jobs.get(job.key) is job:
+                del self._jobs[job.key]
+                del self._order[job.key]
+
     def status(self) -> dict[str, object]:
         return {
             "queued": len(self._pending),
@@ -567,38 +620,61 @@ class JobQueue:
                 await self._prepare_job(job)
             if self._job_context is not None:
                 ownership.enter_context(self._job_context(job))
+            if job.execution is not None:
+
+                def receive_artifacts(artifacts: tuple[SavedArtifact, ...]) -> None:
+                    job.artifacts = artifacts
+
+                job.execution = replace(job.execution, on_artifacts=receive_artifacts)
             job.execution_started_at = time.time()
-            if job.compiled_graph is not None:
-                result = await self._engine.run_compiled(
-                    job.compiled_graph,
-                    run_id=job.run_id,
-                    attempt_id=job.attempt,
-                    execution=job.execution,
-                    export_snapshot=job.export_snapshot,
-                    preview_policy=job.preview_policy,
-                    attention_config=job.attention_config,
-                    single_job_multi_gpu=job.single_job_multi_gpu,
-                    cache_enabled=job.cache_enabled,
-                )
-            else:
-                result = await self._engine.run(
-                    job.graph,
-                    job.targets,
-                    run_id=job.run_id,
-                    attempt_id=job.attempt,
-                    execution=job.execution,
-                    export_snapshot=job.export_snapshot,
-                    preview_policy=job.preview_policy,
-                    attention_config=job.attention_config,
-                    single_job_multi_gpu=job.single_job_multi_gpu,
-                    cache_enabled=job.cache_enabled,
-                )
+            with executing_workflow():
+                if job.compiled_graph is not None:
+                    result = await self._engine.run_compiled(
+                        job.compiled_graph,
+                        run_id=job.run_id,
+                        attempt_id=job.attempt,
+                        execution=job.execution,
+                        export_snapshot=job.export_snapshot,
+                        preview_policy=job.preview_policy,
+                        attention_config=job.attention_config,
+                        single_job_multi_gpu=job.single_job_multi_gpu,
+                        cache_enabled=job.cache_enabled,
+                    )
+                else:
+                    result = await self._engine.run(
+                        job.graph,
+                        job.targets,
+                        run_id=job.run_id,
+                        attempt_id=job.attempt,
+                        execution=job.execution,
+                        export_snapshot=job.export_snapshot,
+                        preview_policy=job.preview_policy,
+                        attention_config=job.attention_config,
+                        single_job_multi_gpu=job.single_job_multi_gpu,
+                        cache_enabled=job.cache_enabled,
+                    )
             if self._complete_result is not None:
-                result = await self._complete_result(job, result)
+                completion = asyncio.ensure_future(self._complete_result(job, result))
+                cancelled = False
+                while not completion.done():
+                    try:
+                        await asyncio.shield(completion)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                result = completion.result()
+                if cancelled:
+                    raise asyncio.CancelledError
             job.result = result
         except asyncio.CancelledError:
             terminal_state = "cancelled"
             raise
+        except ModelLicenseRequired as exc:
+            terminal_state = "failed"
+            error = {
+                "kind": "model-license",
+                "message": str(exc),
+                "models": exc.decisions,
+            }
         except GraphCompileError as exc:
             terminal_state = "failed"
             error = {"kind": "compile", "code": exc.code, "message": self._clean(str(exc))}
@@ -636,11 +712,14 @@ class JobQueue:
                 # boundary, and the terminal log above keeps the raw form.
                 "traceback": self._clean(exc.error.traceback),
             }
+            if isinstance(exc.validation_error, ModelLicenseRequired):
+                error.update(kind="model-license", models=exc.validation_error.decisions)
             if exc.error.hints:
                 error["hints"] = [
                     {
                         "code": hint.code,
                         "message": self._clean(hint.message),
+                        **({"inputId": hint.input_id} if hint.input_id is not None else {}),
                         **(
                             {"suggestion": self._clean(hint.suggestion)}
                             if hint.suggestion is not None
@@ -649,6 +728,9 @@ class JobQueue:
                     }
                     for hint in exc.error.hints
                 ]
+        except ProjectEnvironmentError as exc:
+            terminal_state = "failed"
+            error = {"kind": "project-environment", "message": self._clean(str(exc))}
         except Exception as exc:  # noqa: BLE001 - a job must never kill the server
             terminal_state = "failed"
             log.exception("job %s failed with %s", job.key, type(exc).__name__)

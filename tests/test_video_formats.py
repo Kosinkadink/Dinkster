@@ -22,7 +22,7 @@ from dinkster_video_runtime import (
     save_video_frames,
     save_video_stream,
 )
-from PIL import Image
+from PIL import Image, ImageSequence
 
 METADATA = {
     "workflow": {"nodes": [{"id": 1}]},
@@ -30,6 +30,61 @@ METADATA = {
     "custom": [1, None],
     "comment": "a=b;#\\\n",
 }
+
+
+@pytest.mark.parametrize("count", [1, 2, 5])
+@pytest.mark.parametrize("source_file", [False, True])
+@pytest.mark.parametrize("ping_pong,loop_count", [(True, 0), (False, 2), (True, 2)])
+def test_repetition_writes_complete_passes_and_audio_only_once(
+    count: int, source_file: bool, ping_pong: bool, loop_count: int
+) -> None:
+    colors = np.array([[19, 53, 101], [157, 37, 83], [61, 179, 29], [211, 73, 41], [97, 13, 233]])
+    pictures = np.broadcast_to(colors[:count, None, None, :], (count, 16, 24, 3)).astype(np.uint8)
+    sound = np.sin(np.arange(count * 1600, dtype=np.float32) * 0.17)[None, None] * 0.2
+    value = assemble_video(pictures, fps=5, audio={"waveform": sound, "sample_rate": 8000})
+    if source_file:
+        source = io.BytesIO()
+        save_video_stream(value, source, container="mkv", codec="ffv1")
+        value = video_from_source(source.getvalue())
+    output = io.BytesIO()
+    save_video_stream(
+        value, output, container="mkv", codec="ffv1", ping_pong=ping_pong, loop_count=loop_count
+    )
+    pass_indexes = list(range(count)) + (list(range(count - 2, 0, -1)) if ping_pong else [])
+    expected = pass_indexes * (loop_count + 1)
+    with av.open(io.BytesIO(output.getvalue()), mode="r") as decoded:
+        frames = list(decoded.decode(video=0))
+        np.testing.assert_array_equal(
+            np.stack([frame.to_ndarray(format="rgb24") for frame in frames]), pictures[expected]
+        )
+        assert [cast(int, frame.pts) * cast(Fraction, frame.time_base) for frame in frames] == [
+            Fraction(index, 5) for index in range(len(expected))
+        ]
+    with av.open(io.BytesIO(output.getvalue()), mode="r") as decoded:
+        frames = list(decoded.decode(audio=0))
+        assert sum(frame.samples for frame in frames) == sound.shape[-1]
+        assert max(
+            cast(int, frame.pts) * cast(Fraction, frame.time_base) + Fraction(frame.samples, 8000)
+            for frame in frames
+        ) == Fraction(count, 5)
+        np.testing.assert_allclose(
+            np.concatenate([frame.to_ndarray() for frame in frames], axis=-1) / 32768,
+            sound[0],
+            atol=1 / 32767,
+        )
+    if not loop_count:
+        output = io.BytesIO()
+        save_video_frames(assemble_video(pictures, fps=5), output, format="webp", ping_pong=True)
+        with Image.open(io.BytesIO(output.getvalue())) as animation:
+            np.testing.assert_array_equal(
+                np.stack(
+                    [
+                        np.asarray(frame.convert("RGB"))
+                        for frame in ImageSequence.Iterator(animation)
+                    ]
+                ),
+                pictures[expected],
+            )
 
 
 def pixels(alpha: bool = False) -> np.ndarray:
@@ -148,15 +203,21 @@ def test_independent_alpha_gradient(codec: str, container: str, depth: int) -> N
 
 
 @pytest.mark.parametrize("codec,container", [("ffv1", "mkv"), ("prores", "mov")])
+@pytest.mark.parametrize("reverse", [False, True])
 def test_stream_encoder_converts_premultiplied_components_to_straight_alpha(
-    codec: str, container: str
+    codec: str, container: str, reverse: bool
 ) -> None:
     expected = np.full((2, 64, 64, 4), 0.5, np.float32)
+    expected[1, ..., :3] = 0.75
     premultiplied = expected.copy()
     premultiplied[..., :3] *= premultiplied[..., 3:]
+    value = assemble_video(annotate_image(premultiplied, alpha="premultiplied"), fps=10)
+    if reverse:
+        value = edit_video(value, {"reverse": {"audio": "drop"}})
+        expected = expected[::-1]
     output = io.BytesIO()
     save_video_stream(
-        assemble_video(annotate_image(premultiplied, alpha="premultiplied"), fps=10),
+        value,
         output,
         codec=codec,
         container=container,

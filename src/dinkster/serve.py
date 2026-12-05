@@ -48,6 +48,7 @@ import tomllib
 import traceback
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
 from uuid import UUID
@@ -65,6 +66,7 @@ from dinkster_assets import (
     PublicAcquisitionReceiptStore,
     ResolverIndexError,
     ResolverSubscriptionStore,
+    is_digest,
     load_mounts,
     load_output_mount,
     require_region,
@@ -126,7 +128,8 @@ from dinkster_server import (
 )
 from dinkster_server.cleanup import CleanupPolicy, EngineReferences
 from dinkster_server.image_document import InvalidDocument, validate_document
-from dinkster_server.library import run_owned_thread
+from dinkster_server.library import ASSET_GRANTS_KEY, run_owned_thread
+from dinkster_server.workflow_facts import is_node_number, number_write_refusal
 from dinkster_values import MEBIBYTE
 from dinkster_workers import (
     ManifestError,
@@ -168,8 +171,10 @@ from .generation_api import GenerationModel, GenerationService, add_generation_r
 from .generation_packs import load_generation_packs
 from .guess_api import add_guess_routes
 from .installer import Installer
+from .machine_identity import IdentityMachineIssuer
 from .model_downloads import QUICKSTART_CHECKPOINT, ModelDownloads, shared_model_mounts
 from .model_downloads_api import add_model_download_routes
+from .model_licenses_api import add_model_license_routes
 from .mounts_api import MountService, add_mount_routes
 from .pack_install_api import add_pack_install_routes
 from .reload_api import add_reload_routes, apply_reload
@@ -204,6 +209,8 @@ def _validate_collaboration_snapshot(
 
 def _add_collaboration_routes(app: web.Application, database: Path | None) -> bool:
     """Ask the optional collaboration package to register its server extension."""
+    from dinkster_server.projects import PROJECT_SESSIONS_KEY, PROJECTS_KEY, project_is_deleting
+
     try:
         collab = importlib.import_module("dinkster_collab")
     except ModuleNotFoundError as error:
@@ -211,13 +218,148 @@ def _add_collaboration_routes(app: web.Application, database: Path | None) -> bo
             raise
         return False
 
+    class NumberLimits:
+        def remembers(self, document_kind: str, path: tuple[str | int, ...], value: object) -> bool:
+            return document_kind == "workflow" and is_node_number(path, value)
+
+        def refusal(
+            self,
+            document_kind: str,
+            before: object,
+            after: object,
+            held: Callable[[tuple[str | int, ...], object], bool],
+        ) -> dict[str, object] | None:
+            if document_kind != "workflow":
+                return None
+            return number_write_refusal(before, after, app[STATE_KEY].schemas, held)
+
+    def admit_document(request: web.Request, scope: str, kind: str, document: object) -> None:
+        if scope.startswith("shared:board:"):
+            identifier = scope.removeprefix("shared:board:")
+            if project_is_deleting(app, identifier):
+                raise web.HTTPConflict(text="project deletion is in progress")
+            helper = app.get(PROJECTS_KEY)
+            if helper is not None:
+                project = helper.sync.call("projects.get", id=identifier)["project"]
+                if project is None or cast("dict[str, object]", project)["deleted"]:
+                    raise web.HTTPNotFound(text="project is unavailable")
+        if not isinstance(document, dict):
+            return
+        document = cast("dict[str, object]", document)
+        # Direct media descriptors; nested fields such as a Board asset's origin are metadata.
+        pending: list[object] = []
+        # Input values, searched at any depth for asset literals.
+        values: list[object] = []
+        if kind == "board":
+            items = cast("dict[str, dict[str, object]]", document["items"])
+            pending.extend(item["asset"] for item in items.values() if "asset" in item)
+            for item in items.values():
+                card_values = item.get("values")
+                if isinstance(card_values, dict):
+                    values.extend(cast("dict[str, object]", card_values).values())
+        elif kind == "image":
+            resources = cast("dict[str, dict[str, object]]", document["resources"])
+            pending.extend(resource for resource in resources.values() if "inline" not in resource)
+        elif kind == "workflow":
+            graphs = document.get("graphs")
+            if isinstance(graphs, dict):
+                # The same semantic values derive_workflow_requirements collects:
+                # node values and shared value sources, never view or extension data.
+                for graph in cast("dict[str, object]", graphs).values():
+                    if not isinstance(graph, dict):
+                        continue
+                    graph = cast("dict[str, object]", graph)
+                    nodes = graph.get("nodes")
+                    if isinstance(nodes, dict):
+                        for node in cast("dict[str, object]", nodes).values():
+                            if isinstance(node, dict):
+                                node_values = cast("dict[str, object]", node).get("values")
+                                if isinstance(node_values, dict):
+                                    values.extend(cast("dict[str, object]", node_values).values())
+                    sources = graph.get("valueSources")
+                    if isinstance(sources, dict):
+                        for source in cast("dict[str, object]", sources).values():
+                            if isinstance(source, dict) and "value" in source:
+                                values.append(cast("dict[str, object]", source)["value"])
+        digests: set[str] = set()
+        for value in pending:
+            if isinstance(value, dict):
+                digest = cast("dict[str, object]", value).get("digest")
+                if isinstance(digest, str) and is_digest(digest):
+                    digests.add(digest)
+        while values:
+            value = values.pop()
+            if isinstance(value, dict):
+                fields = cast("dict[str, object]", value)
+                digest = fields.get("digest")
+                if isinstance(digest, str) and is_digest(digest):
+                    digests.add(digest)
+                values.extend(fields.values())
+            elif isinstance(value, list):
+                values.extend(cast("list[object]", value))
+        if not digests:
+            return
+        resolve_scope(principal_for(request), "assets:read", scope)
+        store = app.get(ASSET_GRANTS_KEY)
+        # Admission and session mutation are synchronous, with no await between them.
+        if store is None or any(not store.has_asset_grant(scope, digest) for digest in digests):
+            raise web.HTTPNotFound(
+                text='{"error": "asset not held here"}',
+                content_type="application/json",
+                headers={"Cache-Control": "no-store"},
+            )
+
     collab.install_session_extension(
         app,
         database=database,
         snapshot_validator=_validate_collaboration_snapshot,
         principal_for=principal_for,
         resolve_scope=resolve_scope,
+        write_check=NumberLimits(),
+        document_admission=admit_document,
     )
+
+    class BoardSessions:
+        def count(self, identifier: str) -> int:
+            return len(app[collab.SESSIONS_KEY].sessions(f"shared:board:{identifier}"))
+
+        async def close(self, identifier: str) -> None:
+            await collab.close_scope(app, f"shared:board:{identifier}")
+
+        async def prune(self) -> None:
+            helper = app.get(PROJECTS_KEY)
+            if helper is None:
+                return
+            scopes = {
+                session.scope
+                for session in app[collab.SESSIONS_KEY].sessions()
+                if session.scope.startswith("shared:board:")
+            }
+            for scope in scopes:
+                project = helper.sync.call("projects.get", id=scope.removeprefix("shared:board:"))[
+                    "project"
+                ]
+                if project is None:
+                    await collab.close_scope(app, scope)
+                else:
+                    created = cast("dict[str, object]", project)["created"]
+                    await collab.close_scope(
+                        app,
+                        scope,
+                        created_before=datetime.fromisoformat(cast(str, created)).timestamp(),
+                    )
+
+    app[PROJECT_SESSIONS_KEY] = BoardSessions()
+
+    @web.middleware
+    async def check_board_projects(
+        request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
+    ) -> web.StreamResponse:
+        if request.path.startswith("/api/sessions"):
+            await app[PROJECT_SESSIONS_KEY].prune()
+        return await handler(request)
+
+    app.middlewares.append(check_board_projects)
     return True
 
 
@@ -503,6 +645,7 @@ _REMOTE_FAKE_OUTCOME_ENV = "DINKSTER_REMOTE_FAKE_OUTCOME"
 _IDENTITY_JWKS_URL_ENV = "DINKSTER_IDENTITY_JWKS_URL"
 _IDENTITY_ISSUER_ENV = "DINKSTER_IDENTITY_ISSUER"
 _IDENTITY_AUDIENCE_ENV = "DINKSTER_IDENTITY_AUDIENCE"
+_IDENTITY_OWNER_SCOPE_ENV = "DINKSTER_IDENTITY_OWNER_SCOPE"
 _FEDERATED_ASSET_PATHS = {
     "catalog": "/api/catalog",
     "candidates": "/api/catalog/candidates",
@@ -991,6 +1134,11 @@ def main(argv: list[str] | None = None) -> None:
         help="custom account identity service URL",
     )
     parser.add_argument(
+        "--account-machine-client-id",
+        default=os.environ.get("DINKSTER_ACCOUNT_MACHINE_CLIENT_ID"),
+        help="admin-registered native client that may trust this machine with account secrets",
+    )
+    parser.add_argument(
         "--remote-catalog-base",
         default=os.environ.get(_REMOTE_CATALOG_BASE_ENV),
         metavar="URL",
@@ -1292,6 +1440,12 @@ def main(argv: list[str] | None = None) -> None:
         help="drop execution logs of runs that finished more than DAYS ago (default: 30)",
     )
     parser.add_argument(
+        "--no-upload-size-limit",
+        action="store_true",
+        help="disable upload size limits on a standalone engine (off by default); "
+        "managed environments use dinkster-env uploads",
+    )
+    parser.add_argument(
         "--allow-mount-changes",
         action="store_true",
         help="enable POST/DELETE /api/mounts: grant and revoke filesystem "
@@ -1326,6 +1480,14 @@ def main(argv: list[str] | None = None) -> None:
         "(default: off; <library-root>/auth.toml is the conventional location)",
     )
     parser.add_argument(
+        "--trusted-upload-origin",
+        action="append",
+        default=[],
+        metavar="ORIGIN",
+        help="exact trusted frontend origin eligible for same-computer upload proof; "
+        "independent of API CORS grants (repeatable)",
+    )
+    parser.add_argument(
         "--identity-jwks-url",
         default=os.environ.get(_IDENTITY_JWKS_URL_ENV, ""),
         metavar="URL",
@@ -1348,6 +1510,14 @@ def main(argv: list[str] | None = None) -> None:
         default=os.environ.get(_IDENTITY_AUDIENCE_ENV, ""),
         metavar="AUDIENCE",
         help="expected identity-service token audience (default: $DINKSTER_IDENTITY_AUDIENCE)",
+    )
+    parser.add_argument(
+        "--identity-owner-scope",
+        default=os.environ.get(_IDENTITY_OWNER_SCOPE_ENV, ""),
+        metavar="SCOPE",
+        help="identity scope this engine belongs to, such as project:<id>; only its "
+        "administrators change settings and deployment secrets "
+        "(default: $DINKSTER_IDENTITY_OWNER_SCOPE; unset means no identity account does)",
     )
     parser.add_argument(
         "--federated-assets-store",
@@ -1418,6 +1588,17 @@ def main(argv: list[str] | None = None) -> None:
         "and Python thread stacks",
     )
     args = parser.parse_args(argv)
+    try:
+        inherited_upload_origins = json.loads(
+            os.environ.get("DINKSTER_FRONTEND_LISTENER_ORIGINS", "[]")
+        )
+        if not isinstance(inherited_upload_origins, list) or not all(
+            isinstance(origin, str) for origin in inherited_upload_origins
+        ):
+            raise ValueError("expected an origin list")
+    except ValueError as error:
+        parser.error(f"invalid trusted upload origin configuration: {error}")
+    args.frontend_listener_origins = inherited_upload_origins
     from contextlib import ExitStack
 
     from dinkster_store.library_compatibility import LibraryCompatibilityError, check_library
@@ -1558,6 +1739,7 @@ def _serve(
             identity_base=args.account_identity_base,
             catalog_base=args.remote_catalog_base,
             gateway_base=args.remote_gateway_base,
+            machine_client_id=args.account_machine_client_id,
         )
     except ValueError as exc:
         parser.error(str(exc))
@@ -1569,14 +1751,46 @@ def _serve(
         args.no_default_packs = True
     if args.selected_packs and args.generation is None:
         parser.error("--selected-packs requires --generation")
+    if args.no_upload_size_limit and args.generation is not None:
+        parser.error("managed upload limits are configured with dinkster-env uploads")
     pack_selection: Mapping[str, object] | None = None
-    upload_limits: dict[str, int] = {}
+    upload_limits: dict[str, int] | None = None if args.no_upload_size_limit else {}
     response_compression = False
     runtime_offline = False
     excluded_nodes: list[str] = []
     scratch_root: Path | None = None
     preview_root: Path | None = None
     previous_preview_roots: tuple[Path, ...] = ()
+    secret_base_available = True
+    if args.generation is not None:
+        secret_base_available = False
+        try:
+            record = json.loads((args.generation / "build.json").read_bytes())
+            if not isinstance(record, dict) or record.get("format") != "dinkster.generation/1":
+                raise ValueError("unsupported snapshot format")
+            base_path = args.generation / "base-manifest.json"
+            if base_path.exists() or base_path.is_symlink():
+                base_data = base_path.read_bytes()
+                files = record.get("files", {})
+                if (
+                    base_path.is_symlink()
+                    or not isinstance(files, dict)
+                    or "sha256:" + hashlib.sha256(base_data).hexdigest()
+                    != files.get("base-manifest.json")
+                ):
+                    raise ValueError("snapshot base manifest differs from its inventory")
+                base = json.loads(base_data)
+                if not isinstance(base, dict) or (
+                    base.get("format") != "dinkster.base/1"
+                    or base.get("variant") != record.get("variant")
+                    or base.get("id") != record.get("base")
+                    or type(base.get("workerProtocol")) is not int
+                    or base["workerProtocol"] < 1
+                ):
+                    raise ValueError("snapshot base identity or worker protocol is invalid")
+                secret_base_available = base["workerProtocol"] >= 15
+        except (OSError, ValueError) as exc:
+            parser.error(f"invalid snapshot secret policy: {exc}")
     if args.generation is not None:
         from dinkster_supervisor.environment_listener import (
             read_response_compression,
@@ -1603,7 +1817,10 @@ def _serve(
                     settings.get("responseCompression", False)
                 )
                 runtime_offline = read_runtime_offline(settings.get("runtimeOffline", False))
-                upload_limits = read_upload_limits(settings.get("uploadLimits", {}))
+                upload_limits = read_upload_limits(
+                    settings.get("uploadLimits"),
+                    no_upload_size_limit=settings.get("noUploadSizeLimit", False),
+                )
                 excluded_nodes = read_node_exclusions(settings.get("excludedNodeTypes", []))
                 scratch_directory = read_scratch_storage(settings.get("scratchStorage", {}))
                 if scratch_directory is not None:
@@ -1656,6 +1873,7 @@ def _serve(
         "DINKSTER_SERVICES",
         "DINKSTER_ACCOUNT_ROOT",
         "DINKSTER_ACCOUNT_IDENTITY_BASE",
+        "DINKSTER_ACCOUNT_MACHINE_CLIENT_ID",
         _REMOTE_CATALOG_BASE_ENV,
         _REMOTE_GATEWAY_BASE_ENV,
         _REMOTE_AUTH_TOKEN_FILE_ENV,
@@ -1664,6 +1882,7 @@ def _serve(
         _IDENTITY_JWKS_URL_ENV,
         _IDENTITY_ISSUER_ENV,
         _IDENTITY_AUDIENCE_ENV,
+        _IDENTITY_OWNER_SCOPE_ENV,
     ):
         os.environ.pop(name, None)
     identity_values = (
@@ -1676,11 +1895,17 @@ def _serve(
             "identity token authentication requires --identity-jwks-url, "
             "--identity-issuer, and --identity-audience"
         )
+    if args.identity_owner_scope and not all(identity_values):
+        parser.error("--identity-owner-scope requires identity token authentication")
     try:
         static_authenticator = load_authenticator(Path(args.auth)) if args.auth else None
     except AuthError as exc:
         raise SystemExit(str(exc)) from exc
-    token_authenticator = TokenAuthenticator(*identity_values) if all(identity_values) else None
+    token_authenticator = (
+        TokenAuthenticator(*identity_values, owner_scope=args.identity_owner_scope or None)
+        if all(identity_values)
+        else None
+    )
     if static_authenticator is not None and token_authenticator is not None:
         authenticator = CompositeAuthenticator(static_authenticator, token_authenticator)
     else:
@@ -1772,6 +1997,7 @@ def _serve(
     # Each remote's budgets land on its qualified devices before persisted
     # and CLI entries apply, so those still win on collision.
     merge_remote_budgets(memory_budgets, remote_specs)
+    default_memory_budgets = dict(memory_budgets)
     memory_source: SettingsSource = "config" if memory_budgets else "default"
     persisted_budgets = persisted_settings.get("memory-budgets")
     if persisted_budgets is not None:
@@ -1917,6 +2143,7 @@ def _serve(
         persisted_values=None if library_helper is not None else persisted_settings,
         features=features,
         environment=environment if library_helper is not None else None,
+        defaults={"memory-budgets": default_memory_budgets},
     )
 
     if args.allow_mount_changes and not args.library_root:
@@ -2251,6 +2478,18 @@ def _serve(
 
     async def build_app() -> web.Application:
         nonlocal preview_root, previous_preview_roots
+        frontend_bundle = (
+            Path(args.frontend_root)
+            if args.frontend_root
+            else None
+            if args.frontend_dev
+            else discover_frontend_bundle()
+        )
+        frontend_listener_origins = (
+            (*listener_origins((args.host,), args.port), *args.frontend_listener_origins)
+            if frontend_bundle is not None or args.frontend_dev
+            else ()
+        )
         # Publish installed declarations without activating pack runtimes.
         # Explicit development packs use live discovery.
         # One governor per serving instance (DESIGN 3.10): declared budgets
@@ -2409,6 +2648,9 @@ def _serve(
             remote_value_store=(
                 BudgetedDiskCAS(engine_root / "value-store") if engine_root is not None else None
             ),
+            machine_issuer=(
+                IdentityMachineIssuer(services.identity_base) if services.identity_base else None
+            ),
             on_schema_reload=request_schema_reload,
             cache_mode=cache_mode,
             cache_memory_entries=args.execution_cache_memory_entries,
@@ -2422,6 +2664,7 @@ def _serve(
             else _order_default_pack_specs(composer, specs, resolved_default_pack_count)
         )
         composer.validate_specs(specs)
+        composer.plan_pack_entries(specs)
         if args.prepare_stale_catalogs or (
             args.generation is None
             and Path(__file__).with_name("official_packs").joinpath("official-packs.lock").is_file()
@@ -2497,9 +2740,13 @@ def _serve(
                 local_resolver=(mount_service.table if mount_service is not None else None),
                 project_folders_for=(mount_service.project_context if mount_service else None),
                 upload_writer=AssetWriter(mount_service.table) if mount_service else None,
-                import_mount=import_mount,
-                acquire_model=model_downloads.acquire if model_downloads else None,
-                model_destination=model_downloads.destination if model_downloads else None,
+                import_mount=(
+                    lambda project: (
+                        (mount_service.projects.input(project, import_mount) or import_mount)
+                        if mount_service
+                        else import_mount
+                    )
+                ),
                 model_sources_for_name=TemplateModelSources().for_name,
                 disabled_model_name_locations=(
                     model_downloads.disabled_name_locations if model_downloads else None
@@ -2509,6 +2756,9 @@ def _serve(
                 ),
                 hidden_model_name=model_downloads.hidden_name if model_downloads else None,
                 hidden_model=model_downloads.hidden_digest if model_downloads else None,
+                model_license_review=(
+                    model_downloads.licenses.review_selection if model_downloads else None
+                ),
                 # Acquisition leads (templates/asset distribution): where
                 # bytes for a digest can be obtained. Leads, never
                 # authorities - fetched bytes verify or land nowhere.
@@ -2548,6 +2798,7 @@ def _serve(
             assert engine_identity is not None and engine_lifetime is not None
             return replace(
                 library,
+                upload_limits=upload_limits,
                 cleanup_policy=CleanupPolicy(library_helper),
                 engine_references=EngineReferences(
                     library_helper,
@@ -2615,11 +2866,21 @@ def _serve(
                     resolution_store.replace_mount_snapshot(scopes, ())
                 else:
                     mount_service.attach_resolution_store(resolution_store, scopes)
+
+            async def prepare_project_run(project: str) -> None:
+                if mount_service is not None:
+                    output = mount_service.project_context(project).output_mount
+                    if output is not None and output in mount_service.table.pending():
+                        await mount_service.scan(app, output, pending_only=True)
+
             redactor = PathRedactor(redaction_roots)
             app = create_app(
                 make_engine,
                 composition.schemas,
                 pack_route_dispatch=composer.call_pack_route,
+                pack_function_dispatch=composer.call_pack_function,
+                lookup_dispatch=composer.call_lookup,
+                lookup_marks=composer.lookup_marks,
                 frontend_module_read=composer.read_frontend_module,
                 max_running_jobs=max_running_jobs,
                 governor=governor,
@@ -2634,6 +2895,15 @@ def _serve(
                 execution_arms=composition.execution_arms,
                 allow_hosts=[args.host, *args.allow_host],
                 allow_origins=args.allow_origin,
+                trusted_upload_origins=lambda: (
+                    *args.trusted_upload_origin,
+                    *frontend_listener_origins,
+                    *(
+                        home_upload_origins(args.generation.parent.parent)
+                        if args.generation is not None
+                        else ()
+                    ),
+                ),
                 response_compression=response_compression,
                 runtime_offline=runtime_offline,
                 authenticator=authenticator,
@@ -2649,6 +2919,16 @@ def _serve(
                 choice_owners=composition.choice_owners,
                 compat_skips=composition.compat_skips,
                 settings=runtime_settings,
+                secret_execution_available=secret_base_available,
+                secret_workers=composer.secret_workers,
+                machine_trust_path=Path(
+                    os.environ.get("DINKSTER_HOME", Path.home() / ".dinkster")
+                ).expanduser()
+                / "machine-trust.sqlite3",
+                secrets_root=Path(
+                    os.environ.get("DINKSTER_HOME", Path.home() / ".dinkster")
+                ).expanduser()
+                / "node-secrets",
                 pack_settings_root=(
                     library_helper
                     if library_helper is not None
@@ -2665,6 +2945,7 @@ def _serve(
                 workers=lambda: composer.workers(remote_specs),
                 place_execution=composer.place_execution,
                 full_free=composer.full_free,
+                prepare_project_run=prepare_project_run,
                 prepare_remote_run=prepare_remote_run if account is not None else None,
                 finish_remote_run=finish_remote_run if account is not None else None,
                 federated_asset_paths=(
@@ -2807,6 +3088,7 @@ def _serve(
             add_mount_routes(app, mount_service)
         if model_downloads is not None:
             add_model_download_routes(app, model_downloads)
+            add_model_license_routes(app, model_downloads)
         add_workflow_requirement_routes(
             app,
             manifests=lambda: {
@@ -2852,13 +3134,6 @@ def _serve(
                     }
 
                 watcher = PackWatcher(watch_targets, reload_changed)
-        frontend_bundle = (
-            Path(args.frontend_root)
-            if args.frontend_root
-            else None
-            if args.frontend_dev
-            else discover_frontend_bundle()
-        )
         if frontend_bundle is not None or args.frontend_dev:
             install_frontend(
                 app,
@@ -3245,18 +3520,18 @@ def _serve(
         print(f"dinkster server on http://{args.host}:{args.port} (diagnostic core{pack_note})")
         return app
 
-    listener = (
-        socket.create_server(
-            (args.host, args.port),
-            family=socket.AF_INET6 if ":" in args.host else socket.AF_INET,
-        )
-        if args.bound_endpoint is not None
-        else None
+    from dinkster_security.origins import listener_origins
+
+    if args.generation is not None:
+        from dinkster_supervisor.environment_listener import home_upload_origins
+
+    listener = socket.create_server(
+        (args.host, args.port),
+        family=socket.AF_INET6 if ":" in args.host else socket.AF_INET,
     )
     try:
-        if listener is not None:
-            assert args.bound_endpoint is not None
-            args.port = listener.getsockname()[1]
+        args.port = listener.getsockname()[1]
+        if args.bound_endpoint is not None:
             pending = args.bound_endpoint.with_suffix(".tmp")
             pending.write_text(
                 json.dumps(
@@ -3272,8 +3547,6 @@ def _serve(
         # logging includes it verbatim in the request target.
         web.run_app(
             build_app(),
-            host=args.host if listener is None else None,
-            port=args.port if listener is None else None,
             sock=listener,
             print=None,
             access_log=None,
@@ -3284,8 +3557,7 @@ def _serve(
         if args.bound_endpoint is None or not args.bound_endpoint.with_suffix(".stop").exists():
             raise
     finally:
-        if listener is not None:
-            listener.close()
+        listener.close()
         if external_token_directory is not None:
             external_token_directory.cleanup()
 

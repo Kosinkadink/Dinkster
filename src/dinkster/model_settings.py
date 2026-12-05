@@ -5,35 +5,258 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
+import stat
+import struct
+import sys
 import tempfile
+import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 from dinkster_assets import AssetError, MountDef, MountsError
+from dinkster_assets.kind import is_asset_kind
 from dinkster_assets.mounts import ModelFileSelection
 from dinkster_library import LibraryClient, LibraryError
+from dinkster_library.model_folders import MODEL_FOLDER_ALIASES, MODEL_FOLDERS, model_mounts
 
 from .storelock import hold_lock
-
-MODEL_FOLDERS = {
-    "model/checkpoint": "checkpoints",
-    "model/lora": "loras",
-    "model/vae": "vae",
-    "model/text-encoder": "text_encoders",
-    "model/diffusion": "diffusion_models",
-    "model/controlnet": "controlnet",
-    "model/upscale": "upscale_models",
-    "model/upscaler": "upscale_models",
-    "model/embedding": "embeddings",
-    "model/clip-vision": "clip_vision",
-}
 
 FOLDER_MODES = frozenset({"always-on", "default-on", "opt-in"})
 
 
+def filesystem_space(path: Path) -> dict[str, object]:
+    """Observe a configured destination's filesystem, without creating missing folders."""
+    try:
+        resolved = path.resolve()
+        for candidate in (resolved, *resolved.parents):
+            try:
+                device = candidate.stat().st_dev
+                identity = f"device:{device}"
+                if sys.platform == "win32":
+                    import ctypes
+                    from ctypes import wintypes
+
+                    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+                    kernel.GetDiskFreeSpaceExW.argtypes = (
+                        wintypes.LPCWSTR,
+                        ctypes.POINTER(ctypes.c_ulonglong),
+                        ctypes.c_void_p,
+                        ctypes.c_void_p,
+                    )
+                    kernel.GetDiskFreeSpaceExW.restype = wintypes.BOOL
+                    available = ctypes.c_ulonglong()
+                    if not kernel.GetDiskFreeSpaceExW(
+                        str(candidate), ctypes.byref(available), None, None
+                    ):
+                        raise ctypes.WinError(ctypes.get_last_error())
+                    free = available.value
+                else:
+                    if sys.platform == "linux":
+                        import errno
+                        import fcntl
+
+                        descriptor = os.open(candidate, os.O_RDONLY | os.O_DIRECTORY)
+                        try:
+                            info = bytearray(1024)
+                            try:
+                                # BTRFS_IOC_FS_INFO identifies the pool, unlike subvolume st_dev.
+                                fcntl.ioctl(descriptor, 0x8400941F, info, True)
+                            except OSError as error:
+                                if error.errno != errno.ENOTTY:
+                                    raise
+                            else:
+                                identity = f"btrfs:{info[16:32].hex()}"
+                        finally:
+                            os.close(descriptor)
+                    free = shutil.disk_usage(candidate).free
+            except FileNotFoundError:
+                continue
+            return {
+                "status": "available",
+                "filesystem": hashlib.sha256(identity.encode("ascii")).hexdigest(),
+                "freeBytes": free,
+            }
+    except (OSError, RuntimeError):
+        pass
+    return {"status": "unavailable"}
+
+
 class ModelSettingsConflict(MountsError):
     """A different project changed shared settings after this edit was opened."""
+
+
+def folder_children(path: Path) -> dict[str, object]:
+    """List one folder's immediate sub-folders with recognised model kinds.
+
+    Reads one level only: links are reported as boundaries and never followed,
+    files are skipped, and the read stops after 4096 entries or one second.
+    """
+    if sys.platform == "win32":
+        return _windows_children(path)
+    if os.name != "posix":
+        return {"status": "unavailable", "reason": "unsupported"}
+    rows: list[dict[str, object]] = []
+    deadline = time.monotonic() + 1.0
+    status = "available"
+    descriptor: int | None = None
+    try:
+        before = path.stat()
+        descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        opened = os.fstat(descriptor)
+        if (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino):
+            return {"status": "unavailable", "reason": "changed"}
+        with os.scandir(descriptor) as entries:
+            for index, entry in enumerate(entries):
+                if index >= 4096 or time.monotonic() >= deadline:
+                    status = "truncated"
+                    break
+                try:
+                    metadata = entry.stat(follow_symlinks=False)
+                except OSError:
+                    state = "unavailable"
+                else:
+                    if stat.S_ISLNK(metadata.st_mode):
+                        state = "symlink"
+                    elif stat.S_ISDIR(metadata.st_mode):
+                        state = "available"
+                    else:
+                        continue
+                kinds = [kind for kind, folder in MODEL_FOLDERS.items() if folder == entry.name]
+                if entry.name in MODEL_FOLDER_ALIASES:
+                    kinds.append(MODEL_FOLDER_ALIASES[entry.name])
+                rows.append({"name": entry.name, "kinds": kinds, "state": state})
+        if time.monotonic() >= deadline:
+            status = "truncated"
+        after = path.stat()
+        if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
+            return {"status": "unavailable", "reason": "changed"}
+    except FileNotFoundError:
+        return {"status": "unavailable", "reason": "missing"}
+    except PermissionError:
+        return {"status": "unavailable", "reason": "permission-denied"}
+    except OSError:
+        return {"status": "unavailable", "reason": "read-failed"}
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+    return {"status": status, "entries": sorted(rows, key=lambda row: str(row["name"]))}
+
+
+def location_path(raw: object) -> Path:
+    """The path checks for a model folder an operator names, when added or inspected."""
+    if not isinstance(raw, str) or not raw:
+        raise ValueError("model location path must not be empty")
+    if "\0" in raw:
+        raise ValueError("model location path must not contain a NUL character")
+    try:
+        path = Path(raw).expanduser()
+    except RuntimeError:
+        raise ValueError("model location path must be absolute") from None
+    if not path.is_absolute():
+        raise ValueError("model location path must be absolute")
+    return path
+
+
+def _windows_children(path: Path) -> dict[str, object]:
+    import ctypes
+    from ctypes import wintypes
+
+    kernel: Any = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)  # noqa: B009
+    kernel.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.GetFileInformationByHandleEx.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+    ]
+    handles: list[Any] = []
+    rows: list[dict[str, object]] = []
+    deadline = time.monotonic() + 1.0
+    count = 0
+    try:
+        # Deny renames and reject reparses from the volume down before enumerating.
+        for part in (*reversed(path.parents), path):
+            if time.monotonic() >= deadline:
+                return {"status": "truncated", "entries": []}
+            handle = kernel.CreateFileW(str(part), 0x81, 3, None, 3, 0x02200000, None)
+            if handle == ctypes.c_void_p(-1).value:
+                raise getattr(ctypes, "WinError")(getattr(ctypes, "get_last_error")())  # noqa: B009
+            handles.append(handle)
+            attributes = ctypes.create_string_buffer(8)
+            if not kernel.GetFileInformationByHandleEx(handle, 9, attributes, len(attributes)):
+                raise getattr(ctypes, "WinError")(getattr(ctypes, "get_last_error")())  # noqa: B009
+            flags = struct.unpack_from("=I", attributes.raw)[0]
+            if flags & 0x400 or not flags & 0x10:
+                return {"status": "unavailable", "reason": "changed"}
+        restart = True
+        while time.monotonic() < deadline:
+            buffer = ctypes.create_string_buffer(65536)
+            if not kernel.GetFileInformationByHandleEx(
+                handles[-1], 15 if restart else 14, buffer, len(buffer)
+            ):
+                error = getattr(ctypes, "get_last_error")()  # noqa: B009
+                if error == 18:  # ERROR_NO_MORE_FILES
+                    return {
+                        "status": "available",
+                        "entries": sorted(rows, key=lambda row: str(row["name"])),
+                    }
+                raise getattr(ctypes, "WinError")(error)  # noqa: B009
+            restart = False
+            data = buffer.raw
+            offset = 0
+            while True:
+                if count >= 4096 or time.monotonic() >= deadline:
+                    return {
+                        "status": "truncated",
+                        "entries": sorted(rows, key=lambda row: str(row["name"])),
+                    }
+                following = struct.unpack_from("=I", data, offset)[0]
+                flags, length = struct.unpack_from("=II", data, offset + 56)
+                if length % 2 or offset + 68 + length > len(data):
+                    raise OSError("invalid Windows directory entry")
+                name = data[offset + 68 : offset + 68 + length].decode("utf-16-le", "surrogatepass")
+                count += 1
+                if name not in {".", ".."}:
+                    if not name or "/" in name or "\\" in name or "\x00" in name:
+                        raise OSError("invalid Windows directory entry name")
+                    if flags & 0x400 or flags & 0x10:
+                        kinds = [kind for kind, folder in MODEL_FOLDERS.items() if folder == name]
+                        if name in MODEL_FOLDER_ALIASES:
+                            kinds.append(MODEL_FOLDER_ALIASES[name])
+                        rows.append(
+                            {
+                                "name": name,
+                                "kinds": kinds,
+                                "state": "symlink" if flags & 0x400 else "available",
+                            }
+                        )
+                if not following:
+                    break
+                if following % 8 or following < 68 + length or offset + following + 68 > len(data):
+                    raise OSError("invalid Windows directory entry offset")
+                offset += following
+        return {"status": "truncated", "entries": sorted(rows, key=lambda row: str(row["name"]))}
+    except OSError as error:
+        code = getattr(error, "winerror", None)
+        reason = (
+            "missing" if code in {2, 3} else "permission-denied" if code == 5 else "read-failed"
+        )
+        return {"status": "unavailable", "reason": reason}
+    finally:
+        for handle in reversed(handles):
+            kernel.CloseHandle(handle)
 
 
 @dataclass(frozen=True)
@@ -44,36 +267,20 @@ class ModelLocation:
     visibility: str = "default-on"
     kind: str = ""
 
-    def mounts(self, priority: int) -> tuple[MountDef, ...]:
-        if self.kind:
-            return (
-                MountDef(
-                    f"{self.id}-{self.kind.split('/')[1]}",
-                    self.path,
-                    self.mode,
-                    priority=priority,
-                    kind=self.kind,
-                ),
-            )
-        return (
-            *(
-                MountDef(
-                    f"{self.id}-{kind.split('/')[1]}",
-                    self.path / folder,
-                    self.mode,
-                    priority=priority,
-                    kind=kind,
+    def children(self) -> dict[str, object]:
+        """Observe one level only; child links remain untraversed boundaries."""
+        return folder_children(self.path)
+
+    def mounts(self, priority: int, *, include_absent: bool = False) -> tuple[MountDef, ...]:
+        try:
+            return tuple(
+                MountDef(identifier, path, self.mode, priority=priority + offset, kind=kind)
+                for identifier, path, kind, offset in model_mounts(
+                    self.id, self.path, self.kind, include_absent=include_absent
                 )
-                for kind, folder in MODEL_FOLDERS.items()
-            ),
-            MountDef(
-                f"{self.id}-clip",
-                self.path / "clip",
-                self.mode,
-                priority=priority + 1,
-                kind="model/text-encoder",
-            ),
-        )
+            )
+        except LibraryError as error:
+            raise MountsError(str(error)) from None
 
 
 @dataclass(frozen=True)
@@ -82,6 +289,8 @@ class ModelSettings:
     download_location: str | None
     library: LibraryClient | None = field(default=None, compare=False, repr=False)
     _shared_revision: int | None = field(default=None, compare=False, repr=False)
+    read_folders_while_running: bool = field(default=False, compare=False)
+    _legacy_document: str | None = field(default=None, compare=False, repr=False)
 
     @staticmethod
     def _shared(library: LibraryClient, **changes: object) -> dict[str, object]:
@@ -114,6 +323,7 @@ class ModelSettings:
                 result = cls(
                     (ModelLocation("models", Path.home() / "Dinkster" / "Models", "readwrite"),),
                     "models",
+                    read_folders_while_running=values.get("readFoldersWhileRunning", False) is True,
                 )
             else:
                 try:
@@ -149,6 +359,7 @@ class ModelSettings:
                             "version": 1,
                             "locations": projected,
                             "downloadLocation": values.get("downloadLocation"),
+                            "readFoldersWhileRunning": values.get("readFoldersWhileRunning", False),
                         }
                     )
                 except (TypeError, ValueError) as exc:
@@ -186,14 +397,15 @@ class ModelSettings:
             finally:
                 Path(temporary).unlink(missing_ok=True)
         try:
-            return cls.from_wire(json.loads(settings.read_text("utf-8")))
+            document = settings.read_text("utf-8")
+            return replace(cls.from_wire(json.loads(document)), _legacy_document=document)
         except (OSError, ValueError) as exc:
             raise MountsError(f"cannot load shared model settings: {exc}") from exc
 
     @classmethod
     def from_wire(cls, raw: object) -> ModelSettings:
         try:
-            if not isinstance(raw, dict) or set(raw) != {
+            if not isinstance(raw, dict) or set(raw) - {"readFoldersWhileRunning"} != {
                 "version",
                 "downloadLocation",
                 "locations",
@@ -210,6 +422,9 @@ class ModelSettings:
             download_location = data["downloadLocation"]
             if download_location is not None and not isinstance(download_location, str):
                 raise ValueError("expected a default download location id or null")
+            read_while_running = data.get("readFoldersWhileRunning", False)
+            if not isinstance(read_while_running, bool):
+                raise ValueError("readFoldersWhileRunning must be a boolean")
             locations: list[ModelLocation] = []
             for item in cast("list[object]", rows):
                 if not isinstance(item, dict) or set(item) - {
@@ -227,17 +442,14 @@ class ModelSettings:
                     isinstance(value, str) for value in (location, root, mode, visibility, kind)
                 ):
                     raise ValueError("model location fields must be strings")
-                if not root:
-                    raise ValueError("model location path must not be empty")
-                root = Path(cast("str", root)).expanduser()
-                if not root.is_absolute():
-                    raise ValueError("model location path must be absolute")
+                root = location_path(root)
                 if visibility not in FOLDER_MODES:
                     raise ValueError(
                         "model folder visibility must be always-on, default-on or opt-in"
                     )
-                if kind and kind not in MODEL_FOLDERS:
-                    raise ValueError("model location kind must be a supported model kind")
+                kind = cast("str", kind)
+                if kind and (not kind.startswith("model/") or not is_asset_kind(kind)):
+                    raise ValueError("model location kind must be a valid model kind")
                 locations.append(
                     ModelLocation(
                         cast("str", location),
@@ -247,8 +459,10 @@ class ModelSettings:
                         cast("str", kind),
                     )
                 )
-            result = cls(tuple(locations), download_location)
-            mounts = result.mounts()
+            result = cls(
+                tuple(locations), download_location, read_folders_while_running=read_while_running
+            )
+            mounts = result.mounts(include_absent=True)
             if len({mount.id for mount in mounts}) != len(mounts):
                 raise ValueError("duplicate model location ids")
             if len({location.id for location in locations}) != len(locations):
@@ -266,6 +480,7 @@ class ModelSettings:
         return {
             "version": 1,
             "downloadLocation": self.download_location,
+            **({"readFoldersWhileRunning": True} if self.read_folders_while_running else {}),
             "locations": [
                 {
                     "id": location.id,
@@ -283,6 +498,23 @@ class ModelSettings:
         if self._shared_revision is not None:
             return f"shared:{self._shared_revision}"
         return hashlib.sha256(json.dumps(self.to_wire(), sort_keys=True).encode()).hexdigest()
+
+    def is_current(self) -> bool:
+        """Check saved authority without expanding grants or enumerating model roots."""
+        if self.library is not None:
+            return self._shared(self.library)["revision"] == self._shared_revision
+        settings = self.path()
+        try:
+            if any(
+                settings.with_name(name).exists()
+                for name in ("model-settings.sqlite", "model-settings-migration.json")
+            ):
+                return False
+            return self._legacy_document is not None and (
+                settings.read_text("utf-8") == self._legacy_document
+            )
+        except (OSError, UnicodeError):
+            return False
 
     def save(self, expected_revision: str) -> None:
         if self.library is not None:
@@ -305,6 +537,7 @@ class ModelSettings:
                     "locations": locations,
                     "order": list(locations),
                     "downloadLocation": self.download_location,
+                    "readFoldersWhileRunning": self.read_folders_while_running,
                 },
                 remove=removed,
             )
@@ -405,12 +638,13 @@ class ModelSettings:
             finally:
                 Path(temporary).unlink(missing_ok=True)
 
-    def mounts(self) -> tuple[MountDef, ...]:
+    def mounts(self, *, include_absent: bool = False) -> tuple[MountDef, ...]:
         return tuple(
             mount
             for index, location in enumerate(self.locations)
             for mount in location.mounts(
-                0 if location.id == self.download_location else 2 * (index + 1)
+                0 if location.id == self.download_location else 2 * (index + 1),
+                include_absent=include_absent,
             )
         )
 
@@ -422,8 +656,13 @@ class ModelSettings:
         }
 
     def prepare(self) -> tuple[MountDef, ...]:
-        mounts = self.mounts()
-        for mount in mounts:
-            if mount.mode == "readwrite":
-                mount.path.mkdir(parents=True, exist_ok=True)
-        return mounts
+        for location in self.locations:
+            if location.kind and location.mode == "read":
+                continue
+            for mount in location.mounts(0, include_absent=True):
+                try:
+                    mount.path.mkdir(parents=location.mode == "readwrite", exist_ok=True)
+                except OSError:
+                    # Missing optional kinds stay absent; existing failures remain scannable.
+                    pass
+        return self.mounts()

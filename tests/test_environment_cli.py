@@ -8,6 +8,7 @@ import io
 import json
 import marshal
 import os
+import re
 import shlex
 import shutil
 import struct
@@ -140,6 +141,9 @@ def test_library_api_impact_lists_only_affected_local_records(
 def test_library_list_pages_without_environment_changes_and_reaps_helper(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import sqlite3
+    from contextlib import closing
+
     from dinkster_library import LibraryClient
     from psutil import pid_exists
 
@@ -242,6 +246,8 @@ def test_library_list_pages_without_environment_changes_and_reaps_helper(
         assert code == 1 and wrong_cursor["status"] == "error"
         assert not pid_exists(int(pid_file.read_text()))
     assert database.read_bytes() == original_database
+    with closing(sqlite3.connect(library / "records.sqlite")) as connection:
+        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     (library / "records.sqlite").write_bytes(b"not a database")
     code, unreadable = _run(root, "library-list", "projects")
     assert code == 1 and unreadable["status"] == "error"
@@ -1887,12 +1893,13 @@ def test_source_engine_ref_update_and_exact_commit_rollback(
         (source / "pyproject.toml").write_text(
             '[project]\nname="dinkster"\nversion="1.1"\nrequires-python=">=3.12"\n'
             'dependencies=["fixture-base==1.0","fixture-new==1.0"]\n[dependency-groups]\n'
-            'engine-base=["fixture-base==1.0"]\n[build-system]\n'
+            'engine-base=["fixture-base==1.0"]\n[tool.dinkster]\n'
+            "base-worker-protocols=[11,12]\n[build-system]\n"
             'requires=["hatchling"]\nbuild-backend="hatchling.build"\n'
         )
         boundary = source / "packages/dinkster-workers/src/dinkster_workers/boundary.py"
         boundary.parent.mkdir(parents=True)
-        boundary.write_text("PROTOCOL_VERSION = 11\n")
+        boundary.write_text("PROTOCOL_VERSION = 12\n")
         index = tmp_path / "index"
         index.mkdir()
         base = read_document(Path(fixture["baseManifest"]))
@@ -2340,8 +2347,138 @@ def test_catalog_uses_common_envelope_and_leaves_prospective_root_absent(
 
 
 @pytest.mark.parametrize("system", ["linux", "win32"])
-@pytest.mark.parametrize("vendor", ["nvidia", "amd", "intel"])
-@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("vendors", [("amd", "intel"), ("intel", "nvidia"), ("nvidia", "amd")])
+@pytest.mark.parametrize(
+    ("memory", "preferred"),
+    [
+        ((10240, 16384), 1),
+        ((16384, 10240), 0),
+        ((None, 10240), 1),
+        ((10240, None), 0),
+        ((None, None), 0),
+        ((10240, 10240), 0),
+    ],
+)
+def test_catalog_recommends_largest_usable_vendor_without_reordering_its_builds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    system: str,
+    vendors: tuple[str, str],
+    memory: tuple[int | None, int | None],
+    preferred: int,
+) -> None:
+    import copy
+
+    from dinkster_supervisor import environment, environment_hardware
+
+    mirror, root = tmp_path / "mirror", tmp_path / "prospective"
+    base, _, channel = _mirror(
+        mirror, target=("windows" if system == "win32" else "linux", "x86_64")
+    )
+    for vendor in vendors:
+        for suffix, driver in [("-older", "31.1"), ("", "31.2")]:
+            variant = "fixture-" + vendor + suffix
+            document = copy.deepcopy(base)
+            limits: dict[str, object] = {"minimumDriver": driver}
+            if vendor == "nvidia":
+                limits.update(
+                    minimumComputeCapability="7.5", maximumExclusiveComputeCapability=None
+                )
+            document.update(
+                variant=variant, displayName=vendor + " graphics" + suffix, **{vendor: limits}
+            )
+            payload = {
+                key: value for key, value in document.items() if key not in {"id", "signature"}
+            }
+            payload["archive"] = {"format": "tar+zstd"}
+            identity = hashlib.sha256(_json(payload)).hexdigest()
+            document["id"] = "sha256:" + identity
+            path = mirror / f"base/{variant}/{identity}/manifest.json"
+            path.parent.mkdir(parents=True)
+            path.write_bytes(_json(document))
+            channel["base"][variant] = {
+                "id": document["id"],
+                "locations": [{"type": "mirror", "path": path.relative_to(mirror).as_posix()}],
+            }
+    (mirror / "channels/nightly.json").write_bytes(_channel_json(channel, "nightly"))
+    monkeypatch.setattr(environment_hardware, "sys", SimpleNamespace(platform=system))
+    monkeypatch.setattr(environment_hardware.platform, "machine", lambda: "x86_64")
+    cards = [
+        {
+            "id": str(index),
+            "name": vendor + " card",
+            "vendor": vendor,
+            "driver": "31.2",
+            "computeCapability": "8.6" if vendor == "nvidia" else None,
+            "memoryMiB": memory[index],
+        }
+        for index, vendor in enumerate(vendors)
+    ]
+    # Neither an unusable larger card nor one without a native build can win.
+    cards.extend(
+        [
+            {**cards[1 - preferred], "id": "2", "driver": "31.0", "memoryMiB": 98304},
+            {**cards[0], "id": "3", "vendor": "unknown", "memoryMiB": 131072},
+        ]
+    )
+    monkeypatch.setattr(environment, "detect_graphics_cards", lambda: cards)
+    args = environment.argument_parser().parse_args(
+        [
+            "--root",
+            str(root),
+            "catalog",
+            "--channel",
+            "nightly",
+            "--mirror",
+            str(mirror),
+            "--hardware",
+            "--json",
+        ]
+    )
+
+    def catalog() -> dict:
+        assert environment.run(args) == 0
+        return json.loads(capsys.readouterr().out)["hardware"]
+
+    result = catalog()
+    expected = [
+        "fixture-" + vendors[index] + suffix
+        for index in [preferred, 1 - preferred]
+        for suffix in ["", "-older"]
+    ] + ["fixture-cpu"]
+    assert result["variant"] == expected[0]
+    assert [choice["variant"] for choice in result["choices"]] == expected
+    assert result["gpus"] == [str(preferred)]
+    assert result["refusal"] is None
+    args.gpu = [str(1 - preferred)]
+    alternative = catalog()
+    assert alternative["variant"] == expected[2]
+    assert alternative["gpus"] == [str(1 - preferred)]
+    assert [choice["variant"] for choice in alternative["choices"]] == expected[2:]
+    args.gpu = []
+    cards[2]["driver"] = "31.1"
+    older_card = catalog()
+    assert older_card["variant"] == expected[2]
+    assert [choice["variant"] for choice in older_card["choices"]] == (
+        expected[2:4] + expected[:2] + ["fixture-cpu"]
+    )
+    assert older_card["gpus"] == [str(1 - preferred)]
+    args.gpu = ["2"]
+    assert catalog()["variant"] == expected[3]
+    assert not root.exists()
+
+
+@pytest.mark.parametrize(
+    ("system", "vendor", "native"),
+    [
+        (system, vendor, native)
+        for system in ("linux", "win32")
+        for vendor in ("nvidia", "amd", "intel")
+        for native in (False, True)
+        if (system, vendor, native) != ("linux", "intel", True)
+    ],
+)
 def test_catalog_recommends_only_the_matching_graphics_build(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2398,6 +2535,8 @@ def test_catalog_recommends_only_the_matching_graphics_build(
         }
     ]
     pci = tmp_path / "pci"
+    sysfs_amd = False
+    product_name = "Radeon test board"
     vendor_ids = {"nvidia": "10de", "amd": "1002", "intel": "8086", "unknown": "9999"}
 
     def card_address(card: dict) -> str:
@@ -2405,6 +2544,8 @@ def test_catalog_recommends_only_the_matching_graphics_build(
         return f"0000:0{card['id']}:0{slot}.0"
 
     def card_id(card: dict) -> str:
+        if native and system == "linux" and card["vendor"] == "intel":
+            return "0"
         if native and system == "win32" and card["vendor"] in {"amd", "intel"}:
             return {"7": "0", "8": "1"}[card["id"]]
         return card["id"]
@@ -2432,6 +2573,12 @@ def test_catalog_recommends_only_the_matching_graphics_build(
         )
 
         def command(arguments: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
+            if Path(arguments[0]).name == "ldconfig":
+                library = tmp_path / "libze_intel_gpu.so.31.2.0"
+                library.touch()
+                return subprocess.CompletedProcess(
+                    arguments, 0, f"libze_intel_gpu.so.1 (libc6,x86-64) => {library}\n"
+                )
             if system == "win32":
                 if arguments[0] == "powershell.exe":
                     raise FileNotFoundError("PowerShell is not on the restricted launcher PATH")
@@ -2487,7 +2634,12 @@ def test_catalog_recommends_only_the_matching_graphics_build(
                         {
                             "gpu": int(card["id"]),
                             "asic": {"market_name": card["name"]},
-                            "driver": {"version": card["driver"]},
+                            "driver": {
+                                "version": f"Linuxversion{card['driver']}-generic"
+                                if system == "linux"
+                                and re.fullmatch(r"\d+(?:\.\d+)*", str(card["driver"]))
+                                else card["driver"]
+                            },
                             "bus": {"bdf": card_address(card)},
                             "vram": {"size": {"value": 8192, "unit": "MB"}},
                         }
@@ -2534,6 +2686,19 @@ def test_catalog_recommends_only_the_matching_graphics_build(
                 device.mkdir()
                 (device / "vendor").write_text("0x" + vendor_ids[card["vendor"]])
                 (device / "class").write_text("0x030000")
+                if system == "linux" and card["vendor"] == "intel":
+                    driver = tmp_path / "xe"
+                    driver.mkdir(exist_ok=True)
+                    (device / "driver").symlink_to(driver, target_is_directory=True)
+                    (device / "drm/renderD128").mkdir(parents=True)
+                if sysfs_amd and card["vendor"] == "amd":
+                    driver = tmp_path / "amdgpu"
+                    driver.mkdir(exist_ok=True)
+                    (device / "driver").symlink_to(driver, target_is_directory=True)
+                    (device / "unique_id").write_text("6c366b7d79f7989f")
+                    if product_name is not None:
+                        (device / "product_name").write_text(product_name)
+                    (device / "mem_info_vram_total").write_text(str(12 * 1024**3))
         assert environment.run(args) == 0
         return json.loads(capsys.readouterr().out)["hardware"]
 
@@ -2541,7 +2706,14 @@ def test_catalog_recommends_only_the_matching_graphics_build(
     brand = {"nvidia": "NVIDIA", "amd": "AMD", "intel": "Intel"}[vendor]
     assert result["variant"] == "fixture-" + vendor
     assert result["buildLabel"] == f"{brand} graphics"
-    assert result["buildReason"] == f"Needs {brand} driver 31.2 or newer."
+    requirement = (
+        "Linux kernel" if native and system == "linux" and vendor == "amd" else f"{brand} driver"
+    )
+    assert result["buildReason"] == (
+        "Needs a newer Intel driver."
+        if vendor == "intel" and system == "linux"
+        else f"Needs {requirement} 31.2 or newer."
+    )
     assert result["graphicsVendor"] == vendor
     assert result["gpus"] == [card_id(cards[0])]
     assert result["detectedCards"][0]["memoryMiB"] == (
@@ -2552,6 +2724,73 @@ def test_catalog_recommends_only_the_matching_graphics_build(
         "fixture-cpu",
     ]
     assert result["choices"][1]["gpus"] == []
+    if native and system == "linux" and vendor == "amd":
+        cards[0]["driver"] = "Linuxversion31.2.0-42-generic(buildd@host)(gcc13.3.0)#42"
+        result = catalog()
+        assert result["variant"] == "fixture-amd"
+        assert result["detectedCards"][0]["driver"] == "31.2.0"
+        cards[0]["driver"] = "Linuxversion31.1.9-42-generic(buildd@host)(gcc13.3.0)#42"
+        result = catalog()
+        assert [choice["variant"] for choice in result["choices"]] == ["fixture-cpu"]
+        assert result["unusableCards"][0]["reason"] == "driver-too-old"
+        sysfs_amd = True
+        monkeypatch.setattr(environment_hardware.platform, "release", lambda: "31.2.0-42-generic")
+        for failure in ["detection-tool-missing", "malformed"]:
+            cards[0]["detectionError"] = failure
+            result = catalog()
+            assert result["variant"] == "fixture-amd"
+            assert result["gpus"] == ["GPU-6c366b7d79f7989f"]
+            assert result["detectedCards"][0]["name"] == "Radeon test board"
+            assert result["detectedCards"][0]["driver"] == "31.2.0"
+            assert result["detectedCards"][0]["driverSource"] == "kernel"
+            assert result["choices"][0]["reason"] == "Needs Linux kernel 31.2 or newer."
+            assert result["detectedCards"][0]["memoryMiB"] == 12288
+            assert result["unusableCards"] == []
+        for missing_name in (None, ""):
+            product_name = missing_name
+            result = catalog()
+            assert result["variant"] == "fixture-amd"
+            assert result["buildLabel"] == "AMD graphics"
+            assert result["detectedCards"][0]["name"] == ""
+        monkeypatch.setattr(environment_hardware.platform, "release", lambda: "31.1.9-42-generic")
+        result = catalog()
+        assert [choice["variant"] for choice in result["choices"]] == ["fixture-cpu"]
+        assert result["unusableCards"][0]["reason"] == "driver-too-old"
+        assert result["unusableCards"][0]["driverSource"] == "kernel"
+        assert result["unusableCards"][0]["name"] is None
+        del cards[0]["detectionError"]
+        cards[0]["driver"] = "999.0"
+        # Vendor-tool enrichment cannot replace the running kernel's value/source.
+        result = catalog()
+        assert result["detectedCards"][0]["driver"] == "31.1.9"
+        assert result["unusableCards"][0]["minimumDriver"] == "31.2"
+        module = tmp_path / "amdgpu/module"
+        module.mkdir()
+        for release in ["1.0", "999.0"]:
+            (module / "version").write_text(release)
+            for failure in [None, "detection-tool-missing", "malformed"]:
+                if failure is None:
+                    cards[0].pop("detectionError", None)
+                else:
+                    cards[0]["detectionError"] = failure
+                result = catalog()
+                assert result["variant"] == "fixture-amd"
+                assert result["gpus"] == ["GPU-6c366b7d79f7989f"]
+                assert [choice["variant"] for choice in result["choices"]] == [
+                    "fixture-amd",
+                    "fixture-cpu",
+                ]
+                assert result["detectedCards"][0]["driver"] == release
+                assert result["detectedCards"][0]["driverSource"] == "module"
+                assert result["detectedCards"][0]["driverChecked"] is False
+                assert result["buildReason"] == result["choices"][0]["reason"] == ""
+                assert result["unusableCards"] == []
+        (module / "version").unlink()
+        monkeypatch.setattr(environment_hardware.platform, "release", lambda: "unreadable")
+        result = catalog()
+        assert [choice["variant"] for choice in result["choices"]] == ["fixture-cpu"]
+        del cards[0]["detectionError"]
+        sysfs_amd = False
     cards[0]["driver"] = "31.1"
     result = catalog()
     assert result["variant"] is None and result["refusal"] is None
@@ -2563,8 +2802,13 @@ def test_catalog_recommends_only_the_matching_graphics_build(
             "name": f"{vendor} card",
             "vendor": vendor,
             "reason": "driver-too-old",
-            "minimumDriver": "31.2",
+            **({"minimumDriver": "31.2"} if (vendor, system) != ("intel", "linux") else {}),
             "driver": "31.1",
+            **(
+                {"driverSource": "kernel"}
+                if native and system == "linux" and vendor == "amd"
+                else {}
+            ),
         }
     ]
     failures = [(reason, reason) for reason in ["detection-tool-missing", "detection-tool-failed"]]
@@ -2598,6 +2842,7 @@ def test_catalog_recommends_only_the_matching_graphics_build(
                 )
                 if native
                 else f"{vendor}-smi",
+                **({"minimumDriver": "31.2"} if vendor == "intel" and system != "linux" else {}),
             }
         ]
     del cards[0]["detectionError"], cards[0]["detectionTool"]
@@ -2631,7 +2876,9 @@ def test_catalog_recommends_only_the_matching_graphics_build(
     assert result["variant"] == "fixture-" + vendor and result["gpus"] == [card_id(cards[0])]
     assert result["unusableCards"][0]["id"] == card_id(cards[1])
     assert result["unusableCards"][0]["reason"] == "driver-too-old"
-    assert result["unusableCards"][0]["minimumDriver"] == "31.2"
+    assert result["unusableCards"][0].get("minimumDriver") == (
+        None if (vendor, system) == ("intel", "linux") else "31.2"
+    )
     args.gpu = [card_id(cards[1])]
     result = catalog()
     assert result["variant"] == "fixture-older" and result["gpus"] == [card_id(cards[1])]
@@ -2682,6 +2929,130 @@ def test_catalog_recommends_only_the_matching_graphics_build(
     paths[vendor].write_bytes(_json(document))
     assert environment.run(args) == 1
     assert "intact expected artifact manifest" in json.loads(capsys.readouterr().out)["error"]
+
+
+@pytest.mark.parametrize(
+    ("compared_floor", "display_floor"),
+    [("1.18.40196", "26.40.40196"), ("1.18.40197", None)],
+)
+def test_catalog_offers_linux_intel_without_vendor_tools(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    compared_floor: str,
+    display_floor: str | None,
+) -> None:
+    import copy
+    import subprocess
+
+    from dinkster_supervisor import environment, environment_hardware
+
+    mirror, root = tmp_path / "mirror", tmp_path / "prospective"
+    base, _, channel = _mirror(mirror)
+    base = copy.deepcopy(base)
+    base.update(
+        variant="linux-intel",
+        displayName="Intel graphics",
+        intel={"minimumDriver": compared_floor},
+    )
+    payload = {key: value for key, value in base.items() if key not in {"id", "signature"}}
+    payload["archive"] = {"format": "tar+zstd"}
+    identity = hashlib.sha256(_json(payload)).hexdigest()
+    base["id"] = "sha256:" + identity
+    manifest = mirror / f"base/linux-intel/{identity}/manifest.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_bytes(_json(base))
+    channel["base"]["linux-intel"] = {
+        "id": base["id"],
+        "locations": [{"type": "mirror", "path": manifest.relative_to(mirror).as_posix()}],
+    }
+    (mirror / "channels/nightly.json").write_bytes(_channel_json(channel, "nightly"))
+    pci = tmp_path / "pci"
+    device = pci / "0000:63:00.0"
+    device.mkdir(parents=True)
+    (device / "vendor").write_text("0x8086")
+    (device / "class").write_text("0x030000")
+    (device / "product_name").write_text("Intel Arc B570")
+    (device / "drm/renderD128").mkdir(parents=True)
+    monkeypatch.setattr(environment_hardware, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(environment_hardware.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(
+        environment_hardware,
+        "Path",
+        lambda path: pci if path == "/sys/bus/pci/devices" else Path(path),
+    )
+    runtime = compared_floor
+
+    def command(arguments: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
+        if Path(arguments[0]).name != "ldconfig":
+            raise FileNotFoundError(arguments[0])
+        if runtime == "failed":
+            raise subprocess.CalledProcessError(1, arguments)
+        library = tmp_path / f"libze_intel_gpu.so.{runtime}"
+        library.touch()
+        return subprocess.CompletedProcess(
+            arguments, 0, f"libze_intel_gpu.so.1 (libc6,x86-64) => {library}\n"
+        )
+
+    monkeypatch.setattr(environment_hardware.subprocess, "run", command)
+    args = environment.argument_parser().parse_args(
+        [
+            "--root",
+            str(root),
+            "catalog",
+            "--channel",
+            "nightly",
+            "--mirror",
+            str(mirror),
+            "--hardware",
+            "--json",
+        ]
+    )
+
+    def catalog() -> dict:
+        assert environment.run(args) == 0
+        return json.loads(capsys.readouterr().out)["hardware"]
+
+    for driver in ("xe", "i915"):
+        bound = tmp_path / driver
+        bound.mkdir()
+        (device / "driver").symlink_to(bound, target_is_directory=True)
+        result = catalog()
+        assert result["variant"] == "linux-intel", result
+        assert result["buildLabel"] == "Intel graphics"
+        reason = (
+            f"Needs Intel driver {display_floor} or newer."
+            if display_floor
+            else "Needs a newer Intel driver."
+        )
+        assert result["buildReason"] == reason
+        assert result["choices"][0]["reason"] == reason
+        assert result["detectedCards"][0]["pciAddress"] == "0000:63:00.0"
+        assert result["detectedCards"][0]["driver"] == compared_floor
+        assert result["gpus"] == ["0"]
+        (device / "driver").unlink()
+    (device / "driver").symlink_to(bound, target_is_directory=True)
+    runtime = "1.18." + str(int(compared_floor.split(".")[-1]) - 1)
+    result = catalog()
+    assert [choice["variant"] for choice in result["choices"]] == ["fixture-cpu"]
+    assert result["unusableCards"][0]["reason"] == "driver-too-old"
+    assert result["unusableCards"][0].get("minimumDriver") == display_floor
+    runtime = "unknown"
+    result = catalog()
+    assert result["variant"] is None
+    assert [choice["variant"] for choice in result["choices"]] == ["fixture-cpu"]
+    assert result["unusableCards"][0]["reason"] == "driver-too-old"
+    assert result["unusableCards"][0].get("minimumDriver") == display_floor
+    assert result["unusableCards"][0]["driver"] is None
+    runtime = "failed"
+    result = catalog()
+    assert result["unusableCards"][0]["reason"] == "detection-tool-failed"
+    assert result["unusableCards"][0].get("minimumDriver") == display_floor
+    assert result["unusableCards"][0]["tool"] == "libze_intel_gpu"
+    (device / "vendor").write_text("0x9999")
+    assert catalog()["unusableCards"] == []
+    assert [choice["variant"] for choice in catalog()["choices"]] == ["fixture-cpu"]
+    assert not root.exists()
 
 
 def test_setup_plan_labels_cached_channel_without_mutating_project_or_store(
@@ -3773,6 +4144,7 @@ def test_update_workflow_plan_uses_core_adapter_without_mutating_project_or_cach
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bound_library: bool
 ):
     from dinkster_library import LibraryClient
+    from dinkster_library._helper_locks import stopped_cutover
 
     for variable in ("XDG_DATA_HOME", "LOCALAPPDATA"):
         monkeypatch.setenv(variable, str(tmp_path / "user-data"))
@@ -3836,6 +4208,7 @@ def test_update_workflow_plan_uses_core_adapter_without_mutating_project_or_cach
         )
     finally:
         library.close()
+    stopped_cutover(library_root)
     with LibraryClient(library_root):
         pass
     settings["workflows"] = [{"scope": "local", "id": record.id}]
@@ -4670,13 +5043,13 @@ def test_development_setup_shares_the_generations_selected_library(
     library, _ = _wheel(tmp_path, "selected_helper", "1.0", 73)
     pack = write_publishable_pack(tmp_path / "pack")
     (pack / "src/demo/__init__.py").write_text(
-        "from dinkster_api.v1 import CORE_INT, Node, NodeSchema, OutputSpec, TypeExpr\n"
+        "from dinkster_api.v1 import CORE_INT, Node, NodeSchema, Output, TypeExpr\n"
         "from selected_helper import VALUE\n"
         "class Helper(Node):\n"
         "    @classmethod\n"
         "    def define_schema(cls):\n"
         "        return NodeSchema(node_type='demo.helper', display_name='Helper', "
-        "outputs=(OutputSpec('value', TypeExpr.concrete(CORE_INT)),))\n"
+        "body=(Output('value', TypeExpr.concrete(CORE_INT)),))\n"
         "    @classmethod\n"
         "    def execute(cls):\n"
         "        return cls.outputs(value=VALUE)\n"

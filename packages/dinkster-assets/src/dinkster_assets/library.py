@@ -18,6 +18,7 @@ import importlib
 import json
 import mimetypes
 import os
+import stat
 import threading
 import time
 from collections.abc import Callable, Generator, Iterable, Mapping
@@ -31,6 +32,7 @@ from dinkster_library.index_format import INDEX_NAME as INDEX_NAME
 from dinkster_library.index_format import PARTIAL_DOWNLOAD_EXTENSIONS as PARTIAL_DOWNLOAD_EXTENSIONS
 from dinkster_library.index_format import WRITES_SIDECAR_NAME as WRITES_SIDECAR_NAME
 from dinkster_library.index_format import IgnoreRules, retain_missing_versions
+from dinkster_library.reading import wait_for_workflows
 
 from .catalog import AssetCatalog, AssetEntry, FolderListing, validate_virtual_path
 from .identity import AssetError, is_digest
@@ -45,6 +47,7 @@ class AssetScanProgress:
     bytes_done: int
     bytes_total: int
     elapsed_seconds: float
+    waiting_for_run: bool = False
 
 
 class _Fcntl(Protocol):
@@ -185,7 +188,8 @@ class LocalAssetLibrary:
     """Scan ``root`` into virtual paths ``<namespace>/<relative-path>``.
 
     ``index_path`` defaults to ``<root>/.dinkster-asset-index.json``; pass an
-    explicit path to keep the root read-only. Hidden files (dot-prefixed),
+    external path to cache a read-only root's index and set ``root_writable=False``
+    to prevent all library writes inside that root. Hidden files (dot-prefixed),
     the index file itself, and anything matching ``ignore`` patterns
     (DEFAULT_IGNORE unless given: placeholders, OS junk, partial downloads)
     are skipped.
@@ -199,10 +203,12 @@ class LocalAssetLibrary:
         index_path: Path | str | None = None,
         legacy_index_path: Path | str | None = None,
         ignore: Iterable[str] = DEFAULT_IGNORE,
+        root_writable: bool = True,
     ) -> None:
         self._root = Path(root)
         if not self._root.is_dir():
             raise AssetError(f"asset library root is not a directory: {self._root}")
+        self._root_writable = root_writable
         self._namespace = namespace
         self._index_path = Path(index_path) if index_path is not None else self._root / INDEX_NAME
         self._legacy_index_path = Path(legacy_index_path) if legacy_index_path is not None else None
@@ -232,6 +238,112 @@ class LocalAssetLibrary:
         """Where this library persists digests - what a worker-facing
         snapshot must point its IndexedAssetResolver at."""
         return self._index_path
+
+    @property
+    def can_persist_index(self) -> bool:
+        """Read grants may cache indexes only outside the granted root."""
+        return self._root_writable or not self._index_path.resolve().is_relative_to(
+            self._root.resolve()
+        )
+
+    def folder_size(
+        self, *, deadline: float, visited_dirs: list[Path] | None = None
+    ) -> tuple[int, dict[tuple[int, int], int], int] | None:
+        """Observe logical file bytes and filename count without reading contents. Run off-loop.
+
+        Hidden/ignored files, partial downloads, the index and child symlinks
+        are excluded. Each file identity contributes bytes once. Multiply-linked files
+        also return their sizes so callers can combine overlapping observations.
+        A failed or budget-limited traversal never reports a partial total.
+        """
+        try:
+            root = self._root.resolve(strict=True)
+            original = root.stat()
+            visited = 0
+            files = 0
+            seen: set[tuple[int, int]] = set()
+            hardlinks: dict[tuple[int, int], int] = {}
+            descriptor_reads = os.scandir in os.supports_fd and os.open in os.supports_dir_fd
+            flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+
+            def read(directory: Path, descriptor: int | None) -> int | None:
+                nonlocal visited, files
+                if (
+                    time.monotonic() >= deadline
+                    or len(directory.relative_to(root).parts) >= 64
+                    or directory.resolve(strict=True) != directory
+                ):
+                    return None
+                before = directory.stat(follow_symlinks=False)
+                if not stat.S_ISDIR(before.st_mode) or (
+                    descriptor is not None and not os.path.samestat(before, os.fstat(descriptor))
+                ):
+                    return None
+                if visited_dirs is not None:
+                    visited_dirs.append(directory)
+                total = 0
+                with os.scandir(descriptor if descriptor is not None else directory) as entries:
+                    for entry in entries:
+                        visited += 1
+                        if visited > 100_000 or time.monotonic() >= deadline:
+                            return None
+                        member = directory / entry.name
+                        relative = member.relative_to(root).as_posix()
+                        if (
+                            entry.name.startswith(".")
+                            or self._ignore.matches(relative, entry.name)
+                            or member.suffix.lower() in PARTIAL_DOWNLOAD_EXTENSIONS
+                            or member == self._index_path
+                        ):
+                            continue
+                        metadata = entry.stat(follow_symlinks=False)
+                        if stat.S_ISLNK(metadata.st_mode) or getattr(
+                            metadata, "st_file_attributes", 0
+                        ) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0):
+                            continue
+                        if stat.S_ISDIR(metadata.st_mode):
+                            child = (
+                                os.open(entry.name, flags, dir_fd=descriptor)
+                                if descriptor is not None
+                                else None
+                            )
+                            try:
+                                size = read(member, child)
+                            finally:
+                                if child is not None:
+                                    os.close(child)
+                            if size is None:
+                                return None
+                            total += size
+                        elif stat.S_ISREG(metadata.st_mode):
+                            files += 1
+                            identity = metadata.st_dev, metadata.st_ino
+                            if not metadata.st_ino:
+                                return None
+                            if identity in seen:
+                                continue
+                            seen.add(identity)
+                            if metadata.st_nlink > 1:
+                                hardlinks[identity] = metadata.st_size
+                            total += metadata.st_size
+                if directory.resolve(strict=True) != directory or not os.path.samestat(
+                    before, directory.stat(follow_symlinks=False)
+                ):
+                    return None
+                return total
+
+            descriptor = os.open(root, flags) if descriptor_reads else None
+            try:
+                total = read(root, descriptor)
+            finally:
+                if descriptor is not None:
+                    os.close(descriptor)
+            current = self._root.stat()
+            if (current.st_dev, current.st_ino) != (original.st_dev, original.st_ino):
+                return None
+            return (total, hardlinks, files) if total is not None else None
+        except (OSError, RuntimeError):
+            return None
 
     def refresh_index(self) -> int:
         """Load a helper-published catalog without scanning or hashing files."""
@@ -268,6 +380,7 @@ class LocalAssetLibrary:
                         digest=digest,
                         size=metadata.st_size,
                         media_type=_guess_media_type(path),
+                        modified_at=metadata.st_mtime,
                     )
                 )
                 paths.setdefault(digest, path)
@@ -294,13 +407,38 @@ class LocalAssetLibrary:
         if progress_interval < 0:
             raise ValueError("progress_interval must be nonnegative")
         started = time.monotonic()
+        files_done = bytes_done = files_total = bytes_total = 0
+
+        def waiting_progress(waiting: bool) -> None:
+            if on_progress is not None:
+                on_progress(
+                    AssetScanProgress(
+                        files_done,
+                        files_total,
+                        bytes_done,
+                        bytes_total,
+                        time.monotonic() - started,
+                        waiting,
+                    )
+                )
+
+        wait_for_workflows(waiting_progress)
         index = self._load_index()
         # Just-written files carry known digests in the writes sidecar;
         # absorbing them here means a scan right after a save costs a
         # stat, not a rehash.
-        index.update(load_write_records(self._root))
+        index.update(
+            (relative, row)
+            for relative, row in load_write_records(self._root).items()
+            if not self._ignore.matches(relative, Path(relative).name)
+        )
         candidates: list[tuple[Path, str, os.stat_result]] = []
-        for path in sorted(self._root.rglob("*")):
+        paths = iter(self._root.rglob("*"))
+        while True:
+            wait_for_workflows(waiting_progress)
+            path = next(paths, None)
+            if path is None:
+                break
             if not path.is_file() or path.name.startswith("."):
                 continue
             if any(part.startswith(".") for part in path.relative_to(self._root).parts):
@@ -357,7 +495,8 @@ class LocalAssetLibrary:
         if candidates:
             time.sleep(0.1)
         pending: list[tuple[Path, str, os.stat_result]] = []
-        for path, relative, stat in candidates:
+        for path, relative, stat in sorted(candidates):
+            wait_for_workflows(waiting_progress)
             try:
                 settled = path.stat()
             except FileNotFoundError:
@@ -398,6 +537,7 @@ class LocalAssetLibrary:
                     digest=digest,
                     size=stat.st_size,
                     media_type=_guess_media_type(path),
+                    modified_at=stat.st_mtime,
                 )
             )
             fresh_paths_by_digest.setdefault(digest, path)
@@ -412,6 +552,7 @@ class LocalAssetLibrary:
             self._current_index = fresh_index
         report(force=True)
         for path, relative, stat in pending:
+            wait_for_workflows(waiting_progress)
             try:
                 digest, record = digest_file_with_record(path)
                 stat = path.stat()
@@ -429,7 +570,7 @@ class LocalAssetLibrary:
                     },
                     index.get(relative),
                 )
-            self._publish_entry(path, relative, stat.st_size, digest, record)
+            self._publish_entry(path, relative, stat.st_size, digest, record, stat.st_mtime)
             files_done += 1
             bytes_done += stat.st_size
             report()
@@ -445,6 +586,7 @@ class LocalAssetLibrary:
         size: int,
         digest: str,
         record: AssetVerificationRecord | None,
+        modified_at: float,
     ) -> None:
         with self._lock:
             self._catalog.add(
@@ -453,6 +595,7 @@ class LocalAssetLibrary:
                     digest=digest,
                     size=size,
                     media_type=_guess_media_type(path),
+                    modified_at=modified_at,
                 )
             )
             self._paths_by_digest.setdefault(digest, path)
@@ -471,6 +614,8 @@ class LocalAssetLibrary:
         publish_index: Callable[[Path, Path, str], None] | None = None,
     ) -> AssetRef | None:
         """Verify and catalog one selected file without rescanning its directory."""
+        if not self.can_persist_index:
+            publish_index = None
         try:
             validate_virtual_path(relative)
             if any(part.startswith(".") for part in Path(relative).parts) or self._ignore.matches(
@@ -523,12 +668,12 @@ class LocalAssetLibrary:
                         },
                         index.get(relative),
                     )
-                if not self._save_index(index):
+                if self.can_persist_index and not self._save_index(index):
                     raise OSError("asset index publication failed")
                 with self._lock:
                     self._current_index = index
             with self._lock:
-                self._publish_entry(path, relative, stat.st_size, digest, record)
+                self._publish_entry(path, relative, stat.st_size, digest, record, stat.st_mtime)
                 self._paths_by_digest[digest] = path
                 self._resolutions_by_digest[digest] = AssetResolution(path, record)
                 entry = self._catalog.get(f"{self._namespace}/{relative}")
@@ -537,6 +682,8 @@ class LocalAssetLibrary:
 
     def _prune_sidecar(self, fresh_index: dict[str, dict[str, object]]) -> None:
         """Drop only publications fully covered by the successfully persisted index."""
+        if not self._root_writable:
+            return
         sidecar = self._root / WRITES_SIDECAR_NAME
         try:
             with _sidecar_lock(self._root):
@@ -603,6 +750,8 @@ class LocalAssetLibrary:
         """Publish valid writer-sidecar rows into the live catalog."""
         for relative, row in load_write_records(self._root).items():
             path = self._root / relative
+            if self._ignore.matches(relative, path.name):
+                continue
             try:
                 stat = path.stat()
             except OSError:
@@ -618,7 +767,7 @@ class LocalAssetLibrary:
             record = AssetVerificationRecord.from_json(digest, row.get("verification"))
             if record is not None and not record.matches(path):
                 continue
-            self._publish_entry(path, relative, size, digest, record)
+            self._publish_entry(path, relative, size, digest, record, stat.st_mtime)
 
     def entries(self) -> tuple[AssetEntry, ...]:
         self.refresh_writes()
@@ -676,7 +825,11 @@ class LocalAssetLibrary:
             return {}
         if not isinstance(loaded, dict):
             return {}
-        return {str(key): val for key, val in cast("dict[object, object]", loaded).items()}
+        return {
+            str(key): val
+            for key, val in cast("dict[object, object]", loaded).items()
+            if not self._ignore.matches(str(key), Path(str(key)).name)
+        }
 
     def _save_index(
         self, index: dict[str, dict[str, object]], *, only_if_missing: bool = False
@@ -686,6 +839,8 @@ class LocalAssetLibrary:
         Initial writer publication uses a hard link so it cannot replace an
         index that the helper published after this library loaded its rows.
         """
+        if not self.can_persist_index:
+            return False
         with self._index_write_lock:
             serialized = json.dumps(index, indent=1)
             try:
@@ -764,6 +919,7 @@ class IndexedAssetResolver:
                         digest=digest,
                         size=size,
                         media_type=_guess_media_type(Path(str(relative))),
+                        modified_at=mtime / 1_000_000_000,
                     )
 
     def ref(self, relative: str) -> AssetRef:

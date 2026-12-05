@@ -4,25 +4,148 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
-from dataclasses import dataclass, field
+import secrets
+import socket
+from dataclasses import dataclass, field, replace
 from typing import cast
 from urllib.parse import urlsplit
 from uuid import UUID
 
 from aiohttp import web
 from dinkster_library import LibraryError
-from dinkster_server.auth import principal_for
+from dinkster_server.auth import BROWSER_AUTH_KEY, BROWSER_ORIGINS_KEY, Principal, principal_for
+from dinkster_server.machines import INSTALL_ACCOUNT_KEY
 from dinkster_server.projects import PROJECTS_KEY
 
-from .account import AccountError, AccountSession, AccountSignIn
+from .account import (
+    AccountError,
+    AccountSession,
+    AccountSignIn,
+    AccountSignInDenied,
+    AccountSignInExpired,
+)
+from .sign_in_page import browser_return_url
+from .storelock import StoreLockTimeout
 
 _HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
+_COOKIE = "dinkster_account"
+
+
+def _same_origin(request: web.Request) -> bool:
+    # Behind the supervisor's proxy this engine sees its private Host, not the
+    # browser's origin. The browser's own same-origin marking counts, as in the
+    # server's browser boundary, and so does an origin the operator allows. A
+    # WebSocket handshake carries only Origin, so it needs the second.
+    site = request.headers.get("Sec-Fetch-Site")
+    if site == "same-origin":
+        return True
+    origin = request.headers.get("Origin")
+    return site != "cross-site" and (
+        origin is None
+        or origin == f"{request.scheme}://{request.host}"
+        or origin in request.app.get(BROWSER_ORIGINS_KEY, frozenset[str]())
+    )
+
+
+@dataclass
+class _BrowserAccount:
+    account: AccountSession
+    token: str = field(default="", repr=False)
+    revision: str = field(default_factory=lambda: secrets.token_hex(16))
+    native_session: str | None = field(default=None, repr=False)
+    principal: Principal | None = None
+    initiator: Principal | None = None
+
+    def owns(self, request: web.Request) -> bool:
+        token = request.cookies.get(_COOKIE, "")
+        return bool(self.token) and secrets.compare_digest(token.encode(), self.token.encode())
+
+    def begin(self, principal: Principal) -> None:
+        if principal.browser_session_id == self.revision and self.initiator is not None:
+            principal = self.initiator
+        self.token = secrets.token_urlsafe(32)
+        self.revision = secrets.token_hex(16)
+        self.native_session = None
+        self.principal = None
+        self.initiator = principal
+
+    def end(self) -> None:
+        self.token = ""
+        self.revision = secrets.token_hex(16)
+        self.native_session = None
+        self.principal = None
+        self.initiator = None
+
+    def current(self, principal: Principal) -> bool:
+        if principal.browser_session_id != self.revision or self.native_session is None:
+            return False
+        if not self.account.matches_session(self.native_session):
+            self.end()
+            return False
+        return True
+
+    def authenticate(self, request: web.Request) -> Principal | None:
+        if _COOKIE not in request.cookies:
+            return None
+        if not _same_origin(request):
+            raise web.HTTPForbidden(
+                text='{"error":"same-origin-required"}', content_type="application/json"
+            )
+        if self.owns(request) and self.principal is not None and self.current(self.principal):
+            return self.principal
+        if self.owns(request) and self.principal is None:
+            return None
+        # These account controls clear a stale binding; they never grant account authority.
+        if request.path in {"/api/account", "/api/account/sign-in", "/api/account/sign-out"}:
+            return None
+        raise web.HTTPUnauthorized(
+            text='{"error":"account-session-ended"}', content_type="application/json"
+        )
+
+    def cookie(self, response: web.Response, request: web.Request) -> None:
+        response.set_cookie(
+            _COOKIE, self.token, httponly=True, secure=request.secure, samesite="Strict", path="/"
+        )
+
+
+class _InstallAccount:
+    """The install's signed-in account for machine trust controls."""
+
+    def __init__(self, account: AccountSession) -> None:
+        self._account = account
+        # The native session and its verified subject, so listing machines
+        # asks identity again only after the session changes or expires.
+        self._known: tuple[str, str] | None = None
+
+    @property
+    def issuer(self) -> str:
+        return self._account.services.identity_base
+
+    async def subject(self) -> str | None:
+        known = self._known
+        if known is not None and await asyncio.to_thread(self._account.matches_session, known[0]):
+            return known[1]
+        if not self._account.state_path.exists():
+            return None
+        try:
+            # Identity revokes enrollments only for a session with machine permission.
+            self._known = await asyncio.to_thread(
+                self._account.authenticated_identity, "machines:manage"
+            )
+        except StoreLockTimeout as error:
+            raise OSError("Account session is busy") from error
+        return self._known[1] if self._known is not None else None
+
+    async def revoke_machine(self, enrollment_id: str) -> None:
+        try:
+            await asyncio.to_thread(self._account.revoke_machine, enrollment_id)
+        except StoreLockTimeout as error:
+            raise OSError("Account session is busy") from error
 
 
 @dataclass
 class _SignIn:
     owner: str
-    baseline: dict[str, object]
     attempt: AccountSignIn = field(default_factory=AccountSignIn)
     ready: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task[None] | None = None
@@ -33,8 +156,16 @@ class _SignIn:
 def add_account_routes(app: web.Application, account: AccountSession | None) -> None:
     pending: _SignIn | None = None
     control = asyncio.Lock()
+    browser = _BrowserAccount(account) if account is not None else None
+    if account is not None and browser is not None:
+        app[BROWSER_AUTH_KEY] = browser
+        app[INSTALL_ACCOUNT_KEY] = _InstallAccount(account)
 
     def authority(request: web.Request) -> str:
+        if request.method not in {"GET", "HEAD"} and not _same_origin(request):
+            raise web.HTTPForbidden(
+                text='{"error":"same-origin-required"}', content_type="application/json"
+            )
         principal = principal_for(request)
         if not principal.is_operator:
             raise web.HTTPForbidden(
@@ -42,6 +173,11 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
                 content_type="application/json",
                 headers=_HEADERS,
             )
+        if browser is not None:
+            if principal == browser.initiator and (not principal.local or browser.owns(request)):
+                return browser.revision
+            if browser.owns(request) and principal.browser_session_id == browser.revision:
+                return browser.revision
         return principal.principal_id
 
     def reply(value: dict[str, object], status: int = 200) -> web.Response:
@@ -61,7 +197,14 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
             reason = "account-unavailable"
         elif not local_browser(request):
             reason = "account-sign-in-requires-engine-machine"
-        availability = {"canStartSignIn": reason is None, "signInUnavailableReason": reason}
+        principal = principal_for(request)
+        availability = {
+            "canStartSignIn": reason is None,
+            "signInUnavailableReason": reason,
+            "principalRevision": (principal.browser_session_id or "local")
+            if principal.authorization_error is None
+            else "local",
+        }
         if account is None:
             return {
                 "available": False,
@@ -71,14 +214,25 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
                 "signIn": {"state": "idle"},
             }
         if pending is not None and pending.task is not None and not pending.task.done():
+            sign_in: dict[str, object] = {"state": "pending"}
+            if account.services.machine_client_id:
+                # The code stays behind its own route, so status never carries it.
+                sign_in.update(machineSignIn=True, computerName=socket.gethostname())
             return {
                 "available": True,
                 **availability,
-                **pending.baseline,
-                "signIn": {"state": "pending"},
+                "signedIn": False,
+                "profile": None,
+                "signIn": sign_in,
             }
         try:
-            result = await asyncio.to_thread(account.status)
+            result = (
+                await asyncio.to_thread(account.status)
+                if browser is not None
+                and principal.browser_session_id == browser.revision
+                and browser.principal is not None
+                else {"signedIn": False, "profile": None}
+            )
         except (AccountError, OSError):
             raise web.HTTPServiceUnavailable(
                 text='{"error":"account-status-unavailable"}',
@@ -88,7 +242,20 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
         state: dict[str, object] = {"state": "idle"}
         if pending is not None and pending.error is not None:
             state = {"state": "failed", "error": pending.error}
-        return {"available": True, **availability, **result, "signIn": state}
+        return {
+            "available": True,
+            **availability,
+            **result,
+            "signIn": state,
+            **(
+                {
+                    "machinesUrl": account.services.identity_base.rstrip("/")
+                    + "/account/security#signed-in-computers"
+                }
+                if result.get("signedIn")
+                else {}
+            ),
+        }
 
     async def stop(owner: str | None) -> None:
         nonlocal pending
@@ -113,7 +280,10 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
 
     async def status(request: web.Request) -> web.Response:
         authority(request)
-        return reply(await snapshot(request))
+        response = reply(await snapshot(request))
+        if browser is not None and _COOKIE in request.cookies and not browser.owns(request):
+            response.del_cookie(_COOKIE, path="/")
+        return response
 
     async def start(request: web.Request) -> web.Response:
         nonlocal pending
@@ -132,10 +302,17 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
                 if pending.owner != owner:
                     return reply({"error": "account-sign-in-owner-required"}, 403)
                 return reply({**await snapshot(request), "authorizationUrl": pending.url}, 202)
-            current = await snapshot(request)
-            flow = _SignIn(owner, {"signedIn": current["signedIn"], "profile": current["profile"]})
+            assert browser is not None
+            browser.begin(principal_for(request))
+            owner = browser.revision
+            flow = _SignIn(owner)
             pending = flow
             loop = asyncio.get_running_loop()
+            return_url = browser_return_url(
+                request.headers.get("Origin"),
+                f"{request.scheme}://{request.host}",
+                same_origin=_same_origin(request),
+            )
 
             def ready(url: str) -> None:
                 def publish() -> None:
@@ -145,9 +322,28 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
                 loop.call_soon_threadsafe(publish)
 
             async def login() -> None:
-                assert account is not None
+                assert account is not None and browser is not None
                 try:
-                    await asyncio.to_thread(account.login, open_browser=ready, sign_in=flow.attempt)
+                    await asyncio.to_thread(
+                        account.login,
+                        open_browser=ready,
+                        sign_in=flow.attempt,
+                        return_url=return_url,
+                    )
+                    identity = await asyncio.to_thread(account.authenticated_identity)
+                    if identity is not None and browser.revision == flow.owner:
+                        session_id, subject = identity
+                        browser.native_session = session_id
+                        browser.principal = replace(
+                            cast(Principal, browser.initiator),
+                            principal_id=subject,
+                            browser_session_id=browser.revision,
+                            issuer=account.services.identity_base,
+                        )
+                except AccountSignInDenied:
+                    flow.error = "account-sign-in-denied"
+                except AccountSignInExpired:
+                    flow.error = "account-sign-in-expired"
                 except (AccountError, OSError):
                     flow.error = "account-sign-in-failed"
                 finally:
@@ -160,14 +356,39 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
                 await stop(owner)
                 raise
             if not flow.url or flow.task.done():
-                return reply(await snapshot(request), 409)
-            return reply({**await snapshot(request), "authorizationUrl": flow.url}, 202)
+                response = reply(await snapshot(request), 409)
+            else:
+                response = reply({**await snapshot(request), "authorizationUrl": flow.url}, 202)
+            browser.cookie(response, request)
+            return response
 
     async def cancel(request: web.Request) -> web.Response:
         owner = authority(request)
         async with control:
+            was_pending = (
+                pending is not None and pending.task is not None and not pending.task.done()
+            )
             await stop(owner)
-            return reply(await snapshot(request))
+            if was_pending and browser is not None:
+                browser.end()
+            response = reply(await snapshot(request))
+            if was_pending:
+                response.del_cookie(_COOKIE, path="/")
+            return response
+
+    async def code(request: web.Request) -> web.Response:
+        owner = authority(request)
+        if not local_browser(request):
+            return reply({"error": "account-sign-in-requires-engine-machine"}, 409)
+        async with control:
+            flow = pending
+            if flow is None or flow.task is None or flow.task.done():
+                flow = None
+            if flow is not None and flow.owner != owner:
+                return reply({"error": "account-sign-in-owner-required"}, 403)
+            if flow is None or not flow.attempt.code:
+                return reply({"error": "account-sign-in-code-unavailable"}, 409)
+            return reply({"code": flow.attempt.code})
 
     async def sign_out(request: web.Request) -> web.Response:
         owner = authority(request)
@@ -183,7 +404,11 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
                     await asyncio.to_thread(account.logout)
                 except (AccountError, OSError):
                     return reply({"error": "account-sign-out-failed"}, 503)
-            return reply(await snapshot(request))
+            if browser is not None:
+                browser.end()
+            response = reply(await snapshot(request))
+            response.del_cookie(_COOKIE, path="/")
+            return response
 
     async def project_choices(request: web.Request) -> web.Response:
         authority(request)
@@ -270,5 +495,6 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
     app.router.add_put("/api/account/projects/{project}", link_project)
     app.router.add_post("/api/account/sign-in", start)
     app.router.add_delete("/api/account/sign-in", cancel)
+    app.router.add_post("/api/account/sign-in/code", code)
     app.router.add_post("/api/account/sign-out", sign_out)
     app.on_cleanup.append(cleanup)

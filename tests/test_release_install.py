@@ -385,6 +385,7 @@ def test_built_frontend_wheel_is_discovered_without_a_checkout(tmp_path: Path) -
             "-I",
             "-c",
             f"import sys; sys.path[:0] = {[str(installed), str(ROOT / 'src')]!r}; "
+            "sys.modules['dinkster_frontend'] = None; "
             "from dinkster import frontend; "
             f"frontend.__file__ = {str(tmp_path / 'engine/src/dinkster/frontend.py')!r}; "
             "print(frontend.discover_frontend_bundle())",
@@ -419,17 +420,20 @@ def test_development_versions_increase_without_resetting_at_release_tags(tmp_pat
     assert before.local is after.local is None
 
 
-@pytest.mark.parametrize("tag", [None, "v0.0.18"])
+@pytest.mark.parametrize("stable", [False, True])
 def test_release_wheels_pin_the_workspace_and_frontend_without_changing_the_lock(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    tag: str | None,
+    stable: bool,
 ) -> None:
+    current = Version(tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"])
+    tag = f"v{current}" if stable else None
     version = build_release.release_version(ROOT, tag) if tag else development_version(ROOT)
     if tag:
-        assert version == "0.0.18"
+        assert Version(version) == current
     else:
-        assert version.startswith("0.0.19.dev")
+        assert Version(version).release == (*current.release[:-1], current.release[-1] + 1)
+        assert Version(version).is_devrelease
     assert Version(version).local is None
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     original_lock = hashlib.sha256((ROOT / "uv.lock").read_bytes()).hexdigest()
@@ -613,8 +617,8 @@ def test_release_wheels_pin_the_workspace_and_frontend_without_changing_the_lock
     assert f"Requires-Dist: dinkster-api=={version}\n" in metadata
     assert f"Requires-Dist: dinkster-engine=={version}\n" in metadata
     assert "dinkster-frontend" not in metadata
-    assert "Requires-Dist: dinkster-inference==0.1.3.dev6205\n" not in metadata
-    assert "Requires-Dist: dinkster-inference==0.1.3.dev6205; extra == 'inference'\n" in metadata
+    assert "Requires-Dist: dinkster-inference==0.1.16.dev6313\n" not in metadata
+    assert "Requires-Dist: dinkster-inference==0.1.16.dev6313; extra == 'inference'\n" in metadata
     assert "Requires-Dist: aiohttp>=3.10\n" in metadata
     subprocess.run(
         [
