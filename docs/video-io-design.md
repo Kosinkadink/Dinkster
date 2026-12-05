@@ -128,8 +128,9 @@ same CFR corpus and separately identify VFR/container-duration differences.
 ## Ordered lazy edits and VIDEO_EDIT
 
 `edits` is the sole execution-authoritative ordered list. Each entry has
-exactly one of `trim`, `crop`, `scale`, or `concat`; a trim entry also carries
-`strict_duration`. This makes crop-before-scale distinct from
+exactly one of `trim`, `crop`, `scale`, `concat`, `frames`, `flip`, `rotate_90`,
+`select_range`, `reverse`, `repeat`, `resample_fps`, or `reinterpret_fps`;
+a trim entry also carries `strict_duration`. This makes crop-before-scale distinct from
 scale-before-crop and avoids a second output-affecting summary of the list.
 Empty lists are legal. Append and compose without mutating prior values.
 
