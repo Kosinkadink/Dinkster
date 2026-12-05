@@ -181,6 +181,7 @@ class MountService:
         self._folder_size_lock = asyncio.Lock()
         self._tasks: set[asyncio.Task[None]] = set()
         self._queued_scans: set[str] = set()
+        self._scan_retries: set[str] = set()
         self._resolution_store: ResolutionStore | None = None
         self._resolution_scopes: tuple[str, ...] = ()
         self.projects = ProjectFolders(
@@ -742,17 +743,23 @@ class MountService:
     def scan_soon(self, app: web.Application, mount_id: str, *, pending_only: bool = False) -> None:
         """Queue a scan behind whatever is already scanning (POST path)."""
         if mount_id in self._queued_scans:
+            if not pending_only:
+                self._scan_retries.add(mount_id)
             return
         self._queued_scans.add(mount_id)
 
         async def scan_current() -> None:
             try:
                 await self.scan(app, mount_id, pending_only=pending_only)
-                # A settings change can replace the row while its old scan is running.
-                while mount_id in self.table.pending():
-                    await self.scan(app, mount_id, pending_only=True)
+                # Retry must observe changes made after an in-flight scan read the folder.
+                # Settings changes can also replace its row with a pending generation.
+                while mount_id in self._scan_retries or mount_id in self.table.pending():
+                    retry = mount_id in self._scan_retries
+                    self._scan_retries.discard(mount_id)
+                    await self.scan(app, mount_id, pending_only=not retry)
             finally:
                 self._queued_scans.discard(mount_id)
+                self._scan_retries.discard(mount_id)
 
         task = asyncio.create_task(scan_current())
         self._tasks.add(task)
@@ -773,6 +780,7 @@ class MountService:
                 await task
         self._tasks.clear()
         self._queued_scans.clear()
+        self._scan_retries.clear()
         self._mounts_list_cache.clear()
         self.table.close()
 

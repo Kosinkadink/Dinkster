@@ -1297,7 +1297,9 @@ def test_mounts_read_surface(tmp_path: Path) -> None:
     run_scenario(scenario())
 
 
-def test_automatic_mount_scans_preserve_ready_catalog_until_explicit_retry(tmp_path: Path) -> None:
+def test_automatic_mount_scans_preserve_ready_catalog_until_explicit_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     root = tmp_path / "models"
     seed(root, {"first.bin": b"first"})
     table = MountTable(tmp_path / "mounts.json")
@@ -1320,12 +1322,31 @@ def test_automatic_mount_scans_preserve_ready_catalog_until_explicit_retry(tmp_p
             assert row["state"] == "ready"
             assert row["entryCount"] == 1
 
+            scanned = asyncio.Event()
+            release = asyncio.Event()
+            scan = service.scan
+
+            async def hold_completion(app, mount_id: str, *, pending_only: bool = False) -> None:
+                await scan(app, mount_id, pending_only=pending_only)
+                scanned.set()
+                await release.wait()
+
+            monkeypatch.setattr(service, "scan", hold_completion)
             assert (await client.post("/api/mounts/models/retry")).status == 202
-            await asyncio.gather(*tuple(service._tasks))
+            await scanned.wait()
             response = await (await client.get("/api/mounts")).json()
             (row,) = response["mounts"]
             assert row["state"] == "ready"
             assert row["entryCount"] == 2
+            seed(root, {"last.bin": b"last"})
+            # An acknowledged retry must reread even if the old scan is still returning.
+            assert (await client.post("/api/mounts/models/retry")).status == 202
+            release.set()
+            await asyncio.gather(*tuple(service._tasks))
+            response = await (await client.get("/api/mounts")).json()
+            (row,) = response["mounts"]
+            assert row["state"] == "ready"
+            assert row["entryCount"] == 3
         finally:
             await service.close()
             await client.close()

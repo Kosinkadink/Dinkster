@@ -1001,9 +1001,9 @@ class Home:
             try:
                 while not starting.done():
                     if self.link.base_url and (status := await engine_status()) is not None:
-                        # The launcher may still be collecting composition or validation
-                        # results after the public listener is already usable.
-                        if installation_context(target.root) is None:
+                        # A usable listener can precede launcher readiness. Keep starting
+                        # until it completes so a caller can stop a ready engine safely.
+                        if installation_context(target.root) is None and status["state"] != "ready":
                             self.link.state = cast(str, status["state"])
                         self.link.progress = progress_from_health(
                             {"composition": status.get("progress")}
