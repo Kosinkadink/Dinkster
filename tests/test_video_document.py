@@ -189,6 +189,26 @@ def test_timeline_window_preserves_selected_pixels_and_lazy_metadata(bound_video
         audio_window(audio, 0, 38400)["waveform"][0, 0],
         samples[9600:48000].astype(np.float32) / 32768,
     )
+    temporal = TimelineVideo(doc, factory)
+    for edit in (
+        {"select_range": {"start": 2, "stop": 10, "step": 3}},
+        {"reverse": {}},
+        {"repeat": {"times": 2}},
+        {"resample_fps": {"fps": Fraction(15, 2)}},
+    ):
+        temporal = edit_video(temporal, edit)
+    temporal = bind_video_sources(decode_video(encode_video(temporal)), factory)
+    frames = list(iter_video_pixels(temporal))
+    assert [time for time, _ in frames] == [Fraction(2 * k, 15) for k in range(12)]
+    np.testing.assert_array_equal(
+        np.stack([pixels for _, pixels in frames]), expected[[8, 8, 5, 5, 2, 2] * 2]
+    )
+    extracted = disassemble_video(temporal)
+    assert extracted["duration"] == 1.6
+    np.testing.assert_array_equal(
+        audio_window(extracted["audio"], 0, 76800)["waveform"][0, 0],
+        np.tile(samples[9600:48000][::-1], 2).astype(np.float32) / 32768,
+    )
 
 
 @pytest.mark.parametrize("name", ["effects", "clip_example", "nested_example", "multiple_track"])

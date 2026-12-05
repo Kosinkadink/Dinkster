@@ -396,6 +396,7 @@ def effective_video_facts(
     fps = probe.get("fps")
     rate = seconds(fps, "probe fps") if fps is not None else None
     constant_rate = "source" not in video
+    exact_duration = constant_rate or probe.get("duration_kind") in ("stream", "frames")
     if (rate is not None and rate <= 0) or (length is not None and length < 0):
         raise ValueError("probe fps must be positive and duration nonnegative")
     count = probe.get("frame_count")
@@ -464,49 +465,61 @@ def effective_video_facts(
                     raise ValueError("select_range with timing='pack' requires a known frame rate")
                 if count is not None:
                     eff_stop = cast(int, count) if stop is None else min(cast(int, count), stop)
-                    if known_count is None and eff_stop <= start:
-                        raise ValueError(
-                            f"select_range [{start}, {eff_stop}) step {step} "
-                            "produces an empty selection"
-                        )
                     count = max(0, (eff_stop - start + step - 1) // step)
-                    length = Fraction(count) / rate
+                    if not count and known_count is None:
+                        count = None
+                    length = (
+                        Fraction(count) / rate
+                        if known_count is not None and count is not None
+                        else None
+                    )
                 else:
                     length = None
+                constant_rate = True
+                exact_duration = length is not None
             else:
                 if count is not None:
                     eff_stop = cast(int, count) if stop is None else min(cast(int, count), stop)
-                    if known_count is None and eff_stop <= start:
-                        raise ValueError(
-                            f"select_range [{start}, {eff_stop}) step {step} "
-                            "produces an empty selection"
-                        )
                     count = max(0, (eff_stop - start + step - 1) // step)
+                    if not count and known_count is None:
+                        count = None
                     length = (
-                        Fraction(eff_stop - start) / rate
-                        if constant_rate and rate is not None
+                        min(length, Fraction(eff_stop) / rate) - Fraction(start) / rate
+                        if constant_rate and rate is not None and length is not None and count
                         else None
                     )
                 else:
                     length = None
                 rate = rate / step if constant_rate and rate is not None else None
+            if count is None:
+                count_kind = "unknown"
         elif op == "reverse":
             rev = validate_video_reverse(mapping(edit[op], "reverse"))
             if rev["audio"] == "follow" and length is None:
                 raise ValueError("reverse with audio='follow' requires a known duration")
-            if count is not None and cast(int, count) > MEDIA_MAX_BATCH:
+            if count_kind == "header" and count is not None and cast(int, count) > MEDIA_MAX_BATCH:
                 raise ValueError(f"reverse frame count exceeds allowed maximum {MEDIA_MAX_BATCH}")
+            if not exact_duration:
+                length = None
+            if constant_rate and rate is not None and length is not None and count is not None:
+                if length * rate != count:
+                    constant_rate = False
+                    rate = None
         elif op == "repeat":
             rep = validate_video_repeat(
                 mapping(edit[op], "repeat"),
-                frame_count=cast("int | None", count),
+                frame_count=cast("int | None", count) if count_kind == "header" else None,
             )
             times = cast(int, rep["times"])
             if count is not None:
                 count = cast(int, count) * times
-            if length is not None:
+            if not exact_duration:
+                length = None
+            elif length is not None:
                 length = length * times
         elif op == "resample_fps":
+            if not exact_duration:
+                length = None
             res = validate_video_resample_fps(mapping(edit[op], "resample_fps"), duration=length)
             rate = cast(Fraction, res["fps"])
             constant_rate = True
@@ -514,7 +527,7 @@ def effective_video_facts(
             count_kind = "header" if count is not None else "unknown"
         elif op == "reinterpret_fps":
             rei = validate_video_reinterpret_fps(mapping(edit[op], "reinterpret_fps"))
-            if count is not None and cast(int, count) > MEDIA_MAX_BATCH:
+            if count_kind == "header" and count is not None and cast(int, count) > MEDIA_MAX_BATCH:
                 raise ValueError(
                     f"reinterpret_fps frame count exceeds allowed maximum {MEDIA_MAX_BATCH}"
                 )
@@ -525,6 +538,7 @@ def effective_video_facts(
                 if count is not None and count_kind == "header"
                 else None
             )
+            exact_duration = length is not None
         elif op == "frames":
             if count is None or rate is None:
                 raise ValueError("frame selection requires recorded frame count and rate")
@@ -532,6 +546,7 @@ def effective_video_facts(
             count = len(indices)
             length = Fraction(count) / rate
             constant_rate = True
+            exact_duration = True
         else:
             clips = edit[op]
             if (
@@ -563,6 +578,8 @@ def effective_video_facts(
                     count_kind = "estimated"
                 if facts["fps"] != rate:
                     rate = None
+                constant_rate = False
+                exact_duration = False
     return {
         "width": width,
         "height": height,

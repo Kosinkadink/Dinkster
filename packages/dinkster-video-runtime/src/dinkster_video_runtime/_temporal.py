@@ -82,19 +82,18 @@ def temporal_audio_count(value: Mapping[str, object], count: int) -> int:
     return count
 
 
-def _slice_value(
-    value: Mapping[str, object], edits: list[Mapping[str, object]]
-) -> dict[str, object]:
+def _prefix_value(value: Mapping[str, object], stop: int) -> dict[str, object]:
     if "timeline" in value:
         from dinkster_values.timeline_video import TimelineVideo
-        from dinkster_values.video_document import document, set_extension
+        from dinkster_values.video_document import document, extension, set_extension
 
         doc = document(value["timeline"])
-        set_extension(doc["timeline"], presentation_edits=[dict(e) for e in edits])
+        edits = extension(doc["timeline"]).get("presentation_edits", [])
+        set_extension(doc["timeline"], presentation_edits=edits[:stop])
         factory = value.factory if isinstance(value, TimelineVideo) else None
         return TimelineVideo(doc, factory)
-    result = {**value, "edits": [dict(e) for e in edits]}
-    if cast(int, result.get("complete_audio_start", 0)) > len(edits):
+    result = {**value, "edits": cast(list[object], value.get("edits", []))[:stop]}
+    if cast(int, result.get("complete_audio_start", 0)) > stop:
         result.pop("complete_audio", None)
         result.pop("complete_audio_start", None)
     return result
@@ -195,6 +194,8 @@ def _base_timed_frames(
                         if frame.duration and frame.time_base
                         else None
                     )
+                    if end is not None and pkt_dur is not None:
+                        pkt_dur = min(pkt_dur, end - t)
                     pixels = _pixels(frame, depth, bool(probe["alpha"]))
                     if segment.spatial or probe["rotation"]:
                         pixels = _transform(pixels, segment, depth)
@@ -216,6 +217,8 @@ def _base_timed_frames(
                             else default_d
                         )
                         pixels = _pixels(item, depth, bool(probe["alpha"]))
+                    if segment.duration is not None and pkt_dur is not None:
+                        pkt_dur = min(pkt_dur, segment.duration - t)
                     yield offset + t, pkt_dur, pixels
             if segment.duration is not None:
                 offset += segment.duration
@@ -231,7 +234,7 @@ def temporal_timed_frames(
         yield from _base_timed_frames(value)
         return
 
-    prefix = _slice_value(value, edits[:idx])
+    prefix = _prefix_value(value, idx)
     op_edit = edits[idx]
     trailing = edits[idx + 1 :]
     prefix_facts = effective_video_facts(prefix)
@@ -248,7 +251,7 @@ def temporal_timed_frames(
         if not trailing:
             yield from stream
             return
-        cur_duration = effective_video_facts(_slice_value(value, edits[: idx + 1]))["duration"]
+        cur_duration = effective_video_facts(_prefix_value(value, idx + 1))["duration"]
         trim_windows: list[tuple[Fraction, Fraction | None]] = []
         spatial_ops: list[Mapping[str, object]] = []
         for tr in trailing:
@@ -547,6 +550,7 @@ def temporal_timed_frames(
             cur_d: Fraction | None = None
             cur_px: np.ndarray | None = None
             prev_t: Fraction | None = None
+            pending: tuple[Fraction, np.ndarray] | None = None
             with closing(temporal_timed_frames(prefix)) as src:
                 for nxt_t, nxt_d, nxt_px in src:
                     if cur_px is None:
@@ -558,7 +562,9 @@ def temporal_timed_frames(
                             raise ValueError(
                                 f"resample_fps output exceeds MEDIA_MAX_BATCH ({MEDIA_MAX_BATCH})"
                             )
-                        yield Fraction(k) / target_fps, frame_d, cur_px
+                        if pending is not None:
+                            yield pending[0], frame_d, pending[1]
+                        pending = Fraction(k) / target_fps, cur_px
                         k += 1
                     prev_t = cur_t
                     cur_t, cur_d, cur_px = nxt_t, nxt_d, nxt_px
@@ -567,11 +573,7 @@ def temporal_timed_frames(
             measured_end = cur_t + _positive_last_duration(
                 cur_t, cur_d, prev_t, prefix_duration, prefix_rate
             )
-            total_duration = (
-                prefix_duration
-                if prefix_duration is not None and prefix_duration > cur_t
-                else measured_end
-            )
+            total_duration = measured_end
             total_out = math.ceil(total_duration * target_fps)
             if total_out > MEDIA_MAX_BATCH:
                 raise ValueError(
@@ -580,8 +582,12 @@ def temporal_timed_frames(
                 )
             while k < total_out:
                 t = Fraction(k) / target_fps
-                yield t, min(frame_d, total_duration - t), cur_px
+                if pending is not None:
+                    yield pending[0], frame_d, pending[1]
+                pending = t, cur_px
                 k += 1
+            if pending is not None:
+                yield pending[0], min(frame_d, total_duration - pending[0]), pending[1]
 
         yield from apply_trailing(_run_resample())
         return
@@ -746,7 +752,7 @@ def temporal_audio_frames(
             yield from src
         return
 
-    prefix = _slice_value(value, edits[:idx])
+    prefix = _prefix_value(value, max(0, idx))
     op_edit: Mapping[str, object] = edits[idx] if not attached else {}
     trailing = edits[idx + 1 :]
 
@@ -756,10 +762,10 @@ def temporal_audio_frames(
         cur = stream
         cur_dur = cast(
             "Fraction | None",
-            effective_video_facts(_slice_value(value, edits[: idx + 1]))["duration"],
+            effective_video_facts(_prefix_value(value, idx + 1))["duration"],
         )
         if cur_dur is None and any("trim" in tr for tr in trailing):
-            _, cur_dur = _measure_clip_span(_slice_value(value, edits[: idx + 1]))
+            _, cur_dur = _measure_clip_span(_prefix_value(value, idx + 1))
         for tr in trailing:
             if "trim" in tr:
                 params = mapping(tr["trim"], "trim")
@@ -779,7 +785,7 @@ def temporal_audio_frames(
     if attached:
         if index != 0:
             raise ValueError("complete_audio has one audio stream")
-        _, end = _measure_clip_span(_slice_value(value, edits[:audio_start]))
+        _, end = _measure_clip_span(_prefix_value(value, audio_start))
         yield from _apply_trailing_audio(
             _fit_audio(_complete_audio_frames(value["complete_audio"]), end, pad=True)
         )
@@ -848,36 +854,39 @@ def temporal_audio_frames(
         _, clip_end = _measure_clip_span(prefix)
 
         def _run_reverse_audio() -> Generator[tuple[Fraction, Any]]:
-            chunks: list[np.ndarray] = []
+            offsets: list[int] = []
             sample_rate: int | None = None
             layout_name: str | None = None
             total_bytes = 0
-            with closing(
-                _fit_audio(
-                    temporal_audio_frames(prefix, index),
-                    clip_end,
-                    pad=True,
-                )
-            ) as src:
+            with (
+                tempfile.TemporaryFile(mode="w+b") as spool,
+                closing(
+                    _fit_audio(
+                        temporal_audio_frames(prefix, index),
+                        clip_end,
+                        pad=True,
+                    )
+                ) as src,
+            ):
                 for _, frame in src:
                     arr = np.asarray(frame.to_ndarray(), dtype=np.float32)
                     total_bytes += arr.nbytes
                     if total_bytes > VIDEO_AUDIO_COMPONENT_LIMIT_BYTES:
                         raise ValueError("reversed video audio exceeds the 256 MiB component limit")
-                    chunks.append(arr)
+                    offsets.append(spool.tell())
+                    np.save(spool, arr, allow_pickle=False)
                     sample_rate = frame.sample_rate
                     layout_name = frame.layout.name
-            if not chunks or sample_rate is None or layout_name is None:
-                return
-            reversed_all = np.ascontiguousarray(np.concatenate(chunks, axis=1)[:, ::-1])
-            pos = 0
-            total_samples = reversed_all.shape[1]
-            while pos < total_samples:
-                chunk = np.ascontiguousarray(reversed_all[:, pos : pos + 1024])
-                out = av.AudioFrame.from_ndarray(chunk, format="fltp", layout=layout_name)
-                out.sample_rate = sample_rate
-                yield Fraction(pos, sample_rate), out
-                pos += chunk.shape[1]
+                if not offsets or sample_rate is None or layout_name is None:
+                    return
+                pos = 0
+                for offset in reversed(offsets):
+                    spool.seek(offset)
+                    chunk = np.ascontiguousarray(np.load(spool, allow_pickle=False)[:, ::-1])
+                    out = av.AudioFrame.from_ndarray(chunk, format="fltp", layout=layout_name)
+                    out.sample_rate = sample_rate
+                    yield Fraction(pos, sample_rate), out
+                    pos += chunk.shape[1]
 
         yield from _apply_trailing_audio(_run_reverse_audio())
         return

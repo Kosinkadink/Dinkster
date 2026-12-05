@@ -1472,6 +1472,9 @@ def test_temporal_video_composition_keeps_partial_last_interval_and_operation_or
         pixels, fps=Fraction(10), audio={"waveform": waveform, "sample_rate": 100}
     )
     resampled = edit_video(base, {"resample_fps": {"fps": Fraction(5)}})
+    last_only = edit_video(resampled, {"select_range": {"start": 2, "stop": 3}})
+    assert effective_video_facts(last_only)["duration"] == Fraction(1, 10)
+    assert disassemble_video(last_only)["duration"] == 0.1
     reversed_video = edit_video(resampled, {"reverse": {}})
     frames = list(iter_video_pixels(reversed_video))
     assert [time for time, _ in frames] == [Fraction(0), Fraction(1, 10), Fraction(3, 10)]
@@ -1597,6 +1600,8 @@ def test_temporal_video_edits_preserve_irregular_timing_and_trimmed_audio(
 
     reversed_video = edit_video(base, {"reverse": {}})
     reversed_frames = list(iter_video_pixels(reversed_video))
+    assert effective_video_facts(reversed_video)["duration"] is None
+    assert disassemble_video(reversed_video)["duration"] == 0.39
     assert [time for time, _ in reversed_frames] == [
         Fraction(ms, 1000) for ms in (0, 40, 200, 250, 350)
     ]
@@ -1610,6 +1615,31 @@ def test_temporal_video_edits_preserve_irregular_timing_and_trimmed_audio(
         audio[:, ::-1],
     )
 
+    trimmed_reverse = edit_video(
+        edit_video(base, {"trim": {"start_time": Fraction(1, 25), "duration": Fraction(17, 100)}}),
+        {"reverse": {}},
+    )
+    trimmed_frames = list(iter_video_pixels(trimmed_reverse))
+    assert [time for time, _ in trimmed_frames] == [Fraction(ms, 1000) for ms in (0, 20, 70)]
+    np.testing.assert_array_equal(
+        np.stack([frame for _, frame in trimmed_frames]), pixels[[3, 2, 1]].astype(np.float32) / 255
+    )
+    assert disassemble_video(trimmed_reverse)["duration"] == 0.17
+    np.testing.assert_array_equal(
+        np.concatenate(
+            [frame.to_ndarray() for _, frame in iter_video_audio(trimmed_reverse)], axis=1
+        ),
+        audio[:, 1920:10080][:, ::-1],
+    )
+    resampled = edit_video(base, {"resample_fps": {"fps": 10}})
+    resampled_frames = list(iter_video_pixels(resampled))
+    assert [time for time, _ in resampled_frames] == [Fraction(k, 10) for k in range(4)]
+    np.testing.assert_array_equal(
+        np.stack([frame for _, frame in resampled_frames]),
+        pixels[[0, 1, 3, 3]].astype(np.float32) / 255,
+    )
+    assert disassemble_video(resampled)["duration"] == 0.39
+
     repeated = edit_video(base, {"repeat": {"times": 2}})
     assert [time for time, _ in iter_video_pixels(repeated)] == [
         Fraction(ms, 1000) for ms in (0, 40, 140, 190, 350, 390, 430, 530, 580, 740)
@@ -1622,6 +1652,7 @@ def test_temporal_video_edits_preserve_irregular_timing_and_trimmed_audio(
     for edited, expected, expected_duration in (
         (selected, selected_frames, Fraction(31, 100)),
         (reversed_video, reversed_frames, Fraction(39, 100)),
+        (resampled, resampled_frames, Fraction(39, 100)),
     ):
         restored = decode_video(encode_video(edited))
         assert [time for time, _ in iter_video_pixels(restored)] == [time for time, _ in expected]
