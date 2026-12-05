@@ -60,7 +60,13 @@ from .catalog import AssetEntry, FolderListing, validate_virtual_path
 from .identity import AssetError, require_digest
 from .integrity import AssetVerificationRecord, verified_local_path
 from .kind import KIND_MODEL_EMBEDDING, canonical_asset_kind, file_asset_kind, require_asset_kind
-from .library import INDEX_NAME, AssetScanProgress, IndexedAssetResolver, LocalAssetLibrary
+from .library import (
+    INDEX_NAME,
+    WRITES_SIDECAR_NAME,
+    AssetScanProgress,
+    IndexedAssetResolver,
+    LocalAssetLibrary,
+)
 from .model import (
     AssetRef,
     AssetResolution,
@@ -851,7 +857,7 @@ class MountTable:
         self._folder_size_watcher = _DirectoryWatcher()
         self._entry_kinds_cache: dict[
             tuple[tuple[str, ...], object],
-            tuple[int, dict[str, str], dict[str, list[str]]],
+            tuple[tuple[object, ...], dict[str, str], dict[str, list[str]]],
         ] = {}
 
     @property
@@ -1393,11 +1399,21 @@ class MountTable:
     ) -> tuple[dict[str, str], dict[str, list[str]]]:
         key = (tuple(mount_ids), plain_kind)
         with self._lock:
-            version = self._catalog_version
+            rows = [self._rows[item] for item in mount_ids if item in self._rows]
+            # Writers publish sidecars without mutating this table's catalog generation.
+            publications: list[tuple[int, int, int, int] | None] = []
+            for row in rows:
+                try:
+                    stat = (row.mount.path / WRITES_SIDECAR_NAME).stat()
+                    publications.append(
+                        (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+                    )
+                except OSError:
+                    publications.append(None)
+            version = (self._catalog_version, tuple(publications))
             cached = self._entry_kinds_cache.get(key)
             if cached is not None and cached[0] == version:
                 return cached[1], cached[2]
-            rows = [self._rows[item] for item in mount_ids if item in self._rows]
         kinds: dict[str, str] = {}
         models: dict[str, list[tuple[AssetEntry, Path, Path, str, int]]] = {}
         plain_models: dict[str, list[AssetEntry]] = {}
@@ -1443,7 +1459,7 @@ class MountTable:
                 per_mount_sets.setdefault(parts[1], set()).add(kind)
         per_mount = {mount_id: sorted(found) for mount_id, found in per_mount_sets.items()}
         with self._lock:
-            if self._catalog_version == version:
+            if self._catalog_version == version[0]:
                 if len(self._entry_kinds_cache) >= 16:
                     self._entry_kinds_cache.clear()
                 self._entry_kinds_cache[key] = (version, kinds, per_mount)
