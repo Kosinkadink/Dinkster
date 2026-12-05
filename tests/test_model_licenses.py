@@ -339,9 +339,11 @@ def test_http_license_authority_and_acknowledgements_follow_current_policy(
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize("change_during_run", [False, True])
 def test_queued_compiled_internal_model_uses_current_license_rules(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change_during_run: bool
 ) -> None:
+    import asyncio
     from collections.abc import Mapping
 
     from aiohttp.test_utils import TestClient, TestServer
@@ -349,8 +351,16 @@ def test_queued_compiled_internal_model_uses_current_license_rules(
     from dinkster_assets.pack_assets import PackAssetCatalog
     from dinkster_caches import MemoryLRUCache
     from dinkster_engine import CompiledGraph, Engine, EventListener
-    from dinkster_graph import Graph, GraphNode
-    from dinkster_schema import Node, NodeSchema, Output, TypeExpr, build_node_types, build_schemas
+    from dinkster_graph import Graph, GraphNode, Link
+    from dinkster_schema import (
+        Input,
+        Node,
+        NodeSchema,
+        Output,
+        TypeExpr,
+        build_node_types,
+        build_schemas,
+    )
     from dinkster_server import STATE_KEY, ServerLibrary, create_app
     from dinkster_values import TypeRegistry, register_core_types
     from dinkster_workers import InProcessWorker
@@ -366,20 +376,42 @@ def test_queued_compiled_internal_model_uses_current_license_rules(
     with vault.writer(digest) as writer:
         writer.write(path.read_bytes())
         writer.commit()
+    gate_started = asyncio.Event()
+    gate_release = asyncio.Event()
+
+    class Gate(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                "license.gate",
+                body=(
+                    Input("revision", TypeExpr.concrete("INT")),
+                    Output("ready", TypeExpr.concrete("STRING")),
+                ),
+            )
+
+        @classmethod
+        async def execute(cls, *, revision: int) -> Mapping[str, object]:
+            gate_started.set()
+            await gate_release.wait()
+            return cls.outputs(ready="ready")
 
     class Read(Node):
         @classmethod
         def define_schema(cls) -> NodeSchema:
             return NodeSchema(
                 "license.internal",
-                body=(Output("loaded", TypeExpr.concrete("STRING")),),
+                body=(
+                    Input("gate", TypeExpr.concrete("STRING")),
+                    Output("loaded", TypeExpr.concrete("STRING")),
+                ),
             )
 
         @classmethod
-        async def execute(cls) -> Mapping[str, object]:
+        async def execute(cls, *, gate: str) -> Mapping[str, object]:
             return cls.outputs(loaded=path.read_bytes().decode())
 
-    schemas = build_schemas([Read])
+    schemas = build_schemas([Gate, Read])
 
     def factory(on_event: EventListener) -> Engine:
         registry = TypeRegistry()
@@ -387,7 +419,7 @@ def test_queued_compiled_internal_model_uses_current_license_rules(
         return Engine(
             schemas=schemas,
             registry=registry,
-            worker=InProcessWorker(build_node_types([Read]), registry),
+            worker=InProcessWorker(build_node_types([Gate, Read]), registry),
             cache=MemoryLRUCache(),
             on_event=on_event,
         )
@@ -420,14 +452,21 @@ def test_queued_compiled_internal_model_uses_current_license_rules(
         async with TestClient(TestServer(app)):
             queue = app[STATE_KEY].queue
             runtime = app[STATE_KEY].engine.pin_execution()
-            compiled = CompiledGraph(
-                Graph({"read": GraphNode("license.internal", {})}),
-                ["read"],
-                runtime.extension_snapshot_digest,
-                {},
-            )
             for revision, action in enumerate(("allow", "refuse")):
                 queue.pause()
+                gate_started.clear()
+                gate_release.clear()
+                compiled = CompiledGraph(
+                    Graph(
+                        {
+                            "gate": GraphNode("license.gate", {"revision": revision}),
+                            "read": GraphNode("license.internal", {"gate": Link("gate", "ready")}),
+                        }
+                    ),
+                    ["read"],
+                    runtime.extension_snapshot_digest,
+                    {},
+                )
                 job = queue.submit(
                     "c1",
                     str(revision),
@@ -438,10 +477,23 @@ def test_queued_compiled_internal_model_uses_current_license_rules(
                     compiled_graph=compiled,
                 )
                 rules.update(
-                    {"commercial": "allow", "non-commercial": "warn", "unknown": action},
+                    {
+                        "commercial": "allow",
+                        "non-commercial": "warn",
+                        "unknown": "allow" if change_during_run else action,
+                    },
                     revision,
                 )
+                if not change_during_run or action == "allow":
+                    gate_release.set()
                 queue.resume()
+                if change_during_run and action == "refuse":
+                    await asyncio.wait_for(gate_started.wait(), 10)
+                    rules.update(
+                        {"commercial": "allow", "non-commercial": "warn", "unknown": "refuse"},
+                        revision + 1,
+                    )
+                    gate_release.set()
                 await wait_for_state(job, "completed", "failed")
                 if action == "allow":
                     assert job.state == "completed"

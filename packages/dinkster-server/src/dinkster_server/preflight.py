@@ -365,6 +365,26 @@ def model_input_license_problems(
             for decision in review(value, widget.kind, principal):
                 if not decision["permitted"]:
                     problems[str(decision["token"])] = decision
+    if library.pack_assets is not None:
+        provider = inputs.get("provider")
+        if isinstance(provider, Value):
+            provider = provider.resolve()
+        if isinstance(provider, TypedLiteral):
+            provider = provider.value
+        selected = ((schema.node_type, provider),) if isinstance(provider, str) else ()
+        linked = (
+            (schema.node_type,)
+            if isinstance(provider, Link) or isinstance(inputs.get("model"), Link)
+            else ()
+        )
+        for digest, need in library.pack_assets.needs_for_nodes(
+            (schema.node_type,), provider_selections=selected, linked_provider_nodes=linked
+        ).items():
+            if need.kind.startswith("model/"):
+                ref = AssetRef(digest, need.name, max(0, need.size), resolver=library.resolver)
+                for decision in review(ref, need.kind, principal):
+                    if not decision["permitted"]:
+                        problems[str(decision["token"])] = decision
     return list(problems.values())
 
 
@@ -375,15 +395,9 @@ def model_license_problems(
     principal: str,
 ) -> list[dict[str, object]]:
     """Review selected model files, including local names and intrinsic pack assets."""
-    review = library.model_license_review
-    if review is None:
+    if library.model_license_review is None:
         return []
     problems: dict[str, dict[str, object]] = {}
-
-    def check(ref: AssetRef | LocalAssetRef | str, kind: str) -> None:
-        for decision in review(ref, kind, principal):
-            if not decision["permitted"]:
-                problems[str(decision["token"])] = decision
 
     effective, _ = elaborate_graph(graph, schemas)
     for node_id, node in graph.nodes.items():
@@ -396,16 +410,6 @@ def model_license_problems(
             continue
         for problem in model_input_license_problems(schema, node.inputs, library, principal):
             problems[str(problem["token"])] = problem
-    if library.pack_assets is not None:
-        selections, linked = graph_provider_selections(graph)
-        for digest, need in library.pack_assets.needs_for_nodes(
-            graph_node_types(graph), provider_selections=selections, linked_provider_nodes=linked
-        ).items():
-            if need.kind.startswith("model/"):
-                check(
-                    AssetRef(digest, need.name, max(0, need.size), resolver=library.resolver),
-                    need.kind,
-                )
     return list(problems.values())
 
 
