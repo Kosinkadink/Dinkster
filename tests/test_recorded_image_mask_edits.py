@@ -634,6 +634,64 @@ def test_video_file_source_and_video_v2_v3_share_common_interpreter(tmp_path: Pa
         with pytest.raises(ValueError, match="frame_count"):
             decode_image_array(bad_wire)
 
+    # 4f. Audio-bearing video clip round-trips through encode/validate/decode/fingerprint/registry
+    # and deeply freezes nested probe['audio'] containers against mutation.
+    from dinkster_api.v1 import IMAGE_TYPE, bind_image_value, image_array_fingerprint
+    from dinkster_inference_wire.media_wire import register_media_types
+    from dinkster_values import TypeRegistry
+
+    audio_frames = _asymmetric_uint8_image(batch=3, height=8, width=12, channels=3)
+    waveform = np.zeros((1, 1, 6000), dtype=np.float32)  # 0.125s mono at 48 kHz
+    av_comp = assemble_video(
+        audio_frames,
+        fps=24.0,
+        audio={"waveform": waveform, "sample_rate": 48000},
+    )
+    av_buf = io.BytesIO()
+    save_video_stream(av_comp, av_buf, container="mkv", codec="ffv1")
+    av_bytes = av_buf.getvalue()
+    av_digest = digest_bytes(av_bytes)
+    with vault.writer(av_digest) as writer:
+        writer.write(av_bytes)
+        writer.commit()
+    av_ref = AssetRef(av_digest, "clip-audio.mkv", len(av_bytes), resolver=vault)
+    av_video = video_from_source(av_ref)
+    assert len(cast("list[object]", cast("dict[str, object]", av_video["probe"])["audio"])) == 1
+
+    av_edited = edited_image_from_video(av_video)
+    av_sibling = av_edited.with_edit(flip_edit(horizontal=True))
+    fp_fn = image_array_fingerprint(IMAGE_TYPE)
+    fp_before = fp_fn(av_edited)
+    sib_fp_before = fp_fn(av_sibling)
+
+    # Nested audio list and stream mapping are deeply frozen.
+    audio_streams = cast(VideoFileSource, av_edited.source).probe["audio"]
+    assert isinstance(audio_streams, tuple)
+    with pytest.raises(AttributeError):
+        cast(Any, audio_streams).append({})
+    with pytest.raises(TypeError):
+        cast(Any, audio_streams[0])["channels"] = 99
+    assert fp_fn(av_sibling) == sib_fp_before
+
+    # Full wire round-trip and production registry wrap preserve identity and pixels.
+    av_wire = encode_image_array(av_edited)
+    validate_image_encoded(av_wire, image_array_meta(av_edited), expected_kind="image")
+    av_decoded = cast(EditedImage, bind_image_value(decode_image_array(av_wire), vault))
+    assert fp_fn(av_decoded) == fp_before
+    np.testing.assert_array_equal(
+        materialize_media(av_decoded, normalize=False),
+        materialize_media(av_edited, normalize=False),
+    )
+
+    prod_reg = TypeRegistry()
+    register_media_types(prod_reg, resolver=vault)
+    wrapped_val = prod_reg.wrap(IMAGE_TYPE, av_sibling)
+    assert wrapped_val.fingerprint == sib_fp_before
+    np.testing.assert_array_equal(
+        materialize_media(cast(EditedImage, wrapped_val.resolve())),
+        materialize_media(av_sibling),
+    )
+
 
 # ---------------------------------------------------------------------------
 # 5. Published limits and pre-allocation rejection

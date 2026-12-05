@@ -257,33 +257,62 @@ def _v2_magic_and_kind(data: bytes | memoryview) -> tuple[bytes, str]:
     raise ValueError("unsupported media recipe wire version")
 
 
-def _encode_probe_wire(probe: Mapping[str, object]) -> dict[str, object]:
+def _encode_probe_value(value: object) -> object:
     from fractions import Fraction
 
-    result: dict[str, object] = {}
-    for key, value in probe.items():
-        if isinstance(value, Fraction):
-            result[key] = [value.numerator, value.denominator]
-        elif isinstance(value, Mapping):
-            result[key] = _encode_probe_wire(cast("Mapping[str, object]", value))
-        else:
-            result[key] = value
-    return result
+    if isinstance(value, Fraction):
+        return [value.numerator, value.denominator]
+    if isinstance(value, Mapping):
+        return {
+            str(k): _encode_probe_value(v)
+            for k, v in cast("Mapping[object, object]", value).items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_encode_probe_value(item) for item in cast("Sequence[object]", value)]
+    return value
+
+
+def _encode_probe_wire(probe: Mapping[str, object]) -> dict[str, object]:
+    return cast("dict[str, object]", _encode_probe_value(probe))
+
+
+def _decode_rational_field(val: object, field: str) -> object:
+    from fractions import Fraction
+
+    if val is None:
+        return None
+    if isinstance(val, list):
+        pair = cast("list[object]", val)
+        if len(pair) == 2:
+            num, den = pair[0], pair[1]
+            if type(num) is not int or type(den) is not int or den <= 0:
+                raise ValueError(f"invalid rational probe field {field}")
+            return Fraction(num, den)
+        raise ValueError(f"invalid rational probe field {field}")
+    if type(val) is int:
+        return Fraction(val, 1)
+    raise ValueError(f"invalid rational probe field {field}")
 
 
 def _decode_probe_wire(raw: Mapping[str, object]) -> dict[str, object]:
-    from fractions import Fraction
-
     result = dict(raw)
     for key in ("duration", "fps", "start_time", "time_base"):
-        val = result.get(key)
-        if isinstance(val, list):
-            pair = cast("list[object]", val)
-            if len(pair) == 2:
-                num, den = pair[0], pair[1]
-                if type(num) is not int or type(den) is not int or den <= 0:
-                    raise ValueError(f"invalid rational probe field {key}")
-                result[key] = Fraction(num, den)
+        if key in result:
+            result[key] = _decode_rational_field(result[key], key)
+    if "audio" in result:
+        raw_audio = result["audio"]
+        if not isinstance(raw_audio, list):
+            raise ValueError("VIDEO audio probe must be a list")
+        decoded_audio: list[dict[str, object]] = []
+        for item in cast("list[object]", raw_audio):
+            if not isinstance(item, Mapping):
+                raise ValueError("VIDEO audio probe entry must be an object")
+            stream = {str(k): v for k, v in cast("Mapping[object, object]", item).items()}
+            for key in ("time_base", "start_time", "duration"):
+                if key in stream:
+                    stream[key] = _decode_rational_field(stream[key], f"audio.{key}")
+            decoded_audio.append(stream)
+        result["audio"] = decoded_audio
     return result
 
 

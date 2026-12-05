@@ -102,8 +102,8 @@ def _freeze_value(value: object) -> object:
 def _thaw_value(value: object) -> object:
     if isinstance(value, Mapping):
         return {str(k): _thaw_value(v) for k, v in cast("Mapping[object, object]", value).items()}
-    if isinstance(value, tuple):
-        return [_thaw_value(item) for item in cast("tuple[object, ...]", value)]
+    if isinstance(value, (list, tuple)):
+        return [_thaw_value(item) for item in cast("Sequence[object]", value)]
     return value
 
 
@@ -191,7 +191,7 @@ class VideoFileSource:
         else:
             raise TypeError("VideoFileSource source must be bytes, AssetRef, or asset wire dict")
 
-        validated_probe = validate_video_probe(self.probe, components=False)
+        validated_probe = validate_video_probe(_thaw_value(self.probe), components=False)
         width = cast(int, validated_probe["width"])
         height = cast(int, validated_probe["height"])
         rotation = int(cast(float, validated_probe.get("rotation", 0)))
@@ -238,7 +238,7 @@ class VideoFileSource:
                     f"exceeds frame_count {known_count}"
                 )
 
-        object.__setattr__(self, "probe", MappingProxyType(dict(validated_probe)))
+        object.__setattr__(self, "probe", _freeze_value(validated_probe))
         if self.residency_id is None:
             object.__setattr__(self, "residency_id", object())
 
