@@ -2535,6 +2535,8 @@ def body_row_to_wire(row: body.BodyRow | body.Use, wire_version: int) -> dict[st
             wire["typeVariable"] = row.type_variable
         if row.default is not None:
             wire["default"] = row.default
+        if row.accepts_edits:
+            wire["acceptsEdits"] = True
         return wire
     assert isinstance(row, body.Described)
     wire = _common_to_wire(row, {"kind": "described", "id": row.id})
@@ -2724,6 +2726,7 @@ def body_row_from_wire(data: dict[str, Any], wire_version: int) -> body.BodyRow 
             "required",
             "typeVariable",
             "default",
+            "acceptsEdits",
         }
         _reject_unknown_fields(rest, frozenset(allowed), "typeChoice")
         variants: list[body.Variant] | None = None
@@ -2764,6 +2767,7 @@ def body_row_from_wire(data: dict[str, Any], wire_version: int) -> body.BodyRow 
             default=None
             if "default" not in rest
             else _expect_str(rest["default"], "typeChoice.default"),
+            accepts_edits=_expect_bool(rest.get("acceptsEdits", False), "typeChoice.acceptsEdits"),
             **cast("Any", _common_from_wire(rest, "typeChoice")),
         )
     if kind == "described":

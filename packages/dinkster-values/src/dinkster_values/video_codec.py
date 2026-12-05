@@ -472,6 +472,16 @@ def edit_video(obj: object, edit: Mapping[str, object]) -> dict[str, object]:
             frames = dict(mapping(normalized["frames"], "frames"))
             frames["fps"] = float(seconds(frames.get("fps", 0), "fps"))
             normalized["frames"] = frames
+        elif "flip" in normalized:
+            from .media_edits import validate_flip
+
+            normalized["flip"] = dict(validate_flip(mapping(normalized["flip"], "flip")))
+        elif "rotate_90" in normalized:
+            from .media_edits import validate_rotate_90
+
+            normalized["rotate_90"] = dict(
+                validate_rotate_90(mapping(normalized["rotate_90"], "rotate_90"))
+            )
         set_extension(
             timeline["timeline"],
             presentation_edits=[

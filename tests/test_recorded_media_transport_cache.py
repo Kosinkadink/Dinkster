@@ -23,7 +23,10 @@ from dinkster_api.v1 import (
     Node,
     NodeSchema,
     Output,
+    SlotValue,
+    TypeChoice,
     TypeExpr,
+    Variant,
     bind_image_value,
     bind_mask_value,
     crop_edit,
@@ -52,7 +55,7 @@ from dinkster_caches import BudgetedDiskCAS, DiskCacheStore, LayeredCache, Memor
 from dinkster_engine import Engine
 from dinkster_graph import Graph, GraphNode, Link
 from dinkster_protocol import CacheKey, Invocation
-from dinkster_schema import schema_from_wire, schema_to_wire
+from dinkster_schema import elaborate, schema_from_wire, schema_to_wire
 from dinkster_values import EncodedPayload, TypeRegistry, Value, register_core_types
 from dinkster_values.media_edits import apply_media_edits_eager
 from dinkster_workers import InProcessWorker, IsolatedWorker, RemoteWorker
@@ -315,6 +318,79 @@ def test_accepts_edits_schema_wire_and_boundary_isolation() -> None:
     assert observed["legacy_sum"] == pytest.approx(expected_f32)
     assert observed["storage_sum"] == expected_u8
     assert observed["edits_sum"] == pytest.approx(expected_f32)
+
+
+def test_type_choice_accepts_edits_wire_and_worker_boundary() -> None:
+    schema = NodeSchema(
+        "test.typechoice_optin",
+        body=(
+            TypeChoice(
+                "edits_in",
+                variants=(
+                    Variant("image", TypeExpr.concrete(IMAGE_TYPE)),
+                    Variant("mask", TypeExpr.concrete(MASK_TYPE)),
+                ),
+                accepts_edits=True,
+            ),
+            TypeChoice(
+                "default_in",
+                variants=(Variant("image", TypeExpr.concrete(IMAGE_TYPE)),),
+            ),
+            Output("out", TypeExpr.concrete("STRING")),
+        ),
+    )
+    restored = schema_from_wire(schema_to_wire(schema))
+    effective = elaborate(
+        restored,
+        {},
+        slot_variants={"edits_in": "image", "default_in": "image"},
+    )
+    assert effective.input("edits_in").accepts_edits is True  # type: ignore[union-attr]
+    assert effective.input("default_in").accepts_edits is False  # type: ignore[union-attr]
+
+    pixels = make_asymmetric_image_batch(batch=2, height=8, width=10)
+    edited = edited_image_from_array(pixels, edits=[flip_edit(horizontal=True)])
+    seen: dict[str, object] = {}
+
+    class TypeChoiceConsumer(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return schema
+
+        @classmethod
+        def execute(cls, edits_in: SlotValue, default_in: SlotValue) -> dict[str, object]:
+            assert edits_in.variant == "image"
+            assert isinstance(edits_in.value, EditedImage)
+            assert default_in.variant == "image"
+            assert isinstance(default_in.value, np.ndarray)
+            assert default_in.value.dtype == np.float32 and default_in.value.flags.writeable
+            seen["default_sum"] = float(default_in.value.sum())
+            default_in.value[:] = 0.0
+            seen["edits_sum"] = float(materialize_media(edits_in.value).sum())
+            return {"out": "ok"}
+
+    registry = TypeRegistry()
+    register_core_types(registry)
+    register_image_value_type(registry, IMAGE_TYPE)
+    worker = InProcessWorker({"test.typechoice_optin": TypeChoiceConsumer}, registry)
+    wrapped = registry.wrap(IMAGE_TYPE, edited)
+
+    async def scenario() -> None:
+        res = await worker.invoke(
+            Invocation(
+                invocation_id="tc",
+                node_id="tc",
+                node_type="test.typechoice_optin",
+                inputs={"edits_in": wrapped, "default_in": wrapped},
+                effective_schema=effective,
+            )
+        )
+        assert res.error is None, res.error
+
+    run_scenario(scenario())
+    expected = float(materialize_media(edited).sum())
+    assert seen["default_sum"] == pytest.approx(expected)
+    assert seen["edits_sum"] == pytest.approx(expected)
 
 
 # ---------------------------------------------------------------------------
