@@ -52,6 +52,7 @@ from ._temporal import (
     temporal_audio_dropped,
     temporal_audio_frames,
     temporal_extract_audio,
+    temporal_timed_frames,
     temporal_video_frames,
 )
 from .formats import encoded_diagnostics
@@ -979,9 +980,9 @@ def disassemble_video(obj: object, *, images: bool = True) -> dict[str, object]:
         arrays: list[np.ndarray] = []
         size = 0
         measured_end = Fraction(0)
-        with closing(temporal_video_frames(value)) as frames:
-            for timestamp, array in frames:
-                frame_duration = (
+        with closing(temporal_timed_frames(value)) as frames:
+            for timestamp, packet_duration, array in frames:
+                frame_duration = packet_duration or (
                     1 / cast(Fraction, facts["fps"]) if facts["fps"] is not None else Fraction(0)
                 )
                 measured_end = max(measured_end, timestamp + frame_duration)

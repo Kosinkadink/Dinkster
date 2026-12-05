@@ -1316,6 +1316,7 @@ def _vfr_audio_clip(
     pts_ms: tuple[int, ...] = (0, 40, 140, 190, 350),
     width: int = 12,
     height: int = 8,
+    duration_ms: int = 500,
 ) -> tuple[bytes, np.ndarray]:
     """Build a real irregular-timestamp FFV1 MKV clip with asymmetric RGB frames and mono FLAC."""
     import av
@@ -1332,7 +1333,7 @@ def _vfr_audio_clip(
     stacked = np.stack(frames)
 
     sample_rate = 48_000
-    total_samples = sample_rate // 2
+    total_samples = sample_rate * duration_ms // 1000
     samples_i16 = (
         np.sin(2 * np.pi * 440.0 * np.arange(total_samples) / sample_rate) * 16_000
     ).astype(np.int16)
@@ -1452,6 +1453,71 @@ def test_temporal_video_edits_keep_pixels_timing_and_audio_in_sync(
         )
     else:
         assert audio_frames == []
+
+    restored = decode_video(encode_video(edited))
+    assert video_fingerprint(VIDEO_TYPE)(restored) == video_fingerprint(VIDEO_TYPE)(edited)
+    assert [time for time, _ in iter_video_pixels(restored)] == times
+    saved = io.BytesIO()
+    save_video_stream(edited, saved, container="mkv", codec="ffv1")
+    reloaded = video_from_source(saved.getvalue())
+    assert [time for time, _ in iter_video_pixels(reloaded)] == times
+
+
+def test_temporal_video_edits_preserve_irregular_timing_and_trimmed_audio() -> None:
+    from dinkster_video_runtime.runtime import iter_video_audio, iter_video_pixels
+
+    encoded, pixels = _vfr_audio_clip(duration_ms=390)
+    base = video_from_source(encoded)
+    audio = np.concatenate([frame.to_ndarray() for _, frame in iter_video_audio(base)], axis=1)
+    selected = edit_video(base, {"select_range": {"start": 1, "stop": 4, "step": 2}})
+    selected_frames = list(iter_video_pixels(selected))
+    assert [time for time, _ in selected_frames] == [Fraction(0), Fraction(3, 20)]
+    np.testing.assert_array_equal(
+        np.stack([frame for _, frame in selected_frames]), pixels[[1, 3]].astype(np.float32) / 255
+    )
+    assert effective_video_facts(selected)["duration"] is None
+    assert effective_video_facts(selected)["fps"] is None
+    assert disassemble_video(selected)["duration"] == 0.31
+    np.testing.assert_array_equal(
+        np.concatenate([frame.to_ndarray() for _, frame in iter_video_audio(selected)], axis=1),
+        audio[:, 1920:16800],
+    )
+
+    reversed_video = edit_video(base, {"reverse": {}})
+    reversed_frames = list(iter_video_pixels(reversed_video))
+    assert [time for time, _ in reversed_frames] == [
+        Fraction(ms, 1000) for ms in (0, 40, 200, 250, 350)
+    ]
+    np.testing.assert_array_equal(
+        np.stack([frame for _, frame in reversed_frames]), pixels[::-1].astype(np.float32) / 255
+    )
+    np.testing.assert_array_equal(
+        np.concatenate(
+            [frame.to_ndarray() for _, frame in iter_video_audio(reversed_video)], axis=1
+        ),
+        audio[:, ::-1],
+    )
+
+    repeated = edit_video(base, {"repeat": {"times": 2}})
+    assert [time for time, _ in iter_video_pixels(repeated)] == [
+        Fraction(ms, 1000) for ms in (0, 40, 140, 190, 350, 390, 430, 530, 580, 740)
+    ]
+    np.testing.assert_array_equal(
+        np.concatenate([frame.to_ndarray() for _, frame in iter_video_audio(repeated)], axis=1),
+        np.concatenate([audio, audio], axis=1),
+    )
+
+    for edited, expected in ((selected, selected_frames), (reversed_video, reversed_frames)):
+        restored = decode_video(encode_video(edited))
+        assert [time for time, _ in iter_video_pixels(restored)] == [time for time, _ in expected]
+        saved = io.BytesIO()
+        save_video_stream(edited, saved, container="mkv", codec="ffv1")
+        reloaded = video_from_source(saved.getvalue())
+        actual = list(iter_video_pixels(reloaded))
+        assert [time for time, _ in actual] == [time for time, _ in expected]
+        np.testing.assert_array_equal(
+            np.stack([frame for _, frame in actual]), np.stack([frame for _, frame in expected])
+        )
 
 
 def test_video_flip_and_quarter_turns_preserve_vfr_timestamps_and_audio() -> None:

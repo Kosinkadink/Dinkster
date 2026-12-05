@@ -16,22 +16,13 @@ from dinkster_values import (
     coerce_video,
     copy_media_semantics,
     effective_video_facts,
-    media_semantics,
     open_video_source,
     video_source,
 )
 from dinkster_values.limits import VIDEO_AUDIO_COMPONENT_LIMIT_BYTES
-from dinkster_values.media_edits import (
-    apply_flip_array,
-    apply_rotate_90_array,
-    validate_flip,
-    validate_rotate_90,
-)
 from dinkster_values.video_edits import (
     VIDEO_TEMPORAL_OPS,
-    crop_rectangle,
     mapping,
-    scale_geometry,
     seconds,
     trim_window,
     validate_video_reinterpret_fps,
@@ -124,55 +115,13 @@ def _positive_last_duration(
 
 
 def _apply_single_spatial(array: np.ndarray, edit: Mapping[str, object], depth: int) -> np.ndarray:
-    from .runtime import _frame, _pixels
+    from .runtime import (
+        _Segment,  # pyright: ignore[reportPrivateUsage]
+        _transform,  # pyright: ignore[reportPrivateUsage]
+    )
 
-    height, width = array.shape[:2]
-    premultiplied = media_semantics(array).get("alpha") == "premultiplied"
-    if "crop" in edit:
-        x, y, w, h = crop_rectangle(width, height, mapping(edit["crop"], "crop"))
-        return np.ascontiguousarray(array[y : y + h, x : x + w])
-    if "flip" in edit:
-        flip_params = validate_flip(mapping(edit["flip"], "flip"))
-        return np.ascontiguousarray(
-            apply_flip_array(
-                array,
-                horizontal=flip_params["horizontal"],
-                vertical=flip_params["vertical"],
-                batched=False,
-            )
-        )
-    if "rotate_90" in edit:
-        rot_params = validate_rotate_90(mapping(edit["rotate_90"], "rotate_90"))
-        return np.ascontiguousarray(
-            apply_rotate_90_array(array, rot_params["clockwise"], batched=False)
-        )
-    params = mapping(edit["scale"], "scale")
-    w, h, x, y, out_w, out_h = scale_geometry(width, height, params)
-    interpolation = {
-        "nearest": "POINT",
-        "bilinear": "BILINEAR",
-        "area": "AREA",
-        "bicubic": "BICUBIC",
-        "lanczos": "LANCZOS",
-    }[str(params.get("interpolation", "bilinear"))]
-    resized = _frame(array, depth).reformat(width=w, height=h, interpolation=interpolation)
-    out = _pixels(resized, depth, array.shape[-1] == 4)
-    if params.get("fit") == "crop":
-        out = out[y : y + out_h, x : x + out_w]
-    elif params.get("fit") == "pad":
-        color = list(cast("list[float]", params.get("pad_color", [0, 0, 0, 1])))
-        if len(color) == 3:
-            color.append(1)
-        if premultiplied and out.shape[-1] == 4:
-            color[:3] = [sample * color[3] for sample in color[:3]]
-        padded = np.empty((out_h, out_w, out.shape[-1]), dtype=out.dtype)
-        if np.issubdtype(out.dtype, np.integer):
-            padded[:] = np.rint(np.asarray(color[: out.shape[-1]]) * np.iinfo(out.dtype).max)
-        else:
-            padded[:] = color[: out.shape[-1]]
-        padded[y : y + h, x : x + w] = out
-        out = padded
-    return np.ascontiguousarray(out)
+    segment = _Segment({"probe": {"rotation": 0}}, Fraction(0), None, spatial=(edit,))
+    return _transform(array, segment, depth)
 
 
 def _base_timed_frames(
@@ -181,7 +130,13 @@ def _base_timed_frames(
     """Yield (timestamp, packet_duration_or_none, pixels_ndarray) for a non-temporal value."""
     import av
 
-    from .runtime import _decoded_video, _pixels, _plan, _transform, _video_frames
+    from .runtime import (
+        _decoded_video,  # pyright: ignore[reportPrivateUsage]
+        _pixels,  # pyright: ignore[reportPrivateUsage]
+        _plan,  # pyright: ignore[reportPrivateUsage]
+        _transform,  # pyright: ignore[reportPrivateUsage]
+        _video_frames,  # pyright: ignore[reportPrivateUsage]
+    )
 
     plan = _plan(value)
     offset = Fraction(0)
@@ -236,7 +191,7 @@ def _base_timed_frames(
             with closing(_video_frames([segment])) as frames:
                 for t, item in frames:
                     if isinstance(item, np.ndarray):
-                        pixels = item
+                        pixels = cast(np.ndarray, item)
                         pkt_dur = default_d
                     else:
                         pkt_dur = (
@@ -250,7 +205,7 @@ def _base_timed_frames(
                 offset += segment.duration
 
 
-def _iter_timed_frames(
+def temporal_timed_frames(
     value: Mapping[str, object],
 ) -> Generator[tuple[Fraction, Fraction | None, np.ndarray]]:
     value = coerce_video(value)
@@ -328,8 +283,15 @@ def _iter_timed_frames(
             total = 0
             emitted = 0
             first_pts: Fraction | None = None
-            with closing(_iter_timed_frames(prefix)) as src:
+            pending: tuple[Fraction, np.ndarray] | None = None
+            last_t: Fraction | None = None
+            last_d: Fraction | None = None
+            prev_t: Fraction | None = None
+            with closing(temporal_timed_frames(prefix)) as src:
                 for t, d, pixels in src:
+                    if timing == "preserve" and pending is not None and stop == total:
+                        yield pending[0] - cast(Fraction, first_pts), t - pending[0], pending[1]
+                        pending = None
                     if (
                         total >= start
                         and (stop is None or total < stop)
@@ -337,17 +299,26 @@ def _iter_timed_frames(
                     ):
                         if emitted >= MEDIA_MAX_BATCH:
                             raise ValueError(
-                                f"select_range output frame count exceeds MEDIA_MAX_BATCH ({MEDIA_MAX_BATCH})"
+                                "select_range output frame count exceeds "
+                                f"MEDIA_MAX_BATCH ({MEDIA_MAX_BATCH})"
                             )
                         if timing == "preserve":
                             if first_pts is None:
                                 first_pts = t
-                            yield t - first_pts, d, pixels
+                            if pending is not None:
+                                yield pending[0] - first_pts, t - pending[0], pending[1]
+                            pending = (t, pixels)
                         else:
                             assert prefix_rate is not None
                             yield Fraction(emitted) / prefix_rate, Fraction(1) / prefix_rate, pixels
                         emitted += 1
+                    prev_t, last_t, last_d = last_t, t, d
                     total += 1
+            if pending is not None and last_t is not None:
+                end_t = last_t + _positive_last_duration(
+                    last_t, last_d, prev_t, prefix_duration, prefix_rate
+                )
+                yield pending[0] - cast(Fraction, first_pts), end_t - pending[0], pending[1]
             if start > total:
                 raise ValueError(
                     f"select_range start={start} is outside allowed range [0, {total}]"
@@ -369,7 +340,7 @@ def _iter_timed_frames(
         def _run_reverse() -> Generator[tuple[Fraction, Fraction | None, np.ndarray]]:
             records: list[tuple[int, Fraction, Fraction | None]] = []
             with tempfile.TemporaryFile(mode="w+b") as spool:
-                with closing(_iter_timed_frames(prefix)) as src:
+                with closing(temporal_timed_frames(prefix)) as src:
                     for t, d, pixels in src:
                         records.append((spool.tell(), t, d))
                         np.save(spool, pixels, allow_pickle=False)
@@ -417,7 +388,7 @@ def _iter_timed_frames(
                 prev_t: Fraction | None = None
                 last_t: Fraction | None = None
                 last_d: Fraction | None = None
-                with closing(_iter_timed_frames(prefix)) as src:
+                with closing(temporal_timed_frames(prefix)) as src:
                     for t, d, pixels in src:
                         count += 1
                         if count * times > MEDIA_MAX_BATCH:
@@ -435,7 +406,7 @@ def _iter_timed_frames(
                 )
                 for cycle in range(1, times):
                     shift = cycle * clip_duration
-                    with closing(_iter_timed_frames(prefix)) as src:
+                    with closing(temporal_timed_frames(prefix)) as src:
                         for t, d, pixels in src:
                             yield t + shift, d, pixels
             else:
@@ -443,7 +414,7 @@ def _iter_timed_frames(
                 emitted = 0
                 prev_item: tuple[Fraction, Fraction | None, np.ndarray] | None = None
                 prev_prev_t: Fraction | None = None
-                with closing(_iter_timed_frames(prefix)) as src:
+                with closing(temporal_timed_frames(prefix)) as src:
                     for t, d, pixels in src:
                         if prev_item is not None:
                             p_t, p_d, p_px = prev_item
@@ -493,7 +464,7 @@ def _iter_timed_frames(
             cur_d: Fraction | None = None
             cur_px: np.ndarray | None = None
             prev_t: Fraction | None = None
-            with closing(_iter_timed_frames(prefix)) as src:
+            with closing(temporal_timed_frames(prefix)) as src:
                 for nxt_t, nxt_d, nxt_px in src:
                     if cur_px is None:
                         cur_t, cur_d, cur_px = nxt_t, nxt_d, nxt_px
@@ -540,7 +511,7 @@ def _iter_timed_frames(
         def _run_reinterpret() -> Generator[tuple[Fraction, Fraction | None, np.ndarray]]:
             frame_d = Fraction(1) / target_fps
             k = 0
-            with closing(_iter_timed_frames(prefix)) as src:
+            with closing(temporal_timed_frames(prefix)) as src:
                 for _, _, pixels in src:
                     yield Fraction(k) / target_fps, frame_d, pixels
                     k += 1
@@ -555,7 +526,7 @@ def _iter_timed_frames(
 
 def temporal_video_frames(value: Mapping[str, object]) -> Generator[tuple[Fraction, np.ndarray]]:
     """Yield (timestamp, pixels_ndarray) for a VIDEO with temporal edits."""
-    with closing(_iter_timed_frames(value)) as stream:
+    with closing(temporal_timed_frames(value)) as stream:
         for t, _, pixels in stream:
             yield t, pixels
 
@@ -569,7 +540,7 @@ def _measure_clip_span(value: Mapping[str, object]) -> tuple[Fraction, Fraction]
     prev_t: Fraction | None = None
     last_t: Fraction | None = None
     last_d: Fraction | None = None
-    with closing(_iter_timed_frames(value)) as stream:
+    with closing(temporal_timed_frames(value)) as stream:
         for t, d, _ in stream:
             if first_t is None:
                 first_t = t
@@ -595,7 +566,7 @@ def _measure_select_range_span(
     last_kept_d: Fraction | None = None
     next_after_last: Fraction | None = None
     prev_kept: Fraction | None = None
-    with closing(_iter_timed_frames(prefix)) as stream:
+    with closing(temporal_timed_frames(prefix)) as stream:
         for t, d, _ in stream:
             if idx >= start and (stop is None or idx < stop) and (idx - start) % step == 0:
                 if first_kept is None:
@@ -653,7 +624,7 @@ def temporal_audio_frames(
     """Yield edited audio frames for a VIDEO with temporal edits."""
     import av
 
-    from .runtime import _audio_frames, _fit_audio, _plan
+    from .runtime import _audio_frames, _fit_audio, _plan  # pyright: ignore[reportPrivateUsage]
 
     value = coerce_video(value)
     if temporal_audio_dropped(value):
@@ -768,7 +739,7 @@ def temporal_audio_frames(
 
 def temporal_extract_audio(value: Mapping[str, object], measured_end: Fraction) -> object:
     """Extract edited AUDIO dict for disassemble_video on temporal VIDEO."""
-    from .runtime import _audio_count
+    from .runtime import _audio_count  # pyright: ignore[reportPrivateUsage]
 
     if temporal_audio_dropped(value):
         return None
