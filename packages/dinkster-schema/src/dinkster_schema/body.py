@@ -1218,9 +1218,12 @@ class Variant:
     type: TypeExpr
     rows: tuple[BodyRow, ...] = ()
     tooltip: str = ""
+    accepts_edits: bool = False
 
     def __post_init__(self) -> None:
         check_variant_key(self.key, "variant key")
+        if type(self.accepts_edits) is not bool:
+            raise ValueError(f"variant {self.key}: accepts_edits must be a bool")
         if not _recursively_concrete(self.type):
             raise ValueError(
                 f"variant {self.key}: type must be recursively concrete "

@@ -1317,21 +1317,44 @@ def render_image_png(obj: object, parameters: Mapping[str, str] | None = None) -
     return encode_canonical_png(pixels.tobytes(), width=width, height=height, color_type=color_type)
 
 
-def render_mask_png(obj: object) -> bytes:
+def normalize_mask_png_request(
+    parameters: Mapping[str, str], meta: Mapping[str, object]
+) -> Mapping[str, str]:
+    shape = meta.get("shape")
+    if not isinstance(shape, (tuple, list)):
+        raise InvalidRenditionRequest("mask shape is unavailable for batch selection")
+    shape = cast("Sequence[object]", shape)
+    if len(shape) not in (2, 3):
+        raise InvalidRenditionRequest("mask shape is unavailable for batch selection")
+    batch = shape[0] if len(shape) == 3 else 1
+    if type(batch) is not int or batch < 1:
+        raise InvalidRenditionRequest("mask batch must be nonempty")
+    raw = parameters.get("batch", "0")
+    if len(raw) > 20 or not raw.isascii() or not raw.isdecimal():
+        raise InvalidRenditionRequest("batch must be an unsigned decimal integer")
+    selected = int(raw)
+    if selected >= batch:
+        raise InvalidRenditionRequest(f"batch {selected} is out of range for batch size {batch}")
+    return {"batch": str(selected)}
+
+
+def render_mask_png(obj: object, parameters: Mapping[str, str] | None = None) -> bytes:
     """Encode a mask array (HxW or BxHxW) as a grayscale PNG."""
     from .image_edits import EditedMedia
 
     if isinstance(obj, EditedMedia):
         if obj.batch_size is None or obj.batch_size < 1:
             raise ValueError("cannot render an empty mask batch as PNG")
+        index = int(parameters.get("batch", "0")) if parameters else 0
         with obj.open_window() as reader:
-            frame_batch = reader.read(0, 1, normalize=True)
+            frame_batch = reader.read(index, 1, normalize=True)
         return render_image_png(frame_batch[0])
     array = _as_array(image_input(obj))
     if array.ndim == 3:
         if array.shape[0] < 1:
             raise ValueError("cannot render an empty mask batch as PNG")
-        array = array[0]
+        index = int(parameters.get("batch", "0")) if parameters else 0
+        array = array[index]
     if array.ndim != 2:
         raise ValueError(f"cannot render mask shape {array.shape} as PNG")
     return render_image_png(array)

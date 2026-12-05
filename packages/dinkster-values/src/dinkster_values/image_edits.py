@@ -839,6 +839,7 @@ def edited_image_from_video(
     *,
     edits: Sequence[Mapping[str, object]] = (),
     semantics: Mapping[str, object] | None = None,
+    exact_frame_count: int | None = None,
 ) -> EditedImage:
     """Bridge a file-backed VIDEO v2 value into an EditedImage without decoding pixels."""
     from .video_codec import coerce_video
@@ -862,6 +863,13 @@ def edited_image_from_video(
     if raw_count is None:
         raise ValueError("edited_image_from_video requires a probed frame_count")
     total_frames = cast(int, raw_count)
+    clip_count: int | None = None
+    if exact_frame_count is not None:
+        if type(exact_frame_count) is not int or exact_frame_count < 1:
+            raise ValueError("exact_frame_count must be a positive integer")
+        if exact_frame_count < total_frames:
+            total_frames = exact_frame_count
+            clip_count = exact_frame_count
     fps_val = probe.get("fps")
     rate = seconds(fps_val, "probe fps") if fps_val is not None else None
     duration_val = probe.get("duration")
@@ -953,6 +961,7 @@ def edited_image_from_video(
         source=raw_source,
         probe=probe,
         channel=channel,
+        clip_frame_count=clip_count if cur_indices is None else None,
         source_indices=tuple(cur_indices) if cur_indices is not None else None,
     )
     sem: dict[str, object] = {} if semantics is None else dict(semantics)

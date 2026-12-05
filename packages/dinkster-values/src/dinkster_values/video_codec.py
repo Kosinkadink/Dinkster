@@ -23,9 +23,11 @@ from .builtin_types import VIDEO_TYPE
 from .image_codec import (
     decode_image_array,
     encode_image_array,
+    image_array_fingerprint,
     image_array_meta,
     image_encoded_meta,
 )
+from .image_edits import EditedImage, EditedMedia, is_edited_media
 from .limits import MEBIBYTE, VIDEO_AUDIO_COMPONENT_LIMIT_BYTES, VIDEO_VALUE_LIMIT_BYTES
 from .model import stable_hash
 from .resources import COST_META_KEY
@@ -282,23 +284,28 @@ def _components(obj: object) -> dict[str, object]:
 
     components = _component_properties(obj)
     images = components["images"]
-    if not isinstance(images, np.ndarray):
-        raise ValueError("VIDEO images must be a numpy array")
-    images = cast(np.ndarray, images)
-    if (
-        images.ndim != 4
-        or min(images.shape) < 1
-        or images.shape[-1] not in (3, 4)
-        or (images.dtype.kind not in "fiu" and storage_dtype(images) != "bf16")
-    ):
-        raise ValueError("VIDEO images require numeric [B,H,W,3|4] layout")
-    finite = (
-        (images[BFLOAT16_FIELD] & 0x7F80) != 0x7F80
-        if storage_dtype(images) == "bf16"
-        else np.isfinite(images)
-    )
-    if not bool(finite.all()):
-        raise ValueError("VIDEO images contain non-finite pixels")
+    if isinstance(images, EditedImage):
+        batch = images.batch_size
+        if batch is None or batch < 1 or images.channels not in (3, 4):
+            raise ValueError("VIDEO images require numeric [B,H,W,3|4] layout")
+    else:
+        if not isinstance(images, np.ndarray):
+            raise ValueError("VIDEO images must be a numpy array or EditedImage")
+        images = cast(np.ndarray, images)
+        if (
+            images.ndim != 4
+            or min(images.shape) < 1
+            or images.shape[-1] not in (3, 4)
+            or (images.dtype.kind not in "fiu" and storage_dtype(images) != "bf16")
+        ):
+            raise ValueError("VIDEO images require numeric [B,H,W,3|4] layout")
+        finite = (
+            (images[BFLOAT16_FIELD] & 0x7F80) != 0x7F80
+            if storage_dtype(images) == "bf16"
+            else np.isfinite(images)
+        )
+        if not bool(finite.all()):
+            raise ValueError("VIDEO images contain non-finite pixels")
     if components["audio"] is not None:
         audio = coerce_audio(components["audio"])
         if effective_audio_facts(audio)["batch"] != 1:
@@ -422,6 +429,13 @@ def bind_video_sources(
         value["source"] = factory(_asset_wire(value["source"]))
     if "components" in value:
         components = dict(mapping(value["components"], "VIDEO components"))
+        if isinstance(components["images"], EditedImage):
+            edited = components["images"]
+            bound_source = edited.source.bind(factory)
+            if bound_source is not edited.source:
+                components["images"] = EditedImage(
+                    source=bound_source, edits=edited.edits, semantics=edited.semantics
+                )
         if components["audio"] is not None:
             components["audio"] = bind_audio_sources(components["audio"], factory)
         value["components"] = components
@@ -539,17 +553,24 @@ def _pack_video(
             component = components.get(key)
             if component is None:
                 continue
-            data = encoder(component)
-            if key == "audio" and len(data) > VIDEO_AUDIO_COMPONENT_LIMIT_BYTES:
-                raise ValueError(f"VIDEO {key} component exceeds its encoded size limit")
             metadata = dict(meta(component))
             metadata.pop(COST_META_KEY, None)
             if identity:
                 metadata.pop("storage_dtype", None)
+                metadata.pop("asset_refs", None)
             descriptor: dict[str, object] = {"meta": metadata, "codec": key}
             if identity:
-                descriptor["digest"] = _digest(data)
+                if key == "images" and isinstance(component, EditedMedia):
+                    descriptor["digest"] = image_array_fingerprint("comfy.IMAGE")(component)
+                else:
+                    data = encoder(component)
+                    if key == "audio" and len(data) > VIDEO_AUDIO_COMPONENT_LIMIT_BYTES:
+                        raise ValueError(f"VIDEO {key} component exceeds its encoded size limit")
+                    descriptor["digest"] = _digest(data)
             else:
+                data = encoder(component)
+                if key == "audio" and len(data) > VIDEO_AUDIO_COMPONENT_LIMIT_BYTES:
+                    raise ValueError(f"VIDEO {key} component exceeds its encoded size limit")
                 descriptor["chunk"] = len(chunks)
                 chunks.append(data)
             components[key] = descriptor
@@ -860,9 +881,15 @@ def video_meta(obj: object) -> Mapping[str, object]:
                 include_reference(_asset_wire(source))
         else:
             components = mapping(video["components"], "components")
-            image_cost = cast(
-                "Mapping[str, int]", array_storage_meta(components["images"])[COST_META_KEY]
-            )
+            if is_edited_media(components["images"]):
+                img_meta = image_array_meta(components["images"])
+                image_cost = cast("Mapping[str, int]", img_meta[COST_META_KEY])
+                for raw in cast("list[object]", img_meta.get("asset_refs", [])):
+                    include_reference(dict(mapping(raw, "image asset reference")))
+            else:
+                image_cost = cast(
+                    "Mapping[str, int]", array_storage_meta(components["images"])[COST_META_KEY]
+                )
             for residency, size in image_cost.items():
                 resident[residency] = resident.get(residency, 0) + size
             if components["audio"] is not None:
@@ -888,7 +915,13 @@ def video_meta(obj: object) -> Mapping[str, object]:
         "storage_dtype": (
             "encoded"
             if "source" in value
-            else storage_dtype(mapping(value["components"], "components")["images"])
+            else (
+                cast(
+                    EditedImage, mapping(value["components"], "components")["images"]
+                ).storage_dtype
+                if isinstance(mapping(value["components"], "components")["images"], EditedImage)
+                else storage_dtype(mapping(value["components"], "components")["images"])
+            )
         ),
         "container": mapping(value["probe"], "probe").get("container"),
         "byte_size": byte_size,

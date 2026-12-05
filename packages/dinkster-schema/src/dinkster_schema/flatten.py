@@ -1278,7 +1278,14 @@ class _Flattener:
                 )
             self.flat.type_bindings[variable.template_id] = variant.type
         self.flat.choices.append((path, key))
-        spec = Input(path, variant.type, required=True, tooltip=choice.tooltip, label=choice.label)
+        spec = Input(
+            path,
+            variant.type,
+            required=True,
+            tooltip=choice.tooltip,
+            label=choice.label,
+            accepts_edits=variant.accepts_edits,
+        )
         self.flat.inputs.append(spec)
         self.flat.sites.append(InputSite(spec, tuple(self.frames)))
         rows = (*choice.rows, *variant.rows)
