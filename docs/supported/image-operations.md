@@ -40,9 +40,9 @@
   folders, retaining nested relative names and bytes without overwriting earlier
   exports. Resource-free files retain flat numbered filenames. Original packet
   and viewport outputs are preserved.
-- `GEOMETRY`, `FACE_LANDMARKS`, `MHR_POSE_DATA` and `KIMODO_POSE_DATA`
-  transport depth, source images and cameras, per-frame face and body detections,
-  face topology, masks, canonical colors and external rig state without dropping
+- `GEOMETRY`, `MHR_POSE_DATA` and `KIMODO_POSE_DATA`
+  transport depth, source images and cameras, per-frame body detections,
+  masks, canonical colors and external rig state without dropping
   optional fields or converting NumPy arrays to tensors. Numeric dtypes, scalar
   arrays, frame order and unsigned rig indices survive transport.
 - `REGION` transports per-frame regions with pixel boxes and optional labels,
