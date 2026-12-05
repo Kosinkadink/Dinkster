@@ -11,6 +11,7 @@ from typing import cast
 
 from dinkster_values import (
     MEDIA_DEFAULT_WINDOW_BYTES,
+    MEDIA_MAX_BATCH,
     EditedImage,
     coerce_video,
     edit_video,
@@ -21,6 +22,7 @@ from dinkster_values.image_codec import render_image_png
 from dinkster_values.registry import InvalidRenditionRequest, Rendition, RenditionUnavailable
 from dinkster_values.video_edits import mapping
 
+from ._temporal import has_temporal_edits, temporal_timed_frames
 from .runtime import iter_video_pixels, save_video_stream
 
 FRAME_EDGE = 1024
@@ -42,6 +44,15 @@ def render_preview(obj: object) -> bytes:
     value = coerce_video(obj)
     facts = effective_video_facts(value)
     duration = cast(Fraction | None, facts["duration"])
+    if duration is None and has_temporal_edits(value):
+        duration = Fraction(0)
+        with closing(temporal_timed_frames(value)) as frames:
+            for index, (time, interval, _) in enumerate(frames):
+                if index >= MEDIA_MAX_BATCH or interval is None:
+                    raise RenditionUnavailable("video preview requires bounded frame timing")
+                duration = time + interval
+                if duration > PREVIEW_SECONDS:
+                    break
     if duration is None or duration > PREVIEW_SECONDS:
         raise RenditionUnavailable("video preview requires a known duration of at most 120 seconds")
     width, height = cast(int, facts["width"]), cast(int, facts["height"])

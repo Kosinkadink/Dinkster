@@ -52,6 +52,15 @@ from dinkster_values.video_edits import (
 )
 from dinkster_values.video_probe import color_space_label
 
+from ._temporal import (
+    _measure_clip_span,  # pyright: ignore[reportPrivateUsage]
+    has_temporal_edits,
+    temporal_audio_count,
+    temporal_audio_frames,
+    temporal_extract_audio,
+    temporal_timed_frames,
+    temporal_video_frames,
+)
 from .formats import encoded_diagnostics
 
 if TYPE_CHECKING:
@@ -156,7 +165,12 @@ def concatenate_video(
     def flatten(value: dict[str, object]) -> list[dict[str, object]]:
         nonlocal inherited
         root = dict(value)
+        if "complete_audio" in root and cast(int, root["complete_audio_start"]) < len(
+            cast(list[object], root["edits"])
+        ):
+            return [root]
         soundtrack = root.pop("complete_audio", None)
+        root.pop("complete_audio_start", None)
         edits: list[object] = []
         for raw in cast("list[object]", root["edits"]):
             edit = dict(mapping(raw, "VIDEO edit"))
@@ -189,6 +203,7 @@ def concatenate_video(
     soundtrack = coerce_audio(complete_audio) if complete_audio is not None else inherited
     if soundtrack is not None:
         root["complete_audio"] = soundtrack
+        root["complete_audio_start"] = len(cast(list[object], root["edits"]))
     return coerce_video(root)
 
 
@@ -366,6 +381,8 @@ def _plan(value: Mapping[str, object], *, audio: bool = False) -> list[_Segment]
 def source_trim_window(obj: object) -> tuple[Fraction, Fraction | None]:
     """Resolve the temporal window relative to the value's original encoded source."""
     value = coerce_video(obj)
+    if has_temporal_edits(value):
+        raise ValueError("VIDEO edits cannot be represented as one original-source trim window")
     segments = _plan(value)
     if (
         "source" not in value
@@ -790,36 +807,18 @@ def _audio_frames(segments: list[_Segment], index: int) -> Generator[tuple[Fract
             offset += segment.duration
 
 
-def _complete_audio_frames(audio: object) -> Generator[tuple[Fraction, Any]]:
-    import av
-    import numpy as np
-
-    value = coerce_audio(audio)
-    facts = effective_audio_facts(value)
-    with AudioWindowReader(value) as reader:
-        start = 0
-        while facts["frames"] is None or start < facts["frames"]:
-            count = 1024 if facts["frames"] is None else min(1024, facts["frames"] - start)
-            waveform = reader.read(start, count, batch_index=0)["waveform"][0]
-            if not waveform.shape[1]:
-                break
-            frame = av.AudioFrame.from_ndarray(
-                np.ascontiguousarray(waveform), format="fltp", layout=facts["layout"]
-            )
-            frame.sample_rate = facts["sample_rate"]
-            yield Fraction(start, facts["sample_rate"]), frame
-            start += waveform.shape[1]
-
-
 def _audio_count(value: Mapping[str, object]) -> int:
-    if "timeline_value" in value:
+    if "timeline_value" in value or "timeline" in value:
         from .timeline import compile_timeline
 
-        _, placements, _ = compile_timeline(mapping(value["timeline_value"], "VIDEO")["timeline"])
-        return int(any(p.tracks and p.tracks[-1]["kind"] == "Audio" for p in placements))
-    if "components" in value:
-        return int(mapping(value["components"], "components").get("audio") is not None)
-    return len(cast(list[object], mapping(value["probe"], "probe")["audio"]))
+        timeline = value if "timeline" in value else mapping(value["timeline_value"], "VIDEO")
+        _, placements, _ = compile_timeline(timeline["timeline"])
+        count = int(any(p.tracks and p.tracks[-1]["kind"] == "Audio" for p in placements))
+    elif "components" in value:
+        count = int(mapping(value["components"], "components").get("audio") is not None)
+    else:
+        count = len(cast(list[object], mapping(value["probe"], "probe")["audio"]))
+    return temporal_audio_count(value, count)
 
 
 def _extract_audio(
@@ -909,6 +908,13 @@ def iter_export_frames(value: Mapping[str, object], depth: int) -> Generator[tup
         raise ValueError(
             "animated images and PNG sequences cannot contain audio; detach it explicitly"
         )
+    if has_temporal_edits(value):
+        with closing(temporal_video_frames(value)) as frames:
+            for timestamp, array in frames:
+                frame = _encoder_frame(array, depth)
+                del array
+                yield timestamp, frame
+        return
     probe = mapping(value["probe"], "probe")
     plan = _plan(value)
     _validate_concat(plan)
@@ -929,6 +935,11 @@ def iter_video_pixels(obj: object) -> Generator[tuple[Fraction, Any]]:
     import numpy as np
 
     value = coerce_video(obj)
+    if has_temporal_edits(value):
+        with closing(temporal_video_frames(value)) as frames:
+            for time, pixels in frames:
+                yield time, cast(np.ndarray, image_input(cast(object, pixels)))
+        return
     plan = _plan(value)
     probe = mapping(plan[0].value["probe"], "probe")
     with closing(_video_frames(plan)) as frames:
@@ -948,13 +959,9 @@ def iter_video_pixels(obj: object) -> Generator[tuple[Fraction, Any]]:
 def iter_video_audio(obj: object, index: int = 0) -> Generator[tuple[Fraction, Any]]:
     """Yield edited audio frames without accumulating the complete waveform."""
     value = coerce_video(obj)
-    if value.get("complete_audio") is not None:
-        if index != 0:
-            raise ValueError("complete_audio has one audio stream")
-        with closing(_complete_audio_frames(value["complete_audio"])) as frames:
-            yield from _fit_audio(
-                frames, cast(Fraction | None, effective_video_facts(value)["duration"]), pad=False
-            )
+    if has_temporal_edits(value) or "complete_audio" in value:
+        with closing(temporal_audio_frames(value, index)) as frames:
+            yield from frames
         return
     with closing(_audio_frames(_plan(value, audio=True), index)) as frames:
         yield from frames
@@ -966,6 +973,71 @@ def disassemble_video(
     import numpy as np
 
     value = coerce_video(obj)
+    if has_temporal_edits(value) or "complete_audio" in value:
+        facts = effective_video_facts(value)
+        probe = mapping(
+            value["probe"]
+            if "probe" in value
+            else {
+                "bit_depth": 8,
+                "color_space": "sRGB",
+                "primaries": 1,
+                "transfer": 13,
+                "matrix": 1,
+            },
+            "probe",
+        )
+        if not images:
+            if any(facts[key] is None for key in ("duration", "fps", "frame_count")):
+                raise ValueError("decode-free extraction requires recorded timing and frame count")
+            return {
+                "audio": temporal_extract_audio(value, cast(Fraction, facts["duration"])),
+                "frame_count": facts["frame_count"],
+                "fps": float(cast(Fraction, facts["fps"])),
+                "duration": float(cast(Fraction, facts["duration"])),
+                "bit_depth": probe["bit_depth"],
+                "color_space": probe["color_space"],
+            }
+        arrays: list[np.ndarray] = []
+        size = 0
+        measured_end = Fraction(0)
+        with closing(temporal_timed_frames(value)) as frames:
+            for timestamp, packet_duration, array in frames:
+                frame_duration = packet_duration or (
+                    1 / cast(Fraction, facts["fps"]) if facts["fps"] is not None else Fraction(0)
+                )
+                measured_end = max(measured_end, timestamp + frame_duration)
+                size += array.nbytes
+                if size > VIDEO_DECODE_WORKING_SET_LIMIT_BYTES:
+                    raise ValueError("decoded video frames exceed the 512 MiB limit")
+                arrays.append(array)
+        if not arrays:
+            raise ValueError("video selection contains no frames")
+        duration = measured_end
+        rate = cast("Fraction | None", facts["fps"])
+        if rate is None:
+            if duration <= 0:
+                raise ValueError("decoded VIDEO has no usable timing information")
+            rate = Fraction(len(arrays)) / duration
+        pixels = np.stack(arrays)
+        if "components" in value:
+            pixels = copy_media_semantics(
+                mapping(value["components"], "components")["images"], pixels
+            )
+        color = {"primaries": probe["primaries"], "transfer": probe["transfer"], "range": 2}
+        if probe["matrix"] not in (0, 2):
+            color["matrix"] = probe["matrix"]
+        if probe["bit_depth"] is not None:
+            color["bit_depth"] = probe["bit_depth"]
+        return {
+            "images": annotate_image(pixels, color=color),
+            "audio": temporal_extract_audio(value, duration),
+            "frame_count": len(arrays),
+            "fps": float(rate),
+            "duration": float(duration),
+            "bit_depth": probe["bit_depth"],
+            "color_space": probe["color_space"],
+        }
     plan = _plan(value)
     probe = mapping(plan[0].value["probe"], "probe")
     _validate_concat(plan, video_only=value.get("complete_audio") is not None)
@@ -1348,45 +1420,51 @@ def _repeat_frames(
     import numpy as np
 
     # Retain only a disk offset and timestamp per picture, not a second pixel batch.
-    records: list[tuple[int, Fraction]] = []
+    records: list[tuple[int, Fraction, Fraction | None, bool]] = []
     with tempfile.TemporaryFile(mode="w+b") as spool, closing(frames):
         for timestamp, item in frames:
+            timed = isinstance(item, tuple)
+            interval: Fraction | None = None
+            if timed:
+                interval, item = cast(tuple[Fraction | None, object], item)
             frame = (
                 _encoder_frame(cast(np.ndarray, item), depth)
                 if isinstance(item, np.ndarray)
                 else item
             )
             pixels = _pixels(frame, depth, alpha)
-            records.append((spool.tell(), timestamp))
+            records.append((spool.tell(), timestamp, interval, timed))
             np.save(spool, pixels, allow_pickle=False)
             frame = _frame(pixels, depth)
             del pixels, item
-            yield timestamp, frame
+            yield timestamp, (interval, frame) if timed else frame
             del frame
         if not records:
             return
         reverse = ping_pong and len(records) > 2
-        duration = records[-1][1] - records[0][1] + 1 / rate
+        last_interval = records[-1][2] or 1 / rate
+        duration = records[-1][1] - records[0][1] + last_interval
         if reverse:
             duration += records[-1][1] - records[1][1]
         for cycle in range(loop_count + 1):
             if cycle:
-                for offset, timestamp in records:
+                for offset, timestamp, interval, timed in records:
                     spool.seek(offset)
                     pixels = np.load(spool, allow_pickle=False)
                     frame = _frame(pixels, depth)
                     del pixels
-                    yield timestamp + cycle * duration, frame
+                    yield timestamp + cycle * duration, (interval, frame) if timed else frame
                     del frame
             if reverse:
-                timestamp = records[-1][1] + 1 / rate + cycle * duration
+                timestamp = records[-1][1] + last_interval + cycle * duration
                 for index in range(len(records) - 2, 0, -1):
                     spool.seek(records[index][0])
                     pixels = np.load(spool, allow_pickle=False)
                     frame = _frame(pixels, depth)
                     del pixels
-                    yield timestamp, frame
-                    timestamp += records[index + 1][1] - records[index][1]
+                    interval = records[index + 1][1] - records[index][1]
+                    yield timestamp, (interval, frame) if records[index][3] else frame
+                    timestamp += interval
                     del frame
 
 
@@ -1426,18 +1504,34 @@ def save_video_stream(
         tuple[dict[str, object], Generator[tuple[Fraction, Any]], Generator[tuple[Fraction, Any]]]
         | None
     ) = None
+    temporal_mode = has_temporal_edits(value)
     if "timeline" in value:
-        timeline_plan = _plan(value)
-        timeline_facts = {
-            **mapping(timeline_plan[0].value["probe"], "probe"),
-            **effective_video_facts(value),
-            "audio": bool(_audio_count(timeline_plan[0].value)),
-        }
-        timeline_stream = (
-            timeline_facts,
-            _video_frames(timeline_plan),
-            _audio_frames(_plan(value, audio=True), 0),
-        )
+        if temporal_mode:
+            from dinkster_values.timeline_video import timeline_plan as _tl_plan
+
+            base_probe = mapping(_tl_plan(value)["probe"], "probe")
+            timeline_facts = {
+                **base_probe,
+                **effective_video_facts(value),
+                "audio": bool(_audio_count(value)),
+            }
+            timeline_stream = (
+                timeline_facts,
+                ((t, (duration, pixels)) for t, duration, pixels in temporal_timed_frames(value)),
+                temporal_audio_frames(value, 0),
+            )
+        else:
+            timeline_plan = _plan(value)
+            timeline_facts = {
+                **mapping(timeline_plan[0].value["probe"], "probe"),
+                **effective_video_facts(value),
+                "audio": bool(_audio_count(timeline_plan[0].value)),
+            }
+            timeline_stream = (
+                timeline_facts,
+                _video_frames(timeline_plan),
+                _audio_frames(_plan(value, audio=True), 0),
+            )
         probe = {**timeline_stream[0], "container": None, "video_codec": None, "pix_fmt": None}
     else:
         probe = mapping(value["probe"], "probe")
@@ -1485,7 +1579,7 @@ def save_video_stream(
         name = "ffv1"
     complete_audio = value.get("complete_audio")
     audio_count = (
-        1
+        _audio_count(value)
         if complete_audio is not None
         else int(bool(probe["audio"]))
         if timeline_stream
@@ -1528,11 +1622,12 @@ def save_video_stream(
         format_diagnostic(requested, effective, on_diagnostic)
     mime = video_rendition_mime({"container": kind})
     mux_options = {"movflags": "use_metadata_tags"} if kind in ("mp4", "mov") else {}
-    plan = [] if timeline_stream is not None else _plan(value)
+    plan = [] if (timeline_stream is not None or temporal_mode) else _plan(value)
     _validate_concat(plan, video_only=complete_audio is not None)
     facts = effective_video_facts(value)
     unchanged = (
-        len(plan) == 1
+        not temporal_mode
+        and len(plan) == 1
         and plan[0].value is value
         and plan[0].start == 0
         and plan[0].duration == probe["duration"]
@@ -1578,8 +1673,10 @@ def save_video_stream(
                         packet.stream = streams[packet.stream.index]
                         outgoing.mux(packet)
                 return "." + kind, mime
-    copy_safe = timeline_stream is None and _copy_preflight(
-        plan, video_only=complete_audio is not None
+    copy_safe = (
+        timeline_stream is None
+        and not temporal_mode
+        and _copy_preflight(plan, video_only=complete_audio is not None)
     )
     copy_video = copy_safe and name == probe["video_codec"] and copy_requested
     if complete_audio is None and copy_safe and name == probe["video_codec"] and copy_requested:
@@ -1730,11 +1827,16 @@ def save_video_stream(
         raise ValueError(f"crf must be a finite number in 0..{limit}")
     rate = cast("Fraction | None", facts["fps"])
     if rate is None:
-        raise ValueError("encoding requires a known frame rate")
+        if temporal_mode:
+            rate = Fraction(30)
+        else:
+            raise ValueError("encoding requires a known frame rate")
     if source_components:
         rate = Fraction(round(rate * 1000), 1000)
-    audio_plan = [] if timeline_stream is not None else _plan(value, audio=True)
+    audio_plan = [] if (timeline_stream is not None or temporal_mode) else _plan(value, audio=True)
     audio_duration = cast("Fraction | None", facts["duration"])
+    if temporal_mode and audio_count:
+        _, audio_duration = _measure_clip_span(value)
     if source_components:
         audio_duration = Fraction(cast(int, facts["frame_count"]), rate)
         audio_plan = [replace(plan[0], duration=audio_duration)]
@@ -1813,7 +1915,16 @@ def save_video_stream(
                 parameters = "lp=1" + (":crf=0" if crf == 0 else "")
                 video.options.update({"preset": "8", "svtav1-params": parameters})
             video_items = readers.enter_context(
-                closing(timeline_stream[1] if timeline_stream else _video_frames(plan))
+                closing(
+                    timeline_stream[1]
+                    if timeline_stream
+                    else (
+                        (t, (duration, pixels))
+                        for t, duration, pixels in temporal_timed_frames(value)
+                    )
+                    if temporal_mode
+                    else _video_frames(plan)
+                )
             )
             if ping_pong or loop_count:
                 video_items = readers.enter_context(
@@ -1834,10 +1945,12 @@ def save_video_stream(
         for index in range(audio_count):
             decoded_audio = readers.enter_context(
                 closing(
-                    _complete_audio_frames(complete_audio)
+                    temporal_audio_frames(value, index)
                     if complete_audio is not None
                     else timeline_stream[2]
                     if timeline_stream
+                    else temporal_audio_frames(value, index)
+                    if temporal_mode
                     else _audio_frames(audio_plan, index)
                 )
             )
@@ -1931,6 +2044,15 @@ def save_video_stream(
                     rate=audio.rate,
                 )
             )
+        frame_intervals: dict[Fraction, Fraction] = {}
+
+        def mux_packet(index: int, packet: Any) -> None:
+            if index == 0 and packet.pts is not None and packet.time_base is not None:
+                duration = frame_intervals.pop(Fraction(packet.pts) * packet.time_base, None)
+                if duration is not None:
+                    packet.duration = max(1, round(duration / packet.time_base))
+            output.mux(packet)
+
         queue: list[tuple[Fraction, int, object]] = []
         for index, iterator in enumerate(iterators):
             item = next(iterator, None)
@@ -1942,6 +2064,9 @@ def save_video_stream(
             t, index, item = heapq.heappop(queue)
             if stop_at is not None and t >= stop_at:
                 continue
+            interval: Fraction | None = None
+            if index == 0 and temporal_mode:
+                interval, item = cast(tuple[Fraction | None, object], item)
             if index == 0:
                 video_frames += 1
             if index == 0 and copy_video:
@@ -2013,10 +2138,12 @@ def save_video_stream(
                     if hold_first_frame and index == 0 and video_frames == 1
                     else round(t / frame.time_base)
                 )
+                if index == 0 and interval is not None:
+                    frame_intervals[Fraction(frame.pts) * frame.time_base] = interval
             frames = [frame] if index == 0 else resamplers[index].resample(frame)
             for converted in frames:
                 for packet in streams[index].encode(converted):
-                    output.mux(packet)
+                    mux_packet(index, packet)
             following = next(iterators[index], None)
             if following is not None:
                 heapq.heappush(queue, (following[0], index, following[1]))
@@ -2033,5 +2160,5 @@ def save_video_stream(
                     for packet in stream.encode(frame):
                         output.mux(packet)
             for packet in stream.encode():
-                output.mux(packet)
+                mux_packet(index, packet)
     return "." + kind, mime

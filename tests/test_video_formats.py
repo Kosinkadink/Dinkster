@@ -203,15 +203,21 @@ def test_independent_alpha_gradient(codec: str, container: str, depth: int) -> N
 
 
 @pytest.mark.parametrize("codec,container", [("ffv1", "mkv"), ("prores", "mov")])
+@pytest.mark.parametrize("reverse", [False, True])
 def test_stream_encoder_converts_premultiplied_components_to_straight_alpha(
-    codec: str, container: str
+    codec: str, container: str, reverse: bool
 ) -> None:
     expected = np.full((2, 64, 64, 4), 0.5, np.float32)
+    expected[1, ..., :3] = 0.75
     premultiplied = expected.copy()
     premultiplied[..., :3] *= premultiplied[..., 3:]
+    value = assemble_video(annotate_image(premultiplied, alpha="premultiplied"), fps=10)
+    if reverse:
+        value = edit_video(value, {"reverse": {"audio": "drop"}})
+        expected = expected[::-1]
     output = io.BytesIO()
     save_video_stream(
-        assemble_video(annotate_image(premultiplied, alpha="premultiplied"), fps=10),
+        value,
         output,
         codec=codec,
         container=container,
