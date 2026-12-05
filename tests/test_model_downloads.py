@@ -4234,6 +4234,7 @@ def test_model_downloads_publish_change_events(
             )
             assert plan_res.status == 200, await plan_res.text()
             plan = await plan_res.json()
+            downloads.licenses.acknowledge("local", [plan["licenseDecision"]["token"]])
             start_res = await client.post(
                 "/api/models/downloads/start",
                 json={"planId": plan["planId"], "consent": True},
