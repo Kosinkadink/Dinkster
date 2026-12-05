@@ -620,6 +620,24 @@ class Set:
 
 
 @dataclass(frozen=True)
+class Keep:
+    """Name fields an edit deliberately leaves unchanged, with the reason."""
+
+    fields: tuple[str, ...]
+    when: bool | Formula
+    reason: str
+
+    def __post_init__(self) -> None:
+        if not self.fields or any(not isinstance(name, str) or not name for name in self.fields):
+            raise ValueError("Keep needs at least one field")
+        if not isinstance(self.when, (bool, Formula)):
+            raise ValueError("Keep when must be a boolean or Formula")
+        if not isinstance(self.reason, str) or not self.reason.strip():
+            raise ValueError("Keep needs a reason")
+        object.__setattr__(self, "fields", tuple(self.fields))
+
+
+@dataclass(frozen=True)
 class Toggle:
     field: str
 
@@ -794,6 +812,7 @@ class OpenLink:
 
 type Step = (
     Set
+    | Keep
     | Toggle
     | Reset
     | Swap
@@ -820,6 +839,7 @@ type Step = (
 )
 STEP_CLASSES: Final = (
     Set,
+    Keep,
     Toggle,
     Reset,
     Swap,
@@ -1871,8 +1891,8 @@ class _Steps:
 
 
 _STEP_FIELDS: Final = frozenset({"steps", "fix", "on_edit"})
-ON_EDIT_STEPS: Final = (Set, Reset, Swap, SetEach)
-"""The steps a field's change may apply: those that set fields and nothing else."""
+ON_EDIT_STEPS: Final = (Set, Reset, Swap, SetEach, Keep)
+"""The steps a field's change may apply: set fields or explain kept values."""
 
 
 def _formulas_in(value: object, *, text: bool = False) -> Iterator[Formula | Lookup | _Steps]:
@@ -2418,6 +2438,8 @@ def _check_editor_names(
 
 def _step_fields(step: Step) -> tuple[str, ...]:
     """The fields a step reads or writes by id."""
+    if isinstance(step, Keep):
+        return step.fields
     if isinstance(step, Swap):
         return (step.a, step.b)
     if isinstance(step, Disconnect):
