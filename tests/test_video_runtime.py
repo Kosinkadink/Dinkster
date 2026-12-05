@@ -1564,6 +1564,29 @@ def test_temporal_video_composition_keeps_partial_last_interval_and_operation_or
     )
 
 
+@pytest.mark.parametrize("order", ["whole_clip", "each_frame"])
+@pytest.mark.parametrize("frame_count", [5, 6])
+def test_selection_after_repetition_preserves_the_final_frame_interval(
+    order: str, frame_count: int
+) -> None:
+    pixels = np.arange(frame_count * 4 * 6 * 3, dtype=np.float32).reshape(frame_count, 4, 6, 3)
+    pixels /= 512
+    selected = edit_video(assemble_video(pixels, fps=Fraction(10)), {"select_range": {"step": 2}})
+    repeated = edit_video(selected, {"repeat": {"times": 2, "order": order}})
+    last = edit_video(repeated, {"select_range": {"start": 5, "stop": 6}})
+    duration = Fraction(frame_count - 4, 10)
+    for value in (last, decode_video(encode_video(last))):
+        assert effective_video_facts(value)["duration"] in (None, duration)
+        assert disassemble_video(value)["duration"] == float(duration)
+        resampled = edit_video(value, {"resample_fps": {"fps": 20}})
+        frames = list(iter_video_pixels(resampled))
+        assert [time for time, _ in frames] == [Fraction(k, 20) for k in range(frame_count * 2 - 8)]
+        np.testing.assert_array_equal(
+            np.stack([frame for _, frame in frames]),
+            np.repeat(pixels[4:5], frame_count * 2 - 8, axis=0),
+        )
+
+
 @pytest.mark.parametrize(
     "edit",
     [

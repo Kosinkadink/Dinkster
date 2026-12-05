@@ -521,6 +521,11 @@ def effective_video_facts(
                 length = None
             elif length is not None:
                 length = length * times
+            if times > 1 and constant_rate and rate is not None and length is not None:
+                # Repeating a partial final interval breaks the uniform timestamp grid.
+                if count is not None and length * rate != count:
+                    constant_rate = False
+                    rate = None
         elif op == "resample_fps":
             if not exact_duration:
                 length = None
