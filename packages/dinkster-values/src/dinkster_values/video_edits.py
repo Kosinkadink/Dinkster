@@ -247,7 +247,7 @@ def validate_video_select_range(
                 f"select_range stop={stop} is outside allowed range [0, {frame_count}]"
             )
         eff_stop = frame_count if stop is None else stop
-        selected = len(range(start, eff_stop, step))
+        selected = max(0, (eff_stop - start + step - 1) // step)
         if selected == 0:
             raise ValueError(
                 f"select_range [{start}, {eff_stop}) step {step} produces an empty selection"
@@ -262,6 +262,8 @@ def validate_video_select_range(
             f"select_range [{start}, {stop}) step {step} produces an empty selection "
             "(start must be less than stop)"
         )
+    if stop is not None and (stop - start + step - 1) // step > MEDIA_MAX_BATCH:
+        raise ValueError(f"select_range output exceeds allowed maximum {MEDIA_MAX_BATCH} frames")
     return {
         "start": start,
         "stop": stop,
@@ -467,7 +469,7 @@ def effective_video_facts(
                             f"select_range [{start}, {eff_stop}) step {step} "
                             "produces an empty selection"
                         )
-                    count = len(range(start, eff_stop, step))
+                    count = max(0, (eff_stop - start + step - 1) // step)
                     length = Fraction(count) / rate
                 else:
                     length = None
@@ -479,7 +481,7 @@ def effective_video_facts(
                             f"select_range [{start}, {eff_stop}) step {step} "
                             "produces an empty selection"
                         )
-                    count = len(range(start, eff_stop, step))
+                    count = max(0, (eff_stop - start + step - 1) // step)
                     length = (
                         Fraction(eff_stop - start) / rate
                         if constant_rate and rate is not None
@@ -492,6 +494,8 @@ def effective_video_facts(
             rev = validate_video_reverse(mapping(edit[op], "reverse"))
             if rev["audio"] == "follow" and length is None:
                 raise ValueError("reverse with audio='follow' requires a known duration")
+            if count is not None and cast(int, count) > MEDIA_MAX_BATCH:
+                raise ValueError(f"reverse frame count exceeds allowed maximum {MEDIA_MAX_BATCH}")
         elif op == "repeat":
             rep = validate_video_repeat(
                 mapping(edit[op], "repeat"),
@@ -510,6 +514,10 @@ def effective_video_facts(
             count_kind = "header" if count is not None else "unknown"
         elif op == "reinterpret_fps":
             rei = validate_video_reinterpret_fps(mapping(edit[op], "reinterpret_fps"))
+            if count is not None and cast(int, count) > MEDIA_MAX_BATCH:
+                raise ValueError(
+                    f"reinterpret_fps frame count exceeds allowed maximum {MEDIA_MAX_BATCH}"
+                )
             rate = cast(Fraction, rei["fps"])
             constant_rate = True
             length = (

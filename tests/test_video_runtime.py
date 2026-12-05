@@ -1463,7 +1463,70 @@ def test_temporal_video_edits_keep_pixels_timing_and_audio_in_sync(
     assert [time for time, _ in iter_video_pixels(reloaded)] == times
 
 
+def test_temporal_video_composition_keeps_partial_last_interval_and_operation_order() -> None:
+    from dinkster_video_runtime.runtime import iter_video_audio, iter_video_pixels
+
+    pixels = np.arange(5 * 4 * 6 * 3, dtype=np.float32).reshape(5, 4, 6, 3) / 512
+    waveform = np.arange(50, dtype=np.float32)[None, None] / 64
+    base = assemble_video(
+        pixels, fps=Fraction(10), audio={"waveform": waveform, "sample_rate": 100}
+    )
+    resampled = edit_video(base, {"resample_fps": {"fps": Fraction(5)}})
+    reversed_video = edit_video(resampled, {"reverse": {}})
+    frames = list(iter_video_pixels(reversed_video))
+    assert [time for time, _ in frames] == [Fraction(0), Fraction(1, 10), Fraction(3, 10)]
+    np.testing.assert_array_equal(np.stack([frame for _, frame in frames]), pixels[[4, 2, 0]])
+
+    edited = base
+    for edit in (
+        {"select_range": {"start": 1, "stop": 5, "step": 2}},
+        {"reverse": {}},
+        {"repeat": {"times": 2}},
+        {"resample_fps": {"fps": Fraction(15, 2)}},
+        {"rotate_90": {"clockwise": 1}},
+    ):
+        edited = edit_video(edited, edit)
+    frames = list(iter_video_pixels(edited))
+    assert [time for time, _ in frames] == [Fraction(2 * k, 15) for k in range(6)]
+    np.testing.assert_array_equal(
+        np.stack([frame for _, frame in frames]),
+        np.rot90(pixels[[3, 3, 1, 3, 3, 1]], k=-1, axes=(1, 2)),
+    )
+    np.testing.assert_array_equal(
+        np.concatenate([frame.to_ndarray() for _, frame in iter_video_audio(edited)], axis=1),
+        np.concatenate([waveform[0, :, 10:50][:, ::-1]] * 2, axis=1),
+    )
+    assert effective_video_facts(edited)["duration"] == Fraction(4, 5)
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        {"select_range": {"start": 5}},
+        {"select_range": {"stop": 6}},
+        {"select_range": {"start": 2, "stop": 2}},
+        {"select_range": {"step": 0}},
+        {"select_range": {"step": True}},
+        {"select_range": {"timing": "pack", "audio": "follow"}},
+        {"repeat": {"times": 0}},
+        {"repeat": {"times": 10**100}},
+        {"repeat": {"times": 2, "order": "each_frame", "audio": "follow"}},
+        {"resample_fps": {"fps": 0}},
+        {"resample_fps": {"fps": 10**100}},
+        {"reinterpret_fps": {"fps": Fraction(-1, 3)}},
+        {"reinterpret_fps": {"fps": 24, "audio": "follow"}},
+    ],
+)
+def test_temporal_video_refuses_invalid_bounds_limits_and_audio_modes(
+    edit: dict[str, object],
+) -> None:
+    base = assemble_video(np.zeros((5, 4, 6, 3), dtype=np.float32), fps=10)
+    with pytest.raises(ValueError, match="select_range|repeat|fps"):
+        edit_video(base, edit)
+
+
 def test_temporal_video_edits_preserve_irregular_timing_and_trimmed_audio() -> None:
+    from dinkster_values import audio_window
     from dinkster_video_runtime.runtime import iter_video_audio, iter_video_pixels
 
     encoded, pixels = _vfr_audio_clip(duration_ms=390)
@@ -1518,6 +1581,33 @@ def test_temporal_video_edits_preserve_irregular_timing_and_trimmed_audio() -> N
         np.testing.assert_array_equal(
             np.stack([frame for _, frame in actual]), np.stack([frame for _, frame in expected])
         )
+
+    joined = concatenate_video([base, reversed_video])
+    joined_frames = list(iter_video_pixels(joined))
+    assert [time for time, _ in joined_frames] == [
+        Fraction(ms, 1000) for ms in (0, 40, 140, 190, 350, 390, 430, 590, 640, 740)
+    ]
+    np.testing.assert_array_equal(
+        np.stack([frame for _, frame in joined_frames]),
+        np.concatenate([pixels, pixels[::-1]]).astype(np.float32) / 255,
+    )
+    np.testing.assert_array_equal(
+        np.concatenate([frame.to_ndarray() for _, frame in iter_video_audio(joined)], axis=1),
+        np.concatenate([audio, audio[:, ::-1]], axis=1),
+    )
+    dropped = edit_video(base, {"reinterpret_fps": {"fps": 10}})
+    restored_audio = list(iter_video_audio(concatenate_video([dropped, reversed_video])))
+    assert restored_audio[0][0] == Fraction(1, 2)
+    np.testing.assert_array_equal(
+        np.concatenate([frame.to_ndarray() for _, frame in restored_audio], axis=1),
+        audio[:, ::-1],
+    )
+    materialized_audio = disassemble_video(concatenate_video([dropped, reversed_video]))["audio"]
+    np.testing.assert_array_equal(
+        audio_window(materialized_audio, 0, 42720)["waveform"][0],
+        np.concatenate([np.zeros((1, 24000), np.float32), audio[:, ::-1]], axis=1),
+    )
+    assert list(iter_video_audio(edit_video(joined, {"reverse": {"audio": "drop"}}))) == []
 
 
 def test_video_flip_and_quarter_turns_preserve_vfr_timestamps_and_audio() -> None:

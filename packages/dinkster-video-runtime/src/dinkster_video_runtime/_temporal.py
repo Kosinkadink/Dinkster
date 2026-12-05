@@ -12,7 +12,6 @@ from typing import Any, cast
 import numpy as np
 from dinkster_values import (
     MEDIA_MAX_BATCH,
-    VIDEO_DECODE_WORKING_SET_LIMIT_BYTES,
     coerce_video,
     copy_media_semantics,
     effective_video_facts,
@@ -53,11 +52,16 @@ def has_temporal_edits(value: Mapping[str, object]) -> bool:
     return False
 
 
-def temporal_audio_dropped(value: Mapping[str, object]) -> bool:
-    """Return True if any temporal edit in value drops audio."""
+def temporal_audio_count(value: Mapping[str, object], count: int) -> int:
+    """Fold audio availability in edit order, including appended clips."""
+    from .runtime import _audio_count  # pyright: ignore[reportPrivateUsage]
+
     for edit in _edits_list(value):
+        if "concat" in edit:
+            for child in cast(list[object], edit["concat"]):
+                count = max(count, _audio_count(mapping(child, "concat clip")))
         if "reinterpret_fps" in edit:
-            return True
+            count = 0
         for op in ("select_range", "reverse", "repeat", "resample_fps"):
             if op in edit:
                 params = mapping(edit[op], op)
@@ -70,8 +74,8 @@ def temporal_audio_dropped(value: Mapping[str, object]) -> bool:
                 else:
                     validated = validate_video_resample_fps(params)
                 if validated["audio"] == "drop":
-                    return True
-    return False
+                    count = 0
+    return count
 
 
 def _slice_value(
@@ -90,7 +94,7 @@ def _slice_value(
 
 def _last_temporal_index(edits: list[Mapping[str, object]]) -> int:
     for idx in range(len(edits) - 1, -1, -1):
-        if any(op in edits[idx] for op in VIDEO_TEMPORAL_OPS):
+        if "concat" in edits[idx] or any(op in edits[idx] for op in VIDEO_TEMPORAL_OPS):
             return idx
     return -1
 
@@ -111,7 +115,7 @@ def _positive_last_duration(
         return last_t - prev_t
     if known_rate is not None and known_rate > 0:
         return Fraction(1) / known_rate
-    return Fraction(1, 30)
+    raise ValueError("video final frame requires a positive duration or timing interval")
 
 
 def _apply_single_spatial(array: np.ndarray, edit: Mapping[str, object], depth: int) -> np.ndarray:
@@ -270,6 +274,36 @@ def temporal_timed_frames(
                     )
                 yield out_t, d, out_pixels
 
+    if "concat" in op_edit:
+        clips = [
+            prefix,
+            *[mapping(child, "concat clip") for child in cast(list[object], op_edit["concat"])],
+        ]
+
+        def _run_concat() -> Generator[tuple[Fraction, Fraction | None, np.ndarray]]:
+            offset = Fraction(0)
+            for child in clips:
+                last_t: Fraction | None = None
+                prev_t: Fraction | None = None
+                last_d: Fraction | None = None
+                with closing(temporal_timed_frames(child)) as frames:
+                    for t, d, pixels in frames:
+                        yield offset + t, d, pixels
+                        prev_t, last_t, last_d = last_t, t, d
+                if last_t is None:
+                    raise ValueError("concat clip contains no frames")
+                facts = effective_video_facts(child)
+                offset += last_t + _positive_last_duration(
+                    last_t,
+                    last_d,
+                    prev_t,
+                    cast("Fraction | None", facts["duration"]),
+                    cast("Fraction | None", facts["fps"]),
+                )
+
+        yield from apply_trailing(_run_concat())
+        return
+
     if "select_range" in op_edit:
         params = validate_video_select_range(mapping(op_edit["select_range"], "select_range"))
         start = cast(int, params["start"])
@@ -342,6 +376,10 @@ def temporal_timed_frames(
             with tempfile.TemporaryFile(mode="w+b") as spool:
                 with closing(temporal_timed_frames(prefix)) as src:
                     for t, d, pixels in src:
+                        if len(records) >= MEDIA_MAX_BATCH:
+                            raise ValueError(
+                                f"reverse frame count exceeds allowed maximum {MEDIA_MAX_BATCH}"
+                            )
                         records.append((spool.tell(), t, d))
                         np.save(spool, pixels, allow_pickle=False)
                 if not records:
@@ -496,7 +534,8 @@ def temporal_timed_frames(
                     f"({MEDIA_MAX_BATCH})"
                 )
             while k < total_out:
-                yield Fraction(k) / target_fps, frame_d, cur_px
+                t = Fraction(k) / target_fps
+                yield t, min(frame_d, total_duration - t), cur_px
                 k += 1
 
         yield from apply_trailing(_run_resample())
@@ -513,6 +552,10 @@ def temporal_timed_frames(
             k = 0
             with closing(temporal_timed_frames(prefix)) as src:
                 for _, _, pixels in src:
+                    if k >= MEDIA_MAX_BATCH:
+                        raise ValueError(
+                            f"reinterpret_fps frame count exceeds allowed maximum {MEDIA_MAX_BATCH}"
+                        )
                     yield Fraction(k) / target_fps, frame_d, pixels
                     k += 1
             if k == 0:
@@ -554,41 +597,34 @@ def _measure_clip_span(value: Mapping[str, object]) -> tuple[Fraction, Fraction]
 
 
 def _measure_select_range_span(
-    prefix: Mapping[str, object], start: int, stop: int | None, step: int
+    prefix: Mapping[str, object], start: int, stop: int | None
 ) -> tuple[Fraction, Fraction]:
     """Return (t_start, t_end) of the selected range in prefix's timeline."""
     facts = effective_video_facts(prefix)
     known_duration = cast("Fraction | None", facts["duration"])
     known_rate = cast("Fraction | None", facts["fps"])
     idx = 0
-    first_kept: Fraction | None = None
-    last_kept: Fraction | None = None
-    last_kept_d: Fraction | None = None
-    next_after_last: Fraction | None = None
-    prev_kept: Fraction | None = None
+    first: Fraction | None = None
+    last_t: Fraction | None = None
+    last_d: Fraction | None = None
+    prev_t: Fraction | None = None
+    end_t: Fraction | None = None
     with closing(temporal_timed_frames(prefix)) as stream:
         for t, d, _ in stream:
-            if idx >= start and (stop is None or idx < stop) and (idx - start) % step == 0:
-                if first_kept is None:
-                    first_kept = t
-                prev_kept = last_kept
-                last_kept = t
-                last_kept_d = d
-                next_after_last = None
-            elif (
-                last_kept is not None and next_after_last is None and (stop is None or idx >= stop)
-            ):
-                next_after_last = t
+            if idx == stop:
+                end_t = t
+                break
+            if idx == start:
+                first = t
+            prev_t, last_t, last_d = last_t, t, d
             idx += 1
-    if first_kept is None or last_kept is None:
+    if stop is not None and idx < stop:
+        raise ValueError(f"select_range stop={stop} is outside allowed range [0, {idx}]")
+    if first is None or last_t is None:
         raise ValueError("select_range produces an empty selection")
-    if next_after_last is not None and next_after_last > last_kept:
-        end_t = next_after_last
-    else:
-        end_t = last_kept + _positive_last_duration(
-            last_kept, last_kept_d, prev_kept, known_duration, known_rate
-        )
-    return first_kept, end_t
+    if end_t is None:
+        end_t = last_t + _positive_last_duration(last_t, last_d, prev_t, known_duration, known_rate)
+    return first, end_t
 
 
 def _trim_audio_stream(
@@ -627,8 +663,6 @@ def temporal_audio_frames(
     from .runtime import _audio_frames, _fit_audio, _plan  # pyright: ignore[reportPrivateUsage]
 
     value = coerce_video(value)
-    if temporal_audio_dropped(value):
-        return
     edits = _edits_list(value)
     idx = _last_temporal_index(edits)
     if idx < 0:
@@ -664,6 +698,24 @@ def temporal_audio_frames(
                 cur_dur = length
         yield from cur
 
+    if "concat" in op_edit:
+
+        def _run_concat_audio() -> Generator[tuple[Fraction, Any]]:
+            offset = Fraction(0)
+            clips = [
+                prefix,
+                *[mapping(child, "concat clip") for child in cast(list[object], op_edit["concat"])],
+            ]
+            for child in clips:
+                _, end = _measure_clip_span(child)
+                with closing(_fit_audio(temporal_audio_frames(child, index), end, pad=True)) as src:
+                    for t, frame in src:
+                        yield offset + t, frame
+                offset += end
+
+        yield from _apply_trailing_audio(_run_concat_audio())
+        return
+
     if "resample_fps" in op_edit:
         yield from _apply_trailing_audio(temporal_audio_frames(prefix, index))
         return
@@ -673,7 +725,7 @@ def temporal_audio_frames(
         if sel["audio"] == "drop":
             return
         t_start, t_end = _measure_select_range_span(
-            prefix, cast(int, sel["start"]), cast("int | None", sel["stop"]), cast(int, sel["step"])
+            prefix, cast(int, sel["start"]), cast("int | None", sel["stop"])
         )
         yield from _apply_trailing_audio(
             _trim_audio_stream(temporal_audio_frames(prefix, index), t_start, t_end)
@@ -693,7 +745,13 @@ def temporal_audio_frames(
             sample_rate: int | None = None
             layout_name: str | None = None
             total_bytes = 0
-            with closing(temporal_audio_frames(prefix, index)) as src:
+            with closing(
+                _fit_audio(
+                    temporal_audio_frames(prefix, index),
+                    cast(Fraction, prefix_facts["duration"]),
+                    pad=True,
+                )
+            ) as src:
                 for _, frame in src:
                     arr = np.asarray(frame.to_ndarray(), dtype=np.float32)
                     total_bytes += arr.nbytes
@@ -739,10 +797,8 @@ def temporal_audio_frames(
 
 def temporal_extract_audio(value: Mapping[str, object], measured_end: Fraction) -> object:
     """Extract edited AUDIO dict for disassemble_video on temporal VIDEO."""
-    from .runtime import _audio_count  # pyright: ignore[reportPrivateUsage]
+    from .runtime import _audio_count, _fit_audio  # pyright: ignore[reportPrivateUsage]
 
-    if temporal_audio_dropped(value):
-        return None
     if value.get("complete_audio") is not None:
         from dinkster_values import append_audio_edit, effective_audio_facts
 
@@ -757,7 +813,7 @@ def temporal_extract_audio(value: Mapping[str, object], measured_end: Fraction) 
     chunks: list[np.ndarray] = []
     sample_rate: int | None = None
     total_bytes = 0
-    with closing(temporal_audio_frames(value, 0)) as src:
+    with closing(_fit_audio(temporal_audio_frames(value, 0), measured_end, pad=True)) as src:
         for _, frame in src:
             arr = np.asarray(frame.to_ndarray(), dtype=np.float32)
             total_bytes += arr.nbytes
@@ -771,10 +827,10 @@ def temporal_extract_audio(value: Mapping[str, object], measured_end: Fraction) 
 
 
 __all__ = [
-    "VIDEO_DECODE_WORKING_SET_LIMIT_BYTES",
     "has_temporal_edits",
-    "temporal_audio_dropped",
+    "temporal_audio_count",
     "temporal_audio_frames",
     "temporal_extract_audio",
+    "temporal_timed_frames",
     "temporal_video_frames",
 ]

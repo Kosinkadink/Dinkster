@@ -49,7 +49,7 @@ from dinkster_values.video_probe import color_space_label
 
 from ._temporal import (
     has_temporal_edits,
-    temporal_audio_dropped,
+    temporal_audio_count,
     temporal_audio_frames,
     temporal_extract_audio,
     temporal_timed_frames,
@@ -782,16 +782,17 @@ def _complete_audio_frames(audio: object) -> Generator[tuple[Fraction, Any]]:
 
 
 def _audio_count(value: Mapping[str, object]) -> int:
-    if temporal_audio_dropped(value):
-        return 0
-    if "timeline_value" in value:
+    if "timeline_value" in value or "timeline" in value:
         from .timeline import compile_timeline
 
-        _, placements, _ = compile_timeline(mapping(value["timeline_value"], "VIDEO")["timeline"])
-        return int(any(p.tracks and p.tracks[-1]["kind"] == "Audio" for p in placements))
-    if "components" in value:
-        return int(mapping(value["components"], "components").get("audio") is not None)
-    return len(cast(list[object], mapping(value["probe"], "probe")["audio"]))
+        timeline = value if "timeline" in value else mapping(value["timeline_value"], "VIDEO")
+        _, placements, _ = compile_timeline(timeline["timeline"])
+        count = int(any(p.tracks and p.tracks[-1]["kind"] == "Audio" for p in placements))
+    elif "components" in value:
+        count = int(mapping(value["components"], "components").get("audio") is not None)
+    else:
+        count = len(cast(list[object], mapping(value["probe"], "probe")["audio"]))
+    return temporal_audio_count(value, count)
 
 
 def _extract_audio(
