@@ -1219,6 +1219,10 @@ def test_mount_folder_sizes_observe_current_files_without_hashing(
                 race.setattr(os, "scandir", replace_directory)
                 if scandir in os.supports_fd:
                     race.setattr(os, "supports_fd", os.supports_fd | {replace_directory})
+                # Force a re-walk so the in-walk symlink race is exercised even
+                # though warm GET /api/mounts serves cached folder sizes when
+                # nothing on disk changed.
+                table.invalidate_folder_sizes("models")
                 assert (await sizes())["models"] == {"status": "unavailable"}
             root.rename(tmp_path / "removed")
             assert (await sizes())["models"] == {"status": "unavailable"}
@@ -1755,6 +1759,41 @@ def test_mount_entries_search_names_matching_folders_at_any_depth(tmp_path: Path
         resp = await client.get("/api/mounts/entries", params={"folders": "true"})
         assert "folders" not in await resp.json()
         await client.close()
+
+    run_scenario(scenario())
+
+
+def test_image_folder_count_includes_image_written_after_empty_listing(tmp_path: Path) -> None:
+    import io
+
+    from PIL import Image
+
+    root = tmp_path / "images"
+    root.mkdir()
+    table = MountTable(tmp_path / "mounts.json")
+    table.add(MountDef("images", root, mode="readwrite"))
+    table.scan("images")
+
+    async def scenario() -> None:
+        client = await make_client(MountService(table))
+        try:
+            params = {"kind": "media/image", "recursive": "false", "limit": "1"}
+            empty = await (await client.get("/api/mounts/images/entries", params=params)).json()
+            assert empty["total"] == 0
+            encoded = io.BytesIO()
+            Image.new("RGBA", (3, 2), (19, 37, 89, 127)).save(encoded, "PNG")
+            encoded.seek(0)
+            AssetWriter(table).save_named_stream(
+                {"mount": "images", "prefix": "alpha.png"},
+                encoded,
+                media_type="image/png",
+                limit=len(encoded.getbuffer()),
+            )
+            listed = await (await client.get("/api/mounts/images/entries", params=params)).json()
+            assert listed["total"] == 1
+            assert [entry["name"] for entry in listed["entries"]] == ["alpha.png"]
+        finally:
+            await client.close()
 
     run_scenario(scenario())
 
@@ -2818,6 +2857,7 @@ def test_project_folder_paths_and_mutations_require_operator(tmp_path: Path) -> 
                     assert str(tmp_path) not in await response.text()
                 for method, path, body in (
                     ("GET", "/api/mounts/locations", None),
+                    ("POST", "/api/mounts/locations", {"digests": []}),
                     ("GET", "/api/models/settings", None),
                     ("PUT", "/api/models/settings", {}),
                     ("PUT", "/api/models/locations/models/projects/default", {"enabled": True}),
@@ -3370,6 +3410,8 @@ def test_operator_asset_locations_verify_scoped_project_content(tmp_path: Path) 
             assert response.status == 201
             uploaded = await response.json()
             body = await locations(scope="local", digest=uploaded["digest"])
+            assert "mounts" not in body
+            assert "activeMounts" not in body
             assert body["locations"] == [
                 {
                     "storage": "mount",
@@ -3378,6 +3420,40 @@ def test_operator_asset_locations_verify_scoped_project_content(tmp_path: Path) 
                     "path": str(tmp_path / "imports" / "just-uploaded.bin"),
                 }
             ]
+
+            batch_response = await client.post(
+                "/api/mounts/locations",
+                json={
+                    "scope": "local",
+                    "project": "default",
+                    "digests": [uploaded["digest"], first.digest, uploaded["digest"]],
+                },
+            )
+            assert batch_response.status == 200
+            assert batch_response.headers["Cache-Control"] == "no-store"
+            batch_body = await batch_response.json()
+            assert set(batch_body) == {"locationsByDigest"}
+            assert batch_body["locationsByDigest"][uploaded["digest"]] == body["locations"]
+            assert batch_body["locationsByDigest"][first.digest] == [
+                {"storage": "vault", "path": str(vault.resolve(first.digest))},
+                {
+                    "storage": "mount",
+                    "mount": "imports",
+                    "virtualPath": first.virtual_path,
+                    "path": str(tmp_path / "imports" / "first.bin"),
+                },
+            ]
+            for bad_payload in (
+                {"digests": "not-a-list"},
+                {"digests": ["bad"]},
+                {"digests": [], "extra": True},
+            ):
+                bad_batch = await client.post("/api/mounts/locations", json=bad_payload)
+                assert bad_batch.status == 400
+            bad_query_batch = await client.post(
+                "/api/mounts/locations", params={"digest": first.digest}, json={"digests": []}
+            )
+            assert bad_query_batch.status == 400
 
             body = await locations(scope="local", digest=first.digest)
             assert body["vault"] == str(vault.root)
@@ -3860,6 +3936,171 @@ def test_resolve_path_rechecks_live_authority_and_reports_storage_errors(
         finally:
             release.set()
             await pending
+            await client.close()
+
+    run_scenario(scenario())
+
+
+def test_mounts_list_warm_cache_and_invalidation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "models"
+    seed(root, {"a.safetensors": b"alpha", "nested/b.safetensors": b"bravo"})
+    table = MountTable(tmp_path / "snapshot.json")
+    table.add(MountDef("models", root, kind="model/diffusion"))
+    table.scan("models")
+
+    async def scenario() -> None:
+        service = MountService(table, allow_changes=True)
+        client = await make_client(service)
+        try:
+            first = await client.get("/api/mounts")
+            assert first.status == 200
+            first_body = await first.json()
+            assert first_body["mounts"][0]["folderSize"]["files"] == 2
+            assert first_body["mounts"][0]["kinds"] == ["model/diffusion"]
+
+            scandir_calls = 0
+            real_scandir = os.scandir
+
+            def counting_scandir(path: int | str | os.PathLike[str]):
+                nonlocal scandir_calls
+                scandir_calls += 1
+                return real_scandir(path)
+
+            with monkeypatch.context() as patched:
+                patched.setattr(os, "scandir", counting_scandir)
+                if real_scandir in os.supports_fd:
+                    patched.setattr(os, "supports_fd", os.supports_fd | {counting_scandir})
+                warm = await client.get("/api/mounts")
+                assert warm.status == 200
+                assert await warm.json() == first_body
+                if sys.platform == "linux":
+                    assert scandir_calls == 0
+
+            (root / "nested" / "c.safetensors").write_bytes(b"charlie")
+            after_write = await client.get("/api/mounts")
+            assert after_write.status == 200
+            after_body = await after_write.json()
+            assert after_body["mounts"][0]["folderSize"]["files"] == 3
+            assert after_body["mounts"][0]["folderSize"]["bytes"] == 17
+
+            other = tmp_path / "other"
+            seed(other, {"photo.png": b"png"})
+            added = await client.post("/api/mounts", json={"id": "other", "path": str(other)})
+            assert added.status == 201
+            after_add = await (await client.get("/api/mounts")).json()
+            assert {row["id"] for row in after_add["mounts"]} == {"models", "other"}
+        finally:
+            await service.close()
+            await client.close()
+
+    run_scenario(scenario())
+
+
+def test_mount_entries_kind_prefix_filter(tmp_path: Path) -> None:
+    diff_root = tmp_path / "diffusion"
+    lora_root = tmp_path / "loras"
+    img_root = tmp_path / "images"
+    seed(diff_root, {"base.safetensors": b"d"})
+    seed(lora_root, {"style.safetensors": b"l"})
+    seed(img_root, {"photo.png": b"\x89PNG\r\n\x1a\n"})
+    table = MountTable(tmp_path / "snapshot.json")
+    table.add(MountDef("diffusion", diff_root, kind="model/diffusion"))
+    table.add(MountDef("loras", lora_root, kind="model/lora"))
+    table.add(MountDef("images", img_root))
+    table.scan("diffusion")
+    table.scan("loras")
+    table.scan("images")
+
+    async def scenario() -> None:
+        service = MountService(table)
+        client = await make_client(service)
+        try:
+            page1 = await client.get(
+                "/api/mounts/entries", params={"kind": "model/*", "limit": "1"}
+            )
+            assert page1.status == 200
+            body1 = await page1.json()
+            assert body1["total"] == 2
+            assert len(body1["entries"]) == 1
+            assert "cursor" in body1
+
+            page2 = await client.get(
+                "/api/mounts/entries",
+                params={"kind": "model/*", "limit": "1", "cursor": body1["cursor"]},
+            )
+            assert page2.status == 200
+            body2 = await page2.json()
+            assert body2["total"] == 2
+            seen = {row["virtualPath"] for row in body1["entries"] + body2["entries"]}
+            assert seen == {
+                "mounts/diffusion/base.safetensors",
+                "mounts/loras/style.safetensors",
+            }
+
+            mismatch = await client.get(
+                "/api/mounts/entries",
+                params={"kind": "model/diffusion", "limit": "1", "cursor": body1["cursor"]},
+            )
+            assert mismatch.status == 400
+
+            for bad_kind in ("/*", "model/*/extra", "MODEL/*"):
+                bad = await client.get("/api/mounts/entries", params={"kind": bad_kind})
+                assert bad.status == 400
+        finally:
+            await service.close()
+            await client.close()
+
+    run_scenario(scenario())
+
+
+def test_entries_cursor_stays_compact_across_many_mounts(tmp_path: Path) -> None:
+    """Cursor binds the mount set by digest so pagination works past HTTP line limits."""
+    table = MountTable(tmp_path / "snapshot.json")
+    for idx in range(120):
+        root = tmp_path / f"m-{idx:03d}"
+        seed(root, {f"model_{idx:03d}.safetensors": f"payload-{idx}".encode()})
+        table.add(MountDef(f"mount-library-folder-{idx:03d}", root, kind="model/lora"))
+        table.scan(f"mount-library-folder-{idx:03d}")
+
+    async def scenario() -> None:
+        service = MountService(table)
+        client = await make_client(service)
+        try:
+            page1 = await client.get(
+                "/api/mounts/entries", params={"kind": "model/*", "limit": "50"}
+            )
+            assert page1.status == 200
+            body1 = await page1.json()
+            assert body1["total"] == 120
+            assert len(body1["entries"]) == 50
+            cursor = body1["cursor"]
+            assert len(cursor) < 1024
+
+            page2 = await client.get(
+                "/api/mounts/entries",
+                params={"kind": "model/*", "limit": "50", "cursor": cursor},
+            )
+            assert page2.status == 200
+            body2 = await page2.json()
+            assert len(body2["entries"]) == 50
+            assert len(body2["cursor"]) < 1024
+
+            page3 = await client.get(
+                "/api/mounts/entries",
+                params={"kind": "model/*", "limit": "50", "cursor": body2["cursor"]},
+            )
+            assert page3.status == 200
+            body3 = await page3.json()
+            assert len(body3["entries"]) == 20
+            assert "cursor" not in body3
+            all_paths = {
+                row["virtualPath"] for row in body1["entries"] + body2["entries"] + body3["entries"]
+            }
+            assert len(all_paths) == 120
+        finally:
+            await service.close()
             await client.close()
 
     run_scenario(scenario())

@@ -4156,3 +4156,107 @@ def test_huggingface_credential_routes_keep_secrets_out_of_plans_and_revoke_cons
             await mounts.close()
 
     run_scenario(scenario())
+
+
+def test_model_downloads_publish_change_events(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from aiohttp.test_utils import TestClient, TestServer
+    from dinkster_assets import MountTable, huggingface
+    from dinkster_assets.provenance import ProvenanceStore
+    from dinkster_server import STATE_KEY, create_app
+
+    from dinkster.model_downloads import ModelDownloads, shared_model_mounts
+    from dinkster.model_downloads_api import add_model_download_routes
+    from dinkster.mounts_api import MountService
+    from tests.async_scenarios import run_scenario
+    from tests.test_mounts import SCHEMAS, make_engine
+
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path))
+    models = tmp_path / "models"
+    (models / "diffusion_models").mkdir(parents=True)
+    (tmp_path / "model-settings.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "downloadLocation": "studio",
+                "locations": [{"id": "studio", "path": str(models), "mode": "readwrite"}],
+            }
+        )
+    )
+    table = MountTable(tmp_path / "snapshot.json", index_root=tmp_path / "indexes")
+    for mount in shared_model_mounts():
+        table.add(mount, source="shared-models")
+    mounts = MountService(table, tmp_path / "mounts.toml", shared_models=True)
+    downloads = ModelDownloads(mounts, ProvenanceStore(tmp_path / "provenance.json"))
+    payload = b"event-test-model-bytes"
+    sha = hashlib.sha256(payload).hexdigest()
+    name = "tiny.safetensors"
+
+    @contextmanager
+    def respond(url: str, **_kwargs: object) -> Generator[HTTPSResponse]:
+        if "/api/models/" in url:
+            body = {
+                "sha": "b" * 40,
+                "siblings": [
+                    {
+                        "rfilename": name,
+                        "size": len(payload),
+                        "lfs": {"sha256": sha, "size": len(payload)},
+                    }
+                ],
+            }
+            yield cast("HTTPSResponse", io.BytesIO(json.dumps(body).encode()))
+        else:
+            yield cast("HTTPSResponse", io.BytesIO(payload))
+
+    monkeypatch.setattr(huggingface, "open_model_response", respond)
+
+    async def scenario() -> None:
+        app = create_app(make_engine, SCHEMAS)
+        add_model_download_routes(app, downloads)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        events: list[str] = []
+        sub = app[STATE_KEY].hub.subscribe("events-test")
+        try:
+            plan_res = await client.post(
+                "/api/models/downloads/plan",
+                json={
+                    "name": name,
+                    "kind": "model/diffusion",
+                    "project": "default",
+                    "scope": "local",
+                    "source": f"https://huggingface.co/org/ev-model/resolve/main/{name}",
+                },
+            )
+            assert plan_res.status == 200, await plan_res.text()
+            plan = await plan_res.json()
+            start_res = await client.post(
+                "/api/models/downloads/start",
+                json={"planId": plan["planId"], "consent": True},
+            )
+            assert start_res.status == 202, await start_res.text()
+            started = await start_res.json()
+            job = started
+            async with asyncio.timeout(10):
+                while job["status"] not in ("completed", "failed", "canceled"):
+                    await asyncio.sleep(0.02)
+                    job = await (await client.get(f"/api/models/downloads/{job['jobId']}")).json()
+            # Give the background completion callback one event-loop turn to publish.
+            await asyncio.sleep(0.05)
+            app[STATE_KEY].hub.unsubscribe(sub)
+            sub.close()
+            while (msg := await sub.get()) is not None:
+                event_type = msg.get("type")
+                if isinstance(event_type, str):
+                    events.append(event_type)
+            assert events.count("model_downloads_changed") >= 2
+        finally:
+            app[STATE_KEY].hub.unsubscribe(sub)
+            await client.close()
+            await mounts.close()
+
+    run_scenario(scenario())

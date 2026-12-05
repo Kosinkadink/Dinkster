@@ -1077,6 +1077,7 @@ class Option:
     key: str
     rows: tuple[BodyRow | Use, ...] = ()
     label: str = ""
+    info: str = ""
 
     def __post_init__(self) -> None:
         check_option_key(self.key, "option key")
@@ -1255,6 +1256,7 @@ class TypeChoice:
     tooltip: str = ""
     visible: FlagOrFormula = True
     default: str | None = None
+    accepts_edits: bool = False
 
     def __post_init__(self) -> None:
         check_id(self.id, "type choice id")
@@ -1264,6 +1266,8 @@ class TypeChoice:
             object.__setattr__(self, "required", self.variants is not None)
         elif type(self.required) is not bool:
             raise ValueError(f"type choice {self.id}: required must be a bool")
+        if type(self.accepts_edits) is not bool:
+            raise ValueError(f"type choice {self.id}: accepts_edits must be a bool")
         if type(self.type_variable) is not str:
             raise ValueError(f"type choice {self.id}: type_variable must be text")
         check_flag_or_formula(self.visible, f"type choice {self.id} visible")
@@ -1339,6 +1343,7 @@ class Described:
                 kind.represents is not None
                 or kind.known_value is not None
                 or kind.mirror is not None
+                or bool(kind.media_facts)
             ):
                 raise ValueError(f"described {self.id}: kind {kind.id} cannot carry estimates")
         check_flag_or_formula(self.visible, f"described {self.id} visible")

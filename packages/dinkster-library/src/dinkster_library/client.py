@@ -50,6 +50,7 @@ CAPABILITIES = (
     "records.list.after",
     "assets.list.after",
     "assets.list.digest",
+    "assets.list.digests",
     "grants",
     "results.offers",
     "results.renditions",
@@ -141,12 +142,19 @@ class LibraryClient:
         command: Sequence[str] | None = None,
         api: int = API_VERSION,
         environment: Mapping[str, str] | None = None,
+        wait_notice: bool = False,
     ) -> None:
         self._lock = threading.Lock()
         self._api = api
         self._chunked = False
         self._progress = False
         self.database_identity: tuple[int, int, int, int] | None = None
+        selected_env = environment
+        if wait_notice:
+            selected_env = {
+                **(os.environ if environment is None else environment),
+                "DINKSTER_LIBRARY_WAIT_NOTICE": "1",
+            }
         self._process = subprocess.Popen(
             [*(command if command is not None else helper_command()), "--library", str(library)],
             stdin=subprocess.PIPE,
@@ -154,7 +162,7 @@ class LibraryClient:
             # Diagnostics never share the wire stream, and cannot fill an unread pipe.
             stderr=None,
             close_fds=True,
-            env=environment,
+            env=selected_env,
         )
         try:
             self.hello = self.call("hello")

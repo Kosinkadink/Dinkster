@@ -242,9 +242,7 @@ def test_shape_subdivides_survives_ordinary_hosts_and_cache_restart(
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize(
-    "type_id", ("GEOMETRY", "FACE_LANDMARKS", "MHR_POSE_DATA", "KIMODO_POSE_DATA")
-)
+@pytest.mark.parametrize("type_id", ("GEOMETRY", "MHR_POSE_DATA", "KIMODO_POSE_DATA"))
 def test_vision_packets_preserve_native_containers_and_optional_fields(type_id: str) -> None:
     import numpy as np
     from dinkster_api.v1 import initialize_inference_process, materialize_vision_packet
@@ -254,15 +252,6 @@ def test_vision_packets_preserve_native_containers_and_optional_fields(type_id: 
 
     array = np.array([[2.25, -5.5, 11.0], [17.5, 23.0, -31.0]], dtype=np.float32)[:, ::2]
     live = torch.tensor([[True, False], [False, True]])
-    face = {
-        "bbox_xyxy": np.array([-2, 3, 71, 97], dtype=np.float32),
-        "blendshapes": {"smile": 0.125, "frown": 0.75},
-        "landmarks_xy": array,
-        "landmarks_3d": array.copy(),
-        "transformation_matrix": np.arange(16, dtype=np.float64).reshape(4, 4),
-        "presence": np.float32(0.375),
-        "score": 0.625,
-    }
     if type_id == "GEOMETRY":
         packet: Any = {
             "depth": torch.arange(12, dtype=torch.float64).reshape(2, 2, 3),
@@ -275,12 +264,6 @@ def test_vision_packets_preserve_native_containers_and_optional_fields(type_id: 
             "intrinsics": torch.arange(18, dtype=torch.float32).reshape(2, 3, 3),
             "extrinsics": torch.arange(24, dtype=torch.float64).reshape(2, 3, 4),
             "sky": None,
-        }
-    elif type_id == "FACE_LANDMARKS":
-        packet = {
-            "frames": [[face], [], [dict(face, score=0.25), face]],
-            "image_size": (113, 197),
-            "connection_sets": {"outline": frozenset({(9, 2), (3, 7)}), "empty": frozenset()},
         }
     else:
         person: Any = {

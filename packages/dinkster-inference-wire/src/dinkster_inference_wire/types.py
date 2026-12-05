@@ -31,7 +31,6 @@ from dinkster_values import (
     MODEL_TYPE,
     MOGE_MODEL_TYPE,
     NOISE_TYPE,
-    POSE_KEYPOINT_TYPE,
     SAMPLER_TYPE,
     SIGMAS_TYPE,
     STYLE_MODEL_TYPE,
@@ -65,7 +64,6 @@ from .media_wire import (
     materialize_latent,
     register_media_types,
 )
-from .pose_keypoint import register_pose_keypoint_type
 from .sampling_wire import register_sampling_type
 from .shape_subdivides_wire import materialize_shape_subdivides, register_shape_subdivides_type
 from .splat_wire import materialize_splat
@@ -174,11 +172,6 @@ def register_inference_types(registry: TypeRegistry) -> tuple[TypeSpec, ...]:
         registry.spec(LOAD3D_MODEL_INFO_TYPE)
         if LOAD3D_MODEL_INFO_TYPE in registry
         else register_load3d_model_info_type(registry)
-    )
-    registered.append(
-        registry.spec(POSE_KEYPOINT_TYPE)
-        if POSE_KEYPOINT_TYPE in registry
-        else register_pose_keypoint_type(registry)
     )
     if LAYERS_TYPE not in registry:
         registry.register(
