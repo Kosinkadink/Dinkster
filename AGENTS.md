@@ -58,6 +58,13 @@ optimization is when the surface it optimizes lands in Dinkster. Profiling is
 for finding opportunities to exceed upstream, not for deciding whether to
 match it.
 
+## Backend read performance
+
+- Rule: Keep mount listings on `handle_mounts_list` in `src/dinkster/mounts_api.py` and its project/operator-scoped revision cache; preserve scan/watch/settings invalidation and the uncached path when safe watching is unavailable. Why: 232 mounts took 562 ms median per listing ([measurement](https://github.com/Kosinkadink/comfy-vibe-station/issues/2189)). Check: `tests/test_mounts.py::test_mounts_list_warm_cache_and_invalidation` checks warm Linux reads avoid directory scans and reflect external writes and new mounts.
+- Rule: Keep negotiated response compression at both `install_response_compression` implementations in `packages/dinkster-server/src/dinkster_server/app.py` and `packages/dinkster-supervisor/src/dinkster_supervisor/compression.py`; preserve their size, method, media, range and streaming exclusions. Why: 5.50 MB JS, 609 KB CSS and 1.76 MB node JSON otherwise travel raw ([measurement](https://github.com/Kosinkadink/comfy-vibe-station/issues/2190)). Check: `tests/test_response_compression.py::test_http_compression_negotiates_without_changing_streams_or_media` and `tests/test_home.py::test_frontend_and_status_answer_with_no_engine`.
+
+Supervisor startup and retry rules live in [its package guidance](packages/dinkster-supervisor/AGENTS.md).
+
 ## Numerical parity discipline
 
 These rules guard against false confidence: a green suite whose tolerances
