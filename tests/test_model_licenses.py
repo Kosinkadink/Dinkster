@@ -36,9 +36,32 @@ def test_source_rules_do_not_inherit_permission_from_identical_bytes(
     with pytest.raises(ModelLicenseError):
         rules.require(restricted, "same-bytes", "alice")
     assert rules.decision(permitted, "same-bytes", "alice")["permitted"] is True
-    assert (
-        rules.classify(replace(permitted, reported_license="MIT OR custom-license"))[0] == "unknown"
+    custom = rules.decision(
+        replace(permitted, reported_license="MIT OR custom-license"), "same-bytes", "alice"
     )
+    assert custom["category"] == "unknown"
+    assert custom["permitted"] is False
+    assert (
+        custom["evidence"] == f"https://huggingface.co/publisher/allowed/blob/{'a' * 40}/README.md"
+    )
+    conflicting = rules.decision(
+        LicenseSource(
+            "huggingface",
+            "black-forest-labs/FLUX.1-dev",
+            "45d95c497444bbaebe766e1528792fc9158c0c3a",
+            "flux1-dev.safetensors",
+            "mit",
+        ),
+        "same-bytes",
+        "alice",
+    )
+    assert conflicting["category"] == "unknown"
+    assert conflicting["permitted"] is False
+    assert conflicting["evidence"] == (
+        "https://huggingface.co/black-forest-labs/FLUX.1-dev/"
+        "blob/45d95c497444bbaebe766e1528792fc9158c0c3a/README.md"
+    )
+    assert rules.decision(None, "same-bytes", "alice")["evidence"] == ""
 
 
 def test_local_model_review_survives_restart_but_not_file_or_policy_changes(

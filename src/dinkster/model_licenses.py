@@ -136,6 +136,12 @@ class ModelLicenseRules:
     def classify(self, source: LicenseSource | None) -> tuple[Category, str]:
         if source is None:
             return "unknown", ""
+        evidence = (
+            f"https://huggingface.co/{source.repo}/blob/{source.revision}/README.md"
+            if source.provider == "huggingface"
+            and re.fullmatch(r"[a-f0-9]{40}", source.revision) is not None
+            else ""
+        )
         facts = source.wire()
         records = cast("list[dict[str, str]]", self.catalog["sources"])
         matches = [
@@ -145,7 +151,7 @@ class ModelLicenseRules:
         ]
         if matches:
             if len(matches) != 1 or matches[0]["reportedLicense"] != source.reported_license:
-                return "unknown", ""
+                return "unknown", evidence
             return cast("Category", matches[0]["category"]), matches[0]["evidence"]
         # Repository cards from a pinned Hub response are provider observations,
         # not a license inherited from another location of the same bytes.
@@ -156,11 +162,7 @@ class ModelLicenseRules:
             return "unknown", ""
         licenses = cast("dict[str, Category]", self.catalog["licenses"])
         category = licenses.get(source.reported_license.lower(), "unknown")
-        return category, (
-            f"https://huggingface.co/{source.repo}/blob/{source.revision}/README.md"
-            if category != "unknown"
-            else ""
-        )
+        return category, evidence
 
     def decision(
         self, source: LicenseSource | None, identity: str, principal: str
