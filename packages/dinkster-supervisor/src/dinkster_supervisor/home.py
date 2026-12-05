@@ -607,15 +607,23 @@ async def start_managed_engine(target: OpenTarget, found: Callable[[str], None])
                 return cast(str, row["url"])
         return None
 
-    assignments = await asyncio.to_thread(engine_status, target.root)
-    ready = next(
-        (row for row in assignments if row["name"] == target.engine and row["state"] == "ready"),
-        None,
-    )
-    if ready is not None:
-        url = cast("str", ready["url"])
-        found(url)
-        return url
+    adopted_starting = False
+    while True:
+        assignments = await asyncio.to_thread(engine_status, target.root)
+        current = next((row for row in assignments if row["name"] == target.engine), None)
+        if current is not None and current["state"] == "ready":
+            url = cast("str", current["url"])
+            found(url)
+            return url
+        if current is None or current["state"] != "starting":
+            if adopted_starting and current is not None and current["state"] == "failed":
+                raise EnvironmentError("engine failed while starting")
+            break
+        adopted_starting = True
+        url = current.get("url")
+        if isinstance(url, str) and url:
+            found(url)
+        await asyncio.sleep(0.25)
     gpus = next(
         (
             tuple(cast("list[str]", row["gpus"]))

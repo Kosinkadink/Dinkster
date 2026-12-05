@@ -4255,3 +4255,118 @@ def test_library_pause_status_cli_wait_and_disconnected_write_messages(
             assert json.loads(moved_cli.stdout)["error"] == expected_moved
         else:
             assert moved_cli.stdout == ""
+
+
+def test_start_managed_engine_adopts_starting_engine(tmp_path: Path) -> None:
+    import os
+
+    import dinkster_supervisor.home as home_module
+    from test_environment_runtime import make_generation
+
+    root = tmp_path / "inst"
+    make_generation(root, fake_serve=False)
+    (root / "environment.json").write_text(
+        json.dumps(
+            {
+                "format": "dinkster.project/1",
+                "channel": "nightly",
+                "variant": "linux-cpu",
+                "mirrors": [],
+                "port": 3649,
+                "libraryRoot": str(root / "library"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    runtime_dir = root / "runtime" / "1"
+    runtime_dir.mkdir(parents=True)
+
+    async def scenario() -> None:
+        engine_state = {"value": "starting"}
+        instance = "inst-starting"
+
+        async def supervisor_status(_request: web.Request) -> web.Response:
+            return web.json_response(
+                {
+                    "instance": instance,
+                    "state": engine_state["value"],
+                    "supervisor": {"pid": os.getpid()},
+                }
+            )
+
+        engine_app = web.Application()
+        engine_app.router.add_get("/supervisor/status", supervisor_status)
+        async with TestServer(engine_app) as engine_server:
+            engine_url = f"http://127.0.0.1:{engine_server.port}"
+            (runtime_dir / "main.json").write_text(
+                json.dumps(
+                    {
+                        "name": "main",
+                        "generation": 1,
+                        "port": engine_server.port,
+                        "gpus": ["0"],
+                        "instance": instance,
+                        "shutdownToken": "tok",
+                        "pid": os.getpid(),
+                        "url": engine_url,
+                        "state": "starting",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            home = Home(
+                installations=lambda: frozenset({root}),
+                start=home_module.start_managed_engine,
+                watch_interval=0.05,
+            )
+            async with TestClient(TestServer(create_home_app(home, frontend=None))) as client:
+                response = await client.post(
+                    "/supervisor/engine", json={"root": str(root), "engine": "main"}
+                )
+                assert response.status == 200
+                # Wait until Home adopts the starting engine's URL and confirm it never fails.
+                deadline = asyncio.get_running_loop().time() + 5
+                while not home.link.base_url and asyncio.get_running_loop().time() < deadline:
+                    status = await (await client.get("/supervisor/status")).json()
+                    assert status["state"] == "starting", status
+                    await asyncio.sleep(0.05)
+                assert home.link.base_url == engine_url
+                for _ in range(4):
+                    status = await (await client.get("/supervisor/status")).json()
+                    assert status["state"] == "starting", status
+                    await asyncio.sleep(0.05)
+
+                engine_state["value"] = "ready"
+                deadline = asyncio.get_running_loop().time() + 5
+                while asyncio.get_running_loop().time() < deadline:
+                    status = await (await client.get("/supervisor/status")).json()
+                    assert status["state"] in {"starting", "ready"}, status
+                    if status["state"] == "ready":
+                        break
+                    await asyncio.sleep(0.05)
+                else:
+                    raise AssertionError(
+                        "Home did not become ready after adopted engine became ready"
+                    )
+
+                # Verify starting -> failed reports startup failure cleanly.
+                engine_state["value"] = "starting"
+                response = await client.post(
+                    "/supervisor/engine", json={"root": str(root), "engine": "main"}
+                )
+                assert response.status == 200
+                await asyncio.sleep(0.1)
+                engine_state["value"] = "failed"
+                deadline = asyncio.get_running_loop().time() + 5
+                while asyncio.get_running_loop().time() < deadline:
+                    status = await (await client.get("/supervisor/status")).json()
+                    if status["state"] == "failed" and status.get("detail"):
+                        assert status["detail"] == "engine failed while starting", status
+                        break
+                    await asyncio.sleep(0.05)
+                else:
+                    raise AssertionError(
+                        "Home did not report failed when adopted starting engine failed"
+                    )
+
+    run_scenario(scenario())
