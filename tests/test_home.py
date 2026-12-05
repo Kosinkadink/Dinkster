@@ -1558,6 +1558,7 @@ def test_retained_release_is_not_an_installation_after_update_or_existing_rollba
 def test_open_starts_a_managed_snapshot_registered_in_the_store(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, assigned: bool
 ) -> None:
+    from dinkster_supervisor import home as home_module
     from dinkster_supervisor.environment_runtime import engine_status, start_engine, stop_engine
     from test_environment_runtime import free_port, make_generation
 
@@ -1589,8 +1590,25 @@ def test_open_starts_a_managed_snapshot_registered_in_the_store(
 
     async def scenario() -> None:
         exits: list[None] = []
+        release_start = asyncio.Event()
+        launcher_finished = asyncio.Event()
+        observed_health = asyncio.Event()
+        progress_from_health = home_module.progress_from_health
+
+        def progress(health: object) -> dict[str, object] | None:
+            if launcher_finished.is_set():
+                observed_health.set()
+            return progress_from_health(health)
+
+        async def start(target: OpenTarget, found: Callable[[str], None]) -> str:
+            url = await home_module.start_managed_engine(target, found)
+            launcher_finished.set()
+            await release_start.wait()
+            return url
+
+        monkeypatch.setattr(home_module, "progress_from_health", progress)
         app = create_home_app(
-            Home(watch_interval=0.05), frontend=None, exit=lambda: exits.append(None)
+            Home(start=start, watch_interval=0.05), frontend=None, exit=lambda: exits.append(None)
         )
         client = TestClient(TestServer(app))
         await client.start_server()
@@ -1599,7 +1617,11 @@ def test_open_starts_a_managed_snapshot_registered_in_the_store(
                 await asyncio.to_thread(start_engine, root, 1, "main", free_port(), ("GPU-aB12",))
             opened = await client.post("/supervisor/engine", json={"root": str(root)})
             assert opened.status == 200, await opened.text()
-            status: dict = {}
+            # Hold launcher completion across a real supervisor health observation.
+            await observed_health.wait()
+            status: dict = await (await client.get("/supervisor/status")).json()
+            assert status["state"] == "starting", status
+            release_start.set()
             for _ in range(600):
                 status = await (await client.get("/supervisor/status")).json()
                 if status["state"] != "starting":
