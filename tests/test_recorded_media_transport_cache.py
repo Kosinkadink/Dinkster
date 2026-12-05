@@ -60,6 +60,7 @@ from recorded_media_nodes import (
     NODES as RECORDED_MEDIA_NODES,
 )
 from recorded_media_nodes import (
+    array_digest_summary,
     make_asymmetric_image_batch,
     make_asymmetric_mask_batch,
 )
@@ -140,11 +141,16 @@ def test_v2_wire_roundtrip_and_strict_validation(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="does not match"):
         validate_image_encoded(wire_mask, image_array_meta(edited_img))
 
-    # Reject unknown recipe/interpreter version in JSON header.
+    # Reject unknown or boolean recipe/interpreter version in JSON header.
     hdr_start = len(IMAGE_EDIT_MAGIC) + 4
     hdr_len = struct.unpack("<I", wire_large[len(IMAGE_EDIT_MAGIC) : hdr_start])[0]
     header = json.loads(wire_large[hdr_start : hdr_start + hdr_len])
-    for field, bad_value in [("version", 99), ("interpreter_version", 99)]:
+    for field, bad_value in [
+        ("version", 99),
+        ("version", True),
+        ("interpreter_version", 99),
+        ("interpreter_version", True),
+    ]:
         mutated = {**header, field: bad_value}
         raw_h = json.dumps(mutated, separators=(",", ":")).encode()
         bad_wire = IMAGE_EDIT_MAGIC + struct.pack("<I", len(raw_h)) + raw_h
@@ -490,19 +496,16 @@ def test_isolated_worker_branches_producer_exit_eviction_and_disk_replay(
             layered_a = LayeredCache(memory, disk)
             engine = Engine(schemas=schemas, registry=registry, worker=worker_a, cache=layered_a)
             run1 = await engine.run(make_graph(True, False), targets)
-            assert run1.outputs["cons_flip"]["summary"].resolve() == (
-                f"{tuple(branch_flip_h.shape)}:{float(branch_flip_h.sum()):.4f}"
+            assert array_digest_summary(branch_flip_h) != array_digest_summary(branch_flip_v)
+            assert run1.outputs["cons_flip"]["summary"].resolve() == array_digest_summary(
+                branch_flip_h
             )
-            assert run1.outputs["cons_rot"]["summary"].resolve() == (
-                f"{tuple(branch_rot.shape)}:{float(branch_rot.sum()):.4f}"
-            )
+            assert run1.outputs["cons_rot"]["summary"].resolve() == array_digest_summary(branch_rot)
             expected_u8_crop = raw_pixels[:, 12:60, 10:74, :]
-            assert run1.outputs["cons_storage"]["summary"].resolve() == (
-                f"uint8:{tuple(expected_u8_crop.shape)}:{int(expected_u8_crop.sum())}"
+            assert run1.outputs["cons_storage"]["summary"].resolve() == array_digest_summary(
+                expected_u8_crop
             )
-            assert run1.outputs["cons_m"]["summary"].resolve() == (
-                f"{tuple(cropped_mask.shape)}:{float(cropped_mask.sum()):.4f}"
-            )
+            assert run1.outputs["cons_m"]["summary"].resolve() == array_digest_summary(cropped_mask)
 
             # Wire payloads for edit outputs are tiny v2 descriptors, NOT dense 300 KiB arrays!
             for nid, port in (
@@ -529,12 +532,10 @@ def test_isolated_worker_branches_producer_exit_eviction_and_disk_replay(
             assert "cons_rot" in run2.cached
             assert "cons_m" in run2.cached
             assert "b_flip" not in run2.cached
-            assert run2.outputs["cons_flip"]["summary"].resolve() == (
-                f"{tuple(branch_flip_v.shape)}:{float(branch_flip_v.sum()):.4f}"
+            assert run2.outputs["cons_flip"]["summary"].resolve() == array_digest_summary(
+                branch_flip_v
             )
-            assert run2.outputs["cons_rot"]["summary"].resolve() == (
-                f"{tuple(branch_rot.shape)}:{float(branch_rot.sum()):.4f}"
-            )
+            assert run2.outputs["cons_rot"]["summary"].resolve() == array_digest_summary(branch_rot)
             # Still only 2 backing assets published.
             assert set(engine_vault.digests()) == adopted_digests
         finally:
@@ -570,8 +571,8 @@ def test_isolated_worker_branches_producer_exit_eviction_and_disk_replay(
             assert "prod" in run3.cached
             assert "crop" in run3.cached
             assert "cons_flip" in run3.cached
-            assert run3.outputs["cons_flip"]["summary"].resolve() == (
-                f"{tuple(branch_flip_v.shape)}:{float(branch_flip_v.sum()):.4f}"
+            assert run3.outputs["cons_flip"]["summary"].resolve() == array_digest_summary(
+                branch_flip_v
             )
 
             # Run a NEW edit branch (flip both H+V) in worker_b using cached crop from worker_a!
@@ -582,18 +583,47 @@ def test_isolated_worker_branches_producer_exit_eviction_and_disk_replay(
             expected_hv = apply_media_edits_eager(
                 raw_pixels, [crop_edit(10, 12, 64, 48), flip_edit(horizontal=True, vertical=True)]
             )
-            assert run4.outputs["cons_flip"]["summary"].resolve() == (
-                f"{tuple(expected_hv.shape)}:{float(expected_hv.sum()):.4f}"
+            assert run4.outputs["cons_flip"]["summary"].resolve() == array_digest_summary(
+                expected_hv
             )
 
-            # Cancellation safety: cancelling an in-flight run leaves cached/adopted sources intact.
-            task = asyncio.create_task(engine_b.run(make_graph(True, False), targets))
-            task.cancel()
+            # In-flight cancellation: cancel only after an uncached isolated-worker invocation
+            # has entered execution, and verify open readers + subsequent runs remain intact.
+            invoked = asyncio.Event()
+            release = asyncio.Event()
+            orig_invoke = worker_b.invoke
+
+            async def gated_invoke(invocation: Invocation, *args: Any, **kwargs: Any) -> Any:
+                if invocation.node_id == "cons_flip":
+                    invoked.set()
+                    await release.wait()
+                return await orig_invoke(invocation, *args, **kwargs)
+
+            monkeypatch.setattr(worker_b, "invoke", gated_invoke)
+            cancel_task = asyncio.create_task(engine_b.run(make_graph(False, False), targets))
+            await asyncio.wait_for(invoked.wait(), timeout=15.0)
+            cancel_task.cancel()
             with pytest.raises(asyncio.CancelledError):
-                await task
-            run5 = await engine_b.run(make_graph(True, False), targets)
-            assert run5.outputs["cons_flip"]["summary"].resolve() == (
-                f"{tuple(branch_flip_h.shape)}:{float(branch_flip_h.sum()):.4f}"
+                await cancel_task
+            monkeypatch.setattr(worker_b, "invoke", orig_invoke)
+
+            # Also verify a cancelled MediaWindowReader closes cleanly without harming siblings.
+            crop_edited = cast(EditedImage, run4.outputs["crop"]["image"].resolve())
+            with pytest.raises(asyncio.CancelledError):
+                with crop_edited.open_window() as reader:
+                    _ = reader.read(0, 1)
+                    raise asyncio.CancelledError
+            expected_unflipped = apply_media_edits_eager(
+                raw_pixels,
+                [crop_edit(10, 12, 64, 48), flip_edit(horizontal=False, vertical=False)],
+            )
+            run5 = await engine_b.run(make_graph(False, False), targets)
+            assert run5.outputs["cons_flip"]["summary"].resolve() == array_digest_summary(
+                expected_unflipped
+            )
+            np.testing.assert_array_equal(
+                materialize_media(crop_edited),
+                apply_media_edits_eager(raw_pixels, [crop_edit(10, 12, 64, 48)]),
             )
         finally:
             await worker_b.close()

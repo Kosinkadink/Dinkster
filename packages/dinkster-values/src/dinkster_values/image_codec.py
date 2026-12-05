@@ -402,9 +402,12 @@ def _decode_edited_media(data: bytes | memoryview, *, expected_kind: str | None 
     required = {"version", "kind", "interpreter_version", "source", "semantics", "edits"}
     if set(header) != required:
         raise ValueError("media recipe header has missing or unknown fields")
-    if header["version"] != MEDIA_RECIPE_VERSION:
+    if type(header["version"]) is not int or header["version"] != MEDIA_RECIPE_VERSION:
         raise ValueError(f"unsupported media recipe version: {header['version']!r}")
-    if header["interpreter_version"] != MEDIA_INTERPRETER_VERSION:
+    if (
+        type(header["interpreter_version"]) is not int
+        or header["interpreter_version"] != MEDIA_INTERPRETER_VERSION
+    ):
         raise ValueError(
             f"unsupported media interpreter version: {header['interpreter_version']!r}"
         )

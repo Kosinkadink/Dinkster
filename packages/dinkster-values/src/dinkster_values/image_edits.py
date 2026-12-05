@@ -381,12 +381,13 @@ class ArrayPixelSource:
                 raise ValueError(f"IMAGE array must be 3D or 4D, got shape {tuple(raw.shape)}")
         kind = storage_dtype(raw)
         _dtype_itemsize(kind)
-        if not raw.flags.c_contiguous:
-            arr = np.ascontiguousarray(raw)
-        elif own or not raw.flags.writeable:
+        if own and raw.flags.c_contiguous and raw.base is None:
             arr = raw
         else:
-            arr = raw.copy()
+            # Always copy unless the caller explicitly transfers exclusive ownership
+            # of an unaliased C-contiguous array; a read-only view can still share
+            # a writable base buffer.
+            arr = np.array(raw, order="C", copy=True)
         arr.flags.writeable = False
         dtype_name = "float32" if kind == "bf16" else str(arr.dtype)
         return cls(
@@ -910,7 +911,7 @@ def edited_image_from_video(
             cur_count = len(cur_indices)
             cur_duration = Fraction(cur_count) / rate
 
-    has_alpha = bool(probe.get("has_alpha", False))
+    has_alpha = bool(probe.get("alpha", False))
     channel = "rgba" if has_alpha else "rgb"
     src = VideoFileSource(
         source=raw_source,
@@ -919,8 +920,20 @@ def edited_image_from_video(
         source_indices=tuple(cur_indices) if cur_indices is not None else None,
     )
     sem: dict[str, object] = {} if semantics is None else dict(semantics)
-    if semantics is None and "color" in probe and isinstance(probe["color"], Mapping):
-        sem["color"] = dict(cast("Mapping[str, object]", probe["color"]))
+    if semantics is None:
+        if "color" in probe and isinstance(probe["color"], Mapping):
+            sem["color"] = dict(cast("Mapping[str, object]", probe["color"]))
+        elif "primaries" in probe and "transfer" in probe:
+            color: dict[str, object] = {
+                "primaries": probe["primaries"],
+                "transfer": probe["transfer"],
+                "range": 2,
+            }
+            if probe.get("matrix") not in (None, 0, 2):
+                color["matrix"] = probe["matrix"]
+            if probe.get("bit_depth") is not None:
+                color["bit_depth"] = probe["bit_depth"]
+            sem["color"] = color
     return EditedImage(
         source=src,
         edits=(*translated_edits, *edits),
@@ -997,6 +1010,63 @@ def _verify_npy_header(handle: Any, source: ArrayPixelSource) -> None:
         raise ValueError("asset-backed .npy header does not match recorded media source layout")
 
 
+def _video_alpha_pixels(frame: Any) -> Any:
+    """Alpha is full-range coverage; swscale bit-shift rescaling is not normalized coverage."""
+    np = _numpy()
+    component = next(c for c in frame.format.components if c.is_alpha)
+    if frame.format.is_planar:
+        plane = frame.planes[component.plane]
+        dtype = (
+            "<f4"
+            if "f32" in frame.format.name
+            else "<f2"
+            if "f16" in frame.format.name
+            else "u1"
+            if component.bits <= 8
+            else ">u2"
+            if frame.format.name.endswith("be")
+            else "<u2"
+        )
+        array = np.frombuffer(plane, dtype=dtype).reshape(plane.height, -1)[:, : frame.width]
+        return array.astype(np.float32) / (1 if "f" in dtype else 2**component.bits - 1)
+    array = frame.to_ndarray(format="rgba64le")
+    return array[..., 3].astype(np.float32) / 65535
+
+
+def _video_frame_to_pixels(frame: Any, depth: int, alpha: bool) -> Any:
+    """Match dinkster_video_runtime._pixels color, depth, and alpha decoding."""
+    np = _numpy()
+    packed = "rgba64le" if alpha else "rgb48le"
+    if depth > 8 and frame.format.name == packed:
+        return frame.to_ndarray()
+    byte_output = depth <= 8 and (frame.format.is_rgb or frame.color_range == 2)
+    fmt = (
+        ("rgba" if alpha else "rgb24") if byte_output else ("gbrapf32le" if alpha else "gbrpf32le")
+    )
+    converted = (
+        frame
+        if frame.format.name == fmt
+        else frame.reformat(
+            format=fmt,
+            src_colorspace=frame.colorspace if frame.colorspace not in (0, 2) else 5,
+            dst_colorspace=0,
+            src_color_range=2 if frame.format.is_rgb else frame.color_range or 1,
+            dst_color_range=2,
+        )
+    )
+    pixels = converted.to_ndarray()
+    if alpha:
+        alpha_pixels = _video_alpha_pixels(frame)
+        if byte_output:
+            pixels[..., 3] = np.rint(alpha_pixels * 255).astype(np.uint8)
+        else:
+            pixels[..., 3] = alpha_pixels
+    if byte_output:
+        return pixels
+    maximum = 255 if depth <= 8 else 65535
+    return np.rint(np.clip(pixels, 0, 1) * maximum).astype(np.uint8 if depth <= 8 else np.uint16)
+
+
 def _decode_video_frames_by_index(
     source: VideoFileSource,
     needed_raw_indices: set[int],
@@ -1018,11 +1088,6 @@ def _decode_video_frames_by_index(
     depth = int(cast(int, probe.get("bit_depth") or 8))
     rotation = int(cast(float, probe.get("rotation", 0)))
     has_alpha = source.channel == "rgba"
-    fmt = (
-        ("rgba64le" if has_alpha else "rgb48le")
-        if depth > 8
-        else ("rgba" if has_alpha else "rgb24")
-    )
     max_needed = max(needed_raw_indices)
     min_needed = min(needed_raw_indices)
 
@@ -1084,7 +1149,7 @@ def _decode_video_frames_by_index(
                 f"video stream ended at frame {idx} before requested frame {max_needed}"
             ) from exc
         if idx in needed_raw_indices:
-            arr = frame.to_ndarray(format=fmt)
+            arr = _video_frame_to_pixels(frame, depth, has_alpha)
             if rotation:
                 arr = np.rot90(arr, rotation // 90)
             if source.channel == "gray":
@@ -1361,7 +1426,10 @@ class MediaWindowReader:
         sub_chunk = max(1, self._max_window_bytes // stage_bytes)
         polarity = cast(str, self._semantics.get("polarity", "coverage"))
         premultiplied = self._semantics.get("alpha") == "premultiplied"
-        must_normalize_before_spatial = normalize or self._has_torch_resize
+        # Preserve native source precision (e.g. uint16 for PyAV resize) through spatial ops;
+        # torch resize normalizes to float32 at its own kernel step. For masks with torch resize,
+        # normalize first so mask polarity inversion precedes float32 interpolation.
+        must_normalize_before_spatial = self._is_mask and self._has_torch_resize
 
         transformed: dict[int, Any] = {}
         for offset in range(0, len(unique_indices), sub_chunk):

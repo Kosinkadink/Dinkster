@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Mapping
 from typing import Any, cast
 
@@ -179,6 +180,13 @@ class CropEditedMask(Node):
         return {"mask": append_media_edit(mask, crop_edit(x, y, width, height), is_mask=True)}
 
 
+def array_digest_summary(arr: np.ndarray) -> str:
+    """Position-sensitive summary distinguishing flips, rotations, and value changes."""
+    contiguous = np.ascontiguousarray(arr)
+    digest = hashlib.blake2b(contiguous.tobytes(), digest_size=16).hexdigest()
+    return f"{contiguous.dtype}:{tuple(contiguous.shape)}:{digest}"
+
+
 class LegacyMutateImage(Node):
     """Ordinary pixel consumer (accepts_edits=False) that mutates its input in place."""
 
@@ -195,8 +203,8 @@ class LegacyMutateImage(Node):
         arr = cast(np.ndarray, image)
         assert arr.dtype == np.float32
         assert arr.flags.writeable
-        checksum = f"{tuple(arr.shape)}:{float(arr.sum()):.4f}"
-        # Mutate in place via numpy AND torch view to verify caller-owned isolation.
+        checksum = array_digest_summary(arr)
+        # Mutate in place to verify caller-owned isolation.
         arr[:] = 0.0
         return {"summary": checksum}
 
@@ -216,7 +224,7 @@ class StorageOnlyImageConsumer(Node):
         assert not is_edited_image(image)
         arr = cast(np.ndarray, image)
         assert arr.flags.writeable
-        summary = f"{arr.dtype}:{tuple(arr.shape)}:{int(arr.sum())}"
+        summary = array_digest_summary(arr)
         arr[:] = 0
         return {"summary": summary}
 
@@ -236,7 +244,7 @@ class LegacyReadMask(Node):
         assert arr.dtype == np.float32
         assert arr.ndim == 3
         assert arr.flags.writeable
-        checksum = f"{tuple(arr.shape)}:{float(arr.sum()):.4f}"
+        checksum = array_digest_summary(arr)
         arr[:] = 0.0
         return {"summary": checksum}
 

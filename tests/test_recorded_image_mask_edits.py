@@ -93,6 +93,24 @@ def test_immutability_source_sharing_and_mutation_isolation() -> None:
     pixels[:] = 0.0
     np.testing.assert_array_equal(materialize_media(base), snapshot)
 
+    # A read-only numpy view over a writable base must also be isolated (own=False and own=True).
+    from dinkster_api.v1 import IMAGE_TYPE, image_array_fingerprint
+
+    backing = _asymmetric_image(batch=3, height=7, width=10)
+    backing_snapshot = backing.copy()
+    ro_view = backing[:]
+    ro_view.setflags(write=False)
+    for own_flag in (False, True):
+        wrapped = edited_image_from_array(ro_view, own=own_flag)
+        sibling = wrapped.with_edit(flip_edit(horizontal=True))
+        fp_before = image_array_fingerprint(IMAGE_TYPE)(wrapped)
+        expected_sibling = materialize_media(sibling).copy()
+        backing[:] = 0.0
+        np.testing.assert_array_equal(materialize_media(wrapped), backing_snapshot)
+        np.testing.assert_array_equal(materialize_media(sibling), expected_sibling)
+        assert image_array_fingerprint(IMAGE_TYPE)(wrapped) == fp_before
+        backing[:] = backing_snapshot
+
     # Appending edits returns a new value sharing the exact same immutable source.
     cropped = base.with_edit(crop_edit(2, 1, 9, 7))
     flipped = cropped.with_edit(flip_edit(horizontal=True))
@@ -553,6 +571,26 @@ def test_video_file_source_and_video_v2_v3_share_common_interpreter(tmp_path: Pa
         out = np.concatenate(list(reader.iter_chunks(chunk_frames=2)), axis=0)
     np.testing.assert_allclose(out, expected_chain, atol=1e-6)
 
+    # 4d. Real FFV1/BGRA video with alpha preserves 4 channels and exact pixels across bridge.
+    rgba_frames = _asymmetric_uint8_image(batch=3, height=8, width=12, channels=4)
+    alpha_mkv = _make_lossless_video_bytes(rgba_frames, fps=24.0)
+    alpha_digest = digest_bytes(alpha_mkv)
+    with vault.writer(alpha_digest) as writer:
+        writer.write(alpha_mkv)
+        writer.commit()
+    alpha_ref = AssetRef(alpha_digest, "alpha.mkv", len(alpha_mkv), resolver=vault)
+    alpha_video = video_from_source(alpha_ref)
+    assert cast(dict[str, object], alpha_video["probe"])["alpha"] is True
+    bridged_alpha = edited_image_from_video(alpha_video)
+    assert bridged_alpha.shape == (3, 8, 12, 4)
+    assert image_array_meta(bridged_alpha)["shape"] == (3, 8, 12, 4)
+    dis_alpha = cast(np.ndarray, disassemble_video(alpha_video)["images"])
+    np.testing.assert_array_equal(materialize_media(bridged_alpha, normalize=False), dis_alpha)
+    np.testing.assert_array_equal(
+        materialize_media(bridged_alpha, normalize=True),
+        cast(np.ndarray, image_input(dis_alpha)),
+    )
+
 
 # ---------------------------------------------------------------------------
 # 5. Published limits and pre-allocation rejection
@@ -603,6 +641,8 @@ def test_limits_and_bounds_reject_invalid_descriptions_before_allocation() -> No
 
 
 def test_pyav_vs_torch_resize_kernels_stay_distinct() -> None:
+    import av
+
     pixels = _asymmetric_uint8_image(batch=3, height=16, width=24, channels=3)
     torch_op = resize_edit(12, 8, method="bilinear", kernel="torch", antialias=False)
     pyav_op = resize_edit(12, 8, method="bilinear", kernel="pyav", antialias=False)
@@ -611,6 +651,44 @@ def test_pyav_vs_torch_resize_kernels_stay_distinct() -> None:
     assert t_out.shape == p_out.shape == (3, 8, 12, 3)
     # PyAV byte swscale and Torch float32 bilinear are distinct kernels.
     assert not np.array_equal(t_out, p_out)
+
+    # uint16 source with PyAV resize retains 16-bit precision for both compact and normalized reads.
+    rng = np.random.default_rng(20261205)
+    u16 = rng.integers(0, 65536, size=(2, 8, 12, 3), dtype=np.uint16)
+    pyav_small = resize_edit(6, 4, method="bilinear", kernel="pyav", antialias=False)
+    edited_u16 = edited_image_from_array(u16, edits=[pyav_small])
+    expected_u16 = np.stack(
+        [
+            av.VideoFrame.from_ndarray(frame, format="rgb48le")
+            .reformat(width=6, height=4, interpolation="BILINEAR")
+            .to_ndarray(format="rgb48le")
+            for frame in u16
+        ],
+        axis=0,
+    )
+    np.testing.assert_array_equal(materialize_media(edited_u16, normalize=False), expected_u16)
+    np.testing.assert_array_equal(
+        materialize_media(edited_u16, normalize=True),
+        expected_u16.astype(np.float32) / 65535.0,
+    )
+
+    # 2-channel gray-alpha IMAGE works with PyAV resize for both uint8 and uint16.
+    for arr_ga, fmt_ga in (
+        (rng.integers(0, 256, size=(1, 8, 12, 2), dtype=np.uint8), "rgba"),
+        (rng.integers(0, 65536, size=(1, 8, 12, 2), dtype=np.uint16), "rgba64le"),
+    ):
+        edited_ga = edited_image_from_array(arr_ga, edits=[pyav_small])
+        rgba_in = np.concatenate(
+            (np.repeat(arr_ga[..., :1], 3, axis=-1), arr_ga[..., 1:2]), axis=-1
+        )
+        rgba_out = (
+            av.VideoFrame.from_ndarray(np.ascontiguousarray(rgba_in[0]), format=fmt_ga)
+            .reformat(width=6, height=4, interpolation="BILINEAR")
+            .to_ndarray(format=fmt_ga)
+        )
+        expected_ga = np.concatenate((rgba_out[..., :1], rgba_out[..., 3:4]), axis=-1)[None, ...]
+        np.testing.assert_array_equal(materialize_media(edited_ga, normalize=False), expected_ga)
+
     # Explicit image alpha semantics survive edited wrap and materialization.
     rgba = annotate_image(
         _asymmetric_image(batch=2, height=10, width=14, channels=4), alpha="premultiplied"

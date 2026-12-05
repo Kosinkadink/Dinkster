@@ -818,7 +818,7 @@ def _apply_resize_pyav(
     is_u16 = frames.dtype == np.uint16
     is_u8 = frames.dtype == np.uint8
     depth = 16 if is_u16 else 8
-    has_alpha = channels == 4
+    has_alpha = channels in (2, 4)
     fmt = (
         ("rgba64le" if has_alpha else "rgb48le")
         if depth > 8
@@ -1016,9 +1016,10 @@ def apply_media_edits_eager(
 ) -> Any:
     """Reference eager evaluator: executes every edit sequentially in recorded order."""
     np = _numpy()
+    from .image_codec import copy_media_semantics
     from .storage import image_input, storage_array
 
-    arr = np.asarray(image_input(frames), dtype=np.float32) if normalize else storage_array(frames)
+    arr = storage_array(frames)
     if is_mask:
         if arr.ndim == 2:
             arr = arr[None, :, :]
@@ -1043,7 +1044,13 @@ def apply_media_edits_eager(
         mask_interpretation=mask_interpretation,
     )
     canonical_edits = cast("tuple[Mapping[str, object], ...]", facts["canonical_edits"])
-    result = arr
+    has_torch_resize = any(
+        e["op"] == "resize" and e.get("kernel", "torch") == "torch" for e in canonical_edits
+    )
+    if is_mask and has_torch_resize:
+        result = np.asarray(image_input(copy_media_semantics(frames, arr)), dtype=np.float32)
+    else:
+        result = arr
     for edit in canonical_edits:
         op = edit["op"]
         if op == "crop":
@@ -1081,4 +1088,6 @@ def apply_media_edits_eager(
                 result = np.tile(result, reps)
             else:
                 result = np.repeat(result, times, axis=0)
+    if normalize and result.dtype != np.float32:
+        result = np.asarray(image_input(copy_media_semantics(frames, result)), dtype=np.float32)
     return np.ascontiguousarray(result).copy()
