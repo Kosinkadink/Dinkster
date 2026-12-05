@@ -13,6 +13,7 @@ import numpy as np
 from dinkster_values import (
     MEDIA_MAX_BATCH,
     annotate_image,
+    coerce_audio,
     coerce_video,
     copy_media_semantics,
     effective_video_facts,
@@ -937,7 +938,9 @@ def temporal_extract_audio(value: Mapping[str, object], measured_end: Fraction) 
             sample_rate = frame.sample_rate
     if not chunks or sample_rate is None:
         return None
-    return {"waveform": np.concatenate(chunks, axis=1)[None], "sample_rate": sample_rate}
+    return coerce_audio(
+        {"waveform": np.concatenate(chunks, axis=1)[None], "sample_rate": sample_rate}
+    )
 
 
 __all__ = [
