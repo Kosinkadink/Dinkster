@@ -24,7 +24,11 @@ from dinkster_values import (
     render_mask_png,
     validate_image_encoded,
 )
-from dinkster_values.image_codec import normalize_image_png_request, read_npy_header
+from dinkster_values.image_codec import (
+    normalize_image_png_request,
+    normalize_mask_png_request,
+    read_npy_header,
+)
 from dinkster_values.image_edits import (
     ArrayPixelSource,
     EditedImage,
@@ -222,5 +226,7 @@ def register_mask_value_type(
             mime="image/png",
             render=render_mask_png,
             version=PNG_CONTAINER_VERSION,
-            parameters=(),
+            parameters=("batch",),
+            defaults={"batch": "0"},
+            normalize=normalize_mask_png_request,
         )

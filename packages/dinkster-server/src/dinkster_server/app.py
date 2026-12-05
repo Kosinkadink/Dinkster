@@ -220,7 +220,7 @@ import ipaddress
 import json
 import os
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -322,6 +322,7 @@ from dinkster_values import (
     ENGINE_JOB_SUBMISSION_LIMIT_BYTES,
     MEBIBYTE,
     InvalidRenditionRequest,
+    Rendition,
     RenditionUnavailable,
     TypeRegistry,
     UnresolvablePayload,
@@ -1315,6 +1316,10 @@ class ServerState:
         for problem in self.replacement_problems:
             _log.warning("replacement rule problem: %s", problem.message)
         self.hub = EventHub()
+        self._rendition_cache: OrderedDict[str, Rendition] = OrderedDict()
+        self._rendition_cache_bytes = 0
+        self._rendition_cache_max_entries = 64
+        self._rendition_cache_max_bytes = 16 * MEBIBYTE
         self.governor = governor
         # Leases exist exactly when a governor does: the broker adds TTL
         # mortality to reservations for holders on the other end of a wire.
@@ -2133,6 +2138,27 @@ class ServerState:
 
     def run_cache_key(self, run_id: str, node_id: str) -> str | None:
         return self._run_keys.get(run_id, {}).get(node_id)
+
+    def cached_rendition(self, key: str) -> Rendition | None:
+        cached = self._rendition_cache.get(key)
+        if cached is not None:
+            self._rendition_cache.move_to_end(key)
+        return cached
+
+    def store_rendition(self, key: str, rendition: Rendition) -> None:
+        if len(rendition.data) > self._rendition_cache_max_bytes:
+            return
+        previous = self._rendition_cache.pop(key, None)
+        if previous is not None:
+            self._rendition_cache_bytes -= len(previous.data)
+        self._rendition_cache[key] = rendition
+        self._rendition_cache_bytes += len(rendition.data)
+        while (
+            len(self._rendition_cache) > self._rendition_cache_max_entries
+            or self._rendition_cache_bytes > self._rendition_cache_max_bytes
+        ):
+            _, evicted = self._rendition_cache.popitem(last=False)
+            self._rendition_cache_bytes -= len(evicted.data)
 
     def _on_engine_event(self, event: EngineEvent) -> None:  # listener is sync
         if event.kind == "node_event" and event.detail.get("name") == PROGRESS_EVENT:
@@ -4348,9 +4374,35 @@ async def handle_value(request: web.Request) -> web.Response:
                 "Vary": "Authorization",
             },
         )
+    cacheable_thumbnail = not document_rendition and spec.kind in ("png", "frame", "poster")
+
+    async def _render_value() -> Rendition:
+        if spec.render_async is not None:
+            return await registry.render_async(value, spec.kind, normalized_parameters or None)
+        return await asyncio.to_thread(
+            registry.render, value, spec.kind, normalized_parameters or None
+        )
+
     try:
         if library is None:
-            rendition = await registry.render_async(value, spec.kind, normalized_parameters or None)
+            cached_rendition = state.cached_rendition(etag_value) if cacheable_thumbnail else None
+            if cached_rendition is not None:
+                rendition = cached_rendition
+            else:
+                rendering = asyncio.create_task(_render_value())
+                cancelled = False
+                while not rendering.done():
+                    try:
+                        await asyncio.wait({rendering})
+                    except asyncio.CancelledError:
+                        cancelled = True
+                if cancelled:
+                    if not rendering.cancelled():
+                        rendering.exception()
+                    raise asyncio.CancelledError
+                rendition = rendering.result()
+                if cacheable_thumbnail:
+                    state.store_rendition(etag_value, rendition)
         else:
             from dinkster_assets.scratch import hold_produced_vault
 
@@ -4364,21 +4416,27 @@ async def handle_value(request: web.Request) -> web.Response:
                     )
                 ):
                     raise AssetError("rendition source data is unavailable")
-                rendering = asyncio.create_task(
-                    registry.render_async(value, spec.kind, normalized_parameters or None)
+                cached_rendition = (
+                    state.cached_rendition(etag_value) if cacheable_thumbnail else None
                 )
-                cancelled = False
-                while not rendering.done():
-                    try:
-                        # Request cancellation must not interrupt a worker's source read.
-                        await asyncio.wait({rendering})
-                    except asyncio.CancelledError:
-                        cancelled = True
-                if cancelled:
-                    if not rendering.cancelled():
-                        rendering.exception()
-                    raise asyncio.CancelledError
-                rendition = rendering.result()
+                if cached_rendition is not None:
+                    rendition = cached_rendition
+                else:
+                    rendering = asyncio.create_task(_render_value())
+                    cancelled = False
+                    while not rendering.done():
+                        try:
+                            # Request cancellation must not interrupt a worker's source read.
+                            await asyncio.wait({rendering})
+                        except asyncio.CancelledError:
+                            cancelled = True
+                    if cancelled:
+                        if not rendering.cancelled():
+                            rendering.exception()
+                        raise asyncio.CancelledError
+                    rendition = rendering.result()
+                    if cacheable_thumbnail:
+                        state.store_rendition(etag_value, rendition)
                 if rendition.mime == IMAGE_DOCUMENT_MEDIA_TYPE:
                     if offer is None:
                         raise AssetError("rendition source has no retained publication")

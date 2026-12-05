@@ -1289,7 +1289,7 @@ class _Flattener:
             required=True,
             tooltip=choice.tooltip,
             label=choice.label,
-            accepts_edits=choice.accepts_edits,
+            accepts_edits=choice.accepts_edits or variant.accepts_edits,
         )
         self.flat.inputs.append(spec)
         self.flat.sites.append(InputSite(spec, tuple(self.frames)))

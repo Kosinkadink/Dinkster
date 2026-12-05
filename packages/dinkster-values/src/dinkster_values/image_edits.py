@@ -645,6 +645,12 @@ class EditedMedia:
     def max_stage_frame_pixels(self) -> int:
         return cast(int, self._facts["max_stage_frame_pixels"])
 
+    @property
+    def max_stage_frame_bytes(self) -> int:
+        """Window bound for one source/intermediate frame, including normalized samples."""
+        channels = 1 if self.kind == "mask" else cast(int, self.channels)
+        return self.max_stage_frame_pixels * channels * max(4, _dtype_itemsize(self.storage_dtype))
+
     def recipe_ram_bytes(self) -> int:
         """Small host-memory overhead for the recipe wrapper itself."""
         return 256 + len(self.edits) * 96
@@ -839,6 +845,7 @@ def edited_image_from_video(
     *,
     edits: Sequence[Mapping[str, object]] = (),
     semantics: Mapping[str, object] | None = None,
+    exact_frame_count: int | None = None,
 ) -> EditedImage:
     """Bridge a file-backed VIDEO v2 value into an EditedImage without decoding pixels."""
     from .video_codec import coerce_video
@@ -862,6 +869,12 @@ def edited_image_from_video(
     if raw_count is None:
         raise ValueError("edited_image_from_video requires a probed frame_count")
     total_frames = cast(int, raw_count)
+    if exact_frame_count is not None:
+        if type(exact_frame_count) is not int or exact_frame_count < 1:
+            raise ValueError("exact_frame_count must be a positive integer")
+        total_frames = exact_frame_count
+        # Source bounds must use the measured count even when the probe underestimated it.
+        probe = {**probe, "frame_count": total_frames}
     fps_val = probe.get("fps")
     rate = seconds(fps_val, "probe fps") if fps_val is not None else None
     duration_val = probe.get("duration")
@@ -1605,8 +1618,7 @@ def materialize_media(
         return copy_media_semantics(value, empty) if value.semantics else empty
 
     # Ensure reader window budget accommodates at least one frame up to MEDIA_MAX_WINDOW_BYTES.
-    c = 1 if is_mask else cast(int, value.channels)
-    single_stage = value.max_stage_frame_pixels * c * 4
+    single_stage = value.max_stage_frame_bytes
     effective_window = min(MEDIA_MAX_WINDOW_BYTES, max(chunk_bytes, single_stage))
     if single_stage > MEDIA_MAX_WINDOW_BYTES:
         raise ValueError(

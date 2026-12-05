@@ -3,14 +3,23 @@
 from __future__ import annotations
 
 import io
+import math
 from collections.abc import Buffer, Mapping
 from contextlib import closing
 from fractions import Fraction
 from typing import cast
 
-from dinkster_values import coerce_video, edit_video, effective_video_facts
+from dinkster_values import (
+    MEDIA_DEFAULT_WINDOW_BYTES,
+    EditedImage,
+    coerce_video,
+    edit_video,
+    effective_video_facts,
+    open_media_window,
+)
 from dinkster_values.image_codec import render_image_png
 from dinkster_values.registry import InvalidRenditionRequest, Rendition, RenditionUnavailable
+from dinkster_values.video_edits import mapping
 
 from .runtime import iter_video_pixels, save_video_stream
 
@@ -89,14 +98,35 @@ def render_frame(obj: object, parameters: Mapping[str, str]) -> Rendition:
     target = int(selector) if time is None else None
     selected = None
     try:
-        with closing(iter_video_pixels(obj)) as frames:
-            for index, (timestamp, pixels) in enumerate(frames):
-                # A picture stays on screen until the next presentation timestamp.
-                if time is not None and float(timestamp) > float(time) and selected is not None:
-                    break
-                selected = (index, timestamp, pixels.copy())
-                if target is not None and index >= target:
-                    break
+        value = coerce_video(obj)
+        if (
+            "components" in value
+            and not value["edits"]
+            and isinstance(mapping(value["components"], "components")["images"], EditedImage)
+        ):
+            components = mapping(value["components"], "components")
+            images = cast(EditedImage, components["images"])
+            rate = cast(Fraction, components["fps"])
+            batch = images.batch_size
+            if batch is not None and batch > 0:
+                if time is not None:
+                    idx = min(batch - 1, max(0, math.floor(time * rate)))
+                else:
+                    assert target is not None
+                    idx = min(batch - 1, target)
+                window_bytes = max(MEDIA_DEFAULT_WINDOW_BYTES, images.max_stage_frame_bytes)
+                with open_media_window(images, max_window_bytes=window_bytes) as reader:
+                    frame_batch = reader.read(idx, 1, normalize=True)
+                selected = (idx, Fraction(idx) / rate, frame_batch[0])
+        else:
+            with closing(iter_video_pixels(value)) as frames:
+                for index, (timestamp, pixels) in enumerate(frames):
+                    # A picture stays on screen until the next presentation timestamp.
+                    if time is not None and float(timestamp) > float(time) and selected is not None:
+                        break
+                    selected = (index, timestamp, pixels.copy())
+                    if target is not None and index >= target:
+                        break
     except (ImportError, OSError, ValueError) as error:
         raise RenditionUnavailable(f"video frame could not be decoded: {error}") from error
     if selected is None:

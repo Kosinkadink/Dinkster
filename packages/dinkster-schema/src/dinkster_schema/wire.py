@@ -2521,6 +2521,7 @@ def body_row_to_wire(row: body.BodyRow | body.Use, wire_version: int) -> dict[st
                     "type": type_expr_to_wire(variant.type, wire_version),
                     "rows": _rows_to_wire(variant.rows, wire_version),
                     **({"tooltip": variant.tooltip} if variant.tooltip else {}),
+                    **({"acceptsEdits": True} if variant.accepts_edits else {}),
                 }
                 for variant in row.variants
             ]
@@ -2734,7 +2735,9 @@ def body_row_from_wire(data: dict[str, Any], wire_version: int) -> body.BodyRow 
             for raw in _expect_list(rest["variants"], "typeChoice.variants"):
                 variant = _expect_object(raw, "typeChoice.variants")
                 _reject_unknown_fields(
-                    variant, frozenset({"key", "type", "rows", "tooltip"}), "typeChoice.variants"
+                    variant,
+                    frozenset({"key", "type", "rows", "tooltip", "acceptsEdits"}),
+                    "typeChoice.variants",
                 )
                 variants.append(
                     body.Variant(
@@ -2747,6 +2750,9 @@ def body_row_from_wire(data: dict[str, Any], wire_version: int) -> body.BodyRow 
                             variant.get("rows", []), "typeChoice.variants.rows", wire_version
                         ),
                         _expect_str(variant.get("tooltip", ""), "typeChoice.variants.tooltip"),
+                        accepts_edits=_expect_bool(
+                            variant.get("acceptsEdits", False), "typeChoice.variants.acceptsEdits"
+                        ),
                     )
                 )
         return body.TypeChoice(
