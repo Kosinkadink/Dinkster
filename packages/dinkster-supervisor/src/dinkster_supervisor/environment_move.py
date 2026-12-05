@@ -30,7 +30,13 @@ from .environment_collection import recover_store_collection
 from .environment_constraints import requirement_hashes
 from .environment_generations import build_generation, link_file, pack_operation, verify_base_inputs
 from .environment_progress import preparation_progress
-from .environment_runtime import engine_assignments, require_idle, start_engine, stop_engine
+from .environment_runtime import (
+    engine_assignments,
+    record_stopped_engine,
+    require_idle,
+    start_engine,
+    stop_engine,
+)
 from .environment_state import (
     EnvironmentError,
     Generation,
@@ -530,6 +536,15 @@ def _resume(root: Path, journal: Journal) -> None:
                 tuple(cast("list[str]", binding["gpus"])),
                 sandbox_packs=binding.get("sandboxPacks") is True,
             )
+        elif not binding.get("healthProbe"):
+            record_stopped_engine(
+                root,
+                journal.target,
+                cast("str", binding["name"]),
+                cast("int", binding["port"]),
+                tuple(cast("list[str]", binding["gpus"])),
+                sandbox_packs=binding.get("sandboxPacks") is True,
+            )
 
 
 def _move_authorization(path: Path, journal: Journal) -> dict[str, object] | None:
@@ -666,6 +681,11 @@ def _relocated_library_files(target: Path, target_library: Path) -> set[str]:
             "records.sqlite-journal",
             "library-format.json",
             "mounts.toml",
+            "vault/.produced-assets.sqlite",
+            "vault/.produced-assets.sqlite-wal",
+            "vault/.produced-assets.sqlite-shm",
+            "vault/.produced-assets.sqlite-journal",
+            "vault/.leases/.produced-collection/gate.lock",
         )
     }
 
@@ -694,8 +714,29 @@ def _owned_target_file(
         expected = cast("dict[str, str]", recorded)
         if expected.get(name) == identity:
             return True
-        if Path(name).is_relative_to(f"engine-state/{journal.target}"):
+        if name == "environment-id" and name not in expected:
             return True
+        started = {
+            cast("str", binding["name"])
+            for binding in journal.bindings
+            if binding["running"] or binding.get("healthProbe")
+        }
+        if Path(name).is_relative_to(f"engine-state/{journal.target}") or any(
+            Path(name).is_relative_to(f"engine-state/{engine}")
+            or name in {f"node-tables/{engine}.json", f"node-tables/.{engine}.json.pending"}
+            for engine in started
+        ):
+            return True
+        if relocating:
+            leases = (
+                Path(cast("str", relocation["targetLibrary"])).relative_to(target)
+                / "vault/.leases/.produced-collection"
+            )
+            if (
+                Path(name).parent == leases
+                and re.fullmatch(r"owner-[a-f0-9]{32}\.lock", Path(name).name) is not None
+            ):
+                return True
         return name in library_files
     source_files = cast("dict[str, str]", relocation.get("sourceFiles", {}))
     if source_files.get(name) == identity:
@@ -769,7 +810,23 @@ def _recover(path: Path) -> None:
                 "targetLibrary"
             ):
                 retained.add(Path(cast("str", relocation["targetLibrary"])))
-            _remove_data(target, retained=retained, files=files)
+            runtime = target / "runtime"
+            runtime_files: dict[str, str] = {}
+            if os.path.lexists(runtime):
+                for entry in (runtime, *runtime.rglob("*")):
+                    if entry.is_symlink() or entry.is_junction():
+                        raise EnvironmentError("move destination runtime must not be linked")
+                    if entry.is_file() and not _retained_lock(entry.name):
+                        runtime_files[entry.relative_to(target).as_posix()] = ""
+            _remove_data(target, retained=retained, files=files | runtime_files)
+            if runtime.is_dir():
+                for directory in sorted(
+                    (runtime, *(entry for entry in runtime.rglob("*") if entry.is_dir())),
+                    key=lambda entry: len(entry.parts),
+                    reverse=True,
+                ):
+                    if not any(directory.iterdir()):
+                        directory.rmdir()
             journal = replace(journal, stage="rolled-back")
             journal.write(path)
             journal.write(marker)
@@ -837,6 +894,7 @@ def recover_moves(root: Path) -> None:
             Path(cast("str", cast("dict[str, object]", discovered.relocation)[key]))
             for key in ("sourceStore", "targetStore")
         }
+        registry_path().parent.mkdir(parents=True, exist_ok=True)
         with ExitStack() as locks:
             locks.enter_context(writer_lock(registry_path().parent))
             for store in sorted(stores, key=lambda path: os.path.normcase(str(path))):
@@ -903,16 +961,35 @@ def _prepare(plan: MovePlan, path: Path, journal: Journal) -> None:
                     assert lock.fd is not None
                     os.fsync(lock.fd)
             _sync_tree(reservation)
+            held_identities: dict[str, tuple[int, int]] = {}
+            if relocating and os.name == "nt":
+                owner = owners["targetLibrary"]
+                for name, lock in (("gate", owner.gate), ("lifetime", owner.lifetime)):
+                    assert lock.fd is not None
+                    before = os.fstat(lock.fd)
+                    held_identities[name] = (before.st_dev, before.st_ino)
+                # Windows forbids renaming an ancestor directory while any child handle is open.
+                owner.lifetime.release()
+                owner.gate.release()
             durable_rename(reservation, target, replace_existing=False)
             if relocating:
                 owner = owners["targetLibrary"]
                 owner.root = plan.target_library
                 owner.gate.path = owner.root / "records-format.lock"
                 owner.lifetime.path = owner.root / "records-lifetime.lock"
-                for lock in (owner.gate, owner.lifetime):
+                if os.name == "nt":
+                    owner.gate.acquire(owner.deadline, existing=True)
+                    owner.lifetime.acquire(owner.deadline, existing=True)
+                    assert owner.gate.fd is not None
+                    if read_state(owner.gate.fd) != owner.state:
+                        raise EnvironmentError("published library coordination state changed")
+                for name, lock in (("gate", owner.gate), ("lifetime", owner.lifetime)):
                     assert lock.fd is not None
                     held, current = os.fstat(lock.fd), lock.path.stat(follow_symlinks=False)
-                    if (held.st_dev, held.st_ino) != (current.st_dev, current.st_ino):
+                    identity = (held.st_dev, held.st_ino)
+                    if identity != (current.st_dev, current.st_ino) or (
+                        name in held_identities and identity != held_identities[name]
+                    ):
                         raise EnvironmentError("published library coordination identity changed")
             _checked_move(path, journal)
         journal = replace(

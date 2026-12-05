@@ -4030,13 +4030,30 @@ def test_library_pause_status_cli_wait_and_disconnected_write_messages(
             assert str(blocked_admission.value) == (
                 "Library update did not start: it is still in use. Nothing was changed."
             )
-        # Drain-blocked update restores ordinary state on records-format.lock.
-        with pytest.raises(LibraryError) as blocked_drain:
-            with Coordination(library, deadline=time.monotonic() + 0.05).maintenance("update"):
+        # Drain-blocked update emits one CLI wait line when DINKSTER_LIBRARY_WAIT_NOTICE=1,
+        # stays silent without it, and restores ordinary state on records-format.lock.
+        import io
+        from contextlib import redirect_stderr
+
+        captured = io.StringIO()
+        with redirect_stderr(captured), pytest.raises(LibraryError) as blocked_drain:
+            with Coordination(
+                library,
+                environment={"DINKSTER_LIBRARY_WAIT_NOTICE": "1"},
+                deadline=time.monotonic() + 0.05,
+            ).maintenance("update"):
                 pass
+        assert captured.getvalue() == "Waiting for the library update to finish...\n"
         assert str(blocked_drain.value) == (
             "Library update did not start: it is still in use. Nothing was changed."
         )
+        silent = io.StringIO()
+        with redirect_stderr(silent), pytest.raises(LibraryError):
+            with Coordination(
+                library, environment={}, deadline=time.monotonic() + 0.05
+            ).maintenance("migration"):
+                pass
+        assert silent.getvalue() == ""
     finally:
         warm_records.close()
     with LibraryClient(library) as after_blocked_drain:
