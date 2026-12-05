@@ -1471,6 +1471,21 @@ def test_temporal_video_composition_keeps_partial_last_interval_and_operation_or
     base = assemble_video(
         pixels, fps=Fraction(10), audio={"waveform": waveform, "sample_rate": 100}
     )
+    trimmed_reverse = edit_video(
+        edit_video(base, {"trim": {"start_time": Fraction(1, 20), "duration": Fraction(4, 25)}}),
+        {"reverse": {}},
+    )
+    trimmed_frames = list(iter_video_pixels(trimmed_reverse))
+    assert [time for time, _ in trimmed_frames] == [Fraction(0), Fraction(1, 100)]
+    np.testing.assert_array_equal(np.stack([frame for _, frame in trimmed_frames]), pixels[[2, 1]])
+    assert effective_video_facts(trimmed_reverse)["duration"] is None
+    assert disassemble_video(trimmed_reverse)["duration"] == 0.11
+    np.testing.assert_array_equal(
+        np.concatenate(
+            [frame.to_ndarray() for _, frame in iter_video_audio(trimmed_reverse)], axis=1
+        ),
+        waveform[0, :, 10:21][:, ::-1],
+    )
     resampled = edit_video(base, {"resample_fps": {"fps": Fraction(5)}})
     last_only = edit_video(resampled, {"select_range": {"start": 2, "stop": 3}})
     assert effective_video_facts(last_only)["duration"] == Fraction(1, 10)

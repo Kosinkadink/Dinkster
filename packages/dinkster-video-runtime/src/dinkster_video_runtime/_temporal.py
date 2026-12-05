@@ -851,7 +851,7 @@ def temporal_audio_frames(
         prefix_facts = effective_video_facts(prefix)
         if prefix_facts["duration"] is None:
             raise ValueError("reverse with audio='follow' requires a known duration")
-        _, clip_end = _measure_clip_span(prefix)
+        clip_start, clip_end = _measure_clip_span(prefix)
 
         def _run_reverse_audio() -> Generator[tuple[Fraction, Any]]:
             offsets: list[int] = []
@@ -861,10 +861,10 @@ def temporal_audio_frames(
             with (
                 tempfile.TemporaryFile(mode="w+b") as spool,
                 closing(
-                    _fit_audio(
-                        temporal_audio_frames(prefix, index),
+                    _trim_audio_stream(
+                        _fit_audio(temporal_audio_frames(prefix, index), clip_end, pad=True),
+                        clip_start,
                         clip_end,
-                        pad=True,
                     )
                 ) as src,
             ):

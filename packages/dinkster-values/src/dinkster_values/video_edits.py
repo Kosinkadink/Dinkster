@@ -434,7 +434,7 @@ def effective_video_facts(
             params = mapping(edit[op], "trim")
             if set(params) - {"start_time", "duration"}:
                 raise ValueError("trim contains unknown fields")
-            _, length = trim_window(
+            start, length = trim_window(
                 length,
                 params.get("start_time", 0),
                 params.get("duration", 0),
@@ -442,6 +442,8 @@ def effective_video_facts(
             )
             count = math.ceil(length * rate) if length is not None and rate else None
             count_kind = "estimated" if count is not None else "unknown"
+            constant_rate = constant_rate and rate is not None and (start * rate).denominator == 1
+            exact_duration = exact_duration and constant_rate
         elif op == "crop":
             _, _, width, height = crop_rectangle(width, height, mapping(edit[op], "crop"))
         elif op == "scale":
@@ -501,6 +503,8 @@ def effective_video_facts(
                 raise ValueError(f"reverse frame count exceeds allowed maximum {MEDIA_MAX_BATCH}")
             if not exact_duration:
                 length = None
+            if not constant_rate:
+                rate = None
             if constant_rate and rate is not None and length is not None and count is not None:
                 if length * rate != count:
                     constant_rate = False
