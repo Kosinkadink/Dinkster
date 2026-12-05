@@ -70,6 +70,8 @@ MODEL_INFO = [
             {**PERSPECTIVE, "extension": {"label": "source", "nested": [1, 2]}},
         ),
         (LOAD3D_CAMERA_TYPE, ORTHOGRAPHIC, ORTHOGRAPHIC),
+        (LOAD3D_CAMERA_TYPE, [ORTHOGRAPHIC, ORTHOGRAPHIC], [ORTHOGRAPHIC, ORTHOGRAPHIC]),
+        (LOAD3D_CAMERA_TYPE, [], []),
         (LOAD3D_MODEL_INFO_TYPE, MODEL_INFO, MODEL_INFO),
         (LOAD3D_MODEL_INFO_TYPE, [], []),
         (LOAD3D_CAMERA_TYPE, None, None),
@@ -86,6 +88,20 @@ def test_camera_metadata_json_renditions(type_id: str, value: object, expected: 
     assert rendered.mime == "application/json"
     assert json.loads(rendered.data) == expected
     assert registry.render(wrapped).data == rendered.data
+
+
+def test_camera_lists_round_trip_in_order_and_reject_invalid_members() -> None:
+    registry = TypeRegistry()
+    register_types(registry)
+    spec = registry.spec(LOAD3D_CAMERA_TYPE)
+    cameras = [PERSPECTIVE, {**ORTHOGRAPHIC, "up": {"x": 0.0, "y": 0.0, "z": -1.0}}]
+    encoded = spec.encode(cameras)
+    assert spec.decode(encoded) == cameras
+    assert spec.fingerprint is not None
+    assert spec.fingerprint(cameras) != spec.fingerprint(cameras[::-1])
+    for invalid in ([PERSPECTIVE, None], [PERSPECTIVE, {}], [[PERSPECTIVE]]):
+        with pytest.raises(ValueError):
+            spec.encode(invalid)
 
 
 class CameraSource(Node):

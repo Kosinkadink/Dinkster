@@ -237,8 +237,21 @@ def _probe(obj: object, *, components: bool) -> dict[str, object]:
 
 def _component_properties(obj: object) -> dict[str, object]:
     components = dict(mapping(obj, "VIDEO components"))
-    if set(components) != {"images", "audio", "fps", "bit_depth", "color_space", "color"}:
+    if set(components) - {"chroma_subsampling"} != {
+        "images",
+        "audio",
+        "fps",
+        "bit_depth",
+        "color_space",
+        "color",
+    }:
         raise ValueError("invalid VIDEO components fields")
+    if "chroma_subsampling" in components and components["chroma_subsampling"] not in (
+        "444",
+        "422",
+        "420",
+    ):
+        raise ValueError("invalid VIDEO chroma_subsampling")
     rate = seconds(components["fps"], "components fps")
     if rate <= 0:
         raise ValueError("components fps must be positive")

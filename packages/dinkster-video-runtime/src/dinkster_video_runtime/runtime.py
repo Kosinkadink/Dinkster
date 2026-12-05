@@ -5,6 +5,7 @@ from __future__ import annotations
 import heapq
 import io
 import itertools
+import logging
 import math
 import tempfile
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
@@ -76,6 +77,7 @@ def assemble_video(
     audio: object = None,
     bit_depth: str = "auto",
     color_space: str | None = None,
+    chroma_subsampling: str | None = None,
 ) -> dict[str, object]:
     """Retain component storage or recorded edits; declaring a VIDEO never invokes an encoder."""
     import numpy as np
@@ -124,6 +126,7 @@ def assemble_video(
                 "bit_depth": depth,
                 "color_space": color_space,
                 "color": color,
+                **({"chroma_subsampling": chroma_subsampling} if chroma_subsampling else {}),
             },
             "edits": [],
         }
@@ -1449,8 +1452,10 @@ def save_video_stream(
         else codec
     )
     name = "hevc" if name == "h265" else name
-    if source_components and (kind not in ("mp4", "mkv", "webm") or name not in ("h264", "av1")):
-        raise ValueError("source component encoding requires MP4/MKV/WebM and H.264/AV1")
+    if source_components and (
+        kind not in ("mp4", "mkv", "webm", "mov") or name not in ("h264", "av1", "prores")
+    ):
+        raise ValueError("source component encoding requires MP4/MKV/WebM/MOV and H.264/AV1/ProRes")
     if source_components and kind == "webm" and name != "av1":
         raise ValueError("WebM output requires the AV1 codec")
     from dinkster_values.video_codec import VIDEO_CONTAINERS, video_rendition_mime
@@ -1632,8 +1637,10 @@ def save_video_stream(
     encoder = _ENCODERS.get(name, "prores_ks" if name == "prores" else name)
     formats: set[str]
     try:
-        formats = {item.name for item in av.Codec(encoder, "w").video_formats or ()}
+        encoder_formats = av.Codec(encoder, "w").video_formats or ()
+        formats = {item.name for item in encoder_formats}
     except UnknownCodecError:
+        encoder_formats = ()
         formats = set()
     pixel_format = (
         "yuva420p" if alpha and not source_components else "yuv420p10le" if depth > 8 else "yuv420p"
@@ -1651,6 +1658,35 @@ def save_video_stream(
         pixel_format = (
             ("rgba64le" if alpha else "rgb48le") if depth > 8 else "bgra" if alpha else "bgr0"
         )
+    chroma = mapping(value.get("components", {}), "components").get("chroma_subsampling")
+    if chroma is None and source_components and name == "prores":
+        chroma = "444"
+    if chroma is not None and name in (*_ENCODERS, "prores"):
+        order = ("444", "422", "420")
+        supported = {
+            mode: [
+                item
+                for item in encoder_formats
+                if item.name.startswith((f"yuv{mode}p", f"yuva{mode}p"))
+                and item.name.endswith(("p", "le"))
+            ]
+            for mode in order
+        }
+        supported = {mode: items for mode, items in supported.items() if items}
+        selected = min(supported, key=lambda mode: abs(order.index(mode) - order.index(chroma)))
+        if selected != chroma:
+            logging.warning(
+                "%s does not support %s chroma; saving as %s", encoder, chroma, selected
+            )
+        candidates = supported[selected]
+        save_alpha = alpha and any(item.name.startswith("yuva") for item in candidates)
+        by_depth = {
+            item.components[0].bits: item.name
+            for item in candidates
+            if item.name.startswith("yuva") == save_alpha
+        }
+        selected_depth = max((bits for bits in by_depth if bits <= depth), default=min(by_depth))
+        pixel_format = by_depth[selected_depth]
     source_format = probe["pix_fmt"]
     if (
         codec == "auto"
@@ -1919,12 +1955,19 @@ def save_video_stream(
                     samples = cast(np.ndarray, item)
                     if not np.issubdtype(samples.dtype, np.floating):
                         samples = cast(np.ndarray, image_input(samples))
-                    if depth > 8:
+                    save_alpha = any(component.is_alpha for component in pixel.components)
+                    if not save_alpha:
+                        samples = samples[..., :3]
+                    if pixel.components[0].bits > 8:
                         pixels = np.clip(samples.astype(np.float32) * 65535, 0, 65535).astype("<u2")
-                        frame = av.VideoFrame.from_ndarray(pixels, format="rgb48le")
+                        frame = av.VideoFrame.from_ndarray(
+                            pixels, format="rgba64le" if save_alpha else "rgb48le"
+                        )
                     else:
                         pixels = np.clip(samples * 255, 0, 255).astype(np.uint8)
-                        frame = av.VideoFrame.from_ndarray(pixels, format="rgb24")
+                        frame = av.VideoFrame.from_ndarray(
+                            pixels, format="rgba" if save_alpha else "rgb24"
+                        )
                 else:
                     frame = cast(Any, item)
                 frame = frame.reformat(

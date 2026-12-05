@@ -339,6 +339,22 @@ def _source_style_video(
     return output.getvalue()
 
 
+@pytest.mark.parametrize("chroma", ["444", "422", "420"])
+@pytest.mark.parametrize("depth", [8, 10])
+def test_component_chroma_survives_transport_and_controls_encoded_color_resolution(
+    chroma: str, depth: int
+) -> None:
+    images = np.random.default_rng(785).random((2, 32, 64, 3), dtype=np.float32)
+    value = assemble_video(images, fps=7, bit_depth=str(depth), chroma_subsampling=chroma)
+    restored = decode_video(encode_video(value))
+    output = io.BytesIO()
+    save_video_stream(restored, output, container="mkv", codec="h264", source_components=True)
+    with av.open(io.BytesIO(output.getvalue()), mode="r") as container:
+        stream = container.streams.video[0]
+        assert stream.pix_fmt == f"yuv{chroma}p" + ("10le" if depth == 10 else "")
+        assert len(list(container.decode(video=0))) == 2
+
+
 @pytest.mark.parametrize(
     ("depth", "color", "crf", "preset"),
     [(8, "sRGB", None, None), (10, "HDR PQ", 18.5, "slow")],
