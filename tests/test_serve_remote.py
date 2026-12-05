@@ -569,23 +569,40 @@ def test_remote_vision_provider_preflights_with_consent_and_reports_actual_execu
         async def serve_model(_request: web.Request) -> web.Response:
             nonlocal source_requests
             source_requests += 1
+            if _request.path == "/model.bin":
+                raise web.HTTPNotFound()
             return web.Response(body=model_bytes)
 
         source_app = web.Application()
         source_app.router.add_get("/model.bin", serve_model)
+        source_app.router.add_get("/alternate.bin", serve_model)
         source = TestServer(source_app)
         await source.start_server()
         owner_manifest, provider_manifest = _write_vision_provider_packs(tmp_path / "packs")
+        preview_bytes = b"provider-preview"
+        (provider_manifest.parent / "assets" / "preview.bin").write_bytes(preview_bytes)
         provider_manifest.write_text(
-            provider_manifest.read_text(encoding="utf-8").replace(
+            provider_manifest.read_text(encoding="utf-8")
+            .replace(
                 'file = "assets/model.bin"',
                 f'urls = ["{source.make_url("/model.bin")}"]',
-            ),
+            )
+            .replace('artifacts = ["model"]', 'artifacts = ["model", "preview"]')
+            + f'''\n[[pack.assets]]
+id = "preview"
+name = "Provider preview"
+kind = "media/image"
+digest = "{digest_bytes(preview_bytes)}"
+file = "assets/preview.bin"
+''',
             encoding="utf-8",
         )
         daemon_root = tmp_path / "daemon"
         daemon_root.mkdir()
         daemon_vault = daemon_root / "vault"
+        with AssetVault(daemon_vault).writer(digest_bytes(preview_bytes)) as writer:
+            writer.write(preview_bytes)
+            writer.commit()
         proc, host, port = await start_service(
             provider_manifest,
             daemon_root,
@@ -602,7 +619,7 @@ def test_remote_vision_provider_preflights_with_consent_and_reports_actual_execu
                 await composer.add_remote(spec)
                 remote = composer._remotes["box1"].worker
                 assert remote.vision_providers is not None
-                assert remote.vision_providers[0].artifacts == ("model",)
+                assert remote.vision_providers[0].artifacts == ("model", "preview")
                 assert remote.generation_providers == ()
 
                 composition = composer.composition
@@ -654,6 +671,7 @@ def test_remote_vision_provider_preflights_with_consent_and_reports_actual_execu
                 license_body = await license_refused.json()
                 assert license_refused.status == 409, license_body
                 assert license_body["error"] == "model-license-required"
+                assert [model["name"] for model in license_body["models"]] == ["Test model"]
                 assert license_body["models"][0]["category"] == "unknown"
                 assert source_requests == 0
                 assert not AssetVault(daemon_vault).has(model_digest)
@@ -666,6 +684,22 @@ def test_remote_vision_provider_preflights_with_consent_and_reports_actual_execu
                 assert warning_body["error"] == "model-license-required"
                 rules.acknowledge("local", [item["token"] for item in warning_body["models"]])
 
+                body["assetSources"] = {model_digest: [str(source.make_url("/alternate.bin"))]}
+                changed_source = await client.post(
+                    "/api/jobs", json={**body, "acquireAssets": [model_digest]}
+                )
+                changed_source_body = await changed_source.json()
+                assert changed_source.status == 409, changed_source_body
+                assert changed_source_body["error"] == "model-license-required"
+                assert (
+                    changed_source_body["models"][0]["token"] != warning_body["models"][0]["token"]
+                )
+                assert source_requests == 0
+                assert not AssetVault(daemon_vault).has(model_digest)
+                rules.acknowledge(
+                    "local", [item["token"] for item in changed_source_body["models"]]
+                )
+
                 refused = await client.post("/api/jobs", json=body)
                 refused_body = await refused.json()
                 assert refused.status == 409, refused_body
@@ -676,7 +710,10 @@ def test_remote_vision_provider_preflights_with_consent_and_reports_actual_execu
                             "digest": model_digest,
                             "name": "Test model",
                             "status": "missing",
-                            "sources": [str(source.make_url("/model.bin"))],
+                            "sources": [
+                                str(source.make_url("/model.bin")),
+                                str(source.make_url("/alternate.bin")),
+                            ],
                             "fetchable": True,
                         }
                     ],
@@ -701,7 +738,7 @@ def test_remote_vision_provider_preflights_with_consent_and_reports_actual_execu
                     "provider": "depth-provider",
                     "pack": "depth-provider",
                 }
-                assert source_requests == 1
+                assert source_requests == 2
                 assert AssetVault(daemon_vault).has(model_digest)
 
                 rules.update(
@@ -712,7 +749,7 @@ def test_remote_vision_provider_preflights_with_consent_and_reports_actual_execu
                 )
                 assert held_refused.status == 409, await held_refused.text()
                 assert (await held_refused.json())["error"] == "model-license-required"
-                assert source_requests == 1
+                assert source_requests == 2
                 rules.update(
                     {"commercial": "allow", "non-commercial": "warn", "unknown": "allow"}, 3
                 )
@@ -729,7 +766,7 @@ def test_remote_vision_provider_preflights_with_consent_and_reports_actual_execu
                 changed_error = changed_job["error"]
                 assert isinstance(changed_error, dict)
                 assert "Model license refused" in changed_error["message"]
-                assert source_requests == 1
+                assert source_requests == 2
                 rules.update(
                     {"commercial": "allow", "non-commercial": "warn", "unknown": "allow"}, 5
                 )
@@ -755,7 +792,7 @@ def test_remote_vision_provider_preflights_with_consent_and_reports_actual_execu
                 assert "provider assets disappeared after job admission" in message
                 assert model_digest in message
                 assert "resubmit the job" in message
-                assert source_requests == 1
+                assert source_requests == 2
             finally:
                 if client is not None:
                     await client.close()

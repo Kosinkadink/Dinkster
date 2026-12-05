@@ -232,9 +232,11 @@ from aiohttp.web_response import ContentCoding
 from dinkster_assets import (
     AssetError,
     AssetIntegrityError,
+    AssetNeed,
     DeclaredAsset,
     LibraryStore,
     MountsError,
+    RemoteSource,
     asset_selection_options,
     digest_bytes,
     is_digest,
@@ -3775,6 +3777,26 @@ async def handle_submit(request: web.Request) -> web.Response:
                 {"error": "assets-missing", "assets": missing_names}, status=409
             )
         execution = state.place_execution(execution, placement)
+        if (remote_model_needs := execution.remote_model_needs) is not None and hinted_sources:
+            source_hints = {digest: tuple(urls) for digest, urls in hinted_sources.items()}
+
+            def review_remote_sources(current: Graph) -> list[dict[str, object]]:
+                needs: list[dict[str, object]] = []
+                for wire in remote_model_needs(current):
+                    need = AssetNeed.from_wire(wire)
+                    sources = tuple(
+                        dict.fromkeys(
+                            (
+                                *need.sources,
+                                *(RemoteSource(url) for url in source_hints.get(need.digest, ())),
+                            )
+                        )
+                    )
+                    needs.append(replace(need, sources=sources).to_wire())
+                return needs
+
+            # Queued and resolved-input review must retain the admitted source set.
+            execution = replace(execution, remote_model_needs=review_remote_sources)
         if asset_folders is not None:
             execution = replace(execution, asset_folders=asset_folders)
         execution_graph = graph

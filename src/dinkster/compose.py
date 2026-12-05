@@ -3841,6 +3841,7 @@ class ServingComposer:
             for worker, asset_ids in requirements.values()
             for asset in worker.declared_assets
             if asset.id in asset_ids
+            and (not asset.need.kind or asset.need.kind.startswith("model/"))
         ]
 
     async def _preflight_provider_assets(
