@@ -41,9 +41,17 @@ not a second media atom. The source-backed runtime form is:
 {
   source: AssetRef | bytes,
   probe: VideoProbe,
-  edits: [VideoEditOperation, ...]
+  edits: [VideoEditOperation, ...],
+  complete_audio?: AUDIO,
+  complete_audio_start?: integer
 }
 ```
+
+An optional complete soundtrack starts in presentation time after the first
+`complete_audio_start` edits. Later edits transform it with the pictures. The
+index is in `[0, len(edits)]`; older records without the index attach after all
+recorded edits. Audio selection against VFR pictures resolves the actual frame
+timestamps during execution, not the source's average rate.
 
 The deferred alternative replaces `source` with:
 

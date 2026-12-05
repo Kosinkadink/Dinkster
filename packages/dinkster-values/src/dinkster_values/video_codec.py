@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import json
-import math
 import struct
 from collections.abc import Callable, Mapping
 from fractions import Fraction
 from typing import Any, Protocol, cast, runtime_checkable
 
 from .audio_codec import (
-    append_audio_edit,
     audio_encoded_meta,
     audio_meta,
     bind_audio_sources,
@@ -33,11 +31,9 @@ from .storage import BFLOAT16_FIELD, array_storage_meta, storage_dtype
 from .video_edits import (
     VIDEO_TREE_CLIP_LIMIT,
     effective_video_facts,
-    frame_window,
     integer,
     mapping,
     seconds,
-    trim_window,
     validate_video_reinterpret_fps,
     validate_video_repeat,
     validate_video_resample_fps,
@@ -328,7 +324,14 @@ def coerce_video(obj: object) -> dict[str, object]:
         return result
     if ("source" in value) == ("components" in value):
         raise ValueError("VIDEO requires exactly one of source and components")
-    if set(value) - {"source", "components", "probe", "edits", "complete_audio"}:
+    if set(value) - {
+        "source",
+        "components",
+        "probe",
+        "edits",
+        "complete_audio",
+        "complete_audio_start",
+    }:
         raise ValueError("VIDEO contains unknown fields")
     result = dict(value)
     if "source" in value:
@@ -355,6 +358,12 @@ def coerce_video(obj: object) -> dict[str, object]:
         if effective_audio_facts(audio)["batch"] != 1:
             raise ValueError("VIDEO audio requires a single batch")
         result["complete_audio"] = audio
+        start = value.get("complete_audio_start", len(cast(list[object], value["edits"])))
+        if type(start) is not int or not 0 <= start <= len(cast(list[object], value["edits"])):
+            raise ValueError("complete_audio_start must be an edit index in [0, len(edits)]")
+        result["complete_audio_start"] = start
+    elif "complete_audio_start" in value:
+        raise ValueError("complete_audio_start requires complete_audio")
     effective_video_facts(result)
     edits: list[object] = []
     for raw in cast("list[object]", value["edits"]):
@@ -529,82 +538,6 @@ def edit_video(obj: object, edit: Mapping[str, object]) -> dict[str, object]:
             ],
         )
         return TimelineVideo(timeline, cast(TimelineVideo, value).factory)
-    if "complete_audio" in value and ("trim" in edit or "frames" in edit):
-        if "frames" in edit:
-            video_facts = effective_video_facts(value)
-            _, _, start, duration = frame_window(
-                cast(int, video_facts["frame_count"]),
-                cast(Fraction, video_facts["fps"]),
-                mapping(edit["frames"], "frames"),
-            )
-        else:
-            params = mapping(edit["trim"], "trim")
-            start, duration = trim_window(
-                cast(Fraction | None, effective_video_facts(value)["duration"]),
-                params.get("start_time", 0),
-                params.get("duration", 0),
-                edit.get("strict_duration", False),
-            )
-            if duration is None:
-                duration = seconds(params.get("duration", 0), "duration") or None
-        audio = value["complete_audio"]
-        facts = effective_audio_facts(audio)
-        rate = facts["sample_rate"]
-        first = math.ceil(start * rate)
-        last = math.ceil((start + duration) * rate) if duration is not None else facts["frames"]
-        if last is None:
-            raise ValueError("soundtrack trim requires a finite AUDIO or VIDEO duration")
-        # The soundtrack is attached in current presentation time, not source time.
-        value["complete_audio"] = append_audio_edit(
-            audio, {"trim": {"start_sample": first, "sample_count": max(0, last - first)}}
-        )
-    elif "complete_audio" in value and any(
-        op in edit
-        for op in ("select_range", "reverse", "repeat", "resample_fps", "reinterpret_fps")
-    ):
-        audio = value["complete_audio"]
-        if "reinterpret_fps" in edit:
-            validate_video_reinterpret_fps(mapping(edit["reinterpret_fps"], "reinterpret_fps"))
-            value.pop("complete_audio", None)
-        elif "resample_fps" in edit:
-            res = validate_video_resample_fps(mapping(edit["resample_fps"], "resample_fps"))
-            if res["audio"] == "drop":
-                value.pop("complete_audio", None)
-        elif "reverse" in edit:
-            rev = validate_video_reverse(mapping(edit["reverse"], "reverse"))
-            if rev["audio"] == "drop":
-                value.pop("complete_audio", None)
-            else:
-                value["complete_audio"] = append_audio_edit(audio, {"reverse": True})
-        elif "repeat" in edit:
-            rep = validate_video_repeat(mapping(edit["repeat"], "repeat"))
-            if rep["audio"] == "drop":
-                value.pop("complete_audio", None)
-            elif cast(int, rep["times"]) > 1:
-                value["complete_audio"] = append_audio_edit(
-                    audio, {"concat": [audio] * (cast(int, rep["times"]) - 1)}
-                )
-        elif "select_range" in edit:
-            sel = validate_video_select_range(mapping(edit["select_range"], "select_range"))
-            if sel["audio"] == "drop":
-                value.pop("complete_audio", None)
-            else:
-                vfacts = effective_video_facts(value)
-                vrate = cast("Fraction | None", vfacts["fps"])
-                vcount = cast("int | None", vfacts["frame_count"])
-                if vrate is not None and vcount is not None:
-                    start_idx = cast(int, sel["start"])
-                    stop_idx = vcount if sel["stop"] is None else cast(int, sel["stop"])
-                    afacts = effective_audio_facts(audio)
-                    arate = afacts["sample_rate"]
-                    first = math.ceil((Fraction(start_idx) / vrate) * arate)
-                    last = math.ceil((Fraction(stop_idx) / vrate) * arate)
-                    if afacts["frames"] is not None:
-                        last = min(last, afacts["frames"])
-                    value["complete_audio"] = append_audio_edit(
-                        audio,
-                        {"trim": {"start_sample": first, "sample_count": max(0, last - first)}},
-                    )
     value["edits"] = [*cast("list[object]", value["edits"]), dict(edit)]
     return coerce_video(value)
 
@@ -678,6 +611,7 @@ def _pack_video(
             descriptor["chunk"] = len(chunks)
             chunks.append(data)
         wire["complete_audio"] = descriptor
+        wire["complete_audio_start"] = value["complete_audio_start"]
     packed_edits: list[object] = []
     for raw in edits:
         edit = dict(mapping(raw, "VIDEO edit"))
@@ -776,6 +710,7 @@ def _unpack_video(
         "probe",
         "edits",
         "complete_audio",
+        "complete_audio_start",
     }:
         raise ValueError("invalid VIDEO header value fields")
     budget[1] += 1

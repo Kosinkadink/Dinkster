@@ -48,6 +48,7 @@ from dinkster_values.video_edits import (
 from dinkster_values.video_probe import color_space_label
 
 from ._temporal import (
+    _measure_clip_span,  # pyright: ignore[reportPrivateUsage]
     has_temporal_edits,
     temporal_audio_count,
     temporal_audio_frames,
@@ -153,7 +154,12 @@ def concatenate_video(
     def flatten(value: dict[str, object]) -> list[dict[str, object]]:
         nonlocal inherited
         root = dict(value)
+        if "complete_audio" in root and cast(int, root["complete_audio_start"]) < len(
+            cast(list[object], root["edits"])
+        ):
+            return [root]
         soundtrack = root.pop("complete_audio", None)
+        root.pop("complete_audio_start", None)
         edits: list[object] = []
         for raw in cast("list[object]", root["edits"]):
             edit = dict(mapping(raw, "VIDEO edit"))
@@ -186,6 +192,7 @@ def concatenate_video(
     soundtrack = coerce_audio(complete_audio) if complete_audio is not None else inherited
     if soundtrack is not None:
         root["complete_audio"] = soundtrack
+        root["complete_audio_start"] = len(cast(list[object], root["edits"]))
     return coerce_video(root)
 
 
@@ -760,27 +767,6 @@ def _audio_frames(segments: list[_Segment], index: int) -> Generator[tuple[Fract
             offset += segment.duration
 
 
-def _complete_audio_frames(audio: object) -> Generator[tuple[Fraction, Any]]:
-    import av
-    import numpy as np
-
-    value = coerce_audio(audio)
-    facts = effective_audio_facts(value)
-    with AudioWindowReader(value) as reader:
-        start = 0
-        while facts["frames"] is None or start < facts["frames"]:
-            count = 1024 if facts["frames"] is None else min(1024, facts["frames"] - start)
-            waveform = reader.read(start, count, batch_index=0)["waveform"][0]
-            if not waveform.shape[1]:
-                break
-            frame = av.AudioFrame.from_ndarray(
-                np.ascontiguousarray(waveform), format="fltp", layout=facts["layout"]
-            )
-            frame.sample_rate = facts["sample_rate"]
-            yield Fraction(start, facts["sample_rate"]), frame
-            start += waveform.shape[1]
-
-
 def _audio_count(value: Mapping[str, object]) -> int:
     if "timeline_value" in value or "timeline" in value:
         from .timeline import compile_timeline
@@ -933,15 +919,7 @@ def iter_video_pixels(obj: object) -> Generator[tuple[Fraction, Any]]:
 def iter_video_audio(obj: object, index: int = 0) -> Generator[tuple[Fraction, Any]]:
     """Yield edited audio frames without accumulating the complete waveform."""
     value = coerce_video(obj)
-    if value.get("complete_audio") is not None:
-        if index != 0:
-            raise ValueError("complete_audio has one audio stream")
-        with closing(_complete_audio_frames(value["complete_audio"])) as frames:
-            yield from _fit_audio(
-                frames, cast(Fraction | None, effective_video_facts(value)["duration"]), pad=False
-            )
-        return
-    if has_temporal_edits(value):
+    if has_temporal_edits(value) or "complete_audio" in value:
         with closing(temporal_audio_frames(value, index)) as frames:
             yield from frames
         return
@@ -953,7 +931,7 @@ def disassemble_video(obj: object, *, images: bool = True) -> dict[str, object]:
     import numpy as np
 
     value = coerce_video(obj)
-    if has_temporal_edits(value):
+    if has_temporal_edits(value) or "complete_audio" in value:
         facts = effective_video_facts(value)
         probe = mapping(
             value["probe"]
@@ -993,10 +971,8 @@ def disassemble_video(obj: object, *, images: bool = True) -> dict[str, object]:
                 arrays.append(array)
         if not arrays:
             raise ValueError("video selection contains no frames")
-        duration = cast("Fraction | None", facts["duration"])
+        duration = measured_end
         rate = cast("Fraction | None", facts["fps"])
-        if duration is None:
-            duration = measured_end
         if rate is None:
             if duration <= 0:
                 raise ValueError("decoded VIDEO has no usable timing information")
@@ -1350,45 +1326,51 @@ def _repeat_frames(
     import numpy as np
 
     # Retain only a disk offset and timestamp per picture, not a second pixel batch.
-    records: list[tuple[int, Fraction]] = []
+    records: list[tuple[int, Fraction, Fraction | None, bool]] = []
     with tempfile.TemporaryFile(mode="w+b") as spool, closing(frames):
         for timestamp, item in frames:
+            timed = isinstance(item, tuple)
+            interval: Fraction | None = None
+            if timed:
+                interval, item = cast(tuple[Fraction | None, object], item)
             frame = (
                 _encoder_frame(cast(np.ndarray, item), depth)
                 if isinstance(item, np.ndarray)
                 else item
             )
             pixels = _pixels(frame, depth, alpha)
-            records.append((spool.tell(), timestamp))
+            records.append((spool.tell(), timestamp, interval, timed))
             np.save(spool, pixels, allow_pickle=False)
             frame = _frame(pixels, depth)
             del pixels, item
-            yield timestamp, frame
+            yield timestamp, (interval, frame) if timed else frame
             del frame
         if not records:
             return
         reverse = ping_pong and len(records) > 2
-        duration = records[-1][1] - records[0][1] + 1 / rate
+        last_interval = records[-1][2] or 1 / rate
+        duration = records[-1][1] - records[0][1] + last_interval
         if reverse:
             duration += records[-1][1] - records[1][1]
         for cycle in range(loop_count + 1):
             if cycle:
-                for offset, timestamp in records:
+                for offset, timestamp, interval, timed in records:
                     spool.seek(offset)
                     pixels = np.load(spool, allow_pickle=False)
                     frame = _frame(pixels, depth)
                     del pixels
-                    yield timestamp + cycle * duration, frame
+                    yield timestamp + cycle * duration, (interval, frame) if timed else frame
                     del frame
             if reverse:
-                timestamp = records[-1][1] + 1 / rate + cycle * duration
+                timestamp = records[-1][1] + last_interval + cycle * duration
                 for index in range(len(records) - 2, 0, -1):
                     spool.seek(records[index][0])
                     pixels = np.load(spool, allow_pickle=False)
                     frame = _frame(pixels, depth)
                     del pixels
-                    yield timestamp, frame
-                    timestamp += records[index + 1][1] - records[index][1]
+                    interval = records[index + 1][1] - records[index][1]
+                    yield timestamp, (interval, frame) if records[index][3] else frame
+                    timestamp += interval
                     del frame
 
 
@@ -1441,7 +1423,7 @@ def save_video_stream(
             }
             timeline_stream = (
                 timeline_facts,
-                temporal_video_frames(value),
+                ((t, (duration, pixels)) for t, duration, pixels in temporal_timed_frames(value)),
                 temporal_audio_frames(value, 0),
             )
         else:
@@ -1501,7 +1483,7 @@ def save_video_stream(
         name = "ffv1"
     complete_audio = value.get("complete_audio")
     audio_count = (
-        1
+        _audio_count(value)
         if complete_audio is not None
         else int(bool(probe["audio"]))
         if timeline_stream
@@ -1726,6 +1708,8 @@ def save_video_stream(
         rate = Fraction(round(rate * 1000), 1000)
     audio_plan = [] if (timeline_stream is not None or temporal_mode) else _plan(value, audio=True)
     audio_duration = cast("Fraction | None", facts["duration"])
+    if temporal_mode and audio_count:
+        _, audio_duration = _measure_clip_span(value)
     if source_components:
         components = mapping(value["components"], "components")
         audio_duration = Fraction(len(cast(np.ndarray, components["images"])), rate)
@@ -1808,7 +1792,10 @@ def save_video_stream(
                 closing(
                     timeline_stream[1]
                     if timeline_stream
-                    else temporal_video_frames(value)
+                    else (
+                        (t, (duration, pixels))
+                        for t, duration, pixels in temporal_timed_frames(value)
+                    )
                     if temporal_mode
                     else _video_frames(plan)
                 )
@@ -1832,7 +1819,7 @@ def save_video_stream(
         for index in range(audio_count):
             decoded_audio = readers.enter_context(
                 closing(
-                    _complete_audio_frames(complete_audio)
+                    temporal_audio_frames(value, index)
                     if complete_audio is not None
                     else timeline_stream[2]
                     if timeline_stream
@@ -1931,6 +1918,15 @@ def save_video_stream(
                     rate=audio.rate,
                 )
             )
+        frame_intervals: dict[Fraction, Fraction] = {}
+
+        def mux_packet(index: int, packet: Any) -> None:
+            if index == 0 and packet.pts is not None and packet.time_base is not None:
+                duration = frame_intervals.pop(Fraction(packet.pts) * packet.time_base, None)
+                if duration is not None:
+                    packet.duration = max(1, round(duration / packet.time_base))
+            output.mux(packet)
+
         queue: list[tuple[Fraction, int, object]] = []
         for index, iterator in enumerate(iterators):
             item = next(iterator, None)
@@ -1942,6 +1938,9 @@ def save_video_stream(
             t, index, item = heapq.heappop(queue)
             if stop_at is not None and t >= stop_at:
                 continue
+            interval: Fraction | None = None
+            if index == 0 and temporal_mode:
+                interval, item = cast(tuple[Fraction | None, object], item)
             if index == 0:
                 video_frames += 1
             if index == 0 and copy_video:
@@ -2006,10 +2005,12 @@ def save_video_stream(
                     if hold_first_frame and index == 0 and video_frames == 1
                     else round(t / frame.time_base)
                 )
+                if index == 0 and interval is not None:
+                    frame_intervals[Fraction(frame.pts) * frame.time_base] = interval
             frames = [frame] if index == 0 else resamplers[index].resample(frame)
             for converted in frames:
                 for packet in streams[index].encode(converted):
-                    output.mux(packet)
+                    mux_packet(index, packet)
             following = next(iterators[index], None)
             if following is not None:
                 heapq.heappush(queue, (following[0], index, following[1]))
@@ -2026,5 +2027,5 @@ def save_video_stream(
                     for packet in stream.encode(frame):
                         output.mux(packet)
             for packet in stream.encode():
-                output.mux(packet)
+                mux_packet(index, packet)
     return "." + kind, mime
