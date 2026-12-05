@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any, cast
 
-from dinkster_schema import NodeSchema, OutputSpec
+from dinkster_schema import NodeSchema, Output
 from dinkster_values import (
     IMAGE_TYPE,
     MASK_TYPE,
@@ -116,6 +116,8 @@ def apply_alpha_policy(
         "create_if_missing",
     ):
         return obj
+    from dinkster_values.image_edits import is_edited_media, materialize_media
+
     array = cast("Any", obj)
     if len(array.shape) not in (3, 4):
         raise ValueError("IMAGE alpha policy requires a channels-last image")
@@ -123,6 +125,9 @@ def apply_alpha_policy(
         return obj
     if policy == "require":
         raise ValueError("IMAGE input requires an alpha channel")
+    if is_edited_media(obj):
+        array = materialize_media(obj, normalize=True, writable=True)
+        obj = array
     if hasattr(obj, "detach"):
         torch = cast("Any", importlib.import_module("torch"))
         result = torch.cat((array, array.new_ones((*array.shape[:-1], 1))), dim=-1)
@@ -137,7 +142,7 @@ def apply_alpha_policy(
 def prepare_media_output(
     obj: object,
     type_id: str,
-    spec: OutputSpec,
+    spec: Output,
     schema: NodeSchema,
     inputs: Mapping[str, Value],
 ) -> object:
@@ -152,7 +157,11 @@ def prepare_media_output(
     is_mask = type_id == MASK_TYPE
     if (not is_image and not is_mask) or not hasattr(result, "shape"):
         return result
-    explicit = hasattr(result, "_dinkster_media")
+    from dinkster_values.image_edits import is_edited_media
+
+    explicit = hasattr(result, "_dinkster_media") or (
+        is_edited_media(result) and bool(media_semantics(result))
+    )
     inherited: dict[str, object] = {}
     sources: list[dict[str, object]] = []
     for input_spec in schema.inputs:
@@ -173,6 +182,7 @@ def prepare_media_output(
                     {
                         "polarity": value.meta.get("polarity", "coverage"),
                         "semantic": value.meta.get("semantic", "selection"),
+                        "interpretation": value.meta.get("interpretation", "soft"),
                     }
                 )
     if sources and all(source == sources[0] for source in sources):
@@ -181,10 +191,20 @@ def prepare_media_output(
         current = media_semantics(result) if explicit else inherited
         polarity = spec.mask_polarity or current.get("polarity", "coverage")
         semantic = spec.mask_semantic or current.get("semantic", "selection")
+        interpretation = current.get("interpretation", "soft")
         metadata = mask_array_meta(result)
-        if polarity == metadata["polarity"] and semantic == metadata["semantic"]:
+        if (
+            polarity == metadata["polarity"]
+            and semantic == metadata["semantic"]
+            and interpretation == metadata.get("interpretation", "soft")
+        ):
             return result
-        return annotate_mask(result, polarity=cast("str", polarity), semantic=cast("str", semantic))
+        return annotate_mask(
+            result,
+            polarity=cast("str", polarity),
+            semantic=cast("str", semantic),
+            interpretation=cast("str", interpretation),
+        )
     if explicit or not inherited:
         return result
     shape = cast("Any", result).shape

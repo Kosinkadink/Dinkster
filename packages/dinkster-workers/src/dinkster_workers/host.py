@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import contextlib
 import importlib
 import importlib.util
@@ -36,17 +37,22 @@ from dataclasses import replace
 from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
 from typing import Any, NamedTuple, TypeAlias, cast
+from uuid import uuid4
 
 from dinkster_assets import (
     AssetError,
+    AssetRef,
     AssetVault,
     DeclaredAsset,
     FetchAborted,
+    LocalAssetRef,
     install_declared_assets,
     resolver_from_env,
     use_declared_asset_pack,
 )
 from dinkster_assets.declared import use_produced_output_job
+from dinkster_assets.model import LocalAssetResolver
+from dinkster_assets.privacy import check_secret_data, protect_secret_outputs
 from dinkster_assets.scratch import hold_produced_vault
 from dinkster_memory import (
     DEFAULT_ACCELERATOR_HEADROOM_BYTES,
@@ -72,6 +78,7 @@ from dinkster_protocol import (
     CompositionMode,
     ContributionSurfaceDescriptor,
     ExtensionScope,
+    Invocation,
     InvocationEvent,
     InvocationResult,
     LazyStatusInvocation,
@@ -85,6 +92,15 @@ from dinkster_protocol import (
     WorkUnitFailed,
     attention_capability_evidence_to_wire,
     attention_route_token_to_wire,
+)
+from dinkster_protocol.lookups import (
+    LOOKUP_TIME_LIMIT,
+    LookupCallError,
+    lookup_answer_to_wire,
+    lookup_arguments,
+    lookup_functions,
+    lookup_marks,
+    lookup_marks_to_wire,
 )
 from dinkster_protocol.pack_surfaces import (
     PACK_EVENTS_SURFACE,
@@ -106,6 +122,7 @@ from dinkster_schema import (
     schema_to_wire,
     validate_name,
 )
+from dinkster_schema.reporting import PROGRESS_EVENT, use_private_output
 from dinkster_values import (
     InvalidRenditionRequest,
     RenditionUnavailable,
@@ -132,6 +149,7 @@ from .boundary import (
     release_segment,
     write_frame,
 )
+from .error_hints import private_node_error
 from .execution import (
     ExecutionContext,
     SourceStagingProvider,
@@ -156,6 +174,8 @@ from .manifest import (
     validate_registration_claims,
     vision_provider_to_wire,
 )
+from .pack_functions import run_pack_function
+from .pack_wheel import import_root_modules
 from .produced_assets import (
     image_document_values,
     offer_source_assets,
@@ -340,6 +360,122 @@ def _node_classes(entry: str, value: object) -> list[type[Node]]:
     return classes
 
 
+TYPE_PROVIDERS_ENV = "DINKSTER_TYPE_PROVIDERS"
+"""JSON object mapping each used type id to the manifest of the pack that
+stores it in this composition: ``{"type": {"manifest": PATH, "part": PART}}``."""
+
+
+def type_providers_to_env(providers: Mapping[str, PackManifest]) -> str:
+    return json.dumps(
+        {
+            type_id: {"manifest": str(provider.path), "part": provider.part}
+            for type_id, provider in sorted(providers.items())
+        },
+        sort_keys=True,
+    )
+
+
+def type_providers_from_env(raw: str | None) -> dict[str, PackManifest]:
+    """Read the providers the composer chose; an unreadable manifest is skipped
+    here and surfaces when that type's values are refused for lacking storing."""
+    if not raw:
+        return {}
+    document = cast("dict[str, dict[str, str | None]]", json.loads(raw))
+    loaded: dict[tuple[str, str | None], PackManifest | None] = {}
+    providers: dict[str, PackManifest] = {}
+    for type_id, entry in document.items():
+        key = (str(entry["manifest"]), entry.get("part"))
+        if key not in loaded:
+            try:
+                loaded[key] = load_manifest(Path(key[0]), part=key[1])
+            except Exception:  # noqa: BLE001
+                logging.getLogger(__name__).warning(
+                    "cannot read the storing pack for %s at %s", type_id, key[0]
+                )
+                loaded[key] = None
+        if (provider := loaded[key]) is not None:
+            providers[type_id] = provider
+    return providers
+
+
+def _unloadable_storing(message: str) -> Callable[..., Any]:
+    def refuse(*_args: object) -> Any:
+        raise ValueError(message)
+
+    return refuse
+
+
+def load_type_providers(
+    registry: TypeRegistry, providers: Mapping[str, PackManifest], user: PackManifest
+) -> None:
+    """Load the types registration of each pack that stores a used type.
+
+    Only the provider's types entry runs here, never its nodes. When it
+    cannot load, its types refuse every value at the wire with the import
+    error and both pack names; this worker never falls back to its own
+    storing, so one run never holds a type stored two ways. Both packs share
+    one module namespace, so a top-level module name both import roots define
+    is refused rather than resolved to one pack's file for both."""
+    grouped: dict[Path, tuple[PackManifest, list[str]]] = {}
+    for type_id, provider in providers.items():
+        grouped.setdefault(provider.path, (provider, []))[1].append(type_id)
+    for provider, type_ids in grouped.values():
+        if all(
+            type_id in registry and registry.storing_pack(type_id) == provider.execution_id
+            for type_id in type_ids
+        ):
+            continue
+        staged = registry.copy()
+        allow_bare = provider.publisher == "dinkster"
+        try:
+            if provider.path != user.path and (
+                shared := import_root_modules(provider) & import_root_modules(user)
+            ):
+                raise ManifestError(
+                    f"both packs define top-level modules {sorted(shared)!r}; "
+                    "keep each pack's modules inside its own import package"
+                )
+            # Appended, so the using pack's own modules keep precedence.
+            roots: list[str] = []
+            add_pack_root_to_import_path(provider, roots)
+            sys.path.extend(root for root in roots if root not in sys.path)
+            with staged.registering_pack(
+                provider.execution_id,
+                provider.type_namespaces,
+                allow_bare=allow_bare,
+                uses=provider.uses_types,
+            ):
+                if provider.types_entry is not None:
+                    register = resolve_entry(provider.types_entry)
+                    if not callable(register):
+                        raise ManifestError(f"entry '{provider.types_entry}' is not callable")
+                    register(staged)
+        except Exception as exc:  # noqa: BLE001 - reported at the wire instead
+            reason = f"{type(exc).__name__}: {exc}"
+            refusals = {
+                type_id: _unloadable_storing(
+                    f"type {type_id!r} is stored by pack {provider.name!r}, but that "
+                    f"pack's types registration cannot load in pack {user.name!r}'s "
+                    f"worker: {reason}"
+                )
+                for type_id in type_ids
+            }
+            # Same claims and uses as the provider itself, so its refusing
+            # registration wins the storing choice exactly as its codec would.
+            with registry.registering_pack(
+                provider.execution_id,
+                provider.type_namespaces,
+                allow_bare=allow_bare,
+                uses=tuple(type_id for type_id in type_ids if type_id in provider.uses_types),
+            ):
+                for type_id, refuse in refusals.items():
+                    registry.register(
+                        type_id, encode=refuse, decode=refuse, validate_encoded=refuse
+                    )
+        else:
+            registry.replace_from(staged)
+
+
 def load_pack(
     manifest: PackManifest,
     *,
@@ -347,6 +483,7 @@ def load_pack(
     import_from_pack_root: bool = False,
     registry: TypeRegistry | None = None,
     saved_preview_vault: AssetVault | None = None,
+    type_providers: Mapping[str, PackManifest] | None = None,
 ) -> tuple[
     InProcessWorker,
     TypeRegistry,
@@ -418,11 +555,20 @@ def load_pack(
         if registry is None:
             registry = TypeRegistry()
             register_core_types(registry)
+        if type_providers:
+            load_type_providers(registry, type_providers, manifest)
+        if registry.used_type_ids(manifest.execution_id) or any(
+            registry.owner_of(type_id) == manifest.execution_id for type_id in registry.type_ids()
+        ):
+            # Another in-process pack loaded this pack's types as their storing
+            # pack; its own load registers them again from the same entry.
+            registry.remove_pack_types(manifest.execution_id)
         previous_types = frozenset(registry.type_ids())
         with registry.registering_pack(
             manifest.execution_id,
             manifest.type_namespaces,
             allow_bare=manifest.publisher == "dinkster",
+            uses=manifest.uses_types,
         ):
             if manifest.types_entry is not None:
                 register = resolve_pack_entry(manifest.types_entry)
@@ -461,6 +607,7 @@ def load_pack(
                 tid
                 for tid in registry.type_ids()
                 if tid not in previous_types
+                and tid not in registry.used_type_ids(manifest.execution_id)
                 and not any(
                     dependency.pack == registry.owner_of(tid)
                     for dependency in manifest.dependencies
@@ -785,7 +932,9 @@ async def serve(
 ) -> None:
     manifest = load_manifest(Path(manifest_path), part=part)
     add_pack_root_to_import_path(manifest, sys.path)
-    worker, registry, node_classes, arm_workers = load_pack(manifest)
+    worker, registry, node_classes, arm_workers = load_pack(
+        manifest, type_providers=type_providers_from_env(os.environ.get(TYPE_PROVIDERS_ENV))
+    )
     with use_declared_asset_pack(manifest.name):
         planner = load_planner(manifest)
         consumers = worker.memory_consumers
@@ -838,10 +987,11 @@ async def serve_many(
     process_maintenance_operations: set[tuple[object, str]] = set()
     loaded: list[tuple[Any, ...]] = []
     selectors = tuple(parts) if parts else (None,) * len(manifest_paths)
+    type_providers = type_providers_from_env(os.environ.get(TYPE_PROVIDERS_ENV))
     for path, part in zip(manifest_paths, selectors, strict=True):
         manifest = load_manifest(Path(path), part=part)
         add_pack_root_to_import_path(manifest, sys.path)
-        pack_load = load_pack(manifest)
+        pack_load = load_pack(manifest, type_providers=type_providers)
         with use_declared_asset_pack(manifest.name):
             loaded.append(
                 (
@@ -960,8 +1110,12 @@ async def serve_connection(
     process_resource_tasks: set[asyncio.Task[None]] | None = None,
     process_acknowledged_invocations: set[asyncio.Task[None]] | None = None,
     process_maintenance_operations: set[tuple[object, str]] | None = None,
+    machine_proof: Callable[[bytes], Awaitable[Mapping[str, str] | None]] | None = None,
 ) -> None:
     """Serve one boundary conversation on an already-established stream.
+
+    ``machine_proof`` answers the engine's nonce with this machine's account
+    proof (``assertion`` and ``signature``), or None while it has none.
 
     This is the whole worker-side protocol: hello, invocations, leases, the
     memory relay, and the ram-release gate. ``serve`` (the launched child)
@@ -993,6 +1147,7 @@ async def serve_connection(
     # or a denial message. requestId is the invocationId, so the parent can
     # correlate leases with cancellations without extra bookkeeping.
     pending_grants: dict[str, asyncio.Future[str | None]] = {}
+    pending_secrets: dict[tuple[str, str], asyncio.Future[tuple[dict[str, Any], list[bytes]]]] = {}
     # Resource references named by results still in flight to the parent:
     # invocationId -> resource ids. Registered before the result frame is
     # sent, then cleared by the parent's validated resultAck or cancellation.
@@ -1231,6 +1386,12 @@ async def serve_connection(
         hello["compatSkips"] = {
             node_name: diagnostic.to_wire() for node_name, diagnostic in skips.items()
         }
+    lookups = lookup_functions(schemas)
+    if lookups:
+        # The marks of the lookups this pack's schemas declare: which asset
+        # kinds and runs make an answer old. The schema wire carries only the
+        # function's name, so the parent learns the marks from the pack itself.
+        hello["lookups"] = lookup_marks_to_wire(lookup_marks(lookups))
     if extension_contributions:
         hello["extensionContributions"] = [
             {
@@ -1247,6 +1408,8 @@ async def serve_connection(
         # vault-less daemon still answers assetQuery honestly and refuses
         # stageAssets with a per-digest reason.
         hello["assetStaging"] = True
+    if machine_proof is not None:
+        hello["machineProof"] = True
     if declared_assets:
         # The pack's [[pack.assets]] declarations ride the handshake so the
         # engine - which never sees the daemon's manifest - can compute
@@ -1317,6 +1480,54 @@ async def serve_connection(
     if schema_reload_task is not None:
         schema_reload_task.add_done_callback(schema_reload_done)
 
+    async def secret_values(invocation: Invocation) -> dict[str, str]:
+        values: dict[str, str] = {}
+        requested: set[str] = set()
+        for spec in invocation.effective_schema.inputs:
+            if not spec.secret:
+                continue
+            named = invocation.inputs.get(spec.id)
+            if named is None:
+                continue
+            name = named.resolve()
+            if type(name) is not str or name in requested:
+                continue
+            requested.add(name)
+            value = await read_secret(invocation.invocation_id, spec.id)
+            if value is not None:
+                values[name] = value
+        return values
+
+    async def read_secret(invocation_id: str, input_id: str) -> str | None:
+        request_id = uuid4().hex
+        key = (invocation_id, request_id)
+        future: asyncio.Future[tuple[dict[str, Any], list[bytes]]] = (
+            asyncio.get_running_loop().create_future()
+        )
+        pending_secrets[key] = future
+        try:
+            await send(
+                {
+                    "type": "resolveSecret",
+                    "invocationId": invocation_id,
+                    "requestId": request_id,
+                    "inputId": input_id,
+                }
+            )
+            reply, payloads = await asyncio.wait_for(future, 30)
+            if reply.get("available") is True:
+                if len(payloads) != 1:
+                    raise BoundaryError("secret reply is malformed")
+                try:
+                    return payloads[0].decode("utf-8")
+                except UnicodeError:
+                    raise BoundaryError("secret reply is malformed") from None
+            if reply.get("available") is not False or payloads:
+                raise BoundaryError("secret reply is malformed")
+            return None
+        finally:
+            pending_secrets.pop(key, None)
+
     async def send_error(invocation_id: str, header: dict[str, Any], message: str) -> None:
         await send(
             {
@@ -1372,17 +1583,26 @@ async def serve_connection(
         # leaked thread after the result is sent go nowhere.
         event_tasks: list[asyncio.Task[None]] = []
         event_window_open = True
+        private = False
         event_loop = asyncio.get_running_loop()
         produced_context = contextlib.ExitStack()
+        private_context = contextlib.ExitStack()
 
         async def send_event(event: InvocationEvent) -> None:
+            data = dict(event.data)
+            if private:
+                if event.name != PROGRESS_EVENT or any(
+                    type(data.get(key)) is not int for key in ("step", "total")
+                ):
+                    return
+                data = {"step": data["step"], "total": data["total"]}
             frame: dict[str, object] = {
                 "type": "invocationEvent",
                 "invocationId": invocation_id,
                 "name": event.name,
-                "data": dict(event.data),
+                "data": data,
             }
-            event_blobs = [event.blob] if event.blob is not None else []
+            event_blobs = [event.blob] if event.blob is not None and not private else []
             with contextlib.suppress(Exception):
                 await send(frame, event_blobs)
 
@@ -1406,6 +1626,11 @@ async def serve_connection(
                 )
             consumed: list[str] = []
             invocation = decode_invocation(codec, header, blobs, consumed)
+            private = any(spec.secret for spec in invocation.effective_schema.inputs)
+            private_context.enter_context(use_private_output(private))
+            credentials = await secret_values(invocation)
+            private_context.enter_context(protect_secret_outputs(credentials.values()))
+            invocation = replace(invocation, resolve_secret=credentials.get if private else None)
             produced_context.enter_context(
                 use_produced_output_job(
                     invocation.job_ref or invocation.invocation_id, invocation.attempt_id
@@ -1561,11 +1786,18 @@ async def serve_connection(
                     await before_invocation(invocation_id)
                 try:
                     result = await selected_worker.invoke(invocation, on_event=on_event)
+                    if private and result.error is not None:
+                        result = InvocationResult(
+                            error=private_node_error(result.error, invocation.effective_schema)
+                        )
+                    check_secret_data(result)
                 except BaseException as error:
                     if after_invocation is not None:
                         await after_invocation(
                             invocation_id,
-                            f"{type(error).__name__}: {error}",
+                            "Secret execution failed"
+                            if private
+                            else f"{type(error).__name__}: {error}",
                         )
                     raise
                 if after_invocation is not None:
@@ -1661,8 +1893,10 @@ async def serve_connection(
                         error=NodeError(
                             invocation.node_id,
                             invocation.node_type,
-                            f"source staging cleanup failed: {exc}",
-                            traceback=traceback.format_exc(),
+                            "Secret execution failed"
+                            if private
+                            else f"source staging cleanup failed: {exc}",
+                            traceback="" if private else traceback.format_exc(),
                         )
                     )
                 else:
@@ -1671,7 +1905,9 @@ async def serve_connection(
                             result.error.node_id,
                             result.error.node_type,
                             result.error.message,
-                            traceback=(
+                            traceback=""
+                            if private
+                            else (
                                 result.error.traceback
                                 + "\nSource staging cleanup also failed:\n"
                                 + traceback.format_exc()
@@ -1716,8 +1952,8 @@ async def serve_connection(
             error = NodeError(
                 node_id=str(header.get("nodeId", "")),
                 node_type=str(header.get("nodeType", "")),
-                message=f"worker host error: {exc}",
-                traceback=primary_traceback + cleanup_traceback,
+                message="Secret execution failed" if private else f"worker host error: {exc}",
+                traceback="" if private else primary_traceback + cleanup_traceback,
             )
             with contextlib.suppress(Exception):
                 await send(
@@ -1734,62 +1970,65 @@ async def serve_connection(
                     }
                 )
         finally:
-            result_receipts.pop(invocation_id, None)
-            produced_context.close()
-            context = run_contexts.pop(invocation_id, None)
-            if context is not None:
-                context.close()
-            inflight_control_refs.pop(invocation_id, None)
-            if result_send_locked:
-                result_transfer_lock.release()
-            # Refuse late calls synchronously before cleanup can suspend. A
-            # disconnect may cancel this task again while to_thread is still
-            # queued, but copied execution contexts must never reopen staging.
-            staging_closed.set()
-            cleanup_task = asyncio.create_task(asyncio.to_thread(close_staging))
             try:
-                await await_task_settlement(cleanup_task)
-            except asyncio.CancelledError:
-                # The invocation remains resource-active until off-loop
-                # cleanup actually settles, even when its caller is gone.
-                if not cleanup_task.cancelled() and isinstance(
-                    (error := cleanup_task.exception()), Exception
-                ):
-                    log.warning(
-                        "source staging cleanup failed after cancellation",
-                        exc_info=error,
-                    )
-            except Exception:
-                # Normal and host-error paths already applied cleanup failure
-                # precedence above; the idempotent final attempt is best effort.
-                pass
-            # Close the event window on every exit so no orphaned send task
-            # outlives its invocation. On the normal path flush_events()
-            # already drained these; on cancellation, cancel rather than
-            # await - a frame is buffered whole before write_frame's only
-            # suspension (drain), so cancelling a send cannot tear a frame.
-            event_window_open = False
-            pending_events = [t for t in event_tasks if not t.done()]
-            for task in pending_events:
-                task.cancel()
-            if pending_events:
-                await asyncio.gather(*pending_events, return_exceptions=True)
-            if reserve_sent:
-                # Idempotent on the parent: releases a held lease, or tells a
-                # still-acquiring one to let go the moment it is granted. Sent
-                # on every exit path, including cancellation mid-grant.
-                with contextlib.suppress(Exception):
-                    await send({"type": "memoryRelease", "requestId": invocation_id})
-            cancellation_events.pop(invocation_id, None)
-            resource_tasks.discard(cast("asyncio.Task[None]", asyncio.current_task()))
-            # Invocations are what change consumer state (a loader admitted a
-            # resident): refresh the parent's snapshot after cleanup. A report
-            # drain may suspend while the parent requests full release.
-            await send_report()
-            tasks.pop(invocation_id, None)
-            terminal_invocations.discard(invocation_id)
-            if resume is not None and cancellation.is_set():
-                finish_resumable_cancellation(invocation_id)
+                result_receipts.pop(invocation_id, None)
+                produced_context.close()
+                context = run_contexts.pop(invocation_id, None)
+                if context is not None:
+                    context.close()
+                inflight_control_refs.pop(invocation_id, None)
+                if result_send_locked:
+                    result_transfer_lock.release()
+                # Refuse late calls synchronously before cleanup can suspend. A
+                # disconnect may cancel this task again while to_thread is still
+                # queued, but copied execution contexts must never reopen staging.
+                staging_closed.set()
+                cleanup_task = asyncio.create_task(asyncio.to_thread(close_staging))
+                try:
+                    await await_task_settlement(cleanup_task)
+                except asyncio.CancelledError:
+                    # The invocation remains resource-active until off-loop
+                    # cleanup actually settles, even when its caller is gone.
+                    if not cleanup_task.cancelled() and isinstance(
+                        (error := cleanup_task.exception()), Exception
+                    ):
+                        log.warning(
+                            "source staging cleanup failed after cancellation",
+                            exc_info=None if private else error,
+                        )
+                except Exception:
+                    # Normal and host-error paths already applied cleanup failure
+                    # precedence above; the idempotent final attempt is best effort.
+                    pass
+                # Close the event window on every exit so no orphaned send task
+                # outlives its invocation. On the normal path flush_events()
+                # already drained these; on cancellation, cancel rather than
+                # await - a frame is buffered whole before write_frame's only
+                # suspension (drain), so cancelling a send cannot tear a frame.
+                event_window_open = False
+                pending_events = [t for t in event_tasks if not t.done()]
+                for task in pending_events:
+                    task.cancel()
+                if pending_events:
+                    await asyncio.gather(*pending_events, return_exceptions=True)
+                if reserve_sent:
+                    # Idempotent on the parent: releases a held lease, or tells a
+                    # still-acquiring one to let go the moment it is granted. Sent
+                    # on every exit path, including cancellation mid-grant.
+                    with contextlib.suppress(Exception):
+                        await send({"type": "memoryRelease", "requestId": invocation_id})
+                cancellation_events.pop(invocation_id, None)
+                resource_tasks.discard(cast("asyncio.Task[None]", asyncio.current_task()))
+                # Invocations are what change consumer state (a loader admitted a
+                # resident): refresh the parent's snapshot after cleanup. A report
+                # drain may suspend while the parent requests full release.
+                await send_report()
+                tasks.pop(invocation_id, None)
+                terminal_invocations.discard(invocation_id)
+                if resume is not None and cancellation.is_set():
+                    finish_resumable_cancellation(invocation_id)
+            finally:
+                private_context.close()
 
     async def run_admission(header: dict[str, Any], blobs: list[bytes]) -> None:
         request_id = str(header.get("requestId", ""))
@@ -1844,7 +2083,9 @@ async def serve_connection(
             "requestId": request_id,
         }
         cancelled = False
+        private = False
         produced_context = contextlib.ExitStack()
+        private_context = contextlib.ExitStack()
         try:
             vault_root = os.environ.get("DINKSTER_ASSET_VAULT")
             if vault_root and os.access(vault_root, os.W_OK):
@@ -1855,6 +2096,10 @@ async def serve_connection(
                 raise ValueError("lazy-protocol-skew: request id mismatch")
             consumed: list[str] = []
             ordinary = decode_invocation(codec, header, blobs, consumed)
+            private = any(spec.secret for spec in ordinary.effective_schema.inputs)
+            private_context.enter_context(use_private_output(private))
+            credentials = await secret_values(ordinary)
+            private_context.enter_context(protect_secret_outputs(credentials.values()))
             if consumed:
                 await send({"type": "shmAck", "segments": consumed})
             raw_hidden = cast("object", header.get("connectedUndemandedInputs"))
@@ -1870,6 +2115,7 @@ async def serve_connection(
                 node_id=ordinary.node_id,
                 node_type=ordinary.node_type,
                 available_inputs=ordinary.inputs,
+                resolve_secret=credentials.get if private else None,
                 connected_undemanded_inputs=tuple(cast("list[str]", raw_hidden)),
                 effective_schema=ordinary.effective_schema,
                 executor=ordinary.executor,
@@ -1888,13 +2134,33 @@ async def serve_connection(
                 raise ValueError("lazy-dispatch-unsupported: alternate body arm")
             result = await cast("LazyStatusWorker", worker).check_lazy_status(invocation)
             if result.error is not None:
+                error = (
+                    private_node_error(result.error, invocation.effective_schema)
+                    if private
+                    else result.error
+                )
+                check_secret_data(error)
                 reply["error"] = {
-                    "nodeId": result.error.node_id,
-                    "nodeType": result.error.node_type,
-                    "message": result.error.message,
-                    "traceback": result.error.traceback,
+                    "nodeId": error.node_id,
+                    "nodeType": error.node_type,
+                    "message": error.message,
+                    "traceback": error.traceback,
+                    "hints": [
+                        {
+                            "code": hint.code,
+                            "message": hint.message,
+                            **(
+                                {"suggestion": hint.suggestion}
+                                if hint.suggestion is not None
+                                else {}
+                            ),
+                            **({"inputId": hint.input_id} if hint.input_id is not None else {}),
+                        }
+                        for hint in error.hints
+                    ],
                 }
             else:
+                check_secret_data(result)
                 requested_inputs: list[str] = []
                 for index, item in enumerate(result.requested_inputs or ()):
                     if not isinstance(item, str):
@@ -1918,24 +2184,29 @@ async def serve_connection(
             reply["error"] = {
                 "nodeId": str(header.get("nodeId", "")),
                 "nodeType": str(header.get("nodeType", "")),
-                "message": f"lazy-protocol-malformed: {exc}",
-                "traceback": traceback.format_exc(),
+                "message": "Secret execution failed"
+                if private
+                else f"lazy-protocol-malformed: {exc}",
+                "traceback": "" if private else traceback.format_exc(),
             }
         finally:
-            produced_context.close()
-            if not cancelled:
-                try:
-                    await send(reply)
-                except Exception:  # noqa: BLE001 - the parent must observe terminal failure
-                    # This is the sole terminal frame for the request. If it
-                    # cannot be serialized or sent, end the conversation so
-                    # the parent's read loop fails and drains its pending
-                    # lazy-status future instead of awaiting it forever.
-                    log.exception("failed to send terminal lazy-status reply")
-                    writer.close()
-                    with contextlib.suppress(Exception):
-                        await writer.wait_closed()
-            tasks.pop(request_id, None)
+            try:
+                produced_context.close()
+                if not cancelled:
+                    try:
+                        await send(reply)
+                    except Exception:  # noqa: BLE001 - the parent must observe terminal failure
+                        # This is the sole terminal frame for the request. If it
+                        # cannot be serialized or sent, end the conversation so
+                        # the parent's read loop fails and drains its pending
+                        # lazy-status future instead of awaiting it forever.
+                        log.exception("failed to send terminal lazy-status reply")
+                        writer.close()
+                        with contextlib.suppress(Exception):
+                            await writer.wait_closed()
+                tasks.pop(request_id, None)
+            finally:
+                private_context.close()
 
     async def run_asset_query(header: dict[str, Any]) -> None:
         request_id = str(header.get("requestId", ""))
@@ -1971,6 +2242,28 @@ async def serve_connection(
                 )
             except Exception as exc:
                 reply["error"] = f"{type(exc).__name__}: {exc}"
+        await send(reply)
+
+    async def run_machine_proof(header: dict[str, Any]) -> None:
+        assert machine_proof is not None
+        reply: dict[str, object] = {
+            "type": "machineProofResult",
+            "requestId": str(header.get("requestId", "")),
+        }
+        nonce = header.get("nonce")
+        proof = None
+        try:
+            raw = (
+                base64.urlsafe_b64decode(nonce + "=" * (-len(nonce) % 4))
+                if type(nonce) is str
+                else b""
+            )
+            if len(raw) == 32:
+                proof = await machine_proof(raw)
+        except Exception:  # noqa: BLE001 - an unavailable proof leaves the peer unproven
+            log.warning("machine proof unavailable", exc_info=True)
+        if proof is not None:
+            reply.update(assertion=proof["assertion"], signature=proof["signature"])
         await send(reply)
 
     async def run_stage_assets(header: dict[str, Any], abort: threading.Event) -> None:
@@ -2510,6 +2803,7 @@ async def serve_connection(
     full_release_tasks: set[asyncio.Task[None]] = set()
     workgroup_tasks: set[asyncio.Task[None]] = set()
     route_tasks: dict[str, asyncio.Task[None]] = {}
+    function_tasks: dict[str, tuple[asyncio.Task[None], threading.Event]] = {}
     rendition_tasks: dict[str, asyncio.Task[None]] = {}
     rendition_receipts: dict[str, asyncio.Future[None]] = {}
     pack_routes = {route.id: route for _, item in extension_contributions for route in item.routes}
@@ -2534,6 +2828,57 @@ async def serve_connection(
             reply["error"] = "pack-route-failed"
         finally:
             route_tasks.pop(request_id, None)
+        await send(reply)
+
+    lookup_tasks: dict[str, asyncio.Task[None]] = {}
+
+    def call_asset(wire: object) -> object:
+        """The AssetRef a lookup or button call receives; check an unchecked local file first."""
+        data = cast("Mapping[str, object]", wire)
+        resolver = resolver_from_env()
+        try:
+            if data.get("verification") == "unverified":
+                local = LocalAssetRef.from_wire(
+                    data, resolver if isinstance(resolver, LocalAssetResolver) else None
+                )
+                verified = local.verified()
+                if verified is None:
+                    raise LookupCallError("lookup-file-unchecked", "the local file is not checked")
+                return verified
+            return AssetRef.from_wire(data, resolver)
+        except AssetError as exc:
+            raise LookupCallError("lookup-invalid-arguments", str(exc)) from None
+
+    async def run_lookup(header: Mapping[str, Any]) -> None:
+        request_id = str(header.get("requestId", ""))
+        reply: dict[str, object] = {"type": "lookupResult", "requestId": request_id}
+        name = str(header.get("function", ""))
+        try:
+            function = lookups.get(name)
+            if function is None:
+                raise LookupCallError("lookup-unknown", f"no declared lookup {name!r}")
+            raw_args = header.get("args")
+            if not isinstance(raw_args, list):
+                raise LookupCallError("lookup-invalid-arguments", "args must be a list")
+            arguments = await run_sync_resource(
+                lookup_arguments, function, cast("list[object]", raw_args), asset=call_asset
+            )
+            async with asyncio.timeout(LOOKUP_TIME_LIMIT):
+                answer = await run_sync_resource(function, *arguments)
+                if inspect.isawaitable(answer):
+                    answer = await cast("Awaitable[object]", answer)
+            reply["answer"] = lookup_answer_to_wire(function, answer)
+        except LookupCallError as exc:
+            reply["error"] = exc.code
+            log.warning("lookup %s: %s", name, exc.detail or exc.code)
+        except TimeoutError:
+            reply["error"] = "lookup-timeout"
+            log.warning("lookup %s: no answer within %gs", name, LOOKUP_TIME_LIMIT)
+        except Exception:
+            reply["error"] = "lookup-failed"
+            log.warning("lookup %s raised", name, exc_info=True)
+        finally:
+            lookup_tasks.pop(request_id, None)
         await send(reply)
 
     def requested_rendition(header: Mapping[str, Any]):
@@ -2595,6 +2940,9 @@ async def serve_connection(
                     worker.registry.render, value, spec.kind, parameters or None
                 )
                 reply["mime"] = rendition.mime
+                if rendition.frame_index is not None:
+                    reply["frameIndex"] = rendition.frame_index
+                    reply["frameTime"] = rendition.frame_time
                 reply["dataBlob"] = 0
                 result_blobs.append(rendition.data)
                 outputs = await run_sync_resource(rendition_values, worker.registry, rendition)
@@ -2742,6 +3090,15 @@ async def serve_connection(
                     }
                 )
                 continue
+            if maintenance_active and kind == "lookup":
+                await send(
+                    {
+                        "type": "lookupResult",
+                        "requestId": str(header.get("requestId", "")),
+                        "error": "lookup-failed",
+                    }
+                )
+                continue
             if kind == "packRoute":
                 request_id = str(header.get("requestId", ""))
                 if request_id in route_tasks:
@@ -2751,6 +3108,53 @@ async def serve_connection(
                 )
             elif kind == "cancelPackRoute":
                 task = route_tasks.get(str(header.get("requestId", "")))
+                if task is not None:
+                    task.cancel()
+            elif kind == "packFunction":
+                request_id = str(header.get("requestId", ""))
+                if request_id in function_tasks:
+                    raise BoundaryError("duplicate pack function request id")
+                if maintenance_active:
+                    await send(
+                        {
+                            "type": "packFunctionResult",
+                            "requestId": request_id,
+                            "code": "unavailable",
+                            "message": "The pack is busy. Try again in a moment.",
+                        }
+                    )
+                    continue
+                function_cancelled = threading.Event()
+                function_task = track_resource_task(
+                    asyncio.create_task(
+                        run_pack_function(
+                            header,
+                            schemas,
+                            send,
+                            function_cancelled,
+                            asset=call_asset,
+                            resolve_secret=read_secret,
+                        )
+                    )
+                )
+                function_tasks[request_id] = (function_task, function_cancelled)
+                function_task.add_done_callback(
+                    lambda _, request_id=request_id: function_tasks.pop(request_id, None)
+                )
+            elif kind == "cancelPackFunction":
+                running = function_tasks.get(str(header.get("requestId", "")))
+                if running is not None:
+                    running[1].set()
+                    running[0].cancel()
+            elif kind == "lookup":
+                request_id = str(header.get("requestId", ""))
+                if request_id in lookup_tasks:
+                    raise BoundaryError("duplicate lookup request id")
+                lookup_tasks[request_id] = track_resource_task(
+                    asyncio.create_task(run_lookup(header))
+                )
+            elif kind == "cancelLookup":
+                task = lookup_tasks.get(str(header.get("requestId", "")))
                 if task is not None:
                     task.cancel()
             elif kind in ("resolveRendition", "renderRendition"):
@@ -2788,6 +3192,11 @@ async def serve_connection(
                 tasks[invocation_id] = track_resource_task(
                     asyncio.create_task(run_invocation(header, blobs, cancellation))
                 )
+            elif kind == "secretResult":
+                key = (str(header.get("invocationId")), str(header.get("requestId")))
+                future = pending_secrets.get(key)
+                if future is not None and not future.done():
+                    future.set_result((header, blobs))
             elif kind == "runControlResult":
                 invocation_id = header.get("invocationId")
                 if type(invocation_id) is not str:
@@ -2880,6 +3289,12 @@ async def serve_connection(
                 query_task = asyncio.create_task(run_asset_query(header))
                 shed_tasks.add(query_task)
                 query_task.add_done_callback(shed_tasks.discard)
+            elif kind == "machineProof":
+                if machine_proof is None:
+                    raise BoundaryError("machineProof received without an announced machine proof")
+                proof_task = asyncio.create_task(run_machine_proof(header))
+                shed_tasks.add(proof_task)
+                proof_task.add_done_callback(shed_tasks.discard)
             elif kind == "fetchChoices":
                 if not lazy_choices:
                     raise BoundaryError("fetchChoices received without announced lazy choices")
@@ -3056,6 +3471,7 @@ async def serve_connection(
             + list(shed_tasks)
             + list(workgroup_tasks)
             + list(route_tasks.values())
+            + [task for task, _ in function_tasks.values()]
             + list(rendition_tasks.values())
             + [task for task, _ in stage_tasks.values()]
             + ([schema_reload_task] if schema_reload_task is not None else [])
@@ -3064,6 +3480,8 @@ async def serve_connection(
             cancellation.set()
         for _, stage_abort in stage_tasks.values():
             stage_abort.set()
+        for _, function_cancelled in function_tasks.values():
+            function_cancelled.set()
         for task in pending:
             task.cancel()
         pending_settlement = asyncio.gather(*pending, return_exceptions=True)

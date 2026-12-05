@@ -288,6 +288,7 @@ def test_settings_get_is_ungated_and_reports_mutability() -> None:
             assert body["settings"]["aimdo-policy"]["mutability"] == ("on-worker-restart")
             assert body["settings"]["fp8-matmul"] == {
                 "value": False,
+                "default": False,
                 "source": "default",
                 "mutability": "on-worker-restart",
                 "writable": False,
@@ -300,6 +301,99 @@ def test_settings_get_is_ungated_and_reports_mutability() -> None:
             await client.close()
 
     run_scenario(scenario())
+
+
+@pytest.mark.parametrize("storage", ["memory", "file", "helper"])
+def test_settings_clear_restores_defaults_without_resetting_siblings(
+    tmp_path: Path, storage: str
+) -> None:
+    async def scenario(path: Path | LibraryClient | None) -> None:
+        runtime = settings(
+            granted=frozenset({"jobs", "dtype-policy", "memory-budgets", "logging"}),
+            path=path,
+            environment="env-clear" if isinstance(path, LibraryClient) else None,
+        )
+        governor = MemoryGovernor({"ram": 1024})
+        app = create_app(make_engine, SCHEMAS, settings=runtime, governor=governor)
+        async with TestClient(TestServer(app)) as client:
+            response = await client.get("/api/settings")
+            initial = (await response.json())["settings"]
+            assert initial["jobs"]["default"] == {"maxRunningJobs": 1}
+            assert initial["fp8-matmul"]["default"] is False
+            response = await client.put("/api/settings/jobs", json={"maxRunningJobs": 4})
+            assert response.status == 200
+            assert (await response.json())["default"] == {"maxRunningJobs": 1}
+            response = await client.delete("/api/settings/jobs")
+            assert response.status == 200
+            cleared = await response.json()
+            assert cleared["value"] == {"maxRunningJobs": 1}
+            assert cleared["source"] == "default"
+            assert cleared["persistence"]["persisted"] is False
+            response = await client.put(
+                "/api/settings/dtype-policy",
+                json={"diffusion": "float16", "textEncoder": "bfloat16", "vae": "auto"},
+            )
+            assert response.status == 200
+            response = await client.delete("/api/settings/dtype-policy?field=diffusion")
+            assert response.status == 200
+            assert (await response.json())["value"] == {
+                "diffusion": "auto",
+                "textEncoder": "bfloat16",
+                "vae": "auto",
+            }
+            response = await client.put("/api/settings/memory-budgets", json={"cpu": 4096})
+            assert response.status == 200
+            assert governor.status()["cpu"]["budgetBytes"] == 4096
+            response = await client.delete("/api/settings/memory-budgets")
+            assert response.status == 200
+            assert governor.available("cpu") is None
+            response = await client.put(
+                "/api/settings/logging",
+                json={"level": "warning", "overrides": {"dinkster.server": "error"}},
+            )
+            assert response.status == 200
+            response = await client.delete("/api/settings/logging?field=level")
+            assert response.status == 200
+            assert (await response.json())["value"] == {
+                "level": "info",
+                "overrides": {"dinkster.server": "error"},
+            }
+            response = await client.delete("/api/settings/logging")
+            assert response.status == 200
+            assert (await response.json())["source"] == "default"
+            response = await client.delete("/api/settings/fp8-matmul")
+            assert response.status == 403
+            assert (await response.json())["error"] == "settings-changes-disabled"
+            response = await client.get("/api/settings")
+            final = (await response.json())["settings"]
+            assert final["jobs"]["value"] == {"maxRunningJobs": 1}
+            assert final["jobs"]["source"] == "default"
+            assert final["fp8-matmul"]["value"] is False
+        if path is not None:
+            loaded = load_settings(
+                path, environment="env-clear" if isinstance(path, LibraryClient) else None
+            )
+            assert "jobs" not in loaded
+            assert "logging" not in loaded
+            assert loaded["dtype-policy"] == {
+                "diffusion": "auto",
+                "textEncoder": "bfloat16",
+                "vae": "auto",
+            }
+            if isinstance(path, LibraryClient):
+                reopened = settings(path=path, environment="env-clear")
+                assert reopened.dtype_policy == {
+                    "diffusion": "auto",
+                    "textEncoder": "bfloat16",
+                    "vae": "auto",
+                }
+                assert reopened.section("jobs")["source"] == "default"
+
+    if storage == "helper":
+        with LibraryClient(tmp_path / "library") as helper:
+            run_scenario(scenario(helper))
+    else:
+        run_scenario(scenario(tmp_path / "settings.json" if storage == "file" else None))
 
 
 def test_memory_headroom_put_pushes_live_persists_and_updates_reload_value(

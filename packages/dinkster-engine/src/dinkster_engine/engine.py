@@ -21,6 +21,7 @@ import contextlib
 import itertools
 import json
 import logging
+import math
 import time
 import uuid
 from collections import OrderedDict
@@ -37,15 +38,17 @@ from dinkster_graph import (
     PORTS_NODE_ID,
     REGION_INDEX_PORT_ID,
     REGION_INDEX_PORT_TYPE,
+    SEEDS_NODE_ID,
+    AbsentInput,
     Diagnostic,
     Graph,
     GraphNode,
     Link,
     RegionNode,
     TypedLiteral,
-    dependency_map,
     elaborate_graph,
     graph_from_wire,
+    graph_output_types,
     has_errors,
     migrate_node_replacements,
     region_interface,
@@ -53,7 +56,7 @@ from dinkster_graph import (
     validate,
     validate_loops,
 )
-from dinkster_graph.plan import output_node_targets
+from dinkster_graph.plan import dependency_map, output_node_targets
 from dinkster_graph.residency import ResidentTopology
 from dinkster_protocol import (
     GRAPH_COMPILE_ERROR_GENERATION_MISMATCH,
@@ -92,26 +95,42 @@ from dinkster_protocol import (
 )
 from dinkster_protocol.run_control import InvocationLease
 from dinkster_schema import (
-    InputSpec,
+    ColorWidget,
+    CurveWidget,
+    Input,
     NodeSchema,
+    NumberWidget,
     RunExecutionContext,
     TypeExpr,
+    WidgetRepresentations,
     combo_type_mismatch_is_error,
     plan_asset_coercion,
     plan_type_equivalence,
     schema_signature,
 )
+from dinkster_schema.body import input_group_view
 from dinkster_schema.media import media_diagnostics
-from dinkster_schema.reporting import EncodedPreviewArtifact, ImageDocumentArtifact
+from dinkster_schema.records import (
+    contains_records,
+    project_record_value,
+    record_field_bindings,
+    record_value_problem,
+    refresh_record_names,
+    wrap_declared_value,
+)
+from dinkster_schema.reporting import LOG_EVENT, EncodedPreviewArtifact, ImageDocumentArtifact
 from dinkster_values import (
     ABSENT_ORIGIN_META_KEY,
     ABSENT_REASON_META_KEY,
     ABSENT_STANDS_FOR_META_KEY,
     ASSET_BASE_TYPE,
+    CORE_INT,
+    HISTOGRAM_TYPE,
     LENGTH_META_KEY,
     RESOURCES_META_KEY,
     ResourcePins,
     TypeRegistry,
+    UnresolvablePayload,
     Value,
     ValueMeta,
     default_encode,
@@ -126,6 +145,7 @@ from dinkster_values import (
     value_resource_ids,
     value_resource_refs,
 )
+from dinkster_values.colors import fit_color
 
 from .compile import (
     CompiledGraph,
@@ -136,6 +156,7 @@ from .compile import (
 from .control import EngineRunContext, RunControlState
 from .events import EngineEvent, EventListener
 from .expansion import admit_expansion, referenced_output
+from .seeds import round_seed
 
 logger = logging.getLogger(__name__)
 
@@ -172,8 +193,9 @@ class ProviderResolutionError(ValueError):
 
 
 class ExecutionError(Exception):
-    def __init__(self, error: NodeError) -> None:
+    def __init__(self, error: NodeError, *, validation_error: Exception | None = None) -> None:
         self.error = error
+        self.validation_error = validation_error
         super().__init__(f"node {error.node_id} ({error.node_type}) failed: {error.message}")
 
 
@@ -278,11 +300,23 @@ class ExecutionRuntime:
     plan_execution: PlanExecution | None = None
     resolve_providers: ResolveProviders | None = None
     preflight_provider_assets: PreflightProviderAssets | None = None
+    remote_model_needs: Callable[[Graph], Sequence[Mapping[str, object]]] | None = None
+    """Source declarations for host policy review, without acquisition or digest rebinding."""
     run_finished: Callable[[str], None] | None = None
     run_context: Callable[[str], AbstractContextManager[None]] | None = None
     owner_alive: Callable[[str], bool] | None = None
     cache_hit_valid: Callable[[Mapping[str, Value]], bool] | None = None
     """Host-side validator for external references in a cached result."""
+    validate_inputs: Callable[[str, NodeSchema, Mapping[str, Value]], Awaitable[None]] | None = None
+    """Host authority check on resolved inputs, before dispatch or cache reuse."""
+    secret_account_id: str | None = None
+    """Host-authenticated account partition for secret-node results, never a credential."""
+    secret_deployment_allowed: bool = False
+    """Deployment authority at admission, so limited callers cannot reuse its results."""
+    resolve_secret: Callable[[str], str | None] | None = field(
+        default=None, compare=False, repr=False
+    )
+    """Account-scoped authority pinned at admission, separate from graph and cache data."""
     extension_snapshot: ExtensionSnapshot = ExtensionSnapshot()
     sampler_registry_snapshot: SamplerRegistrySnapshot = SamplerRegistrySnapshot()
     graph_compiler_registry: GraphCompilerRegistrySnapshot = GraphCompilerRegistrySnapshot()
@@ -297,6 +331,8 @@ class ExecutionRuntime:
     """Run-local worker attribution for placed nodes without a dispatch selection."""
     publish_outputs: Callable[[str, str, Mapping[str, Value]], Awaitable[None]] | None = None
     """Persist host ownership before exposing this runtime node's output descriptors."""
+    on_artifacts: Callable[[tuple[SavedArtifact, ...]], None] | None = None
+    """Receive validated files when the run exits, including failure or cancellation."""
     publish_preview_artifacts: (
         Callable[[str, Sequence[EncodedPreviewArtifact]], Awaitable[tuple[SavedArtifact, ...]]]
         | None
@@ -388,18 +424,54 @@ def output_summary(
     count badges on intermediate edges mid-run instead of waiting for job
     completion.
 
-    Cheap by construction: reads only the envelope's type id and its length
-    meta (present exactly when the value is a list) - plus, given a
-    registry, the inline scalar for types that declared one (an int/short
-    string decode, never a rich payload; see TypeRegistry.inline_of).
+    Reads envelope metadata and, given a registry, registered inline scalars
+    or bounded lists of them. Rich payloads are never loaded for a preview.
     ``value`` omitted means "not inline", never absence - absence rides
     node_skipped and typed core.absent envelopes."""
+
+    def inline_list(value: Value) -> object | None:
+        remaining = 256
+
+        def read(item: Value, depth: int) -> object | None:
+            nonlocal remaining
+            remaining -= 1
+            if remaining < 0 or depth > 16:
+                return None
+            children = list_children(item)
+            if children is None:
+                scalar = registry.inline_of(item) if registry is not None else None
+                return None if isinstance(scalar, float) and not math.isfinite(scalar) else scalar
+            if len(children) > remaining:
+                return None
+            result: list[object] = []
+            for child in children:
+                inline = read(child, depth + 1)
+                if inline is None:
+                    return None
+                result.append(inline)
+            return result
+
+        result = read(value, 0)
+        if result is not None and len(json.dumps(result, ensure_ascii=True)) <= 16384:
+            return result
+        return None
+
     summary: dict[str, dict[str, object]] = {}
     for output_id, value in outputs.items():
         entry: dict[str, object] = {"typeId": value.type_id}
         media_meta = {
             key: value.meta.get(key)
-            for key in ("shape", "dtype", "channels", "color", "polarity", "semantic")
+            for key in (
+                "shape",
+                "dtype",
+                "channels",
+                "color",
+                "polarity",
+                "semantic",
+                "region_count",
+                "region_frames",
+                "region_fields",
+            )
             if value.meta.get(key) is not None
         }
         if media_meta:
@@ -408,7 +480,11 @@ def output_summary(
         if isinstance(length, int):
             entry["length"] = length
         if registry is not None:
-            scalar = registry.inline_of(value)
+            scalar = (
+                inline_list(value)
+                if list_children(value) is not None
+                else registry.inline_of(value)
+            )
             if scalar is not None:
                 entry["value"] = scalar
         summary[output_id] = entry
@@ -443,7 +519,9 @@ class _ProducedReferences:
             for dependency in dependencies:
                 self._uses[dependency] += 1
 
-    def finished(self, node_id: str) -> None:
+    def finished(self, node_id: str, *, retain_inputs: bool = False) -> None:
+        if retain_inputs and self._uses[node_id] > 0:
+            return
         retired = [node_id]
         while retired:
             current = retired.pop()
@@ -453,6 +531,20 @@ class _ProducedReferences:
                 self._uses[dependency] -= 1
                 if self._uses[dependency] == 0 and dependency not in self._targets:
                     retired.append(dependency)
+
+
+def _selected_branch(schema: NodeSchema, inputs: Mapping[str, Value], node: GraphNode) -> str:
+    """The member input a selector node's pick names; ``ValueError`` explains a bad pick."""
+    selector = schema.selector
+    assert selector is not None
+    pick = inputs.get(selector.input)
+    names = inputs.get(selector.names) if selector.names is not None else None
+    return selector.pick(
+        selector.members(schema.inputs),
+        None if pick is None else pick.resolve(),
+        linked=isinstance(node.inputs.get(selector.input), Link),
+        names=None if names is None else cast("list[str]", names.resolve()),
+    )
 
 
 class Engine:
@@ -706,6 +798,10 @@ class Engine:
                     linked_types[name] = (
                         source_type.runtime_type_id() if source_type is not None else None
                     ) or "unknown"
+                elif isinstance(value, AbsentInput):
+                    # The run applies its absent policy; admission sees it as
+                    # not connected.
+                    continue
                 else:
                     literal_inputs[name] = value.value if isinstance(value, TypedLiteral) else value
             result = await cast("AdmissionWorker", worker).validate_admission(
@@ -774,6 +870,65 @@ class Engine:
                         ]
                     },
                 )
+            )
+
+    def _emit_curve_histograms(
+        self,
+        run_id: str,
+        node_id: str,
+        schema: NodeSchema,
+        inputs: Mapping[str, Value],
+        selection: ExecutionSelection | None,
+    ) -> None:
+        """Send each curve the histogram arriving at the input its widget names.
+
+        The histogram stands beside its curve, so its flattened id is the
+        curve's own prefix with the declared name. Sent for a node that ran
+        and for one taken from the cache, so the editor shows the bars of the
+        run it reads either way."""
+        for spec in schema.inputs:
+            shown = spec.widget
+            widgets = (
+                tuple(item.widget for item in shown.representations)
+                if isinstance(shown, WidgetRepresentations)
+                else (shown,)
+            )
+            names = {w.histogram for w in widgets if isinstance(w, CurveWidget) and w.histogram}
+            if not names:
+                continue
+            (name,) = names
+            prefix, _dot, _name = spec.id.rpartition(".")
+            value = inputs.get(f"{prefix}.{name}" if prefix else name)
+            if value is None or value.type_id != HISTOGRAM_TYPE:
+                continue
+            try:
+                bins = value.resolve()
+            except UnresolvablePayload:
+                continue
+            self._emit_node_event(
+                run_id,
+                node_id,
+                InvocationEvent(
+                    "dinkster.curve.histogram",
+                    {"curve": spec.id, "histogram": list(cast("list[int]", bins))},
+                ),
+                selection,
+            )
+
+    def _emit_cached_warnings(
+        self,
+        run_id: str,
+        node_id: str,
+        entry: CachedResult,
+        selection: ExecutionSelection | None,
+    ) -> None:
+        """Send again, as if the node had run, the warnings it gave when it made ``entry``."""
+        for warning in entry.warnings:
+            self._emit_node_event(
+                run_id,
+                node_id,
+                InvocationEvent(LOG_EVENT, {**warning, "ts": time.time()}),
+                selection,
             )
 
     def _emit_node_event(
@@ -1115,10 +1270,45 @@ class Engine:
         selection: ExecutionSelection | None = None,
         connected_undemanded_inputs: tuple[str, ...] | None = None,
         cache_scope: str | None = None,
+        input_types: Mapping[str, TypeExpr] | None = None,
     ) -> str:
         runtime = self._runtime()
         # Unpublished direct results must not satisfy a server's publication contract.
         parts: list[bytes] = [signature.encode("utf-8")]
+        if any(spec.secret for spec in schema.inputs):
+            # Coalescing uses the same key as caching, so neither can cross
+            # accounts. Without a host binding, never reuse a secret result.
+            parts.extend(
+                (
+                    b"secret-account",
+                    runtime.secret_account_id.encode("utf-8")
+                    if runtime.secret_account_id is not None
+                    else uuid.uuid4().bytes,
+                    b"deployment-allowed" if runtime.secret_deployment_allowed else b"account-only",
+                )
+            )
+        if schema.input_types:
+            declarations = input_types or {}
+            parts.append(
+                schema_signature(
+                    replace(
+                        schema,
+                        inputs=tuple(
+                            replace(spec, type=declarations.get(spec.id, spec.type))
+                            for spec in schema.inputs
+                        ),
+                    )
+                ).encode("utf-8")
+            )
+            parts.append(
+                default_encode(
+                    {
+                        spec.id: record_field_bindings(spec.type, declarations[spec.id])
+                        for spec in schema.inputs
+                        if spec.id in declarations
+                    }
+                )
+            )
         if runtime.require_image_document_publication:
             parts.append(b"required-image-documents")
         if runtime.publish_image_documents is not None:
@@ -1168,6 +1358,14 @@ class Engine:
             # stamps) differently, so it must never share a cache entry.
             parts.append(value.type_id.encode("utf-8"))
             parts.append(value.fingerprint.encode("utf-8"))
+            spec = schema.input(input_id)
+            if spec is not None and contains_records(spec.type) and not is_absent(value):
+                parts.extend(
+                    (
+                        b"record-field-binding",
+                        project_record_value(spec.type, value).fingerprint.encode("utf-8"),
+                    )
+                )
             if schema.input_values:
                 # Envelope observers can distinguish metadata even when payload
                 # fingerprints match, including facts on nested list children.
@@ -1180,9 +1378,7 @@ class Engine:
             parts.append(uuid.uuid4().bytes)
         return stable_hash(parts)
 
-    def _admit_input_value(
-        self, node_id: str, node_type: str, spec: InputSpec, value: Value
-    ) -> Value:
+    def _admit_input_value(self, node_id: str, node_type: str, spec: Input, value: Value) -> Value:
         """Apply an input's registered type bridge or asset coercion identity.
 
         Equivalent atoms are restamped before both cache identity and worker
@@ -1195,6 +1391,8 @@ class Engine:
         with its own providers at kwargs time. A plan whose providers this
         registry lacks fails before invocation, mirroring the worker's own
         refusal."""
+        if (problem := record_value_problem(spec.type, value)) is not None:
+            raise ExecutionError(NodeError(node_id, node_type, f"input '{spec.id}': {problem}"))
         if is_absent(value) or spec.type.accepts_concrete(value.type_id):
             return value
         equivalent = plan_type_equivalence(value.type_id, spec.type, self._registry)
@@ -1276,17 +1474,42 @@ class Engine:
                     spec,
                     self._registry.wrap(raw.type_id, raw.value),
                 )
+            elif isinstance(raw, AbsentInput):
+                # The input's own absent policy applies to it before the node
+                # runs, as to an absent value arriving on a wire.
+                resolved[spec.id] = make_absent_value(
+                    origin=f"{node_id}/{spec.id}",
+                    reason=raw.reason,
+                    stands_for=spec.type.runtime_type_id(),
+                )
+                continue
             else:
                 # Literals are wrapped by the engine using the declared
                 # runtime-resolvable input type - concrete or list-of-concrete
                 # (validated); node authors and frontends send plain values.
-                runtime = spec.type.runtime_type_id()
+                literal_type = spec.file_literal_type()
+                runtime = literal_type.runtime_type_id()
                 if runtime is None:  # pragma: no cover - validation rejects this
                     raise ValueError(
                         f"{node_id}: literal on non-runtime-resolvable input {spec.id}"
                     )
-                resolved[spec.id] = self._registry.wrap(runtime, raw)
+                resolved[spec.id] = wrap_declared_value(literal_type, raw, self._registry)
+            resolved[spec.id] = self._fit_color(spec, resolved[spec.id])
         return resolved
+
+    def _fit_color(self, spec: Input, value: Value) -> Value:
+        """Give a color field the form it declares, before the value joins the cache key.
+
+        A field with opacity receives ``#rrggbbaa`` and one without ``#rrggbb``,
+        whether the value was stored, a default or wired in; text that is not
+        a color passes unchanged. The workflow's stored text is never touched."""
+        if not isinstance(spec.widget, ColorWidget) or is_absent(value):
+            return value
+        text = value.resolve()
+        if not isinstance(text, str):
+            return value
+        fitted = fit_color(text, alpha=spec.widget.alpha)
+        return value if fitted == text else self._registry.wrap(value.type_id, fitted)
 
     def _apply_absent_policies(
         self,
@@ -1331,7 +1554,9 @@ class Engine:
                         raise ValueError(
                             f"{node_id}: default on non-runtime-resolvable input {spec.id}"
                         )
-                    inputs[spec.id] = self._registry.wrap(runtime, spec.default)
+                    inputs[spec.id] = self._fit_color(
+                        spec, wrap_declared_value(spec.type, spec.default, self._registry)
+                    )
                 else:
                     del inputs[spec.id]
             elif policy == "skip" and skip is None:
@@ -1354,6 +1579,7 @@ class Engine:
             if expression.element is not None:
                 pending.append(expression.element)
             pending.extend(expression.elements)
+            pending.extend(field.type for field in expression.fields)
         for value in values:
             candidates = iter_value_tree(value) if isinstance(value, Value) else (value,)
             for candidate in candidates:
@@ -1421,21 +1647,30 @@ class Engine:
         return [spec.id for spec in schema.inputs if spec.id in names]
 
     @staticmethod
-    def _cache_entry_valid(schema: NodeSchema, hit: Mapping[str, Value]) -> bool:
-        """Cache hits honor the same output contract as worker results: exact
-        elaborated output ids, and concrete declared types match the stored
-        Value's type_id. An invalid entry (corrupt/foreign cache) is treated
-        as a miss and overwritten, never handed downstream."""
+    def _cache_entry_valid(
+        schema: NodeSchema,
+        hit: Mapping[str, Value],
+        output_types: Mapping[str, TypeExpr] | None = None,
+        needed_outputs: tuple[str, ...] | None = None,
+    ) -> bool:
+        """A hit must cover this invocation's demand with declared, correctly typed outputs."""
         expansion = hit.expansion if isinstance(hit, CachedResult) else None
         names = {name for name, _ in expansion.bindings} if expansion is not None else set(hit)
         if expansion is not None and not schema.may_expand_graph:
             return False
-        if names != {out.id for out in schema.outputs}:
+        declared = {out.id for out in schema.outputs}
+        needed = declared if needed_outputs is None else set(needed_outputs)
+        if not needed <= names or not names <= declared:
             return False
         for out in schema.outputs:
             if out.id not in hit:
                 continue
-            expected = out.type.runtime_type_id()
+            declaration = (output_types or {}).get(out.id, out.type)
+            if record_value_problem(declaration, hit[out.id]) is not None:
+                return False
+            if contains_records(declaration):
+                continue
+            expected = declaration.runtime_type_id()
             if expected is not None and hit[out.id].type_id != expected:
                 # Blocking can make even a required output absent. The worker
                 # validates the node-side marker before caching the envelope.
@@ -1444,21 +1679,37 @@ class Engine:
                 return False
         return True
 
-    def _cache_hit_valid(self, schema: NodeSchema, hit: Mapping[str, Value]) -> bool:
-        if not self._cache_entry_valid(schema, hit):
+    def _cache_hit_valid(
+        self,
+        schema: NodeSchema,
+        hit: Mapping[str, Value],
+        output_types: Mapping[str, TypeExpr] | None = None,
+        needed_outputs: tuple[str, ...] | None = None,
+    ) -> bool:
+        if not self._cache_entry_valid(schema, hit, output_types, needed_outputs):
             return False
         validator = self._runtime().cache_hit_valid
         return validator is None or validator(hit)
 
     def _cached_output_origins(
-        self, label: str, schema: NodeSchema, outputs: Mapping[str, Value]
+        self,
+        label: str,
+        schema: NodeSchema,
+        outputs: Mapping[str, Value],
+        pack: str | None,
+        output_types: Mapping[str, TypeExpr] | None = None,
     ) -> CachedResult:
         # Content-identical producers share cache entries, not diagnostic
         # identities. Selectors forward an input's provenance unchanged.
         if schema.selector is not None:
             return CachedResult(outputs)
         rebound = dict(outputs)
-        for output_id, value in outputs.items():
+        for output in schema.outputs:
+            declaration = (output_types or {}).get(output.id, output.type)
+            if output.id in rebound and contains_records(declaration):
+                rebound[output.id] = refresh_record_names(declaration, rebound[output.id])
+        for output_id in outputs:
+            value = rebound[output_id]
             if is_absent(value) and not value.meta.get("absent.forwarded", False):
                 current = make_absent_value(
                     origin=f"{label}/{output_id}",
@@ -1467,6 +1718,10 @@ class Engine:
                 )
                 rebound[output_id] = replace(
                     current, meta=ValueMeta({**value.meta.entries, **current.meta.entries})
+                )
+            elif pack is not None and not is_absent(value):
+                rebound[output_id] = replace(
+                    value, meta=ValueMeta({**value.meta.entries, "producer.pack": pack})
                 )
         return CachedResult(
             rebound,
@@ -1485,6 +1740,7 @@ class Engine:
             )
             if isinstance(outputs, CachedResult)
             else (),
+            outputs.warnings if isinstance(outputs, CachedResult) else (),
         )
 
     def _pin_outputs(self, outputs: Mapping[str, Value], pinned: list[str]) -> bool:
@@ -1572,12 +1828,16 @@ class Engine:
         pinned: list[str],
         export_snapshot: ExportSnapshot | None,
         prefix: str = "",
-        ensure_node: Callable[[str], Awaitable[None]] | None = None,
+        ensure_node: Callable[[str, Sequence[str]], Awaitable[None]] | None = None,
         cache_enabled: bool = True,
         cache_scope: str | None = None,
         resolve_expansion: Callable[[str, CachedResult], Awaitable[Mapping[str, Value]]]
         | None = None,
         control_context: Callable[[str, Mapping[str, Value]], RunExecutionContext] | None = None,
+        output_declarations: Mapping[str, Mapping[str, TypeExpr]] | None = None,
+        region_ports: Mapping[str, TypeExpr] | None = None,
+        round_numbers: tuple[int, ...] = (),
+        needed_outputs: tuple[str, ...] | None = None,
     ) -> None:
         """Produce one node's outputs: coalesce, hit cache, or invoke.
 
@@ -1599,6 +1859,22 @@ class Engine:
         assert isinstance(node, GraphNode), f"region {node_id!r} dispatched to _run_node"
         label = prefix + node_id
         schema = effective[node_id]
+        output_types = {
+            name: declaration
+            for name, declaration in (output_declarations or {}).get(node_id, {}).items()
+            if contains_records(declaration)
+        }
+        input_types: dict[str, TypeExpr] = {}
+        for name, linked in node.inputs.items():
+            if not isinstance(linked, Link):
+                continue
+            declaration = (
+                (region_ports or {}).get(linked.output_id)
+                if linked.node_id == PORTS_NODE_ID
+                else (output_declarations or {}).get(linked.node_id, {}).get(linked.output_id)
+            )
+            if declaration is not None and contains_records(declaration):
+                input_types[name] = declaration
         lazy_inputs = tuple(spec for spec in schema.inputs if spec.lazy)
         lazy_links: dict[str, Link] = {
             spec.id: cast("Link", node.inputs[spec.id])
@@ -1620,12 +1896,9 @@ class Engine:
             for spec in lazy_inputs:
                 if spec.id in static_inputs:
                     continue
-                family = base_schema.family_of_input(spec.id)
-                if (
-                    family is None
-                    or len(family.template) != 1
-                    or not isinstance(family.template[0], InputSpec)
-                ):
+                # A group of values is the body's form of a one-input family.
+                group = input_group_view(base_schema.body, spec.id.split(".", 1)[0])
+                if group is None or group.records or group.rows is None:
                     refuse_lazy("lazy-dynamic-unsupported")
             round_number = 0
             while True:
@@ -1635,18 +1908,13 @@ class Engine:
                 if skip is not None:
                     break
                 if schema.selector is not None:
-                    selector = schema.selector
-                    selected = inputs[selector.input].resolve()
-                    if type(selected) is not bool:
+                    try:
+                        branch = _selected_branch(schema, inputs, node)
+                    except ValueError as error:
                         result = LazyStatusResult(
-                            error=NodeError(
-                                label,
-                                node.node_type,
-                                "selector input did not resolve to a boolean",
-                            )
+                            error=NodeError(label, node.node_type, str(error))
                         )
                     else:
-                        branch = selector.branches["true" if selected else "false"]
                         result = LazyStatusResult(
                             requested_inputs=(branch,)
                             if branch in lazy_links and branch not in inputs
@@ -1674,6 +1942,7 @@ class Engine:
                                     name for name in lazy_links if name not in demanded
                                 ),
                                 effective_schema=schema,
+                                resolve_secret=self._runtime().resolve_secret,
                                 asset_folders=self._runtime().asset_folders,
                                 extension_snapshot_digest=(
                                     self._runtime().extension_snapshot_digest
@@ -1738,7 +2007,17 @@ class Engine:
                     break
                 assert ensure_node is not None
                 await asyncio.gather(
-                    *(ensure_node(producer) for producer in producers if producer not in produced)
+                    *(
+                        ensure_node(
+                            producer,
+                            tuple(
+                                lazy_links[name].output_id
+                                for name in new
+                                if lazy_links[name].node_id == producer
+                            ),
+                        )
+                        for producer in producers
+                    )
                 )
         else:
             inputs = await self._resolve_inputs_lazy(graph, node_id, schema, produced, demanded)
@@ -1776,6 +2055,47 @@ class Engine:
                 )
             )
             return
+        if round_numbers:
+            for spec in schema.inputs:
+                if (
+                    not spec.seed
+                    or spec.id in node.fixed_seed_inputs
+                    or spec.id not in node.inputs
+                    or isinstance(node.inputs[spec.id], Link | AbsentInput)
+                    or spec.id not in inputs
+                ):
+                    continue
+                widget = spec.widget
+                assert isinstance(widget, NumberWidget)
+                value = round_seed(
+                    cast(int, inputs[spec.id].resolve()),
+                    round_numbers,
+                    cast(int, widget.min),
+                    cast(int, widget.max),
+                    cast(int, widget.step) if widget.step is not None else 1,
+                    cast("int | None", widget.offset),
+                )
+                inputs[spec.id] = self._registry.wrap(CORE_INT, value)
+                self._emit_node_event(
+                    run_id,
+                    label,
+                    InvocationEvent(
+                        "round_seed",
+                        {
+                            "inputId": spec.id,
+                            "value": {"$int": str(value)} if abs(value) > 2**53 - 1 else value,
+                            "roundNumbers": list(round_numbers),
+                        },
+                    ),
+                )
+        if validate_inputs := self._runtime().validate_inputs:
+            try:
+                await validate_inputs(label, schema, inputs)
+            except Exception as exc:
+                self._emit(EngineEvent("node_failed", run_id, label, {"message": str(exc)}))
+                raise ExecutionError(
+                    NodeError(label, node.node_type, str(exc)), validation_error=exc
+                ) from exc
         # Selectors are engine-owned graph control and never enter a worker
         # residency domain. Other nodes select an implementation before the
         # cache lookup so that identity participates in the key.
@@ -1801,6 +2121,7 @@ class Engine:
             selection,
             connected_undemanded_inputs,
             cache_scope,
+            input_types,
         )
         previous_components = (
             self._remember_key_components(
@@ -1837,8 +2158,20 @@ class Engine:
                 if inflight.cancelled():
                     continue  # owner's run died; try to take ownership
                 raise
-            outputs = self._cached_output_origins(label, schema, outputs)
-            if not self._cache_hit_valid(schema, outputs):
+            outputs = self._cached_output_origins(
+                label,
+                schema,
+                outputs,
+                selection.pack if selection is not None else None,
+                output_types,
+            )
+            if not self._cache_hit_valid(schema, outputs, output_types, needed_outputs):
+                if needed_outputs is not None and self._cache_hit_valid(
+                    schema, outputs, output_types, ()
+                ):
+                    needed_outputs = tuple(sorted(set(needed_outputs) | set(outputs)))
+                if self._inflight.get(key) not in (None, inflight):
+                    continue
                 break
             # Dead-owner check FIRST: a known-unresolvable result must not
             # take pins it would only hold until run cleanup.
@@ -1859,6 +2192,8 @@ class Engine:
             if publisher := self._runtime().publish_outputs:
                 await publisher(run_id, label, produced[node_id])
             self._emit_media_diagnostics(run_id, label, schema, inputs, produced[node_id])
+            self._emit_curve_histograms(run_id, label, schema, inputs, selection)
+            self._emit_cached_warnings(run_id, label, outputs, selection)
             self._emit(
                 EngineEvent(
                     "node_cached",
@@ -1870,6 +2205,9 @@ class Engine:
                         cache_key=key,
                         coalesced=True,
                         outputs=output_summary(produced[node_id], self._registry),
+                        unmadeOutputs=[
+                            out.id for out in schema.outputs if out.id not in produced[node_id]
+                        ],
                     ),
                 )
             )
@@ -1888,7 +2226,18 @@ class Engine:
                     if isinstance(reported_layer, str):
                         cache_layer = reported_layer
             entry_problem: str | None = None
-            if hit is not None and not self._cache_hit_valid(schema, hit):
+            if (
+                hit is not None
+                and needed_outputs is not None
+                and self._cache_hit_valid(schema, hit, output_types, ())
+                and self._dead_owner(hit) is None
+            ):
+                # Recompute the union so a later narrow request cannot replace
+                # an already-made output with an unmade one in the cache.
+                needed_outputs = tuple(sorted(set(needed_outputs) | set(hit)))
+            if hit is not None and not self._cache_hit_valid(
+                schema, hit, output_types, needed_outputs
+            ):
                 entry_problem = "invalid-entry"
                 hit = None
             # A hit referencing a dead worker lifetime can never resolve
@@ -1906,7 +2255,13 @@ class Engine:
                 entry_problem = "stale-resource"
                 hit = None
             if hit is not None:
-                hit = self._cached_output_origins(label, schema, hit)
+                hit = self._cached_output_origins(
+                    label,
+                    schema,
+                    hit,
+                    selection.pack if selection is not None else None,
+                    output_types,
+                )
                 self._run_artifacts[run_id].extend(hit.artifacts)
                 produced[node_id] = (
                     await resolve_expansion(node_id, hit)
@@ -1918,6 +2273,8 @@ class Engine:
                     await publisher(run_id, label, produced[node_id])
                 future.set_result(hit)
                 self._emit_media_diagnostics(run_id, label, schema, inputs, produced[node_id])
+                self._emit_curve_histograms(run_id, label, schema, inputs, selection)
+                self._emit_cached_warnings(run_id, label, hit, selection)
                 cache_detail: dict[str, object] = {}
                 if cache_layer is not None:
                     cache_detail["cacheLayer"] = cache_layer
@@ -1932,6 +2289,9 @@ class Engine:
                             **cache_detail,
                             cache_key=key,
                             outputs=output_summary(produced[node_id], self._registry),
+                            unmadeOutputs=[
+                                out.id for out in schema.outputs if out.id not in produced[node_id]
+                            ],
                         ),
                     )
                 )
@@ -1959,6 +2319,7 @@ class Engine:
                 )
             )
             started = time.perf_counter()
+            warnings: list[dict[str, object]] = []
             started_at_ns = time.time_ns()
             preview_policy = self._run_preview_policy.get(run_id)
             invocation = Invocation(
@@ -1967,12 +2328,19 @@ class Engine:
                 node_type=node.node_type,
                 inputs=inputs,
                 effective_schema=schema,
+                needed_outputs=needed_outputs,
+                resolve_secret=self._runtime().resolve_secret,
+                input_types={
+                    name: declaration
+                    for name, declaration in input_types.items()
+                    if name in inputs and declaration.runtime_type_id() == inputs[name].type_id
+                },
                 job_ref=run_id,
                 attempt_id=self._run_attempts[run_id],
                 connected_undemanded_inputs=connected_undemanded_inputs or (),
+                # A body's groups are found by path; the run passes every stored one.
                 output_members=tuple(
-                    (fam.id, tuple(node.output_members.get(fam.id, ())))
-                    for fam in self._schemas_for(run_id)[node.node_type].output_families
+                    (path, tuple(keys)) for path, keys in node.output_members.items()
                 ),
                 executor=selection.target if selection is not None else None,
                 expected_execution_identity=(
@@ -2011,20 +2379,27 @@ class Engine:
                 ),
             )
             if schema.selector is not None:
-                selector = schema.selector
-                selected = inputs[selector.input].resolve()
-                assert type(selected) is bool
-                branch = selector.branches["true" if selected else "false"]
-                output = schema.outputs[0]
-                value = inputs.get(branch)
-                if value is None:
-                    value = make_absent_value(
-                        origin=f"{label}/{output.id}",
-                        reason="",
-                        stands_for=output.type.runtime_type_id(),
-                    )
-                result = InvocationResult(outputs={output.id: value})
+                try:
+                    branch = _selected_branch(schema, inputs, node)
+                except ValueError as error:
+                    result = InvocationResult(error=NodeError(label, node.node_type, str(error)))
+                else:
+                    output = schema.outputs[0]
+                    value = inputs.get(branch)
+                    if value is None:
+                        value = make_absent_value(
+                            origin=f"{label}/{output.id}",
+                            reason="",
+                            stands_for=output.type.runtime_type_id(),
+                        )
+                    result = InvocationResult(outputs={output.id: value})
             else:
+
+                def on_event(event: InvocationEvent) -> None:
+                    if event.name == LOG_EVENT and event.data.get("level") == "warning":
+                        warnings.append({k: v for k, v in event.data.items() if k != "ts"})
+                    self._emit_node_event(run_id, label, event, selection)
+
                 async with InvocationLease(
                     lambda: self._admission(schema, inputs, selection)
                 ) as lease:
@@ -2032,10 +2407,7 @@ class Engine:
                         invocation = replace(
                             invocation, run_control=lease.bind(control_context(node_id, inputs))
                         )
-                    result = await self._runtime().worker.invoke(
-                        invocation,
-                        on_event=lambda ev: self._emit_node_event(run_id, label, ev, selection),
-                    )
+                    result = await self._runtime().worker.invoke(invocation, on_event=on_event)
             duration_ms = (time.perf_counter() - started) * 1000.0
 
             if result.error is not None:
@@ -2197,10 +2569,21 @@ class Engine:
                 self._run_artifacts[run_id].extend(saved_artifacts)
             self._run_artifacts[run_id].extend(result.artifacts)
             entry = CachedResult(
-                result.outputs, result.expansion, (*document_artifacts, *saved_artifacts)
+                {
+                    name: replace(
+                        value,
+                        meta=ValueMeta({**value.meta.entries, "producer.pack": selection.pack}),
+                    )
+                    if selection is not None and selection.pack is not None and not is_absent(value)
+                    else value
+                    for name, value in result.outputs.items()
+                },
+                result.expansion,
+                (*document_artifacts, *saved_artifacts),
+                tuple(warnings),
             )
             if entry.expansion is not None:
-                if not self._cache_entry_valid(schema, entry):
+                if not self._cache_entry_valid(schema, entry, output_types):
                     raise ExecutionError(
                         NodeError(
                             label, node.node_type, "expansion violates the declared output contract"
@@ -2212,7 +2595,7 @@ class Engine:
                     )
                 produced[node_id] = await resolve_expansion(node_id, entry)
             else:
-                produced[node_id] = result.outputs
+                produced[node_id] = entry
             executed.append(label)
             if publisher := self._runtime().publish_outputs:
                 await publisher(run_id, label, produced[node_id])
@@ -2220,6 +2603,7 @@ class Engine:
                 await self._cache.put(key, entry)
             future.set_result(entry)
             self._emit_media_diagnostics(run_id, label, schema, inputs, produced[node_id])
+            self._emit_curve_histograms(run_id, label, schema, inputs, selection)
             self._emit(
                 EngineEvent(
                     "node_finished",
@@ -2231,6 +2615,9 @@ class Engine:
                         duration_ms=round(duration_ms, 3),
                         cache_key=key,
                         outputs=output_summary(produced[node_id], self._registry),
+                        unmadeOutputs=[
+                            out.id for out in schema.outputs if out.id not in produced[node_id]
+                        ],
                     ),
                 )
             )
@@ -2268,6 +2655,8 @@ class Engine:
         cache_scope: str | None = None,
         run_cache_enabled: bool | None = None,
         region_ports: Mapping[str, TypeExpr] | None = None,
+        round_numbers: tuple[int, ...] = (),
+        requested_outputs: Mapping[str, Sequence[str]] | None = None,
     ) -> None:
         """Ready-set scheduler over one DAG level (hazard H12): dispatch
         every node whose dependencies are satisfied; completions release
@@ -2276,6 +2665,37 @@ class Engine:
         table, admission lanes, and pin list govern both."""
         if run_cache_enabled is None:
             run_cache_enabled = cache_enabled
+        if graph.seed_fields:
+            fields: dict[str, Value] = {}
+            for key, source in graph.seed_fields.items():
+                schema = self._schemas_for(run_id)[source.node_type]
+                spec = source.input(schema)
+                assert spec is not None and spec.seed
+                widget = spec.widget
+                assert isinstance(widget, NumberWidget)
+                value = round_seed(
+                    source.value,
+                    round_numbers,
+                    cast(int, widget.min),
+                    cast(int, widget.max),
+                    cast(int, widget.step) if widget.step is not None else 1,
+                    cast("int | None", widget.offset),
+                )
+                fields[key] = self._registry.wrap(CORE_INT, value)
+                if round_numbers:
+                    self._emit_node_event(
+                        run_id,
+                        prefix + source.node_id,
+                        InvocationEvent(
+                            "round_seed",
+                            {
+                                "inputId": source.input_id,
+                                "value": {"$int": str(value)} if abs(value) > 2**53 - 1 else value,
+                                "roundNumbers": list(round_numbers),
+                            },
+                        ),
+                    )
+            produced[SEEDS_NODE_ID] = fields
         initial_targets = (
             list(targets)
             if targets is not None
@@ -2304,6 +2724,18 @@ class Engine:
         has_expansion = any(
             schema.may_expand_graph or schema.execution_context for schema in effective.values()
         )
+        declaration_graph = graph
+        output_declarations = (
+            graph_output_types(graph, self._schemas_for(run_id), region_ports)
+            if any(
+                contains_records(output.type)
+                for schema in effective.values()
+                for output in schema.outputs
+            )
+            or any(contains_records(port) for port in (region_ports or {}).values())
+            or any(isinstance(item, RegionNode) for item in graph.nodes.values())
+            else {}
+        )
         if not has_connected_lazy and not has_expansion:
             try:
                 await self._execute_static_dag(
@@ -2321,9 +2753,14 @@ class Engine:
                     export_snapshot,
                     prefix,
                     _ProducedReferences(deps, initial_targets, produced),
+                    initial_targets,
                     cache_enabled,
                     cache_scope,
                     run_cache_enabled,
+                    output_declarations,
+                    region_ports,
+                    round_numbers,
+                    requested_outputs,
                 )
             except BaseException:
                 produced.clear()
@@ -2331,6 +2768,8 @@ class Engine:
             return
 
         tasks: dict[str, asyncio.Task[None]] = {}
+        demands: dict[str, set[str]] = {}
+        active: set[str] = set()
         references = (
             None
             if has_expansion
@@ -2382,7 +2821,10 @@ class Engine:
                 ).nodes[target]
                 assert isinstance(replacement, GraphNode)
                 overlay = snapshot_graph(
-                    Graph({**graph.nodes, target: replace(original, inputs=replacement.inputs)})
+                    Graph(
+                        {**graph.nodes, target: replace(original, inputs=replacement.inputs)},
+                        graph.seed_fields,
+                    )
                 )
                 admitted, diagnostics = elaborate_graph(overlay, self._schemas_for(run_id))
                 diagnostics += validate(
@@ -2513,6 +2955,20 @@ class Engine:
             expansion_demands.update(
                 (node_id, ordinary_dependencies(node_id)) for node_id in children
             )
+            for _, binding in expansion.bindings:
+                if isinstance(binding, (LocalOutputRef, ExternalOutputRef)):
+                    child = (
+                        ids[binding.local_node_id]
+                        if isinstance(binding, LocalOutputRef)
+                        else binding.node_id
+                    )
+                    output_id, _ = referenced_output(
+                        binding, child, graph, effective, self._schemas_for(run_id)
+                    )
+                    activate(child, (output_id,))
+            for child in children:
+                if effective[child].output_node:
+                    activate(child, tuple(out.id for out in effective[child].outputs))
             await asyncio.gather(*(ensure_node(node_id) for node_id in sorted(targets)))
             outputs = dict(entry.outputs)
             for name, binding in expansion.bindings:
@@ -2542,40 +2998,60 @@ class Engine:
                 )
             return outputs
 
-        def ordinary_dependencies(node_id: str) -> set[str]:
+        def ordinary_links(node_id: str) -> tuple[Link, ...]:
             node = graph.nodes[node_id]
-            if not isinstance(node, GraphNode):
-                return {
-                    value.node_id
-                    for value in node.inputs.values()
-                    if isinstance(value, Link) and value.node_id in graph.nodes
-                }
-            lazy = {spec.id for spec in effective[node_id].inputs if spec.lazy}
-            return {
-                value.node_id
+            lazy: set[str] = (
+                {spec.id for spec in effective[node_id].inputs if spec.lazy}
+                if isinstance(node, GraphNode)
+                else set()
+            )
+            return tuple(
+                value
                 for name, value in node.inputs.items()
                 if (
                     isinstance(value, Link)
                     and name not in lazy
                     and value.node_id in graph.nodes
-                    and value.node_id not in current_dependencies.get(node_id, set())
+                    and (
+                        isinstance(node, RegionNode)
+                        or value.node_id not in current_dependencies.get(node_id, set())
+                    )
                 )
-            }
+            )
+
+        def ordinary_dependencies(node_id: str) -> set[str]:
+            return {link.node_id for link in ordinary_links(node_id)}
+
+        def repeatable_region(region: RegionNode) -> bool:
+            schemas, _ = elaborate_graph(region.body, self._schemas_for(run_id))
+            return all(
+                repeatable_region(child)
+                if isinstance(child, RegionNode)
+                else schemas[child_id].idempotent
+                and not schemas[child_id].execution_context
+                and not schemas[child_id].may_expand_graph
+                for child_id, child in region.body.nodes.items()
+            )
 
         async def run_one(node_id: str) -> None:
+            nonlocal declaration_graph, output_declarations
             node = graph.nodes[node_id]
 
-            async def ensure_input(dependency: str) -> None:
-                if dependency not in current_dependencies.get(node_id, set()):
-                    await ensure_node(dependency)
+            async def ensure_input(dependency: str, outputs: Sequence[str]) -> None:
+                if dependency in graph.nodes and dependency not in current_dependencies.get(
+                    node_id, set()
+                ):
+                    await ensure_node(dependency, outputs)
 
             if isinstance(node, GraphNode) and node_id not in planned:
                 await self._prepare_node_types(run_id, (node.node_type,))
             while True:
                 snapshot = graph
-                await asyncio.gather(
-                    *(ensure_node(dep) for dep in sorted(ordinary_dependencies(node_id)))
-                )
+                links = ordinary_links(node_id)
+                dependencies = {link.node_id for link in links}
+                for link in links:
+                    activate(link.node_id, (link.output_id,))
+                await asyncio.gather(*(ensure_node(dep) for dep in sorted(dependencies)))
                 if graph is snapshot:
                     break
             node = graph.nodes[node_id]
@@ -2611,8 +3087,17 @@ class Engine:
                     export_snapshot,
                     prefix,
                     run_cache_enabled and node_id not in rerun_nodes,
+                    round_numbers,
+                    needed_outputs=(
+                        tuple(sorted(demands[node_id])) if repeatable_region(node) else None
+                    ),
                 )
             else:
+                if declaration_graph is not graph:
+                    output_declarations = graph_output_types(
+                        graph, self._schemas_for(run_id), region_ports
+                    )
+                    declaration_graph = graph
                 invoking.add(node_id)
                 await self._run_node(
                     run_id,
@@ -2632,20 +3117,70 @@ class Engine:
                     expansion_scopes.get(node_id, cache_scope),
                     resolve_expansion,
                     control_context,
+                    output_declarations,
+                    region_ports,
+                    round_numbers,
+                    needed_outputs=(
+                        tuple(sorted(demands[node_id]))
+                        if effective[node_id].idempotent
+                        and not effective[node_id].execution_context
+                        and not effective[node_id].may_expand_graph
+                        else None
+                    ),
                 )
-            # A future fragment may refer to any completed node, including a
-            # non-idempotent one. Such values must survive until the run ends.
-            if references is not None:
-                references.finished(node_id)
 
-        async def ensure_node(node_id: str) -> None:
-            task = tasks.get(node_id)
-            if task is None:
-                task = asyncio.create_task(run_one(node_id))
-                tasks[node_id] = task
-            await asyncio.shield(task)
+            if references is not None:
+                declared = (
+                    region_interface(node, self._schemas_for(run_id))
+                    if isinstance(node, RegionNode)
+                    else {output.id for output in effective[node_id].outputs}
+                )
+                # Partial producers may run again while a lazy consumer is
+                # deciding. Retire their inputs when no consumer can ask more.
+                references.finished(
+                    node_id, retain_inputs=any(key not in produced[node_id] for key in declared)
+                )
+
+        def activate(node_id: str, outputs: Sequence[str] = ()) -> None:
+            demands.setdefault(node_id, set()).update(outputs)
+            if node_id in active:
+                return
+            active.add(node_id)
+            if node_id in effective:
+                demands[node_id].update(out.id for out in effective[node_id].outputs if out.preview)
+            for link in ordinary_links(node_id):
+                activate(link.node_id, (link.output_id,))
+
+        async def ensure_node(node_id: str, outputs: Sequence[str] = ()) -> None:
+            activate(node_id, outputs)
+            while True:
+                task = tasks.get(node_id)
+                if task is None:
+                    task = asyncio.create_task(run_one(node_id))
+                    tasks[node_id] = task
+                await asyncio.shield(task)
+                if demands[node_id] <= produced[node_id].keys():
+                    return
+                # Another lazy round or fragment can grow demand while the
+                # first invocation is in flight. Retained inputs let an
+                # idempotent producer make the union.
+                if tasks.get(node_id) is task:
+                    del tasks[node_id]
 
         try:
+            for node_id in initial_targets:
+                node = graph.nodes[node_id]
+                selected = (requested_outputs or {}).get(node_id)
+                activate(
+                    node_id,
+                    tuple(
+                        region_interface(node, self._schemas_for(run_id))
+                        if isinstance(node, RegionNode)
+                        else (out.id for out in effective[node_id].outputs)
+                    )
+                    if selected is None
+                    else selected,
+                )
             await asyncio.gather(*(ensure_node(node_id) for node_id in initial_targets))
         except BaseException:
             for task in tasks.values():
@@ -2673,11 +3208,39 @@ class Engine:
         export_snapshot: ExportSnapshot | None,
         prefix: str,
         references: _ProducedReferences,
+        targets: Sequence[str],
         cache_enabled: bool,
         cache_scope: str | None,
         run_cache_enabled: bool,
+        output_declarations: Mapping[str, Mapping[str, TypeExpr]],
+        region_ports: Mapping[str, TypeExpr] | None,
+        round_numbers: tuple[int, ...],
+        requested_outputs: Mapping[str, Sequence[str]] | None,
     ) -> None:
         """Original ready-set scheduler for graphs without deferred edges."""
+        demands: dict[str, set[str]] = {
+            node_id: {out.id for out in effective[node_id].outputs if out.preview}
+            if node_id in effective
+            else set()
+            for node_id in order
+        }
+        for node_id in order:
+            for value in graph.nodes[node_id].inputs.values():
+                if isinstance(value, Link) and value.node_id in demands:
+                    demands[value.node_id].add(value.output_id)
+        for node_id in targets:
+            if node_id in demands:
+                selected = (requested_outputs or {}).get(node_id)
+                node = graph.nodes[node_id]
+                demands[node_id].update(
+                    (
+                        region_interface(node, self._schemas_for(run_id))
+                        if isinstance(node, RegionNode)
+                        else (out.id for out in effective[node_id].outputs)
+                    )
+                    if selected is None
+                    else selected
+                )
         dependents: dict[str, list[str]] = {node_id: [] for node_id in deps}
         for node_id, node_deps in deps.items():
             for dependency in node_deps:
@@ -2699,6 +3262,8 @@ class Engine:
                     export_snapshot,
                     prefix,
                     run_cache_enabled,
+                    round_numbers,
+                    needed_outputs=tuple(sorted(demands[node_id])),
                 )
             else:
                 await self._run_node(
@@ -2716,6 +3281,10 @@ class Engine:
                     prefix,
                     cache_enabled=cache_enabled,
                     cache_scope=cache_scope,
+                    output_declarations=output_declarations,
+                    region_ports=region_ports,
+                    round_numbers=round_numbers,
+                    needed_outputs=tuple(sorted(demands[node_id])),
                 )
             references.finished(node_id)
             for dependent in dependents[node_id]:
@@ -2744,6 +3313,8 @@ class Engine:
         export_snapshot: ExportSnapshot | None,
         prefix: str = "",
         cache_enabled: bool = True,
+        round_numbers: tuple[int, ...] = (),
+        needed_outputs: tuple[str, ...] | None = None,
     ) -> None:
         """Expand one region (DESIGN 3.13): the single repetition primitive
         under the map/fold/while profiles.
@@ -2759,9 +3330,13 @@ class Engine:
         label = prefix + node_id
         region_type = f"region:{region.kind}"
 
-        def region_error(message: str) -> ExecutionError:
-            self._emit(EngineEvent("node_failed", run_id, label, {"message": message}))
-            return ExecutionError(NodeError(label, region_type, message))
+        def region_error(message: str, code: str | None = None) -> ExecutionError:
+            detail: dict[str, object] = {"message": message}
+            if code is not None:
+                detail["code"] = code
+            self._emit(EngineEvent("node_failed", run_id, label, detail))
+            hints = (ErrorHint(code, message),) if code is not None else ()
+            return ExecutionError(NodeError(label, region_type, message, hints=hints))
 
         # Outer inputs resolve with node-input semantics: links read sibling
         # outputs, literals wrap with the declared port type (an element port
@@ -2769,6 +3344,10 @@ class Engine:
         await self._prepare_host_types(region.ports.values(), region.inputs.values())
         inputs: dict[str, Value] = {}
         for input_id, raw in region.inputs.items():
+            port_type = region.ports[input_id]
+            expected = (
+                TypeExpr.list_of(port_type) if input_id in region.element_ports else port_type
+            )
             if isinstance(raw, Link):
                 inputs[input_id] = produced[raw.node_id][raw.output_id]
             elif isinstance(raw, TypedLiteral):
@@ -2776,15 +3355,21 @@ class Engine:
                 # own runtime type, covering ports whose declared type does
                 # not resolve to one.
                 inputs[input_id] = self._registry.wrap(raw.type_id, raw.value)
-            else:
-                port_type = region.ports[input_id]
-                expected = (
-                    TypeExpr.list_of(port_type) if input_id in region.element_ports else port_type
+            elif isinstance(raw, AbsentInput):
+                inputs[input_id] = make_absent_value(
+                    origin=f"{node_id}/{input_id}",
+                    reason=raw.reason,
+                    stands_for=region.ports[input_id].runtime_type_id(),
                 )
+            else:
                 runtime = expected.runtime_type_id()
                 if runtime is None:  # pragma: no cover - validation rejects this
                     raise ValueError(f"{label}: literal on non-runtime-resolvable port {input_id}")
-                inputs[input_id] = self._registry.wrap(runtime, raw)
+                inputs[input_id] = wrap_declared_value(expected, raw, self._registry)
+            try:
+                inputs[input_id] = project_record_value(expected, inputs[input_id])
+            except TypeError as exc:
+                raise region_error(f"input '{input_id}': {exc}") from exc
 
         interface = region_interface(region, self._schemas_for(run_id))
 
@@ -2821,13 +3406,24 @@ class Engine:
         if has_errors(body_diags):  # pragma: no cover - validated before run
             raise region_error("region body failed elaboration")
         body_signatures = {nid: schema_signature(s) for nid, s in body_effective.items()}
-        sources = [out.source for out in region.outputs.values()]
+        selected_outputs = {
+            name: output
+            for name, output in region.outputs.items()
+            if needed_outputs is None or name in needed_outputs or output.mode == "state"
+        }
+        sources = [out.source for out in selected_outputs.values()]
         if region.continue_source is not None:
             sources.append(region.continue_source)
+        if region.until_source is not None:
+            sources.append(region.until_source)
         body_targets = sorted(
-            {src.node_id for src in sources if src.node_id != PORTS_NODE_ID}
+            {src.node_id for src in sources if src.node_id not in (PORTS_NODE_ID, SEEDS_NODE_ID)}
             | set(output_node_targets(region.body, self._schemas_for(run_id)))
         )
+        body_requested: dict[str, list[str]] = {node_id: [] for node_id in body_targets}
+        for source in sources:
+            if source.node_id in body_requested:
+                body_requested[source.node_id].append(source.output_id)
         body_order, body_deps = self._strong_plan(region.body, body_targets, body_effective)
 
         broadcast = {
@@ -2843,6 +3439,7 @@ class Engine:
         # the cartesian product, deterministic in declared element-port order
         # with the last port varying fastest.
         bindings: list[dict[str, Value]] = []
+        round_count = 0
         if region.element_ports:
             elements: dict[str, tuple[Value, ...]] = {}
             for port in region.element_ports:
@@ -2855,10 +3452,7 @@ class Engine:
             if region.binding == "zip":
                 lengths = {port: len(ch) for port, ch in elements.items()}
                 if len(set(lengths.values())) > 1:
-                    raise region_error(
-                        "zip binding requires equal-length element lists, got "
-                        + ", ".join(f"{p}={n}" for p, n in lengths.items())
-                    )
+                    raise region_error("These lists have different lengths.")
                 count = next(iter(lengths.values()))
                 bindings = [
                     {port: elements[port][i] for port in region.element_ports} for i in range(count)
@@ -2874,8 +3468,7 @@ class Engine:
                 empty_ports = [port for port, length in lengths.items() if length == 0]
                 if empty_ports and count:
                     raise region_error(
-                        "broadcast binding cannot repeat empty element ports: "
-                        + ", ".join(empty_ports)
+                        "One list is empty, so there is no last item to repeat.",
                     )
                 bindings = [
                     {
@@ -2886,10 +3479,33 @@ class Engine:
                 ]
             else:  # pragma: no cover - validation rejects this
                 raise region_error(f"unknown binding mode {region.binding!r}")
-            if region.max_iterations is not None and len(bindings) > region.max_iterations:
+            if (
+                region.until_source is None
+                and region.max_iterations is not None
+                and len(bindings) > region.max_iterations
+            ):
                 raise region_error(
                     f"{len(bindings)} bindings exceed max_iterations={region.max_iterations}"
                 )
+            round_count = len(bindings)
+        elif region.count_port is not None:
+            count_value = inputs[region.count_port]
+            count = count_value.resolve()
+            if (
+                count_value.type_id != CORE_INT
+                or isinstance(count, bool)
+                or not isinstance(count, int)
+            ):
+                raise region_error(
+                    "The number of times must be a nonnegative whole number.", "bad-count"
+                )
+            if count < 0:
+                raise region_error(
+                    "The number of times must be a nonnegative whole number.", "bad-count"
+                )
+            if count == 0 and region.until_source is not None:
+                raise region_error("Until needs a number of times of at least 1.", "bad-count")
+            round_count = count
 
         self._emit(
             EngineEvent(
@@ -2899,14 +3515,18 @@ class Engine:
                 {
                     "kind": region.kind,
                     "binding": region.binding,
-                    "iterations": None if region.kind == "while" else len(bindings),
+                    "iterations": (
+                        None
+                        if region.kind == "while" or region.until_source is not None
+                        else round_count
+                    ),
                 },
             )
         )
 
         gathered: dict[str, list[Value]] = {
             out_id: []
-            for out_id, out in region.outputs.items()
+            for out_id, out in selected_outputs.items()
             if out.mode in ("gather", "compact", "flatten")
         }
         last_values: dict[str, Value] = {}
@@ -2943,13 +3563,33 @@ class Engine:
                     cache_scope=f"{label}[{index}]",
                     run_cache_enabled=cache_enabled,
                     region_ports=region.ports,
+                    round_numbers=(*round_numbers, index),
+                    requested_outputs=body_requested,
                 )
-            except BaseException:
+            except BaseException as exc:
+                self._emit(
+                    EngineEvent(
+                        "region_iteration_finished",
+                        run_id,
+                        label,
+                        {
+                            "iteration": index,
+                            "status": "cancelled"
+                            if isinstance(exc, asyncio.CancelledError)
+                            else "failed",
+                        },
+                    )
+                )
                 body_produced.clear()
                 body_ports.clear()
                 raise
             self._emit(
-                EngineEvent("region_iteration_finished", run_id, label, {"iteration": index})
+                EngineEvent(
+                    "region_iteration_finished",
+                    run_id,
+                    label,
+                    {"iteration": index, "status": "completed"},
+                )
             )
             return body_produced
 
@@ -2957,7 +3597,7 @@ class Engine:
             return body_produced[source.node_id][source.output_id]
 
         def collect(body_produced: Mapping[str, Mapping[str, Value]]) -> None:
-            for out_id, out in region.outputs.items():
+            for out_id, out in selected_outputs.items():
                 if out.mode in ("gather", "compact", "flatten"):
                     gathered[out_id].append(source_value(body_produced, out.source))
                 elif out.mode == "last":
@@ -2966,22 +3606,31 @@ class Engine:
         def advance_state(body_produced: Mapping[str, Mapping[str, Value]]) -> None:
             for out_id, out in region.outputs.items():
                 if out.mode == "state":
-                    state[out_id] = source_value(body_produced, out.source)
+                    try:
+                        state[out_id] = project_record_value(
+                            region.ports[out_id], source_value(body_produced, out.source)
+                        )
+                    except TypeError as exc:
+                        raise region_error(f"state port '{out_id}': {exc}") from exc
 
         iterations_done = 0
-        if region.kind == "map":
+        stopped_at_limit = False
+        if region.kind == "map" or (
+            region.kind == "repeat" and not region.state_ports and region.until_source is None
+        ):
             # Independent iterations dispatch concurrently; admission lanes
             # still bound real resource use, and identical bindings coalesce
             # through single-flight. Gather order is index order regardless
             # of completion order.
-            results: list[dict[str, Mapping[str, Value]] | None] = [None] * len(bindings)
+            results: list[dict[str, Mapping[str, Value]] | None] = [None] * round_count
 
             async def map_step(index: int, binding: Mapping[str, Value]) -> None:
                 results[index] = await run_iteration(index, binding, {})
 
             try:
                 async with asyncio.TaskGroup() as tg:
-                    for index, binding in enumerate(bindings):
+                    for index in range(round_count):
+                        binding = bindings[index] if region.element_ports else {}
                         tg.create_task(map_step(index, binding))
             except* ExecutionError as group:
                 raise group.exceptions[0] from None
@@ -2989,7 +3638,7 @@ class Engine:
                 assert body_produced is not None
                 collect(body_produced)
                 body_produced.clear()
-            iterations_done = len(bindings)
+            iterations_done = round_count
         elif region.kind == "fold":
             for index, binding in enumerate(bindings):
                 body_produced = await run_iteration(index, binding, state)
@@ -2997,6 +3646,28 @@ class Engine:
                 advance_state(body_produced)
                 body_produced.clear()
             iterations_done = len(bindings)
+        elif region.kind == "repeat":
+            for index in range(round_count):
+                body_produced = await run_iteration(
+                    index, bindings[index] if region.element_ports else {}, state
+                )
+                try:
+                    collect(body_produced)
+                    advance_state(body_produced)
+                    iterations_done += 1
+                    if region.until_source is not None:
+                        until_value = source_value(body_produced, region.until_source)
+                        if is_absent(until_value):
+                            continue
+                        until = until_value.resolve()
+                        if not isinstance(until, bool):
+                            raise region_error("until source must produce a boolean")
+                        if until:
+                            break
+                finally:
+                    body_produced.clear()
+            else:
+                stopped_at_limit = region.until_source is not None and region.count_port is not None
         elif region.kind == "while":
             assert region.continue_source is not None
             assert region.max_iterations is not None
@@ -3035,11 +3706,10 @@ class Engine:
         else:  # pragma: no cover - validation rejects this
             raise region_error(f"unknown region kind {region.kind!r}")
 
-        # Assemble region outputs. A gather or flatten with an absent child
-        # makes the WHOLE collection absent with the child's root provenance.
-        # Compact is the explicit opt-in that omits typed-absent children.
+        # Repeat gather keeps absent round positions; compact omits them.
+        # Other profiles and flatten keep whole-collection absence.
         outputs: dict[str, Value] = {}
-        for out_id, out in region.outputs.items():
+        for out_id, out in selected_outputs.items():
             if out.mode == "state":
                 outputs[out_id] = state[out_id]
                 continue
@@ -3064,7 +3734,8 @@ class Engine:
             assert element_type is not None
             iteration_values = gathered[out_id]
             absent_child = next((c for c in iteration_values if is_absent(c)), None)
-            if absent_child is not None and out.mode != "compact":
+            keep_positions = region.kind == "repeat" and out.mode == "gather"
+            if absent_child is not None and out.mode != "compact" and not keep_positions:
                 outputs[out_id] = make_absent_value(
                     origin=str(absent_child.meta.get(ABSENT_ORIGIN_META_KEY, "")),
                     reason=str(absent_child.meta.get(ABSENT_REASON_META_KEY, "")),
@@ -3072,8 +3743,19 @@ class Engine:
                 )
             else:
                 collected_children: list[Value] = [
-                    child for child in iteration_values if not is_absent(child)
+                    child for child in iteration_values if keep_positions or not is_absent(child)
                 ]
+                if keep_positions:
+                    collected_children = [
+                        make_absent_value(
+                            origin=str(child.meta.get(ABSENT_ORIGIN_META_KEY, "")),
+                            reason=str(child.meta.get(ABSENT_REASON_META_KEY, "")),
+                            stands_for=element_type,
+                        )
+                        if is_absent(child) and not child.meta.get(ABSENT_STANDS_FOR_META_KEY)
+                        else child
+                        for child in collected_children
+                    ]
                 if out.mode == "flatten":
                     collected_children = []
                     for iteration_value in iteration_values:
@@ -3085,7 +3767,19 @@ class Engine:
                         collected_children.extend(iteration_children)
                 outputs[out_id] = make_list_value(element_type, collected_children)
         produced[node_id] = outputs
-        self._emit(EngineEvent("region_finished", run_id, label, {"iterations": iterations_done}))
+        self._emit(
+            EngineEvent(
+                "region_finished",
+                run_id,
+                label,
+                {
+                    "iterations": iterations_done,
+                    "stoppedAtLimit": stopped_at_limit,
+                    "outputs": output_summary(outputs, self._registry),
+                    "unmadeOutputs": [name for name in region.outputs if name not in outputs],
+                },
+            )
+        )
 
     @staticmethod
     def _strong_plan(
@@ -3183,6 +3877,7 @@ class Engine:
         graph: Graph,
         targets: Sequence[str],
         *,
+        requested_outputs: Mapping[str, Sequence[str]] | None = None,
         run_id: str | None = None,
         attempt_id: int = 1,
         execution: ExecutionRuntime | None = None,
@@ -3210,12 +3905,19 @@ class Engine:
         )
         graph = migrate_node_replacements(graph, runtime.schemas or self._schemas)
         graph = snapshot_graph(graph)
+        targets = tuple(targets)
+        requested_outputs = (
+            None
+            if requested_outputs is None
+            else {node_id: tuple(ids) for node_id, ids in requested_outputs.items()}
+        )
         if runtime.resolve_providers is not None:
             graph = runtime.resolve_providers(graph)
         if not runtime.graph_compiler_registry.contributions:
             return await self._run_graph(
                 graph,
                 targets,
+                requested_outputs=requested_outputs,
                 run_id=run_id,
                 attempt_id=attempt_id,
                 execution=runtime,
@@ -3233,6 +3935,7 @@ class Engine:
             self._compiling_run_ids.remove(run_id)
         return await self.run_compiled(
             compiled,
+            requested_outputs=requested_outputs,
             run_id=run_id,
             attempt_id=attempt_id,
             execution=runtime,
@@ -3248,6 +3951,7 @@ class Engine:
         self,
         compiled: CompiledGraph,
         *,
+        requested_outputs: Mapping[str, Sequence[str]] | None = None,
         run_id: str | None = None,
         attempt_id: int = 1,
         execution: ExecutionRuntime | None = None,
@@ -3274,6 +3978,7 @@ class Engine:
         return await self._run_graph(
             compiled.graph,
             compiled.targets,
+            requested_outputs=requested_outputs,
             run_id=run_id,
             attempt_id=attempt_id,
             execution=runtime,
@@ -3290,6 +3995,7 @@ class Engine:
         graph: Graph,
         targets: Sequence[str],
         *,
+        requested_outputs: Mapping[str, Sequence[str]] | None = None,
         run_id: str | None = None,
         attempt_id: int = 1,
         execution: ExecutionRuntime | None = None,
@@ -3324,6 +4030,11 @@ class Engine:
         # mid-run.
         graph = snapshot_graph(graph)
         targets = tuple(targets)
+        requested_outputs = (
+            None
+            if requested_outputs is None
+            else {node_id: tuple(ids) for node_id, ids in requested_outputs.items()}
+        )
         # Pin the schema mapping alongside the graph snapshot: every mid-run
         # lookup goes through _schemas_for(run_id), so a hot reload swapping
         # self._schemas mid-run changes nothing this run can see.
@@ -3378,6 +4089,30 @@ class Engine:
             )
             if has_errors(diagnostics):
                 raise GraphValidationError(diagnostics)
+            for node_id, output_ids in (requested_outputs or {}).items():
+                if node_id not in targets:
+                    raise ValueError("requested_outputs keys must be run targets")
+                node = graph.nodes[node_id]
+                declared = (
+                    set(region_interface(node, schemas))
+                    if isinstance(node, RegionNode)
+                    else {output.id for output in effective[node_id].outputs}
+                )
+                if len(set(output_ids)) != len(output_ids) or not set(output_ids) <= declared:
+                    raise ValueError(f"requested_outputs for {node_id!r} must be unique output ids")
+            for diagnostic in diagnostics:
+                if diagnostic.code == "rule-failed":
+                    self._emit(
+                        EngineEvent(
+                            "node_event",
+                            run_id,
+                            diagnostic.node_id,
+                            {
+                                "name": "log",
+                                "data": {"level": "warning", "message": diagnostic.message},
+                            },
+                        )
+                    )
             await self._validate_admission(graph, effective)
             signatures = {node_id: schema_signature(s) for node_id, s in effective.items()}
 
@@ -3421,6 +4156,7 @@ class Engine:
                     targets=targets,
                     cache_enabled=cache_enabled,
                     run_cache_enabled=cache_enabled,
+                    requested_outputs=requested_outputs,
                 )
                 outputs = {t: produced[t] for t in targets}
             finally:
@@ -3463,7 +4199,7 @@ class Engine:
             self._run_preview_policy.pop(run_id, None)
             self._run_attention_config.pop(run_id, None)
             self._run_single_job_multi_gpu.pop(run_id, None)
-            self._run_artifacts.pop(run_id, None)
+            artifacts = tuple(self._run_artifacts.pop(run_id, ()))
             self._run_prepared_types.pop(run_id, None)
             self._run_prepare_locks.pop(run_id, None)
             self._run_blocked_origins.pop(run_id, None)
@@ -3471,8 +4207,12 @@ class Engine:
             self._run_expansion_origins.pop(run_id, None)
             _execution_runtime.reset(runtime_token)
             try:
-                if runtime.run_finished is not None:
-                    runtime.run_finished(run_id)
+                try:
+                    if runtime.on_artifacts is not None:
+                        runtime.on_artifacts(artifacts)
+                finally:
+                    if runtime.run_finished is not None:
+                        runtime.run_finished(run_id)
             finally:
                 run_context.close()
 

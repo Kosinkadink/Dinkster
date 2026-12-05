@@ -14,8 +14,8 @@ with no-replace link semantics, which are atomic across processes).
 Authority comes from a :class:`MountWriteAuthority`. Workers use
 :class:`MountSnapshotWriter` over the engine-published snapshot file
 (``DINKSTER_MOUNTS_SNAPSHOT``), re-read per save: a mount granted mid-session
-becomes writable in a live worker with no restart, and a revoked mount
-refuses the very next save. The engine side can pass a
+becomes writable in a live worker with no restart, and the very next save
+to a revoked mount goes to the default output mount. The engine side can pass a
 :class:`MountTable` method directly.
 
 Every landed file is recorded in the writes sidecar (library.py), so its
@@ -29,6 +29,7 @@ import errno
 import hashlib
 import importlib
 import json
+import logging
 import os
 import re
 import stat
@@ -47,8 +48,9 @@ from .file3d import validate_resource_name
 from .identity import DIGEST_PREFIX, AssetError, new_hasher, require_digest
 from .integrity import digest_file_with_record, verification_record_for_publication
 from .library import INDEX_NAME, append_write_record, load_write_records
-from .model import AssetRef
+from .model import AssetRef, model_is_hidden
 from .mounts import MOUNT_NAMESPACE, ModelFileSelection
+from .privacy import SecretOutputStream, check_secret_text
 from .revision import open_local_file, windows_file_revision
 from .save_target import SaveTarget, coerce_save_target
 
@@ -57,6 +59,15 @@ __all__ = ["AssetWriter", "MountSnapshotWriter", "MountWriteAuthority"]
 _SUFFIX_RE = re.compile(r"^_?\.[A-Za-z0-9][A-Za-z0-9.]*$")
 _WRITER_PATH_LOCKS_GUARD = threading.Lock()
 _WRITER_PATH_LOCKS: dict[str, threading.RLock] = {}
+_log = logging.getLogger("dinkster.assets")
+
+
+def _mount(target: SaveTarget) -> str:
+    # Save paths resolve a missing mount and named-file paths refuse one
+    # before any of these internals run.
+    if target.mount is None:
+        raise AssetError("save target names no mount")
+    return target.mount
 
 
 class _Fcntl(Protocol):
@@ -116,7 +127,11 @@ class MountSnapshotWriter:
         row = cast("dict[str, object]", loaded).get(relative) if isinstance(loaded, dict) else None
         return cast("dict[str, object]", row) if isinstance(row, dict) else None
 
-    def _writable_mount(self, mount_id: str) -> dict[str, object]:
+    def has_mount(self, mount_id: str) -> bool:
+        """Whether the engine published this mount, whatever its mode."""
+        return any(entry.get("id") == mount_id for entry in self._rows())
+
+    def _rows(self) -> list[dict[str, object]]:
         try:
             loaded: object = json.loads(self._path.read_text("utf-8"))
         except (OSError, ValueError):
@@ -129,10 +144,14 @@ class MountSnapshotWriter:
         )
         if not isinstance(rows, list):
             raise AssetError(f"malformed mounts snapshot at {self._path}")
-        for row in cast("list[object]", rows):
-            if not isinstance(row, dict):
-                continue
-            entry = cast("dict[str, object]", row)
+        return [
+            cast("dict[str, object]", row)
+            for row in cast("list[object]", rows)
+            if isinstance(row, dict)
+        ]
+
+    def _writable_mount(self, mount_id: str) -> dict[str, object]:
+        for entry in self._rows():
             if entry.get("id") != mount_id:
                 continue
             root = entry.get("root")
@@ -142,6 +161,8 @@ class MountSnapshotWriter:
                 raise AssetError(
                     f"mount {mount_id!r} is granted read-only; saving needs a readwrite mount"
                 )
+            if entry.get("saveError"):
+                raise AssetError(str(entry["saveError"]))
             return entry
         raise AssetError(
             f"no ready mount {mount_id!r}: it was never granted, was "
@@ -173,6 +194,7 @@ class AssetWriter:
 
     def __init__(self, authority: MountWriteAuthority) -> None:
         self._authority = authority
+        self._warned_missing: set[str] = set()
 
     def output_target(
         self,
@@ -231,8 +253,14 @@ class AssetWriter:
         suffix: str,
         media_type: str = "application/octet-stream",
         limit: int,
+        counter_position: str = "after the name",
+        counter_digits: int = 5,
     ) -> AssetRef:
         """Boundedly copy a held seekable source and atomically publish it."""
+        if counter_position not in {"after the name", "before the name"}:
+            raise AssetError("counter position must be before or after the name")
+        if type(counter_digits) is not int or not 1 <= counter_digits <= 12:
+            raise AssetError("counter digits must be between 1 and 12")
         parsed = self._validated_target(target, suffix, limit)
         _, folder = self._writable_folder(parsed)
         with self._directory_claim(folder):
@@ -242,6 +270,8 @@ class AssetWriter:
                 suffix=suffix,
                 media_type=media_type,
                 limit=limit,
+                counter_position=counter_position,
+                counter_digits=counter_digits,
             )
         return ref
 
@@ -273,6 +303,34 @@ class AssetWriter:
                 before_publish=before_publish,
             )
         return ref
+
+    def find_identical(
+        self, target: object, digest: str, *, size: int, media_type: str
+    ) -> AssetRef | None:
+        """The file already in the target's folder whose bytes have this digest."""
+        require_digest(digest)
+        parsed = self._validated_named_target(target, size)
+        root = self._authority.writable_root(_mount(parsed))
+        folder = root.joinpath(*Path(parsed.subfolder).parts)
+        if not folder.is_dir():
+            return None
+        self._require_contained(root, folder, parsed)
+        for path in sorted(folder.iterdir()):
+            if path.name.startswith(".") or path.is_symlink() or not path.is_file():
+                continue
+            try:
+                if path.stat().st_size != size or digest_file_with_record(path)[0] != digest:
+                    continue
+            except (AssetError, OSError):
+                continue
+            return AssetRef(
+                digest,
+                path.name,
+                size,
+                media_type,
+                f"{MOUNT_NAMESPACE}/{parsed.mount}/{path.relative_to(root).as_posix()}",
+            )
+        return None
 
     def save_model_stream(
         self,
@@ -312,6 +370,8 @@ class AssetWriter:
         if type(limit) is not int or limit < 0:
             raise AssetError("limit must be a non-negative integer")
         parsed = coerce_save_target(target)
+        if parsed.mount is None:
+            raise AssetError("import and model targets must name a mount")
         reserved = {"con", "prn", "aux", "nul"} | {
             f"{prefix}{index}" for prefix in ("com", "lpt") for index in range(1, 10)
         }
@@ -365,7 +425,7 @@ class AssetWriter:
             while True:
                 export = folder / f"{parsed.stem}_{counter:05d}"
                 self._require_contained(root, folder, parsed)
-                if self._authority.writable_root(parsed.mount).resolve() != root.resolve():
+                if self._authority.writable_root(_mount(parsed)).resolve() != root.resolve():
                     raise AssetError("export mount changed its root before allocation")
                 try:
                     export.mkdir()
@@ -424,7 +484,11 @@ class AssetWriter:
                 if progress is not None:
                     progress("checking-existing", 0)
                 path = Path(folder) / name
-                if name.startswith(".dinkster-") or path.is_symlink():
+                if (
+                    name.startswith(".dinkster-")
+                    or path.is_symlink()
+                    or model_is_hidden(path, digest or "")
+                ):
                     continue
                 relative = path.relative_to(scan_root).as_posix()
                 candidate = SaveTarget(parsed.mount, relative)
@@ -456,6 +520,7 @@ class AssetWriter:
                     received != size
                     or provider_hash.hexdigest() != sha256
                     or (digest is not None and actual_digest != digest)
+                    or model_is_hidden(path, actual_digest)
                     or any(
                         getattr(initial, field) != getattr(before, field)
                         or getattr(before, field) != getattr(after, field)
@@ -497,7 +562,7 @@ class AssetWriter:
                         raise AssetError("existing model has no stable file verification")
                     admit_file(
                         ModelFileSelection(
-                            parsed.mount,
+                            _mount(parsed),
                             root,
                             kind,
                             scan_root,
@@ -605,8 +670,7 @@ class AssetWriter:
                 refs.append(ref)
         return refs
 
-    @staticmethod
-    def _validated_target(target: object, suffix: str, limit: int) -> SaveTarget:
+    def _validated_target(self, target: object, suffix: str, limit: int) -> SaveTarget:
         if type(limit) is not int or limit < 0:
             raise AssetError("limit must be a non-negative integer")
         parsed = coerce_save_target(target)
@@ -614,12 +678,44 @@ class AssetWriter:
             raise AssetError(
                 f"save suffix must be a bare extension like '.png' or '_.png': {suffix!r}"
             )
-        return parsed
+        return self._destination(parsed)
+
+    def _destination(self, parsed: SaveTarget) -> SaveTarget:
+        """Name the mount a save lands in.
+
+        A target without a mount, or naming a mount this machine does not
+        have, saves into the project's default output mount, so a workflow
+        shared from another machine still runs; the second case warns on the
+        saving node, once per writer, so a node saving a batch warns once. A
+        mount that exists but refuses writes still fails."""
+        authority = self._authority
+        if parsed.mount is not None and (
+            not isinstance(authority, MountSnapshotWriter) or authority.has_mount(parsed.mount)
+        ):
+            return parsed
+        if not isinstance(authority, MountSnapshotWriter):
+            raise AssetError("default output selection requires a mounts snapshot")
+        try:
+            default = authority.output_mount()
+        except AssetError as exc:
+            if parsed.mount is None:
+                raise
+            raise AssetError(f"mount {parsed.mount!r} is not on this machine and {exc}") from None
+        if parsed.mount is not None and parsed.mount not in self._warned_missing:
+            self._warned_missing.add(parsed.mount)
+            _log.warning(
+                "mount %r is not on this machine; saving to the default output mount %r instead",
+                parsed.mount,
+                default,
+            )
+        return SaveTarget(default, parsed.prefix)
 
     def _writable_folder(
         self, parsed: SaveTarget, *, expected_root: Path | None = None
     ) -> tuple[Path, Path]:
-        root = self._authority.writable_root(parsed.mount)
+        check_secret_text(parsed.prefix)
+        check_secret_text(parsed.mount or "")
+        root = self._authority.writable_root(_mount(parsed))
         if expected_root is not None and root.resolve() != expected_root.resolve():
             raise AssetError(f"mount {parsed.mount!r} changed its root during batch save")
         if not root.is_dir():
@@ -648,9 +744,14 @@ class AssetWriter:
         expected_sha256: str = "",
         expected_digest: str = "",
         progress: Callable[[str, int], None] | None = None,
+        counter_position: str = "after the name",
+        counter_digits: int = 5,
     ) -> tuple[AssetRef, int]:
-        root, folder = self._writable_folder(parsed, expected_root=expected_root)
         stem = parsed.stem if stem is None else stem
+        for text in (parsed.prefix, parsed.mount or "", stem, suffix, media_type):
+            check_secret_text(text)
+        guard = SecretOutputStream()
+        root, folder = self._writable_folder(parsed, expected_root=expected_root)
         tmp = folder / f".dinkster-save-{uuid.uuid4().hex}"
         final: Path | None = None
         used_counter: int | None = None
@@ -678,9 +779,10 @@ class AssetWriter:
                     hasher.update(chunk)
                     if provider_hasher is not None:
                         provider_hasher.update(chunk)
-                    output.write(chunk)
+                    output.write(guard.write(chunk))
                     if progress is not None:
                         progress("downloading", size)
+                output.write(guard.finish())
                 if progress is not None:
                     progress("verifying", size)
                 output.flush()
@@ -711,7 +813,7 @@ class AssetWriter:
                             f"{MOUNT_NAMESPACE}/{parsed.mount}/{final.relative_to(root).as_posix()}",
                         )
                     )
-                if self._authority.writable_root(parsed.mount).resolve() != root.resolve():
+                if self._authority.writable_root(_mount(parsed)).resolve() != root.resolve():
                     raise AssetError("import mount changed its root before publication")
                 self._require_contained(root, final, parsed)
 
@@ -727,6 +829,8 @@ class AssetWriter:
                 prefer_exact_name=prefer_exact_name,
                 before_publish=prepare if before_publish is not None or expected_sha256 else None,
                 model_sha256=expected_sha256,
+                counter_position=counter_position,
+                counter_digits=counter_digits,
             )
         finally:
             tmp.unlink(missing_ok=True)
@@ -991,6 +1095,8 @@ class AssetWriter:
         prefer_exact_name: bool = False,
         before_publish: Callable[[Path], None] | None = None,
         model_sha256: str = "",
+        counter_position: str = "after the name",
+        counter_digits: int = 5,
     ) -> tuple[Path, int]:
         """Publish the temp file under the next free counter name.
 
@@ -1009,6 +1115,8 @@ class AssetWriter:
             )
             for name in candidates:
                 final = folder / name
+                if model_is_hidden(final):
+                    continue
                 if before_publish is not None:
                     before_publish(final)
                 try:
@@ -1052,7 +1160,13 @@ class AssetWriter:
         if counter is None:
             counter = AssetWriter._next_counter_for_suffix(folder, stem, suffix)
         while True:
-            final = folder / f"{stem}_{counter:05d}{suffix}"
+            number = f"{counter:0{counter_digits}d}"
+            name = (
+                f"{number}_{stem}{suffix}"
+                if counter_position == "before the name"
+                else f"{stem}_{number}{suffix}"
+            )
+            final = folder / name
             if before_publish is not None:
                 before_publish(final)
             try:

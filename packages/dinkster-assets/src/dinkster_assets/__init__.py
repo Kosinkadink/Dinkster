@@ -42,6 +42,15 @@ from .identity import (
     new_hasher,
     require_digest,
 )
+from .image import (
+    bind_image_value,
+    bind_mask_value,
+    bind_media_value,
+    publish_array_source,
+    register_image_value_type,
+    register_mask_value_type,
+)
+from .image_places import image_place_files
 from .integrity import (
     AssetIntegrityError,
     clear_verified_cache,
@@ -67,7 +76,6 @@ from .latent_format import (
     LATENT_MEDIA_TYPE,
     LATENT_SCHEMA_KEY,
     LATENT_SUFFIX,
-    MAX_LATENT_DATA_BYTES,
     MAX_LATENT_HEADER_BYTES,
     MAX_LATENT_SCHEMA_BYTES,
     MAX_LATENT_STREAMS,
@@ -86,7 +94,6 @@ from .library import (
     LocalAssetLibrary,
     load_write_records,
 )
-from .load3d import register_load3d_type
 from .media import (
     MediaClassification,
     RasterImageFacts,
@@ -151,7 +158,13 @@ from .resolver_subscription import (
     ResolverSubscriptionStore,
     ResolverSuggestion,
 )
-from .save_target import SAVE_TARGET_TYPE, SaveTarget, register_save_target_type
+from .save_target import (
+    MOUNT_TYPE,
+    SAVE_TARGET_TYPE,
+    SaveTarget,
+    register_mount_type,
+    register_save_target_type,
+)
 from .selections import asset_selection_names, asset_selection_options, resolve_asset_selection
 from .transport import (
     DEFAULT_TRANSFER_STALL_TIMEOUT,
@@ -169,6 +182,7 @@ from .transport import (
 from .value import (
     ASSET_TYPE,
     admit_video_source,
+    bind_asset_reference,
     bind_video_value,
     register_asset_type,
     register_video_value_type,
@@ -200,7 +214,6 @@ __all__ = [
     "LATENT_SUFFIX",
     "LatentAssetDescriptor",
     "LatentTensorDescriptor",
-    "MAX_LATENT_DATA_BYTES",
     "MAX_LATENT_HEADER_BYTES",
     "MAX_LATENT_SCHEMA_BYTES",
     "MAX_LATENT_STREAMS",
@@ -208,6 +221,7 @@ __all__ = [
     "MAX_TRANSPORT_CANDIDATES",
     "MOUNT_MODES",
     "MOUNT_NAMESPACE",
+    "MOUNT_TYPE",
     "PUBLIC_ACQUISITION_RECEIPT_VERSION",
     "RESOLVER_FETCH_TIMEOUT",
     "RESOLVER_INDEX_MAX_BYTES",
@@ -263,6 +277,7 @@ __all__ = [
     "asset_selection_names",
     "asset_selection_options",
     "resolve_asset_selection",
+    "image_place_files",
     "KnownTransports",
     "PackAssetCatalog",
     "PackagedSource",
@@ -326,10 +341,17 @@ __all__ = [
     "probe_handle",
     "rank_transport_candidates",
     "register_asset_type",
-    "register_load3d_type",
+    "register_mount_type",
     "register_save_target_type",
     "register_audio_value_type",
     "bind_audio_value",
+    "bind_image_value",
+    "bind_mask_value",
+    "bind_media_value",
+    "publish_array_source",
+    "register_image_value_type",
+    "register_mask_value_type",
+    "bind_asset_reference",
     "bind_video_value",
     "register_video_value_type",
     "load_file3d",
