@@ -35,7 +35,7 @@ import json
 import math
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 if TYPE_CHECKING:
@@ -527,6 +527,39 @@ class ReplacementJoin:
 
 
 @dataclass(frozen=True)
+class IndexedInputChain:
+    """Fold source inputs prefix_1..prefix_N through bounded target groups."""
+
+    count_input: str
+    min_count: int
+    max_count: int
+    source_prefix: str
+    target_family: str
+    target_member: str
+    member_prefix: str
+    capacity: int
+
+    def __post_init__(self) -> None:
+        for value in (
+            self.count_input,
+            self.source_prefix,
+            self.target_family,
+            self.target_member,
+            self.member_prefix,
+        ):
+            if not isinstance(cast(object, value), str) or _STRUCTURAL_ID.fullmatch(value) is None:
+                raise ValueError("indexed input chain requires structural ids")
+        if (
+            type(self.min_count) is not int
+            or type(self.max_count) is not int
+            or not 2 <= self.min_count <= self.max_count <= 1000
+            or type(self.capacity) is not int
+            or not 2 <= self.capacity <= 512
+        ):
+            raise ValueError("indexed input chain requires counts 2..1000 and capacity 2..512")
+
+
+@dataclass(frozen=True)
 class ReplacementCase:
     """One guarded migration target. The primary ``to`` node keeps the source
     document id; optional ``nodes`` are helpers addressed as ``localId:port``.
@@ -555,10 +588,24 @@ class ReplacementCase:
     warning: str = ""
     discard_inputs: tuple[str, ...] = ()
     joins: tuple[ReplacementJoin, ...] = ()
+    indexed_inputs: IndexedInputChain | None = None
 
     def __post_init__(self) -> None:
         if not self.to:
             raise ValueError("replacement case requires a target node type")
+        if self.indexed_inputs is not None:
+            if not isinstance(cast(object, self.indexed_inputs), IndexedInputChain):
+                raise ValueError("indexed_inputs must be an IndexedInputChain")
+            if (
+                self.nodes is not None
+                or self.links
+                or self.input_families
+                or self.output_families
+                or self.joins
+                or len(self.outputs) != 1
+                or _STRUCTURAL_ID.fullmatch(self.outputs[0][0]) is None
+            ):
+                raise ValueError("indexed input chain requires one output and no explicit topology")
         if not isinstance(cast("object", self.warning), str):
             raise ValueError("replacement case warning must be a string")
         if not isinstance(cast(object, self.discard_inputs), tuple) or any(
@@ -650,22 +697,20 @@ class ReplacementCase:
             source = _address_local_id(link.from_address, local_ids, helpers_enabled) or ""
             target = _address_local_id(link.to, local_ids, helpers_enabled) or ""
             edges.setdefault(source, set()).add(target)
-        visiting: set[str] = set()
-        visited: set[str] = set()
-
-        def cyclic(node: str) -> bool:
-            if node in visiting:
-                return True
-            if node in visited:
-                return False
-            visiting.add(node)
-            if any(cyclic(target) for target in edges.get(node, ())):
-                return True
-            visiting.remove(node)
-            visited.add(node)
-            return False
-
-        if any(cyclic(node) for node in ("", *local_ids)):
+        incoming = dict.fromkeys(("", *local_ids), 0)
+        for targets in edges.values():
+            for target in targets:
+                incoming[target] += 1
+        ready = [node for node, count in incoming.items() if count == 0]
+        visited = 0
+        while ready:
+            node = ready.pop()
+            visited += 1
+            for target in edges.get(node, ()):
+                incoming[target] -= 1
+                if incoming[target] == 0:
+                    ready.append(target)
+        if visited != len(incoming):
             raise ValueError(f"case -> {self.to}: internal links must be acyclic")
 
     @classmethod
@@ -684,6 +729,7 @@ class ReplacementCase:
         warning: str = "",
         discard_inputs: Sequence[str] = (),
         joins: Sequence[ReplacementJoin] = (),
+        indexed_inputs: IndexedInputChain | None = None,
     ) -> ReplacementCase:
         """Ergonomic constructor: plain dicts in, canonical tuples stored."""
         return cls(
@@ -699,6 +745,68 @@ class ReplacementCase:
             warning=warning,
             discard_inputs=tuple(discard_inputs),
             joins=tuple(joins),
+            indexed_inputs=indexed_inputs,
+        )
+
+    def expand_indexed_inputs(self, count: object) -> ReplacementCase:
+        """Materialize only the saved count, never the declared count range."""
+        chain = self.indexed_inputs
+        if chain is None:
+            return self
+        if type(count) is not int or not chain.min_count <= count <= chain.max_count:
+            raise ValueError("indexed input count is outside its declared integer range")
+        output, source_output = self.outputs[0]
+        families: dict[str, InputFamilyMapping] = {}
+        nodes: dict[str, ReplacementNode] = {}
+        links: list[ReplacementLink] = []
+        variants: dict[str, str] = {}
+        inputs: dict[str, MappingSource] = {}
+        previous = ""
+        start = 1
+        while start <= count:
+            helper = "" if start == 1 else f"batch{start}"
+            prefix = f"{helper}:" if helper else ""
+            offset = int(bool(helper))
+            if helper:
+                nodes[helper] = ReplacementNode.build(self.to)
+                links.append(
+                    ReplacementLink(
+                        f"{previous}{output}",
+                        f"{prefix}{chain.target_family}.{chain.member_prefix}0",
+                    )
+                )
+            end = min(count + 1, start + chain.capacity - offset)
+            families[f"{prefix}{chain.target_family}"] = InputFamilyMapping.from_members(
+                *(
+                    (InputFamilyMember.build(f"{chain.member_prefix}0", inputs={}),)
+                    if helper
+                    else ()
+                ),
+                *(
+                    InputFamilyMember.build(
+                        f"{chain.member_prefix}{index - start + offset}",
+                        inputs={
+                            chain.target_member: MappingSource.copy(
+                                f"{chain.source_prefix}_{index}"
+                            )
+                        },
+                    )
+                    for index in range(start, end)
+                ),
+            )
+            variants.update((f"{prefix}{key}", value) for key, value in self.slot_variants)
+            inputs.update((f"{prefix}{key}", value) for key, value in self.inputs)
+            previous = prefix
+            start = end
+        return replace(
+            self,
+            indexed_inputs=None,
+            nodes=tuple(nodes.items()),
+            links=tuple(links),
+            input_families=tuple(families.items()),
+            slot_variants=tuple(variants.items()),
+            inputs=tuple(inputs.items()),
+            outputs=((f"{previous}{output}", source_output),),
         )
 
     @property
@@ -881,6 +989,18 @@ def joins_from_wire(value: object) -> tuple[ReplacementJoin, ...]:
 
 def case_to_wire(case: ReplacementCase) -> dict[str, object]:
     wire: dict[str, object] = {"to": case.to}
+    if case.indexed_inputs is not None:
+        chain = case.indexed_inputs
+        wire["indexedInputs"] = {
+            "countInput": chain.count_input,
+            "minCount": chain.min_count,
+            "maxCount": chain.max_count,
+            "sourcePrefix": chain.source_prefix,
+            "targetFamily": chain.target_family,
+            "targetMember": chain.target_member,
+            "memberPrefix": chain.member_prefix,
+            "capacity": chain.capacity,
+        }
     if case.warning:
         wire["warning"] = case.warning
     if case.discard_inputs:
@@ -1113,6 +1233,7 @@ def case_from_wire(wire: Any) -> ReplacementCase:
         "outputs",
         "discardInputs",
         "joins",
+        "indexedInputs",
     }
     unknown = set(wire) - expected
     if unknown:
@@ -1133,8 +1254,36 @@ def case_from_wire(wire: Any) -> ReplacementCase:
     discarded = wire.get("discardInputs", [])
     if not isinstance(discarded, list):
         raise ValueError("replacement case discardInputs must be an array")
+    chain = wire.get("indexedInputs")
+    indexed = None
+    if "indexedInputs" in wire:
+        if not isinstance(chain, dict):
+            raise ValueError("indexedInputs must be an object")
+        chain = cast("dict[str, Any]", chain)
+        if set(chain) != {
+            "countInput",
+            "minCount",
+            "maxCount",
+            "sourcePrefix",
+            "targetFamily",
+            "targetMember",
+            "memberPrefix",
+            "capacity",
+        }:
+            raise ValueError("invalid indexed input chain fields")
+        indexed = IndexedInputChain(
+            count_input=chain["countInput"],
+            min_count=chain["minCount"],
+            max_count=chain["maxCount"],
+            source_prefix=chain["sourcePrefix"],
+            target_family=chain["targetFamily"],
+            target_member=chain["targetMember"],
+            member_prefix=chain["memberPrefix"],
+            capacity=chain["capacity"],
+        )
     return ReplacementCase(
         to=str(wire["to"]),
+        indexed_inputs=indexed,
         warning=wire.get("warning", ""),
         discard_inputs=tuple(cast("list[str]", discarded)),
         joins=joins_from_wire(wire.get("joins", [])),
@@ -1490,6 +1639,8 @@ def validate_replacement_references(
             if source is not None and rule.source_body is not None:
                 source = NodeSchema(rule.from_type, body=rule.source_body)
             for index, case in enumerate(rule.cases):
+                if case.indexed_inputs is not None:
+                    case = case.expand_indexed_inputs(case.indexed_inputs.max_count)
                 where = f"{carrier_type}: rule from {rule.from_type}, case {index} -> {case.to}"
 
                 def add(
