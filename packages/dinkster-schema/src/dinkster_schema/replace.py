@@ -1480,6 +1480,10 @@ def validate_replacement_references(
     from .model import NodeSchema
 
     problems: list[ReplacementProblem] = []
+    interfaces: dict[
+        tuple[str, tuple[str, ...], tuple[tuple[str, str], ...]],
+        tuple[frozenset[str], frozenset[str]],
+    ] = {}
     for carrier_type, carrier in schemas.items():
         for rule in carrier.replacements:
             source: NodeSchema | None = schemas.get(rule.from_type)
@@ -1796,6 +1800,11 @@ def validate_replacement_references(
                             continue
                         choices = choices_by_local.get(local_id, {})
                         evidence = list(evidence_by_local.get(local_id, ()))
+                        key = (schema_type, tuple(evidence), tuple(sorted(choices.items())))
+                        cached = interfaces.get(key)
+                        if cached is not None:
+                            effective_input_ids[local_id], effective_output_ids[local_id] = cached
+                            continue
                         try:
                             effective = elaborate(
                                 schema,
@@ -1819,6 +1828,10 @@ def validate_replacement_references(
                                 spec.id
                                 for spec in effective.outputs
                                 if _is_non_family_output_path(schema.body, spec.id)
+                            )
+                            interfaces[key] = (
+                                effective_input_ids[local_id],
+                                effective_output_ids[local_id],
                             )
 
                 def check_target_ref(
