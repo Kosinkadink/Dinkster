@@ -1821,18 +1821,15 @@ def validate_replacement_references(
                             )
                             add(problem_ref, "input", schema_type, detail)
                         else:
-                            effective_input_ids[local_id] = frozenset(
-                                spec.id for spec in effective.inputs
-                            )
-                            effective_output_ids[local_id] = frozenset(
+                            input_ids = frozenset(spec.id for spec in effective.inputs)
+                            output_ids = frozenset(
                                 spec.id
                                 for spec in effective.outputs
                                 if _is_non_family_output_path(schema.body, spec.id)
                             )
-                            interfaces[key] = (
-                                effective_input_ids[local_id],
-                                effective_output_ids[local_id],
-                            )
+                            effective_input_ids[local_id] = input_ids
+                            effective_output_ids[local_id] = output_ids
+                            interfaces[key] = (input_ids, output_ids)
 
                 def check_target_ref(
                     address: str,
