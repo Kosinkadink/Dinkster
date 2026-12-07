@@ -53,11 +53,14 @@ SCHEMAS["test.list_input"] = NodeSchema(
 )
 
 
-def test_indexed_import_chain_preserves_order_and_output_consumers() -> None:
+@pytest.mark.parametrize("capacity", [2, 3, 50])
+def test_indexed_import_chain_preserves_order_and_output_consumers(capacity: int) -> None:
     integer = TypeExpr.concrete("INT")
     case = ReplacementCase.build(
         "batch",
-        indexed_inputs=IndexedInputChain("count", 2, 1000, "value", "items", "item", "item", 50),
+        indexed_inputs=IndexedInputChain(
+            "count", 2, 1000, "value", "items", "item", "item", capacity
+        ),
         outputs={"result": "values"},
     )
     schema = NodeSchema(
@@ -68,7 +71,7 @@ def test_indexed_import_chain_preserves_order_and_output_consumers() -> None:
                 value=Input("item", integer),
                 keys=Numbered("item", start=0),
                 min_members=1,
-                max_members=50,
+                max_members=capacity,
                 optional_after_minimum=True,
             ),
             Output("result", integer),
@@ -90,17 +93,21 @@ def test_indexed_import_chain_preserves_order_and_output_consumers() -> None:
         migrated = migrate_node_replacements(original, schemas)
 
         def values(node_id: str, graph: Graph = migrated) -> list[object]:
-            node = graph.nodes[node_id]
-            assert isinstance(node, GraphNode)
             result: list[object] = []
-            ports = (
-                sorted(node.inputs, key=lambda port: int(port.removeprefix("items.item")))
-                if node.node_type == "batch"
-                else node.inputs
-            )
-            for port in ports:
-                value = node.inputs[port]
-                result.extend(values(value.node_id) if isinstance(value, Link) else [value])
+            pending: list[object] = [Link(node_id, "values")]
+            while pending:
+                value = pending.pop()
+                if not isinstance(value, Link):
+                    result.append(value)
+                    continue
+                node = graph.nodes[value.node_id]
+                assert isinstance(node, GraphNode)
+                ports = (
+                    sorted(node.inputs, key=lambda port: int(port.removeprefix("items.item")))
+                    if node.node_type == "batch"
+                    else list(node.inputs)
+                )
+                pending.extend(node.inputs[port] for port in reversed(ports))
             return result
 
         for target in ("sink1", "sink2"):

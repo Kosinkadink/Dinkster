@@ -697,22 +697,20 @@ class ReplacementCase:
             source = _address_local_id(link.from_address, local_ids, helpers_enabled) or ""
             target = _address_local_id(link.to, local_ids, helpers_enabled) or ""
             edges.setdefault(source, set()).add(target)
-        visiting: set[str] = set()
-        visited: set[str] = set()
-
-        def cyclic(node: str) -> bool:
-            if node in visiting:
-                return True
-            if node in visited:
-                return False
-            visiting.add(node)
-            if any(cyclic(target) for target in edges.get(node, ())):
-                return True
-            visiting.remove(node)
-            visited.add(node)
-            return False
-
-        if any(cyclic(node) for node in ("", *local_ids)):
+        incoming = dict.fromkeys(("", *local_ids), 0)
+        for targets in edges.values():
+            for target in targets:
+                incoming[target] += 1
+        ready = [node for node, count in incoming.items() if count == 0]
+        visited = 0
+        while ready:
+            node = ready.pop()
+            visited += 1
+            for target in edges.get(node, ()):
+                incoming[target] -= 1
+                if incoming[target] == 0:
+                    ready.append(target)
+        if visited != len(incoming):
             raise ValueError(f"case -> {self.to}: internal links must be acyclic")
 
     @classmethod
