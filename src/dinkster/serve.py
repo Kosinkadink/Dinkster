@@ -2870,7 +2870,10 @@ def _serve(
             async def prepare_project_run(project: str) -> None:
                 if mount_service is not None:
                     output = mount_service.project_context(project).output_mount
-                    if output is not None and output in mount_service.table.pending():
+                    if output is not None and any(
+                        row["id"] == output and row["state"] in {"pending", "scanning"}
+                        for row in mount_service.table.descriptors()
+                    ):
                         await mount_service.scan(app, output, pending_only=True)
 
             redactor = PathRedactor(redaction_roots)

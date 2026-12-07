@@ -242,6 +242,7 @@ def test_development_inference_override_runs_selected_library_but_ordinary_insta
     monkeypatch.setenv("UV_NO_INDEX", "1")
     monkeypatch.setenv("UV_FIND_LINKS", str(index))
     monkeypatch.setenv("UV_OFFLINE", "1")
+    monkeypatch.setenv("UV_PYTHON", sys.executable)
     build_system = '\n[build-system]\nrequires=["hatchling"]\nbuild-backend="hatchling.build"\n'
 
     def project(path: Path, name: str, version: str, extra: str = "") -> None:
