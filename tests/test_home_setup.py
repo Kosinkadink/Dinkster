@@ -66,11 +66,11 @@ def test_home_removal_guards_and_preserves_user_files(
             link.symlink_to(target, target_is_directory=True)
 
     root = cleanup_project
-    store = tmp_path.parent / (tmp_path.name + "-store")
+    store = tmp_path / "store"
     store.mkdir()
     for variable in ("XDG_DATA_HOME", "LOCALAPPDATA"):
         monkeypatch.setenv(variable, str(tmp_path / "account-data"))
-    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "account"))
+    monkeypatch.setenv("DINKSTER_HOME", str(root / "account"))
     monkeypatch.delenv("DINKSTER_LIBRARY_ROOT", raising=False)
     (root / "store").write_text(str(store))
     write_document(root / "environment.json", {"libraryRoot": str(root / "library")})
@@ -81,7 +81,7 @@ def test_home_removal_guards_and_preserves_user_files(
     protected = root / "workflows/sentinel"
     boundary = threading.Event()
     release = threading.Event()
-    peer = tmp_path.parent / (tmp_path.name + "-peer")
+    peer = tmp_path / "peer"
     original_delete = environment_removal.shutil.rmtree
     database: sqlite3.Connection | None = None
     if case in {"wal", "wal-preferences"}:
@@ -1008,12 +1008,13 @@ def test_home_shutdown_reaps_pending_setup_plans(
             sys.executable,
             "-I",
             "-c",
-            "import threading; print('ready', flush=True); threading.Event().wait()",
+            "import sys, threading; sys.stdout.buffer.write(b'ready\\n'); "
+            "sys.stdout.buffer.flush(); threading.Event().wait()",
             **kwargs,
         )
+        children.append(child)
         assert child.stdout is not None
         assert await child.stdout.readline() == b"ready\n"
-        children.append(child)
         ready.set()
         return child
 
@@ -1052,7 +1053,7 @@ def test_home_shutdown_reaps_pending_setup_plans(
                 )
             closing = None
             try:
-                await ready.wait()
+                await asyncio.wait_for(ready.wait(), timeout=30)
                 if request_kind == "cancelled-plan":
                     request.cancel()
                 closing = asyncio.ensure_future(client.post("/supervisor/shutdown"))
