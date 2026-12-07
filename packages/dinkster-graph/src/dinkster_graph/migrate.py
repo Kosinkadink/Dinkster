@@ -519,6 +519,12 @@ def _migrate(
             for rule in candidates:
                 case = next(case for case in rule.cases if _matches(case.when, node))
                 try:
+                    if case.indexed_inputs is not None:
+                        chain = case.indexed_inputs
+                        if isinstance(node.inputs.get(chain.count_input), Link):
+                            raise ValueError("indexed input count must be a saved widget value")
+                        present, count = _stored_value(node, chain.count_input)
+                        case = case.expand_indexed_inputs(count if present else chain.min_count)
                     migrated, ports = _apply_case(current, node_id, node, case, schemas)
                 except ValueError as exc:
                     failures.append(str(exc))

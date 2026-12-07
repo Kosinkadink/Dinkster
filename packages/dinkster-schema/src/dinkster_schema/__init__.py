@@ -155,6 +155,7 @@ from .node import (
 from .output_descriptors import output_descriptor_entries
 from .pack import PackCompatibility
 from .replace import (
+    IndexedInputChain,
     InputFamilyMapping,
     InputFamilyMember,
     MappingSource,
@@ -299,6 +300,7 @@ __all__ = [
     "Deprecation",
     "ElaborationError",
     "FileReader",
+    "IndexedInputChain",
     "InputFamilyMapping",
     "InputFamilyMember",
     "Input",

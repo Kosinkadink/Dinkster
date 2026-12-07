@@ -23,6 +23,7 @@ from dinkster_graph.residency import ResidentRoute, ResidentTopology
 from dinkster_schema import (
     ComboWidget,
     Group,
+    IndexedInputChain,
     Input,
     InputFamilyMapping,
     InputFamilyMember,
@@ -50,6 +51,65 @@ SCHEMAS["test.list_input"] = NodeSchema(
     node_type="test.list_input",
     body=(Input("list", TypeExpr.list_of(TypeExpr.variable("T"))),),
 )
+
+
+def test_indexed_import_chain_preserves_order_and_output_consumers() -> None:
+    integer = TypeExpr.concrete("INT")
+    case = ReplacementCase.build(
+        "batch",
+        indexed_inputs=IndexedInputChain("count", 2, 1000, "value", "items", "item", "item", 50),
+        outputs={"result": "values"},
+    )
+    schema = NodeSchema(
+        "batch",
+        body=(
+            Group(
+                "items",
+                value=Input("item", integer),
+                keys=Numbered("item", start=0),
+                min_members=1,
+                max_members=50,
+                optional_after_minimum=True,
+            ),
+            Output("result", integer),
+        ),
+        replacements=(ReplacementRule("old.batch", (case,)),),
+    )
+    schemas = {"batch": schema, "sink": NodeSchema("sink", body=(Input("value", integer),))}
+    for count in (2, 50, 51, 99, 100, 1000):
+        original = Graph(
+            {
+                "old": GraphNode(
+                    "old.batch",
+                    {"count": count, **{f"value_{i}": i * 7 - 13 for i in range(1, count + 1)}},
+                ),
+                "sink1": GraphNode("sink", {"value": Link("old", "values")}),
+                "sink2": GraphNode("sink", {"value": Link("old", "values")}),
+            }
+        )
+        migrated = migrate_node_replacements(original, schemas)
+
+        def values(node_id: str, graph: Graph = migrated) -> list[object]:
+            node = graph.nodes[node_id]
+            assert isinstance(node, GraphNode)
+            result: list[object] = []
+            ports = (
+                sorted(node.inputs, key=lambda port: int(port.removeprefix("items.item")))
+                if node.node_type == "batch"
+                else node.inputs
+            )
+            for port in ports:
+                value = node.inputs[port]
+                result.extend(values(value.node_id) if isinstance(value, Link) else [value])
+            return result
+
+        for target in ("sink1", "sink2"):
+            assert values(target) == [i * 7 - 13 for i in range(1, count + 1)]
+    for count in (True, None, "50", 2.5, 1, 1001, Link("other", "count")):
+        with pytest.raises(ValueError, match="indexed input count"):
+            migrate_node_replacements(
+                Graph({"old": GraphNode("old.batch", {"count": count})}), schemas
+            )
 
 
 @pytest.mark.parametrize("shared", [True, False])
