@@ -1909,19 +1909,23 @@ def _freeze_applies(
 
 @dataclass(frozen=True)
 class OutputRepresents:
-    """One selected asset that can estimate an output before execution.
+    """A value the node holds that can estimate an output before execution.
 
-    ``input`` names a top-level asset-widget input. ``rendition`` names the
-    client-side conversion from that asset to this output; clients render
-    only rendition kinds they understand. ``applies`` limits the promise to
-    declared required combo values. This is presentation metadata only:
-    estimates never become execution values and authoritative outputs always
-    replace them.
+    ``input`` names a top-level asset-widget input holding a selected asset,
+    or a top-level state row holding a value drawn in the node, such as its
+    boxes. ``rendition`` names the client-side conversion from that value to
+    this output; clients render only rendition kinds they understand.
+    ``applies`` limits the promise to declared required combo values, and
+    ``when`` to the node states where the formula is true, such as while an
+    input that would replace the held value is not wired. This is
+    presentation metadata only: estimates never become execution values and
+    authoritative outputs always replace them.
     """
 
     input: str
     rendition: str
     applies: Mapping[str, tuple[str, ...]] | None = None
+    when: Formula | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(cast("object", self.input), str) or not self.input:
@@ -1933,6 +1937,10 @@ class OutputRepresents:
             "applies",
             _freeze_applies(self.applies, "output represents"),
         )
+        from .body import Formula
+
+        if self.when is not None and not isinstance(cast("object", self.when), Formula):
+            raise ValueError("output represents when must be a Formula")
 
 
 KNOWN_VALUE_LIMITS: Final = ("min", "max", "step", "default")
@@ -3034,6 +3042,15 @@ class NodeSchema:
             represents = output.represents
             if represents is None:
                 continue
+            from .body import State, scope_rows
+
+            # An effective schema has no body; its state rows are inputs with
+            # no pin and no field.
+            held_states = (
+                {row.id for row in scope_rows(self.body) if isinstance(row, State)}
+                if self.body
+                else {spec.id for spec in self.inputs if spec.hidden and not spec.pin}
+            )
             represented_input = inputs_by_id.get(represents.input)
             if represented_input is None:
                 raise ValueError(
@@ -3048,10 +3065,10 @@ class NodeSchema:
                     for representation in widget.representations
                 )
             )
-            if not has_asset_widget:
+            if not has_asset_widget and represents.input not in held_states:
                 raise ValueError(
                     f"{self.node_type}: output {output.id!r} represents input "
-                    f"{represents.input!r} must use an asset widget"
+                    f"{represents.input!r} must use an asset widget or be a state row"
                 )
             if represents.applies is not None:
                 _validate_applies_against_combos(

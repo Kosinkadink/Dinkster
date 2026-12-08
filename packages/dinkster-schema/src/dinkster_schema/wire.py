@@ -998,6 +998,8 @@ def _output_entry_to_wire(out: Output, wire_version: int) -> dict[str, object]:
             represents["applies"] = {
                 combo_id: list(values) for combo_id, values in out.represents.applies.items()
             }
+        if out.represents.when is not None:
+            represents["when"] = _formula_to_wire(out.represents.when)
         out_entry["represents"] = represents
     if out.known_value is not None:
         known_value: dict[str, object] = {"input": out.known_value.input}
@@ -1754,15 +1756,21 @@ def _output_entry_from_wire(entry: dict[str, Any], wire_version: int) -> Output:
     if "represents" in entry:
         data = _expect_object(entry.get("represents"), "output.represents")
         _reject_unknown_fields(
-            data, frozenset({"input", "rendition", "applies"}), "output.represents"
+            data, frozenset({"input", "rendition", "applies", "when"}), "output.represents"
         )
         applies = None
         if "applies" in data:
             applies = _applies_from_wire(data.get("applies"), "output.represents.applies")
+        when = None
+        if "when" in data:
+            when = _formula_from_wire(data.get("when"), "output.represents.when")
+            if not isinstance(when, body.Formula):
+                raise ValueError("output.represents.when must be a formula")
         represents = OutputRepresents(
             input=_expect_str(data.get("input"), "output.represents.input"),
             rendition=_expect_str(data.get("rendition"), "output.represents.rendition"),
             applies=applies,
+            when=when,
         )
     known_value = None
     if "knownValue" in entry:
