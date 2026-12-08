@@ -318,6 +318,8 @@ from dinkster_schema.body import numeric_limit_diagnostics
 from dinkster_schema.model import schema_type_atoms
 from dinkster_schema.reporting import EncodedPreviewArtifact, ImageDocumentArtifact
 from dinkster_values import (
+    CORE_COMBO,
+    CORE_STRING,
     ENGINE_EVENT_FRAME_LIMIT_BYTES,
     ENGINE_JOB_SUBMISSION_LIMIT_BYTES,
     MEBIBYTE,
@@ -5513,7 +5515,9 @@ def create_app(
                 selectors: dict[str, str] = {}
                 for key in ("provider", "model"):
                     value = inputs.get(key)
-                    resolved = value.resolve() if value is not None else None
+                    if value is None or value.type_id not in (CORE_STRING, CORE_COMBO):
+                        continue
+                    resolved = value.resolve()
                     if isinstance(resolved, str):
                         selectors[key] = resolved
                 remote_needs = (
