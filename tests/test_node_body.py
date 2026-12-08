@@ -1630,6 +1630,7 @@ def test_an_output_represents_a_drawn_state_row_while_its_condition_holds() -> N
         NodeSchema,
         Output,
         OutputRepresents,
+        Section,
         State,
         TypeExpr,
     )
@@ -1641,7 +1642,8 @@ def test_an_output_represents_a_drawn_state_row_while_its_condition_holds() -> N
             body=(
                 Input("incoming", TypeExpr.concrete("REGION"), required=False),
                 Input("keep", TypeExpr.concrete("BOOLEAN"), default=False),
-                State("drawn", TypeExpr.concrete("json"), default=None),
+                # A section is layout only: the state row stays at top level.
+                Section("editor", rows=(State("drawn", TypeExpr.concrete("json"), default=None),)),
                 Output(
                     "regions",
                     TypeExpr.concrete("REGION"),

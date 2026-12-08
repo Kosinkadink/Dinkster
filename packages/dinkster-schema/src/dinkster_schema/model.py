@@ -3042,12 +3042,12 @@ class NodeSchema:
             represents = output.represents
             if represents is None:
                 continue
-            from .body import State
+            from .body import State, scope_rows
 
             # An effective schema has no body; its state rows are inputs with
             # no pin and no field.
             held_states = (
-                {row.id for row in self.body if isinstance(row, State)}
+                {row.id for row in scope_rows(self.body) if isinstance(row, State)}
                 if self.body
                 else {spec.id for spec in self.inputs if spec.hidden and not spec.pin}
             )
