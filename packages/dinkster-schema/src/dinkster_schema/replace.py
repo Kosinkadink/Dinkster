@@ -43,7 +43,14 @@ if TYPE_CHECKING:
     from .model import NodeSchema
 
 PredicateKind = Literal[
-    "always", "inputConnected", "valuePresent", "valueEquals", "not", "all", "any"
+    "always",
+    "inputConnected",
+    "outputConnected",
+    "valuePresent",
+    "valueEquals",
+    "not",
+    "all",
+    "any",
 ]
 TransformKind = Literal["enumRename", "scale", "field", "prefix"]
 MappingSourceKind = Literal["copy", "value", "link", "constant"]
@@ -73,13 +80,21 @@ class ReplacementPredicate:
     input: str = ""
     value: object = None  # valueEquals only; arbitrary JSON (null included)
     of: tuple[ReplacementPredicate, ...] = ()
+    output: str = ""
 
     def __post_init__(self) -> None:
+        if self.kind != "outputConnected" and self.output:
+            raise ValueError(f"{self.kind} predicate carries no output id")
         if self.kind in _INPUT_PREDICATES:
             if not self.input:
                 raise ValueError(f"{self.kind} predicate requires an input id")
             if self.of:
                 raise ValueError(f"{self.kind} predicate carries no children")
+        elif self.kind == "outputConnected":
+            if not self.output:
+                raise ValueError("outputConnected predicate requires an output id")
+            if self.input or self.of:
+                raise ValueError("outputConnected predicate carries no input id or children")
         elif self.kind in _COMPOSITE_PREDICATES:
             if self.input:
                 raise ValueError(f"{self.kind} predicate carries no input id")
@@ -102,6 +117,10 @@ class ReplacementPredicate:
     @classmethod
     def input_connected(cls, input_id: str) -> ReplacementPredicate:
         return cls(kind="inputConnected", input=input_id)
+
+    @classmethod
+    def output_connected(cls, output_id: str) -> ReplacementPredicate:
+        return cls(kind="outputConnected", output=output_id)
 
     @classmethod
     def value_present(cls, input_id: str) -> ReplacementPredicate:
@@ -886,6 +905,8 @@ def predicate_to_wire(predicate: ReplacementPredicate) -> dict[str, object]:
     wire: dict[str, object] = {"kind": predicate.kind}
     if predicate.kind in _INPUT_PREDICATES:
         wire["input"] = predicate.input
+    if predicate.kind == "outputConnected":
+        wire["output"] = predicate.output
     if predicate.kind == "valueEquals":
         wire["value"] = predicate.value
     if predicate.kind == "not":
@@ -1053,6 +1074,8 @@ def rule_to_wire(rule: ReplacementRule) -> dict[str, object]:
 
 def predicate_from_wire(wire: Any) -> ReplacementPredicate:
     kind = str(wire["kind"])
+    if kind == "outputConnected":
+        return ReplacementPredicate.output_connected(str(wire["output"]))
     if kind == "not":
         return ReplacementPredicate(kind="not", of=(predicate_from_wire(wire["of"]),))
     if kind in ("all", "any"):
@@ -1393,12 +1416,14 @@ def problem_to_wire(problem: ReplacementProblem) -> dict[str, object]:
     }
 
 
-def _predicate_input_refs(predicate: ReplacementPredicate) -> tuple[str, ...]:
-    if predicate.kind in _INPUT_PREDICATES:
+def _predicate_refs(predicate: ReplacementPredicate, direction: str) -> tuple[str, ...]:
+    if direction == "input" and predicate.kind in _INPUT_PREDICATES:
         return (predicate.input,)
+    if direction == "output" and predicate.kind == "outputConnected":
+        return (predicate.output,)
     refs: list[str] = []
     for child in predicate.of:
-        refs.extend(_predicate_input_refs(child))
+        refs.extend(_predicate_refs(child, direction))
     return tuple(refs)
 
 
@@ -1714,7 +1739,7 @@ def validate_replacement_references(
                     src_out_fams = frozenset(_output_families(source))
                     refs: list[str] = list(case.discard_inputs)
                     if case.when is not None:
-                        refs.extend(_predicate_input_refs(case.when))
+                        refs.extend(_predicate_refs(case.when, "input"))
                     for _, mapping in case.inputs:
                         if mapping.kind != "constant":
                             refs.append(mapping.input)
@@ -1785,7 +1810,10 @@ def validate_replacement_references(
                                     f"'{mapping.input}' is not a template input id of family "
                                     f"'{family_mapping.source_family}' in {rule.from_type}",
                                 )
-                    for _, source_output in case.outputs:
+                    output_refs = [source_output for _, source_output in case.outputs]
+                    if case.when is not None:
+                        output_refs.extend(_predicate_refs(case.when, "output"))
+                    for source_output in output_refs:
                         detail = _check_static_id(
                             source_output,
                             src_outputs,
