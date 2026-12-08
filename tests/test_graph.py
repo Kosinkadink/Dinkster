@@ -43,6 +43,7 @@ from dinkster_schema import (
     TypeExpr,
     build_schemas,
     schema_from_wire,
+    schema_to_wire,
 )
 from scaffold_nodes import SCAFFOLD_NODES
 
@@ -51,6 +52,90 @@ SCHEMAS["test.list_input"] = NodeSchema(
     node_type="test.list_input",
     body=(Input("list", TypeExpr.list_of(TypeExpr.variable("T"))),),
 )
+
+
+@pytest.mark.parametrize(
+    "consumer", ["none", "other-output", "input", "region-input", "export", "continue", "until"]
+)
+def test_output_connected_selects_loss_case_only_for_the_named_live_output(consumer: str) -> None:
+    integer = TypeExpr.concrete("INT")
+    predicate = ReplacementPredicate.all_of(
+        ReplacementPredicate.not_(
+            ReplacementPredicate.not_(ReplacementPredicate.output_connected("lost"))
+        ),
+        ReplacementPredicate.any_of(ReplacementPredicate.always()),
+    )
+    schema = schema_from_wire(
+        schema_to_wire(
+            NodeSchema(
+                "current",
+                body=(Input("loss", integer), Output("kept", integer), Output("other", integer)),
+                replacements=(
+                    ReplacementRule(
+                        "retired",
+                        (
+                            ReplacementCase.build(
+                                "current",
+                                when=predicate,
+                                warning="The connected output changes.",
+                                inputs={"loss": MappingSource.constant(1)},
+                                outputs={"kept": "lost", "other": "other"},
+                            ),
+                            ReplacementCase.build(
+                                "current",
+                                inputs={"loss": MappingSource.constant(0)},
+                                outputs={"kept": "lost", "other": "other"},
+                            ),
+                        ),
+                    ),
+                ),
+            )
+        )
+    )
+    nodes: dict[str, GraphNode | RegionNode] = {"old": GraphNode("retired", {"lost": 123})}
+    if consumer in ("input", "other-output"):
+        nodes["sink"] = GraphNode(
+            "sink", {"value": Link("old", "other" if consumer == "other-output" else "lost")}
+        )
+    elif consumer == "region-input":
+        nodes["sink"] = RegionNode("map", Graph({}), inputs={"value": Link("old", "lost")})
+    graph = Graph(nodes)
+    nested = consumer in ("export", "continue", "until")
+    if nested:
+        graph = Graph(
+            {
+                "frame": RegionNode(
+                    "repeat",
+                    graph,
+                    outputs={"result": RegionOutput(Link("old", "lost"))}
+                    if consumer == "export"
+                    else {},
+                    continue_source=Link("old", "lost") if consumer == "continue" else None,
+                    until_source=Link("old", "lost") if consumer == "until" else None,
+                ),
+                "old": GraphNode("unrelated"),
+            }
+        )
+    migrated = migrate_node_replacements(graph, {schema.node_type: schema})
+    if nested:
+        frame = migrated.nodes["frame"]
+        assert isinstance(frame, RegionNode)
+        expected = Link("old", "kept")
+        if consumer == "export":
+            assert frame.outputs["result"].source == expected
+        elif consumer == "continue":
+            assert frame.continue_source == expected
+        else:
+            assert frame.until_source == expected
+        migrated = frame.body
+    result = migrated.nodes["old"]
+    assert isinstance(result, GraphNode)
+    assert result.node_type == "current"
+    assert result.inputs["loss"] == (0 if consumer in ("none", "other-output") else 1)
+    if consumer in ("input", "region-input", "other-output"):
+        assert migrated.nodes["sink"].inputs["value"] == Link(
+            "old", "other" if consumer == "other-output" else "kept"
+        )
 
 
 @pytest.mark.parametrize("capacity", [2, 3, 50])

@@ -227,6 +227,28 @@ def _successor_with(rule: ReplacementRule) -> NodeSchema:
     return dataclasses.replace(SUCCESSOR, replacements=(rule,))
 
 
+@pytest.mark.parametrize("output", ["result", "picture", "missing"])
+def test_output_connection_guard_checks_source_outputs_not_inputs(output: str) -> None:
+    rule = ReplacementRule(
+        from_type="old.node",
+        cases=(
+            ReplacementCase.build(
+                "new.node",
+                when=ReplacementPredicate.not_(ReplacementPredicate.output_connected(output)),
+            ),
+            FALLBACK,
+        ),
+    )
+    target = _successor_with(rule_from_wire(rule_to_wire(rule)))
+    problems = validate_replacement_references(
+        {PREDECESSOR.node_type: PREDECESSOR, target.node_type: target}
+    )
+    if output == "result":
+        assert problems == ()
+    else:
+        assert [(problem.ref, problem.ref_kind) for problem in problems] == [(output, "output")]
+
+
 def test_reference_check_clean() -> None:
     rule = ReplacementRule(
         from_type="old.node",

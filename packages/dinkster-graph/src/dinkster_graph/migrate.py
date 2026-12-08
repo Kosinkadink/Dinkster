@@ -78,17 +78,21 @@ def _stored_value(node: GraphNode, input_id: str) -> tuple[bool, object]:
     return input_id in node.slot_variants, node.slot_variants.get(input_id)
 
 
-def _matches(predicate: ReplacementPredicate | None, node: GraphNode) -> bool:
+def _matches(
+    predicate: ReplacementPredicate | None, node: GraphNode, connected_outputs: frozenset[str]
+) -> bool:
     if predicate is None or predicate.kind == "always":
         return True
     if predicate.kind == "not":
-        return not _matches(predicate.of[0], node)
+        return not _matches(predicate.of[0], node, connected_outputs)
     if predicate.kind == "all":
-        return all(_matches(child, node) for child in predicate.of)
+        return all(_matches(child, node, connected_outputs) for child in predicate.of)
     if predicate.kind == "any":
-        return any(_matches(child, node) for child in predicate.of)
+        return any(_matches(child, node, connected_outputs) for child in predicate.of)
     if predicate.kind == "inputConnected":
         return isinstance(node.inputs.get(predicate.input), Link)
+    if predicate.kind == "outputConnected":
+        return predicate.output in connected_outputs
     present, value = _stored_value(node, predicate.input)
     if predicate.kind == "valuePresent":
         return present
@@ -447,13 +451,31 @@ def _migrate(
     graph: Graph,
     schemas: Mapping[str, NodeSchema],
     rules: Mapping[str, list[ReplacementRule]],
+    exports: tuple[Link, ...] = (),
 ) -> tuple[Graph, dict[str, dict[str, Link]]]:
     current = graph
     output_moves: dict[str, dict[str, Link]] = {}
+    connected: dict[str, set[str]] = {}
+    for consumer in graph.nodes.values():
+        for value in consumer.inputs.values():
+            if isinstance(value, Link):
+                connected.setdefault(value.node_id, set()).add(value.output_id)
+    for link in exports:
+        connected.setdefault(link.node_id, set()).add(link.output_id)
     for node_id in graph.nodes:
         original = current.nodes[node_id]
         if isinstance(original, RegionNode):
-            body, body_moves = _migrate(original.body, schemas, rules)
+            body, body_moves = _migrate(
+                original.body,
+                schemas,
+                rules,
+                tuple(output.source for output in original.outputs.values())
+                + tuple(
+                    link
+                    for link in (original.continue_source, original.until_source)
+                    if link is not None
+                ),
+            )
 
             def moved(link: Link, moves: Mapping[str, dict[str, Link]] = body_moves) -> Link:
                 ports = moves.get(link.node_id)
@@ -486,6 +508,7 @@ def _migrate(
                 )
             continue
         node = original
+        connected_outputs = frozenset(connected.get(node_id, ()))
         seen: set[str] = set()
         while True:
             served = schemas.get(node.node_type)
@@ -517,7 +540,9 @@ def _migrate(
                 break
             failures: list[str] = []
             for rule in candidates:
-                case = next(case for case in rule.cases if _matches(case.when, node))
+                case = next(
+                    case for case in rule.cases if _matches(case.when, node, connected_outputs)
+                )
                 try:
                     if case.indexed_inputs is not None:
                         chain = case.indexed_inputs
@@ -534,6 +559,11 @@ def _migrate(
             else:
                 raise ValueError(f"no replacement for {node.node_type!r}: {'; '.join(failures)}")
             output_moves[node_id] = ports
+            connected_outputs = frozenset(
+                ports[output].output_id
+                for output in connected_outputs
+                if output in ports and ports[output].node_id == node_id
+            )
             replaced = current.nodes[node_id]
             assert isinstance(replaced, GraphNode)
             node = replaced
