@@ -174,6 +174,7 @@ from .installer import Installer
 from .machine_identity import IdentityMachineIssuer
 from .model_downloads import QUICKSTART_CHECKPOINT, ModelDownloads, shared_model_mounts
 from .model_downloads_api import add_model_download_routes
+from .model_licenses_api import add_model_license_routes
 from .mounts_api import MountService, add_mount_routes
 from .pack_install_api import add_pack_install_routes
 from .reload_api import add_reload_routes, apply_reload
@@ -2755,6 +2756,9 @@ def _serve(
                 ),
                 hidden_model_name=model_downloads.hidden_name if model_downloads else None,
                 hidden_model=model_downloads.hidden_digest if model_downloads else None,
+                model_license_review=(
+                    model_downloads.licenses.review_selection if model_downloads else None
+                ),
                 # Acquisition leads (templates/asset distribution): where
                 # bytes for a digest can be obtained. Leads, never
                 # authorities - fetched bytes verify or land nowhere.
@@ -2866,7 +2870,10 @@ def _serve(
             async def prepare_project_run(project: str) -> None:
                 if mount_service is not None:
                     output = mount_service.project_context(project).output_mount
-                    if output is not None and output in mount_service.table.pending():
+                    if output is not None and any(
+                        row["id"] == output and row["state"] in {"pending", "scanning"}
+                        for row in mount_service.table.descriptors()
+                    ):
                         await mount_service.scan(app, output, pending_only=True)
 
             redactor = PathRedactor(redaction_roots)
@@ -3084,6 +3091,7 @@ def _serve(
             add_mount_routes(app, mount_service)
         if model_downloads is not None:
             add_model_download_routes(app, model_downloads)
+            add_model_license_routes(app, model_downloads)
         add_workflow_requirement_routes(
             app,
             manifests=lambda: {

@@ -195,9 +195,11 @@ def test_library_custom_ignore_replaces_defaults(tmp_path: Path) -> None:
 def test_library_rejects_partial_downloads_even_with_custom_ignore(
     tmp_path: Path, extension: str
 ) -> None:
-    (tmp_path / f"model.safetensors{extension}").write_bytes(b"partial model")
-    (tmp_path / "finished.safetensors").write_bytes(b"finished model")
-    library = LocalAssetLibrary(tmp_path, ignore=())
+    root = tmp_path / "models"
+    root.mkdir()
+    (root / f"model.safetensors{extension}").write_bytes(b"partial model")
+    (root / "finished.safetensors").write_bytes(b"finished model")
+    library = LocalAssetLibrary(root, ignore=())
     assert library.scan() == 1
     assert [entry.name for entry in library.entries()] == ["finished.safetensors"]
 
@@ -206,9 +208,11 @@ def test_library_rejects_partial_downloads_even_with_custom_ignore(
 def test_library_defers_unstable_file_until_a_later_scan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
-    path = tmp_path / "downloading.safetensors"
+    root = tmp_path / "models"
+    root.mkdir()
+    path = root / "downloading.safetensors"
     path.write_bytes(b"initial")
-    stable = tmp_path / "stable.safetensors"
+    stable = root / "stable.safetensors"
     stable.write_bytes(b"stable")
     first = path.stat()
 
@@ -219,7 +223,7 @@ def test_library_defers_unstable_file_until_a_later_scan(
         else:
             os.utime(path, ns=(first.st_atime_ns, first.st_mtime_ns + 1_000_000))
 
-    library = LocalAssetLibrary(tmp_path)
+    library = LocalAssetLibrary(root)
     with monkeypatch.context() as patch:
         patch.setattr("dinkster_assets.library.time.sleep", change_between_stats)
         assert library.scan() == 1

@@ -21,6 +21,7 @@ from .body import (
     Formula,
     Group,
     Interrupt,
+    Keep,
     Lookup,
     Named,
     Note,
@@ -154,6 +155,7 @@ from .node import (
 from .output_descriptors import output_descriptor_entries
 from .pack import PackCompatibility
 from .replace import (
+    IndexedInputChain,
     InputFamilyMapping,
     InputFamilyMember,
     MappingSource,
@@ -218,6 +220,7 @@ __all__ = [
     "pack_function",
     "CallContext",
     "Set",
+    "Keep",
     "Toggle",
     "Reset",
     "Swap",
@@ -297,6 +300,7 @@ __all__ = [
     "Deprecation",
     "ElaborationError",
     "FileReader",
+    "IndexedInputChain",
     "InputFamilyMapping",
     "InputFamilyMember",
     "Input",

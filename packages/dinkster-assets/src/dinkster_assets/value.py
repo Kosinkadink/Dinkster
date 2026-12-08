@@ -49,6 +49,7 @@ from dinkster_values.video_probe import probe_video
 from .audio import bind_audio_value
 from .declared import MOUNTS_ENV, produced_output_scratch, resolver_from_env
 from .identity import AssetError, digest_bytes, digest_file
+from .image import bind_image_value
 from .model import AssetRef, AssetResolver, LocalAssetRef, LocalAssetResolver
 from .mounts import MountSnapshotResolver
 
@@ -278,6 +279,7 @@ def bind_video_value(
             clip["source"] = AssetRef.from_wire(source.to_wire(), resolver)
         if "components" in clip:
             components = dict(cast("Mapping[str, object]", clip["components"]))
+            components["images"] = bind_image_value(components["images"], resolver)
             if components["audio"] is not None:
                 components["audio"] = bind_audio_value(components["audio"], resolver)
             clip["components"] = components

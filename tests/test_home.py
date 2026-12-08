@@ -8,6 +8,7 @@ opens a real managed snapshot through ``dinkster-env start``.
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import subprocess
 import sys
@@ -397,6 +398,13 @@ def test_frontend_and_status_answer_with_no_engine(
     async def scenario() -> None:
         frontend = make_frontend(tmp_path / "frontend")
         (tmp_path / "secret.txt").write_text("outside")
+        for name, body in (
+            ("large.js", b"j" * 1024),
+            ("large.svg", b"s" * 1024),
+            ("small.css", b"c" * 1023),
+            ("font.woff2", b"w" * 1024),
+        ):
+            (frontend / "assets" / name).write_bytes(body)
         home = Home(installations=frozenset)
         client = TestClient(TestServer(create_home_app(home, frontend=frontend)))
         await client.start_server()
@@ -407,6 +415,25 @@ def test_frontend_and_status_answer_with_no_engine(
             assert script.status == 200
             assert script.headers["Content-Type"].startswith("text/javascript")
             assert await script.text() == "export const built = true\n"
+            for name, expected, compressed in (
+                ("large.js", b"j" * 1024, True),
+                ("large.svg", b"s" * 1024, True),
+                ("small.css", b"c" * 1023, False),
+                ("font.woff2", b"w" * 1024, False),
+            ):
+                for method in ("GET", "HEAD"):
+                    response = await client.request(
+                        method,
+                        "/assets/" + name,
+                        headers={"Accept-Encoding": "gzip"},
+                        auto_decompress=False,
+                    )
+                    assert response.status == 200
+                    assert (response.headers.get("Content-Encoding") == "gzip") == compressed
+                    body = await response.read()
+                    assert (
+                        body if method == "HEAD" or not compressed else gzip.decompress(body)
+                    ) == (b"" if method == "HEAD" else expected)
             assert (await client.get("/assets/..%2F..%2Fsecret.txt")).status == 503
 
             status = await (await client.get("/supervisor/status")).json()
@@ -566,7 +593,9 @@ def test_open_engine_receives_the_api_and_events_until_another_opens(tmp_path: P
             await server.start_server()
 
         async def start(target: OpenTarget, found: Callable[[str], None]) -> str:
-            return str(engines[target.root].make_url("")).rstrip("/")
+            url = str(engines[target.root].make_url("")).rstrip("/")
+            found(url)
+            return url
 
         home = Home(
             installations=lambda: frozenset(path.resolve() for path in engines),
@@ -1523,6 +1552,7 @@ def test_retained_release_is_not_an_installation_after_update_or_existing_rollba
 def test_open_starts_a_managed_snapshot_registered_in_the_store(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, assigned: bool
 ) -> None:
+    from dinkster_supervisor import home as home_module
     from dinkster_supervisor.environment_runtime import engine_status, start_engine, stop_engine
     from test_environment_runtime import free_port, make_generation
 
@@ -1554,8 +1584,25 @@ def test_open_starts_a_managed_snapshot_registered_in_the_store(
 
     async def scenario() -> None:
         exits: list[None] = []
+        release_start = asyncio.Event()
+        launcher_finished = asyncio.Event()
+        observed_health = asyncio.Event()
+        progress_from_health = home_module.progress_from_health
+
+        def progress(health: object) -> dict[str, object] | None:
+            if launcher_finished.is_set():
+                observed_health.set()
+            return progress_from_health(health)
+
+        async def start(target: OpenTarget, found: Callable[[str], None]) -> str:
+            url = await home_module.start_managed_engine(target, found)
+            launcher_finished.set()
+            await release_start.wait()
+            return url
+
+        monkeypatch.setattr(home_module, "progress_from_health", progress)
         app = create_home_app(
-            Home(watch_interval=0.05), frontend=None, exit=lambda: exits.append(None)
+            Home(start=start, watch_interval=0.05), frontend=None, exit=lambda: exits.append(None)
         )
         client = TestClient(TestServer(app))
         await client.start_server()
@@ -1564,7 +1611,11 @@ def test_open_starts_a_managed_snapshot_registered_in_the_store(
                 await asyncio.to_thread(start_engine, root, 1, "main", free_port(), ("GPU-aB12",))
             opened = await client.post("/supervisor/engine", json={"root": str(root)})
             assert opened.status == 200, await opened.text()
-            status: dict = {}
+            # Hold launcher completion across a real supervisor health observation.
+            await observed_health.wait()
+            status: dict = await (await client.get("/supervisor/status")).json()
+            assert status["state"] == "starting", status
+            release_start.set()
             for _ in range(600):
                 status = await (await client.get("/supervisor/status")).json()
                 if status["state"] != "starting":
@@ -3995,13 +4046,30 @@ def test_library_pause_status_cli_wait_and_disconnected_write_messages(
             assert str(blocked_admission.value) == (
                 "Library update did not start: it is still in use. Nothing was changed."
             )
-        # Drain-blocked update restores ordinary state on records-format.lock.
-        with pytest.raises(LibraryError) as blocked_drain:
-            with Coordination(library, deadline=time.monotonic() + 0.05).maintenance("update"):
+        # Drain-blocked update emits one CLI wait line when DINKSTER_LIBRARY_WAIT_NOTICE=1,
+        # stays silent without it, and restores ordinary state on records-format.lock.
+        import io
+        from contextlib import redirect_stderr
+
+        captured = io.StringIO()
+        with redirect_stderr(captured), pytest.raises(LibraryError) as blocked_drain:
+            with Coordination(
+                library,
+                environment={"DINKSTER_LIBRARY_WAIT_NOTICE": "1"},
+                deadline=time.monotonic() + 0.05,
+            ).maintenance("update"):
                 pass
+        assert captured.getvalue() == "Waiting for the library update to finish...\n"
         assert str(blocked_drain.value) == (
             "Library update did not start: it is still in use. Nothing was changed."
         )
+        silent = io.StringIO()
+        with redirect_stderr(silent), pytest.raises(LibraryError):
+            with Coordination(
+                library, environment={}, deadline=time.monotonic() + 0.05
+            ).maintenance("migration"):
+                pass
+        assert silent.getvalue() == ""
     finally:
         warm_records.close()
     with LibraryClient(library) as after_blocked_drain:
@@ -4203,3 +4271,118 @@ def test_library_pause_status_cli_wait_and_disconnected_write_messages(
             assert json.loads(moved_cli.stdout)["error"] == expected_moved
         else:
             assert moved_cli.stdout == ""
+
+
+def test_start_managed_engine_adopts_starting_engine(tmp_path: Path) -> None:
+    import os
+
+    import dinkster_supervisor.home as home_module
+    from test_environment_runtime import make_generation
+
+    root = tmp_path / "inst"
+    make_generation(root, fake_serve=False)
+    (root / "environment.json").write_text(
+        json.dumps(
+            {
+                "format": "dinkster.project/1",
+                "channel": "nightly",
+                "variant": "linux-cpu",
+                "mirrors": [],
+                "port": 3649,
+                "libraryRoot": str(root / "library"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    runtime_dir = root / "runtime" / "1"
+    runtime_dir.mkdir(parents=True)
+
+    async def scenario() -> None:
+        engine_state = {"value": "starting"}
+        instance = "inst-starting"
+
+        async def supervisor_status(_request: web.Request) -> web.Response:
+            return web.json_response(
+                {
+                    "instance": instance,
+                    "state": engine_state["value"],
+                    "supervisor": {"pid": os.getpid()},
+                }
+            )
+
+        engine_app = web.Application()
+        engine_app.router.add_get("/supervisor/status", supervisor_status)
+        async with TestServer(engine_app) as engine_server:
+            engine_url = f"http://127.0.0.1:{engine_server.port}"
+            (runtime_dir / "main.json").write_text(
+                json.dumps(
+                    {
+                        "name": "main",
+                        "generation": 1,
+                        "port": engine_server.port,
+                        "gpus": ["0"],
+                        "instance": instance,
+                        "shutdownToken": "tok",
+                        "pid": os.getpid(),
+                        "url": engine_url,
+                        "state": "starting",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            home = Home(
+                installations=lambda: frozenset({root}),
+                start=home_module.start_managed_engine,
+                watch_interval=0.05,
+            )
+            async with TestClient(TestServer(create_home_app(home, frontend=None))) as client:
+                response = await client.post(
+                    "/supervisor/engine", json={"root": str(root), "engine": "main"}
+                )
+                assert response.status == 200
+                # Wait until Home adopts the starting engine's URL and confirm it never fails.
+                deadline = asyncio.get_running_loop().time() + 5
+                while not home.link.base_url and asyncio.get_running_loop().time() < deadline:
+                    status = await (await client.get("/supervisor/status")).json()
+                    assert status["state"] == "starting", status
+                    await asyncio.sleep(0.05)
+                assert home.link.base_url == engine_url
+                for _ in range(4):
+                    status = await (await client.get("/supervisor/status")).json()
+                    assert status["state"] == "starting", status
+                    await asyncio.sleep(0.05)
+
+                engine_state["value"] = "ready"
+                deadline = asyncio.get_running_loop().time() + 5
+                while asyncio.get_running_loop().time() < deadline:
+                    status = await (await client.get("/supervisor/status")).json()
+                    assert status["state"] in {"starting", "ready"}, status
+                    if status["state"] == "ready":
+                        break
+                    await asyncio.sleep(0.05)
+                else:
+                    raise AssertionError(
+                        "Home did not become ready after adopted engine became ready"
+                    )
+
+                # Verify starting -> failed reports startup failure cleanly.
+                engine_state["value"] = "starting"
+                response = await client.post(
+                    "/supervisor/engine", json={"root": str(root), "engine": "main"}
+                )
+                assert response.status == 200
+                await asyncio.sleep(0.1)
+                engine_state["value"] = "failed"
+                deadline = asyncio.get_running_loop().time() + 5
+                while asyncio.get_running_loop().time() < deadline:
+                    status = await (await client.get("/supervisor/status")).json()
+                    if status["state"] == "failed" and status.get("detail"):
+                        assert status["detail"] == "engine failed while starting", status
+                        break
+                    await asyncio.sleep(0.05)
+                else:
+                    raise AssertionError(
+                        "Home did not report failed when adopted starting engine failed"
+                    )
+
+    run_scenario(scenario())

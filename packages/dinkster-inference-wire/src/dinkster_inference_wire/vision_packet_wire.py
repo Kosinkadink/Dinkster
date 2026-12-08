@@ -1,4 +1,4 @@
-"""Structural vision packets retain NumPy arrays, tensors and face topology."""
+"""Structural vision packets retain NumPy arrays and tensors."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ from functools import partial
 from typing import Any, cast
 
 from dinkster_values import (
-    FACE_LANDMARKS_TYPE,
     GEOMETRY_TYPE,
     KIMODO_POSE_DATA_TYPE,
     MHR_POSE_DATA_TYPE,
@@ -25,7 +24,6 @@ from .media_wire import materialize_latent
 
 _PACKET_TYPES = (
     GEOMETRY_TYPE,
-    FACE_LANDMARKS_TYPE,
     MHR_POSE_DATA_TYPE,
     KIMODO_POSE_DATA_TYPE,
 )
@@ -160,13 +158,7 @@ def _validate_packet(type_id: str, value: Any) -> dict[str, object]:
             for frame in cast("list[Any]", packet["frames"])
         ):
             raise ValueError(f"{type_id} frames must contain ordered detection mappings")
-        if type_id == FACE_LANDMARKS_TYPE:
-            sets = packet.get("connection_sets")
-            if type(sets) is not dict or any(
-                type(edges) is not frozenset for edges in cast("dict[str, Any]", sets).values()
-            ):
-                raise ValueError("FACE_LANDMARKS requires connection_sets topology")
-        elif "faces" not in packet:
+        if "faces" not in packet:
             raise ValueError(f"{type_id} requires faces")
     return cast("dict[str, object]", value)
 

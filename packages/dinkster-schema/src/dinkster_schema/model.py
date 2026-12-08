@@ -1570,6 +1570,7 @@ class Input:
     source_filename: SourceFilenameSpec | None = None
     file_reader: FileReader | None = None
     accepts_storage: bool = False
+    accepts_edits: bool = False
     accepts_stream: bool = False
     accepts_list: bool = False
     alpha_policy: Literal["preserve", "require", "create_if_missing", "drop"] = "preserve"
@@ -1663,6 +1664,9 @@ class Input:
 
     None means "use the default for this input's required-ness"."""
 
+    automatic_fallback_safe: bool = False
+    """The runtime default safely handles facts only available during execution."""
+
     def __post_init__(self) -> None:
         if type(self.secret) is not bool:
             raise ValueError(f"input {self.id}: secret must be a bool")
@@ -1706,7 +1710,7 @@ class Input:
             raise ValueError(f"input {self.id}: hidden must be a bool")
         if type(self.on_edit) is not tuple:
             raise ValueError(f"input {self.id}: on_edit is a tuple of steps")
-        from .body import check_automatic, check_flag_or_formula, check_text_or_formula
+        from .body import Formula, check_automatic, check_flag_or_formula, check_text_or_formula
 
         check_text_or_formula(self.label, f"input {self.id} label")
         check_flag_or_formula(self.visible, f"input {self.id} visible")
@@ -1714,6 +1718,10 @@ class Input:
         check_flag_or_formula(self.disabled, f"input {self.id} disabled")
         check_text_or_formula(self.disabled_reason, f"input {self.id} disabled_reason")
         check_automatic(self)
+        if type(self.automatic_fallback_safe) is not bool or (
+            self.automatic_fallback_safe and not isinstance(self.automatic, Formula)
+        ):
+            raise ValueError(f"input {self.id}: automatic_fallback_safe needs a formula")
         if self.after_run is not None:
             if self.after_run not in AFTER_RUN_MODES:
                 raise ValueError(
@@ -1756,6 +1764,8 @@ class Input:
                 raise ValueError(f"input {self.id}: seed limits contain no step-grid value")
         if type(self.accepts_storage) is not bool:
             raise ValueError(f"input {self.id}: accepts_storage must be a bool")
+        if type(self.accepts_edits) is not bool:
+            raise ValueError(f"input {self.id}: accepts_edits must be a bool")
         if type(self.accepts_stream) is not bool:
             raise ValueError(f"input {self.id}: accepts_stream must be a bool")
         if type(self.accepts_list) is not bool:
@@ -2047,6 +2057,10 @@ class Output:
     """An item count, its input source, or a formula, separate from the type.
     File-derived formula answers are estimates, not document-known counts.
     Editor metadata only: never an execution value or part of cache identity."""
+    media_facts: Mapping[str, Formula] = field(
+        default_factory=lambda: cast("Mapping[str, Formula]", MappingProxyType({})), hash=False
+    )
+    """Pre-run media facts over held inputs, never execution values or cache identity."""
 
     def __post_init__(self) -> None:
         from .body import Formula, check_flag_or_formula, check_text_or_formula
@@ -2054,6 +2068,14 @@ class Output:
         _validate_media_policy(self.alpha_policy, self.mask_polarity, self.mask_semantic)
         check_text_or_formula(self.label, f"output {self.id} label")
         check_flag_or_formula(self.visible, f"output {self.id} visible")
+        if not isinstance(cast("object", self.media_facts), Mapping):
+            raise ValueError(f"output {self.id}: media_facts must be a mapping")
+        for name, formula in self.media_facts.items():
+            if name not in {"width", "height", "frames", "fps", "duration"}:
+                raise ValueError(f"output {self.id}: unknown media fact {name}")
+            if not isinstance(cast("object", formula), Formula) or formula.fallback is not None:
+                raise ValueError(f"output {self.id}: media facts need formulas without fallbacks")
+        object.__setattr__(self, "media_facts", MappingProxyType(dict(self.media_facts)))
         if type(self.preview) is not bool:
             raise ValueError(f"output {self.id}: preview must be a bool")
         if self.represents is not None and not isinstance(

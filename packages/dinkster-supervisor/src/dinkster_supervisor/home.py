@@ -195,6 +195,7 @@ from dinkster_library.previews import (
 from filelock import FileLock
 from yarl import URL
 
+from .compression import install_response_compression
 from .environment_state import dinkster_home, shared_library, write_document
 from .home_context import (
     WslContext,
@@ -606,15 +607,23 @@ async def start_managed_engine(target: OpenTarget, found: Callable[[str], None])
                 return cast(str, row["url"])
         return None
 
-    assignments = await asyncio.to_thread(engine_status, target.root)
-    ready = next(
-        (row for row in assignments if row["name"] == target.engine and row["state"] == "ready"),
-        None,
-    )
-    if ready is not None:
-        url = cast("str", ready["url"])
-        found(url)
-        return url
+    adopted_starting = False
+    while True:
+        assignments = await asyncio.to_thread(engine_status, target.root)
+        current = next((row for row in assignments if row["name"] == target.engine), None)
+        if current is not None and current["state"] == "ready":
+            url = cast("str", current["url"])
+            found(url)
+            return url
+        if current is None or current["state"] != "starting":
+            if adopted_starting and current is not None and current["state"] == "failed":
+                raise EnvironmentError("engine failed while starting")
+            break
+        adopted_starting = True
+        url = current.get("url")
+        if isinstance(url, str) and url:
+            found(url)
+        await asyncio.sleep(0.25)
     gpus = next(
         (
             tuple(cast("list[str]", row["gpus"]))
@@ -992,7 +1001,10 @@ class Home:
             try:
                 while not starting.done():
                     if self.link.base_url and (status := await engine_status()) is not None:
-                        # Composition narration while the start is still running.
+                        # A usable listener can precede launcher readiness. Keep starting
+                        # until it completes so a caller can stop a ready engine safely.
+                        if installation_context(target.root) is None and status["state"] != "ready":
+                            self.link.state = cast(str, status["state"])
                         self.link.progress = progress_from_health(
                             {"composition": status.get("progress")}
                         )
@@ -2420,6 +2432,7 @@ def create_home_app(
     app[CORS_KEY] = frozenset(allow_origins)
     app[INSTANCE_KEY] = instance
     install_host_validation(app, (host, *allow_hosts))
+    install_response_compression(app)
 
     @web.middleware
     async def browser_boundary(
@@ -2456,6 +2469,8 @@ def create_home_app(
             auto_decompress=False,
             skip_auto_headers={"Accept-Encoding"},
         )
+        # The proxy owns the one fresh-connection retry, including replaying request bodies.
+        app[SESSION_KEY]._retry_connection = False  # pyright: ignore[reportPrivateUsage]
         app[DEV_SESSION_KEY] = dev_session()
 
     async def close(app: web.Application) -> None:

@@ -6,6 +6,7 @@ import base64
 import binascii
 import json
 import math
+import os
 import re
 import sqlite3
 from pathlib import Path
@@ -162,6 +163,7 @@ def list_assets(records: Records, arguments: dict[str, object]) -> dict[str, obj
         "cursor",
         "after",
         "digest",
+        "digests",
         "ownedOnly",
     }:
         raise LibraryError("invalid", "unknown asset query field")
@@ -180,6 +182,17 @@ def list_assets(records: Records, arguments: dict[str, object]) -> dict[str, obj
     if digest != "":
         digest = asset_digest(digest)
         bound["digest"] = digest
+    digests_raw = arguments.get("digests")
+    digests: tuple[str, ...] = ()
+    if digests_raw is not None:
+        if not isinstance(digests_raw, list):
+            raise LibraryError("invalid", "digests must be a list of at most 200 digests")
+        digests_list = cast("list[object]", digests_raw)
+        if len(digests_list) > 200:
+            raise LibraryError("invalid", "digests must be a list of at most 200 digests")
+        digests = tuple(dict.fromkeys(asset_digest(item) for item in digests_list))
+        if digests:
+            bound["digests"] = list(digests)
     filters: dict[str, str] = {}
     for key in ("q", "kind", "origin"):
         value = arguments.get(key, "")
@@ -223,16 +236,28 @@ def list_assets(records: Records, arguments: dict[str, object]) -> dict[str, obj
             name: Path(cast(str, object_value(mount, "mount")["path"])).resolve()
             for name, mount in mounts.items()
         }
+        allowed_by_key: dict[tuple[str, ...], Path] = {}
+        for mount in selected:
+            allowed = roots.get(mount)
+            if allowed is not None:
+                allowed_by_key[tuple(os.path.normcase(part) for part in allowed.parts)] = allowed
+        roots_by_key: dict[tuple[str, ...], list[tuple[str, Path]]] = {}
         shared_prefixes = set()
         for name, root in roots.items():
-            for mount in selected:
-                allowed = roots.get(mount)
-                if allowed is None:
-                    continue
-                if root.is_relative_to(allowed):
+            key = tuple(os.path.normcase(part) for part in root.parts)
+            roots_by_key.setdefault(key, []).append((name, root))
+            for prefix_len in range(1, len(key) + 1):
+                allowed = allowed_by_key.get(key[:prefix_len])
+                if allowed is not None and root.is_relative_to(allowed):
                     shared_prefixes.add(f"mounts/{name}/")
-                elif allowed.is_relative_to(root):
-                    shared_prefixes.add(f"mounts/{name}/{allowed.relative_to(root).as_posix()}/")
+                    break
+        for allowed_key, allowed in allowed_by_key.items():
+            for prefix_len in range(1, len(allowed_key)):
+                for name, root in roots_by_key.get(allowed_key[:prefix_len], ()):
+                    if allowed.is_relative_to(root):
+                        shared_prefixes.add(
+                            f"mounts/{name}/{allowed.relative_to(root).as_posix()}/"
+                        )
     connection = _asset_store(records)
     connection.row_factory = sqlite3.Row
     try:
@@ -243,6 +268,7 @@ def list_assets(records: Records, arguments: dict[str, object]) -> dict[str, obj
             project=project,
             shared_prefixes=sorted(shared_prefixes) if shared_prefixes is not None else None,
             digest=cast(str, digest),
+            digests=digests,
             text=filters["q"],
             kind=filters["kind"],
             origin=filters["origin"],

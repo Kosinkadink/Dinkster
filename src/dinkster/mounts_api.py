@@ -79,6 +79,7 @@ from dinkster_assets import (
     load_mounts,
     load_output_mount,
 )
+from dinkster_assets.catalog import FolderListing
 from dinkster_assets.identity import require_digest
 from dinkster_assets.integrity import verified_local_path
 from dinkster_assets.kind import canonical_asset_kind, file_asset_kind
@@ -161,6 +162,15 @@ class MountService:
         self.shared_models = shared_models
         self._model_settings: ModelSettings | None = None
         self._live_model_settings = ModelSettings.load(self.library) if shared_models else None
+        self._model_root_signatures: tuple[tuple[str, int, int, int] | None, ...] = ()
+        self._live_folder_modes: dict[str, str] | None = (
+            self._live_model_settings.folder_modes()
+            if self._live_model_settings is not None
+            else None
+        )
+        self._settings_folder_modes: dict[str, str] | None = self._live_folder_modes
+        self._cached_file_selections_key: object = None
+        self._mounts_list_cache: dict[tuple[str, bool], tuple[tuple[object, ...], bytes]] = {}
         self._model_lock = RLock()
         self.table = table
         self.allow_changes = allow_changes
@@ -171,6 +181,7 @@ class MountService:
         self._folder_size_lock = asyncio.Lock()
         self._tasks: set[asyncio.Task[None]] = set()
         self._queued_scans: set[str] = set()
+        self._scan_retries: set[str] = set()
         self._resolution_store: ResolutionStore | None = None
         self._resolution_scopes: tuple[str, ...] = ()
         self.projects = ProjectFolders(
@@ -261,19 +272,61 @@ class MountService:
         )
         return {"restartRequired": changed, "pendingRemovals": removed}
 
+    @staticmethod
+    def _root_signatures(settings: ModelSettings) -> tuple[tuple[str, int, int, int] | None, ...]:
+        signatures: list[tuple[str, int, int, int] | None] = []
+        for location in settings.locations:
+            try:
+                st = location.path.stat()
+                signatures.append((str(location.path), st.st_dev, st.st_ino, st.st_mtime_ns))
+            except OSError:
+                signatures.append(None)
+        return tuple(signatures)
+
+    @staticmethod
+    def _file_selections_key(settings: ModelSettings) -> object:
+        if settings.library is not None:
+            return ("shared", settings.revision)
+        path = settings.path().with_name("model-file-selections.json")
+        try:
+            st = path.stat()
+            return ("legacy", settings.revision, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            return ("legacy", settings.revision, None)
+
+    def invalidate_mounts_cache(self) -> None:
+        self._mounts_list_cache.clear()
+
+    def has_active_scans(self) -> bool:
+        return any(row["state"] in ("pending", "scanning") for row in self.table.descriptors())
+
     def refresh_models(self) -> tuple[str, ...]:
         self.refresh_grants()
         if not self.shared_models:
             return ()
         with self._model_lock:
+            if (
+                self._model_settings is not None
+                and self._model_settings.is_current()
+                and self._root_signatures(self._model_settings) == self._model_root_signatures
+            ):
+                return ()
             settings = ModelSettings.load(self.library)
             desired = {mount.id: mount for mount in settings.prepare()}
+            signatures = self._root_signatures(settings)
             if settings == self._model_settings and desired == {
                 str(row["id"]): self.settings_table.get(str(row["id"]))
                 for row in self.settings_table.descriptors()
                 if row["source"] == "shared-models"
             }:
                 self._model_settings = settings
+                self._model_root_signatures = signatures
+                self._settings_folder_modes = settings.folder_modes()
+                if not self.restart_for_changes:
+                    self._live_model_settings = settings
+                    self._live_folder_modes = self._settings_folder_modes
+                self._cached_file_selections_key = None
+                self.invalidate_mounts_cache()
                 return ()
             live_settings = self._live_model_settings if self.restart_for_changes else settings
             assert live_settings is not None
@@ -336,6 +389,12 @@ class MountService:
             )
             self.refresh_grants()
             self._model_settings = settings
+            self._model_root_signatures = signatures
+            self._settings_folder_modes = settings.folder_modes()
+            if not self.restart_for_changes:
+                self._live_folder_modes = self._settings_folder_modes
+            self._cached_file_selections_key = None
+            self.invalidate_mounts_cache()
             return changed
 
     def model_settings(self, *, settings: bool = False) -> ModelSettings | None:
@@ -349,7 +408,8 @@ class MountService:
         document = self.model_settings(settings=settings)
         if document is None:
             return {}
-        modes = document.folder_modes()
+        cached = self._settings_folder_modes if settings else self._live_folder_modes
+        modes = cached if cached is not None else document.folder_modes()
         table = self.settings_table if settings else self.table
         return {
             mount_id: modes.get(mount_id, "disabled")
@@ -408,13 +468,19 @@ class MountService:
                 preserve_output=self.library is not None,
             )
 
-    def project_response(self, project: str) -> dict[str, object]:
-        self.refresh_models()
+    def project_response(self, project: str, *, refresh: bool = True) -> dict[str, object]:
+        if refresh:
+            self.refresh_models()
+            if self.library is None:
+                self.projects.sync()
         order = self.projects.ordered(
-            project, self.mount_ids(settings=True), modes=self.model_modes(settings=True)
+            project,
+            self.mount_ids(settings=True),
+            modes=self.model_modes(settings=True),
+            sync=False,
         )
         rows = {str(row["id"]): row for row in self.settings_descriptors()}
-        selected = self.projects.output(project, self.settings_table.output_mount)
+        selected = self.projects.output(project, self.settings_table.output_mount, sync=False)
         return {
             "project": project,
             "revision": self.mount_revision(),
@@ -422,8 +488,8 @@ class MountService:
             "outputMount": selected
             if selected in order and not rows[selected].get("saveError")
             else None,
-            "inputMount": self.projects.input(project, None),
-            "activeOutputMount": self.project_context(project).output_mount,
+            "inputMount": self.projects.input(project, None, sync=False),
+            "activeOutputMount": self.project_context(project, refresh=False).output_mount,
             "mountChangesAllowed": self.allow_changes,
             **self.pending_changes(),
         }
@@ -437,18 +503,26 @@ class MountService:
             self._folder_revision,
         )
 
-    def project_context(self, project: str) -> AssetFolderContext:
-        self.refresh_models()
+    def project_context(self, project: str, *, refresh: bool = True) -> AssetFolderContext:
+        if refresh:
+            self.refresh_models()
+            if self.library is None:
+                self.projects.sync()
         settings = self.model_settings()
         if settings is not None:
-            self.table.set_model_file_selections(settings.file_selections())
-        order = self.projects.ordered(project, self.mount_ids(), modes=self.model_modes())
-        output = self.projects.output(project, self.table.output_mount)
+            selection_key = self._file_selections_key(settings)
+            if selection_key != self._cached_file_selections_key:
+                self.table.set_model_file_selections(settings.file_selections())
+                self._cached_file_selections_key = selection_key
+        order = self.projects.ordered(
+            project, self.mount_ids(), modes=self.model_modes(), sync=False
+        )
+        output = self.projects.output(project, self.table.output_mount, sync=False)
         unavailable = {str(row["id"]) for row in self.table.descriptors() if row.get("saveError")}
         return AssetFolderContext(
             order,
             output if output in order and output not in unavailable else None,
-            self.projects.hidden_models(project),
+            self.projects.hidden_models(project, sync=False),
         )
 
     def attach_resolution_store(self, store: ResolutionStore, scopes: tuple[str, ...]) -> None:
@@ -669,17 +743,23 @@ class MountService:
     def scan_soon(self, app: web.Application, mount_id: str, *, pending_only: bool = False) -> None:
         """Queue a scan behind whatever is already scanning (POST path)."""
         if mount_id in self._queued_scans:
+            if not pending_only:
+                self._scan_retries.add(mount_id)
             return
         self._queued_scans.add(mount_id)
 
         async def scan_current() -> None:
             try:
                 await self.scan(app, mount_id, pending_only=pending_only)
-                # A settings change can replace the row while its old scan is running.
-                while mount_id in self.table.pending():
-                    await self.scan(app, mount_id, pending_only=True)
+                # Retry must observe changes made after an in-flight scan read the folder.
+                # Settings changes can also replace its row with a pending generation.
+                while mount_id in self._scan_retries or mount_id in self.table.pending():
+                    retry = mount_id in self._scan_retries
+                    self._scan_retries.discard(mount_id)
+                    await self.scan(app, mount_id, pending_only=not retry)
             finally:
                 self._queued_scans.discard(mount_id)
+                self._scan_retries.discard(mount_id)
 
         task = asyncio.create_task(scan_current())
         self._tasks.add(task)
@@ -700,6 +780,9 @@ class MountService:
                 await task
         self._tasks.clear()
         self._queued_scans.clear()
+        self._scan_retries.clear()
+        self._mounts_list_cache.clear()
+        self.table.close()
 
     def publish(
         self,
@@ -712,6 +795,7 @@ class MountService:
 
         ``mount_ids`` and ``kinds`` name the assets whose set the change
         committed, so the lookups that watch those kinds are asked again."""
+        self.invalidate_mounts_cache()
         app[STATE_KEY].hub.publish({"type": "mounts_changed"}, client_id=None, droppable=False)
         changed = set(kinds)
         for mount_id in mount_ids:
@@ -724,9 +808,45 @@ async def handle_mounts_list(request: web.Request) -> web.Response:
     service = request.app[MOUNTS_KEY]
     project = request.query.get("project", "default")
     await validate_project(request, project)
+    is_operator = _is_operator(request)
+    library = request.app.get(LIBRARY_KEY)
     try:
+        service.refresh_models()
+        if service.library is None:
+            service.projects.sync()
+        import_mount = (
+            library.import_mount_for(project)
+            if library is not None and library.upload_writer is not None
+            else None
+        )
+        active_scans = service.has_active_scans()
+        model_rev = (
+            service._model_settings.revision if service._model_settings is not None else None
+        )
+        settings_catalog_ver = (
+            service.settings_table.catalog_version
+            if service.settings_table is not service.table
+            else service.table.catalog_version
+        )
+        cache_key = (
+            import_mount,
+            service.table.catalog_version,
+            settings_catalog_ver,
+            service.table.folder_size_version,
+            service._folder_revision,
+            service.projects.revision,
+            model_rev,
+            service.restart_for_changes,
+            service.allow_changes,
+        )
+        cache_slot = (project, is_operator)
+        if not active_scans:
+            cached = service._mounts_list_cache.get(cache_slot)
+            if cached is not None and cached[0] == cache_key:
+                return web.Response(body=cached[1], content_type="application/json")
         async with service._folder_size_lock:
-            body = service.project_response(project)
+            catalog_before = service.table.catalog_version
+            body = service.project_response(project, refresh=False)
             rows = cast(list[dict[str, object]], body["mounts"])
             grants = {
                 str(row["id"]): service.table.get(str(row["id"]))
@@ -734,15 +854,14 @@ async def handle_mounts_list(request: web.Request) -> web.Response:
                 if row["state"] == "ready"
             }
             sizes = await run_owned_thread(lambda: service.table.folder_sizes(tuple(grants)))
-        await validate_project(request, project)
-        body = service.project_response(project)
-        library = request.app.get(LIBRARY_KEY)
-        if library is not None and library.upload_writer is not None:
-            body["importMount"] = library.import_mount_for(project)
-        rows = cast(list[dict[str, object]], body["mounts"])
-        kinds = service.table.entry_kinds(
-            [str(row["id"]) for row in rows if row["state"] == "ready"], _plain_entry_kind
-        )
+        if service.table.catalog_version != catalog_before:
+            await validate_project(request, project)
+            body = service.project_response(project, refresh=False)
+            rows = cast(list[dict[str, object]], body["mounts"])
+        if import_mount is not None:
+            body["importMount"] = import_mount
+        ready_ids = [str(row["id"]) for row in rows if row["state"] == "ready"]
+        mount_kinds = service.table.mount_entry_kinds(ready_ids, _plain_entry_kind)
         for row in rows:
             mount_id = str(row["id"])
             row["folderSize"] = (
@@ -751,17 +870,14 @@ async def handle_mounts_list(request: web.Request) -> web.Response:
                 else {"status": "unavailable"}
             )
             if row["state"] == "ready":
-                prefix = f"mounts/{mount_id}/"
-                row["kinds"] = sorted(
-                    {kind for path, kind in kinds.items() if kind and path.startswith(prefix)}
-                )
+                row["kinds"] = mount_kinds.get(mount_id, [])
         for mount_id in service.table.pending():
             source = service.table.source(mount_id)
             if source == "shared-models" or (service.library is not None and source == "config"):
                 service.scan_soon(request.app, mount_id, pending_only=True)
     except MountsError as exc:
         return _folder_error(exc)
-    if not _is_operator(request):
+    if not is_operator:
         body["mountChangesAllowed"] = False
         for row in cast(list[dict[str, object]], body["mounts"]):
             row.pop("path", None)
@@ -769,7 +885,135 @@ async def handle_mounts_list(request: web.Request) -> web.Response:
                 row["error"] = "mount unavailable"
             if "saveError" in row:
                 row["saveError"] = "Cannot save here"
-    return web.json_response(body)
+    payload = json.dumps(body, separators=(",", ":")).encode("utf-8")
+    if (
+        not active_scans
+        and not service.has_active_scans()
+        and service.table.all_mounts_watched(ready_ids)
+    ):
+        final_key = (
+            import_mount,
+            service.table.catalog_version,
+            service.settings_table.catalog_version
+            if service.settings_table is not service.table
+            else service.table.catalog_version,
+            service.table.folder_size_version,
+            service._folder_revision,
+            service.projects.revision,
+            service._model_settings.revision if service._model_settings is not None else None,
+            service.restart_for_changes,
+            service.allow_changes,
+        )
+        if len(service._mounts_list_cache) >= 32:
+            service._mounts_list_cache.clear()
+        service._mounts_list_cache[cache_slot] = (final_key, payload)
+    return web.Response(body=payload, content_type="application/json")
+
+
+_BATCH_LOCATIONS_MAX = 500
+
+
+async def _resolve_digest_locations(
+    service: MountService,
+    library: object,
+    scope: str,
+    project: str,
+    digests: Sequence[str],
+) -> dict[str, list[dict[str, object]]]:
+    from dinkster_server.library import ServerLibrary
+
+    server_library = cast(ServerLibrary | None, library)
+    context = service.project_context(project)
+    mount_entries: dict[str, tuple[MountDef, dict[str, str]]] = {}
+    resolved: dict[str, list[dict[str, object]]] = {}
+    unique_digests = tuple(dict.fromkeys(digests))
+    grouped_by_digest = {}
+    if server_library is not None and unique_digests:
+        for offset in range(0, len(unique_digests), 200):
+            chunk = unique_digests[offset : offset + 200]
+            if len(chunk) == 1:
+                groups = await asyncio.to_thread(
+                    server_library.store.query_assets,
+                    scope,
+                    project=project,
+                    digest=chunk[0],
+                    limit=1,
+                )
+            else:
+                groups = await asyncio.to_thread(
+                    server_library.store.query_assets,
+                    scope,
+                    project=project,
+                    digests=chunk,
+                    limit=len(chunk),
+                )
+            for group in groups:
+                if group:
+                    grouped_by_digest[group[0].asset.digest] = group
+    for digest in unique_digests:
+        matched_group = grouped_by_digest.get(digest)
+        locations: list[dict[str, object]] = []
+        if matched_group and server_library is not None:
+            asset = matched_group[-1].asset
+            try:
+                root = server_library.vault.root.resolve()
+                path = server_library.vault.resolve(asset.digest)
+                if path is not None and path.resolve().is_relative_to(root):
+                    path = await asyncio.to_thread(
+                        AssetRef(
+                            asset.digest, asset.name, asset.size, resolver=server_library.vault
+                        ).local_path
+                    )
+                    path = path.resolve()
+                    if path.is_relative_to(root):
+                        locations.append({"storage": "vault", "path": str(path)})
+            except (AssetError, OSError):
+                pass
+            for virtual_path in dict.fromkeys(item.asset.virtual_path for item in matched_group):
+                parts = virtual_path.split("/", 2)
+                if len(parts) != 3 or parts[0] != "mounts" or parts[1] not in context.mounts:
+                    continue
+                try:
+                    if parts[1] not in mount_entries:
+                        mount = service.table.get(parts[1])
+                        if mount is None:
+                            continue
+                        # Refresh writer entries once per request, sharing across batched digests.
+                        mount_entries[parts[1]] = (mount, {})
+                        entries = await asyncio.to_thread(service.table.entries, parts[1])
+                        mount_entries[parts[1]] = (
+                            mount,
+                            {entry.virtual_path: entry.digest for entry in entries},
+                        )
+                    mount, entry_digests = mount_entries[parts[1]]
+                    if (
+                        entry_digests.get(virtual_path) != asset.digest
+                        or service.table.get(parts[1]) is not mount
+                    ):
+                        continue
+                    root = mount.path.resolve()
+                    path = (root / parts[2]).resolve()
+                    if not path.is_relative_to(root):
+                        continue
+                    path = await asyncio.to_thread(verified_local_path, path, asset.digest)
+                    if (
+                        service.table.get(parts[1]) is not mount
+                        or parts[1] not in service.project_context(project).mounts
+                        or not path.resolve().is_relative_to(root)
+                    ):
+                        continue
+                except (AssetError, MountsError, OSError):
+                    continue
+                locations.append(
+                    {
+                        "storage": "mount",
+                        "mount": parts[1],
+                        "virtualPath": virtual_path,
+                        "path": str(path),
+                    }
+                )
+        resolved[digest] = locations
+    return resolved
 
 
 async def handle_mount_locations(request: web.Request) -> web.Response:
@@ -799,92 +1043,18 @@ async def handle_mount_locations(request: web.Request) -> web.Response:
         scope = resolve_scope(principal_for(request), "assets:read", request.query.get("scope"))
         try:
             digest = require_digest(request.query["digest"])
-            context = service.project_context(project)
-            groups = (
-                await asyncio.to_thread(
-                    library.store.query_assets,
-                    scope,
-                    project=project,
-                    digest=digest,
-                    limit=1,
-                )
-                if library is not None
-                else []
-            )
+            resolved = await _resolve_digest_locations(service, library, scope, project, (digest,))
         except (AssetError, MountsError):
             return _json_error(400, "invalid project or asset digest")
-        locations: list[dict[str, object]] = []
-        if groups and library is not None:
-            asset = groups[0][-1].asset
-            try:
-                root = library.vault.root.resolve()
-                path = library.vault.resolve(asset.digest)
-                if path is not None and path.resolve().is_relative_to(root):
-                    path = await asyncio.to_thread(
-                        AssetRef(
-                            asset.digest, asset.name, asset.size, resolver=library.vault
-                        ).local_path
-                    )
-                    path = path.resolve()
-                    if path.is_relative_to(root):
-                        locations.append({"storage": "vault", "path": str(path)})
-            except (AssetError, OSError):
-                pass
-            mount_entries: dict[str, tuple[MountDef, dict[str, str]]] = {}
-            for virtual_path in dict.fromkeys(item.asset.virtual_path for item in groups[0]):
-                parts = virtual_path.split("/", 2)
-                if len(parts) != 3 or parts[0] != "mounts" or parts[1] not in context.mounts:
-                    continue
-                try:
-                    if parts[1] not in mount_entries:
-                        mount = service.table.get(parts[1])
-                        if mount is None:
-                            continue
-                        # Refresh writer entries once, without reusing them across requests.
-                        mount_entries[parts[1]] = (mount, {})
-                        entries = await asyncio.to_thread(service.table.entries, parts[1])
-                        mount_entries[parts[1]] = (
-                            mount,
-                            {entry.virtual_path: entry.digest for entry in entries},
-                        )
-                    mount, digests = mount_entries[parts[1]]
-                    if (
-                        digests.get(virtual_path) != asset.digest
-                        or service.table.get(parts[1]) is not mount
-                    ):
-                        continue
-                    root = mount.path.resolve()
-                    path = (root / parts[2]).resolve()
-                    if not path.is_relative_to(root):
-                        continue
-                    path = await asyncio.to_thread(verified_local_path, path, asset.digest)
-                    if (
-                        service.table.get(parts[1]) is not mount
-                        or parts[1] not in service.project_context(project).mounts
-                        or not path.resolve().is_relative_to(root)
-                    ):
-                        continue
-                except (AssetError, MountsError, OSError):
-                    continue
-                location: dict[str, object] = {
-                    "storage": "mount",
-                    "mount": parts[1],
-                    "virtualPath": virtual_path,
-                    "path": str(path),
-                }
-                locations.append(location)
-        body["locations"] = locations
+        body["locations"] = resolved.get(digest, [])
+        return web.json_response(body, headers={"Cache-Control": "no-store"})
     async with service._folder_size_lock:
         grants = {
             str(row["id"]): service.table.get(str(row["id"]))
             for row in service.table.descriptors()
             if row["state"] == "ready"
         }
-        sizes = (
-            await run_owned_thread(lambda: service.table.folder_sizes(tuple(grants)))
-            if "digest" not in request.query
-            else {}
-        )
+        sizes = await run_owned_thread(lambda: service.table.folder_sizes(tuple(grants)))
     await validate_project(request, project)
     service.refresh_grants()
     table = service.settings_table
@@ -903,6 +1073,45 @@ async def handle_mount_locations(request: web.Request) -> web.Response:
             )
     body.update(mounts=rows, activeMounts=active_rows, **service.pending_changes())
     return web.json_response(body, headers={"Cache-Control": "no-store"})
+
+
+async def handle_mount_locations_batch(request: web.Request) -> web.Response:
+    """Resolve file locations for a batch of digests without repeating the mount table."""
+    _require_operator(request)
+    service = request.app[MOUNTS_KEY]
+    if request.query:
+        return _json_error(400, "unknown location query field")
+    try:
+        raw = await request.json()
+    except json.JSONDecodeError as exc:
+        return _json_error(400, f"invalid JSON: {exc}")
+    if not isinstance(raw, dict) or set(raw) - {"digests", "scope", "project"}:
+        return _json_error(400, "expected digests with optional scope and project")
+    digests_raw = raw.get("digests")
+    if (
+        not isinstance(digests_raw, list)
+        or len(digests_raw) > _BATCH_LOCATIONS_MAX
+        or any(not isinstance(item, str) for item in cast("list[object]", digests_raw))
+    ):
+        return _json_error(400, f"digests must be a list of at most {_BATCH_LOCATIONS_MAX} strings")
+    scope_raw = raw.get("scope")
+    project_raw = raw.get("project", "default")
+    if (scope_raw is not None and not isinstance(scope_raw, str)) or not isinstance(
+        project_raw, str
+    ):
+        return _json_error(400, "scope and project must be strings")
+    scope = resolve_scope(principal_for(request), "assets:read", scope_raw)
+    await validate_project(request, project_raw)
+    try:
+        digests = tuple(
+            dict.fromkeys(require_digest(item) for item in cast("list[str]", digests_raw))
+        )
+        resolved = await _resolve_digest_locations(
+            service, request.app.get(LIBRARY_KEY), scope, project_raw, digests
+        )
+    except (AssetError, MountsError):
+        return _json_error(400, "invalid project or asset digest")
+    return web.json_response({"locationsByDigest": resolved}, headers={"Cache-Control": "no-store"})
 
 
 async def handle_mount_import_file(request: web.Request) -> web.StreamResponse:
@@ -1151,9 +1360,17 @@ async def handle_mount_entries(request: web.Request) -> web.Response:
                 return _json_error(403, "folder-not-enabled")
         mount_ids = tuple(item for item in context.mounts if item in requested_mounts)
     query = request.query.get("q", "").strip()
-    kind = canonical_asset_kind(request.query.get("kind", "").strip())
-    if kind and not is_asset_kind(kind):
-        return _json_error(400, "kind must be a namespaced asset kind")
+    kind_raw = request.query.get("kind", "").strip()
+    kind_prefix = ""
+    if kind_raw.endswith("/*") and re.fullmatch(
+        r"[a-z0-9][a-z0-9-]*(/[a-z0-9][a-z0-9-]*)*", kind_raw[:-2]
+    ):
+        kind = kind_raw
+        kind_prefix = kind_raw[:-1]
+    else:
+        kind = canonical_asset_kind(kind_raw)
+        if kind and not is_asset_kind(kind):
+            return _json_error(400, "kind must be a namespaced asset kind")
     sort = request.query.get("sort", "path")
     if sort not in ("path", "name", "newest"):
         return _json_error(400, "sort must be path, name or newest")
@@ -1164,12 +1381,6 @@ async def handle_mount_entries(request: web.Request) -> web.Response:
     if recursive_raw not in ("true", "false"):
         return _json_error(400, "recursive must be true or false")
     recursive = recursive_raw == "true"
-    try:
-        # This is also the /list route's validation and normalization seam.
-        # Keep it before all paging state, even for recursive traversal.
-        listings = {item: service.table.list_folder(item, path) for item in mount_ids}
-    except (AssetError, MountsError) as exc:
-        return _json_error(400, str(exc))
     limit_raw = request.query.get("limit", str(_PAGE_LIMIT_DEFAULT))
     try:
         limit = int(limit_raw)
@@ -1177,17 +1388,40 @@ async def handle_mount_entries(request: web.Request) -> web.Response:
         return _json_error(400, "limit must be an integer")
     if not 1 <= limit <= _PAGE_LIMIT_MAX:
         return _json_error(400, f"limit must be in 1..{_PAGE_LIMIT_MAX}")
+    first_page = "cursor" not in request.query
+    shallow = mount_id is not None and not recursive
+    needle = query.lower()
+    matched_folders = request.query.get("folders") == "true" and bool(needle)
+    include_folders = first_page and (
+        shallow
+        or (request.query.get("folders") == "true" and (mount_id is not None or matched_folders))
+    )
+    need_listings = (
+        bool(path)
+        or not recursive
+        or (include_folders and mount_id is not None and not matched_folders)
+    )
+    listings: dict[str, FolderListing] = {}
+    if need_listings:
+        try:
+            # This is also the /list route's validation and normalization seam.
+            # Keep it before all paging state, even for recursive traversal.
+            listings = {item: service.table.list_folder(item, path) for item in mount_ids}
+        except (AssetError, MountsError) as exc:
+            return _json_error(400, str(exc))
     bound = {
         "mount": mount_id or "",
-        "mounts": json.dumps(mount_ids),
-        "enabledMounts": json.dumps(context.mounts),
+        "mounts": hashlib.sha256(json.dumps(mount_ids).encode("utf-8")).hexdigest(),
+        "enabledMounts": hashlib.sha256(json.dumps(context.mounts).encode("utf-8")).hexdigest(),
         "project": project,
         "q": query.lower(),
         "kind": kind,
         "path": path,
         "recursive": str(recursive).lower(),
         "sort": sort,
-        "hiddenModels": json.dumps(context.hidden_models),
+        "hiddenModels": hashlib.sha256(
+            json.dumps(context.hidden_models).encode("utf-8")
+        ).hexdigest(),
     }
     cursor = request.query.get("cursor")
     after = decode_cursor(cursor, bound) if cursor else None
@@ -1199,27 +1433,32 @@ async def handle_mount_entries(request: web.Request) -> web.Response:
             return (0.0, f"{entry.name.lower()}\0{entry.virtual_path}")
         return (0.0, entry.virtual_path)
 
-    needle = query.lower()
     rows: list[tuple[AssetEntry, str]] = []
     # A shallow first page of one mount always names its immediate folders.
     # With folders=true any first page does: without a search, a single
     # mount's immediate folders; with one, the folders whose own name
     # matches, at any depth the entries reach, across every listed mount.
-    first_page = "cursor" not in request.query
-    shallow = mount_id is not None and not recursive
-    matched_folders = request.query.get("folders") == "true" and bool(needle)
-    include_folders = first_page and (
-        shallow
-        or (request.query.get("folders") == "true" and (mount_id is not None or matched_folders))
-    )
     folder_counts: dict[str, int] = (
         {name: 0 for name in listings[mount_id].folders}
         if include_folders and mount_id is not None and not matched_folders
         else {}
     )
+    has_hidden = bool(context.hidden_models)
     with use_asset_folders(context):
         kinds = service.table.entry_kinds(context.mounts, _plain_entry_kind)
+        mount_kinds = (
+            service.table.mount_entry_kinds(context.mounts, _plain_entry_kind) if kind else {}
+        )
         for item in mount_ids:
+            if kind:
+                present = mount_kinds.get(item)
+                if not present:
+                    continue
+                if kind_prefix:
+                    if not any(candidate.startswith(kind_prefix) for candidate in present):
+                        continue
+                elif kind not in present:
+                    continue
             scope = f"mounts/{item}/" + (f"{path}/" if path else "")
             entries = (
                 service.table.entries(item)
@@ -1231,8 +1470,18 @@ async def handle_mount_entries(request: web.Request) -> web.Response:
                 if (
                     not entry.virtual_path.startswith(scope)
                     or (needle and needle not in entry.virtual_path.lower())
-                    or (kind and entry_kind != kind)
-                    or model_ref_is_hidden(replace(entry.ref(), resolver=service.table))
+                    or (
+                        kind
+                        and (
+                            not entry_kind.startswith(kind_prefix)
+                            if kind_prefix
+                            else entry_kind != kind
+                        )
+                    )
+                    or (
+                        has_hidden
+                        and model_ref_is_hidden(replace(entry.ref(), resolver=service.table))
+                    )
                 ):
                     continue
                 folders = entry.virtual_path[len(scope) :].split("/")[:-1]
@@ -1601,6 +1850,7 @@ def add_mount_routes(app: web.Application, service: MountService) -> None:
     app.router.add_get("/api/mounts", handle_mounts_list)
     app.router.add_get("/api/mounts/removal", handle_folder_removal)
     app.router.add_get("/api/mounts/locations", handle_mount_locations)
+    app.router.add_post("/api/mounts/locations", handle_mount_locations_batch)
     app.router.add_get("/api/mounts/entries", handle_mount_entries)
     app.router.add_post("/api/mounts/resolve-path", handle_mount_resolve_path)
     app.router.add_post("/api/mounts/import-file", handle_mount_import_file)

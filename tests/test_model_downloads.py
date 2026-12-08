@@ -102,6 +102,9 @@ def test_download_through_kind_symlink_uses_destination_disk(
         async def scenario() -> None:
             app = create_app(make_engine, SCHEMAS)
             add_model_download_routes(app, downloads)
+            from dinkster.model_licenses_api import add_model_license_routes
+
+            add_model_license_routes(app, downloads)
             async with TestClient(TestServer(app)) as client:
                 response = await client.post(
                     "/api/models/downloads/plan",
@@ -117,6 +120,18 @@ def test_download_through_kind_symlink_uses_destination_disk(
                 plan = await response.json()
                 assert observed_free
                 assert plan["destinationSpace"]["freeBytes"] == observed_free[-1]
+                response = await client.post(
+                    "/api/models/downloads/start",
+                    json={"planId": plan["planId"], "consent": True},
+                )
+                assert response.status == 409
+                assert (await response.json())["error"] == "model-license-required"
+                assert transferred == []
+                response = await client.post(
+                    "/api/models/licenses/acknowledge",
+                    json={"tokens": [plan["licenseDecision"]["token"]]},
+                )
+                assert response.status == 200
                 response = await client.post(
                     "/api/models/downloads/start",
                     json={
@@ -144,7 +159,7 @@ def test_download_through_kind_symlink_uses_destination_disk(
                     assert not list(destination.glob(".dinkster-save-*"))
                     assert not (destination / name).exists()
                     return
-                assert job["status"] == "completed", job
+                assert job["status"] == "completed", job.get("error", job)
                 assert (destination / name).read_bytes() == payload
                 assert (models / "diffusion_models" / name).samefile(destination / name)
                 assert job["asset"]["digest"] == digest_bytes(payload)
@@ -651,6 +666,9 @@ def test_declared_model_plan_pins_metadata_without_downloading_and_respects_fold
             assert response.status == 200
             plan = await response.json()
             assert isinstance(plan.pop("planId"), str)
+            license_decision = plan.pop("licenseDecision")
+            assert license_decision["category"] == "unknown"
+            assert license_decision["permitted"] is False
             space = plan.pop("destinationSpace")
             assert space["status"] == "available"
             assert isinstance(space["freeBytes"], int) and space["freeBytes"] >= 0
@@ -1065,6 +1083,7 @@ def test_declared_model_plan_pins_metadata_without_downloading_and_respects_fold
             monkeypatch.setattr(provider_credentials, "time", SimpleNamespace(time=lambda: 2))
             with pytest.raises(provider_credentials.ProviderCredentialsExpired):
                 downloads.credentials.snapshot()
+            downloads.licenses.acknowledge("owner", [chosen["licenseDecision"]["token"]])
             response = await client.post(
                 "/api/models/downloads/start",
                 json={
@@ -1213,6 +1232,7 @@ def test_download_location_is_selected_per_review_and_revalidated_before_start(
                 plan = await response.json()
                 assert plan["destination"] == str(tmp_path / "archive" / folder / name)
                 plans[kind] = plan
+                downloads.licenses.acknowledge("local", [plan["licenseDecision"]["token"]])
             start = {"planId": plans["model/diffusion"]["planId"], "consent": True}
             mounts.update_project(
                 "work",
@@ -1404,6 +1424,7 @@ def test_consented_model_job_streams_verifies_and_preserves_existing_bytes(
                 assert plan["digest"] == exact["asset"]["digest"]
             else:
                 assert "digest" not in plan
+            downloads.licenses.acknowledge("owner", [plan["licenseDecision"]["token"]])
             start = {"planId": plan["planId"], "consent": True}
             for body, headers, expected in (
                 ({**start, "consent": False}, {}, 400),
@@ -1538,10 +1559,17 @@ def test_consented_model_job_streams_verifies_and_preserves_existing_bytes(
                     restarted_downloads = ModelDownloads(restarted, provenance)
                     vae_target = restarted_downloads.target("model/vae", "work")
                     assert vae_target is not None
+                    from dinkster.model_licenses import LicenseSource
+
+                    selection = HuggingFaceFile(
+                        "Comfy-Org/flux1-dev", "b" * 40, name, sha256, len(payload), ""
+                    )
+                    warning = restarted_downloads.licenses.decision(
+                        LicenseSource.selected(selection), selection.url, "local"
+                    )
+                    restarted_downloads.licenses.acknowledge("local", [warning["token"]])
                     vae_ref = restarted_downloads.download_selected(
-                        HuggingFaceFile(
-                            "Comfy-Org/flux1-dev", "b" * 40, name, sha256, len(payload), ""
-                        ),
+                        selection,
                         vae_target,
                         "work",
                         lambda _ref, _url: None,
@@ -3645,6 +3673,10 @@ def test_shared_credential_revocation_stops_stream_before_eof(
         size=len(payload),
         license="unknown",
     )
+    from dinkster.model_licenses import LicenseSource
+
+    warning = downloads.licenses.decision(LicenseSource.selected(selected), selected.url, "local")
+    downloads.licenses.acknowledge("local", [warning["token"]])
 
     @contextmanager
     def respond(_url: str, *, huggingface_token: str | None = None):
@@ -4099,6 +4131,7 @@ def test_huggingface_credential_routes_keep_secrets_out_of_plans_and_revoke_cons
             assert plan["status"] == "consent-required"
             assert token not in json.dumps(plan)
             assert not list((tmp_path / "models").rglob("*.safetensors"))
+            downloads.licenses.acknowledge("owner", [plan["licenseDecision"]["token"]])
             # A second engine process may change the shared private credentials.
             downloads.credentials.set_token(None)
             downloads.credentials.set_token(token)
@@ -4119,6 +4152,111 @@ def test_huggingface_credential_routes_keep_secrets_out_of_plans_and_revoke_cons
             assert downloads.credentials.token() is None
             assert not downloads.credentials.path.exists()
         finally:
+            await client.close()
+            await mounts.close()
+
+    run_scenario(scenario())
+
+
+def test_model_downloads_publish_change_events(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from aiohttp.test_utils import TestClient, TestServer
+    from dinkster_assets import MountTable, huggingface
+    from dinkster_assets.provenance import ProvenanceStore
+    from dinkster_server import STATE_KEY, create_app
+
+    from dinkster.model_downloads import ModelDownloads, shared_model_mounts
+    from dinkster.model_downloads_api import add_model_download_routes
+    from dinkster.mounts_api import MountService
+    from tests.async_scenarios import run_scenario
+    from tests.test_mounts import SCHEMAS, make_engine
+
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path))
+    models = tmp_path / "models"
+    (models / "diffusion_models").mkdir(parents=True)
+    (tmp_path / "model-settings.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "downloadLocation": "studio",
+                "locations": [{"id": "studio", "path": str(models), "mode": "readwrite"}],
+            }
+        )
+    )
+    table = MountTable(tmp_path / "snapshot.json", index_root=tmp_path / "indexes")
+    for mount in shared_model_mounts():
+        table.add(mount, source="shared-models")
+    mounts = MountService(table, tmp_path / "mounts.toml", shared_models=True)
+    downloads = ModelDownloads(mounts, ProvenanceStore(tmp_path / "provenance.json"))
+    payload = b"event-test-model-bytes"
+    sha = hashlib.sha256(payload).hexdigest()
+    name = "tiny.safetensors"
+
+    @contextmanager
+    def respond(url: str, **_kwargs: object) -> Generator[HTTPSResponse]:
+        if "/api/models/" in url:
+            body = {
+                "sha": "b" * 40,
+                "siblings": [
+                    {
+                        "rfilename": name,
+                        "size": len(payload),
+                        "lfs": {"sha256": sha, "size": len(payload)},
+                    }
+                ],
+            }
+            yield cast("HTTPSResponse", io.BytesIO(json.dumps(body).encode()))
+        else:
+            yield cast("HTTPSResponse", io.BytesIO(payload))
+
+    monkeypatch.setattr(huggingface, "open_model_response", respond)
+
+    async def scenario() -> None:
+        app = create_app(make_engine, SCHEMAS)
+        add_model_download_routes(app, downloads)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        events: list[str] = []
+        sub = app[STATE_KEY].hub.subscribe("events-test")
+        try:
+            plan_res = await client.post(
+                "/api/models/downloads/plan",
+                json={
+                    "name": name,
+                    "kind": "model/diffusion",
+                    "project": "default",
+                    "scope": "local",
+                    "source": f"https://huggingface.co/org/ev-model/resolve/main/{name}",
+                },
+            )
+            assert plan_res.status == 200, await plan_res.text()
+            plan = await plan_res.json()
+            downloads.licenses.acknowledge("local", [plan["licenseDecision"]["token"]])
+            start_res = await client.post(
+                "/api/models/downloads/start",
+                json={"planId": plan["planId"], "consent": True},
+            )
+            assert start_res.status == 202, await start_res.text()
+            started = await start_res.json()
+            job = started
+            async with asyncio.timeout(10):
+                while job["status"] not in ("completed", "failed", "canceled"):
+                    await asyncio.sleep(0.02)
+                    job = await (await client.get(f"/api/models/downloads/{job['jobId']}")).json()
+            # Give the background completion callback one event-loop turn to publish.
+            await asyncio.sleep(0.05)
+            app[STATE_KEY].hub.unsubscribe(sub)
+            sub.close()
+            while (msg := await sub.get()) is not None:
+                event_type = msg.get("type")
+                if isinstance(event_type, str):
+                    events.append(event_type)
+            assert events.count("model_downloads_changed") >= 2
+        finally:
+            app[STATE_KEY].hub.unsubscribe(sub)
             await client.close()
             await mounts.close()
 

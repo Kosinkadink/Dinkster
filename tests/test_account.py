@@ -737,9 +737,7 @@ def test_engine_migrates_only_a_known_project_without_refreshing_legacy_authorit
             )
     identity["gateway_token"] = "engine-startup-bearer"
     identity["gateway_lifetime"] = 600
-    with socket.socket() as reservation:
-        reservation.bind(("127.0.0.1", 0))
-        port = reservation.getsockname()[1]
+    endpoint = tmp_path / "bound-endpoint.json"
     log = tmp_path / "engine.log"
     with log.open("w") as output:
         process = subprocess.Popen(
@@ -761,7 +759,9 @@ def test_engine_migrates_only_a_known_project_without_refreshing_legacy_authorit
                 "--host",
                 "127.0.0.1",
                 "--port",
-                str(port),
+                "0",
+                "--bound-endpoint",
+                str(endpoint),
             ],
             env={
                 **os.environ,
@@ -778,6 +778,7 @@ def test_engine_migrates_only_a_known_project_without_refreshing_legacy_authorit
         while True:
             assert process.poll() is None, log.read_text()
             try:
+                port = json.loads(endpoint.read_text())["port"]
                 with urlopen(f"http://127.0.0.1:{port}/api/health", timeout=5) as response:
                     assert response.status == 200
                 break

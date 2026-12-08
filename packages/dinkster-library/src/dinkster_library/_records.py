@@ -109,9 +109,9 @@ class Records:
                         db.execute(
                             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
                             "AND name IN ('coordination_schema','deleted_project_ids',"
-                            "'created_project_folders')"
+                            "'created_project_folders','created_project_directories')"
                         ).fetchone()[0]
-                        == 3
+                        == 4
                     )
                     pending_retirement = (
                         retire_deleted
@@ -235,6 +235,11 @@ class Records:
                         "CREATE TABLE IF NOT EXISTS created_project_folders ("
                         "mount TEXT PRIMARY KEY,project TEXT NOT NULL,path TEXT NOT NULL,"
                         "device INTEGER NOT NULL,inode INTEGER NOT NULL)"
+                    )
+                    db.execute(
+                        "CREATE TABLE IF NOT EXISTS created_project_directories ("
+                        "path TEXT PRIMARY KEY,project TEXT NOT NULL,"
+                        "device TEXT NOT NULL,inode TEXT NOT NULL)"
                     )
                     db.execute(
                         "CREATE TABLE IF NOT EXISTS resolver_configuration ("
@@ -541,13 +546,14 @@ class Records:
         *,
         files_folder: object = None,
         created_folders: list[Path] | None = None,
+        default_files_folder: bool = False,
     ) -> dict[str, object]:
         if not isinstance(name, str) or not name.strip():
             raise LibraryError("invalid", "project name must be nonempty")
         uid = str(uuid.uuid4())
         parent: Path | None = None
         if files_folder is not None:
-            from ._settings import preference
+            from ._settings import preference, remember_selected_directories
 
             if not isinstance(files_folder, str) or not Path(files_folder).is_absolute():
                 raise LibraryError("invalid", "filesFolder must be an absolute folder path")
@@ -601,6 +607,23 @@ class Records:
                                 hex(identity.st_ino),
                             ),
                         )
+                if (
+                    default_files_folder
+                    and created_folders is not None
+                    and parent in created_folders
+                ):
+                    identity = parent.stat(follow_symlinks=False)
+                    self.db.execute(
+                        "INSERT INTO created_project_directories VALUES (?,?,?,?) "
+                        "ON CONFLICT(path) DO UPDATE SET project=excluded.project,"
+                        "device=excluded.device,inode=excluded.inode",
+                        (str(parent), uid, hex(identity.st_dev), hex(identity.st_ino)),
+                    )
+                elif not default_files_folder:
+                    remember_selected_directories([str(parent)])
+                    self.db.execute(
+                        "DELETE FROM created_project_directories WHERE path=?", (str(parent),)
+                    )
             except (OSError, ValueError) as exc:
                 raise LibraryError("invalid", f"cannot create project folders: {exc}") from exc
             values = cast("dict[str, object]", projects["values"])

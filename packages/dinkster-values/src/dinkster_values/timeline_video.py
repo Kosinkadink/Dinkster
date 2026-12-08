@@ -49,7 +49,9 @@ def timeline_plan(value: object) -> dict[str, object]:
     if not isinstance(edits, list) or any(
         "concat" in mapping(edit, "edit") for edit in cast(list[object], edits)
     ):
-        raise ValueError("timeline presentation edits require trim, frames, crop or scale")
+        raise ValueError(
+            "timeline presentation edits require trim, frames, crop, scale, flip or rotate_90"
+        )
     normalized: list[dict[str, object]] = []
     for raw in cast(list[object], edits):
         edit = dict(mapping(raw, "edit"))
@@ -60,6 +62,14 @@ def timeline_plan(value: object) -> dict[str, object]:
                 else item
                 for key, item in mapping(edit["trim"], "trim").items()
             }
+        for rate_op in ("resample_fps", "reinterpret_fps"):
+            if rate_op in edit:
+                rate_params = dict(mapping(edit[rate_op], rate_op))
+                if isinstance(rate_params.get("fps"), Mapping):
+                    rate_params["fps"] = time_seconds(
+                        cast(Mapping[str, object], rate_params["fps"])
+                    )
+                edit[rate_op] = rate_params
         normalized.append(edit)
     return {
         "probe": {

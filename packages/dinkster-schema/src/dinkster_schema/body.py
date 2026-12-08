@@ -620,6 +620,26 @@ class Set:
 
 
 @dataclass(frozen=True)
+class Keep:
+    """Name fields an edit deliberately leaves unchanged, with the reason."""
+
+    fields: tuple[str, ...]
+    when: bool | Formula
+    reason: str
+
+    def __post_init__(self) -> None:
+        if not self.fields or any(
+            not isinstance(cast("object", name), str) or not name for name in self.fields
+        ):
+            raise ValueError("Keep needs at least one field")
+        if not isinstance(cast("object", self.when), (bool, Formula)):
+            raise ValueError("Keep when must be a boolean or Formula")
+        if not isinstance(cast("object", self.reason), str) or not self.reason.strip():
+            raise ValueError("Keep needs a reason")
+        object.__setattr__(self, "fields", tuple(self.fields))
+
+
+@dataclass(frozen=True)
 class Toggle:
     field: str
 
@@ -794,6 +814,7 @@ class OpenLink:
 
 type Step = (
     Set
+    | Keep
     | Toggle
     | Reset
     | Swap
@@ -820,6 +841,7 @@ type Step = (
 )
 STEP_CLASSES: Final = (
     Set,
+    Keep,
     Toggle,
     Reset,
     Swap,
@@ -1077,6 +1099,7 @@ class Option:
     key: str
     rows: tuple[BodyRow | Use, ...] = ()
     label: str = ""
+    info: str = ""
 
     def __post_init__(self) -> None:
         check_option_key(self.key, "option key")
@@ -1217,9 +1240,12 @@ class Variant:
     type: TypeExpr
     rows: tuple[BodyRow, ...] = ()
     tooltip: str = ""
+    accepts_edits: bool = False
 
     def __post_init__(self) -> None:
         check_variant_key(self.key, "variant key")
+        if type(self.accepts_edits) is not bool:
+            raise ValueError(f"variant {self.key}: accepts_edits must be a bool")
         if not _recursively_concrete(self.type):
             raise ValueError(
                 f"variant {self.key}: type must be recursively concrete "
@@ -1255,6 +1281,7 @@ class TypeChoice:
     tooltip: str = ""
     visible: FlagOrFormula = True
     default: str | None = None
+    accepts_edits: bool = False
 
     def __post_init__(self) -> None:
         check_id(self.id, "type choice id")
@@ -1264,6 +1291,8 @@ class TypeChoice:
             object.__setattr__(self, "required", self.variants is not None)
         elif type(self.required) is not bool:
             raise ValueError(f"type choice {self.id}: required must be a bool")
+        if type(self.accepts_edits) is not bool:
+            raise ValueError(f"type choice {self.id}: accepts_edits must be a bool")
         if type(self.type_variable) is not str:
             raise ValueError(f"type choice {self.id}: type_variable must be text")
         check_flag_or_formula(self.visible, f"type choice {self.id} visible")
@@ -1339,6 +1368,7 @@ class Described:
                 kind.represents is not None
                 or kind.known_value is not None
                 or kind.mirror is not None
+                or bool(kind.media_facts)
             ):
                 raise ValueError(f"described {self.id}: kind {kind.id} cannot carry estimates")
         check_flag_or_formula(self.visible, f"described {self.id} visible")
@@ -1863,8 +1893,8 @@ class _Steps:
 
 
 _STEP_FIELDS: Final = frozenset({"steps", "fix", "on_edit"})
-ON_EDIT_STEPS: Final = (Set, Reset, Swap, SetEach)
-"""The steps a field's change may apply: those that set fields and nothing else."""
+ON_EDIT_STEPS: Final = (Set, Reset, Swap, SetEach, Keep)
+"""The steps a field's change may apply: set fields or explain kept values."""
 
 
 def _formulas_in(value: object, *, text: bool = False) -> Iterator[Formula | Lookup | _Steps]:
@@ -2280,7 +2310,7 @@ class _FormulaCheck:
         """Check a button's steps in order; a ``Pick`` or ``Ask`` adds names for later steps.
 
         ``on_edit`` names the field whose change applies the steps: they only
-        set fields, and their formulas may read ``previous()``."""
+        set fields or explain kept values; formulas may read ``previous()``."""
         if on_edit is not None:
             for step in steps:
                 if not isinstance(cast("object", step), ON_EDIT_STEPS):
@@ -2410,6 +2440,8 @@ def _check_editor_names(
 
 def _step_fields(step: Step) -> tuple[str, ...]:
     """The fields a step reads or writes by id."""
+    if isinstance(step, Keep):
+        return step.fields
     if isinstance(step, Swap):
         return (step.a, step.b)
     if isinstance(step, Disconnect):

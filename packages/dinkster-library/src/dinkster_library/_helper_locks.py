@@ -113,7 +113,7 @@ class NativeLock:
 
 
 def _windows_open(path: Path, *, existing: bool, writable: bool = True) -> int:
-    """Retain native ownership while its unpublished parent becomes public."""
+    """Open coordination files with full Windows sharing so probes and readers do not conflict."""
     if sys.platform != "win32":
         raise OSError(errno.ENOSYS, "Windows native file access is unavailable")
     import ctypes
@@ -134,7 +134,6 @@ def _windows_open(path: Path, *, existing: bool, writable: bool = True) -> int:
     create.restype = wintypes.HANDLE
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel.CloseHandle.restype = wintypes.BOOL
-    # Share deletion permits parent publication, not a product unlink/replace.
     access = 0xC0000000 if writable else 0x80000000
     handle = create(str(path), access, 0x7, None, 3 if existing else 4, 0x00200080, None)
     if handle == ctypes.c_void_p(-1).value:
@@ -930,7 +929,13 @@ class Coordination:
         self.publish("maintenance", operation=operation)
         self.lifetime.shared = False
         try:
-            self.lifetime.acquire(self.deadline)
+            try:
+                self.lifetime.acquire(time.monotonic())
+            except LibraryError as error:
+                if error.code != "busy":
+                    raise
+                self._notify_wait("updating" if operation in {"update", "migration"} else None)
+                self.lifetime.acquire(self.deadline)
         except LibraryError as error:
             if previous.get("state") in {None, "ordinary"} and operation in {
                 "update",

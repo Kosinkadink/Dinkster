@@ -50,6 +50,7 @@ CAPABILITIES = (
     "records.list.after",
     "assets.list.after",
     "assets.list.digest",
+    "assets.list.digests",
     "grants",
     "results.offers",
     "results.renditions",

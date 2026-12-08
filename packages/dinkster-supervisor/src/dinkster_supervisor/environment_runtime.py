@@ -63,6 +63,7 @@ __all__ = [
     "generation_runtime_lock",
     "generation_runtime_reason",
     "preserve_stopped_engine",
+    "record_stopped_engine",
     "require_idle",
     "start_engine",
     "stop_engine",
@@ -924,6 +925,47 @@ def preserve_stopped_engine(root: Path, name: str, previous: int, target: int, p
                 "shutdownToken": secrets.token_urlsafe(32),
                 "pid": 0,
                 "state": "stopped",
+            },
+        )
+
+
+def record_stopped_engine(
+    root: Path,
+    generation: int,
+    name: str,
+    port: int,
+    gpus: tuple[str, ...] = (),
+    *,
+    sandbox_packs: bool = False,
+) -> None:
+    """Persist a stopped binding when relocating an installation."""
+    validate_assignment(generation, name, port, gpus)
+    listener = PublicListener.project(root)
+    with generation_runtime_lock(root):
+        existing = _load_record(root, name, generation)
+        if existing is not None:
+            if _inspect(existing)["state"] != "stopped":
+                raise EnvironmentError("target binding is not safely stopped")
+            return
+        instance = secrets.token_urlsafe(24)
+        lifecycle = _process_directory(_runtime_path(root, name, generation), instance)
+        prepare_process(lifecycle, instance)
+        cancel_pending_process(lifecycle, instance)
+        _write_record(
+            root,
+            name,
+            {
+                "publicListener": listener.document(),
+                "name": name,
+                "generation": generation,
+                "port": port,
+                "gpus": list(gpus),
+                "instance": instance,
+                "shutdownToken": secrets.token_urlsafe(32),
+                "pid": 0,
+                "url": listener.url(port),
+                "state": "stopped",
+                "sandboxPacks": sandbox_packs,
             },
         )
 

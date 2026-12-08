@@ -30,6 +30,7 @@ from dinkster_values.asset_folders import (
     use_asset_folders,
 )
 
+from .model_licenses import LicenseSource, ModelLicenseRules
 from .model_settings import ModelSettings, filesystem_space
 from .mounts_api import MountService
 from .provider_credentials import ProviderCredentials
@@ -69,6 +70,7 @@ class ModelDownloads:
         self.mounts = mounts
         self.provenance = provenance
         self.credentials = ProviderCredentials()
+        self.licenses = ModelLicenseRules(mounts.table)
 
     def disabled_locations(
         self, digest: str, project: str, *, kind: str | None = None
@@ -176,8 +178,10 @@ class ModelDownloads:
         progress: Callable[[str, int], None] | None = None,
         expected_root: Path | None = None,
         expected_credential_revision: str | None = None,
+        principal: str = "local",
     ) -> AssetRef:
         table = self.mounts.table
+        source = LicenseSource.selected(selected)
         root = expected_root if expected_root is not None else target.path.resolve()
         token, credential_revision = (
             (None, None) if isinstance(selected, CivitaiFile) else self.credentials.snapshot()
@@ -207,6 +211,7 @@ class ModelDownloads:
 
         def require_target() -> None:
             require_credentials()
+            self.licenses.require(source, selected.url, principal)
             context = self.mounts.project_context(project)
             with use_asset_folders(context):
                 if (
@@ -288,6 +293,9 @@ class ModelDownloads:
                 admit_file=admit_file,
             )
         if ref is not None:
+            relative = ref.virtual_path.split("/", 2)[2]
+            path = (search_root if ref.virtual_path.startswith("model-files/") else root) / relative
+            self.licenses.bind(path, source)
             return ref
         require_target()
         space = filesystem_space(target.path)
@@ -303,4 +311,5 @@ class ModelDownloads:
                 progress=checked_progress,
                 token=token,
             )
+        self.licenses.bind(root / ref.virtual_path.split("/", 2)[2], source)
         return ref
