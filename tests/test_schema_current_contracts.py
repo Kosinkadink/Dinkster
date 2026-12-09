@@ -21,7 +21,7 @@ from dinkster_schema import (
 )
 
 
-def test_pre_run_media_facts_survive_transport_without_changing_cache_identity() -> None:
+def test_output_presentation_survives_transport_without_changing_cache_identity() -> None:
     from dinkster_schema import elaborate, schema_signature
 
     integer = TypeExpr.concrete("INT")
@@ -36,12 +36,13 @@ def test_pre_run_media_facts_survive_transport_without_changing_cache_identity()
         plain,
         body=(
             replace(plain.inputs[0], automatic_fallback_safe=True),
-            replace(plain.outputs[0], media_facts={"width": Formula("width")}),
+            replace(plain.outputs[0], media_facts={"width": Formula("width")}, own_row=True),
         ),
     )
     restored = schema_from_wire(schema_to_wire(advised))
     assert restored.inputs[0].automatic_fallback_safe
     assert restored.outputs[0].media_facts == {"width": Formula("width")}
+    assert restored.outputs[0].own_row
     assert schema_signature(restored) == schema_signature(plain)
     assert schema_signature(elaborate(restored, {})) == schema_signature(elaborate(plain, {}))
     with pytest.raises(ValueError, match="unknown media fact"):

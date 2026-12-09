@@ -1270,6 +1270,7 @@ def schema_signature(schema: NodeSchema) -> str:
             entry.pop("automatic")
         entry.pop("hidden", None)
         entry.pop("preview", None)
+        entry.pop("ownRow", None)
         entry.pop("represents", None)
         entry.pop("knownValue", None)
         entry.pop("mirror", None)
