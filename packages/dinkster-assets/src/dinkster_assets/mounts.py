@@ -1417,9 +1417,12 @@ class MountTable:
         kinds: dict[str, str] = {}
         models: dict[str, list[tuple[AssetEntry, Path, Path, str, int]]] = {}
         plain_models: dict[str, list[AssetEntry]] = {}
+        entry_counts: dict[str, int] = {}
         for order, row in enumerate(rows):
             root = row.mount.path.resolve()
-            for entry in row.library.entries() if row.library is not None else ():
+            entries = row.library.entries() if row.library is not None else ()
+            entry_counts[row.mount.id] = len(entries)
+            for entry in entries:
                 if not row.kind and plain_kind is not None:
                     kind = plain_kind(entry)
                     kinds[entry.virtual_path] = kind
@@ -1460,6 +1463,15 @@ class MountTable:
         per_mount = {mount_id: sorted(found) for mount_id, found in per_mount_sets.items()}
         with self._lock:
             if self._catalog_version == version[0]:
+                changed = False
+                for mount_id, count in entry_counts.items():
+                    row = self._rows[mount_id]
+                    if row.state == "ready" and row.entry_count != count:
+                        row.entry_count = count
+                        changed = True
+                if changed:
+                    self._bump_catalog_locked()
+                    version = (self._catalog_version, version[1])
                 if len(self._entry_kinds_cache) >= 16:
                     self._entry_kinds_cache.clear()
                 self._entry_kinds_cache[key] = (version, kinds, per_mount)

@@ -1801,6 +1801,9 @@ def test_image_folder_count_includes_image_written_after_empty_listing(tmp_path:
             params = {"kind": "media/image", "recursive": "false", "limit": "1"}
             empty = await (await client.get("/api/mounts/images/entries", params=params)).json()
             assert empty["total"] == 0
+            mounts = await (await client.get("/api/mounts")).json()
+            assert mounts["mounts"][0]["entryCount"] == 0
+            assert mounts["mounts"][0]["kinds"] == []
             encoded = io.BytesIO()
             Image.new("RGBA", (3, 2), (19, 37, 89, 127)).save(encoded, "PNG")
             encoded.seek(0)
@@ -1810,6 +1813,9 @@ def test_image_folder_count_includes_image_written_after_empty_listing(tmp_path:
                 media_type="image/png",
                 limit=len(encoded.getbuffer()),
             )
+            mounts = await (await client.get("/api/mounts")).json()
+            assert mounts["mounts"][0]["entryCount"] == 1
+            assert mounts["mounts"][0]["kinds"] == ["media/image"]
             listed = await (await client.get("/api/mounts/images/entries", params=params)).json()
             assert listed["total"] == 1
             assert [entry["name"] for entry in listed["entries"]] == ["alpha.png"]

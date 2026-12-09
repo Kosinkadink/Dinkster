@@ -858,10 +858,14 @@ async def handle_mounts_list(request: web.Request) -> web.Response:
             await validate_project(request, project)
             body = service.project_response(project, refresh=False)
             rows = cast(list[dict[str, object]], body["mounts"])
-        if import_mount is not None:
-            body["importMount"] = import_mount
         ready_ids = [str(row["id"]) for row in rows if row["state"] == "ready"]
         mount_kinds = service.table.mount_entry_kinds(ready_ids, _plain_entry_kind)
+        if service.table.catalog_version != catalog_before:
+            await validate_project(request, project)
+            body = service.project_response(project, refresh=False)
+            rows = cast(list[dict[str, object]], body["mounts"])
+        if import_mount is not None:
+            body["importMount"] = import_mount
         for row in rows:
             mount_id = str(row["id"])
             row["folderSize"] = (
