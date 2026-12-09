@@ -232,10 +232,11 @@ class ValueTransform:
 
 @dataclass(frozen=True)
 class MappingSource:
-    """What feeds one TARGET input. ``copy`` moves the incoming connection
+    """What feeds one target input or stored State row. ``copy`` moves the incoming connection
     AND copies the stored value (the workhorse); ``value`` copies only the
     stored value (optionally transformed, never moves links); ``link`` moves
-    only the connection; ``constant`` writes a literal."""
+    only the connection; ``constant`` writes a literal. State rows accept values,
+    never connections; a connected ``copy`` is rejected by the planner."""
 
     kind: MappingSourceKind
     input: str = ""
@@ -1649,7 +1650,7 @@ def validate_replacement_references(
     Returns structured problems (``problem_to_wire`` gives the /api/diagnostics shape); empty
     means clean. Doctor surfaces these as errors (code
     ``schema.replacement-invalid``)."""
-    from .body import MAX_MEMBERS
+    from .body import MAX_MEMBERS, State, scope_rows
     from .elaborate import ElaborationError, elaborate
     from .model import NodeSchema
 
@@ -2015,6 +2016,7 @@ def validate_replacement_references(
                     ref_kind: Literal["input", "output"],
                     *,
                     allow_family_member: bool = False,
+                    allow_state: bool = False,
                     _helpers_enabled: bool = case.nodes is not None,
                     _helper_types: Mapping[str, str] = helper_types,
                     _effective_input_ids: Mapping[str, frozenset[str] | None] = effective_input_ids,
@@ -2033,6 +2035,11 @@ def validate_replacement_references(
                     if schema is None:
                         return
                     if ref_kind == "input":
+                        if allow_state and any(
+                            isinstance(row, State) and row.id == ref
+                            for row in scope_rows(schema.body)
+                        ):
+                            return
                         if local_id in _effective_input_ids:
                             selected_inputs = _effective_input_ids[local_id]
                             if selected_inputs is None:
@@ -2077,8 +2084,8 @@ def validate_replacement_references(
                     if detail is not None:
                         add(ref, ref_kind, schema_type, detail)
 
-                for target_input, _ in case.inputs:
-                    check_target_ref(target_input, "input")
+                for target_input, mapping in case.inputs:
+                    check_target_ref(target_input, "input", allow_state=mapping.kind != "link")
                 target_schema = schemas.get(case.to)
                 if target_schema is not None:
                     for target_family_address, family_mapping in case.input_families:

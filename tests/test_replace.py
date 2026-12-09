@@ -31,6 +31,7 @@ from dinkster_schema import (
     ReplacementNode,
     ReplacementPredicate,
     ReplacementRule,
+    State,
     TypeChoice,
     TypeExpr,
     ValueTransform,
@@ -56,6 +57,41 @@ FALLBACK = ReplacementCase.build("new.node")
 
 
 # -- transforms and mapping sources -------------------------------------------
+
+
+def test_stored_row_value_mappings_do_not_create_connection_targets() -> None:
+    source = NodeSchema("old.preview", body=(Input("fps", INT), Output("frames", INT)))
+    target = NodeSchema(
+        "preview",
+        body=(State("frame_rate", INT, default=24, part_of_run=False), Output("frames", INT)),
+    )
+    for mapping in (
+        MappingSource.from_value("fps"),
+        MappingSource.constant(13),
+        MappingSource.copy("fps"),
+    ):
+        case = ReplacementCase.build(
+            target.node_type,
+            inputs={"frame_rate": mapping, "helper:frame_rate": MappingSource.constant(17)},
+            nodes={"helper": ReplacementNode.build(target.node_type)},
+        )
+        rule = ReplacementRule(source.node_type, (case,))
+        schemas = {
+            source.node_type: source,
+            target.node_type: dataclasses.replace(target, replacements=(rule,)),
+        }
+        assert validate_replacement_references(schemas) == ()
+        for invalid in (
+            dataclasses.replace(case, inputs=(("frame_rate", MappingSource.link("fps")),)),
+            dataclasses.replace(
+                case, inputs=(), links=(ReplacementLink("helper:frames", "frame_rate"),)
+            ),
+            dataclasses.replace(case, inputs=(("missing", mapping),)),
+        ):
+            schemas[target.node_type] = dataclasses.replace(
+                target, replacements=(dataclasses.replace(rule, cases=(invalid,)),)
+            )
+            assert validate_replacement_references(schemas)
 
 
 def test_internally_wired_family_member_needs_no_source_mapping() -> None:
