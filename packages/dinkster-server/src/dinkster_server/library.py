@@ -172,6 +172,7 @@ _MEDIA_TYPES = frozenset(
         "audio/mp4",
         "video/mp4",
         "video/webm",
+        "video/x-matroska",
         "model/gltf-binary",
         "model/ply",
     )
@@ -1865,6 +1866,49 @@ async def handle_asset_metadata(request: web.Request) -> web.Response:
     )
 
 
+async def handle_asset_video(request: web.Request) -> web.Response:
+    """Browser playback and indexed pictures of a chosen video, without a run."""
+    from dinkster_library.previews import ContentMismatch, file_video_rendition
+    from dinkster_values.registry import RenditionUnavailable
+
+    digest = request.match_info["digest"]
+    if not is_digest(digest):
+        return _json_error(400, "malformed digest (expected 'blake3:<64 hex>')")
+    await require_asset_read(request, digest)
+    if set(request.query) - {"frame", "scope"} or len(request.query.getall("frame", [])) > 1:
+        return _json_error(400, "video accepts one optional frame index")
+    selector = request.query.get("frame")
+    try:
+        frame = None if selector is None else int(selector)
+        if frame is not None and (str(frame) != selector or not 0 <= frame <= 2**53 - 1):
+            raise ValueError
+    except ValueError:
+        return _json_error(400, "frame must be a non-negative integer")
+    library = request.app[LIBRARY_KEY]
+    path = await asyncio.to_thread(library.locate, digest)
+    if path is None:
+        return _json_error(404, "asset not held here")
+    try:
+        data = await asyncio.to_thread(
+            file_video_rendition, path, digest, library.vault.root / "video-renditions", frame
+        )
+    except ContentMismatch:
+        return _json_error(409, "asset content no longer matches its digest")
+    except (ImportError, OSError, ValueError, RenditionUnavailable):
+        return _json_error(422, "video picture could not be decoded")
+    etag = f'"{digest}-video-v1-{selector or "preview"}"'
+    headers = {
+        "ETag": etag,
+        "Cache-Control": "private, max-age=31536000, immutable",
+        "Vary": "Authorization",
+    }
+    if any(tag.value in (etag.strip('"'), "*") for tag in (request.if_none_match or ())):
+        return web.Response(status=304, headers=headers)
+    return web.Response(
+        body=data, content_type="video/mp4" if frame is None else "image/png", headers=headers
+    )
+
+
 async def handle_model_output_profile(request: web.Request) -> web.Response:
     def respond_error(status: int, message: str) -> web.Response:
         response = _json_error(status, message)
@@ -2381,6 +2425,7 @@ def add_library_routes(
     app.router.add_get("/api/assets/{digest}/preview", handle_asset_thumbnail)
     app.router.add_get("/api/assets/{digest}/thumbnail", handle_asset_thumbnail)
     app.router.add_get("/api/assets/{digest}/metadata", handle_asset_metadata)
+    app.router.add_get("/api/assets/{digest}/video", handle_asset_video)
     app.router.add_get("/api/output-profiles/model", handle_model_output_profile)
     if library.provenance is not None:
         # Provenance routes exist only when a store exists (the standard

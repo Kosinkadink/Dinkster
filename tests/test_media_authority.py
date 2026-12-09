@@ -2280,6 +2280,76 @@ def test_media_ingest_accepts_every_canonical_format(
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize(
+    ("container", "codec", "mime", "extension"),
+    [
+        ("matroska", "ffv1", "video/x-matroska", "mkv"),
+        ("mp4", "libx264", "video/mp4", "mp4"),
+    ],
+)
+def test_chosen_video_has_facts_and_browser_pictures_without_execution(
+    tmp_path: Path, container: str, codec: str, mime: str, extension: str
+) -> None:
+    import av
+    import numpy as np
+
+    source = BytesIO()
+    with av.open(source, mode="w", format=container) as output:
+        stream = output.add_stream(codec, rate=6)
+        stream.width, stream.height = 96, 64
+        stream.pix_fmt = "yuv420p"
+        for color in ((220, 20, 10), (20, 210, 30), (10, 30, 220)):
+            pixels = np.full((64, 96, 3), color, dtype=np.uint8)
+            for packet in stream.encode(av.VideoFrame.from_ndarray(pixels, format="rgb24")):
+                output.mux(packet)
+        for packet in stream.encode():
+            output.mux(packet)
+    data = source.getvalue()
+
+    async def scenario() -> None:
+        client, library = await _media_client(tmp_path)
+        try:
+            response = await client.post(
+                _media_path("local", "media/video", f"chosen.{extension}"),
+                data=data,
+                headers=_media_headers(mime),
+            )
+            assert response.status == 201, await response.text()
+            asset = (await response.json())["asset"]
+            digest = asset["digest"]
+            stale = library.vault.root / "metadata" / "v3" / digest[7:9] / f"{digest[7:]}.json"
+            stale.parent.mkdir(parents=True, exist_ok=True)
+            stale.write_text('{"format":"unknown"}')
+            metadata = await client.get(f"/api/assets/{digest}/metadata")
+            facts = (await metadata.json())["metadata"]["facts"]
+            assert (facts["frames"], facts["width"], facts["height"], facts["fps"]) == (
+                3,
+                96,
+                64,
+                6,
+            )
+            for index, channel in ((0, 0), (2, 2)):
+                picture = await client.get(f"/api/assets/{digest}/video?frame={index}")
+                assert picture.status == 200, await picture.text() if picture.status != 200 else ""
+                with Image.open(BytesIO(await picture.read())) as image:
+                    pixel = image.convert("RGB").getpixel((48, 32))
+                    assert pixel[channel] > 180
+                    assert all(value < 60 for at, value in enumerate(pixel) if at != channel)
+            playback = await client.get(f"/api/assets/{digest}/video")
+            assert playback.status == 200
+            assert playback.content_type == "video/mp4"
+            with av.open(BytesIO(await playback.read())) as video:
+                frames = list(video.decode(video=0))
+                assert len(frames) == 3
+                assert frames[-1].to_ndarray(format="rgb24")[32, 48, 2] > 180
+            invalid = await client.get(f"/api/assets/{digest}/video?frame=-1")
+            assert invalid.status == 400
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
 def test_audio_m4a_upload_rejects_descriptor_free_track(tmp_path: Path) -> None:
     async def scenario() -> None:
         client, library = await _media_client(tmp_path)

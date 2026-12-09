@@ -207,7 +207,7 @@ def _classify_media_buffer(data: Any) -> MediaClassification:
         elif len(data) >= 8 and data[4:8] == b"ftyp":
             media_type = _validate_mp4(data)
         elif prefix.startswith(b"\x1aE\xdf\xa3"):
-            media_type = _validate_webm(data)
+            media_type = _validate_ebml(data)
         elif prefix.startswith(b"glTF"):
             _validate_glb(data)
             media_type = "model/gltf-binary"
@@ -1083,7 +1083,7 @@ def _complete_full_box(
     return required > 0 and end - start >= required
 
 
-def _validate_webm(data: bytes) -> str:
+def _validate_ebml(data: bytes) -> str:
     top = _ebml_elements(data, 0, len(data))
     if len(top) < 2 or top[0][0] != 0x1A45DFA3 or top[1][0] != 0x18538067:
         raise ValueError("WebM requires EBML header followed by Segment")
@@ -1093,8 +1093,9 @@ def _validate_webm(data: bytes) -> str:
     doc_types = [
         data[start:end] for kind, start, end in header if kind == 0x4282 and end - start <= 32
     ]
-    if doc_types != [b"webm"]:
-        raise ValueError("EBML DocType is not webm")
+    if doc_types not in ([b"webm"], [b"matroska"]):
+        raise ValueError("EBML DocType is not webm or matroska")
+    matroska = doc_types == [b"matroska"]
     segment = _ebml_elements(data, top[1][1], top[1][2])
     infos = [entry for entry in segment if entry[0] == 0x1549A966]
     tracks = [entry for entry in segment if entry[0] == 0x1654AE6B]
@@ -1146,7 +1147,7 @@ def _validate_webm(data: bytes) -> str:
         seen_numbers.add(numbers[0])
         seen_uids.add(uids[0])
         if types[0] == 2:
-            if codecs[0] not in (b"A_OPUS", b"A_VORBIS") or len(audios) != 1:
+            if (not matroska and codecs[0] not in (b"A_OPUS", b"A_VORBIS")) or len(audios) != 1:
                 raise ValueError("WebM audio TrackEntry has no supported codec or Audio")
             audio = _ebml_elements(data, audios[0][0], audios[0][1])
             rates = [(start, end) for field, start, end in audio if field == 0xB5]
@@ -1172,7 +1173,8 @@ def _validate_webm(data: bytes) -> str:
         if types[0] != 1:
             continue
         if (
-            codecs[0]
+            not matroska
+            and codecs[0]
             not in (
                 b"V_VP8",
                 b"V_VP9",
@@ -1192,8 +1194,8 @@ def _validate_webm(data: bytes) -> str:
             raise ValueError("WebM video dimensions are incomplete or invalid")
         has_video = True
     if has_video:
-        return "video/webm"
-    if has_audio:
+        return "video/x-matroska" if matroska else "video/webm"
+    if has_audio and not matroska:
         return "audio/webm"
     raise ValueError("WebM has no declared audio or video track")
 
