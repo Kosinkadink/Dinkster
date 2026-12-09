@@ -2663,6 +2663,25 @@ def check_body(
     lookup and step against the scope of the row it sits on; the node's
     rules, title suffix and menu sit in the body's scope."""
     _BodyCheck().scope(body, 0, "")
+    top_rows = tuple(scope_rows(body))
+    groups = {row.id: row for row in top_rows if isinstance(row, Group)}
+    for row in all_rows(body):
+        if not isinstance(row, Output) or row.type_from_first is None:
+            continue
+        group = groups.get(row.type_from_first)
+        if (
+            not any(row is top for top in top_rows)
+            or group is None
+            or not group.independent_types
+            or not isinstance(group.grows, str)
+            or not isinstance(group.value, Input)
+            or group.value.type.kind != "variable"
+            or row.type != group.value.type
+        ):
+            raise ValueError(
+                f"output '{row.id}' type_from_first needs a top-level independent "
+                "input value group with the same type variable"
+            )
     tables = dict(tables or {})
     derived_text: dict[str, str] = {}
     for name, formula in (derived or {}).items():

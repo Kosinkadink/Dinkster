@@ -1042,6 +1042,15 @@ class _Flattener:
                 self.flat.automatic.append(site)
         elif isinstance(row, Output):
             spec = replace(row, id=path)
+            if row.type_from_first is not None:
+                keys = self.discovered(row.type_from_first)
+                spec = replace(
+                    spec,
+                    type=scope_member_type(row.type, member_id(row.type_from_first, keys[0]))
+                    if keys
+                    else row.type,
+                    type_from_first=None,
+                )
             if member is not None:
                 spec = replace(spec, type=scope_member_type(spec.type, member))
             self.flat.outputs.append(spec)

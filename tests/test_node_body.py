@@ -88,6 +88,49 @@ def test_each_declared_field_moves_the_signatures_its_class_names() -> None:
     assert main(lines.append) == 0, "\n".join(line for line in lines if "DIFFERS" in line)
 
 
+def test_output_follows_first_present_member_without_constraining_later_media() -> None:
+    from dinkster_schema import elaborate
+    from dinkster_schema.body import Group, Numbered
+    from dinkster_schema.model import Input, NodeSchema, Output, TypeExpr
+    from dinkster_schema.solve import bind_type_variables, resolved_type_id
+    from dinkster_schema.wire import schema_from_wire, schema_to_wire
+
+    media = TypeExpr.variable("media", ("IMAGE", "MASK"))
+    schema = NodeSchema(
+        "test.stitch",
+        body=(
+            Output("out", media, type_from_first="items"),
+            Group(
+                "items",
+                value=Input("item", media, required=False),
+                keys=Numbered("item", start=0),
+                grows="link",
+                min_members=1,
+                max_members=50,
+                independent_types=True,
+                optional_after_minimum=True,
+            ),
+        ),
+    )
+    schema = schema_from_wire(schema_to_wire(schema))
+    for members, expected in (
+        ((), None),
+        (("item0",), "IMAGE"),
+        (("item0", "item7"), "IMAGE"),
+        (("item7",), "MASK"),
+        (("item7", "item0"), "MASK"),
+    ):
+        received = {
+            f"items.{key}": "IMAGE" if key == "item0" else "MASK" for key in members
+        }
+        effective = elaborate(schema, received, {"items": members})
+        bindings = bind_type_variables(effective.inputs, received)
+        assert resolved_type_id(effective.outputs[0].type, bindings) == expected
+        assert effective.outputs[0].type.types == ("IMAGE", "MASK")
+        for spec in effective.inputs:
+            assert resolved_type_id(spec.type, bindings) == received[spec.id]
+
+
 def test_a_body_schema_takes_a_replaced_body_and_derives_its_inputs_again() -> None:
     from dataclasses import replace
 
