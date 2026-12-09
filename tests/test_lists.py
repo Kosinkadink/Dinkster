@@ -673,6 +673,7 @@ def make_engine() -> Engine:
 
 
 def test_text_input_accepts_an_integer_list_without_converting_it() -> None:
+    from dinkster_engine import GraphValidationError
     from dinkster_schema import StringWidget
     from dinkster_schema.wire import schema_from_wire, schema_to_wire
 
@@ -740,7 +741,7 @@ def test_text_input_accepts_an_integer_list_without_converting_it() -> None:
                 ]
                 if expected is None:
                     assert any(item.code == "type-mismatch" for item in errors)
-                    with pytest.raises(ExecutionError):
+                    with pytest.raises(GraphValidationError):
                         await engine.run(graph, ["read"])
                 else:
                     assert errors == []

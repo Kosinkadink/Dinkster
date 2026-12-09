@@ -1770,8 +1770,9 @@ class Input:
         if type(self.accepts_stream) is not bool:
             raise ValueError(f"input {self.id}: accepts_stream must be a bool")
         if type(self.accepts_list) is not bool and (
-            not isinstance(self.accepts_list, str)
+            not isinstance(cast(object, self.accepts_list), str)
             or TypeExpr.runtime_type_atom(self.accepts_list) != self.accepts_list
+            or self.accepts_list == "*"
             or self.type.kind == "list"
         ):
             raise ValueError(
