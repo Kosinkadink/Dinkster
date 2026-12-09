@@ -1122,6 +1122,8 @@ class HomeLibrary:
             if context is not None and target is not None:
                 guest = await asyncio.to_thread(context.call, target.root, "library-root")
                 root = context.windows_path(cast("str", guest))
+            elif target is not None:
+                root = await asyncio.to_thread(installation_library, target.root)
             binding = (root, context)
             if self._client is not None and self._binding != binding:
                 old, self._client = self._client, None

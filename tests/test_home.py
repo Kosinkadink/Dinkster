@@ -1163,6 +1163,10 @@ def test_projects_and_outputs_answer_from_the_library_until_an_engine_is_ready(
 
     async def scenario() -> None:
         root = tmp_path / "installation"
+        root.mkdir()
+        selected_library = root / "dinkster-library"
+        with LibraryClient(selected_library) as helper:
+            helper.call("projects.register", id="selected-film", name="Selected film")
         seen: list[dict[str, str]] = []
         engine = TestServer(make_engine("main", seen))
         await engine.start_server()
@@ -1173,7 +1177,9 @@ def test_projects_and_outputs_answer_from_the_library_until_an_engine_is_ready(
             held.append(helper_holds(library / "records-lifetime.lock"))
             return str(engine.make_url("")).rstrip("/")
 
-        home = Home(installations=lambda: frozenset({root.resolve()}), start=start)
+        home = Home(
+            installations=lambda: frozenset({root.resolve()}), start=start, stop=lambda _: None
+        )
         client = TestClient(TestServer(create_home_app(home, frontend=None, library=library)))
         await client.start_server()
         try:
@@ -1237,6 +1243,10 @@ def test_projects_and_outputs_answer_from_the_library_until_an_engine_is_ready(
             assert (await changed.json())["engine"] == "main"
             assert (await client.get("/api/projects")).status == 404
             assert held == [False]
+            await home.stop_open()
+            selected = await (await client.get("/api/projects/selected-film")).json()
+            assert selected["project"]["name"] == "Selected film"
+            assert await (await client.get("/api/projects/film")).json() == {"project": None}
         finally:
             await client.close()
             await engine.close()
