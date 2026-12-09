@@ -120,9 +120,7 @@ def test_output_follows_first_present_member_without_constraining_later_media() 
         (("item7",), "MASK"),
         (("item7", "item0"), "MASK"),
     ):
-        received = {
-            f"items.{key}": "IMAGE" if key == "item0" else "MASK" for key in members
-        }
+        received = {f"items.{key}": "IMAGE" if key == "item0" else "MASK" for key in members}
         effective = elaborate(schema, received, {"items": members})
         bindings = bind_type_variables(effective.inputs, received)
         assert resolved_type_id(effective.outputs[0].type, bindings) == expected
