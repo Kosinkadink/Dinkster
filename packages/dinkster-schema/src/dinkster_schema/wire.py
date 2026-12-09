@@ -989,6 +989,8 @@ def _output_entry_to_wire(out: Output, wire_version: int) -> dict[str, object]:
         out_entry["visible"] = _formula_to_wire(out.visible)
     if out.preview:
         out_entry["preview"] = True
+    if out.type_from_first is not None:
+        out_entry["typeFromFirst"] = out.type_from_first
     if out.represents is not None:
         represents: dict[str, object] = {
             "input": out.represents.input,
@@ -1648,6 +1650,7 @@ _OUTPUT_FIELDS = _MEDIA_POLICY_FIELDS | {
     "preview",
     "represents",
     "knownValue",
+    "typeFromFirst",
     "mirror",
     "mediaFacts",
     "listCount",
@@ -1817,6 +1820,9 @@ def _output_entry_from_wire(entry: dict[str, Any], wire_version: int) -> Output:
         preview=preview,
         represents=represents,
         known_value=known_value,
+        type_from_first=None
+        if "typeFromFirst" not in entry
+        else _expect_str(entry["typeFromFirst"], "output.typeFromFirst"),
         mirror=None
         if "mirror" not in entry
         else cast("body.Formula", _formula_from_wire(entry["mirror"], "output.mirror")),

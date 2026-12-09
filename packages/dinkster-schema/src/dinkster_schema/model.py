@@ -2043,6 +2043,8 @@ class Output:
     Presentation only: never submitted, hashed, scheduled, or executed."""
     known_value: OutputKnownValue | None = None
     """Optional exact primitive identity sourced from one top-level input."""
+    type_from_first: str | None = None
+    """Top-level independent value group whose first present member binds this variable."""
     mirror: Formula | None = None
     """A presentation-only estimate over held values, never an execution value."""
     label: TextOrFormula = ""
@@ -2063,9 +2065,11 @@ class Output:
     """Pre-run media facts over held inputs, never execution values or cache identity."""
 
     def __post_init__(self) -> None:
-        from .body import Formula, check_flag_or_formula, check_text_or_formula
+        from .body import Formula, check_flag_or_formula, check_id, check_text_or_formula
 
         _validate_media_policy(self.alpha_policy, self.mask_polarity, self.mask_semantic)
+        if self.type_from_first is not None:
+            check_id(self.type_from_first, f"output {self.id} type_from_first")
         check_text_or_formula(self.label, f"output {self.id} label")
         check_flag_or_formula(self.visible, f"output {self.id} visible")
         if not isinstance(cast("object", self.media_facts), Mapping):
