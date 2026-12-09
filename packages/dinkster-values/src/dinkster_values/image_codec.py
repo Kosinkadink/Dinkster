@@ -898,7 +898,7 @@ def _array_fingerprint(type_id: str, array: Any) -> str:
             type_id.encode("utf-8"),
             str(array.dtype).encode("utf-8"),
             repr(array.shape).encode("utf-8"),
-            memoryview(array).cast("B"),
+            memoryview(array).cast("B") if array.size else b"",
         ]
     )
 
