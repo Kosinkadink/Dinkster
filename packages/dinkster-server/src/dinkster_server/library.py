@@ -1060,6 +1060,8 @@ async def _ingest_file_upload(
     )
     assert raw_media_type is not None
     media_type = raw_media_type.split(";", 1)[0].strip().lower() or "application/octet-stream"
+    if media_type == "video/matroska":
+        media_type = "video/x-matroska"
     if claimed_kind is not None and media_type not in _MEDIA_TYPES:
         return error(
             415,
