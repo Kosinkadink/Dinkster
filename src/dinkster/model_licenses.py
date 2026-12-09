@@ -19,7 +19,11 @@ from dinkster_assets.model import AssetLocationResolver, NamedAssetResolver, mod
 from dinkster_assets.selections import SELECTION_KINDS, resolve_asset_selection
 
 Category = Literal["commercial", "non-commercial", "unknown"]
-DEFAULT_RULES: dict[str, str] = {"commercial": "allow", "non-commercial": "warn", "unknown": "warn"}
+DEFAULT_RULES: dict[str, str] = {
+    "commercial": "allow",
+    "non-commercial": "allow",
+    "unknown": "allow",
+}
 
 
 @dataclass(frozen=True)
@@ -85,6 +89,21 @@ class ModelLicenseRules:
             "CREATE TABLE IF NOT EXISTS acknowledgements (principal TEXT NOT NULL, "
             "token TEXT NOT NULL, PRIMARY KEY(principal, token));"
         )
+        if connection.execute("PRAGMA user_version").fetchone()[0] < 1:
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                if connection.execute("PRAGMA user_version").fetchone()[0] < 1:
+                    row = connection.execute("SELECT actions FROM rules WHERE id=1").fetchone()
+                    if row and json.loads(row[0]) == {
+                        "commercial": "allow",
+                        "non-commercial": "warn",
+                        "unknown": "warn",
+                    }:
+                        connection.execute(
+                            "UPDATE rules SET revision=revision+1, actions=? WHERE id=1",
+                            (json.dumps(DEFAULT_RULES, sort_keys=True),),
+                        )
+                    connection.execute("PRAGMA user_version=1")
         return connection
 
     def settings(self) -> dict[str, object]:
