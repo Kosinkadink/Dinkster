@@ -124,21 +124,6 @@ def test_download_through_kind_symlink_uses_destination_disk(
                     "/api/models/downloads/start",
                     json={"planId": plan["planId"], "consent": True},
                 )
-                assert response.status == 409
-                assert (await response.json())["error"] == "model-license-required"
-                assert transferred == []
-                response = await client.post(
-                    "/api/models/licenses/acknowledge",
-                    json={"tokens": [plan["licenseDecision"]["token"]]},
-                )
-                assert response.status == 200
-                response = await client.post(
-                    "/api/models/downloads/start",
-                    json={
-                        "planId": plan["planId"],
-                        "consent": True,
-                    },
-                )
                 assert response.status == 202
                 job = await response.json()
                 async with asyncio.timeout(10):
@@ -668,7 +653,7 @@ def test_declared_model_plan_pins_metadata_without_downloading_and_respects_fold
             assert isinstance(plan.pop("planId"), str)
             license_decision = plan.pop("licenseDecision")
             assert license_decision["category"] == "unknown"
-            assert license_decision["permitted"] is False
+            assert license_decision["permitted"] is True
             space = plan.pop("destinationSpace")
             assert space["status"] == "available"
             assert isinstance(space["freeBytes"], int) and space["freeBytes"] >= 0
