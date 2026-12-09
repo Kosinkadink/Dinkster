@@ -989,6 +989,8 @@ def _output_entry_to_wire(out: Output, wire_version: int) -> dict[str, object]:
         out_entry["visible"] = _formula_to_wire(out.visible)
     if out.preview:
         out_entry["preview"] = True
+    if out.own_row:
+        out_entry["ownRow"] = True
     if out.type_from_first is not None:
         out_entry["typeFromFirst"] = out.type_from_first
     if out.represents is not None:
@@ -1268,6 +1270,7 @@ def schema_signature(schema: NodeSchema) -> str:
             entry.pop("automatic")
         entry.pop("hidden", None)
         entry.pop("preview", None)
+        entry.pop("ownRow", None)
         entry.pop("represents", None)
         entry.pop("knownValue", None)
         entry.pop("mirror", None)
@@ -1648,6 +1651,7 @@ _OUTPUT_FIELDS = _MEDIA_POLICY_FIELDS | {
     "label",
     "visible",
     "preview",
+    "ownRow",
     "represents",
     "knownValue",
     "typeFromFirst",
@@ -1820,6 +1824,7 @@ def _output_entry_from_wire(entry: dict[str, Any], wire_version: int) -> Output:
         tooltip=_expect_str(entry.get("tooltip", ""), "output.tooltip"),
         optional=_expect_bool(entry.get("optional", False), "output.optional"),
         preview=preview,
+        own_row=_expect_bool(entry.get("ownRow", False), "output.ownRow"),
         represents=represents,
         known_value=known_value,
         type_from_first=None

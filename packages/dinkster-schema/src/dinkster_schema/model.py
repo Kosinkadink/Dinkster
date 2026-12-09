@@ -2071,6 +2071,8 @@ class Output:
         default_factory=lambda: cast("Mapping[str, Formula]", MappingProxyType({})), hash=False
     )
     """Pre-run media facts over held inputs, never execution values or cache identity."""
+    own_row: bool = False
+    """Keep this output at its declared position on a row without an input."""
 
     def __post_init__(self) -> None:
         from .body import Formula, check_flag_or_formula, check_id, check_text_or_formula
@@ -2090,6 +2092,8 @@ class Output:
         object.__setattr__(self, "media_facts", MappingProxyType(dict(self.media_facts)))
         if type(self.preview) is not bool:
             raise ValueError(f"output {self.id}: preview must be a bool")
+        if type(self.own_row) is not bool:
+            raise ValueError(f"output {self.id}: own_row must be a bool")
         if self.represents is not None and not isinstance(
             cast("object", self.represents), OutputRepresents
         ):
