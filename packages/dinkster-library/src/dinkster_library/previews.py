@@ -10,7 +10,7 @@ import json
 import os
 import tempfile
 from collections import OrderedDict
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from fractions import Fraction
@@ -156,7 +156,7 @@ def _render(source: _VerifiedSource, size: int) -> Thumbnail:
 
 
 @contextmanager
-def _verified_snapshot(path: Path, digest: str) -> Iterator[_VerifiedSource]:
+def _verified_snapshot(path: Path, digest: str) -> Generator[_VerifiedSource]:
     with tempfile.TemporaryDirectory(prefix="dinkster-thumbnail-") as directory:
         snapshot = Path(directory) / "asset"
         hasher = new_hasher()

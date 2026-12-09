@@ -32,6 +32,7 @@ Surface (present only when create_app got a ServerLibrary):
                                          304, forever cache lifetime (the
                                          icon/blueprint contract)
 - GET    /api/assets/{digest}/preview    shared media thumbnail image, edge 512
+- GET    /api/assets/{digest}/video      browser playback, or PNG with ?frame=N
 - GET    /api/assets/{digest}/thumbnail  WebP image/video with Duration for video
                                          and X-Dinkster-Source-Size (WxH) for both,
                                          JSON peaks/duration for audio;
@@ -1889,10 +1890,15 @@ async def handle_asset_video(request: web.Request) -> web.Response:
     if path is None:
         return _json_error(404, "asset not held here")
     try:
+        metadata = await asyncio.to_thread(library.metadata, digest)
+        facts = metadata.get("facts") if metadata is not None else None
+        count = cast(dict[str, object], facts).get("frames") if isinstance(facts, dict) else None
+        if frame is not None and (not isinstance(count, int) or frame >= count):
+            return _json_error(400, "frame is outside the video's source frames")
         data = await asyncio.to_thread(
             file_video_rendition, path, digest, library.vault.root / "video-renditions", frame
         )
-    except ContentMismatch:
+    except (AssetIntegrityError, ContentMismatch):
         return _json_error(409, "asset content no longer matches its digest")
     except (ImportError, OSError, ValueError, RenditionUnavailable):
         return _json_error(422, "video picture could not be decoded")

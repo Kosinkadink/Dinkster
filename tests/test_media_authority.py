@@ -2295,7 +2295,7 @@ def test_chosen_video_has_facts_and_browser_pictures_without_execution(
 
     source = BytesIO()
     with av.open(source, mode="w", format=container) as output:
-        stream = output.add_stream(codec, rate=6)
+        stream = cast(av.VideoStream, output.add_stream(codec, rate=6))
         stream.width, stream.height = 96, 64
         stream.pix_fmt = "yuv420p"
         for color in ((220, 20, 10), (20, 210, 30), (10, 30, 220)):
@@ -2332,18 +2332,19 @@ def test_chosen_video_has_facts_and_browser_pictures_without_execution(
                 picture = await client.get(f"/api/assets/{digest}/video?frame={index}")
                 assert picture.status == 200, await picture.text() if picture.status != 200 else ""
                 with Image.open(BytesIO(await picture.read())) as image:
-                    pixel = image.convert("RGB").getpixel((48, 32))
+                    pixel = cast(tuple[int, int, int], image.convert("RGB").getpixel((48, 32)))
                     assert pixel[channel] > 180
                     assert all(value < 60 for at, value in enumerate(pixel) if at != channel)
             playback = await client.get(f"/api/assets/{digest}/video")
             assert playback.status == 200
             assert playback.content_type == "video/mp4"
-            with av.open(BytesIO(await playback.read())) as video:
+            with av.open(BytesIO(await playback.read()), mode="r") as video:
                 frames = list(video.decode(video=0))
                 assert len(frames) == 3
                 assert frames[-1].to_ndarray(format="rgb24")[32, 48, 2] > 180
-            invalid = await client.get(f"/api/assets/{digest}/video?frame=-1")
-            assert invalid.status == 400
+            for index in (-1, 3, 2**53):
+                invalid = await client.get(f"/api/assets/{digest}/video?frame={index}")
+                assert invalid.status == 400
         finally:
             await client.close()
 

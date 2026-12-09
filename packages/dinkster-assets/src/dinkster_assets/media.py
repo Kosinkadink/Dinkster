@@ -1140,6 +1140,7 @@ def _validate_ebml(data: bytes) -> str:
             len(numbers) == len(uids) == len(types) == len(codecs) == 1
             and numbers[0] > 0
             and uids[0] > 0
+            and codecs[0]
         ):
             raise ValueError("WebM TrackEntry identity is incomplete or ambiguous")
         if numbers[0] in seen_numbers or uids[0] in seen_uids:
