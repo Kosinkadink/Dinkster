@@ -213,6 +213,7 @@ _MEDIA_SOURCE_ROWS = frozenset(
         ("media/audio", "audio/mp4", "m4a"),
         ("media/video", "video/mp4", "mp4"),
         ("media/video", "video/webm", "webm"),
+        ("media/video", "video/x-matroska", "mkv"),
     }
 )
 
