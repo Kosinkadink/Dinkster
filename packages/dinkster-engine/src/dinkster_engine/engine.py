@@ -1395,6 +1395,16 @@ class Engine:
             raise ExecutionError(NodeError(node_id, node_type, f"input '{spec.id}': {problem}"))
         if is_absent(value) or spec.type.accepts_concrete(value.type_id):
             return value
+        if (
+            isinstance(spec.accepts_list, str)
+            and TypeExpr.runtime_cardinality(value.type_id) == "list"
+        ):
+            expected = TypeExpr.list_of(TypeExpr.concrete(spec.accepts_list))
+            if not expected.accepts_concrete(value.type_id):
+                raise ExecutionError(
+                    NodeError(node_id, node_type, f"input '{spec.id}' rejects {value.type_id}")
+                )
+            return value
         equivalent = plan_type_equivalence(value.type_id, spec.type, self._registry)
         if equivalent is not None:
             return self._registry.bridge_equivalent(value, equivalent)
