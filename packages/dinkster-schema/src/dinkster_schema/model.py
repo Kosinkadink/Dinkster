@@ -1572,7 +1572,7 @@ class Input:
     accepts_storage: bool = False
     accepts_edits: bool = False
     accepts_stream: bool = False
-    accepts_list: bool = False
+    accepts_list: bool | str = False
     alpha_policy: Literal["preserve", "require", "create_if_missing", "drop"] = "preserve"
     mask_polarity: Literal["coverage", "transparency"] | None = None
     mask_semantic: Literal["alpha", "selection", "other"] | None = None
@@ -1647,8 +1647,9 @@ class Input:
     dtypes without input conversion. It joins execution identity only when true.
 
     ``accepts_list`` admits a whole list of the declared input type as well as
-    one value. The node consumes the unchanged envelope; this never requests
-    repeated execution or scalar wrapping.
+    one value. An atom type id instead of True admits lists of that type,
+    without changing the scalar input or its widget. The node consumes the
+    unchanged envelope; this never requests repeated execution or scalar wrapping.
 
     ``on_absent`` is what happens when this input's *linked* value arrives absent
     (DESIGN 3.15). Applied by the engine before invocation - node code never
@@ -1768,8 +1769,15 @@ class Input:
             raise ValueError(f"input {self.id}: accepts_edits must be a bool")
         if type(self.accepts_stream) is not bool:
             raise ValueError(f"input {self.id}: accepts_stream must be a bool")
-        if type(self.accepts_list) is not bool:
-            raise ValueError(f"input {self.id}: accepts_list must be a bool")
+        if type(self.accepts_list) is not bool and (
+            not isinstance(cast(object, self.accepts_list), str)
+            or TypeExpr.runtime_type_atom(self.accepts_list) != self.accepts_list
+            or self.accepts_list == "*"
+            or self.type.kind == "list"
+        ):
+            raise ValueError(
+                f"input {self.id}: accepts_list must be a bool or an atom type id on a scalar input"
+            )
         _validate_media_policy(self.alpha_policy, self.mask_polarity, self.mask_semantic)
         descriptors = (
             tuple(item.widget for item in self.widget.representations)

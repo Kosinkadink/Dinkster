@@ -672,6 +672,87 @@ def make_engine() -> Engine:
     )
 
 
+def test_text_input_accepts_an_integer_list_without_converting_it() -> None:
+    from dinkster_engine import GraphValidationError
+    from dinkster_schema import StringWidget
+    from dinkster_schema.wire import schema_from_wire, schema_to_wire
+
+    string = TypeExpr.concrete("STRING")
+
+    class Source(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                "test.index_sources",
+                body=(
+                    Output("text", string),
+                    Output("integers", TypeExpr.list_of(TypeExpr.concrete("INT"))),
+                    Output("floats", TypeExpr.list_of(TypeExpr.concrete("FLOAT"))),
+                ),
+            )
+
+        @classmethod
+        def execute(cls) -> Mapping[str, object]:
+            return cls.outputs(text="3, 7", integers=[3, 7], floats=[3.0, 7.5])
+
+    class Read(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                "test.read_indexes",
+                body=(
+                    Input(
+                        "indexes", string, default="0, 2", widget=StringWidget(), accepts_list="INT"
+                    ),
+                    Output("seen", string),
+                ),
+            )
+
+        @classmethod
+        def execute(cls, *, indexes: str | list[int]) -> Mapping[str, object]:
+            return cls.outputs(seen=repr(indexes))
+
+    async def scenario() -> None:
+        registry = make_registry()
+        schemas = {
+            key: schema_from_wire(schema_to_wire(schema))
+            for key, schema in build_schemas((Source, Read)).items()
+        }
+        worker = InProcessWorker(build_node_types((Source, Read)), registry)
+        engine = Engine(schemas=schemas, registry=registry, worker=worker, cache=MemoryLRUCache())
+        try:
+            for port, expected in [
+                (None, "'0, 2'"),
+                ("text", "'3, 7'"),
+                ("integers", "[3, 7]"),
+                ("floats", None),
+            ]:
+                graph = Graph(
+                    nodes={
+                        "source": GraphNode("test.index_sources", {}),
+                        "read": GraphNode(
+                            "test.read_indexes",
+                            {} if port is None else {"indexes": Link("source", port)},
+                        ),
+                    }
+                )
+                errors = [
+                    item for item in validate(graph, schemas, ["read"]) if item.severity == "error"
+                ]
+                if expected is None:
+                    assert any(item.code == "type-mismatch" for item in errors)
+                    with pytest.raises(GraphValidationError):
+                        await engine.run(graph, ["read"])
+                else:
+                    assert errors == []
+                    result = await engine.run(graph, ["read"])
+                    assert result.outputs["read"]["seen"].resolve() == expected
+        finally:
+            await worker.close()
+
+    run_scenario(scenario())
+
+
 def test_engine_runs_list_edges_and_caches() -> None:
     async def scenario() -> None:
         SumList.saw.clear()

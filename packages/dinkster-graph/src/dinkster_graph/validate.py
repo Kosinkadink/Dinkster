@@ -545,7 +545,7 @@ def _check_input_value(
     diags: list[Diagnostic],
     *,
     asset_stamp_required: bool = False,
-    accepts_list: bool = False,
+    accepts_list: bool | str = False,
 ) -> None:
     """Every per-input check, shared by node inputs and region inputs:
     producer resolution, maybe-absent, cardinality (authoritative), advisory
@@ -670,7 +670,22 @@ def _check_input_value(
         if out_type is None:
             return  # unresolvable producer type; its own error is reported
         if accepts_list and out_type.kind == "list" and expected.kind != "list":
-            expected = TypeExpr.list_of(expected)
+            expected = TypeExpr.list_of(
+                TypeExpr.concrete(accepts_list) if isinstance(accepts_list, str) else expected
+            )
+            runtime = out_type.runtime_type_id()
+            if isinstance(accepts_list, str) and runtime is not None:
+                if not expected.accepts_concrete(runtime):
+                    diags.append(
+                        Diagnostic(
+                            "error",
+                            "type-mismatch",
+                            f"input '{input_id}' rejects {runtime}",
+                            where,
+                            input_id,
+                        )
+                    )
+                return
         if problem := expected.record_connection_problem(out_type):
             diags.append(Diagnostic("error", "record-field-mismatch", problem, where, input_id))
             return
@@ -748,7 +763,9 @@ def _check_input_value(
             and expected.kind != "list"
             and parse_list_type_id(value.type_id) is not None
         ):
-            expected = TypeExpr.list_of(expected)
+            expected = TypeExpr.list_of(
+                TypeExpr.concrete(accepts_list) if isinstance(accepts_list, str) else expected
+            )
         _check_typed_literal(level, node_id, input_id, value, expected, diags)
         return
     if expected is None:

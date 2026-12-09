@@ -956,7 +956,7 @@ def _input_entry_to_wire(spec: Input, wire_version: int) -> dict[str, object]:
     if spec.accepts_stream:
         entry["acceptsStream"] = True
     if spec.accepts_list:
-        entry["acceptsList"] = True
+        entry["acceptsList"] = spec.accepts_list
     if spec.list_count_of is not None:
         entry["listCountOf"] = spec.list_count_of
     if spec.file_reader is not None:
@@ -1723,7 +1723,9 @@ def _input_entry_from_wire(entry: dict[str, Any], wire_version: int) -> Input:
         accepts_storage=_expect_bool(entry.get("acceptsStorage", False), "input.acceptsStorage"),
         accepts_edits=_expect_bool(entry.get("acceptsEdits", False), "input.acceptsEdits"),
         accepts_stream=_expect_bool(entry.get("acceptsStream", False), "input.acceptsStream"),
-        accepts_list=_expect_bool(entry.get("acceptsList", False), "input.acceptsList"),
+        accepts_list=entry["acceptsList"]
+        if isinstance(entry.get("acceptsList"), str)
+        else _expect_bool(entry.get("acceptsList", False), "input.acceptsList"),
         list_count_of=None
         if "listCountOf" not in entry
         else _expect_str(entry["listCountOf"], "input.listCountOf"),
