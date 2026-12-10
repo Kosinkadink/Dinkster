@@ -881,11 +881,11 @@ class ReplacementRule:
         if not self.from_type:
             raise ValueError("replacement rule requires a source node type")
         if self.source_body is not None:
-            from .model import _ImportSourceSchema
+            from .model import ImportSourceSchema
 
             if not isinstance(self.source_body, tuple):  # pyright: ignore[reportUnnecessaryIsInstance]
                 raise ValueError("replacement rule source_body must be a tuple of schema rows")
-            _ImportSourceSchema(self.from_type, body=self.source_body)
+            ImportSourceSchema(self.from_type, body=self.source_body)
         if not self.cases:
             raise ValueError(f"rule for {self.from_type}: at least one case required")
         if self.migration is not None and not isinstance(  # pyright: ignore[reportUnnecessaryIsInstance]
@@ -1652,7 +1652,7 @@ def validate_replacement_references(
     ``schema.replacement-invalid``)."""
     from .body import MAX_MEMBERS, State, scope_rows
     from .elaborate import ElaborationError, elaborate
-    from .model import _ImportSourceSchema
+    from .model import ImportSourceSchema
 
     problems: list[ReplacementProblem] = []
     interfaces: dict[
@@ -1663,7 +1663,7 @@ def validate_replacement_references(
         for rule in carrier.replacements:
             source: NodeSchema | None = schemas.get(rule.from_type)
             if source is not None and rule.source_body is not None:
-                source = _ImportSourceSchema(rule.from_type, body=rule.source_body)
+                source = ImportSourceSchema(rule.from_type, body=rule.source_body)
             for index, case in enumerate(rule.cases):
                 if case.indexed_inputs is not None:
                     case = case.expand_indexed_inputs(case.indexed_inputs.max_count)

@@ -3146,7 +3146,7 @@ class NodeSchema:
         return None
 
 
-class _ImportSourceSchema(NodeSchema):
+class ImportSourceSchema(NodeSchema):
     """Historical pins are external names, not native execution parameters."""
 
     _reserved_input_ids: ClassVar[frozenset[str]] = frozenset()
