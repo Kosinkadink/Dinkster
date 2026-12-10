@@ -23,6 +23,22 @@ if TYPE_CHECKING:
 MAX_SETTINGS_REPLY = 1024 * 1024
 
 
+def project_folder_names(records: Records) -> dict[str, str]:
+    grants = object_value(preference(records, "folders.grants.get", {})["folders"], "grants")
+    mounts = object_value(object_value(grants["values"], "grants").get("mounts", {}), "mounts")
+    by_path = {object_value(raw, "mount")["path"]: mount for mount, raw in mounts.items()}
+    names: dict[str, str] = {}
+    for (raw,) in records.db.execute("SELECT document FROM projects"):
+        project = object_value(json.loads(raw), "project")
+        parent = project.get("filesFolder")
+        if isinstance(parent, str):
+            for kind in ("input", "output"):
+                mount = by_path.get(str(Path(parent) / kind))
+                if mount is not None:
+                    names[mount] = f"{project['name']} {kind}"
+    return names
+
+
 def project_mount_ids(
     values: dict[str, object], mounts: dict[str, object], project: str
 ) -> set[str]:
@@ -235,6 +251,9 @@ def preferences(
                 )["folders"]
                 for name in ("grants", "projects")
             }
+            names = project_folder_names(records)
+            if names:
+                result["names"] = names
         else:
             result = preference(records, operation, arguments)
         if selected:
