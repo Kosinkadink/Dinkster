@@ -1572,6 +1572,133 @@ def test_cold_catalog_pack_renditions_relay_through_composed_registry(
     run_scenario(scenario())
 
 
+def test_gpu_memory_shortage_stops_idle_cuda_workers_until_their_next_call(
+    tmp_path: Path,
+) -> None:
+    source = (
+        "import os, sys, types\n"
+        "from dinkster_api.v1 import InputSpec, Node, NodeSchema, OutputSpec, TypeExpr\n"
+        "from dinkster_workers.gpu_shortage import stop_idle_gpu_workers\n"
+        "INT = TypeExpr.concrete('INT')\n"
+        "class Touch(Node):\n"
+        "    @classmethod\n"
+        "    def define_schema(cls):\n"
+        "        return NodeSchema(node_type='NAME.touch', inputs=(InputSpec('seq', INT),),\n"
+        "            outputs=(OutputSpec('pid', INT),))\n"
+        "    @classmethod\n"
+        "    def execute(cls, *, seq):\n"
+        "        if os.environ['FAKE_CUDA'] == '1':\n"
+        "            cuda = types.SimpleNamespace(is_initialized=lambda: True)\n"
+        "            sys.modules['torch'] = types.SimpleNamespace(cuda=cuda)\n"
+        "        return cls.outputs(pid=os.getpid())\n"
+        "class Short(Node):\n"
+        "    @classmethod\n"
+        "    def define_schema(cls):\n"
+        "        return NodeSchema(node_type='NAME.short', inputs=(InputSpec('seq', INT),),\n"
+        "            outputs=(OutputSpec('stopped', INT),))\n"
+        "    @classmethod\n"
+        "    def execute(cls, *, seq):\n"
+        "        return cls.outputs(stopped=stop_idle_gpu_workers(short_bytes=seq))\n"
+        "NODES = [Touch, Short]\n"
+    )
+
+    async def scenario() -> None:
+        composer = ServingComposer()
+        try:
+            for name, fake_cuda in (("asker", "1"), ("gpu", "1"), ("cpu", "0")):
+                root = tmp_path / name
+                root.mkdir()
+                (root / f"{name}_nodes.py").write_text(source.replace("NAME", name))
+                manifest = root / "dinkster-pack.toml"
+                manifest.write_text(
+                    f'[pack]\nname="{name}"\npublisher="dinkster"\nnamespaces=["{name}"]\n'
+                    f'[pack.entry]\nnodes="{name}_nodes:NODES"\n'
+                )
+                environment = {"PYTHONPATH": str(root), "FAKE_CUDA": fake_cuda}
+                assert prepare_catalog(manifest, environment={**os.environ, **environment}).ok
+                await composer.add_pack(PackSpec(manifest, require_catalog=True, env=environment))
+            calls = iter(range(100))
+
+            async def run(node_type: str) -> object:
+                engine = composer.composition.make_engine(lambda _event: None)
+                graph = Graph(nodes={"n": GraphNode(node_type, {"seq": next(calls)})})
+                (value,) = (await engine.run(graph, ["n"])).outputs["n"].values()
+                return value.resolve()
+
+            first = {name: await run(f"{name}.touch") for name in ("asker", "gpu", "cpu")}
+            # More is missing than the stopped contexts could give back.
+            assert await composer.stop_idle_gpu_workers(short_bytes=2**40) == 0
+            assert await run("asker.short") == 1
+            assert composer._records["gpu"].worker.cold
+            assert await run("asker.touch") == first["asker"]
+            assert await run("cpu.touch") == first["cpu"]
+            assert await run("gpu.touch") != first["gpu"]
+        finally:
+            await composer.close()
+
+    run_scenario(scenario())
+
+
+def test_gpu_memory_shortage_keeps_a_worker_whose_model_a_run_still_holds(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "sitecustomize.py").write_text(
+        "import sys, types\n"
+        "cuda = types.SimpleNamespace(is_initialized=lambda: True)\n"
+        "sys.modules['torch'] = types.SimpleNamespace(cuda=cuda)\n"
+    )
+    environment = {"PYTHONPATH": os.pathsep.join((str(tmp_path), str(TESTS_DIR)))}
+
+    async def scenario() -> None:
+        governor = MemoryGovernor({"vram:cuda:0": 1000, "ram": 1000})
+        manifest = tmp_path / "dinkster-pack.toml"
+        manifest.write_text(
+            '[pack]\nname = "memorypack"\npublisher = "dinkster"\n'
+            'type-namespaces = ["mem"]\nnamespaces = ["mem"]\n\n[pack.entry]\n'
+            'nodes = "memorypack_nodes:NODES"\ntypes = "memorypack_nodes:register_types"\n'
+            'consumers = "memorypack_nodes:memory_consumers"\n'
+        )
+        assert prepare_catalog(manifest, environment={**os.environ, **environment}).ok
+        composer = ServingComposer(
+            governor=governor, reservations=GovernorReservationService(governor)
+        )
+        try:
+            await composer.add_pack(PackSpec(manifest, require_catalog=True, env=environment))
+            engine = composer.composition.make_engine(lambda _event: None)
+            graph = Graph(
+                nodes={"load": GraphNode("mem.load", {"name": "a", "vram": 400, "ram": 300})}
+            )
+            entered, finish = asyncio.Event(), asyncio.Event()
+
+            async def publish(run_id: str, node_id: str, outputs: Mapping[str, object]) -> None:
+                entered.set()
+                await finish.wait()
+
+            execution = replace(engine.pin_execution(), publish_outputs=publish)
+            running = asyncio.create_task(engine.run(graph, ["load"], execution=execution))
+            try:
+                async with asyncio.timeout(10):
+                    await entered.wait()
+                    assert await composer.stop_idle_gpu_workers() == 0
+                    finish.set()
+                    first = await running
+            finally:
+                finish.set()
+                await asyncio.gather(running, return_exceptions=True)
+            assert await composer.stop_idle_gpu_workers() == 1
+            assert governor.footprint("vram:cuda:0") == 0
+            again = await engine.run(graph, ["load"])
+            assert again.executed == ("load",)
+            assert (
+                again.outputs["load"]["model"].fingerprint
+                != first.outputs["load"]["model"].fingerprint
+            )
+        finally:
+            await composer.close()
+
+    run_scenario(scenario())
+
+
 @pytest.mark.parametrize(
     ("argument", "flag", "owner"),
     [

@@ -308,6 +308,9 @@ _SANDBOX_RO_PATH_LIST_ENV = ("DINKSTER_LEGACY_PACKS",)
 _SANDBOX_RW_FILE_ENV = ("DINKSTER_TRAINING_JOURNAL",)
 _SANDBOX_RW_FILE_URI_PARENT_ENV = ("DINKSTER_SINGLE_JOB_RENDEZVOUS",)
 _PACK_SCRATCH_ENV = "DINKSTER_PACK_SCRATCH"
+# Device memory a PyTorch process holds for its CUDA context once cuDNN and
+# cuBLAS have run (RTX PRO 6000, torch 2.14.1+cu130 and 2.15.0+cu132).
+_CUDA_CONTEXT_BYTES = 724 * 1024**2
 _ATTENTION_POLICY_ENV = "DINKSTER_ATTENTION_POLICY"
 
 
@@ -2886,22 +2889,38 @@ class ServingComposer:
         return lazy
 
     def _catalog_worker(
-        self, worker: Any, manifest: PackManifest, catalog: PackCatalog | None, spec: PackSpec
+        self,
+        make_worker: Callable[[], IsolatedWorker],
+        manifest: PackManifest,
+        catalog: PackCatalog | None,
+        spec: PackSpec,
     ) -> Any:
+        worker = make_worker()
         if catalog is None or (
             manifest.node_source == "remote-gateway-catalog" and not self._runtime_offline
         ):
             return worker
+        stopped = False
 
         async def activate() -> Any:
+            nonlocal worker, stopped
             if self._runtime_offline and manifest.node_source == "remote-gateway-catalog":
                 raise CompositionError(
                     "Partner execution is disabled by offline runtime policy; "
                     "stop the engine and select network online to enable it"
                 )
+            if stopped:
+                worker = make_worker()
+                stopped = False
+                self._track_security_worker(spec, lazy, worker)
             await worker.start()
             self._validate_body_arms(manifest, worker)
             return worker
+
+        async def close() -> None:
+            nonlocal stopped
+            stopped = True
+            await worker.close()
 
         def declarations_changed() -> None:
             assert self._on_schema_reload is not None
@@ -2911,7 +2930,7 @@ class ServingComposer:
             manifest,
             catalog,
             activate,
-            worker.close,
+            close,
             declarations_changed
             if manifest.schema_reload_entry is not None and self._on_schema_reload is not None
             else None,
@@ -2960,20 +2979,25 @@ class ServingComposer:
             "telemetry": self._telemetry,
             "headroom_mirror": self._headroom_mirror,
             "on_schema_reload": self._schema_reload_requested,
+            "on_gpu_memory_shortage": self._gpu_memory_short,
         }
         selected_cuda_indices = (
             () if offline_partner else spec.replica_cuda_indices or spec.single_job_cuda_indices
         )
         if not selected_cuda_indices:
             worker_env = self._worker_environment(spec, (manifest,))
-            worker = IsolatedWorker(
-                manifest.path,
-                registry,
-                extra_env=worker_env,
-                launcher=self._sandbox_launcher(spec, (manifest,), worker_env),
-                **worker_kwargs,
+            worker = self._catalog_worker(
+                lambda: IsolatedWorker(
+                    manifest.path,
+                    registry,
+                    extra_env=worker_env,
+                    launcher=self._sandbox_launcher(spec, (manifest,), worker_env),
+                    **worker_kwargs,
+                ),
+                manifest,
+                catalog,
+                spec,
             )
-            worker = self._catalog_worker(worker, manifest, catalog, spec)
             self._track_security_worker(spec, worker)
             return worker
 
@@ -3011,16 +3035,23 @@ class ServingComposer:
                 }
                 if spec.single_job_cuda_indices:
                     lane_env["DINKSTER_SINGLE_JOB_RANK"] = str(rank)
-                lane = IsolatedWorker(
-                    manifest.path,
-                    registry,
-                    extra_env=lane_env,
-                    device_map=DeviceMap({"cuda:0": f"cuda:{cuda_index}"}),
-                    launcher=self._sandbox_launcher(spec, (manifest,), lane_env),
-                    **worker_kwargs,
-                )
+
+                def make_lane(
+                    lane_env: dict[str, str] = lane_env, cuda_index: int = cuda_index
+                ) -> IsolatedWorker:
+                    return IsolatedWorker(
+                        manifest.path,
+                        registry,
+                        extra_env=lane_env,
+                        device_map=DeviceMap({"cuda:0": f"cuda:{cuda_index}"}),
+                        launcher=self._sandbox_launcher(spec, (manifest,), lane_env),
+                        **worker_kwargs,
+                    )
+
                 lanes.append(
-                    _ReplicaLane(cuda_index, self._catalog_worker(lane, manifest, catalog, spec))
+                    _ReplicaLane(
+                        cuda_index, self._catalog_worker(make_lane, manifest, catalog, spec)
+                    )
                 )
             return tuple(lanes)
 
@@ -3044,6 +3075,68 @@ class ServingComposer:
         )
         self._track_security_worker(spec, pool)
         return pool
+
+    async def _gpu_memory_short(
+        self, pack: str, instance_token: str, short_bytes: int | None
+    ) -> int:
+        del pack
+        return await self.stop_idle_gpu_workers(
+            keep_instance=instance_token, short_bytes=short_bytes
+        )
+
+    async def stop_idle_gpu_workers(
+        self, *, keep_instance: str | None = None, short_bytes: int | None = None
+    ) -> int:
+        """Stop idle isolated workers that hold a CUDA context and return the count.
+
+        A CUDA context keeps its device memory until the process exits. Each
+        stopped worker first releases everything it holds through the same
+        reference gate as a full release, so one with a pinned value stays up,
+        and starts again on its next call. With ``short_bytes``, nothing is
+        stopped unless the contexts of the workers that could stop cover it:
+        a restart costs seconds, and less memory than was asked for does not
+        make the asker's model fit.
+        """
+        stopped = 0
+        async with self._mutate:
+            candidates: list[LazyWorker] = []
+            for record in self._records.values():
+                worker = record.worker
+                lanes = (
+                    [lane.worker for lane in worker.lanes]
+                    if isinstance(worker, _ReplicaWorkerPool)
+                    else [worker]
+                )
+                candidates.extend(lane for lane in lanes if isinstance(lane, LazyWorker))
+            guard = self._release_guard()
+            candidates = [
+                worker
+                for worker in candidates
+                if worker.instance_token not in (None, keep_instance)
+                and worker.idle
+                and getattr(worker, "cuda_initialized", False)
+            ]
+            if short_bytes is not None and short_bytes > len(candidates) * _CUDA_CONTEXT_BYTES:
+                return 0
+            for worker in candidates:
+                token = worker.instance_token
+                if token is None or not worker.idle:
+                    continue
+                if worker.declares_memory_consumers:
+                    try:
+                        outcome = await worker.full_release(
+                            f"stop-idle-gpu-worker-{uuid.uuid4().hex}", token, release_guard=guard
+                        )
+                    except Exception:  # noqa: BLE001 - one worker cannot hide others
+                        continue
+                    released = outcome.status == "complete" and all(
+                        consumer.get("status") == "complete" for consumer in outcome.consumers
+                    )
+                    if not released or worker.instance_token != token:
+                        continue
+                if await worker.stop_until_needed():
+                    stopped += 1
+        return stopped
 
     def _schema_reload_requested(self, pack: str, instance_token: str) -> None:
         record = self._records.get(pack)

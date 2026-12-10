@@ -21,7 +21,7 @@ import asyncio
 import contextlib
 import os
 import time
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
@@ -127,6 +127,10 @@ ArtifactAuthority = Callable[
     [Sequence[SavedArtifactCandidate], str, int], tuple[SavedArtifact, ...]
 ]
 SchemaReloadListener = Callable[[str, str], None]
+GpuMemoryShortageListener = Callable[[str, str, "int | None"], Awaitable[int]]
+"""Called with a pack, its worker lifetime token and the bytes it lacks (None when
+it did not say) when that worker is short of accelerator memory; returns how many
+other workers were stopped to free some."""
 _T = TypeVar("_T")
 
 
@@ -450,6 +454,7 @@ class BoundarySession:
         produced_asset_source: AssetResolver | None = None,
         saved_preview_vault: AssetVault | None = None,
         on_schema_reload: SchemaReloadListener | None = None,
+        on_gpu_memory_shortage: GpuMemoryShortageListener | None = None,
         resumable: bool = False,
     ) -> None:
         self._registry = registry
@@ -471,6 +476,9 @@ class BoundarySession:
         self._received_asset_pins: dict[str, object] = {}
         self._asset_adoptions: set[asyncio.Task[None]] = set()
         self._on_schema_reload = on_schema_reload
+        self._on_gpu_memory_shortage = on_gpu_memory_shortage
+        self._gpu_shortage_tasks: set[asyncio.Task[None]] = set()
+        self._cuda_initialized = False
         self._resumable = resumable
         self._closing = False
         self._owner_epoch = 0
@@ -602,6 +610,54 @@ class BoundarySession:
         owner tokens resolve to sessions. A token never survives the
         session: a restarted peer minted a new one."""
         return self._instance_token
+
+    @property
+    def cuda_initialized(self) -> bool:
+        """Whether the peer last reported a live CUDA context, which holds
+        device memory until its process exits."""
+        return self._alive and self._cuda_initialized
+
+    @property
+    def idle(self) -> bool:
+        """No request to the peer is unanswered and it holds no memory lease."""
+        return not (
+            self._invocation_keys
+            or self._pending
+            or self._lazy_pending
+            or self._admission_pending
+            or self._conversion_pending
+            or self._route_pending
+            or self._rendition_pending
+            or self._staging_pending
+            or self._choices_pending
+            or self._leases
+            or self._run_control_tasks
+        )
+
+    @property
+    def declares_memory_consumers(self) -> bool:
+        return self._memory_consumers is not None and self._relay is not None
+
+    async def _answer_gpu_memory_shortage(self, header: Mapping[str, Any]) -> None:
+        stopped = 0
+        token = self._instance_token
+        if self._on_gpu_memory_shortage is not None and token is not None:
+            try:
+                short_bytes = header.get("shortBytes")
+                stopped = await self._on_gpu_memory_shortage(
+                    self._pack, token, short_bytes if type(short_bytes) is int else None
+                )
+            except Exception:  # noqa: BLE001 - a failed attempt frees nothing
+                stopped = 0
+        with contextlib.suppress(Exception):
+            await self.send(
+                {
+                    "type": "gpuMemoryShortageResult",
+                    "requestId": str(header.get("requestId")),
+                    "stoppedWorkers": stopped,
+                },
+                [],
+            )
 
     @property
     def device_map_wire(self) -> dict[str, object]:
@@ -874,6 +930,7 @@ class BoundarySession:
         self._lazy_status = header.get("lazyStatus") is True
         self._convert_legacy_checkpoint = header.get("convertLegacyCheckpoint") is True
         self._schema_reload = header.get("schemaReload") is True
+        self._cuda_initialized = header.get("cudaInitialized") is True
         self._asset_staging = header.get("assetStaging") is True
         declared_raw = header.get("declaredAssets")
         if declared_raw is not None:
@@ -2021,6 +2078,13 @@ class BoundarySession:
         if control_tasks:
             await asyncio.gather(*control_tasks, return_exceptions=True)
         self._run_control_tasks.clear()
+        shortage_tasks = [
+            task for task in self._gpu_shortage_tasks if task is not asyncio.current_task()
+        ]
+        for task in shortage_tasks:
+            task.cancel()
+        if shortage_tasks:
+            await asyncio.gather(*shortage_tasks, return_exceptions=True)
         self._run_control_requests.clear()
         self._run_control_replies.clear()
         self._invocation_keys.clear()
@@ -2450,7 +2514,12 @@ class BoundarySession:
                         if decision is not None and decision.get("type") == "memoryGrant":
                             await lease[0]
                     self._lease_decisions.pop(str(header.get("requestId")), None)
+                elif kind == "gpuMemoryShortage":
+                    task = asyncio.create_task(self._answer_gpu_memory_shortage(header))
+                    self._gpu_shortage_tasks.add(task)
+                    task.add_done_callback(self._gpu_shortage_tasks.discard)
                 elif kind == "memoryReport":
+                    self._cuda_initialized = header.get("cudaInitialized") is True
                     consumers = header.get("consumers")
                     if self._relay is not None and isinstance(consumers, dict):
                         self._relay.apply_report(cast("dict[str, Any]", consumers))
