@@ -54,6 +54,47 @@ SCHEMAS["test.list_input"] = NodeSchema(
 )
 
 
+@pytest.mark.parametrize("inputs", [{}, {"batch": None}, {"batch": Link("source", "batch")}])
+def test_saved_wire_type_guard_does_not_guess_from_native_values_or_schemas(
+    inputs: dict[str, object],
+) -> None:
+    integer = TypeExpr.concrete("INT")
+    current = schema_from_wire(
+        schema_to_wire(
+            NodeSchema(
+                "current",
+                body=(Input("notice", integer),),
+                replacements=(
+                    ReplacementRule(
+                        "previous",
+                        (
+                            ReplacementCase.build(
+                                "current",
+                                when=ReplacementPredicate.all_of(
+                                    ReplacementPredicate.input_type_not_in("batch", "IMAGE", "MASK")
+                                ),
+                                inputs={"notice": MappingSource.constant(1)},
+                                discard_inputs=("batch",),
+                            ),
+                            ReplacementCase.build(
+                                "current",
+                                inputs={"notice": MappingSource.constant(0)},
+                                discard_inputs=("batch",),
+                            ),
+                        ),
+                    ),
+                ),
+            )
+        )
+    )
+    source = NodeSchema("source", body=(Output("batch", TypeExpr.concrete("LATENT")),))
+    graph = Graph({"source": GraphNode("source"), "old": GraphNode("previous", inputs)})
+    migrated = migrate_node_replacements(graph, {"current": current, "source": source})
+    node = migrated.nodes["old"]
+    assert isinstance(node, GraphNode) and node.node_type == "current"
+    assert node.inputs == {"notice": 0}
+
+
 @pytest.mark.parametrize(
     "consumer", ["none", "other-output", "input", "region-input", "export", "continue", "until"]
 )
