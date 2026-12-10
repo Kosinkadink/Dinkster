@@ -23,7 +23,7 @@ class JoinReplacementRule:
     from_signature: str = ""
 
     def __post_init__(self) -> None:
-        from .model import NodeSchema
+        from .model import _ImportSourceSchema
 
         if not isinstance(cast(object, self.from_type), str) or not self.from_type:
             raise ValueError("join rule needs a source type")
@@ -33,7 +33,7 @@ class JoinReplacementRule:
             cast(object, self.source_body), tuple
         ):
             raise ValueError("join rule joins and source body must be tuples")
-        source = NodeSchema(self.from_type, body=self.source_body)
+        source = _ImportSourceSchema(self.from_type, body=self.source_body)
         outputs = [join.output for join in self.joins]
         if len(set(outputs)) != len(outputs):
             raise ValueError("join rule names an output more than once")
