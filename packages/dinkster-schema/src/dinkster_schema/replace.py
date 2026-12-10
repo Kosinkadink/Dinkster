@@ -1652,7 +1652,7 @@ def validate_replacement_references(
     ``schema.replacement-invalid``)."""
     from .body import MAX_MEMBERS, State, scope_rows
     from .elaborate import ElaborationError, elaborate
-    from .model import NodeSchema, _ImportSourceSchema
+    from .model import _ImportSourceSchema
 
     problems: list[ReplacementProblem] = []
     interfaces: dict[
