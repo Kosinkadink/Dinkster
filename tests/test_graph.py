@@ -87,8 +87,9 @@ def test_saved_wire_type_guard_does_not_guess_from_native_values_or_schemas(
     source = NodeSchema("source", body=(Output("batch", TypeExpr.concrete("LATENT")),))
     graph = Graph({"source": GraphNode("source"), "old": GraphNode("previous", inputs)})
     migrated = migrate_node_replacements(graph, {"current": current, "source": source})
-    assert migrated.nodes["old"].node_type == "current"
-    assert migrated.nodes["old"].inputs == {"notice": 0}
+    node = migrated.nodes["old"]
+    assert isinstance(node, GraphNode) and node.node_type == "current"
+    assert node.inputs == {"notice": 0}
 
 
 @pytest.mark.parametrize(

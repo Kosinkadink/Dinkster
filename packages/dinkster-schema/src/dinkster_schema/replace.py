@@ -1102,7 +1102,7 @@ def predicate_from_wire(wire: Any) -> ReplacementPredicate:
         types = wire.get("types")
         if not isinstance(types, list):
             raise ValueError("inputTypeNotIn types must be a list")
-        return ReplacementPredicate.input_type_not_in(wire["input"], *types)
+        return ReplacementPredicate.input_type_not_in(wire["input"], *cast("list[str]", types))
     if kind == "outputConnected":
         return ReplacementPredicate.output_connected(str(wire["output"]))
     if kind == "not":
