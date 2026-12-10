@@ -45,6 +45,7 @@ if TYPE_CHECKING:
 PredicateKind = Literal[
     "always",
     "inputConnected",
+    "inputTypeNotIn",
     "outputConnected",
     "valuePresent",
     "valueEquals",
@@ -57,7 +58,7 @@ MappingSourceKind = Literal["copy", "value", "link", "constant"]
 InputFamilyMappingKind = Literal["copy", "members", "spread"]
 OutputFamilyMappingKind = Literal["copy", "members"]
 
-_INPUT_PREDICATES = frozenset({"inputConnected", "valuePresent", "valueEquals"})
+_INPUT_PREDICATES = frozenset({"inputConnected", "inputTypeNotIn", "valuePresent", "valueEquals"})
 _COMPOSITE_PREDICATES = frozenset({"not", "all", "any"})
 _STRUCTURAL_ID = re.compile(r"^[A-Za-z0-9_-]+$")
 
@@ -81,8 +82,19 @@ class ReplacementPredicate:
     value: object = None  # valueEquals only; arbitrary JSON (null included)
     of: tuple[ReplacementPredicate, ...] = ()
     output: str = ""
+    types: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        if self.kind == "inputTypeNotIn":
+            if not self.types or not all(
+                isinstance(type_id, str)  # pyright: ignore[reportUnnecessaryIsInstance]
+                and type_id
+                and not any(char.isspace() or char in "*," for char in type_id)
+                for type_id in self.types
+            ):
+                raise ValueError("inputTypeNotIn requires one or more concrete type ids")
+        elif self.types:
+            raise ValueError(f"{self.kind} predicate carries no types")
         if self.kind != "outputConnected" and self.output:
             raise ValueError(f"{self.kind} predicate carries no output id")
         if self.kind in _INPUT_PREDICATES:
@@ -117,6 +129,15 @@ class ReplacementPredicate:
     @classmethod
     def input_connected(cls, input_id: str) -> ReplacementPredicate:
         return cls(kind="inputConnected", input=input_id)
+
+    @classmethod
+    def input_type_not_in(cls, input_id: str, *types: str) -> ReplacementPredicate:
+        """Match a saved incoming source-output type outside ``types``.
+
+        Missing, wildcard or ambiguous saved types do not match. Installed
+        schemas and runtime values never supply a missing saved type.
+        """
+        return cls(kind="inputTypeNotIn", input=input_id, types=types)
 
     @classmethod
     def output_connected(cls, output_id: str) -> ReplacementPredicate:
@@ -906,6 +927,8 @@ def predicate_to_wire(predicate: ReplacementPredicate) -> dict[str, object]:
     wire: dict[str, object] = {"kind": predicate.kind}
     if predicate.kind in _INPUT_PREDICATES:
         wire["input"] = predicate.input
+    if predicate.kind == "inputTypeNotIn":
+        wire["types"] = list(predicate.types)
     if predicate.kind == "outputConnected":
         wire["output"] = predicate.output
     if predicate.kind == "valueEquals":
@@ -1075,6 +1098,11 @@ def rule_to_wire(rule: ReplacementRule) -> dict[str, object]:
 
 def predicate_from_wire(wire: Any) -> ReplacementPredicate:
     kind = str(wire["kind"])
+    if kind == "inputTypeNotIn":
+        types = wire.get("types")
+        if not isinstance(types, list):
+            raise ValueError("inputTypeNotIn types must be a list")
+        return ReplacementPredicate.input_type_not_in(wire["input"], *types)
     if kind == "outputConnected":
         return ReplacementPredicate.output_connected(str(wire["output"]))
     if kind == "not":
