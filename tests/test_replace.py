@@ -18,6 +18,7 @@ from dinkster_schema import (
     Input,
     InputFamilyMapping,
     InputFamilyMember,
+    JoinReplacementRule,
     MappingSource,
     Named,
     NodeSchema,
@@ -27,6 +28,7 @@ from dinkster_schema import (
     OutputFamilyMapping,
     OutputFamilyMember,
     ReplacementCase,
+    ReplacementJoin,
     ReplacementLink,
     ReplacementNode,
     ReplacementPredicate,
@@ -51,6 +53,45 @@ def _rule(*cases: ReplacementCase, from_type: str = "old.node") -> ReplacementRu
 
 
 FALLBACK = ReplacementCase.build("new.node")
+
+
+@pytest.mark.parametrize("input_id", ["execution_context", "input_values", "input_types"])
+def test_historical_source_pins_do_not_relax_native_reserved_names(input_id: str) -> None:
+    body = (
+        Input(input_id, INT),
+        Input("width", INT, default=100),
+        Input("height", INT, default=100),
+        Output("MASK", INT),
+    )
+    with pytest.raises(ValueError, match="reserved input id"):
+        NodeSchema("native.node", body=body)
+
+    rule = ReplacementRule(
+        "old.node",
+        source_body=body,
+        cases=(
+            ReplacementCase.build(
+                "new.node",
+                inputs={"value": MappingSource.copy(input_id)},
+                outputs={"mask": "MASK"},
+            ),
+        ),
+    )
+    assert rule_from_wire(rule_to_wire(rule)) == rule
+    source = NodeSchema("old.node", body=(Input("previous", INT),))
+    target = NodeSchema(
+        "new.node",
+        body=(Input("value", INT), Output("mask", INT)),
+        replacements=(rule,),
+    )
+    assert (
+        validate_replacement_references({source.node_type: source, target.node_type: target}) == ()
+    )
+
+    join = JoinReplacementRule(
+        "old.node", apply="automatic", joins=(ReplacementJoin(input_id, "MASK"),), source_body=body
+    )
+    assert join.to_wire()["joins"] == [{"input": input_id, "output": "MASK"}]
 
 
 # -- predicate wire shapes ----------------------------------------------------

@@ -24,7 +24,7 @@ import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, cast
+from typing import TYPE_CHECKING, ClassVar, Final, Literal, cast
 
 # The list and asset type-id grammars are owned by dinkster-values (type ids
 # are registry namespace); importing them here is the one place schema
@@ -2523,6 +2523,8 @@ class MirrorBinding:
 
 @dataclass(frozen=True)
 class NodeSchema:
+    _reserved_input_ids: ClassVar[frozenset[str]] = RESERVED_INPUT_IDS
+
     node_type: str
     version: int = 1
     display_name: str = ""
@@ -2896,7 +2898,7 @@ class NodeSchema:
             raise ValueError(f"{self.node_type}: duplicate output ids")
         if self.selector is not None:
             self._check_selector(self.selector)
-        reserved = RESERVED_INPUT_IDS & set(input_ids)
+        reserved = self._reserved_input_ids & set(input_ids)
         if reserved:
             raise ValueError(
                 f"{self.node_type}: reserved input id(s): {', '.join(sorted(reserved))}"
@@ -3142,6 +3144,12 @@ class NodeSchema:
             if spec.id == output_id:
                 return spec
         return None
+
+
+class ImportSourceSchema(NodeSchema):
+    """Historical pins are external names, not native execution parameters."""
+
+    _reserved_input_ids: ClassVar[frozenset[str]] = frozenset()
 
 
 def _body_has_structure(body: Sequence[object], *, allowed: object = None) -> bool:
