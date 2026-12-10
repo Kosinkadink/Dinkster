@@ -4035,18 +4035,25 @@ def test_project_folder_names_follow_renames_without_changing_mounts(tmp_path: P
             service = MountService(MountTable(), library=helper)
             client = await make_client(service)
             try:
-                first = await (await client.get("/api/mounts")).json()
+                first = await (await client.get("/api/mounts?project=film")).json()
                 rows = {row["id"]: row for row in first["mounts"]}
                 assert rows["film-output-2"]["name"] == "KiryuAnims output"
                 assert rows["film-input"]["name"] == "KiryuAnims input"
                 assert "name" not in rows["film-output"]
                 helper.call("projects.patch", id="film", revision=1, patch={"name": "Night shots"})
-                renamed = await (await client.get("/api/mounts")).json()
+                renamed = await (await client.get("/api/mounts?project=film")).json()
                 changed = {row["id"]: row for row in renamed["mounts"]}
                 assert changed["film-output-2"]["name"] == "Night shots output"
                 assert changed["film-input"]["name"] == "Night shots input"
-                for mount_id in rows:
-                    assert changed[mount_id]["root"] == rows[mount_id]["root"]
+                assert changed.keys() == rows.keys()
+                assert renamed["outputMount"] == first["outputMount"] == "film-output-2"
+                assert renamed["inputMount"] == first["inputMount"] == "film-input"
+                assert service.table.get("film-output-2") == MountDef(
+                    "film-output-2", parent / "output", "readwrite"
+                )
+                assert service.table.get("film-input") == MountDef(
+                    "film-input", parent / "input", "readwrite"
+                )
                 preview = helper.call("projects.removal", id="film")
                 folders = cast("list[dict[str, object]]", preview["folders"])
                 assert {row["name"] for row in folders} == {
