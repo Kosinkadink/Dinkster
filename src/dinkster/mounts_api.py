@@ -257,6 +257,8 @@ class MountService:
                 row.update(live[mount_id])
             else:
                 row["state"] = "restart-required"
+            if mount_id in self.projects.names:
+                row["name"] = self.projects.names[mount_id]
         return rows
 
     def pending_changes(self) -> dict[str, object]:
@@ -835,6 +837,7 @@ async def handle_mounts_list(request: web.Request) -> web.Response:
             service.table.folder_size_version,
             service._folder_revision,
             service.projects.revision,
+            tuple(sorted(service.projects.names.items())),
             model_rev,
             service.restart_for_changes,
             service.allow_changes,
@@ -904,6 +907,7 @@ async def handle_mounts_list(request: web.Request) -> web.Response:
             service.table.folder_size_version,
             service._folder_revision,
             service.projects.revision,
+            tuple(sorted(service.projects.names.items())),
             service._model_settings.revision if service._model_settings is not None else None,
             service.restart_for_changes,
             service.allow_changes,

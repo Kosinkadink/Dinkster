@@ -17,6 +17,7 @@ from ._settings import (
     model_preferences,
     model_settings_lock,
     preference,
+    project_folder_names,
     project_mount_ids,
     selected_directories,
 )
@@ -239,6 +240,7 @@ def folder_rows(
         for location_id, raw_location in locations.items():
             location = object_value(raw_location, "model location")
             mounts[f"model:{location_id}"] = location
+    names = project_folder_names(records)
     selections = selected_directories()
     rows: list[dict[str, object]] = []
     for identifier, raw in mounts.items():
@@ -287,7 +289,7 @@ def folder_rows(
             {
                 "id": identifier,
                 "path": str(path),
-                "name": identifier,
+                "name": names.get(identifier, identifier),
                 "writable": mount.get("mode", "read") == "readwrite",
                 "createdByProject": owner[0] if created and owner is not None else None,
                 "usedBy": used_by,
