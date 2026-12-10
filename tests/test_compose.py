@@ -1598,7 +1598,7 @@ def test_gpu_memory_shortage_stops_idle_cuda_workers_until_their_next_call(
         "            outputs=(OutputSpec('stopped', INT),))\n"
         "    @classmethod\n"
         "    def execute(cls, *, seq):\n"
-        "        return cls.outputs(stopped=stop_idle_gpu_workers())\n"
+        "        return cls.outputs(stopped=stop_idle_gpu_workers(short_bytes=seq))\n"
         "NODES = [Touch, Short]\n"
     )
 
@@ -1626,6 +1626,8 @@ def test_gpu_memory_shortage_stops_idle_cuda_workers_until_their_next_call(
                 return value.resolve()
 
             first = {name: await run(f"{name}.touch") for name in ("asker", "gpu", "cpu")}
+            # More is missing than the stopped contexts could give back.
+            assert await composer.stop_idle_gpu_workers(short_bytes=2**40) == 0
             assert await run("asker.short") == 1
             assert composer._records["gpu"].worker.cold
             assert await run("asker.touch") == first["asker"]

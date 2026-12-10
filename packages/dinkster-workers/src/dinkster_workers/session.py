@@ -127,9 +127,10 @@ ArtifactAuthority = Callable[
     [Sequence[SavedArtifactCandidate], str, int], tuple[SavedArtifact, ...]
 ]
 SchemaReloadListener = Callable[[str, str], None]
-GpuMemoryShortageListener = Callable[[str, str], Awaitable[int]]
-"""Called with a pack and its worker lifetime token when that worker is short of
-accelerator memory; returns how many other workers were stopped to free some."""
+GpuMemoryShortageListener = Callable[[str, str, "int | None"], Awaitable[int]]
+"""Called with a pack, its worker lifetime token and the bytes it lacks (None when
+it did not say) when that worker is short of accelerator memory; returns how many
+other workers were stopped to free some."""
 _T = TypeVar("_T")
 
 
@@ -642,7 +643,10 @@ class BoundarySession:
         token = self._instance_token
         if self._on_gpu_memory_shortage is not None and token is not None:
             try:
-                stopped = await self._on_gpu_memory_shortage(self._pack, token)
+                short_bytes = header.get("shortBytes")
+                stopped = await self._on_gpu_memory_shortage(
+                    self._pack, token, short_bytes if type(short_bytes) is int else None
+                )
             except Exception:  # noqa: BLE001 - a failed attempt frees nothing
                 stopped = 0
         with contextlib.suppress(Exception):

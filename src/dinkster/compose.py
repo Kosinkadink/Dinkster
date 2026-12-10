@@ -308,6 +308,9 @@ _SANDBOX_RO_PATH_LIST_ENV = ("DINKSTER_LEGACY_PACKS",)
 _SANDBOX_RW_FILE_ENV = ("DINKSTER_TRAINING_JOURNAL",)
 _SANDBOX_RW_FILE_URI_PARENT_ENV = ("DINKSTER_SINGLE_JOB_RENDEZVOUS",)
 _PACK_SCRATCH_ENV = "DINKSTER_PACK_SCRATCH"
+# Device memory a PyTorch process holds for its CUDA context once cuDNN and
+# cuBLAS have run (RTX PRO 6000, torch 2.14.1+cu130 and 2.15.0+cu132).
+_CUDA_CONTEXT_BYTES = 724 * 1024**2
 _ATTENTION_POLICY_ENV = "DINKSTER_ATTENTION_POLICY"
 
 
@@ -3073,17 +3076,26 @@ class ServingComposer:
         self._track_security_worker(spec, pool)
         return pool
 
-    async def _gpu_memory_short(self, pack: str, instance_token: str) -> int:
+    async def _gpu_memory_short(
+        self, pack: str, instance_token: str, short_bytes: int | None
+    ) -> int:
         del pack
-        return await self.stop_idle_gpu_workers(keep_instance=instance_token)
+        return await self.stop_idle_gpu_workers(
+            keep_instance=instance_token, short_bytes=short_bytes
+        )
 
-    async def stop_idle_gpu_workers(self, *, keep_instance: str | None = None) -> int:
+    async def stop_idle_gpu_workers(
+        self, *, keep_instance: str | None = None, short_bytes: int | None = None
+    ) -> int:
         """Stop idle isolated workers that hold a CUDA context and return the count.
 
         A CUDA context keeps its device memory until the process exits. Each
         stopped worker first releases everything it holds through the same
         reference gate as a full release, so one with a pinned value stays up,
-        and starts again on its next call.
+        and starts again on its next call. With ``short_bytes``, nothing is
+        stopped unless the contexts of the workers that could stop cover it:
+        a restart costs seconds, and less memory than was asked for does not
+        make the asker's model fit.
         """
         stopped = 0
         async with self._mutate:
@@ -3097,14 +3109,18 @@ class ServingComposer:
                 )
                 candidates.extend(lane for lane in lanes if isinstance(lane, LazyWorker))
             guard = self._release_guard()
+            candidates = [
+                worker
+                for worker in candidates
+                if worker.instance_token not in (None, keep_instance)
+                and worker.idle
+                and getattr(worker, "cuda_initialized", False)
+            ]
+            if short_bytes is not None and short_bytes > len(candidates) * _CUDA_CONTEXT_BYTES:
+                return 0
             for worker in candidates:
                 token = worker.instance_token
-                if (
-                    token is None
-                    or token == keep_instance
-                    or not worker.idle
-                    or not getattr(worker, "cuda_initialized", False)
-                ):
+                if token is None or not worker.idle:
                     continue
                 if worker.declares_memory_consumers:
                     try:

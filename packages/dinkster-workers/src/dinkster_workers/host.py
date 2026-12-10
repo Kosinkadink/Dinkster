@@ -118,7 +118,7 @@ from dinkster_values import (
     value_resource_ids,
 )
 
-from . import gpu_shortage
+from . import gpu_shortage, runtime_memory
 from .aimdo_bootstrap import bootstrap_aimdo
 from .blobs import BlobTransfer, attribute_moved_wire
 from .boundary import (
@@ -1308,23 +1308,28 @@ async def serve_connection(
     shortage_replies: dict[str, asyncio.Future[int]] = {}
     serving_loop = asyncio.get_running_loop()
 
-    async def report_gpu_memory_shortage() -> int:
+    async def report_gpu_memory_shortage(short_bytes: int | None) -> int:
         request_id = f"gpu-shortage-{time.monotonic_ns()}"
         reply: asyncio.Future[int] = serving_loop.create_future()
         shortage_replies[request_id] = reply
         try:
-            await send({"type": "gpuMemoryShortage", "requestId": request_id})
+            shortage: dict[str, object] = {"type": "gpuMemoryShortage", "requestId": request_id}
+            if short_bytes is not None:
+                shortage["shortBytes"] = int(short_bytes)
+            await send(shortage)
             return await reply
         finally:
             shortage_replies.pop(request_id, None)
 
-    def request_gpu_memory(timeout: float) -> int:
+    def request_gpu_memory(short_bytes: int | None, timeout: float) -> int:
         try:
             if asyncio.get_running_loop() is serving_loop:
                 return 0
         except RuntimeError:
             pass
-        pending = asyncio.run_coroutine_threadsafe(report_gpu_memory_shortage(), serving_loop)
+        pending = asyncio.run_coroutine_threadsafe(
+            report_gpu_memory_shortage(short_bytes), serving_loop
+        )
         try:
             return pending.result(timeout)
         except Exception:  # noqa: BLE001 - an unanswered request freed nothing
@@ -2821,9 +2826,10 @@ async def serve_connection(
                     await send({"type": "invokeAccepted", **key.to_wire()})
                 cancellation = threading.Event()
                 cancellation_events[invocation_id] = cancellation
-                tasks[invocation_id] = track_resource_task(
-                    asyncio.create_task(run_invocation(header, blobs, cancellation))
-                )
+                runtime_memory.job_started()
+                invocation_task = asyncio.create_task(run_invocation(header, blobs, cancellation))
+                invocation_task.add_done_callback(lambda _task: runtime_memory.job_finished())
+                tasks[invocation_id] = track_resource_task(invocation_task)
             elif kind == "runControlResult":
                 invocation_id = header.get("invocationId")
                 if type(invocation_id) is not str:
