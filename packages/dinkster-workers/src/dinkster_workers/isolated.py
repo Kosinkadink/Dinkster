@@ -71,7 +71,7 @@ from .launch import Launcher, LaunchSpec, SubprocessLauncher
 from .manifest import load_manifest
 from .relay import ReleaseGuard, WorkerFullReleaseResult
 from .saved_artifacts import SavedArtifactAuthority
-from .session import BoundarySession, RenditionDeclaration
+from .session import BoundarySession, GpuMemoryShortageListener, RenditionDeclaration
 from .transport import BoundaryListener, TransportChoice
 from .workgroup import ReplicaEndpoint
 
@@ -142,6 +142,7 @@ class IsolatedWorker:
         comfy_args: tuple[str, ...] = (),
         headroom_mirror: HeadroomMirror | None = None,
         on_schema_reload: Callable[[str, str], None] | None = None,
+        on_gpu_memory_shortage: GpuMemoryShortageListener | None = None,
     ) -> None:
         if aimdo_arm not in ("off", "auto", "on"):
             raise ValueError(f"aimdo_arm must be 'off', 'auto', or 'on', got {aimdo_arm!r}")
@@ -181,6 +182,7 @@ class IsolatedWorker:
             produced_asset_source=resolver_from_env(self._extra_env),
             saved_preview_vault=saved_preview_vault,
             on_schema_reload=on_schema_reload,
+            on_gpu_memory_shortage=on_gpu_memory_shortage,
         )
         self._proc: asyncio.subprocess.Process | None = None
         self._process_watch: asyncio.Task[None] | None = None
@@ -213,6 +215,18 @@ class IsolatedWorker:
     @property
     def device_map_wire(self) -> dict[str, object]:
         return self._session.device_map_wire
+
+    @property
+    def cuda_initialized(self) -> bool:
+        return self._session.cuda_initialized
+
+    @property
+    def idle(self) -> bool:
+        return self._session.idle
+
+    @property
+    def declares_memory_consumers(self) -> bool:
+        return self._session.declares_memory_consumers
 
     async def full_release(
         self,

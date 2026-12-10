@@ -118,6 +118,7 @@ from dinkster_values import (
     value_resource_ids,
 )
 
+from . import gpu_shortage
 from .aimdo_bootstrap import bootstrap_aimdo
 from .blobs import BlobTransfer, attribute_moved_wire
 from .boundary import (
@@ -1166,12 +1167,18 @@ async def serve_connection(
                 measured[device] = wire
         return measured
 
+    reported_cuda_initialized = gpu_shortage.cuda_initialized()
+
     async def send_report() -> None:
-        if not consumers and telemetry is None:
+        nonlocal reported_cuda_initialized
+        cuda_initialized = gpu_shortage.cuda_initialized()
+        if not consumers and telemetry is None and cuda_initialized == reported_cuda_initialized:
             return
+        reported_cuda_initialized = cuda_initialized
         header: dict[str, object] = {
             "type": "memoryReport",
             "consumers": build_report(),
+            "cudaInitialized": cuda_initialized,
         }
         if telemetry is not None:
             header["measured"] = measure()
@@ -1294,8 +1301,37 @@ async def serve_connection(
         hello["measured"] = measure()
     if schema_reload is not None:
         hello["schemaReload"] = True
+    hello["cudaInitialized"] = reported_cuda_initialized
     await send(hello)
     await send_report()
+
+    shortage_replies: dict[str, asyncio.Future[int]] = {}
+    serving_loop = asyncio.get_running_loop()
+
+    async def report_gpu_memory_shortage() -> int:
+        request_id = f"gpu-shortage-{time.monotonic_ns()}"
+        reply: asyncio.Future[int] = serving_loop.create_future()
+        shortage_replies[request_id] = reply
+        try:
+            await send({"type": "gpuMemoryShortage", "requestId": request_id})
+            return await reply
+        finally:
+            shortage_replies.pop(request_id, None)
+
+    def request_gpu_memory(timeout: float) -> int:
+        try:
+            if asyncio.get_running_loop() is serving_loop:
+                return 0
+        except RuntimeError:
+            pass
+        pending = asyncio.run_coroutine_threadsafe(report_gpu_memory_shortage(), serving_loop)
+        try:
+            return pending.result(timeout)
+        except Exception:  # noqa: BLE001 - an unanswered request freed nothing
+            pending.cancel()
+            return 0
+
+    previous_gpu_memory_request = gpu_shortage.install(request_gpu_memory)
 
     async def notify_schema_reload() -> None:
         assert schema_reload is not None
@@ -2936,6 +2972,13 @@ async def serve_connection(
                 grant_future = pending_grants.get(str(header.get("requestId")))
                 if grant_future is not None and not grant_future.done():
                     grant_future.set_result(None)
+            elif kind == "gpuMemoryShortageResult":
+                shortage_reply = shortage_replies.get(str(header.get("requestId")))
+                stopped_workers = header.get("stoppedWorkers")
+                if shortage_reply is not None and not shortage_reply.done():
+                    shortage_reply.set_result(
+                        stopped_workers if type(stopped_workers) is int else 0
+                    )
             elif kind == "aimdoHeadroom":
                 if "baseBytes" in header:
                     _handle_aimdo_headroom(header.get("extraBytes"), header.get("baseBytes"))
@@ -3051,6 +3094,7 @@ async def serve_connection(
             elif kind == "shutdown":
                 break
     finally:
+        gpu_shortage.install(previous_gpu_memory_request)
         pending = (
             list(tasks.values())
             + list(shed_tasks)

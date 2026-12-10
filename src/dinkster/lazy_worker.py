@@ -87,6 +87,7 @@ class LazyWorker:
         self._activation: asyncio.Task[Any] | None = None
         self._closing: asyncio.Task[None] | None = None
         self._closed = False
+        self._calls = 0
 
     @property
     def cold(self) -> bool:
@@ -125,9 +126,13 @@ class LazyWorker:
     async def invoke(
         self, invocation: Invocation, on_event: OnInvocationEvent | None = None
     ) -> InvocationResult:
-        worker = await self.ensure_started()
-        self.validate_schema(invocation.node_type)
-        return await worker.invoke(invocation, on_event=on_event)
+        self._calls += 1
+        try:
+            worker = await self.ensure_started()
+            self.validate_schema(invocation.node_type)
+            return await worker.invoke(invocation, on_event=on_event)
+        finally:
+            self._calls -= 1
 
     def validate_schema(self, node_type: str) -> None:
         if self.declarations_changed and self.catalog.schemas.get(
@@ -163,8 +168,12 @@ class LazyWorker:
         ):
 
             async def call(*args: Any, **kwargs: Any) -> Any:
-                worker = await self.ensure_started()
-                return await getattr(worker, name)(*args, **kwargs)
+                self._calls += 1
+                try:
+                    worker = await self.ensure_started()
+                    return await getattr(worker, name)(*args, **kwargs)
+                finally:
+                    self._calls -= 1
 
             return call
         if self._worker is None:
@@ -213,6 +222,28 @@ class LazyWorker:
         except BaseException:
             await self._close()
             raise
+
+    @property
+    def idle(self) -> bool:
+        """Started, owned here, and with no call in progress."""
+        return (
+            self.alive
+            and self._owns_worker
+            and self._calls == 0
+            and bool(getattr(self._worker, "idle", False))
+        )
+
+    async def stop_until_needed(self) -> bool:
+        """Stop the idle runtime and return to cold; the next call starts a new one.
+
+        ``start`` must supply a new runtime after ``close`` stopped the last.
+        """
+        if not self.idle:
+            return False
+        self._worker = None
+        self._activation = None
+        await asyncio.shield(self._close())
+        return True
 
     async def close(self) -> None:
         if self._closing is None:
