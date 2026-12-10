@@ -74,9 +74,12 @@ def test_saved_wire_type_guard_does_not_guess_from_native_values_or_schemas(
                                     ReplacementPredicate.input_type_not_in("batch", "IMAGE", "MASK")
                                 ),
                                 inputs={"notice": MappingSource.constant(1)},
+                                discard_inputs=("batch",),
                             ),
                             ReplacementCase.build(
-                                "current", inputs={"notice": MappingSource.constant(0)}
+                                "current",
+                                inputs={"notice": MappingSource.constant(0)},
+                                discard_inputs=("batch",),
                             ),
                         ),
                     ),
