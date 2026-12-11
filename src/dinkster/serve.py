@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import hashlib
 import importlib
 import ipaddress
@@ -1897,6 +1898,17 @@ def _serve(
         )
     if args.identity_owner_scope and not all(identity_values):
         parser.error("--identity-owner-scope requires identity token authentication")
+    from dinkster_security.forwarding import ENTRY_PUBLIC_KEY_ENV
+
+    entry_public_key = None
+    encoded_entry_key = os.environ.pop(ENTRY_PUBLIC_KEY_ENV, None)
+    if encoded_entry_key is not None:
+        try:
+            entry_public_key = base64.b64decode(encoded_entry_key, validate=True)
+            if len(entry_public_key) != 32:
+                raise ValueError("invalid public key length")
+        except ValueError:
+            parser.error("invalid private entry public key")
     try:
         static_authenticator = load_authenticator(Path(args.auth)) if args.auth else None
     except AuthError as exc:
@@ -1910,7 +1922,7 @@ def _serve(
         authenticator = CompositeAuthenticator(static_authenticator, token_authenticator)
     else:
         authenticator = static_authenticator or token_authenticator
-    if not _is_loopback_bind(args.host) and authenticator is None:
+    if not _is_loopback_bind(args.host) and authenticator is None and entry_public_key is None:
         parser.error("a non-loopback --host requires --auth or identity token authentication")
     try:
         federated_asset_config = _load_federated_asset_config(
@@ -2910,6 +2922,7 @@ def _serve(
                 response_compression=response_compression,
                 runtime_offline=runtime_offline,
                 authenticator=authenticator,
+                forwarded_by=entry_public_key,
                 principal_permissions=principal_permissions,
                 user_session_freshness_seconds=args.user_session_freshness_seconds,
                 library=library if library_helper is None else None,

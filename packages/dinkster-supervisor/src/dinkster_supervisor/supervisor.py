@@ -81,6 +81,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import contextlib
 import errno
 import ipaddress
@@ -416,6 +417,7 @@ class EngineProcess:
         startup_timeout: float = 600.0,
         process_family: ProcessFamily | None = None,
         bound_endpoint: bool = False,
+        entry_signer: Ed25519PrivateKey | None = None,
     ) -> None:
         self.command = list(command)
         self.link = link
@@ -428,6 +430,7 @@ class EngineProcess:
         self._lifecycle_lock = asyncio.Lock()
         self._process_family = process_family
         self.bound_endpoint = bound_endpoint
+        self.entry_signer = entry_signer
         self.frontend_listener_origins: tuple[str, ...] = ()
         self._endpoint_directory: tempfile.TemporaryDirectory[str] | None = None
         self._endpoint_file: Path | None = None
@@ -461,13 +464,20 @@ class EngineProcess:
             self.link.base_url = f"http://{self.host}:{port}"
             command = [*self.command, "--host", self.host, "--port", str(port)]
         log.info("starting engine: %s", " ".join(command))
+        environment = {
+            **os.environ,
+            # The engine admits these only when it actually serves a frontend.
+            "DINKSTER_FRONTEND_LISTENER_ORIGINS": json.dumps(self.frontend_listener_origins),
+        }
+        if self.entry_signer is not None:
+            from dinkster_security.forwarding import ENTRY_PUBLIC_KEY_ENV
+
+            environment[ENTRY_PUBLIC_KEY_ENV] = base64.b64encode(
+                self.entry_signer.public_key().public_bytes_raw()
+            ).decode("ascii")
         self._process = await asyncio.create_subprocess_exec(
             *command,
-            env={
-                **os.environ,
-                # The engine admits these only when it actually serves a frontend.
-                "DINKSTER_FRONTEND_LISTENER_ORIGINS": json.dumps(self.frontend_listener_origins),
-            },
+            env=environment,
         )
         self.link.pid = self._process.pid
         self.link.instance = uuid4().hex
@@ -543,7 +553,21 @@ class EngineProcess:
                     else aiohttp.ClientTimeout(total=min(5, remaining), ceil_threshold=float("inf"))
                 )
                 try:
-                    async with session.get(probe_url, timeout=probe_timeout) as resp:
+                    headers: dict[str, str] = {}
+                    if self.entry_signer is not None:
+                        from dinkster_security.forwarding import CALLER_HEADER, sign_caller
+                        from dinkster_security.principals import Principal
+
+                        headers[CALLER_HEADER] = sign_caller(
+                            self.entry_signer,
+                            Principal("supervisor-health", {}),
+                            method="GET",
+                            target=HEALTH_PATH,
+                            local_to_machine=False,
+                        )
+                    async with session.get(
+                        probe_url, timeout=probe_timeout, headers=headers, allow_redirects=False
+                    ) as resp:
                         if resp.status == 200:
                             healthy = True
                             progress = progress_from_health(await resp.json())

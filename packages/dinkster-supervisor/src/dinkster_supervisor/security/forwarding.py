@@ -14,6 +14,7 @@ from dinkster_security.principals import Principal
 from .signatures import sign_envelope, verify_envelope
 
 CALLER_HEADER = "X-Dinkster-Caller"
+ENTRY_PUBLIC_KEY_ENV = "DINKSTER_ENTRY_PUBLIC_KEY"
 _CONTEXT_LIFETIME = 30
 _FORMAT = "dinkster.forwarded-caller/1"
 

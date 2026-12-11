@@ -845,6 +845,77 @@ def test_engine_process_lifecycle(tmp_path: Path, bound_endpoint: bool) -> None:
     run_scenario(scenario())
 
 
+def test_private_engine_process_admits_only_its_entry_after_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dinkster_security.auth import Principal, StaticBearerAuthenticator
+
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "model-settings.json").write_text('{"locations": []}')
+    monkeypatch.setenv("DINKSTER_HOME", str(home))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local-app-data"))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "app-data"))
+    monkeypatch.setenv("DINKSTER_LIBRARY_ROOT", str(tmp_path / "library"))
+
+    async def scenario() -> None:
+        key = Ed25519PrivateKey.generate()
+        link = EngineLink()
+        engine = EngineProcess(
+            [
+                sys.executable,
+                "-m",
+                "dinkster.serve",
+                "--no-default-packs",
+                "--install-root",
+                "",
+                "--library-root",
+                "",
+            ],
+            link,
+            bound_endpoint=True,
+            entry_signer=key,
+        )
+        app = create_supervisor_app(
+            link,
+            authenticator=StaticBearerAuthenticator(
+                {"reader-key": Principal("reader", {"project-a": frozenset({"jobs:read"})})}
+            ),
+            forward_to=key,
+        )
+        try:
+            await engine.start()
+            async with TestClient(TestServer(app)) as public, aiohttp.ClientSession() as direct:
+                for restart in (False, True):
+                    if restart:
+                        await engine.restart()
+                    await wait_for(lambda: link.state in {"ready", "failed"})
+                    assert link.state == "ready", link.detail
+                    for path in ("/api/health", "/api/jobs"):
+                        async with direct.get(link.base_url + path) as denied:
+                            assert denied.status == 403
+                            assert await denied.json() == {"error": "invalid-forwarded-caller"}
+                    response = await public.get("/api/health")
+                    assert response.status == 200
+                    response = await public.get(
+                        "/api/jobs", headers={"Authorization": "Bearer reader-key"}
+                    )
+                    assert response.status == 200, await response.text()
+                    assert await response.json() == {"jobs": []}
+                    response = await public.post(
+                        "/api/jobs", json={}, headers={"Authorization": "Bearer reader-key"}
+                    )
+                    assert response.status == 403
+                    assert (await response.json())["capability"] == "jobs:submit"
+        finally:
+            await engine.close()
+        assert link.state == "stopped"
+
+    run_scenario(scenario())
+
+
 # A stub engine that narrates in-flight composition until a release file
 # appears next to it - deterministic transitions for the mirror test.
 STUB_COMPOSING_ENGINE = textwrap.dedent(

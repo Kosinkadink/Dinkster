@@ -441,6 +441,21 @@ def test_auth_file_malformed_refuses_serve_startup(
         serve.main()
 
 
+@pytest.mark.parametrize("encoded_key", ["not-base64", "", "c2hvcnQ="])
+def test_invalid_private_entry_key_refuses_startup(
+    encoded_key: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from dinkster import serve
+
+    monkeypatch.setenv("DINKSTER_ENTRY_PUBLIC_KEY", encoded_key)
+    monkeypatch.setattr(sys, "argv", ["dinkster-serve", "--library-root", ""])
+    with pytest.raises(SystemExit, match="2"):
+        serve.main()
+    assert "invalid private entry public key" in capsys.readouterr().err
+
+
 def test_non_loopback_bind_without_authentication_refuses_startup(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
