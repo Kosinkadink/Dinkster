@@ -1581,8 +1581,13 @@ def system_open_folder() -> OpenFolder | None:
 
 
 def _can_open_folder(request: web.Request) -> bool:
-    """Only a page on this machine can see the file manager the process would open."""
-    if request.app[OPEN_FOLDER_KEY] is None or request.remote is None:
+    from dinkster_security.auth import machine_access_enabled, principal_for
+
+    if request.app[OPEN_FOLDER_KEY] is None:
+        return False
+    if machine_access_enabled(request):
+        return "manage-storage" in principal_for(request).machine_permissions
+    if request.remote is None:
         return False
     try:
         return ipaddress.ip_address(request.remote).is_loopback

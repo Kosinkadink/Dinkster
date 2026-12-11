@@ -431,6 +431,11 @@ def require_current_forwarding_authority(request: web.Request) -> None:
         raise web.HTTPForbidden(text="caller authority changed")
 
 
+def machine_access_enabled(request: web.Request) -> bool:
+    """Whether the entry resolved machine permissions for this request."""
+    return _MACHINE_ACCESS_KEY in request.app or _FORWARDED_CALLER_KEY in request
+
+
 def principal_for(request: web.Request) -> Principal:
     """Read current resource and machine authority from the entry's caller."""
     principal = _resource_principal_for(request)

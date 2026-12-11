@@ -1,4 +1,4 @@
-"""Local-only folder browsing for Home's shared folder chooser."""
+"""Folder browsing for Home's shared folder chooser."""
 
 from __future__ import annotations
 
@@ -17,7 +17,11 @@ from aiohttp import web
 from .home_sources import destination_space
 
 
-def _local(request: web.Request) -> bool:
+def _can_manage_folders(request: web.Request) -> bool:
+    from dinkster_security.auth import machine_access_enabled, principal_for
+
+    if machine_access_enabled(request):
+        return "manage-storage" in principal_for(request).machine_permissions
     if request.remote is None:
         return False
     try:
@@ -132,13 +136,13 @@ def _create(parent: object, name: object) -> dict[str, str]:
 
 
 async def handle_places(request: web.Request) -> web.Response:
-    if not _local(request):
+    if not _can_manage_folders(request):
         return web.json_response({"places": []})
     return web.json_response(await asyncio.to_thread(_places))
 
 
 async def handle_folders(request: web.Request) -> web.Response:
-    if not _local(request):
+    if not _can_manage_folders(request):
         return web.json_response({"error": "cannot-open"}, status=403)
     try:
         listing = await asyncio.to_thread(
@@ -152,7 +156,7 @@ async def handle_folders(request: web.Request) -> web.Response:
 
 
 async def handle_create_folder(request: web.Request) -> web.Response:
-    if not _local(request):
+    if not _can_manage_folders(request):
         return web.json_response({"error": "cannot-create"}, status=403)
     try:
         value: object = await request.json()
