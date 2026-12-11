@@ -28,6 +28,7 @@ from dinkster_engine import (
 from dinkster_graph import Graph, GraphNode, Link, RegionNode, RegionOutput, graph_to_wire, validate
 from dinkster_memory import (
     ConsumerItem,
+    MeasuredMemory,
     MemoryGovernor,
     PageMap,
     PressureSignal,
@@ -3394,10 +3395,41 @@ async def make_governed_client(
     return client
 
 
-def test_reserve_status_renew_release_round_trip() -> None:
+@pytest.mark.parametrize("machine_access", [False, True])
+def test_reserve_status_renew_release_round_trip(machine_access: bool) -> None:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dinkster_security.machine_access import MachineAccessPolicy
+    from dinkster_supervisor import EngineLink, create_supervisor_app
+
     async def scenario() -> None:
-        governor = MemoryGovernor({"vram:cuda:0": 100})
-        client = await make_governed_client(governor)
+        free_memory = 60
+        governor = MemoryGovernor(
+            {"vram:cuda:0": 100}, telemetry=lambda _: MeasuredMemory(free_memory, 100)
+        )
+        signer = Ed25519PrivateKey.generate()
+        app = create_app(
+            make_engine,
+            SCHEMAS,
+            governor=governor,
+            forwarded_by=signer.public_key().public_bytes_raw(),
+        )
+        backend = TestServer(app)
+        await backend.start_server()
+        entry = create_supervisor_app(
+            EngineLink(state="ready", base_url=str(backend.make_url("")).rstrip("/")),
+            forward_to=signer,
+            machine_access=MachineAccessPolicy() if machine_access else None,
+            authenticator=MappingAuthenticator(
+                {
+                    "owner": Principal("owner", {"scope": frozenset({"memory:read"})}),
+                    "reader": Principal(
+                        "reader", {"scope": frozenset({"memory:read"})}, kind="agent"
+                    ),
+                }
+            ),
+        )
+        client = TestClient(TestServer(entry), headers={"Authorization": "Bearer owner"})
+        await client.start_server()
         try:
             resp = await client.post(
                 "/memory/reserve",
@@ -3415,6 +3447,27 @@ def test_reserve_status_renew_release_round_trip() -> None:
             assert data["memoryGovernor"]["vram:cuda:0"]["reservedBytes"] == 60
             assert [entry["reservationId"] for entry in data["leases"]] == [lease_id]
 
+            if machine_access:
+                free_memory = 85
+                for method, path, body in (
+                    ("POST", "/memory/reset-peak", {"device": "vram:cuda:0"}),
+                    ("POST", "/memory/reserve", {"device": "vram:cuda:0", "bytes": 10}),
+                    ("POST", f"/memory/reserve/{lease_id}/renew", {"ttlSeconds": 500}),
+                    ("DELETE", f"/memory/reserve/{lease_id}", None),
+                ):
+                    denied = await client.request(
+                        method, path, json=body, headers={"Authorization": "Bearer reader"}
+                    )
+                    assert denied.status == 403
+                    assert (await denied.json())["permission"] == "control-engine"
+                data = await (await client.get("/memory/status")).json()
+                assert data["memoryGovernor"]["vram:cuda:0"]["reservedBytes"] == 60
+                assert data["memoryGovernor"]["vram:cuda:0"]["peakUsedBytes"] == 40
+                assert data["leases"][0]["expiresInSeconds"] <= 30
+                reset = await client.post("/memory/reset-peak", json={"device": "vram:cuda:0"})
+                assert reset.status == 200
+                assert (await reset.json())["peakUsedBytes"] == 15
+
             resp = await client.post(f"/memory/reserve/{lease_id}/renew", json={"ttlSeconds": 45})
             assert resp.status == 200
             renewed = await resp.json()
@@ -3429,6 +3482,7 @@ def test_reserve_status_renew_release_round_trip() -> None:
             assert resp.status == 404
         finally:
             await client.close()
+            await backend.close()
 
     run_scenario(scenario())
 

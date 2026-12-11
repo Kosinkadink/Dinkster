@@ -143,7 +143,9 @@ class MachineAccessPolicy:
         return frozenset()
 
 
-_MANAGER_ROUTES = {
+_MACHINE_ROUTES = {
+    ("POST", "/memory/reset-peak"): "control-engine",
+    ("POST", "/memory/reserve"): "control-engine",
     ("GET", "/supervisor/status"): "see-machine-details",
     ("GET", "/supervisor/installs"): "see-machine-details",
     ("POST", "/supervisor/restart"): "control-engine",
@@ -188,7 +190,9 @@ _MANAGER_ROUTES = {
     ("POST", "/supervisor/setup"): "manage-software",
     ("GET", "/supervisor/setup/active"): "see-machine-details",
 }
-_MANAGER_ROUTE_PATTERNS = {
+_MACHINE_ROUTE_PATTERNS = {
+    ("POST", r"/memory/reserve/[^/]+/renew"): "control-engine",
+    ("DELETE", r"/memory/reserve/[^/]+"): "control-engine",
     ("POST", r"/supervisor/installs/[^/]+/start"): "control-engine",
     ("POST", r"/supervisor/installs/[^/]+/stop"): "control-engine",
     ("POST", r"/supervisor/installs/[^/]+/restart"): "control-engine",
@@ -201,15 +205,15 @@ _MANAGER_ROUTE_PATTERNS = {
 
 
 def required_machine_permission(method: str, path: str) -> str | None:
-    """Classify manager actions without inferring authority from project settings."""
+    """Classify machine actions without inferring authority from project settings."""
     method = "GET" if method == "HEAD" else method
-    permission = _MANAGER_ROUTES.get((method, path))
+    permission = _MACHINE_ROUTES.get((method, path))
     if permission is not None:
         return permission
     return next(
         (
             permission
-            for (verb, pattern), permission in _MANAGER_ROUTE_PATTERNS.items()
+            for (verb, pattern), permission in _MACHINE_ROUTE_PATTERNS.items()
             if verb == method and re.fullmatch(pattern, path)
         ),
         None,

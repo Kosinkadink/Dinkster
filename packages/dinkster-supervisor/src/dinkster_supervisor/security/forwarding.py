@@ -24,6 +24,7 @@ class ForwardedCaller:
     principal: Principal
     local_to_machine: bool
     expires_at: float
+    machine_access_enabled: bool
 
 
 def sign_caller(
@@ -33,6 +34,7 @@ def sign_caller(
     method: str,
     target: str,
     local_to_machine: bool,
+    machine_access_enabled: bool = False,
     expires_at: float | None = None,
 ) -> str:
     """Sign the resolved caller, never headers supplied by the public client."""
@@ -46,6 +48,7 @@ def sign_caller(
             "target": target,
             "principal": record,
             "localToMachine": local_to_machine,
+            "machineAccessEnabled": machine_access_enabled,
             "expiresAt": min(time.time() + _CONTEXT_LIFETIME, expires_at)
             if expires_at is not None
             else time.time() + _CONTEXT_LIFETIME,
@@ -69,16 +72,27 @@ def verify_caller(
     payload = verify_envelope(base64.b64decode(header, validate=True), {key_id: public_key})
     expiry = payload.get("expiresAt")
     local = payload.get("localToMachine")
+    machine_access = payload.get("machineAccessEnabled")
     record = payload.get("principal")
     now = time.time()
     if (
-        set(payload) != {"format", "method", "target", "principal", "localToMachine", "expiresAt"}
+        set(payload)
+        != {
+            "format",
+            "method",
+            "target",
+            "principal",
+            "localToMachine",
+            "machineAccessEnabled",
+            "expiresAt",
+        }
         or payload["format"] != _FORMAT
         or payload["method"] != method
         or payload["target"] != target
         or type(expiry) not in (int, float)
         or not now < cast(float, expiry) <= now + _CONTEXT_LIFETIME
         or type(local) is not bool
+        or type(machine_access) is not bool
         or not isinstance(record, dict)
         or set(cast("dict[str, object]", record)) != {field.name for field in fields(Principal)}
     ):
@@ -88,4 +102,4 @@ def verify_caller(
     principal = Principal(**cast("dict[str, Any]", record))
     if principal.expires_at is not None and principal.expires_at <= now:
         raise ValueError("expired forwarded caller")
-    return ForwardedCaller(principal, local, cast(float, expiry))
+    return ForwardedCaller(principal, local, cast(float, expiry), machine_access)

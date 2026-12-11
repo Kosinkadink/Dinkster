@@ -418,6 +418,7 @@ def forwarding_headers(request: web.Request, *, target: str | None = None) -> di
             method=request.method,
             target=request.rel_url.raw_path_qs if target is None else target,
             local_to_machine=request[_LOCAL_CALLER_KEY],
+            machine_access_enabled=machine_access_enabled(request),
             expires_at=forwarded.expires_at if forwarded is not None else None,
         )
     return headers
@@ -433,7 +434,12 @@ def require_current_forwarding_authority(request: web.Request) -> None:
 
 def machine_access_enabled(request: web.Request) -> bool:
     """Whether the entry resolved machine permissions for this request."""
-    return _MACHINE_ACCESS_KEY in request.app or _FORWARDED_CALLER_KEY in request
+    forwarded = request.get(_FORWARDED_CALLER_KEY)
+    return (
+        forwarded.machine_access_enabled
+        if forwarded is not None
+        else _MACHINE_ACCESS_KEY in request.app
+    )
 
 
 def principal_for(request: web.Request) -> Principal:
@@ -1381,7 +1387,7 @@ def install_auth(
         principal = principal_for(request)
         request[PRINCIPAL_KEY] = principal
         machine_permission = required_machine_permission(request.method, request.path)
-        if machine_permission is not None and (machine_access is not None or forwarded is not None):
+        if machine_permission is not None and machine_access_enabled(request):
             if machine_permission not in principal.machine_permissions:
                 return web.json_response(
                     {"error": "machine-permission-required", "permission": machine_permission},
