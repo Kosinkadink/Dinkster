@@ -1374,10 +1374,12 @@ def test_mounts_api_exposes_scan_progress(tmp_path: Path, monkeypatch: pytest.Mo
     monkeypatch.setattr(library_module, "digest_file_with_record", held_digest)
 
     async def scenario() -> None:
-        client = await make_client(MountService(table))
+        service = MountService(table)
+        client = await make_client(service)
+        ws = await client.ws_connect("/api/events?clientId=scan-progress")
         try:
             with executing_workflow():
-                scan = asyncio.create_task(asyncio.to_thread(table.scan, "models"))
+                scan = asyncio.create_task(service.scan(client.server.app, "models"))
                 async with asyncio.timeout(5):
                     while True:
                         rows = (await (await client.get("/api/mounts")).json())["mounts"]
@@ -1387,6 +1389,12 @@ def test_mounts_api_exposes_scan_progress(tmp_path: Path, monkeypatch: pytest.Mo
                         await asyncio.sleep(0.01)
                 assert progress["filesDone"] == 0
                 assert not hashing.is_set()
+                async with asyncio.timeout(5):
+                    while True:
+                        event = await ws.receive_json()
+                        if event.get("type") == "mounts_changed":
+                            break
+                assert event.get("progressOnly") is True
             assert await asyncio.to_thread(hashing.wait, 5)
             response = await client.get("/api/mounts")
             assert response.status == 200
@@ -1399,9 +1407,18 @@ def test_mounts_api_exposes_scan_progress(tmp_path: Path, monkeypatch: pytest.Mo
             assert row["scanProgress"]["elapsedSeconds"] >= 0
             assert not row["scanProgress"].get("waitingForRun", False)
             release.set()
-            assert await scan == 1
+            await scan
+            async with asyncio.timeout(5):
+                while True:
+                    event = await ws.receive_json()
+                    if event.get("type") == "mounts_changed" and not event.get("progressOnly"):
+                        break
+            (row,) = (await (await client.get("/api/mounts")).json())["mounts"]
+            assert row["state"] == "ready"
+            assert row["entryCount"] == 1
         finally:
             release.set()
+            await ws.close()
             await client.close()
 
     run_scenario(scenario())

@@ -679,7 +679,7 @@ class MountService:
                         return
                     announced_progress = current
                     self.refresh_resolution_store()
-                    self.publish(app)
+                    self.publish(app, progress_only=True)
 
                 try:
                     loop.call_soon_threadsafe(announce)
@@ -792,13 +792,16 @@ class MountService:
         *,
         mount_ids: Iterable[str] = (),
         kinds: Iterable[str] = (),
+        progress_only: bool = False,
     ) -> None:
         """Announce that GET /api/mounts changed - a ping, never a diff.
 
         ``mount_ids`` and ``kinds`` name the assets whose set the change
-        committed, so the lookups that watch those kinds are asked again."""
+        committed, so the lookups that watch those kinds are asked again.
+        Progress does not revoke authority or retire pending file reads."""
         self.invalidate_mounts_cache()
-        app[STATE_KEY].hub.publish({"type": "mounts_changed"}, client_id=None, droppable=False)
+        event = {"type": "mounts_changed", **({"progressOnly": True} if progress_only else {})}
+        app[STATE_KEY].hub.publish(event, client_id=None, droppable=False)
         changed = set(kinds)
         for mount_id in mount_ids:
             changed.update(mount_asset_kinds(self.table.kind(mount_id)))
