@@ -395,11 +395,12 @@ _LOCAL_CALLER_KEY: web.RequestKey[bool] = web.RequestKey("local_caller")
 _FORWARD_SIGNER_KEY: web.AppKey[Ed25519PrivateKey] = web.AppKey("forward_signer")
 
 
-def forwarding_headers(request: web.Request) -> dict[str, str]:
+def forwarding_headers(request: web.Request, *, target: str | None = None) -> dict[str, str]:
     """Replace private caller headers with this entry's signed resolved authority."""
     headers = {k: v for k, v in request.headers.items() if k.lower() != CALLER_HEADER.lower()}
     key = request.app.get(_FORWARD_SIGNER_KEY)
     if key is not None:
+        require_current_forwarding_authority(request)
         forwarded = request.get(_FORWARDED_CALLER_KEY)
         # The public listener validates the browser origin. A private hop is
         # authenticated by this signature, not the browser's cookies or origin.
@@ -412,7 +413,7 @@ def forwarding_headers(request: web.Request) -> dict[str, str]:
             key,
             principal_for(request),
             method=request.method,
-            target=request.rel_url.raw_path_qs,
+            target=request.rel_url.raw_path_qs if target is None else target,
             local_to_machine=request[_LOCAL_CALLER_KEY],
             expires_at=forwarded.expires_at if forwarded is not None else None,
         )
@@ -1369,7 +1370,9 @@ def install_auth(
             while True:
                 done, _ = await asyncio.wait({pending}, timeout=1)
                 if done:
-                    return await pending
+                    response = await pending
+                    require_current_forwarding_authority(request)
+                    return response
                 require_current_forwarding_authority(request)
         finally:
             if not pending.done():

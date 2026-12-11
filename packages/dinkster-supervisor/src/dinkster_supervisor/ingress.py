@@ -11,10 +11,15 @@ import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Set
 from dataclasses import dataclass
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import aiohttp
 from aiohttp import WSCloseCode, WSMsgType, web
+from yarl import URL
+
+if TYPE_CHECKING:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dinkster_security.auth import Authenticator
 
 from .leases import LeaseStore, LeaseStoreError
 from .limits import (
@@ -114,11 +119,13 @@ def _member_or_response(request: web.Request, owner: str) -> IngressMember | web
     return member
 
 
-def _request_headers(request: web.Request) -> dict[str, str]:
+def _request_headers(request: web.Request, *, target: str | None = None) -> dict[str, str]:
+    from dinkster_security.auth import forwarding_headers
+
     hop_by_hop = _hop_by_hop_names(request.headers.items())
     return {
         name: value
-        for name, value in request.headers.items()
+        for name, value in forwarding_headers(request, target=target).items()
         if not _is_hop_by_hop(name, hop_by_hop)
     }
 
@@ -150,6 +157,8 @@ async def _read_bounded(content: aiohttp.StreamReader, limit: int) -> bytes | No
 
 
 async def _forward(request: web.Request, owner: str) -> web.StreamResponse:
+    from dinkster_security.auth import require_current_forwarding_authority
+
     found = _member_or_response(request, owner)
     if isinstance(found, web.Response):
         return found
@@ -158,7 +167,7 @@ async def _forward(request: web.Request, owner: str) -> web.StreamResponse:
     try:
         async with request.app[SESSION_KEY].request(
             request.method,
-            member.link.base_url + request.rel_url.path_qs,
+            URL(member.link.base_url + request.rel_url.raw_path_qs, encoded=True),
             headers=_request_headers(request),
             data=request.content if request.body_exists else None,
             allow_redirects=False,
@@ -168,8 +177,10 @@ async def _forward(request: web.Request, owner: str) -> web.StreamResponse:
             for name, value in upstream.headers.items():
                 if name.lower() != "content-length" and not _is_hop_by_hop(name, hop_by_hop):
                     response.headers.add(name, value)
+            require_current_forwarding_authority(request)
             await response.prepare(request)
             async for chunk in upstream.content.iter_chunked(64 * 1024):
+                require_current_forwarding_authority(request)
                 await response.write(chunk)
             await response.write_eof()
             return response
@@ -190,7 +201,7 @@ async def _forward_submit(request: web.Request, owner: str, body: bytes) -> web.
     try:
         async with request.app[SESSION_KEY].request(
             request.method,
-            member.link.base_url + request.rel_url.path_qs,
+            URL(member.link.base_url + request.rel_url.raw_path_qs, encoded=True),
             headers=_request_headers(request),
             data=body,
             allow_redirects=False,
@@ -310,7 +321,9 @@ async def _aggregate(request: web.Request) -> web.Response:
         try:
             async with asyncio.timeout(_FANOUT_TIMEOUT):
                 async with request.app[SESSION_KEY].get(
-                    member.link.base_url + request.rel_url.path_qs
+                    URL(member.link.base_url + request.rel_url.raw_path_qs, encoded=True),
+                    headers=_request_headers(request),
+                    allow_redirects=False,
                 ) as response:
                     if response.status != 200:
                         return None, {"engine": owner, "state": f"http-{response.status}"}
@@ -401,8 +414,9 @@ async def _history_member_page(
             params.pop("cursor", None)
         else:
             params["cursor"] = upstream_cursor
+        url = URL(member.link.base_url + "/api/history").with_query(params)
         async with request.app[SESSION_KEY].get(
-            member.link.base_url + "/api/history", params=params
+            url, headers=_request_headers(request, target=url.raw_path_qs), allow_redirects=False
         ) as response:
             if response.status != 200:
                 raise ValueError(f"http-{response.status}")
@@ -539,6 +553,8 @@ def _correlated(data: str | bytes, binary: bool) -> bool:
 
 
 async def _events(request: web.Request) -> web.WebSocketResponse:
+    from dinkster_security.auth import require_current_forwarding_authority
+
     downstream = web.WebSocketResponse(heartbeat=_WS_HEARTBEAT)
     await downstream.prepare(request)
     queue = _FrameQueue(_WS_QUEUE_FRAMES, INGRESS_EVENT_QUEUE_LIMIT_BYTES)
@@ -553,7 +569,12 @@ async def _events(request: web.Request) -> web.WebSocketResponse:
             try:
                 url = member.link.base_url.replace("http://", "ws://").replace("https://", "wss://")
                 async with request.app[SESSION_KEY].ws_connect(
-                    url + request.rel_url.path_qs,
+                    URL(url + request.rel_url.raw_path_qs, encoded=True),
+                    headers={
+                        name: value
+                        for name, value in _request_headers(request).items()
+                        if not name.lower().startswith("sec-websocket-")
+                    },
                     max_msg_size=INGRESS_EVENT_FRAME_LIMIT_BYTES,
                 ) as upstream:
                     connected_at = time.monotonic()
@@ -591,6 +612,7 @@ async def _events(request: web.Request) -> web.WebSocketResponse:
     async def writer() -> None:
         while not downstream.closed:
             binary, data = await queue.get()
+            require_current_forwarding_authority(request)
             if binary:
                 await downstream.send_bytes(cast("bytes", data))
             else:
@@ -636,6 +658,8 @@ def create_ingress_app(
     host: str = "127.0.0.1",
     allow_hosts: tuple[str, ...] = (),
     allow_origins: tuple[str, ...] = (),
+    authenticator: Authenticator | None = None,
+    forward_to: Ed25519PrivateKey | None = None,
 ) -> web.Application:
     if not members or primary not in members:
         raise ValueError("ingress members must be non-empty and contain the primary")
@@ -659,6 +683,26 @@ def create_ingress_app(
     app.cleanup_ctx.append(_session)
     install_host_validation(app, (host, *allow_hosts))
     install_cors(app, frozenset(allow_origins))
+    if forward_to is not None:
+
+        @web.middleware
+        async def browser_boundary(
+            request: web.Request,
+            handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
+        ) -> web.StreamResponse:
+            origins = request.headers.getall("Origin", [])
+            if origins and (
+                len(origins) != 1
+                or origins[0] not in {*allow_origins, f"{request.scheme}://{request.host}"}
+            ):
+                return web.json_response({"error": "origin-not-allowed"}, status=403)
+            return await handler(request)
+
+        app.middlewares.append(browser_boundary)
+    if authenticator is not None or forward_to is not None:
+        from dinkster_security.auth import install_auth
+
+        install_auth(app, authenticator, forward_to=forward_to)
     app.router.add_get("/supervisor/status", _status)
     app.router.add_route(
         "*",

@@ -880,6 +880,184 @@ def test_private_proxy_preserves_caller_and_rejects_direct_bypass(
     run_scenario(scenario())
 
 
+def test_ingress_keeps_project_authority_for_submissions_lists_history_and_events(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+    from contextlib import AsyncExitStack
+    from types import SimpleNamespace
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dinkster_security import forwarding
+    from dinkster_security.auth import PRINCIPAL_PERMISSIONS_KEY
+    from dinkster_server.history import HistoryStore
+    from dinkster_supervisor import EngineLink, IngressMember, LeaseStore, create_ingress_app
+    from yarl import URL
+
+    async def scenario() -> None:
+        key = Ed25519PrivateKey.generate()
+        grants = frozenset({"jobs:submit", "jobs:read", "history:read"})
+        alice = Principal("alice", {"project-a": grants}, kind="agent")
+        bob = Principal("bob", {"project-b": grants})
+        engines: dict[str, TestClient] = {}
+        refs: dict[tuple[str, str], str] = {}
+        async with AsyncExitStack() as stack:
+            for name in ("alpha", "beta"):
+                app = create_app(
+                    make_engine,
+                    SCHEMAS,
+                    forwarded_by=key.public_key().public_bytes_raw(),
+                    history=HistoryStore(tmp_path / f"{name}.sqlite"),
+                )
+                engine = await stack.enter_async_context(TestClient(TestServer(app)))
+                engines[name] = engine
+                for principal, scope in ((alice, "project-a"), (bob, "project-b")):
+                    job_id = f"{principal.principal_id}-{name}"
+                    response = await engine.post(
+                        "/api/jobs",
+                        json=submit_body(echo_graph(), ["s"], scope=scope, jobId=job_id),
+                        headers={
+                            forwarding.CALLER_HEADER: forwarding.sign_caller(
+                                key,
+                                principal,
+                                method="POST",
+                                target="/api/jobs",
+                                local_to_machine=False,
+                            )
+                        },
+                    )
+                    assert response.status == 202, await response.text()
+                    refs[name, principal.principal_id] = (await response.json())["jobRef"]
+                    path = f"/api/jobs/c1/{job_id}"
+                    async with asyncio.timeout(5):
+                        while True:
+                            response = await engine.get(
+                                path,
+                                headers={
+                                    forwarding.CALLER_HEADER: forwarding.sign_caller(
+                                        key,
+                                        principal,
+                                        method="GET",
+                                        target=path,
+                                        local_to_machine=False,
+                                    )
+                                },
+                            )
+                            assert response.status == 200
+                            if (await response.json())["state"] == "completed":
+                                break
+                            await asyncio.sleep(0)
+            store = LeaseStore(tmp_path / "routing.sqlite")
+            await store.initialize()
+            entry = create_ingress_app(
+                {
+                    name: IngressMember(
+                        name, EngineLink(state="ready", base_url=str(engine.make_url("")))
+                    )
+                    for name, engine in engines.items()
+                },
+                "alpha",
+                store,
+                authenticator=MappingAuthenticator({"alice-key": alice}),
+                forward_to=key,
+            )
+            public = await stack.enter_async_context(
+                TestClient(TestServer(entry), headers={"Authorization": "Bearer alice-key"})
+            )
+            assert (
+                await public.post(
+                    "/api/jobs", json={}, headers={"Origin": "https://untrusted.example"}
+                )
+            ).status == 403
+            response = await public.post(
+                "/api/jobs",
+                json=submit_body(echo_graph(), ["s"], scope="project-a", jobId="new"),
+                headers={"Origin": str(public.make_url("").origin())},
+            )
+            assert response.status == 202, await response.text()
+            assert (await response.json())["submittedBy"] == {
+                "principalId": "alice",
+                "kind": "agent",
+            }
+            assert (await poll_job(public, "new"))["state"] == "completed"
+            response = await public.get(URL("/api/jobs?scope=project%2Da", encoded=True))
+            assert response.status == 200, await response.text()
+            assert {row["jobId"] for row in (await response.json())["jobs"]} == {
+                "alice-alpha",
+                "alice-beta",
+                "new",
+            }
+            response = await public.get("/api/history?scope=project-a&limit=1")
+            assert response.status == 200, await response.text()
+            page = await response.json()
+            records = page["records"]
+            while "cursor" in page:
+                response = await public.get(
+                    "/api/history",
+                    params={"scope": "project-a", "limit": "1", "cursor": page["cursor"]},
+                )
+                assert response.status == 200, await response.text()
+                page = await response.json()
+                records.extend(page["records"])
+            assert {row["jobId"] for row in records} == {"alice-alpha", "alice-beta", "new"}
+            assert len(records) == 3
+            hidden = await public.get("/api/history?scope=project-b")
+            assert hidden.status == 200
+            assert await hidden.json() == {"records": []}
+
+            ticket = await (await public.post("/api/auth/ws-ticket")).json()
+            async with public.ws_connect(
+                "/api/events?ticket=" + ticket["ticket"],
+                headers={"Authorization": ""},
+                compress=15,
+            ) as ws:
+                for reconnect in (False, True):
+                    if reconnect:
+                        monkeypatch.setattr(
+                            forwarding, "time", SimpleNamespace(time=lambda: time.time() + 31)
+                        )
+                        for engine in engines.values():
+                            engine.app[STATE_KEY].hub.close()
+                    seen: set[str] = set()
+                    async with asyncio.timeout(5):
+                        while len(seen) < 2:
+                            for name, engine in engines.items():
+                                for who in ("bob", "alice"):
+                                    engine.app[STATE_KEY].hub.publish(
+                                        {
+                                            "type": "probe",
+                                            "jobRef": refs[name, who],
+                                            "owner": who,
+                                            "engine": name,
+                                            "reconnect": reconnect,
+                                        },
+                                        client_id=None,
+                                        droppable=False,
+                                    )
+                            try:
+                                event = await ws.receive_json(timeout=0.1)
+                            except TimeoutError:
+                                continue
+                            if event["type"] == "probe":
+                                assert event["owner"] == "alice"
+                                if event["reconnect"] == reconnect:
+                                    seen.add(event["engine"])
+                entry[PRINCIPAL_PERMISSIONS_KEY].update("alice", {"read": False})
+                for name, engine in engines.items():
+                    engine.app[STATE_KEY].hub.publish(
+                        {"type": "after-revocation", "jobRef": refs[name, "alice"]},
+                        client_id=None,
+                        droppable=False,
+                    )
+                async with asyncio.timeout(5):
+                    while (message := await ws.receive()).type == aiohttp.WSMsgType.TEXT:
+                        assert json.loads(message.data)["type"] != "after-revocation"
+                assert ws.closed
+            assert (await public.get("/api/jobs")).status == 403
+
+    run_scenario(scenario())
+
+
 def test_missing_capability_is_403_for_every_route_family() -> None:
     routes = (
         ("POST", "/api/jobs", "jobs:submit"),
