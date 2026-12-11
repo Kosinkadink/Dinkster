@@ -2998,7 +2998,7 @@ def test_mount_paths_and_cached_controls_use_separate_machine_permissions(tmp_pa
     run_scenario(scenario())
 
 
-def test_model_settings_read_uses_machine_details_grant(
+def test_model_settings_use_independent_machine_grants(
     tmp_path: Path, shared_model_folders: dict[str, Path]
 ) -> None:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -3072,6 +3072,55 @@ def test_model_settings_read_uses_machine_details_grant(
                         assert [row["name"] for row in document["children"]["entries"]] == sorted(
                             folder.name for folder in shared_model_folders.values()
                         )
+                for storage in (False, True):
+                    principal = Principal(
+                        "editor",
+                        {"local": frozenset({"settings:write"} if not storage else ())},
+                        machine_permissions=frozenset({"manage-storage"} if storage else ()),
+                    )
+                    before = ModelSettings.load()
+                    for method, path, body in (
+                        (
+                            "PUT",
+                            "/api/models/settings",
+                            {
+                                "settings": {**before.to_wire(), "readFoldersWhileRunning": True},
+                                "revision": before.revision,
+                            },
+                        ),
+                        ("POST", "/api/models/inspect", {"path": str(model_root)}),
+                        (
+                            "PUT",
+                            "/api/models/locations/shared/projects/default",
+                            {"enabled": True},
+                        ),
+                    ):
+                        response = await client.request(
+                            method,
+                            path,
+                            json=body,
+                            headers={
+                                CALLER_HEADER: sign_caller(
+                                    signer,
+                                    principal,
+                                    method=method,
+                                    target=path,
+                                    local_to_machine=False,
+                                    machine_access_enabled=True,
+                                )
+                            },
+                        )
+                        assert response.status == (200 if storage else 403)
+                        if storage:
+                            result = await response.json()
+                            if method == "PUT":
+                                assert result["changesAllowed"] is True
+                                assert result["settings"]["readFoldersWhileRunning"] is True
+                            else:
+                                assert result["path"] == str(model_root)
+                        else:
+                            assert ModelSettings.load().revision == before.revision
+                    assert ModelSettings.load().read_folders_while_running is storage
         finally:
             await service.close()
 

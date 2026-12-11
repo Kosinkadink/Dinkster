@@ -18,12 +18,12 @@ renames, refuses reparse ancestors and enumerates the root handle. Other
 platforms return unavailable with reason unsupported, never a path-based fallback.
 No byte total is inferred from discovery; GET /api/mounts owns folderSize.
 
-POST /api/models/inspect with {"path": ...} is the operator exception to
-"never a caller-supplied path": it reads a folder the operator names before
-adding it, so the add form can say what is inside. Adding a folder already
-lets the operator name any path, so inspecting it first grants nothing new;
+POST /api/models/inspect with {"path": ...} requires the same storage authority
+as adding a folder: it reads a folder the caller names before adding it,
+so the add form can say what is inside. Adding a folder already lets the
+caller name any path, so inspecting it first grants nothing new;
 the children listing above stays configured-only because project callers
-reach it. It takes the same authorization (operator, model changes allowed)
+reach it. It takes the same authorization (legacy operator or Manage storage)
 and the same path checks as adding, runs the same one-level read with the
 same limits, and returns {path, children, knownKinds} in the same shape.
 It writes nothing and never reads file contents.
@@ -83,6 +83,9 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
                 text='{"error":"model-settings-disabled"}', content_type="application/json"
             )
 
+    def require_storage(request: web.Request) -> None:
+        require_operator(request, write=not machine_access_enabled(request))
+
     def settings_document(project: str) -> dict[str, object]:
         ProjectFolders.validate_project(project)
         service.refresh_models()
@@ -128,8 +131,12 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
             **service.pending_changes(),
         }
 
-    async def response(project: str) -> web.Response:
+    async def response(project: str, request: web.Request) -> web.Response:
         result = await run_owned_thread(lambda: settings_document(project))
+        if machine_access_enabled(request):
+            result["changesAllowed"] = (
+                "manage-storage" in principal_for(request).machine_permissions
+            )
         for mount_id in service.table.pending():
             if service.table.source(mount_id) == "shared-models":
                 service.scan_soon(app, mount_id)
@@ -143,7 +150,7 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
         project = request.query.get("project", "default")
         await validate_project(request, project)
         try:
-            return await response(project)
+            return await response(project, request)
         except MountsError as exc:
             return error_response(exc)
 
@@ -191,7 +198,7 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
         )
 
     async def handle_inspect(request: web.Request) -> web.Response:
-        require_operator(request, write=True)
+        require_storage(request)
         try:
             body = await request.json()
             if not isinstance(body, dict) or set(body) != {"path"}:
@@ -200,14 +207,14 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
             children = await run_owned_thread(lambda: folder_children(path))
         except ValueError as exc:
             return error_response(exc)
-        require_operator(request, write=True)
+        require_storage(request)
         return web.json_response(
             {"path": str(path), "children": children, "knownKinds": sorted(MODEL_FOLDERS)},
             headers={"Cache-Control": "no-store"},
         )
 
     async def handle_put(request: web.Request) -> web.Response:
-        require_operator(request, write=True)
+        require_storage(request)
         try:
             project = request.query.get("project", "default")
             ProjectFolders.validate_project(project)
@@ -239,7 +246,7 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
                         "select replacement output folders before changing this location"
                     )
             await asyncio.to_thread(settings.save, body["revision"])
-            result = await response(project)
+            result = await response(project, request)
             service.publish(app, mount_ids=service.mount_ids())
             return result
         except ModelSettingsConflict as exc:
@@ -254,7 +261,7 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
             return web.json_response({"error": "model settings could not be saved"}, status=500)
 
     async def handle_project(request: web.Request) -> web.Response:
-        require_operator(request, write=True)
+        require_storage(request)
         try:
             project = request.match_info["project"]
             ProjectFolders.validate_project(project)
@@ -299,7 +306,7 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
                 ),
             )
             service.publish(app, mount_ids=service.mount_ids())
-            return await response(project)
+            return await response(project, request)
         except ModelSettingsConflict as exc:
             return web.json_response({"error": str(exc)}, status=409)
         except (MountsError, ValueError) as exc:
@@ -377,7 +384,7 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
                     )
             service.projects.set_model_hidden(project, selected, request.method == "PUT")
             service.publish(app, kinds=(selected.kind,))
-            return await response(project)
+            return await response(project, request)
         except (AssetError, MountsError, ValueError) as exc:
             return error_response(exc)
         except OSError:
