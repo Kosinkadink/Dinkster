@@ -953,7 +953,9 @@ def _history_scope(request: web.Request) -> str:
             )
         return value.strip()
     if value is None:
-        return resolve_scope(principal, "history:read", None)
+        return resolve_scope(
+            principal, "history:write" if request.method == "DELETE" else "history:read", None
+        )
     if not value or value != value.strip() or any(ch.isspace() for ch in value):
         raise web.HTTPBadRequest(
             text=json.dumps({"error": "scope must be a non-empty whitespace-free string"}),
@@ -964,7 +966,8 @@ def _history_scope(request: web.Request) -> str:
 
 def _history_scope_allowed(request: web.Request, scope: str) -> bool:
     principal = principal_for(request)
-    return principal is LOCAL_PRINCIPAL or principal.allows_in(scope, "history:read")
+    capability = "history:write" if request.method == "DELETE" else "history:read"
+    return principal is LOCAL_PRINCIPAL or principal.allows_in(scope, capability)
 
 
 async def handle_history_list(request: web.Request) -> web.Response:

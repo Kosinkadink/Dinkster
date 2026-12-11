@@ -171,7 +171,8 @@ router-generated 404 and 405 responses remain available after authentication.
 | `jobs:submit` | `POST /api/jobs` |
 | `jobs:read` | job list/status/event replay, `/api/values`, and `/api/events` |
 | `jobs:cancel` | job `DELETE` routes, keyed or by `jobRef` |
-| `history:read` | all `/api/history` routes, including delete; v1 has no separate history mutation verb |
+| `history:read` | `/api/history` list and single-record reads |
+| `history:write` | `/api/history` single-record deletion and filtered clearing; included in the agent edit permission |
 | `assets:read` | asset/library/mount reads, `POST /api/assets/guess`, `POST /api/models/presence`, and peer `/assets` reads |
 | `assets:write` | asset upload, library/mount/source mutations |
 | `settings:read` | settings reads and `GET /api/install/activation` |
@@ -218,7 +219,8 @@ WebSocket events are filtered by that rule; instance events still reach every
 principal admitted to the stream.
 
 History retains its `?scope=` filter. With auth enabled, omission selects the
-sole `history:read` scope and is a `scope-required` 400 when several qualify. An
+sole scope granting `history:read` for reads or `history:write` for deletion,
+and is a `scope-required` 400 when several qualify. An
 explicit unauthorized scope behaves like an unknown scope: lists are empty and
 single-record routes return the existing 404. Auth-off history keeps the
 existing explicit `scope=local` contract.

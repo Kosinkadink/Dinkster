@@ -64,6 +64,7 @@ CAPABILITIES = frozenset(
         "jobs:read",
         "jobs:cancel",
         "history:read",
+        "history:write",
         "assets:read",
         "assets:write",
         "settings:read",
@@ -82,7 +83,7 @@ _ENGINE_ADMIN_CAPABILITIES = frozenset({"settings:write", "principals:manage", "
 
 PERMISSION_CATEGORIES: Mapping[str, frozenset[str]] = MappingProxyType(
     {
-        "edit": frozenset({"sessions:write"}),
+        "edit": frozenset({"sessions:write", "history:write"}),
         "execute": frozenset({"jobs:submit", "jobs:cancel", "secrets:use"}),
         "read": frozenset(
             {
@@ -1112,7 +1113,7 @@ def required_capability(method: str, path: str) -> str | object | None:
     if path.startswith("/api/runs/"):
         return "jobs:read"
     if path.startswith("/api/history"):
-        return "history:read"
+        return "history:read" if read else "history:write"
     if path.startswith("/api/training"):
         return "training:read"
     if path == "/api/environment":

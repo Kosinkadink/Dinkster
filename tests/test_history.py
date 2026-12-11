@@ -731,6 +731,10 @@ def test_history_auth_scope_default_ambiguity_and_unknown_scope_posture(
     class Authenticator:
         principals = {
             "single": Principal("single", {"a": frozenset({"history:read"})}),
+            "writer": Principal(
+                "writer",
+                {"a": frozenset({"history:write"}), "b": frozenset({"history:read"})},
+            ),
             "multi": Principal(
                 "multi",
                 {
@@ -766,6 +770,24 @@ def test_history_auth_scope_default_ambiguity_and_unknown_scope_posture(
             hidden_get = await client.get("/api/history/run-c?scope=c", headers=multi)
             assert hidden_get.status == 404
             assert await hidden_get.json() == {"error": "no such run"}
+
+            for path in ("/api/history/run-a", "/api/history"):
+                response = await client.delete(path, params={"scope": "a"}, headers=single)
+                assert response.status == 403
+                assert store.get("a", "run-a") is not None
+            writer = {"Authorization": "Bearer writer"}
+            assert (await client.delete("/api/history/run-b?scope=b", headers=writer)).status == 404
+            response = await client.delete("/api/history?scope=b", headers=writer)
+            assert response.status == 200 and await response.json() == {"deleted": 0}
+            assert store.get("b", "run-b") is not None
+            assert (await client.delete("/api/history/run-a", headers=writer)).status == 204
+            assert store.get("a", "run-a") is None
+            store.put(make_record("run-a2", scope="a"))
+            response = await client.delete("/api/history", headers=writer)
+            assert response.status == 200 and await response.json() == {"deleted": 1}
+            assert store.get("a", "run-a2") is None
+            assert store.get("b", "run-b") is not None
+            assert store.get("c", "run-c") is not None
         finally:
             await client.close()
 
