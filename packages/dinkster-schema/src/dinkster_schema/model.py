@@ -944,6 +944,28 @@ _DECIMAL_WIRE_INT_MAX = 2**64 - 1
 
 
 @dataclass(frozen=True)
+class NumberChain:
+    """Number rows in one scope that share a chain control."""
+
+    members: tuple[str, ...]
+    behavior: Literal["follow_picture", "keep_ratio", "share_number"]
+
+    def __post_init__(self) -> None:
+        from .body import check_id
+
+        if self.behavior not in ("follow_picture", "keep_ratio", "share_number"):
+            raise ValueError("number chain has an unknown behavior")
+        members = tuple(self.members)
+        if len(members) < 2 or len(set(members)) != len(members):
+            raise ValueError("number chain needs at least two distinct members")
+        if self.behavior != "share_number" and len(members) != 2:
+            raise ValueError("number chain ratio behaviors need exactly two members")
+        for member in members:
+            check_id(member, "number chain member")
+        object.__setattr__(self, "members", members)
+
+
+@dataclass(frozen=True)
 class NumberWidget:
     """Presentation request for a numeric input's editor.
 
@@ -988,6 +1010,10 @@ class NumberWidget:
         default_factory=lambda: cast("Mapping[int | float, str]", {})
     )
     reason: str | None = None
+    chain: NumberChain | None = None
+    """Shared by every member. Follow-picture state is derived from exactly one zero."""
+    auto_value: Formula | None = None
+    """The known number shown beside the zero label; never stored or executed."""
     """``min``, ``max``, ``step`` and ``offset`` may also be a ``Formula`` the
     editor works out or a ``Lookup`` the host calls; ``None`` from either means
     no bound and no offset. While an offset is not known the editor draws no
@@ -1023,6 +1049,7 @@ class NumberWidget:
             and self.offset is None
             and not self.special
             and self.reason is None
+            and self.chain is None
         ):
             raise ValueError(
                 "number widget needs at least one constraint or a display "
@@ -1030,6 +1057,19 @@ class NumberWidget:
             )
         from .body import Formula, Lookup
 
+        if self.chain is not None:
+            if not isinstance(cast("object", self.chain), NumberChain):
+                raise ValueError("number widget chain must be a NumberChain")
+            if self.chain.behavior == "follow_picture" and 0 not in self.special:
+                raise ValueError("follow-picture chain needs a special label for zero")
+        if self.auto_value is not None:
+            if (
+                not isinstance(cast("object", self.auto_value), Formula)
+                or self.auto_value.fallback is not None
+            ):
+                raise ValueError("number widget auto_value must be a Formula without a fallback")
+            if self.chain is None or self.chain.behavior != "follow_picture":
+                raise ValueError("number widget auto_value needs a follow-picture chain")
         for name in ("min", "max", "step", "offset"):
             value = getattr(self, name)
             if value is not None and type(value) not in (int, float):

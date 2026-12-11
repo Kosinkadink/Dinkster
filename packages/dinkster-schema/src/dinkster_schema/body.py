@@ -1139,6 +1139,7 @@ class Choice:
     label: str = ""
     tooltip: str = ""
     visible: FlagOrFormula = True
+    disabled: FlagOrFormula = False
     on_edit: tuple[Step, ...] = ()
     """Steps the host applies with the user's own change of the choice."""
 
@@ -1159,6 +1160,7 @@ class Choice:
         if not self.required and self.default is not None:
             raise ValueError(f"choice {self.id}: {_OPTIONAL_CHOICE_DEFAULT}")
         check_flag_or_formula(self.visible, f"choice {self.id} visible")
+        check_flag_or_formula(self.disabled, f"choice {self.id} disabled")
 
     def option(self, key: str) -> Option | None:
         for option in self.options:
@@ -2209,6 +2211,17 @@ class _FormulaCheck:
                 if isinstance(widget, (CustomWidgetDescriptor, CompositorWidget, SaveTargetWidget)):
                     _check_editor_names(widget, scope, f"input {row.id} widget", own=row.id)
                 _check_widget_answers(widget)
+                if isinstance(widget, NumberWidget) and widget.chain is not None:
+                    if row.id not in widget.chain.members or any(
+                        (other := self.inputs.get(member)) is None
+                        or not isinstance(other.widget, NumberWidget)
+                        or other.widget.chain != widget.chain
+                        for member in widget.chain.members
+                    ):
+                        raise ValueError(
+                            f"input {row.id} chain members must be number fields "
+                            "with the same chain declaration"
+                        )
             _refuse_automatic_outside_run(row, scope)
             if isinstance(row.automatic, Upstream) and row.automatic.input not in scope.inputs:
                 raise ValueError(

@@ -40,6 +40,7 @@ from .model import (
     MountWidget,
     MultiComboWidget,
     NodeSchema,
+    NumberChain,
     NumberWidget,
     Output,
     OutputKnownValue,
@@ -224,6 +225,13 @@ def _widget_descriptor_to_wire(
             ]
         if widget.reason is not None:
             number_wire["reason"] = widget.reason
+        if widget.chain is not None:
+            number_wire["chain"] = {
+                "members": list(widget.chain.members),
+                "behavior": widget.chain.behavior,
+            }
+        if widget.auto_value is not None:
+            number_wire["autoValue"] = _formula_to_wire(widget.auto_value)
         if len(number_wire) == 1:
             return None
         return number_wire
@@ -573,6 +581,7 @@ def _widget_descriptor_from_wire(
         if strict:
             allowed = {"type", "min", "max", "step"}
             allowed.update(("display", "precision", "multiple", "offset", "special", "reason"))
+            allowed.update(("chain", "autoValue"))
             _reject_unknown_fields(widget_data, frozenset(allowed), "NUMBER widget")
         bounds: dict[str, Any] = {}
         for field in ("min", "max", "step", "offset"):
@@ -604,6 +613,18 @@ def _widget_descriptor_from_wire(
         reason = widget_data.get("reason")
         if "reason" in widget_data and not isinstance(reason, str):
             raise ValueError("NUMBER widget reason must be a string")
+        raw_chain = widget_data.get("chain")
+        chain = None
+        if raw_chain is not None:
+            raw_chain = _expect_object(raw_chain, "NUMBER widget chain")
+            _reject_unknown_fields(raw_chain, frozenset({"members", "behavior"}), "number chain")
+            chain = NumberChain(
+                _expect_strings(raw_chain.get("members"), "number chain members"),
+                cast("Any", raw_chain.get("behavior")),
+            )
+        auto_value = widget_data.get("autoValue")
+        if auto_value is not None and not isinstance(auto_value, dict):
+            raise ValueError("NUMBER widget autoValue must be a formula")
         return NumberWidget(
             min=bounds["min"],
             max=bounds["max"],
@@ -614,6 +635,15 @@ def _widget_descriptor_from_wire(
             offset=bounds["offset"],
             special=special,
             reason=cast("str | None", reason),
+            chain=chain,
+            auto_value=cast(
+                "body.Formula | None",
+                None
+                if auto_value is None
+                else _formula_from_wire(
+                    cast("dict[str, object]", auto_value), "NUMBER widget autoValue"
+                ),
+            ),
         )
     if kind == "STRING":
         if strict:
@@ -2514,6 +2544,8 @@ def body_row_to_wire(row: body.BodyRow | body.Use, wire_version: int) -> dict[st
         return wire
     if isinstance(row, body.Choice):
         wire = _common_to_wire(row, {"kind": "choice", "id": row.id})
+        if row.disabled is not False:
+            wire["disabled"] = _formula_to_wire(row.disabled)
         wire["options"] = [
             {
                 "key": option.key,
@@ -2712,6 +2744,7 @@ def body_row_from_wire(data: dict[str, Any], wire_version: int) -> body.BodyRow 
             "default",
             "required",
             "hidden",
+            "disabled",
             "onEdit",
         }
         _reject_unknown_fields(rest, frozenset(allowed), "choice")
@@ -2741,6 +2774,9 @@ def body_row_from_wire(data: dict[str, Any], wire_version: int) -> body.BodyRow 
             else _expect_str(rest["default"], "choice.default"),
             required=_expect_bool(rest.get("required", True), "choice.required"),
             hidden=_expect_bool(rest.get("hidden", False), "choice.hidden"),
+            disabled=cast(
+                "Any", _formula_from_wire(rest.get("disabled", False), "choice.disabled")
+            ),
             on_edit=_steps_from_wire(rest.get("onEdit", []), "choice.onEdit", wire_version),
             **cast("Any", _common_from_wire(rest, "choice")),
         )
