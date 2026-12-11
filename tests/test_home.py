@@ -37,6 +37,39 @@ def make_frontend(root: Path) -> Path:
     return root
 
 
+@pytest.mark.parametrize("level", ["locked", "this-computer-only", "signed-in-people", "open"])
+def test_home_machine_policy_guards_folder_creation(tmp_path: Path, level: str) -> None:
+    from dinkster_security.machine_access import MachineAccessPolicy
+
+    async def scenario() -> None:
+        app = create_home_app(
+            Home(installations=frozenset),
+            frontend=None,
+            machine_access=MachineAccessPolicy(level),
+        )
+        async with TestClient(TestServer(app)) as client:
+            response = await client.post(
+                "/supervisor/folders/create", json={"parent": str(tmp_path), "name": "created"}
+            )
+            if level == "locked":
+                assert response.status == 403
+                assert await response.json() == {
+                    "error": "machine-permission-required",
+                    "permission": "manage-storage",
+                }
+                assert not (tmp_path / "created").exists()
+            else:
+                assert response.status == 201
+                assert (tmp_path / "created").is_dir()
+                listing = await client.get("/supervisor/folders", params={"path": str(tmp_path)})
+                assert listing.status == 200
+                assert (await listing.json())["folders"] == [
+                    {"name": "created", "path": str(tmp_path / "created")}
+                ]
+
+    run_scenario(scenario())
+
+
 def test_home_folder_navigation_and_creation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -52,13 +52,74 @@ class MachineAccessPolicy:
         return frozenset()
 
 
+_MANAGER_ROUTES = {
+    ("GET", "/supervisor/status"): "see-machine-details",
+    ("GET", "/supervisor/installs"): "see-machine-details",
+    ("POST", "/supervisor/restart"): "control-engine",
+    ("POST", "/supervisor/shutdown"): "control-engine",
+    ("GET", "/supervisor/folders/places"): "manage-storage",
+    ("GET", "/supervisor/folders"): "manage-storage",
+    ("POST", "/supervisor/folders/create"): "manage-storage",
+    ("GET", "/supervisor/installations"): "see-machine-details",
+    ("PUT", "/supervisor/installations/name"): "manage-software",
+    ("GET", "/supervisor/installations/facts"): "see-machine-details",
+    ("GET", "/supervisor/installations/space"): "see-machine-details",
+    ("GET", "/supervisor/installations/git-refs"): "manage-software",
+    ("POST", "/supervisor/installations/move/plan"): "manage-software",
+    ("POST", "/supervisor/installations/move"): "manage-software",
+    ("POST", "/supervisor/installations/remove/plan"): "manage-software",
+    ("POST", "/supervisor/installations/remove"): "manage-software",
+    ("POST", "/supervisor/installations/development/plan"): "manage-software",
+    ("POST", "/supervisor/installations/development"): "manage-software",
+    ("GET", "/supervisor/installations/usage"): "see-machine-details",
+    ("POST", "/supervisor/installations/folder"): "manage-storage",
+    ("GET", "/supervisor/installations/history"): "see-machine-details",
+    ("GET", "/supervisor/installations/packs"): "see-machine-details",
+    ("GET", "/supervisor/installations/sandbox"): "see-machine-details",
+    ("PUT", "/supervisor/installations/sandbox"): "manage-software",
+    ("GET", "/supervisor/installations/sandbox/readiness"): "see-machine-details",
+    ("GET", "/supervisor/installations/packs/internet"): "see-machine-details",
+    ("POST", "/supervisor/installations/packs/internet"): "manage-software",
+    ("DELETE", "/supervisor/installations/packs/internet"): "manage-software",
+    ("POST", "/supervisor/engine"): "control-engine",
+    ("POST", "/supervisor/engine/restart"): "control-engine",
+    ("POST", "/supervisor/engine/stop"): "control-engine",
+    ("GET", "/supervisor/engine/log"): "see-machine-details",
+    ("GET", "/supervisor/setup"): "manage-software",
+    ("GET", "/supervisor/installations/update"): "manage-software",
+    ("POST", "/supervisor/installations/update"): "manage-software",
+    ("GET", "/supervisor/installations/check"): "manage-software",
+    ("POST", "/supervisor/installations/check"): "manage-software",
+    ("GET", "/supervisor/installations/cleanup"): "manage-storage",
+    ("POST", "/supervisor/installations/cleanup"): "manage-storage",
+    ("GET", "/supervisor/installations/restore"): "manage-software",
+    ("POST", "/supervisor/installations/restore"): "manage-software",
+    ("POST", "/supervisor/setup"): "manage-software",
+    ("GET", "/supervisor/setup/active"): "see-machine-details",
+}
+_MANAGER_ROUTE_PATTERNS = {
+    ("POST", r"/supervisor/installs/[^/]+/start"): "control-engine",
+    ("POST", r"/supervisor/installs/[^/]+/stop"): "control-engine",
+    ("POST", r"/supervisor/installs/[^/]+/restart"): "control-engine",
+    ("POST", r"/supervisor/projects/[^/]+/folder"): "manage-storage",
+    ("GET", r"/supervisor/setup/[^/]+"): "see-machine-details",
+    ("DELETE", r"/supervisor/setup/[^/]+"): "manage-software",
+    ("GET", r"/supervisor/installations/jobs/[^/]+"): "see-machine-details",
+    ("DELETE", r"/supervisor/installations/jobs/[^/]+"): "manage-software",
+}
+
+
 def required_machine_permission(method: str, path: str) -> str | None:
     """Classify manager actions without inferring authority from project settings."""
-    if method in {"GET", "HEAD"} and path in {"/supervisor/status", "/supervisor/installs"}:
-        return "see-machine-details"
-    if method == "POST" and (
-        path in {"/supervisor/restart", "/supervisor/shutdown"}
-        or re.fullmatch(r"/supervisor/installs/[^/]+/(?:start|stop|restart)", path)
-    ):
-        return "control-engine"
-    return None
+    method = "GET" if method == "HEAD" else method
+    permission = _MANAGER_ROUTES.get((method, path))
+    if permission is not None:
+        return permission
+    return next(
+        (
+            permission
+            for (verb, pattern), permission in _MANAGER_ROUTE_PATTERNS.items()
+            if verb == method and re.fullmatch(pattern, path)
+        ),
+        None,
+    )
