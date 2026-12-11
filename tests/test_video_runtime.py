@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import struct
+from collections.abc import Mapping
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, BinaryIO, cast
@@ -438,6 +439,93 @@ def test_public_pixel_iterator_applies_edits_to_components_and_encoded_video(enc
     for (_time, frame), wanted in zip(actual, expected, strict=True):
         assert frame.dtype == np.float32
         np.testing.assert_array_equal(frame, wanted)
+
+
+@pytest.mark.parametrize("encoded", (False, True))
+@pytest.mark.parametrize("reverse", (False, True))
+def test_shared_resize_preserves_pixels_across_video_readers_and_saving(
+    encoded: bool, reverse: bool
+) -> None:
+    from PIL import Image
+
+    y, x = np.indices((46, 70))
+    pixels = np.stack(
+        [
+            np.stack(
+                ((x * 13 + i * 19) % 256, (y * 29 + i * 7) % 256, ((x + y) * 37 + i * 11) % 256),
+                axis=-1,
+            )
+            for i in range(3)
+        ]
+    ).astype(np.uint8)
+    value = assemble_video(pixels, fps=12)
+    if encoded:
+        output = io.BytesIO()
+        save_video_stream(value, output, codec="ffv1", container="mkv")
+        value = video_from_source(output.getvalue())
+    original_probe = dict(cast(Mapping[str, object], value["probe"]))
+    if reverse:
+        value = edit_video(value, {"reverse": {}})
+    value = edit_video(
+        value,
+        {"resize": {"width": 44, "height": 28, "method": "lanczos", "fit": "crop"}},
+    )
+    value = decode_video(encode_video(value))
+    expected = (
+        np.stack(
+            [
+                np.asarray(
+                    Image.fromarray(frame)
+                    .crop((0, 1, 70, 45))
+                    .resize((44, 28), Image.Resampling.LANCZOS)
+                )
+                for frame in (pixels[::-1] if reverse else pixels)
+            ]
+        ).astype(np.float32)
+        / 255
+    )
+    facts = effective_video_facts(value)
+    assert (facts["width"], facts["height"], facts["frame_count"], facts["fps"]) == (
+        44,
+        28,
+        3,
+        None if encoded and reverse else Fraction(12),
+    )
+    assert value["probe"] == original_probe
+    np.testing.assert_array_equal(np.stack([p for _, p in iter_video_pixels(value)]), expected)
+    for deferred in (False, True):
+        np.testing.assert_array_equal(
+            image_input(disassemble_video(value, deferred=deferred)["images"]), expected
+        )
+    output = io.BytesIO()
+    save_video_stream(value, output, codec="ffv1", container="mkv")
+    np.testing.assert_array_equal(
+        image_input(disassemble_video(video_from_source(output.getvalue()))["images"]), expected
+    )
+    with pytest.raises(ValueError, match="unsupported resize method"):
+        edit_video(value, {"resize": {"width": 44, "height": 28, "method": "unknown"}})
+
+
+def test_explicit_shared_resize_keeps_unchanged_size_precision_consistent() -> None:
+    from dinkster_values import annotate_image
+
+    pixels = np.broadcast_to(np.array([8193, 16385, 32769], np.uint16), (2, 4, 6, 3)).copy()
+    value = assemble_video(
+        annotate_image(pixels, color={"primaries": 1, "transfer": 13, "range": 2, "bit_depth": 16}),
+        fps=12,
+    )
+    output = io.BytesIO()
+    save_video_stream(value, output, codec="ffv1", container="mkv")
+    value = edit_video(
+        video_from_source(output.getvalue()),
+        {"resize": {"width": 6, "height": 4, "method": "lanczos"}},
+    )
+    expected = np.broadcast_to(np.array([31, 63, 127], np.float32) / 255, (2, 4, 6, 3))
+    np.testing.assert_array_equal(np.stack([p for _, p in iter_video_pixels(value)]), expected)
+    for deferred in (False, True):
+        np.testing.assert_array_equal(
+            image_input(disassemble_video(value, deferred=deferred)["images"]), expected
+        )
 
 
 def test_public_pixel_iterator_early_close_releases_encoded_asset(

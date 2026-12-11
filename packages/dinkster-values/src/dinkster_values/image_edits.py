@@ -916,6 +916,10 @@ def edited_image_from_video(
                 resize_op["pad_color"] = list(cast("Sequence[float]", params["pad_color"]))
             translated_edits.append(resize_op)
             cur_w, cur_h = out_w, out_h
+        elif "resize" in edit:
+            params = mapping(edit["resize"], "resize")
+            translated_edits.append({"op": "resize", **params})
+            cur_w, cur_h = cast(int, params["width"]), cast(int, params["height"])
         elif "flip" in edit:
             params = mapping(edit["flip"], "flip")
             translated_edits.append(

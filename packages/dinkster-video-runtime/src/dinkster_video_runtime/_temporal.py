@@ -275,7 +275,7 @@ def temporal_timed_frames(
                 end = start + length if length is not None else (start + req if req else None)
                 trim_windows.append((start, end))
                 cur_duration = length
-            elif any(k in tr for k in ("crop", "scale", "flip", "rotate_90")):
+            elif any(k in tr for k in ("crop", "scale", "resize", "flip", "rotate_90")):
                 spatial_ops.append(tr)
             else:
                 raise ValueError(f"unsupported trailing edit after temporal op: {list(tr)}")
