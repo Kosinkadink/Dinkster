@@ -994,7 +994,7 @@ def required_capability(method: str, path: str) -> str | object | None:
     if path in {"/api/generation/models", "/v1/models"}:
         return _AUTHENTICATED
     if path in {"/api/generation/models/load", "/api/generation/models/unload"}:
-        return "settings:write"
+        return "jobs:submit"
     if path.startswith("/api/generation/sessions/"):
         return "sessions:write"
     if path == "/api/generation" or path in {
@@ -1025,6 +1025,8 @@ def required_capability(method: str, path: str) -> str | object | None:
         return "sessions:read" if read else "sessions:write"
     if path.startswith("/api/queue"):
         return "queue:control"
+    if method == "POST" and path in {"/memory/shed", "/memory/free", "/cache/trim"}:
+        return "jobs:submit"
     if path.startswith("/memory"):
         return "memory:read"
     if path.startswith("/cache"):

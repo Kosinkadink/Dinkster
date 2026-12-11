@@ -661,8 +661,8 @@ def test_generation_routes_require_their_declared_capabilities() -> None:
         app.router.add_get("/v1/models", ok)
         protected = (
             ("POST", "/api/generation", "jobs:submit"),
-            ("POST", "/api/generation/models/load", "settings:write"),
-            ("POST", "/api/generation/models/unload", "settings:write"),
+            ("POST", "/api/generation/models/load", "jobs:submit"),
+            ("POST", "/api/generation/models/unload", "jobs:submit"),
             ("DELETE", "/api/generation/sessions/session", "sessions:write"),
             ("POST", "/v1/completions", "jobs:submit"),
             ("POST", "/v1/chat/completions", "jobs:submit"),
@@ -3031,15 +3031,36 @@ def test_lease_ttl_expiry_frees_reservation_over_http() -> None:
     run_scenario(scenario())
 
 
-def test_memory_shed_and_cache_trim() -> None:
+@pytest.mark.parametrize("kind", ["human", "agent"])
+def test_memory_shed_and_cache_trim(kind: str) -> None:
     async def scenario() -> None:
         governor = MemoryGovernor({"ram": 100})
         cache = TrimmableCache("ram", 40)
         pool = TrimmableCache("ram", 30)
         governor.register_shedder(cache, name="cache", priority=0)
         governor.register_shedder(pool, name="pool", priority=1)
-        client = await make_governed_client(governor)
+        reads = frozenset({"memory:read", "cache:read"})
+        authenticator = MappingAuthenticator(
+            {
+                "reader": Principal("reader", {"scope": reads}, kind="agent"),
+                "runner": Principal("runner", {"scope": reads | {"jobs:submit"}}, kind=kind),
+            }
+        )
+        app = create_app(make_engine, SCHEMAS, governor=governor, authenticator=authenticator)
+        client = TestClient(TestServer(app), headers={"Authorization": "Bearer runner"})
+        await client.start_server()
         try:
+            for path, request in (
+                ("/memory/shed", {"device": "ram", "bytes": 50}),
+                ("/memory/free", {"requestId": "read-only"}),
+                ("/cache/trim", {"device": "ram"}),
+            ):
+                response = await client.post(
+                    path, json=request, headers={"Authorization": "Bearer reader"}
+                )
+                assert response.status == 403, await response.text()
+                assert (cache.holding, pool.holding) == (40, 30)
+
             # Consumer names are discoverable through status.
             data = await (await client.get("/memory/status")).json()
             assert data["memoryGovernor"]["ram"]["consumers"] == {
