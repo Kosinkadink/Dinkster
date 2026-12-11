@@ -3153,14 +3153,14 @@ class ImportSourceSchema(NodeSchema):
 
 
 def _body_has_structure(body: Sequence[object], *, allowed: object = None) -> bool:
-    from .body import Button, Editor, Note, Row, Section, State
+    from .body import Button, Editor, Note, Preview, Row, Section, State
 
     for row in body:
         if isinstance(row, (Section, Row)):
             if _body_has_structure(row.rows, allowed=allowed):
                 return True
         elif row is not allowed and not isinstance(
-            row, (Input, Output, State, Note, Button, Editor)
+            row, (Input, Output, State, Note, Button, Editor, Preview)
         ):
             return True
     return False

@@ -45,6 +45,28 @@ def test_lookup_asset_parameter_names_the_class_execute_receives() -> None:
     assert (AssetRef.__module__, AssetRef.__qualname__) == ASSET_REF_CLASS
 
 
+def test_preview_places_a_surface_without_changing_the_execution_interface() -> None:
+    from dinkster_schema import Input, NodeSchema, Output, Preview, Section, TypeExpr, elaborate
+    from dinkster_schema.wire import schema_from_wire, schema_signature, schema_to_wire
+
+    number = TypeExpr.concrete("FLOAT")
+    expression = Input("expression", TypeExpr.concrete("STRING"), default="a * 3")
+    a = Input("a", number, default=7.0)
+    result = Output("result", number)
+    plain = NodeSchema("test.math", body=(expression, a, result))
+    placed = NodeSchema("test.math", body=(expression, Preview(), a, result))
+    decoded = schema_from_wire(schema_to_wire(placed))
+    assert decoded.body == placed.body
+    assert schema_signature(decoded) == schema_signature(plain)
+    effective = elaborate(decoded, {})
+    assert [row.id for row in effective.inputs] == ["a", "expression"]
+    assert [row.id for row in effective.outputs] == ["result"]
+    with pytest.raises(ValueError, match="one Preview"):
+        NodeSchema("test.two", body=(Preview(), Preview("second")))
+    with pytest.raises(ValueError, match="top level"):
+        NodeSchema("test.nested", body=(Section("values", rows=(Preview(),)),))
+
+
 def test_choice_outputs_keep_their_id_while_changing_type() -> None:
     from dinkster_schema import elaborate
     from dinkster_schema.body import Choice, Option
