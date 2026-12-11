@@ -120,6 +120,7 @@ from dinkster_assets.probe import probe_cached
 from dinkster_image_document import decode_document
 from dinkster_protocol import AssetFolderContext, SavedArtifact
 from dinkster_schema.reporting import ImageDocumentArtifact
+from dinkster_security.auth import machine_access_enabled
 from dinkster_values import (
     LATENT_UPLOAD_HEADROOM_BYTES,
     LATENT_UPLOAD_LIMIT_BYTES,
@@ -2328,7 +2329,7 @@ async def handle_terminal_result(request: web.Request) -> web.Response:
 
 
 async def handle_cleanup_policy(request: web.Request) -> web.Response:
-    if not principal_for(request).is_operator:
+    if not machine_access_enabled(request) and not principal_for(request).is_operator:
         raise web.HTTPForbidden(text="asset cleanup policy requires an operator")
     if request.query:
         raise web.HTTPBadRequest(text="cleanup policy accepts no filesystem targets")
@@ -2362,7 +2363,7 @@ async def handle_cleanup_policy(request: web.Request) -> web.Response:
 
 
 async def handle_cleanup_clear(request: web.Request) -> web.Response:
-    if not principal_for(request).is_operator:
+    if not machine_access_enabled(request) and not principal_for(request).is_operator:
         raise web.HTTPForbidden(text="asset cleanup requires an operator")
     if request.query or await json_body(request):
         raise web.HTTPBadRequest(text="asset cleanup accepts only an empty object")

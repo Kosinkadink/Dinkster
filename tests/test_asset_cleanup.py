@@ -137,6 +137,71 @@ def test_storage_routes_reject_filesystem_targets(tmp_path: Path) -> None:
     run_scenario(scenario())
 
 
+def test_storage_machine_permissions_preserve_cleanup_boundaries(tmp_path: Path) -> None:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dinkster_security.forwarding import CALLER_HEADER, sign_caller
+
+    async def scenario() -> None:
+        signer = Ed25519PrivateKey.generate()
+        vault = AssetVault(tmp_path / "vault")
+        data = b"saved document"
+        digest = digest_bytes(data)
+        with vault.writer(digest) as writer:
+            writer.write(data)
+            writer.commit()
+        library = ServerLibrary(vault, LibraryStore(tmp_path / "library"))
+        app = create_app(
+            make_engine,
+            SCHEMAS,
+            library=library,
+            forwarded_by=signer.public_key().public_bytes_raw(),
+        )
+        async with TestClient(TestServer(app)) as client:
+            for permissions in ({"see-machine-details"}, {"manage-storage"}, set()):
+                principal = Principal(
+                    "person",
+                    {"local": frozenset({"assets:read", "assets:write"})},
+                    machine_permissions=frozenset(permissions),
+                )
+                for method, path, body in (
+                    ("GET", "/api/library/storage", None),
+                    ("PUT", "/api/library/storage/policy", {"limitBytes": 37}),
+                    ("POST", "/api/library/storage/clear", {}),
+                    ("PUT", "/api/library/storage/policy", {"limitBytes": 0}),
+                    ("POST", "/api/library/storage/clear", {"path": "/"}),
+                ):
+                    before = library.storage_policy.cleanup_limit()
+                    response = await client.request(
+                        method,
+                        path,
+                        json=body,
+                        headers={
+                            CALLER_HEADER: sign_caller(
+                                signer,
+                                principal,
+                                method=method,
+                                target=path,
+                                local_to_machine=False,
+                                machine_access_enabled=True,
+                            )
+                        },
+                    )
+                    allowed = (
+                        "see-machine-details" if method == "GET" else "manage-storage"
+                    ) in permissions
+                    valid = body not in ({"limitBytes": 0}, {"path": "/"})
+                    expected_status = (200 if valid else 400) if allowed else 403
+                    assert response.status == expected_status, await response.text()
+                    expected = 37 if allowed and valid and method == "PUT" else before
+                    assert library.storage_policy.cleanup_limit() == expected
+                    if method == "GET" and allowed:
+                        assert (await response.json())["limitBytes"] == before
+                    saved = vault.resolve(digest)
+                    assert saved is not None and saved.read_bytes() == data
+
+    run_scenario(scenario())
+
+
 def test_storage_clear_without_temporary_vaults_keeps_durable_assets(tmp_path: Path) -> None:
     async def scenario() -> None:
         vault = AssetVault(tmp_path / "vault")

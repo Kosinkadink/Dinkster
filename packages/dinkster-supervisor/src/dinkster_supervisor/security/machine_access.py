@@ -145,6 +145,9 @@ class MachineAccessPolicy:
 
 _MACHINE_ROUTES = {
     ("GET", "/api/settings"): "see-machine-details",
+    ("GET", "/api/library/storage"): "see-machine-details",
+    ("PUT", "/api/library/storage/policy"): "manage-storage",
+    ("POST", "/api/library/storage/clear"): "manage-storage",
     ("GET", "/api/models/providers/huggingface"): "see-machine-details",
     ("PUT", "/api/models/providers/huggingface"): "manage-access",
     ("DELETE", "/api/models/providers/huggingface"): "manage-access",

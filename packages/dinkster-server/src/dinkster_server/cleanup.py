@@ -28,6 +28,7 @@ from dinkster_assets.scratch import (
 from dinkster_caches import DiskCacheStore, LayeredCache, MemoryLRUCache
 from dinkster_library import EngineLifetime, LibraryClient, LibraryError
 from dinkster_protocol import CacheStore
+from dinkster_security.auth import machine_access_enabled
 from dinkster_values import MEBIBYTE, TypeRegistry
 
 from .auth import principal_for
@@ -492,7 +493,7 @@ def _recover_publication(vault: AssetVault, scratch: Path, digest: str, size: in
 async def handle_cleanup_status(request: web.Request) -> web.Response:
     from .library import LIBRARY_KEY
 
-    if not principal_for(request).is_operator:
+    if not machine_access_enabled(request) and not principal_for(request).is_operator:
         raise web.HTTPForbidden(text="asset cleanup accounting requires an operator")
     if request.query:
         raise web.HTTPBadRequest(text="cleanup accounting accepts no filesystem targets")
