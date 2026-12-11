@@ -37,6 +37,7 @@ from dinkster_values import (
 from dinkster_values.audio_codec import coerce_audio
 from dinkster_values.media_edits import (
     apply_flip_array,
+    apply_resize_array,
     apply_rotate_90_array,
     validate_flip,
     validate_rotate_90,
@@ -362,6 +363,8 @@ def _plan(value: Mapping[str, object], *, audio: bool = False) -> list[_Segment]
             params = validate_rotate_90(mapping(edit["rotate_90"], "rotate_90"))
             if params["clockwise"] != 0:
                 segments = [replace(s, spatial=(*s.spatial, edit)) for s in segments]
+        elif "resize" in edit:
+            segments = [replace(s, spatial=(*s.spatial, edit)) for s in segments]
         else:
             facts = effective_video_facts(current)
             width, height = cast(int, facts["width"]), cast(int, facts["height"])
@@ -512,6 +515,10 @@ def _transform(array: np.ndarray, segment: _Segment, depth: int) -> np.ndarray:
         elif "rotate_90" in edit:
             rot_params = validate_rotate_90(mapping(edit["rotate_90"], "rotate_90"))
             array = apply_rotate_90_array(array, rot_params["clockwise"], batched=False)
+        elif "resize" in edit:
+            array = apply_resize_array(
+                array[None], mapping(edit["resize"], "resize"), premultiplied=premultiplied
+            )[0]
         else:
             params = mapping(edit["scale"], "scale")
             w, h, x, y, out_w, out_h = scale_geometry(width, height, params)
