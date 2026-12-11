@@ -144,6 +144,7 @@ class MachineAccessPolicy:
 
 
 _MACHINE_ROUTES = {
+    ("GET", "/api/models/settings"): "see-machine-details",
     ("GET", "/api/mounts/locations"): "see-machine-details",
     ("POST", "/api/mounts/locations"): "see-machine-details",
     ("POST", "/memory/reset-peak"): "control-engine",
@@ -193,6 +194,7 @@ _MACHINE_ROUTES = {
     ("GET", "/supervisor/setup/active"): "see-machine-details",
 }
 _MACHINE_ROUTE_PATTERNS = {
+    ("GET", r"/api/models/locations/[^/]+/children"): "see-machine-details",
     ("POST", r"/memory/reserve/[^/]+/renew"): "control-engine",
     ("DELETE", r"/memory/reserve/[^/]+"): "control-engine",
     ("POST", r"/supervisor/installs/[^/]+/start"): "control-engine",

@@ -2932,6 +2932,86 @@ def test_mount_paths_and_cached_controls_use_separate_machine_permissions(tmp_pa
     run_scenario(scenario())
 
 
+def test_model_settings_read_uses_machine_details_grant(
+    tmp_path: Path, shared_model_folders: dict[str, Path]
+) -> None:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dinkster_security.forwarding import CALLER_HEADER, sign_caller
+    from dinkster_server.auth import Principal
+
+    from dinkster.model_settings import ModelSettings
+
+    model_root = shared_model_folders["shared-lora"].parent
+    shared_model_folders["shared-lora"].mkdir(parents=True)
+    service = MountService(MountTable(tmp_path / "snapshot.json"), shared_models=True)
+
+    async def scenario() -> None:
+        signer = Ed25519PrivateKey.generate()
+        app = create_app(make_engine, SCHEMAS, forwarded_by=signer.public_key().public_bytes_raw())
+        add_mount_routes(app, service)
+        try:
+            async with TestClient(TestServer(app)) as client:
+                for details in (True, False):
+                    principal = Principal(
+                        "reader",
+                        {
+                            "local": frozenset(
+                                {"assets:read"} if details else {"settings:read", "settings:write"}
+                            )
+                        },
+                        machine_permissions=frozenset({"see-machine-details"} if details else ()),
+                    )
+                    path = "/api/models/settings"
+                    response = await client.get(
+                        path,
+                        headers={
+                            CALLER_HEADER: sign_caller(
+                                signer,
+                                principal,
+                                method="GET",
+                                target=path,
+                                local_to_machine=False,
+                                machine_access_enabled=True,
+                            )
+                        },
+                    )
+                    assert response.status == (200 if details else 403)
+                    if details:
+                        document = await response.json()
+                        assert document["settings"]["locations"][0]["path"] == str(model_root)
+                        assert document["settings"]["downloadLocation"] == "shared"
+                    else:
+                        assert str(model_root) not in await response.text()
+                    path = (
+                        "/api/models/locations/shared/children?revision="
+                        + ModelSettings.load().revision
+                    )
+                    response = await client.get(
+                        path,
+                        headers={
+                            CALLER_HEADER: sign_caller(
+                                signer,
+                                principal,
+                                method="GET",
+                                target=path,
+                                local_to_machine=False,
+                                machine_access_enabled=True,
+                            )
+                        },
+                    )
+                    assert response.status == (200 if details else 403)
+                    if details:
+                        document = await response.json()
+                        assert document["location"] == "shared"
+                        assert [row["name"] for row in document["children"]["entries"]] == sorted(
+                            folder.name for folder in shared_model_folders.values()
+                        )
+        finally:
+            await service.close()
+
+    run_scenario(scenario())
+
+
 def test_project_folder_paths_and_mutations_require_operator(tmp_path: Path) -> None:
     from dinkster_server.auth import Principal, StaticBearerAuthenticator
 

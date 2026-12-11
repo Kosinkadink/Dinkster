@@ -44,6 +44,7 @@ from aiohttp import web
 from dinkster_assets import AssetError, AssetRef, LocalAssetRef, MountsError
 from dinkster_assets.model import model_visibility_ids
 from dinkster_library import LibraryError
+from dinkster_security.auth import machine_access_enabled
 from dinkster_server.auth import principal_for
 from dinkster_server.library import run_owned_thread
 from dinkster_server.projects import validate_project
@@ -71,7 +72,9 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
         return web.json_response({"error": str(error)}, status=status)
 
     def require_operator(request: web.Request, *, write: bool = False) -> None:
-        if not principal_for(request).is_operator:
+        if (write or not machine_access_enabled(request)) and not principal_for(
+            request
+        ).is_operator:
             raise web.HTTPForbidden(
                 text='{"error":"operator-required"}', content_type="application/json"
             )
