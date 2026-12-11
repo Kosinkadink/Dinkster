@@ -330,7 +330,8 @@ def folder_operation(
     with records.db, ExitStack() as locks:
         # Acquire the library before account settings, as project deletion does.
         records.db.execute("BEGIN IMMEDIATE" if deleting else "BEGIN")
-        locks.enter_context(model_settings_lock())
+        if deleting:
+            locks.enter_context(model_settings_lock())
         grants, _ = _folders(records)
         rows = folder_rows(
             records,
