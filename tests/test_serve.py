@@ -20,7 +20,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import aiohttp
 import pytest
@@ -2106,7 +2106,9 @@ runpy.run_module("dinkster_library", run_name="__main__")
                             changed(second_socket, {"project"}),
                         )
                     with LibraryClient(library) as helper:
-                        grants = helper.call("folders.grants.get")["folders"]
+                        grants = cast(
+                            "dict[str, object]", helper.call("folders.grants.get")["folders"]
+                        )
                         helper.call(
                             "folders.grants.patch",
                             revision=grants["revision"],
