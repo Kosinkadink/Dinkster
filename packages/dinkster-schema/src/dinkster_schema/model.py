@@ -988,6 +988,10 @@ class NumberWidget:
         default_factory=lambda: cast("Mapping[int | float, str]", {})
     )
     reason: str | None = None
+    shape_pair: str | None = None
+    """The other number field in this scope. Exactly one zero keeps the shape."""
+    auto_value: Formula | None = None
+    """The known number shown beside the zero label; never stored or executed."""
     """``min``, ``max``, ``step`` and ``offset`` may also be a ``Formula`` the
     editor works out or a ``Lookup`` the host calls; ``None`` from either means
     no bound and no offset. While an offset is not known the editor draws no
@@ -1030,6 +1034,20 @@ class NumberWidget:
             )
         from .body import Formula, Lookup
 
+        if self.shape_pair is not None:
+            from .body import check_id
+
+            check_id(self.shape_pair, "number widget shape_pair")
+            if 0 not in self.special:
+                raise ValueError("number widget shape_pair needs a special label for zero")
+        if self.auto_value is not None:
+            if (
+                not isinstance(cast("object", self.auto_value), Formula)
+                or self.auto_value.fallback is not None
+            ):
+                raise ValueError("number widget auto_value must be a Formula without a fallback")
+            if self.shape_pair is None:
+                raise ValueError("number widget auto_value needs a shape_pair")
         for name in ("min", "max", "step", "offset"):
             value = getattr(self, name)
             if value is not None and type(value) not in (int, float):

@@ -2209,6 +2209,18 @@ class _FormulaCheck:
                 if isinstance(widget, (CustomWidgetDescriptor, CompositorWidget, SaveTargetWidget)):
                     _check_editor_names(widget, scope, f"input {row.id} widget", own=row.id)
                 _check_widget_answers(widget)
+                if isinstance(widget, NumberWidget) and widget.shape_pair is not None:
+                    other = self.inputs.get(widget.shape_pair)
+                    if (
+                        other is None
+                        or other.id == row.id
+                        or not isinstance(other.widget, NumberWidget)
+                        or other.widget.shape_pair != row.id
+                    ):
+                        raise ValueError(
+                            f"input {row.id} shape_pair must name another number field "
+                            "that pairs back to it"
+                        )
             _refuse_automatic_outside_run(row, scope)
             if isinstance(row.automatic, Upstream) and row.automatic.input not in scope.inputs:
                 raise ValueError(

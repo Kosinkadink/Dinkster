@@ -1313,6 +1313,63 @@ def test_identity_replacement_starts_a_choice_with_nothing_stored_where_the_edit
     assert fallback(Choice("c", options, required=False)) == ([], {})
 
 
+def test_number_shape_pairs_round_trip_in_a_choice_without_storing_the_known_value() -> None:
+    from dinkster_schema.body import Choice, Formula, Option
+    from dinkster_schema.model import Input, NodeSchema, NumberWidget, TypeExpr
+    from dinkster_schema.wire import schema_from_wire, schema_to_wire
+
+    whole = TypeExpr.concrete("INT")
+    width = Input(
+        "width",
+        whole,
+        default=512,
+        widget=NumberWidget(
+            special={0: "auto"},
+            shape_pair="height",
+            auto_value=Formula("round(width(input) * height / height(input))"),
+        ),
+    )
+    height = Input(
+        "height",
+        whole,
+        default=0,
+        widget=NumberWidget(
+            special={0: "auto"},
+            shape_pair="width",
+            auto_value=Formula("round(height(input) * width / width(input))"),
+        ),
+    )
+    schema = NodeSchema(
+        "test.resize",
+        body=(
+            Input("input", TypeExpr.concrete("IMAGE")),
+            Choice("size", options=(Option("pixels", rows=(width, height)),)),
+        ),
+    )
+    wire = schema_to_wire(schema)
+    assert schema_from_wire(wire).body == schema.body
+    rows = cast("Any", wire["body"])[1]["options"][0]["rows"]
+    assert rows[0]["widget"]["shapePair"] == "height"
+    assert rows[1]["widget"]["shapePair"] == "width"
+    assert rows[1]["default"] == 0
+    assert rows[1]["widget"]["autoValue"] == {
+        "formula": "round(height(input) * width / width(input))"
+    }
+    with pytest.raises(ValueError, match="pairs back"):
+        NodeSchema(
+            "test.bad",
+            body=(
+                Input(
+                    "width", whole, widget=NumberWidget(special={0: "auto"}, shape_pair="height")
+                ),
+            ),
+        )
+    with pytest.raises(ValueError, match="special label for zero"):
+        NumberWidget(min=1, shape_pair="height")
+    with pytest.raises(ValueError, match="needs a shape_pair"):
+        NumberWidget(special={0: "auto"}, auto_value=Formula("1"))
+
+
 def test_a_number_field_declares_its_step_offset_special_values_and_reason() -> None:
     from dinkster_schema.model import Input, NodeSchema, NumberWidget, TypeExpr
     from dinkster_schema.wire import schema_from_wire, schema_to_wire
