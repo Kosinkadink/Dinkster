@@ -4030,7 +4030,13 @@ def test_resolve_path_catalogs_exact_current_bytes_without_copy(
     run_scenario(scenario())
 
 
-def test_resolve_path_refusals_validation_and_scope(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "access_level", (None, "locked", "this-computer-only", "signed-in-people", "open")
+)
+def test_resolve_path_refusals_validation_and_scope(
+    tmp_path: Path, access_level: str | None
+) -> None:
+    from dinkster_security.machine_access import MachineAccessPolicy
     from dinkster_server.auth import Principal, StaticBearerAuthenticator
 
     root = tmp_path / "input"
@@ -4048,10 +4054,18 @@ def test_resolve_path_refusals_validation_and_scope(tmp_path: Path) -> None:
         app = create_app(
             make_engine,
             SCHEMAS,
+            machine_access=MachineAccessPolicy(access_level) if access_level is not None else None,
             authenticator=StaticBearerAuthenticator(
                 {
                     "operator": Principal(
-                        "operator", {"local": frozenset({"assets:read", "settings:write"})}
+                        "operator",
+                        {
+                            "local": frozenset(
+                                {"assets:read", "settings:write"}
+                                if access_level is None
+                                else {"assets:read"}
+                            )
+                        },
                     )
                 }
             ),
@@ -4060,6 +4074,16 @@ def test_resolve_path_refusals_validation_and_scope(tmp_path: Path) -> None:
         client = TestClient(TestServer(app), headers={"Authorization": "Bearer operator"})
         await client.start_server()
         try:
+            valid = {"path": str(root / "source.txt"), "project": "default", "scope": "local"}
+            revision = table.catalog_version
+            response = await client.post("/api/mounts/resolve-path", json=valid)
+            if access_level == "locked":
+                assert response.status == 403
+                assert table.catalog_version == revision
+                assert (root / "source.txt").read_bytes() == b"source"
+                return
+            assert response.status == 200
+            assert (await response.json())["asset"]["digest"] == digest_bytes(b"source")
             for path, project in (
                 (root, "default"),
                 (root / "missing.txt", "default"),
@@ -4075,7 +4099,6 @@ def test_resolve_path_refusals_validation_and_scope(tmp_path: Path) -> None:
                 )
                 assert response.status == 200
                 assert await response.json() == {"status": "refused", "reason": "not-resolvable"}
-            valid = {"path": str(root / "source.txt"), "project": "default", "scope": "local"}
             for malformed in (
                 {},
                 [],

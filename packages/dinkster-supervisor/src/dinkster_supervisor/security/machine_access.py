@@ -150,6 +150,7 @@ _MACHINE_ROUTES = {
     ("GET", "/api/models/settings"): "see-machine-details",
     ("GET", "/api/mounts/locations"): "see-machine-details",
     ("POST", "/api/mounts/locations"): "see-machine-details",
+    ("POST", "/api/mounts/resolve-path"): "manage-storage",
     ("POST", "/memory/reset-peak"): "control-engine",
     ("POST", "/memory/reserve"): "control-engine",
     ("GET", "/supervisor/status"): "see-machine-details",

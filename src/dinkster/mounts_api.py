@@ -1170,7 +1170,8 @@ async def handle_mount_import_file(request: web.Request) -> web.StreamResponse:
 
 
 async def handle_mount_resolve_path(request: web.Request) -> web.Response:
-    _require_operator(request)
+    if not machine_access_enabled(request):
+        _require_operator(request)
 
     def respond(body: dict[str, object], status: int = 200) -> web.Response:
         return web.json_response(body, status=status, headers={"Cache-Control": "no-store"})
