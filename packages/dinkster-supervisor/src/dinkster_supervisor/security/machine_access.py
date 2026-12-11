@@ -155,6 +155,7 @@ _MACHINE_ROUTES = {
     ("GET", "/api/assets/resolver-indexes"): "see-machine-details",
     ("POST", "/api/assets/resolver-indexes"): "manage-storage",
     ("POST", "/api/assets/resolver-indexes/refresh"): "manage-storage",
+    ("GET", "/api/principals"): "manage-access",
     ("GET", "/api/models/providers/huggingface"): "see-machine-details",
     ("PUT", "/api/models/providers/huggingface"): "manage-access",
     ("DELETE", "/api/models/providers/huggingface"): "manage-access",
@@ -215,6 +216,7 @@ _MACHINE_ROUTES = {
     ("GET", "/supervisor/setup/active"): "see-machine-details",
 }
 _MACHINE_ROUTE_PATTERNS = {
+    ("PUT", r"/api/principals/[^/]+/permissions"): "manage-access",
     ("DELETE", r"/api/mounts/[^/]+"): "manage-storage",
     ("PUT", r"/api/mounts/[^/]+/access"): "manage-storage",
     ("PUT", r"/api/mounts/projects/[^/]+"): "manage-storage",

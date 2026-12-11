@@ -707,7 +707,9 @@ async def handle_principals(request: web.Request) -> web.Response:
                 "self": principal.principal_id == caller.principal_id,
             }
             for principal in principals
-            if principal.principal_id == caller.principal_id or caller.allows("principals:manage")
+            if machine_access_enabled(request)
+            or principal.principal_id == caller.principal_id
+            or caller.allows("principals:manage")
         ]
     )
 
@@ -716,7 +718,9 @@ async def handle_principal_permissions(request: web.Request) -> web.Response:
     principal_id = request.match_info["principal_id"]
     caller = principal_for(request)
     if caller.kind != "human" or (
-        caller.principal_id != principal_id and not caller.allows("principals:manage")
+        not machine_access_enabled(request)
+        and caller.principal_id != principal_id
+        and not caller.allows("principals:manage")
     ):
         return web.json_response({"error": "permission-owner-required"}, status=403)
     principal = request.app[_KNOWN_PRINCIPALS_KEY].get(principal_id)

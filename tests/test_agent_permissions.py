@@ -301,6 +301,59 @@ def test_permission_management_and_runtime_toggle_flow() -> None:
     run_scenario(scenario())
 
 
+def test_machine_access_controls_permission_roster_and_changes() -> None:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dinkster_security.forwarding import CALLER_HEADER, sign_caller
+
+    async def scenario() -> None:
+        signer = Ed25519PrivateKey.generate()
+        store = PrincipalPermissionStore()
+        app = web.Application()
+        install_auth(
+            app, permission_store=store, forwarded_by=signer.public_key().public_bytes_raw()
+        )
+        add_principal_routes(app, _authenticator(), store)
+        try:
+            async with TestClient(TestServer(app)) as client:
+                for manage in (False, True):
+                    principal = Principal(
+                        "operator",
+                        {"workspace": frozenset({"principals:manage"} if not manage else ())},
+                        machine_permissions=frozenset({"manage-access"} if manage else ()),
+                    )
+                    for method, path, body in (
+                        ("GET", "/api/principals", None),
+                        ("PUT", "/api/principals/worker/permissions", {"execute": False}),
+                    ):
+                        result = await client.request(
+                            method,
+                            path,
+                            json=body,
+                            headers={
+                                CALLER_HEADER: sign_caller(
+                                    signer,
+                                    principal,
+                                    method=method,
+                                    target=path,
+                                    local_to_machine=False,
+                                    machine_access_enabled=True,
+                                )
+                            },
+                        )
+                        assert result.status == (200 if manage else 403)
+                        if manage and method == "GET":
+                            assert {row["principalId"] for row in await result.json()} == {
+                                "operator",
+                                "reader",
+                                "worker",
+                            }
+                    assert store.categories("worker")["execute"] is (not manage)
+        finally:
+            store.close()
+
+    run_scenario(scenario())
+
+
 def test_helper_permissions_observe_peer_changes_and_refuse_stale_http_edits(
     tmp_path: Path,
 ) -> None:
