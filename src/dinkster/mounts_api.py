@@ -88,6 +88,7 @@ from dinkster_assets.resolution import MountMaterialization, ResolutionStore
 from dinkster_library import LibraryClient, LibraryError
 from dinkster_protocol import AssetFolderContext
 from dinkster_schema import core_logger
+from dinkster_security.auth import machine_access_enabled
 from dinkster_server import STATE_KEY, decode_cursor, encode_cursor
 from dinkster_server.auth import principal_for, resolve_scope
 from dinkster_server.library import ASSET_GRANTS_KEY, LIBRARY_KEY, import_file, run_owned_thread
@@ -170,7 +171,7 @@ class MountService:
         )
         self._settings_folder_modes: dict[str, str] | None = self._live_folder_modes
         self._cached_file_selections_key: object = None
-        self._mounts_list_cache: dict[tuple[str, bool], tuple[tuple[object, ...], bytes]] = {}
+        self._mounts_list_cache: dict[tuple[str, bool, bool], tuple[tuple[object, ...], bytes]] = {}
         self._model_lock = RLock()
         self.table = table
         self.allow_changes = allow_changes
@@ -813,7 +814,11 @@ async def handle_mounts_list(request: web.Request) -> web.Response:
     service = request.app[MOUNTS_KEY]
     project = request.query.get("project", "default")
     await validate_project(request, project)
-    is_operator = _is_operator(request)
+    principal = principal_for(request)
+    can_see_paths = can_manage_storage = principal.is_operator
+    if machine_access_enabled(request):
+        can_see_paths = "see-machine-details" in principal.machine_permissions
+        can_manage_storage = "manage-storage" in principal.machine_permissions
     library = request.app.get(LIBRARY_KEY)
     try:
         service.refresh_models()
@@ -845,7 +850,7 @@ async def handle_mounts_list(request: web.Request) -> web.Response:
             service.restart_for_changes,
             service.allow_changes,
         )
-        cache_slot = (project, is_operator)
+        cache_slot = (project, can_see_paths, can_manage_storage)
         if not active_scans:
             cached = service._mounts_list_cache.get(cache_slot)
             if cached is not None and cached[0] == cache_key:
@@ -887,8 +892,9 @@ async def handle_mounts_list(request: web.Request) -> web.Response:
                 service.scan_soon(request.app, mount_id, pending_only=True)
     except MountsError as exc:
         return _folder_error(exc)
-    if not is_operator:
+    if not can_manage_storage:
         body["mountChangesAllowed"] = False
+    if not can_see_paths:
         for row in cast(list[dict[str, object]], body["mounts"]):
             row.pop("path", None)
             if "error" in row:
@@ -1028,7 +1034,8 @@ async def _resolve_digest_locations(
 
 
 async def handle_mount_locations(request: web.Request) -> web.Response:
-    _require_operator(request)
+    if not machine_access_enabled(request):
+        _require_operator(request)
     service = request.app[MOUNTS_KEY]
     allowed = {"scope", "project", "digest"}
     if set(request.query) - allowed or any(
@@ -1088,7 +1095,8 @@ async def handle_mount_locations(request: web.Request) -> web.Response:
 
 async def handle_mount_locations_batch(request: web.Request) -> web.Response:
     """Resolve file locations for a batch of digests without repeating the mount table."""
-    _require_operator(request)
+    if not machine_access_enabled(request):
+        _require_operator(request)
     service = request.app[MOUNTS_KEY]
     if request.query:
         return _json_error(400, "unknown location query field")

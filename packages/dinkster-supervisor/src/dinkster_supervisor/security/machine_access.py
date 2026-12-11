@@ -144,6 +144,8 @@ class MachineAccessPolicy:
 
 
 _MACHINE_ROUTES = {
+    ("GET", "/api/mounts/locations"): "see-machine-details",
+    ("POST", "/api/mounts/locations"): "see-machine-details",
     ("POST", "/memory/reset-peak"): "control-engine",
     ("POST", "/memory/reserve"): "control-engine",
     ("GET", "/supervisor/status"): "see-machine-details",

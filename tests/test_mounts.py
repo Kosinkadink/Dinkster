@@ -2862,6 +2862,76 @@ def test_project_asset_routes_require_live_library_projects(
     run_scenario(scenario())
 
 
+def test_mount_paths_and_cached_controls_use_separate_machine_permissions(tmp_path: Path) -> None:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dinkster_security.forwarding import CALLER_HEADER, sign_caller
+    from dinkster_server.auth import Principal
+
+    root = tmp_path / "private-location"
+    seed(root, {"a.txt": b"content"})
+    table = MountTable(tmp_path / "snapshot.json")
+    table.add(MountDef("files", root))
+    table.scan("files")
+
+    async def scenario() -> None:
+        service = MountService(table, allow_changes=True)
+        signer = Ed25519PrivateKey.generate()
+        app = create_app(make_engine, SCHEMAS, forwarded_by=signer.public_key().public_bytes_raw())
+        add_mount_routes(app, service)
+        try:
+            async with TestClient(TestServer(app)) as client:
+                for permissions, legacy_operator in (
+                    ({"see-machine-details", "manage-storage"}, True),
+                    (set(), True),
+                    ({"see-machine-details"}, False),
+                    ({"manage-storage"}, True),
+                    (set(), True),
+                    ({"see-machine-details", "manage-storage"}, False),
+                ):
+                    grants = {"assets:read", "assets:write"}
+                    if legacy_operator:
+                        grants.add("settings:write")
+                    principal = Principal(
+                        "person",
+                        {"local": frozenset(grants)},
+                        machine_permissions=frozenset(permissions),
+                    )
+                    for method, path, body in (
+                        ("GET", "/api/mounts", None),
+                        ("GET", "/api/mounts/locations", None),
+                        ("POST", "/api/mounts/locations", {"digests": [], "scope": "local"}),
+                    ):
+                        headers = {
+                            CALLER_HEADER: sign_caller(
+                                signer,
+                                principal,
+                                method=method,
+                                target=path,
+                                local_to_machine=False,
+                                machine_access_enabled=True,
+                            )
+                        }
+                        response = await client.request(method, path, json=body, headers=headers)
+                        details = "see-machine-details" in permissions
+                        if path == "/api/mounts":
+                            assert response.status == 200
+                            listing = await response.json()
+                            assert listing["mountChangesAllowed"] == (
+                                "manage-storage" in permissions
+                            )
+                            assert listing["mounts"][0].get("path") == (
+                                str(root) if details else None
+                            )
+                        else:
+                            assert response.status == (200 if details else 403)
+                            if details and method == "GET":
+                                assert (await response.json())["mounts"][0]["path"] == str(root)
+        finally:
+            await service.close()
+
+    run_scenario(scenario())
+
+
 def test_project_folder_paths_and_mutations_require_operator(tmp_path: Path) -> None:
     from dinkster_server.auth import Principal, StaticBearerAuthenticator
 
