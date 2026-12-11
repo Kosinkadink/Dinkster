@@ -28,6 +28,7 @@ from dinkster_assets import (
     MediaClassification,
     MediaGrant,
     MountDef,
+    MountSnapshotWriter,
     MountTable,
     classify_media,
     classify_media_file,
@@ -1210,7 +1211,8 @@ def test_named_media_upload_refuses_destination_without_fallback(
     async def scenario() -> None:
         root = tmp_path / "project"
         root.mkdir()
-        mounts = MountTable()
+        snapshot = tmp_path / "mounts.json"
+        mounts = MountTable(snapshot)
         mounts.add(
             MountDef(
                 id="project", path=root, mode="read" if condition == "readonly" else "readwrite"
@@ -1248,6 +1250,22 @@ def test_named_media_upload_refuses_destination_without_fallback(
         try:
             if condition == "scanning":
                 assert await asyncio.to_thread(entered.wait, 10)
+            if condition in {
+                "readonly",
+                "offline",
+                "pending-offline",
+                "failed",
+                "scanning",
+                "revoked",
+            }:
+                worker = AssetWriter(MountSnapshotWriter(snapshot))
+                with pytest.raises(AssetError):
+                    worker.save_bytes(
+                        {"mount": "project", "prefix": "plates/worker"},
+                        b"worker bytes",
+                        suffix=".bin",
+                    )
+                assert not list(root.glob("plates/worker*"))
             params = {
                 "scope": "local",
                 "name": "portrait.png",

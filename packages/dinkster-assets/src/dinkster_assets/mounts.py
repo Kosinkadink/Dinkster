@@ -1273,6 +1273,7 @@ class MountTable:
             logging.getLogger(__name__).info(
                 "Mount %s local binding capability: %s", mount_id, row.local_binding_capability
             )
+            self.write_snapshot()
         try:
             if not row.mount.path.is_dir():
                 raise AssetError(f"asset library root is not a directory: {row.mount.path}")
@@ -1331,6 +1332,7 @@ class MountTable:
                     row.progress = None
                     row.scan_started = None
                     self._bump_catalog_locked(invalidate_sizes=mount_id)
+                    self.write_snapshot()
             raise
         with self._lock:
             if self._rows.get(mount_id) is not row:
@@ -1991,6 +1993,7 @@ class MountTable:
                     "root": str(row.mount.path),
                     "index": str(row.library.index_path) if row.library is not None else "",
                     "mode": row.mount.mode,
+                    "state": row.state,
                     "saveError": row.save_error,
                     "kind": row.kind,
                     "priority": row.mount.priority,
