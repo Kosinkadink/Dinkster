@@ -4106,6 +4106,9 @@ def test_huggingface_credential_routes_keep_secrets_out_of_plans_and_revoke_cons
             assert saved.status == 200
             assert await saved.json() == {"provider": "huggingface", "configured": True}
             assert saved.headers["Cache-Control"] == "no-store"
+            inspected = await client.head(path)
+            assert inspected.status == 200
+            assert downloads.credentials.token() == token
             refused = await client.post("/api/models/downloads/plan", json=body)
             assert refused.status == 409
             assert (await refused.json())["error"] == "provider-grant-required"
@@ -4138,6 +4141,82 @@ def test_huggingface_credential_routes_keep_secrets_out_of_plans_and_revoke_cons
             assert not downloads.credentials.path.exists()
         finally:
             await client.close()
+            await mounts.close()
+
+    run_scenario(scenario())
+
+
+def test_provider_credentials_use_separate_read_and_management_permissions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aiohttp.test_utils import TestClient, TestServer
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dinkster_assets import MountTable
+    from dinkster_assets.provenance import ProvenanceStore
+    from dinkster_security.forwarding import CALLER_HEADER, sign_caller
+    from dinkster_server import create_app
+    from dinkster_server.auth import Principal
+
+    from dinkster.model_downloads import ModelDownloads
+    from dinkster.model_downloads_api import add_model_download_routes
+    from dinkster.mounts_api import MountService
+    from tests.async_scenarios import run_scenario
+    from tests.test_mounts import SCHEMAS, make_engine
+
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path))
+    mounts = MountService(MountTable())
+    downloads = ModelDownloads(mounts, ProvenanceStore(tmp_path / "provenance.json"))
+    token = "synthetic-machine-permission-canary"
+
+    async def scenario() -> None:
+        signer = Ed25519PrivateKey.generate()
+        app = create_app(make_engine, SCHEMAS, forwarded_by=signer.public_key().public_bytes_raw())
+        add_model_download_routes(app, downloads)
+        path = "/api/models/providers/huggingface"
+        try:
+            async with TestClient(TestServer(app)) as client:
+                for permissions in (set(), {"see-machine-details"}, {"manage-access"}):
+                    downloads.credentials.set_token(token)
+                    principal = Principal(
+                        "person",
+                        {}
+                        if permissions
+                        else {"local": frozenset({"assets:read", "settings:write"})},
+                        machine_permissions=frozenset(permissions),
+                    )
+                    for method in ("HEAD", "GET", "PUT", "DELETE"):
+                        response = await client.request(
+                            method,
+                            path,
+                            json={"token": "invalid token"} if method == "PUT" else None,
+                            headers={
+                                CALLER_HEADER: sign_caller(
+                                    signer,
+                                    principal,
+                                    method=method,
+                                    target=path,
+                                    local_to_machine=False,
+                                    machine_access_enabled=True,
+                                )
+                            },
+                        )
+                        permitted = (
+                            "manage-access"
+                            if method in {"PUT", "DELETE"}
+                            else "see-machine-details"
+                        ) in permissions
+                        expected = (400 if method == "PUT" else 200) if permitted else 403
+                        assert response.status == expected
+                        assert token not in await response.text()
+                        assert downloads.credentials.token() == (
+                            None if method == "DELETE" and permitted else token
+                        )
+                        if permitted and method == "GET":
+                            assert await response.json() == {
+                                "provider": "huggingface",
+                                "configured": True,
+                            }
+        finally:
             await mounts.close()
 
     run_scenario(scenario())

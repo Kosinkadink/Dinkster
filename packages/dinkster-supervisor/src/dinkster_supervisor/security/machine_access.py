@@ -144,6 +144,9 @@ class MachineAccessPolicy:
 
 
 _MACHINE_ROUTES = {
+    ("GET", "/api/models/providers/huggingface"): "see-machine-details",
+    ("PUT", "/api/models/providers/huggingface"): "manage-access",
+    ("DELETE", "/api/models/providers/huggingface"): "manage-access",
     ("GET", "/api/models/settings"): "see-machine-details",
     ("GET", "/api/mounts/locations"): "see-machine-details",
     ("POST", "/api/mounts/locations"): "see-machine-details",

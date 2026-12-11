@@ -21,6 +21,7 @@ from dinkster_assets.huggingface import HuggingFaceFile, select_huggingface_file
 from dinkster_assets.kind import is_asset_kind
 from dinkster_assets.model import hidden_model_identities, hidden_model_ref_identities
 from dinkster_assets.mounts import MountsError
+from dinkster_security.auth import machine_access_enabled
 from dinkster_server import STATE_KEY
 from dinkster_server.auth import principal_for, resolve_scope
 from dinkster_server.lookups import announce_asset_kinds
@@ -142,13 +143,15 @@ def add_model_download_routes(app: web.Application, downloads: ModelDownloads) -
             raise ValueError()
 
     async def handle_credentials(request: web.Request) -> web.Response:
-        authority(
-            request,
-            "assets:read" if request.method == "GET" else "settings:write",
-            request.query.get("scope"),
-        )
+        read = request.method in {"GET", "HEAD"}
+        if not machine_access_enabled(request):
+            authority(
+                request,
+                "assets:read" if read else "settings:write",
+                request.query.get("scope"),
+            )
         try:
-            if request.method == "GET":
+            if read:
                 configured = await asyncio.to_thread(downloads.credentials.token)
                 return web.json_response(
                     {"provider": "huggingface", "configured": configured is not None},
