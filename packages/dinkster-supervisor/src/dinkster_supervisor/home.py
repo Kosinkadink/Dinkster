@@ -166,7 +166,7 @@ import threading
 from collections.abc import Awaitable, Callable, Coroutine, Generator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
 import aiohttp
@@ -238,6 +238,10 @@ from .supervisor import (
     progress_from_health,
     proxy_to_engine,
 )
+
+if TYPE_CHECKING:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dinkster_security.auth import Authenticator
 
 __all__ = [
     "DEFAULT_PORT",
@@ -2398,6 +2402,8 @@ def create_home_app(
     library: Path | None = None,
     exit: Callable[[], None] = lambda: None,
     open_folder: OpenFolder | None = None,
+    authenticator: Authenticator | None = None,
+    forward_to: Ed25519PrivateKey | None = None,
 ) -> web.Application:
     """The process's web app for one of its addresses.
 
@@ -2451,6 +2457,10 @@ def create_home_app(
 
     app.middlewares.append(browser_boundary)
     install_cors(app, app[CORS_KEY])
+    if authenticator is not None or forward_to is not None:
+        from dinkster_security.auth import install_auth
+
+        install_auth(app, authenticator, forward_to=forward_to)
 
     async def disconnect_engine_clients() -> None:
         # Clients of the previous engine reconnect to whichever engine is open now.

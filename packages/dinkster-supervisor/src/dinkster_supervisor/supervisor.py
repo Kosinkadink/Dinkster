@@ -832,6 +832,7 @@ def create_supervisor_app(
     validate_origins: bool = False,
     runtime_offline: bool = False,
     authenticator: Authenticator | None = None,
+    forwarded_by: bytes | None = None,
     forward_to: Ed25519PrivateKey | None = None,
 ) -> web.Application:
     """The supervisor's HTTP surface over an EngineLink. Process management
@@ -867,7 +868,7 @@ def create_supervisor_app(
     app[SHUTDOWN_TOKEN_KEY] = shutdown_token
     app[SHUTDOWN_KEY] = shutdown
     install_host_validation(app, (host, *allow_hosts))
-    if validate_origins:
+    if validate_origins or forward_to is not None:
 
         @web.middleware
         async def browser_boundary(
@@ -884,10 +885,10 @@ def create_supervisor_app(
 
         app.middlewares.append(browser_boundary)
     install_cors(app, app[CORS_KEY])
-    if authenticator is not None or forward_to is not None:
+    if authenticator is not None or forwarded_by is not None or forward_to is not None:
         from dinkster_security.auth import install_auth
 
-        install_auth(app, authenticator, forward_to=forward_to)
+        install_auth(app, authenticator, forwarded_by=forwarded_by, forward_to=forward_to)
 
     async def manage_session(app: web.Application) -> None:
         # No total timeout: proxied requests may legitimately stream for a

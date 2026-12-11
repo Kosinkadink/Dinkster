@@ -608,8 +608,10 @@ def test_authentication_failures_are_structured_and_never_echo_tokens() -> None:
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize("proxy_hops", [1, 2])
 def test_private_proxy_preserves_caller_and_rejects_direct_bypass(
     monkeypatch: pytest.MonkeyPatch,
+    proxy_hops: int,
 ) -> None:
     import time
     from types import SimpleNamespace
@@ -618,6 +620,7 @@ def test_private_proxy_preserves_caller_and_rejects_direct_bypass(
     from dinkster_security import forwarding
     from dinkster_security.auth import PRINCIPAL_PERMISSIONS_KEY
     from dinkster_supervisor import EngineLink, create_supervisor_app
+    from dinkster_supervisor.home import Home, create_home_app
     from yarl import URL
 
     async def scenario() -> None:
@@ -647,13 +650,45 @@ def test_private_proxy_preserves_caller_and_rejects_direct_bypass(
         add_session_routes(
             engine.app, SessionService(), principal_for=principal_for, resolve_scope=resolve_scope
         )
+        release_chunk = asyncio.Event()
+
+        async def streamed_result(request: web.Request) -> web.StreamResponse:
+            response = web.StreamResponse()
+            await response.prepare(request)
+            await response.write(b"before\n")
+            await release_chunk.wait()
+            await response.write(b"after\n")
+            return response
+
+        engine.app.router.add_get("/api/jobs/streamed-result", streamed_result)
         await engine.start_server()
         link = EngineLink(state="ready", base_url=str(engine.make_url("")))
-        entry = create_supervisor_app(
-            link,
-            authenticator=auth,
-            forward_to=key,
-        )
+        intermediate = None
+        entry_key = key
+        entry_link = link
+        if proxy_hops == 2:
+            entry_key = Ed25519PrivateKey.generate()
+            intermediate = TestClient(
+                TestServer(
+                    create_supervisor_app(
+                        link,
+                        authenticator=auth,
+                        forwarded_by=entry_key.public_key().public_bytes_raw(),
+                        forward_to=key,
+                    )
+                )
+            )
+            await intermediate.start_server()
+            entry_link = EngineLink(state="ready", base_url=str(intermediate.make_url("")))
+            home = Home(installations=lambda: frozenset())
+            home.link = entry_link
+            entry = create_home_app(home, frontend=None, authenticator=auth, forward_to=entry_key)
+        else:
+            entry = create_supervisor_app(
+                entry_link,
+                authenticator=auth,
+                forward_to=entry_key,
+            )
         public = TestClient(TestServer(entry), headers={"Authorization": "Bearer alice-key"})
         await public.start_server()
         try:
@@ -673,12 +708,24 @@ def test_private_proxy_preserves_caller_and_rejects_direct_bypass(
                 {"Authorization": "Bearer alice-key"},
                 {forwarding.CALLER_HEADER: forged},
             ):
-                response = await engine.post("/api/jobs", json=body, headers=headers)
-                assert response.status == 403
-                assert await response.json() == {"error": "invalid-forwarded-caller"}
+                for private in (engine, intermediate):
+                    if private is not None:
+                        response = await private.post("/api/jobs", json=body, headers=headers)
+                        assert response.status == 403
+                        assert await response.json() == {"error": "invalid-forwarded-caller"}
 
+            hostile = await public.post(
+                "/api/jobs", json=body, headers={"Origin": "https://untrusted.example"}
+            )
+            assert hostile.status == 403
+            assert await hostile.json() == {"error": "origin-not-allowed"}
             response = await public.post(
-                "/api/jobs", json=body, headers={forwarding.CALLER_HEADER: forged}
+                "/api/jobs",
+                json=body,
+                headers={
+                    forwarding.CALLER_HEADER: forged,
+                    "Origin": str(public.make_url("").origin()),
+                },
             )
             assert response.status == 202, await response.text()
             result = await response.json()
@@ -735,7 +782,9 @@ def test_private_proxy_preserves_caller_and_rejects_direct_bypass(
                 )
             assert wrong_path.value.status == 401
             async with public.ws_connect(
-                f"/api/events?ticket={ticket}", headers={"Authorization": ""}
+                f"/api/events?ticket={ticket}",
+                headers={"Authorization": ""},
+                origin=str(public.make_url("").origin()),
             ) as ws:
                 assert not ws.closed
             with pytest.raises(aiohttp.WSServerHandshakeError) as reused:
@@ -790,6 +839,23 @@ def test_private_proxy_preserves_caller_and_rejects_direct_bypass(
                 )
             assert revoked.value.status == 403
 
+            entry[PRINCIPAL_PERMISSIONS_KEY].update("agent", {"read": True})
+            async with public.get(
+                "/api/jobs/streamed-result", headers={"Authorization": "Bearer agent-key"}
+            ) as stream:
+                assert stream.status == 200
+                assert await stream.content.readexactly(7) == b"before\n"
+                entry[PRINCIPAL_PERMISSIONS_KEY].update("agent", {"read": False})
+                release_chunk.set()
+                after = bytearray()
+                async with asyncio.timeout(5):
+                    try:
+                        async for chunk in stream.content.iter_any():
+                            after.extend(chunk)
+                    except aiohttp.ClientError:
+                        pass
+                assert not after
+
             signed = forwarding.sign_caller(
                 key, alice, method="GET", target="/api/jobs", local_to_machine=False
             )
@@ -805,7 +871,10 @@ def test_private_proxy_preserves_caller_and_rejects_direct_bypass(
                 clock.setattr(forwarding, "time", SimpleNamespace(time=lambda: time.time() + 31))
                 assert (await engine.get("/api/jobs", headers=headers)).status == 403
         finally:
+            release_chunk.set()
             await public.close()
+            if intermediate is not None:
+                await intermediate.close()
             await engine.close()
 
     run_scenario(scenario())

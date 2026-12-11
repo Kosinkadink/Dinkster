@@ -401,10 +401,12 @@ def forwarding_headers(request: web.Request) -> dict[str, str]:
     key = request.app.get(_FORWARD_SIGNER_KEY)
     if key is not None:
         forwarded = request.get(_FORWARDED_CALLER_KEY)
+        # The public listener validates the browser origin. A private hop is
+        # authenticated by this signature, not the browser's cookies or origin.
         headers = {
             k: v
             for k, v in headers.items()
-            if k.lower() not in {"authorization", "cookie", "x-dinkster-actor-kind"}
+            if k.lower() not in {"authorization", "cookie", "origin", "x-dinkster-actor-kind"}
         }
         headers[CALLER_HEADER] = sign_caller(
             key,
