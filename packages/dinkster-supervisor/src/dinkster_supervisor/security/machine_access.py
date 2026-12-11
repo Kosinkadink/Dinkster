@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import re
+import sqlite3
 from collections.abc import Mapping
+from contextlib import closing
+from pathlib import Path
 
 from dinkster_security.principals import Principal
 
@@ -21,11 +25,21 @@ class MachineAccessPolicy:
         level: str = "this-computer-only",
         *,
         grants: Mapping[tuple[str | None, str], frozenset[str]] | None = None,
+        path: Path | None = None,
     ) -> None:
         if level not in ACCESS_LEVELS:
             raise ValueError("unknown machine access level")
         self.level = level
+        self._path = path
         self._grants: dict[tuple[str | None, str], frozenset[str]] = {}
+        if path is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(path)) as database, database:
+                database.execute(
+                    "CREATE TABLE IF NOT EXISTS machine_permissions ("
+                    "issuer TEXT NOT NULL, principal_id TEXT NOT NULL, permission TEXT NOT NULL, "
+                    "PRIMARY KEY (issuer, principal_id, permission))"
+                )
         for (issuer, principal_id), permissions in (grants or {}).items():
             self.set_permissions(issuer, principal_id, permissions)
 
@@ -34,6 +48,18 @@ class MachineAccessPolicy:
     ) -> None:
         if not principal_id or not permissions <= MACHINE_PERMISSIONS:
             raise ValueError("invalid machine permission grant")
+        if self._path is not None:
+            with closing(sqlite3.connect(self._path)) as database, database:
+                database.execute(
+                    "DELETE FROM machine_permissions WHERE issuer = ? AND principal_id = ?",
+                    (json.dumps(issuer), principal_id),
+                )
+                database.executemany(
+                    "INSERT INTO machine_permissions (issuer, principal_id, permission) "
+                    "VALUES (?, ?, ?)",
+                    [(json.dumps(issuer), principal_id, permission) for permission in permissions],
+                )
+            return
         self._grants[issuer, principal_id] = frozenset(permissions)
 
     def permissions_for(
@@ -48,6 +74,14 @@ class MachineAccessPolicy:
         if self.level == "open" or local_to_machine:
             return MACHINE_PERMISSIONS
         if self.level == "signed-in-people" and authenticated:
+            if self._path is not None:
+                with closing(sqlite3.connect(self._path)) as database:
+                    rows = database.execute(
+                        "SELECT permission FROM machine_permissions "
+                        "WHERE issuer = ? AND principal_id = ?",
+                        (json.dumps(principal.issuer), principal.principal_id),
+                    ).fetchall()
+                return frozenset(row[0] for row in rows)
             return self._grants.get((principal.issuer, principal.principal_id), frozenset())
         return frozenset()
 

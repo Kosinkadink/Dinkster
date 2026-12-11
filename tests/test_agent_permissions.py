@@ -23,23 +23,34 @@ from dinkster_server.auth import (
 from tests.async_scenarios import run_scenario
 
 
-def test_machine_grants_do_not_inherit_project_authority_or_another_issuer() -> None:
+@pytest.mark.parametrize("persistent", [False, True])
+def test_machine_grants_do_not_inherit_project_authority_or_another_issuer(
+    tmp_path: Path, persistent: bool
+) -> None:
     from dinkster_security.machine_access import MachineAccessPolicy
 
     person = Principal("person", {"project": frozenset({"settings:write"})}, issuer="issuer-a")
     anonymous = Principal("person", person.grants, local=True)
     other_issuer = Principal("person", person.grants, issuer="issuer-b")
-    policy = MachineAccessPolicy("signed-in-people")
+    path = tmp_path / "machine.db" if persistent else None
+    policy = MachineAccessPolicy("signed-in-people", path=path)
     for caller in (person, anonymous, other_issuer):
         assert not policy.permissions_for(caller, local_to_machine=False, authenticated=True)
     policy.set_permissions("issuer-a", "person", frozenset({"see-machine-details"}))
+    if persistent:
+        policy = MachineAccessPolicy("signed-in-people", path=path)
     assert policy.permissions_for(person, local_to_machine=False, authenticated=True) == frozenset(
         {"see-machine-details"}
     )
     assert not policy.permissions_for(person, local_to_machine=False, authenticated=False)
     assert not policy.permissions_for(other_issuer, local_to_machine=False, authenticated=True)
-    policy.set_permissions("issuer-a", "person", frozenset())
+    policy.set_permissions("issuer-b", "person", frozenset({"manage-storage"}))
+    writer = MachineAccessPolicy("signed-in-people", path=path) if persistent else policy
+    writer.set_permissions("issuer-a", "person", frozenset())
     assert not policy.permissions_for(person, local_to_machine=False, authenticated=True)
+    assert policy.permissions_for(
+        other_issuer, local_to_machine=False, authenticated=True
+    ) == frozenset({"manage-storage"})
     for level in ("locked", "this-computer-only"):
         restricted = MachineAccessPolicy(
             level, grants={("issuer-a", "person"): frozenset({"see-machine-details"})}
