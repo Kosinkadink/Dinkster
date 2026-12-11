@@ -622,7 +622,16 @@ def test_private_proxy_preserves_caller_and_rejects_direct_bypass(
 
     async def scenario() -> None:
         key = Ed25519PrivateKey.generate()
-        alice = Principal("alice", {"project-a": frozenset({"jobs:submit", "jobs:read"})})
+        alice = Principal(
+            "alice",
+            {
+                "project-a": frozenset(
+                    {"jobs:submit", "jobs:read", "sessions:read", "sessions:write"}
+                )
+            },
+            verified_jwt=True,
+            expires_at=time.time() + 3600,
+        )
         agent = replace(alice, principal_id="agent", kind="agent")
         auth = MappingAuthenticator({"alice-key": alice, "agent-key": agent})
         engine = TestClient(
@@ -634,6 +643,9 @@ def test_private_proxy_preserves_caller_and_rejects_direct_bypass(
                     forwarded_by=key.public_key().public_bytes_raw(),
                 )
             )
+        )
+        add_session_routes(
+            engine.app, SessionService(), principal_for=principal_for, resolve_scope=resolve_scope
         )
         await engine.start_server()
         link = EngineLink(state="ready", base_url=str(engine.make_url("")))
@@ -678,6 +690,35 @@ def test_private_proxy_preserves_caller_and_rejects_direct_bypass(
                 "/api/jobs", json=submit_body(echo_graph(), ["s"], scope="project-b", jobId="no")
             )
             assert response.status == 403
+
+            created = await public.post(
+                "/api/sessions",
+                json={"scope": "project-a", "documentId": "document", "snapshot": {}},
+            )
+            assert created.status == 201, await created.text()
+            session_id = (await created.json())["sessionId"]
+            minted = await public.post(
+                "/api/auth/delegations",
+                json={"scope": "project-a", "sessionId": session_id, "displayName": "Editor"},
+            )
+            assert minted.status == 201, await minted.text()
+            delegation = await minted.json()
+            delegated_headers = {"Authorization": "Bearer " + delegation["token"]}
+            path = f"/api/sessions/{session_id}"
+            snapshot = await public.get(path + "/snapshot", headers=delegated_headers)
+            assert snapshot.status == 200, await snapshot.text()
+            assert (
+                await public.get("/api/sessions/other/snapshot", headers=delegated_headers)
+            ).status == 403
+            session_ticket = await public.post("/api/auth/ws-ticket", headers=delegated_headers)
+            assert session_ticket.status == 200
+            async with public.ws_connect(
+                path + "/events?ticket=" + (await session_ticket.json())["ticket"],
+                headers={"Authorization": ""},
+            ) as session_ws:
+                assert not session_ws.closed
+            assert (await public.delete("/api/auth/delegations/" + delegation["id"])).status == 200
+            assert (await public.get(path + "/snapshot", headers=delegated_headers)).status == 403
 
             link.state = "starting"
             ticket_response = await public.post("/api/auth/ws-ticket")

@@ -1298,11 +1298,11 @@ def install_auth(
             if len(known) >= 4096 and raw.principal_id not in known:
                 known.pop(next(iter(known)))
             known[raw.principal_id] = raw
-        if raw.session_id is not None and (
-            request.path != "/api/auth/ws-ticket"
-            and request.match_info.get("session_id") != raw.session_id
-        ):
-            return web.json_response({"error": "delegation-session-required"}, status=403)
+        if raw.session_id is not None and request.path != "/api/auth/ws-ticket":
+            # A proxy's catch-all has no session_id route parameter.
+            session_path = re.match(r"/api/sessions/([^/]+)(?:/|$)", request.path)
+            if session_path is None or session_path[1] != raw.session_id:
+                return web.json_response({"error": "delegation-session-required"}, status=403)
 
         capability = (route_capabilities or {}).get(
             (request.method, cast(str, canonical))
