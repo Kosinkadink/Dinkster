@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import ipaddress
 import json
 import math
 import re
@@ -27,9 +28,17 @@ from typing import Protocol, cast
 
 from aiohttp import web
 from aiohttp.web_urldispatcher import ResourceRoute, SystemRoute
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from dinkster_library import LibraryClient, LibraryError
 from dinkster_security.principals import Principal as Principal
 from dinkster_token_verifier import TokenVerifier  # pyright: ignore[reportMissingTypeStubs]
+
+from .forwarding import (
+    CALLER_HEADER,
+    ForwardedCaller,
+    sign_caller,
+    verify_caller,
+)
 
 _BEARER_TOKEN = re.compile(r"[A-Za-z0-9\-._~+/]+=*")
 _DELEGATION_TOKEN_PREFIX = "dinkster_delegate_"
@@ -379,10 +388,42 @@ LOCAL_PRINCIPAL = Principal(
 )
 PRINCIPAL_KEY: web.RequestKey[Principal] = web.RequestKey("dinkster_principal")
 _RAW_PRINCIPAL_KEY: web.RequestKey[Principal] = web.RequestKey("dinkster_raw_principal")
+_FORWARDED_CALLER_KEY: web.RequestKey[ForwardedCaller] = web.RequestKey("forwarded_caller")
+_LOCAL_CALLER_KEY: web.RequestKey[bool] = web.RequestKey("local_caller")
+_FORWARD_SIGNER_KEY: web.AppKey[Ed25519PrivateKey] = web.AppKey("forward_signer")
+
+
+def forwarding_headers(request: web.Request) -> dict[str, str]:
+    """Replace private caller headers with this entry's signed resolved authority."""
+    headers = {k: v for k, v in request.headers.items() if k.lower() != CALLER_HEADER.lower()}
+    key = request.app.get(_FORWARD_SIGNER_KEY)
+    if key is not None:
+        forwarded = request.get(_FORWARDED_CALLER_KEY)
+        headers = {
+            k: v
+            for k, v in headers.items()
+            if k.lower() not in {"authorization", "cookie", "x-dinkster-actor-kind"}
+        }
+        headers[CALLER_HEADER] = sign_caller(
+            key,
+            principal_for(request),
+            method=request.method,
+            target=request.rel_url.raw_path_qs,
+            local_to_machine=request[_LOCAL_CALLER_KEY],
+            expires_at=forwarded.expires_at if forwarded is not None else None,
+        )
+    return headers
 
 
 def principal_for(request: web.Request) -> Principal:
     """Read the request-bound principal; there is no ambient identity."""
+    forwarded = request.get(_FORWARDED_CALLER_KEY)
+    if forwarded is not None:
+        principal = forwarded.principal
+        deadline = min(forwarded.expires_at, principal.expires_at or forwarded.expires_at)
+        if time.time() >= deadline:
+            return replace(principal, grants={}, authorization_error="authorization-expired")
+        return principal
     principal = request[PRINCIPAL_KEY]
     if principal is LOCAL_PRINCIPAL:
         return principal
@@ -930,7 +971,7 @@ DELEGATIONS_KEY: web.AppKey[DelegationStore] = web.AppKey("delegations")
 
 async def handle_delegations(request: web.Request) -> web.Response:
     principal = principal_for(request)
-    if principal.kind != "human" or principal is LOCAL_PRINCIPAL:
+    if principal.kind != "human" or principal == LOCAL_PRINCIPAL:
         return web.json_response({"error": "authenticated-human-session-required"}, status=403)
     store = request.app[DELEGATIONS_KEY]
     if request.method == "GET":
@@ -987,6 +1028,8 @@ def required_capability(method: str, path: str) -> str | object | None:
     read = method in {"GET", "HEAD"}
     if (method, path) in SINGLE_ENGINE_ACTIONS:
         return "jobs:submit"
+    if read and path == "/api/health":
+        return _AUTHENTICATED
     if read and (
         path in _CATALOG_PATHS or any(path.startswith(prefix) for prefix in _CATALOG_PREFIXES)
     ):
@@ -1082,8 +1125,12 @@ def install_auth(
     federated_asset_paths: frozenset[str] = frozenset(),
     permission_store: PrincipalPermissionStore | None = None,
     user_session_freshness_seconds: float = 600,
+    forwarded_by: bytes | None = None,
+    forward_to: Ed25519PrivateKey | None = None,
 ) -> None:
     """Attach one principal per request and enforce route capabilities."""
+    if forward_to is not None:
+        app[_FORWARD_SIGNER_KEY] = forward_to
     app[WS_TICKETS_KEY] = WebSocketTicketStore()
     store = permission_store or PrincipalPermissionStore()
     app[PRINCIPAL_PERMISSIONS_KEY] = store
@@ -1108,13 +1155,40 @@ def install_auth(
         resource = route.resource if isinstance(route, ResourceRoute) else None
         canonical = resource.canonical if resource is not None else None
         is_media_ingest = request.method == "POST" and canonical == "/api/assets/media"
+        forwarded = None
+        if forwarded_by is not None:
+            try:
+                headers = request.headers.getall(CALLER_HEADER, [])
+                if len(headers) != 1:
+                    raise ValueError("missing forwarded caller")
+                forwarded = verify_caller(
+                    forwarded_by,
+                    headers[0],
+                    method=request.method,
+                    target=request.rel_url.raw_path_qs,
+                )
+            except (ValueError, TypeError, KeyError):
+                return web.json_response({"error": "invalid-forwarded-caller"}, status=403)
+            request[_FORWARDED_CALLER_KEY] = forwarded
+            request[_LOCAL_CALLER_KEY] = forwarded.local_to_machine
+        else:
+            peer = request.transport.get_extra_info("peername") if request.transport else None
+            try:
+                request[_LOCAL_CALLER_KEY] = (
+                    bool(peer) and ipaddress.ip_address(peer[0]).is_loopback
+                )
+            except ValueError:
+                request[_LOCAL_CALLER_KEY] = False
         browser = request.app.get(BROWSER_AUTH_KEY)
         browser_principal = (
             browser.authenticate(request)
-            if browser is not None and "Authorization" not in request.headers
+            if forwarded is None and browser is not None and "Authorization" not in request.headers
             else None
         )
-        if browser_principal is not None:
+        if forwarded is not None:
+            request[_RAW_PRINCIPAL_KEY] = forwarded.principal
+            request[PRINCIPAL_KEY] = forwarded.principal
+        elif browser_principal is not None:
             if (
                 request.headers.get("Upgrade", "").lower() == "websocket"
                 and "ticket" in request.query
@@ -1137,8 +1211,12 @@ def install_auth(
                 local = request.app[WS_TICKETS_KEY].redeem(request.query.get("ticket", "")) or local
             request[PRINCIPAL_KEY] = local
             request[_RAW_PRINCIPAL_KEY] = local
-        elif request.path == "/api/health":
-            return await handler(request)
+        elif request.method in {"GET", "HEAD"} and request.path == "/api/health":
+            # Public health still crosses private hops with a signed identity,
+            # without granting the probe authority over any project.
+            anonymous = Principal("anonymous-health", {})
+            request[PRINCIPAL_KEY] = anonymous
+            request[_RAW_PRINCIPAL_KEY] = anonymous
         else:
             scheme, separator, token = request.headers.get("Authorization", "").partition(" ")
             principal = None
@@ -1192,10 +1270,11 @@ def install_auth(
             request[PRINCIPAL_KEY] = store.apply(principal)
 
         raw = request[_RAW_PRINCIPAL_KEY]
-        if raw.browser_session_id is not None and browser_principal is None:
+        if forwarded is None and raw.browser_session_id is not None and browser_principal is None:
             return web.json_response({"error": "account-session-ended"}, status=401)
         if (
-            authenticator is not None
+            forwarded is None
+            and authenticator is not None
             and raw.kind != "agent"
             and request.headers.get("X-Dinkster-Actor-Kind") == "agent"
         ):
@@ -1230,7 +1309,7 @@ def install_auth(
             )
         if (
             capability is None
-            and authenticator is not None
+            and (authenticator is not None or forwarded_by is not None)
             and not isinstance(request.match_info.route, SystemRoute)
         ):
             return web.json_response(

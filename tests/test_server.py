@@ -608,6 +608,93 @@ def test_authentication_failures_are_structured_and_never_echo_tokens() -> None:
     run_scenario(scenario())
 
 
+def test_private_proxy_preserves_caller_and_rejects_direct_bypass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+    from types import SimpleNamespace
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dinkster_security import forwarding
+    from dinkster_security.auth import install_auth
+    from dinkster_supervisor import EngineLink, create_supervisor_app
+    from yarl import URL
+
+    async def scenario() -> None:
+        key = Ed25519PrivateKey.generate()
+        alice = Principal("alice", {"project-a": frozenset({"jobs:submit", "jobs:read"})})
+        auth = MappingAuthenticator({"alice-key": alice})
+        engine = TestClient(
+            TestServer(
+                create_app(
+                    make_engine,
+                    SCHEMAS,
+                    authenticator=auth,
+                    forwarded_by=key.public_key().public_bytes_raw(),
+                )
+            )
+        )
+        await engine.start_server()
+        entry = create_supervisor_app(EngineLink(state="ready", base_url=str(engine.make_url(""))))
+        install_auth(entry, auth, forward_to=key)
+        public = TestClient(TestServer(entry), headers={"Authorization": "Bearer alice-key"})
+        await public.start_server()
+        try:
+            response = await public.get("/api/health", headers={"Authorization": ""})
+            assert response.status == 200, await response.text()
+            assert (await engine.get("/api/health")).status == 403
+            forged = forwarding.sign_caller(
+                Ed25519PrivateKey.generate(),
+                Principal("attacker", {"project-b": frozenset({"jobs:submit"})}, local=True),
+                method="POST",
+                target="/api/jobs",
+                local_to_machine=True,
+            )
+            body = submit_body(echo_graph(), ["s"], scope="project-a")
+            for headers in (
+                {},
+                {"Authorization": "Bearer alice-key"},
+                {forwarding.CALLER_HEADER: forged},
+            ):
+                response = await engine.post("/api/jobs", json=body, headers=headers)
+                assert response.status == 403
+                assert await response.json() == {"error": "invalid-forwarded-caller"}
+
+            response = await public.post(
+                "/api/jobs", json=body, headers={forwarding.CALLER_HEADER: forged}
+            )
+            assert response.status == 202, await response.text()
+            result = await response.json()
+            assert result["scope"] == "project-a"
+            assert result["submittedBy"] == {"principalId": "alice", "kind": "human"}
+            response = await public.get(URL("/api/jobs?scope=project%2Da", encoded=True))
+            assert response.status == 200, await response.text()
+            response = await public.post(
+                "/api/jobs", json=submit_body(echo_graph(), ["s"], scope="project-b", jobId="no")
+            )
+            assert response.status == 403
+
+            signed = forwarding.sign_caller(
+                key, alice, method="GET", target="/api/jobs", local_to_machine=False
+            )
+            headers = {forwarding.CALLER_HEADER: signed}
+            response = await engine.get("/api/jobs", headers=headers)
+            assert response.status == 200
+            assert [(job["jobId"], job["scope"]) for job in (await response.json())["jobs"]] == [
+                ("j1", "project-a")
+            ]
+            assert (await engine.get("/api/jobs?scope=project-b", headers=headers)).status == 403
+            assert (await engine.post("/api/jobs", json=body, headers=headers)).status == 403
+            with monkeypatch.context() as clock:
+                clock.setattr(forwarding, "time", SimpleNamespace(time=lambda: time.time() + 31))
+                assert (await engine.get("/api/jobs", headers=headers)).status == 403
+        finally:
+            await public.close()
+            await engine.close()
+
+    run_scenario(scenario())
+
+
 def test_missing_capability_is_403_for_every_route_family() -> None:
     routes = (
         ("POST", "/api/jobs", "jobs:submit"),

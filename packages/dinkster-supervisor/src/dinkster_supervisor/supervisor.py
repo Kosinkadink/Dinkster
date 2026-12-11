@@ -101,6 +101,7 @@ from uuid import uuid4
 import aiohttp
 from aiohttp import WSMsgType, web
 from aiohttp.web_log import AccessLogger
+from yarl import URL
 
 from .environment_process import complete_process, process_lifetime
 from .process_family import ProcessFamily
@@ -669,6 +670,8 @@ def _not_ready(link: EngineLink) -> web.Response:
 
 
 async def proxy_to_engine(request: web.Request) -> web.StreamResponse:
+    from dinkster_security.auth import forwarding_headers
+
     link = request.app[LINK_KEY]
     if link.state != "ready":
         return _not_ready(link)
@@ -676,9 +679,11 @@ async def proxy_to_engine(request: web.Request) -> web.StreamResponse:
         return await _proxy_ws(request, link)
 
     session = request.app[SESSION_KEY]
-    url = link.base_url + str(request.rel_url)
+    url = URL(link.base_url + request.rel_url.raw_path_qs, encoded=True)
     headers = {
-        name: value for name, value in request.headers.items() if name.lower() not in _HOP_BY_HOP
+        name: value
+        for name, value in forwarding_headers(request).items()
+        if name.lower() not in _HOP_BY_HOP
     }
     replayable = request.method in {"GET", "HEAD", "OPTIONS"}
     data = (
@@ -745,16 +750,18 @@ async def proxy_to_engine(request: web.Request) -> web.StreamResponse:
 
 async def _proxy_ws(request: web.Request, link: EngineLink) -> web.WebSocketResponse:
     """Proxy engine events and frontend development sockets; close both sides together."""
+    from dinkster_security.auth import forwarding_headers
+
     protocols = tuple(
         value.strip()
         for value in request.headers.get("Sec-WebSocket-Protocol", "").split(",")
         if value.strip()
     )
     session = request.app[SESSION_KEY]
-    url = link.base_url + str(request.rel_url)
+    url = URL(link.base_url + request.rel_url.raw_path_qs, encoded=True)
     headers = {
         name: value
-        for name, value in request.headers.items()
+        for name, value in forwarding_headers(request).items()
         if name.lower() not in _HOP_BY_HOP and not name.lower().startswith("sec-websocket-")
     }
     try:

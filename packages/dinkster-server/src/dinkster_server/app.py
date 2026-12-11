@@ -5179,6 +5179,7 @@ def create_app(
     response_compression: bool = False,
     runtime_offline: bool = False,
     authenticator: Authenticator | None = None,
+    forwarded_by: bytes | None = None,
     principal_permissions: PrincipalPermissionStore | None = None,
     user_session_freshness_seconds: float = 600,
     library: ServerLibrary | None = None,
@@ -5754,6 +5755,7 @@ def create_app(
         federated_asset_paths=federated_paths,
         permission_store=permission_store,
         user_session_freshness_seconds=user_session_freshness_seconds,
+        forwarded_by=forwarded_by,
     )
     app.router.add_get("/api/health", handle_health)
     app.router.add_post("/api/auth/ws-ticket", handle_ws_ticket)
