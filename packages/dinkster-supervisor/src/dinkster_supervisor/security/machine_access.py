@@ -144,6 +144,7 @@ class MachineAccessPolicy:
 
 
 _MACHINE_ROUTES = {
+    ("GET", "/api/settings"): "see-machine-details",
     ("GET", "/api/models/providers/huggingface"): "see-machine-details",
     ("PUT", "/api/models/providers/huggingface"): "manage-access",
     ("DELETE", "/api/models/providers/huggingface"): "manage-access",
@@ -198,6 +199,8 @@ _MACHINE_ROUTES = {
     ("GET", "/supervisor/setup/active"): "see-machine-details",
 }
 _MACHINE_ROUTE_PATTERNS = {
+    ("PUT", r"/api/settings/[^/]+"): "control-engine",
+    ("DELETE", r"/api/settings/[^/]+"): "control-engine",
     ("GET", r"/api/models/locations/[^/]+/children"): "see-machine-details",
     ("POST", r"/memory/reserve/[^/]+/renew"): "control-engine",
     ("DELETE", r"/memory/reserve/[^/]+"): "control-engine",

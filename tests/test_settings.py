@@ -490,6 +490,62 @@ def test_settings_put_permission_validation_and_happy_path_matrix() -> None:
     run_scenario(scenario())
 
 
+def test_settings_machine_read_and_control_permissions_are_independent() -> None:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dinkster_security.forwarding import CALLER_HEADER, sign_caller
+
+    async def scenario() -> None:
+        signer = Ed25519PrivateKey.generate()
+        runtime = settings(granted=frozenset({"jobs"}))
+        app = create_app(
+            make_engine,
+            SCHEMAS,
+            settings=runtime,
+            forwarded_by=signer.public_key().public_bytes_raw(),
+        )
+        async with TestClient(TestServer(app)) as client:
+            for permissions in (set(), {"see-machine-details"}, {"control-engine"}):
+                principal = Principal(
+                    "person",
+                    {}
+                    if permissions
+                    else {"local": frozenset({"settings:read", "settings:write"})},
+                    machine_permissions=frozenset(permissions),
+                )
+                for method, path in (
+                    ("GET", "/api/settings"),
+                    ("PUT", "/api/settings/jobs"),
+                    ("DELETE", "/api/settings/jobs"),
+                ):
+                    response = await client.request(
+                        method,
+                        path,
+                        json={"maxRunningJobs": 2} if method == "PUT" else None,
+                        headers={
+                            CALLER_HEADER: sign_caller(
+                                signer,
+                                principal,
+                                method=method,
+                                target=path,
+                                local_to_machine=False,
+                                machine_access_enabled=True,
+                            )
+                        },
+                    )
+                    allowed = (
+                        "see-machine-details" if method == "GET" else "control-engine"
+                    ) in permissions
+                    assert response.status == (200 if allowed else 403)
+                    if method == "GET" and allowed:
+                        assert (await response.json())["settings"]["jobs"]["value"] == {
+                            "maxRunningJobs": 1
+                        }
+                    expected = 2 if allowed and method == "PUT" else 1
+                    assert runtime.section("jobs")["value"] == {"maxRunningJobs": expected}
+
+    run_scenario(scenario())
+
+
 def test_settings_write_rbac_composes_with_operator_category_grants() -> None:
     async def scenario() -> None:
         granted_runtime = settings(granted=frozenset({"jobs"}))
