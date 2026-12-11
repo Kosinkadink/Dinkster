@@ -235,8 +235,8 @@ def _element(element_id: bytes, payload: bytes) -> bytes:
     return element_id + _vint(len(payload)) + payload
 
 
-def _webm_container(track: bytes) -> bytes:
-    ebml = _element(b"\x1aE\xdf\xa3", _element(b"B\x82", b"webm"))
+def _webm_container(track: bytes, *, doc_type: bytes = b"webm") -> bytes:
+    ebml = _element(b"\x1aE\xdf\xa3", _element(b"B\x82", doc_type))
     info = _element(
         b"\x15I\xa9f",
         _element(b"M\x80", b"dinkster") + _element(b"WA", b"dinkster"),
@@ -247,14 +247,14 @@ def _webm_container(track: bytes) -> bytes:
     return ebml + segment
 
 
-def _video_webm_track() -> bytes:
+def _video_webm_track(*, codec: bytes = b"V_VP9") -> bytes:
     video = _element(b"\xe0", _element(b"\xb0", b"\x01") + _element(b"\xba", b"\x01"))
     return _element(
         b"\xae",
         _element(b"\xd7", b"\x01")
         + _element(b"s\xc5", b"\x01")
         + _element(b"\x83", b"\x01")
-        + _element(b"\x86", b"V_VP9")
+        + _element(b"\x86", codec)
         + video,
     )
 
@@ -415,6 +415,32 @@ def test_classify_media_uses_webm_track_type_and_rejects_trackless_container() -
     )
     with pytest.raises(AssetError):
         classify_media(_webm_container(b""))
+
+
+@pytest.mark.parametrize(
+    ("doc_type", "codec", "media_type"),
+    [
+        (b"webm\x00", b"V_VP8", "video/webm"),
+        (b"webm", b"V_VP8\x00", "video/webm"),
+        (b"webm\x00ignored", b"V_VP8\x00ignored", "video/webm"),
+        (b"matroska\x00", b"V_FFV1\x00", "video/x-matroska"),
+        (b"webmore\x00", b"V_VP8\x00", None),
+        (b"webm\x00", b"V_VP8more\x00", None),
+    ],
+)
+def test_classify_media_honors_ebml_string_termination(
+    tmp_path: Path, doc_type: bytes, codec: bytes, media_type: str | None
+) -> None:
+    data = _webm_container(_video_webm_track(codec=codec), doc_type=doc_type)
+    path = tmp_path / "chosen-video"
+    path.write_bytes(data)
+    for classify in (lambda: classify_media(data), lambda: classify_media_file(path)):
+        if media_type is None:
+            with pytest.raises(AssetError):
+                classify()
+        else:
+            extension = "mkv" if media_type == "video/x-matroska" else "webm"
+            assert classify() == MediaClassification("media/video", media_type, extension)
 
 
 def test_classify_media_accepts_speex_and_flac_ogg_identification() -> None:
@@ -2363,6 +2389,7 @@ def test_media_ingest_accepts_every_canonical_format(
         ("matroska", "ffv1", "video/x-matroska", "mkv"),
         ("matroska", "ffv1", "video/matroska", "mkv"),
         ("mp4", "libx264", "video/mp4", "mp4"),
+        ("webm", "libvpx", "video/webm", "webm"),
     ],
 )
 def test_chosen_video_has_facts_and_browser_pictures_without_execution(
@@ -2383,6 +2410,15 @@ def test_chosen_video_has_facts_and_browser_pictures_without_execution(
         for packet in stream.encode():
             output.mux(packet)
     data = source.getvalue()
+    if container == "webm":
+        # Grow only the EBML header; Segment-relative seek offsets stay valid.
+        assert 0x80 <= data[4] < 0xFE
+        header_end = 5 + (data[4] & 0x7F)
+        header = data[5:header_end].replace(
+            _element(b"B\x82", b"webm"), _element(b"B\x82", b"webm\x00"), 1
+        )
+        assert len(header) == header_end - 4
+        data = _element(b"\x1aE\xdf\xa3", header) + data[header_end:]
 
     async def scenario() -> None:
         client, library = await _media_client(tmp_path)
