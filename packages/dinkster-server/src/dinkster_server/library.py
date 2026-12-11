@@ -66,6 +66,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import math
 import os
 import re
@@ -1282,6 +1283,7 @@ async def _ingest_file_upload(
                 else None,
             )
         except (AssetError, OSError, sqlite3.Error):
+            logging.getLogger(__name__).exception("Media upload storage publication failed")
             return error(
                 503,
                 "storage_unavailable",
