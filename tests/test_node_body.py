@@ -1343,7 +1343,23 @@ def test_number_shape_pairs_round_trip_in_a_choice_without_storing_the_known_val
         "test.resize",
         body=(
             Input("input", TypeExpr.concrete("IMAGE")),
-            Choice("size", options=(Option("pixels", rows=(width, height)),)),
+            Choice(
+                "size",
+                options=(
+                    Option(
+                        "pixels",
+                        rows=(
+                            width,
+                            height,
+                            Choice(
+                                "fit",
+                                options=(Option("stretch"), Option("crop")),
+                                disabled=Formula("(width == 0) != (height == 0)"),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
         ),
     )
     wire = schema_to_wire(schema)

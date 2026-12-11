@@ -2532,6 +2532,8 @@ def body_row_to_wire(row: body.BodyRow | body.Use, wire_version: int) -> dict[st
         return wire
     if isinstance(row, body.Choice):
         wire = _common_to_wire(row, {"kind": "choice", "id": row.id})
+        if row.disabled is not False:
+            wire["disabled"] = _formula_to_wire(row.disabled)
         wire["options"] = [
             {
                 "key": option.key,
@@ -2730,6 +2732,7 @@ def body_row_from_wire(data: dict[str, Any], wire_version: int) -> body.BodyRow 
             "default",
             "required",
             "hidden",
+            "disabled",
             "onEdit",
         }
         _reject_unknown_fields(rest, frozenset(allowed), "choice")
@@ -2759,6 +2762,9 @@ def body_row_from_wire(data: dict[str, Any], wire_version: int) -> body.BodyRow 
             else _expect_str(rest["default"], "choice.default"),
             required=_expect_bool(rest.get("required", True), "choice.required"),
             hidden=_expect_bool(rest.get("hidden", False), "choice.hidden"),
+            disabled=cast(
+                "Any", _formula_from_wire(rest.get("disabled", False), "choice.disabled")
+            ),
             on_edit=_steps_from_wire(rest.get("onEdit", []), "choice.onEdit", wire_version),
             **cast("Any", _common_from_wire(rest, "choice")),
         )

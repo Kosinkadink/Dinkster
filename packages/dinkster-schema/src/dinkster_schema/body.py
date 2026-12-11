@@ -1139,6 +1139,7 @@ class Choice:
     label: str = ""
     tooltip: str = ""
     visible: FlagOrFormula = True
+    disabled: FlagOrFormula = False
     on_edit: tuple[Step, ...] = ()
     """Steps the host applies with the user's own change of the choice."""
 
@@ -1159,6 +1160,7 @@ class Choice:
         if not self.required and self.default is not None:
             raise ValueError(f"choice {self.id}: {_OPTIONAL_CHOICE_DEFAULT}")
         check_flag_or_formula(self.visible, f"choice {self.id} visible")
+        check_flag_or_formula(self.disabled, f"choice {self.id} disabled")
 
     def option(self, key: str) -> Option | None:
         for option in self.options:
