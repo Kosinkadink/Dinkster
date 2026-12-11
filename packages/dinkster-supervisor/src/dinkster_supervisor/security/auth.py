@@ -41,6 +41,7 @@ from .forwarding import (
     sign_caller,
     verify_caller,
 )
+from .machine_access import MachineAccessPolicy, required_machine_permission
 
 _BEARER_TOKEN = re.compile(r"[A-Za-z0-9\-._~+/]+=*")
 _DELEGATION_TOKEN_PREFIX = "dinkster_delegate_"
@@ -392,6 +393,8 @@ PRINCIPAL_KEY: web.RequestKey[Principal] = web.RequestKey("dinkster_principal")
 _RAW_PRINCIPAL_KEY: web.RequestKey[Principal] = web.RequestKey("dinkster_raw_principal")
 _FORWARDED_CALLER_KEY: web.RequestKey[ForwardedCaller] = web.RequestKey("forwarded_caller")
 _LOCAL_CALLER_KEY: web.RequestKey[bool] = web.RequestKey("local_caller")
+_CREDENTIAL_CALLER_KEY: web.RequestKey[bool] = web.RequestKey("credential_caller")
+_MACHINE_ACCESS_KEY: web.AppKey[MachineAccessPolicy] = web.AppKey("machine_access")
 _FORWARD_SIGNER_KEY: web.AppKey[Ed25519PrivateKey] = web.AppKey("forward_signer")
 
 
@@ -429,6 +432,25 @@ def require_current_forwarding_authority(request: web.Request) -> None:
 
 
 def principal_for(request: web.Request) -> Principal:
+    """Read current resource and machine authority from the entry's caller."""
+    principal = _resource_principal_for(request)
+    policy = request.app.get(_MACHINE_ACCESS_KEY)
+    if policy is None or _FORWARDED_CALLER_KEY in request:
+        return principal
+    permissions: frozenset[str] = (
+        policy.permissions_for(
+            principal,
+            local_to_machine=request[_LOCAL_CALLER_KEY],
+            authenticated=request[_CREDENTIAL_CALLER_KEY],
+        )
+        if principal.authorization_error is None
+        and (principal.expires_at is None or principal.expires_at > time.time())
+        else frozenset()
+    )
+    return replace(principal, machine_permissions=permissions)
+
+
+def _resource_principal_for(request: web.Request) -> Principal:
     """Read the request-bound principal; there is no ambient identity."""
     forwarded = request.get(_FORWARDED_CALLER_KEY)
     if forwarded is not None:
@@ -1141,8 +1163,11 @@ def install_auth(
     user_session_freshness_seconds: float = 600,
     forwarded_by: bytes | None = None,
     forward_to: Ed25519PrivateKey | None = None,
+    machine_access: MachineAccessPolicy | None = None,
 ) -> None:
     """Attach one principal per request and enforce route capabilities."""
+    if machine_access is not None:
+        app[_MACHINE_ACCESS_KEY] = machine_access
     if forward_to is not None:
         app[_FORWARD_SIGNER_KEY] = forward_to
     app[WS_TICKETS_KEY] = WebSocketTicketStore()
@@ -1170,6 +1195,7 @@ def install_auth(
         resource = route.resource if isinstance(route, ResourceRoute) else None
         canonical = resource.canonical if resource is not None else None
         is_media_ingest = request.method == "POST" and canonical == "/api/assets/media"
+        request[_CREDENTIAL_CALLER_KEY] = False
         forwarded = None
         if forwarded_by is not None:
             try:
@@ -1204,6 +1230,7 @@ def install_auth(
             request[_RAW_PRINCIPAL_KEY] = forwarded.principal
             request[PRINCIPAL_KEY] = forwarded.principal
         elif browser_principal is not None:
+            request[_CREDENTIAL_CALLER_KEY] = True
             if (
                 request.headers.get("Upgrade", "").lower() == "websocket"
                 and "ticket" in request.query
@@ -1233,6 +1260,7 @@ def install_auth(
             request[PRINCIPAL_KEY] = anonymous
             request[_RAW_PRINCIPAL_KEY] = anonymous
         else:
+            request[_CREDENTIAL_CALLER_KEY] = True
             scheme, separator, token = request.headers.get("Authorization", "").partition(" ")
             principal = None
             if separator and scheme.lower() == "bearer" and _BEARER_TOKEN.fullmatch(token):
@@ -1312,6 +1340,20 @@ def install_auth(
         ) or required_capability(request.method, request.path)
         principal = principal_for(request)
         request[PRINCIPAL_KEY] = principal
+        machine_permission = required_machine_permission(request.method, request.path)
+        if machine_permission is not None and (machine_access is not None or forwarded is not None):
+            if machine_permission not in principal.machine_permissions:
+                return web.json_response(
+                    {"error": "machine-permission-required", "permission": machine_permission},
+                    status=403,
+                )
+            capability = _AUTHENTICATED
+        if (
+            machine_access is not None
+            and machine_access.level == "locked"
+            and (request.method, request.path) in SINGLE_ENGINE_ACTIONS
+        ):
+            return web.json_response({"error": "single-engine-action-required"}, status=403)
         if principal.authorization_error is not None:
             error: dict[str, object] = {"error": principal.authorization_error}
             if (
@@ -1327,7 +1369,9 @@ def install_auth(
             )
         if (
             capability is None
-            and (authenticator is not None or forwarded_by is not None)
+            and (
+                authenticator is not None or forwarded_by is not None or machine_access is not None
+            )
             and not isinstance(request.match_info.route, SystemRoute)
         ):
             return web.json_response(

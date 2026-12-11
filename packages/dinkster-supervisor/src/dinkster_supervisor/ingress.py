@@ -20,6 +20,7 @@ from yarl import URL
 if TYPE_CHECKING:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from dinkster_security.auth import Authenticator, PrincipalPermissionStore
+    from dinkster_security.machine_access import MachineAccessPolicy
 
 from .leases import LeaseStore, LeaseStoreError
 from .limits import (
@@ -661,6 +662,7 @@ def create_ingress_app(
     authenticator: Authenticator | None = None,
     principal_permissions: PrincipalPermissionStore | None = None,
     forward_to: Ed25519PrivateKey | None = None,
+    machine_access: MachineAccessPolicy | None = None,
 ) -> web.Application:
     if not members or primary not in members:
         raise ValueError("ingress members must be non-empty and contain the primary")
@@ -700,11 +702,15 @@ def create_ingress_app(
             return await handler(request)
 
         app.middlewares.append(browser_boundary)
-    if authenticator is not None or forward_to is not None:
+    if authenticator is not None or forward_to is not None or machine_access is not None:
         from dinkster_security.auth import install_auth
 
         install_auth(
-            app, authenticator, permission_store=principal_permissions, forward_to=forward_to
+            app,
+            authenticator,
+            permission_store=principal_permissions,
+            forward_to=forward_to,
+            machine_access=machine_access,
         )
     app.router.add_get("/supervisor/status", _status)
     app.router.add_route(

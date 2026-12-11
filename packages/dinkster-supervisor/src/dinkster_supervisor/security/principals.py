@@ -24,6 +24,7 @@ class Principal:
     browser_session_id: str | None = None
     issuer: str | None = None
     """The identity issuer that verified ``principal_id``; None when an operator named it."""
+    machine_permissions: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         if not self.principal_id:
@@ -32,6 +33,7 @@ class Principal:
             raise ValueError("kind must be 'human' or 'agent'")
         frozen = {scope: frozenset(capabilities) for scope, capabilities in self.grants.items()}
         object.__setattr__(self, "grants", MappingProxyType(frozen))
+        object.__setattr__(self, "machine_permissions", frozenset(self.machine_permissions))
 
     def allows(self, capability: str) -> bool:
         """Authorize a route when any scope grants the capability."""

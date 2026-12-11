@@ -317,6 +317,7 @@ from dinkster_schema import (
 from dinkster_schema.body import numeric_limit_diagnostics
 from dinkster_schema.model import schema_type_atoms
 from dinkster_schema.reporting import EncodedPreviewArtifact, ImageDocumentArtifact
+from dinkster_security.machine_access import MachineAccessPolicy
 from dinkster_values import (
     CORE_COMBO,
     CORE_STRING,
@@ -5179,6 +5180,7 @@ def create_app(
     runtime_offline: bool = False,
     authenticator: Authenticator | None = None,
     forwarded_by: bytes | None = None,
+    machine_access: MachineAccessPolicy | None = None,
     principal_permissions: PrincipalPermissionStore | None = None,
     user_session_freshness_seconds: float = 600,
     library: ServerLibrary | None = None,
@@ -5755,6 +5757,7 @@ def create_app(
         permission_store=permission_store,
         user_session_freshness_seconds=user_session_freshness_seconds,
         forwarded_by=forwarded_by,
+        machine_access=machine_access,
     )
     app.router.add_get("/api/health", handle_health)
     add_principal_routes(app, authenticator, permission_store)

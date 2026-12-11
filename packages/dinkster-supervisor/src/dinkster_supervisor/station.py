@@ -49,6 +49,7 @@ import contextlib
 import logging
 import os
 import sys
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -57,6 +58,7 @@ from aiohttp import web
 
 if TYPE_CHECKING:
     from dinkster_security.auth import Authenticator, PrincipalPermissionStore
+    from dinkster_security.machine_access import MachineAccessPolicy
 
 from .ingress import IngressMember, create_ingress_app
 from .installs import (
@@ -199,17 +201,39 @@ def create_station_app(
     allow_origins: tuple[str, ...] = (),
     authenticator: Authenticator | None = None,
     principal_permissions: PrincipalPermissionStore | None = None,
+    machine_access: MachineAccessPolicy | None = None,
 ) -> web.Application:
     """The management surface. Proxies nothing - install engines answer on
     their own ports through the ordinary supervisor app."""
     app = web.Application()
     app[MANAGED_KEY] = managed
     install_host_validation(app, (host, *allow_hosts))
+    if machine_access is not None:
+
+        @web.middleware
+        async def browser_boundary(
+            request: web.Request,
+            handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
+        ) -> web.StreamResponse:
+            origins = request.headers.getall("Origin", [])
+            if origins and (
+                len(origins) != 1
+                or origins[0] not in {*allow_origins, f"{request.scheme}://{request.host}"}
+            ):
+                return web.json_response({"error": "origin-not-allowed"}, status=403)
+            return await handler(request)
+
+        app.middlewares.append(browser_boundary)
     install_cors(app, frozenset(allow_origins))
-    if authenticator is not None:
+    if authenticator is not None or machine_access is not None:
         from dinkster_security.auth import install_auth
 
-        install_auth(app, authenticator, permission_store=principal_permissions)
+        install_auth(
+            app,
+            authenticator,
+            permission_store=principal_permissions,
+            machine_access=machine_access,
+        )
     app.router.add_get(STATUS_PATH, _handle_station_status)
     app.router.add_get("/supervisor/installs", _handle_installs)
     app.router.add_post("/supervisor/installs/{name}/start", _handle_start)
@@ -246,6 +270,7 @@ async def start_station(
     ingress: IngressDef | None = None,
     authenticator: Authenticator | None = None,
     principal_permissions: PrincipalPermissionStore | None = None,
+    machine_access: MachineAccessPolicy | None = None,
 ) -> Station:
     """Bind the management port and every install's port, then autostart
     the installs that ask for it. Every port answers immediately; a
@@ -270,7 +295,7 @@ async def start_station(
     ):
         raise InstallsError("ingress members and primary must name configured installs")
     entry_signer = None
-    if authenticator is not None:
+    if authenticator is not None or machine_access is not None:
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
         from dinkster_security.auth import PrincipalPermissionStore
 
@@ -305,6 +330,7 @@ async def start_station(
                 allow_origins=allow_origins,
                 authenticator=authenticator,
                 principal_permissions=principal_permissions,
+                machine_access=machine_access,
             ),
             port,
         )
@@ -319,6 +345,7 @@ async def start_station(
                     authenticator=authenticator,
                     principal_permissions=principal_permissions,
                     forward_to=entry_signer,
+                    machine_access=machine_access,
                 ),
                 entry.install.port,
             )
@@ -339,6 +366,7 @@ async def start_station(
                     authenticator=authenticator,
                     principal_permissions=principal_permissions,
                     forward_to=entry_signer,
+                    machine_access=machine_access,
                 ),
                 ingress.port,
             )

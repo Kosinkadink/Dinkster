@@ -110,6 +110,7 @@ from .process_family import ProcessFamily
 if TYPE_CHECKING:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from dinkster_security.auth import Authenticator, PrincipalPermissionStore
+    from dinkster_security.machine_access import MachineAccessPolicy
 
 __all__ = [
     "PROTOCOL_VERSION",
@@ -859,6 +860,7 @@ def create_supervisor_app(
     principal_permissions: PrincipalPermissionStore | None = None,
     forwarded_by: bytes | None = None,
     forward_to: Ed25519PrivateKey | None = None,
+    machine_access: MachineAccessPolicy | None = None,
 ) -> web.Application:
     """The supervisor's HTTP surface over an EngineLink. Process management
     is the caller's (main() wires an EngineProcess; tests drive the link
@@ -893,7 +895,7 @@ def create_supervisor_app(
     app[SHUTDOWN_TOKEN_KEY] = shutdown_token
     app[SHUTDOWN_KEY] = shutdown
     install_host_validation(app, (host, *allow_hosts))
-    if validate_origins or forward_to is not None:
+    if validate_origins or forward_to is not None or machine_access is not None:
 
         @web.middleware
         async def browser_boundary(
@@ -910,7 +912,12 @@ def create_supervisor_app(
 
         app.middlewares.append(browser_boundary)
     install_cors(app, app[CORS_KEY])
-    if authenticator is not None or forwarded_by is not None or forward_to is not None:
+    if (
+        authenticator is not None
+        or forwarded_by is not None
+        or forward_to is not None
+        or machine_access is not None
+    ):
         from dinkster_security.auth import install_auth
 
         install_auth(
@@ -919,6 +926,7 @@ def create_supervisor_app(
             permission_store=principal_permissions,
             forwarded_by=forwarded_by,
             forward_to=forward_to,
+            machine_access=machine_access,
         )
 
     async def manage_session(app: web.Application) -> None:

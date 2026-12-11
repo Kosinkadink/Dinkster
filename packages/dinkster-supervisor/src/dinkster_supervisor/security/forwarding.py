@@ -38,6 +38,7 @@ def sign_caller(
     """Sign the resolved caller, never headers supplied by the public client."""
     record = {field.name: getattr(principal, field.name) for field in fields(Principal)}
     record["grants"] = {scope: sorted(grants) for scope, grants in principal.grants.items()}
+    record["machine_permissions"] = sorted(principal.machine_permissions)
     envelope = sign_envelope(
         {
             "format": _FORMAT,

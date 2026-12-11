@@ -36,6 +36,65 @@ from multidict import CIMultiDict
 from tests.async_scenarios import run_scenario
 
 
+@pytest.mark.parametrize("level", ["locked", "this-computer-only", "signed-in-people", "open"])
+def test_machine_access_keeps_ordinary_use_separate_from_local_management(level: str) -> None:
+    from dinkster_security.auth import Principal, StaticBearerAuthenticator
+    from dinkster_security.machine_access import MachineAccessPolicy
+
+    async def scenario() -> None:
+        app = create_supervisor_app(
+            EngineLink(state="stopped"),
+            machine_access=MachineAccessPolicy(level),
+        )
+        async with TestClient(TestServer(app)) as client:
+            response = await client.get("/supervisor/status")
+            assert response.status == (403 if level == "locked" else 200)
+            if level == "locked":
+                assert await response.json() == {
+                    "error": "machine-permission-required",
+                    "permission": "see-machine-details",
+                }
+            else:
+                assert (await response.json())["state"] == "stopped"
+            response = await client.get("/api/jobs")
+            assert response.status == 503
+            assert (await response.json())["error"] == "engine-not-ready"
+            response = await client.post("/memory/free")
+            assert response.status == (403 if level == "locked" else 503)
+            response = await client.post(
+                "/supervisor/restart", headers={"Origin": "https://untrusted.example"}
+            )
+            assert response.status == 403
+            assert (await response.json())["error"] == "origin-not-allowed"
+            response = await client.post("/api/not-classified")
+            assert response.status == 403
+            assert (await response.json())["error"] == "authorization-policy-missing"
+        protected = create_supervisor_app(
+            EngineLink(state="stopped"),
+            machine_access=MachineAccessPolicy(level),
+            authenticator=StaticBearerAuthenticator(
+                {
+                    "reader-key": Principal(
+                        "reader", {"project": frozenset({"jobs:read"})}, kind="agent"
+                    )
+                }
+            ),
+        )
+        async with TestClient(TestServer(protected)) as client:
+            for headers in ({}, {"Authorization": "Bearer invalid-key"}):
+                response = await client.get("/api/jobs", headers=headers)
+                assert response.status == 401
+            response = await client.get(
+                "/supervisor/status", headers={"Authorization": "Bearer reader-key"}
+            )
+            assert response.status == 403
+            response = await client.get("/api/jobs", headers={"Authorization": "Bearer reader-key"})
+            assert response.status == 503
+            assert (await response.json())["error"] == "engine-not-ready"
+
+    run_scenario(scenario())
+
+
 def make_engine_app() -> web.Application:
     """A stand-in engine: enough surface to prove the proxy is transparent
     (JSON, echo with query/body/headers, streaming, 404s, WebSocket)."""

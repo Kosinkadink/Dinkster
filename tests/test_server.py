@@ -3482,7 +3482,10 @@ def test_lease_ttl_expiry_frees_reservation_over_http() -> None:
 
 
 @pytest.mark.parametrize("kind", ["human", "agent"])
-def test_memory_shed_and_cache_trim(kind: str) -> None:
+@pytest.mark.parametrize("level", ["locked", "this-computer-only"])
+def test_memory_shed_and_cache_trim(kind: str, level: str) -> None:
+    from dinkster_security.machine_access import MachineAccessPolicy
+
     async def scenario() -> None:
         governor = MemoryGovernor({"ram": 100})
         cache = TrimmableCache("ram", 40)
@@ -3496,7 +3499,13 @@ def test_memory_shed_and_cache_trim(kind: str) -> None:
                 "runner": Principal("runner", {"scope": reads | {"jobs:submit"}}, kind=kind),
             }
         )
-        app = create_app(make_engine, SCHEMAS, governor=governor, authenticator=authenticator)
+        app = create_app(
+            make_engine,
+            SCHEMAS,
+            governor=governor,
+            authenticator=authenticator,
+            machine_access=MachineAccessPolicy(level),
+        )
         client = TestClient(TestServer(app), headers={"Authorization": "Bearer runner"})
         await client.start_server()
         try:
@@ -3510,6 +3519,14 @@ def test_memory_shed_and_cache_trim(kind: str) -> None:
                 )
                 assert response.status == 403, await response.text()
                 assert (cache.holding, pool.holding) == (40, 30)
+                if level == "locked":
+                    response = await client.post(path, json=request)
+                    assert response.status == 403
+                    assert (await response.json())["error"] == "single-engine-action-required"
+                    assert (cache.holding, pool.holding) == (40, 30)
+
+            if level == "locked":
+                return
 
             # Consumer names are discoverable through status.
             data = await (await client.get("/memory/status")).json()

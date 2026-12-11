@@ -242,6 +242,7 @@ from .supervisor import (
 if TYPE_CHECKING:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from dinkster_security.auth import Authenticator
+    from dinkster_security.machine_access import MachineAccessPolicy
 
 __all__ = [
     "DEFAULT_PORT",
@@ -2404,6 +2405,7 @@ def create_home_app(
     open_folder: OpenFolder | None = None,
     authenticator: Authenticator | None = None,
     forward_to: Ed25519PrivateKey | None = None,
+    machine_access: MachineAccessPolicy | None = None,
 ) -> web.Application:
     """The process's web app for one of its addresses.
 
@@ -2457,10 +2459,10 @@ def create_home_app(
 
     app.middlewares.append(browser_boundary)
     install_cors(app, app[CORS_KEY])
-    if authenticator is not None or forward_to is not None:
+    if authenticator is not None or forward_to is not None or machine_access is not None:
         from dinkster_security.auth import install_auth
 
-        install_auth(app, authenticator, forward_to=forward_to)
+        install_auth(app, authenticator, forward_to=forward_to, machine_access=machine_access)
 
     async def disconnect_engine_clients() -> None:
         # Clients of the previous engine reconnect to whichever engine is open now.

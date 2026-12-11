@@ -23,6 +23,34 @@ from dinkster_server.auth import (
 from tests.async_scenarios import run_scenario
 
 
+def test_machine_grants_do_not_inherit_project_authority_or_another_issuer() -> None:
+    from dinkster_security.machine_access import MachineAccessPolicy
+
+    person = Principal("person", {"project": frozenset({"settings:write"})}, issuer="issuer-a")
+    anonymous = Principal("person", person.grants, local=True)
+    other_issuer = Principal("person", person.grants, issuer="issuer-b")
+    policy = MachineAccessPolicy("signed-in-people")
+    for caller in (person, anonymous, other_issuer):
+        assert not policy.permissions_for(caller, local_to_machine=False, authenticated=True)
+    policy.set_permissions("issuer-a", "person", frozenset({"see-machine-details"}))
+    assert policy.permissions_for(person, local_to_machine=False, authenticated=True) == frozenset(
+        {"see-machine-details"}
+    )
+    assert not policy.permissions_for(person, local_to_machine=False, authenticated=False)
+    assert not policy.permissions_for(other_issuer, local_to_machine=False, authenticated=True)
+    policy.set_permissions("issuer-a", "person", frozenset())
+    assert not policy.permissions_for(person, local_to_machine=False, authenticated=True)
+    for level in ("locked", "this-computer-only"):
+        restricted = MachineAccessPolicy(
+            level, grants={("issuer-a", "person"): frozenset({"see-machine-details"})}
+        )
+        assert not restricted.permissions_for(person, local_to_machine=False, authenticated=True)
+    opened = MachineAccessPolicy("open")
+    assert "control-engine" in opened.permissions_for(
+        anonymous, local_to_machine=False, authenticated=False
+    )
+
+
 def _authenticator(*, include_limited: bool = False) -> StaticBearerAuthenticator:
     principals = {
         "agent-token": Principal(
