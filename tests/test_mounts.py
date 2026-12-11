@@ -1379,7 +1379,9 @@ def test_mounts_api_exposes_scan_progress(tmp_path: Path, monkeypatch: pytest.Mo
         ws = await client.ws_connect("/api/events?clientId=scan-progress")
         try:
             with executing_workflow():
-                scan = asyncio.create_task(service.scan(client.server.app, "models"))
+                scan = asyncio.create_task(
+                    service.scan(cast(TestServer, client.server).app, "models")
+                )
                 async with asyncio.timeout(5):
                     while True:
                         rows = (await (await client.get("/api/mounts")).json())["mounts"]
