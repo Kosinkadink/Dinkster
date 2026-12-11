@@ -18,11 +18,14 @@ def test_saved_warning_rules_migrate_once_preserving_explicit_choices(
     allowed = {"commercial": "allow", "non-commercial": "allow", "unknown": "allow"}
     old_defaults = {"commercial": "allow", "non-commercial": "warn", "unknown": "warn"}
     custom = {"commercial": "warn", "non-commercial": "refuse", "unknown": "allow"}
+    explicit = {"commercial": "refuse", "non-commercial": "allow", "unknown": "refuse"}
     source = LicenseSource("huggingface", "publisher/model", "a" * 40, "weights", "cc-by-nc-4.0")
-    for name, saved, expected in (
-        ("fresh", None, allowed),
-        ("old-defaults", old_defaults, allowed),
-        ("configured", custom, {**custom, "commercial": "allow"}),
+    for name, saved, expected, version, revision in (
+        ("fresh", None, allowed, 0, 0),
+        ("old-defaults", old_defaults, allowed, 0, 8),
+        ("configured", custom, {**custom, "commercial": "allow"}, 0, 8),
+        ("upgraded-configured", custom, {**custom, "commercial": "allow"}, 1, 8),
+        ("explicit", explicit, explicit, 1, 7),
     ):
         home = tmp_path / name
         home.mkdir()
@@ -33,10 +36,11 @@ def test_saved_warning_rules_migrate_once_preserving_explicit_choices(
                     "CREATE TABLE rules (id INTEGER PRIMARY KEY, revision INTEGER, actions TEXT)"
                 )
                 connection.execute("INSERT INTO rules VALUES (1, 7, ?)", (json.dumps(saved),))
+                connection.execute(f"PRAGMA user_version={version}")
         rules = ModelLicenseRules()
         settings = rules.settings()
         assert settings["rules"] == expected
-        assert settings["revision"] == (0 if saved is None else 8)
+        assert settings["revision"] == revision
         assert ModelLicenseRules().settings() == settings
         assert rules.decision(source, "weights", "alice")["permitted"] == (
             expected["non-commercial"] == "allow"

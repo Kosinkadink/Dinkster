@@ -3649,6 +3649,7 @@ def test_shared_credential_revocation_stops_stream_before_eof(
         size=len(payload),
         license="unknown",
     )
+
     @contextmanager
     def respond(_url: str, *, huggingface_token: str | None = None):
         assert huggingface_token == token
