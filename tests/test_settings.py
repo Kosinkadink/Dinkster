@@ -490,9 +490,14 @@ def test_settings_put_permission_validation_and_happy_path_matrix() -> None:
     run_scenario(scenario())
 
 
-def test_settings_machine_read_and_control_permissions_are_independent() -> None:
+def test_settings_machine_read_and_control_permissions_are_independent(tmp_path: Path) -> None:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dinkster_protocol import PackSettingField, PackSettingsSchema
     from dinkster_security.forwarding import CALLER_HEADER, sign_caller
+    from dinkster_server import PackInfo
+    from dinkster_server.pack_settings import PackSettingsStore
+
+    schema = PackSettingsSchema({"maxRunningJobs": PackSettingField("integer", 1, "Job limit")})
 
     async def scenario() -> None:
         signer = Ed25519PrivateKey.generate()
@@ -501,6 +506,8 @@ def test_settings_machine_read_and_control_permissions_are_independent() -> None
             make_engine,
             SCHEMAS,
             settings=runtime,
+            packs={"example": PackInfo("Example", settings_schema=schema)},
+            pack_settings_root=tmp_path,
             forwarded_by=signer.public_key().public_bytes_raw(),
         )
         async with TestClient(TestServer(app)) as client:
@@ -516,6 +523,8 @@ def test_settings_machine_read_and_control_permissions_are_independent() -> None
                     ("GET", "/api/settings"),
                     ("PUT", "/api/settings/jobs"),
                     ("DELETE", "/api/settings/jobs"),
+                    ("GET", "/api/packs/example/settings"),
+                    ("PUT", "/api/packs/example/settings"),
                 ):
                     response = await client.request(
                         method,
@@ -536,6 +545,14 @@ def test_settings_machine_read_and_control_permissions_are_independent() -> None
                         "see-machine-details" if method == "GET" else "control-engine"
                     ) in permissions
                     assert response.status == (200 if allowed else 403)
+                    if path == "/api/packs/example/settings":
+                        expected = 2 if allowed and method == "PUT" else 1
+                        assert PackSettingsStore(tmp_path).read("example", schema) == {
+                            "maxRunningJobs": expected
+                        }
+                        if method == "GET" and allowed:
+                            assert (await response.json())["values"] == {"maxRunningJobs": 1}
+                        continue
                     if method == "GET" and allowed:
                         assert (await response.json())["settings"]["jobs"]["value"] == {
                             "maxRunningJobs": 1

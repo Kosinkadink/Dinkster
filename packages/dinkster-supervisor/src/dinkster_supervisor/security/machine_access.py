@@ -199,6 +199,8 @@ _MACHINE_ROUTES = {
     ("GET", "/supervisor/setup/active"): "see-machine-details",
 }
 _MACHINE_ROUTE_PATTERNS = {
+    ("GET", r"/api/packs/[^/]+/settings"): "see-machine-details",
+    ("PUT", r"/api/packs/[^/]+/settings"): "control-engine",
     ("PUT", r"/api/settings/[^/]+"): "control-engine",
     ("DELETE", r"/api/settings/[^/]+"): "control-engine",
     ("GET", r"/api/models/locations/[^/]+/children"): "see-machine-details",
