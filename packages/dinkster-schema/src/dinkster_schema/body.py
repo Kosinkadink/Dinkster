@@ -950,6 +950,16 @@ class State:
 
 
 @dataclass(frozen=True)
+class Preview:
+    """Place the node's preview among its rows; the value's kind decides its shape."""
+
+    id: str = "preview"
+
+    def __post_init__(self) -> None:
+        check_layout_id(self.id, "preview id")
+
+
+@dataclass(frozen=True)
 class Note:
     """Read-only text, usually a formula. ``unknown`` is shown while the formula is unknown."""
 
@@ -1390,6 +1400,7 @@ type BodyRow = (
     | Note
     | Button
     | Editor
+    | Preview
 )
 """A row of a body."""
 
@@ -1432,6 +1443,7 @@ class _BodyCheck:
 
     def __init__(self) -> None:
         self.boxes = 0
+        self.preview = False
 
     def box(self, depth: int, what: str) -> None:
         self.boxes += 1
@@ -1453,6 +1465,10 @@ class _BodyCheck:
         shared: dict[str, BodyRow],
     ) -> None:
         for row in rows:
+            if isinstance(row, Preview):
+                if depth != 0 or self.preview:
+                    raise ValueError("a body may place one Preview, at the top level")
+                self.preview = True
             if isinstance(row, Use):
                 self.use(row, shared, where)
                 continue

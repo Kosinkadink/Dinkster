@@ -1398,7 +1398,7 @@ def _signature_rows(
             found.extend(_signature_rows(row.rows, schema, strip))
             continue
         if (
-            isinstance(row, (body.Note, body.Button, body.Editor))
+            isinstance(row, (body.Note, body.Button, body.Editor, body.Preview))
             or (isinstance(row, body.State) and not row.part_of_run)
             or (isinstance(row, Input) and not row.sent)
         ):
@@ -2443,6 +2443,8 @@ def _use_from_wire(data: dict[str, Any], wire_version: int) -> body.Use:
 def body_row_to_wire(row: body.BodyRow | body.Use, wire_version: int) -> dict[str, object]:
     if isinstance(row, body.Use):
         return _use_to_wire(row, wire_version)
+    if isinstance(row, body.Preview):
+        return {"kind": "preview", "id": row.id}
     if isinstance(row, Input):
         return {"kind": "input", **_input_entry_to_wire(row, wire_version)}
     if isinstance(row, Output):
@@ -2595,6 +2597,9 @@ def body_row_from_wire(data: dict[str, Any], wire_version: int) -> body.BodyRow 
     rest = {key: value for key, value in data.items() if key != "kind"}
     if kind == "use":
         return _use_from_wire(data, wire_version)
+    if kind == "preview":
+        _reject_unknown_fields(rest, frozenset({"id"}), "preview")
+        return body.Preview(_expect_str(rest.get("id"), "preview.id"))
     if kind == "input":
         return _input_entry_from_wire(rest, wire_version)
     if kind == "output":
