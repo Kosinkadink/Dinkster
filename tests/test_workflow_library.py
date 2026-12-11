@@ -3151,6 +3151,79 @@ def test_project_run_settlement_survives_cancellation(
     run_scenario(scenario())
 
 
+def test_library_mutations_require_write_in_the_selected_scope(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        library = ServerLibrary(AssetVault(tmp_path / "vault"), LibraryStore(tmp_path / "library"))
+        authenticator = StaticBearerAuthenticator(
+            {
+                "owner": Principal(
+                    "owner",
+                    {
+                        scope: frozenset({"assets:read", "assets:write"})
+                        for scope in ("own", "other")
+                    },
+                ),
+                "editor": Principal(
+                    "editor",
+                    {
+                        "own": frozenset({"assets:read", "assets:write"}),
+                        "other": frozenset({"assets:read"}),
+                    },
+                ),
+            }
+        )
+        app = create_app(make_engine, SCHEMAS, library=library, authenticator=authenticator)
+        owner = {"Authorization": "Bearer owner"}
+        editor = {"Authorization": "Bearer editor"}
+        async with TestClient(TestServer(app)) as client:
+            for scope in ("other", "own"):
+                payload = ('{"scope":"' + scope + '"}').encode()
+                response = await client.post(
+                    "/api/assets", params={"scope": scope}, data=payload, headers=owner
+                )
+                assert response.status == 201
+                digest = (await response.json())["digest"]
+                body = {
+                    "scope": scope,
+                    "digest": digest,
+                    "name": "Original",
+                    "mediaType": WORKFLOW_MEDIA_TYPE,
+                }
+                response = await client.post("/api/library", json=body, headers=owner)
+                assert response.status == 201
+                record = await response.json()
+                for method, path, mutation in (
+                    ("POST", "/api/library", body | {"name": "Another"}),
+                    (
+                        "PATCH",
+                        "/api/library/" + record["id"],
+                        {"scope": scope, "revision": record["revision"], "name": "Changed"},
+                    ),
+                    ("DELETE", "/api/library/" + record["id"] + "?scope=" + scope, None),
+                ):
+                    response = await client.request(method, path, json=mutation, headers=editor)
+                    expected = (
+                        {"POST": 201, "PATCH": 200, "DELETE": 204}[method]
+                        if scope == "own"
+                        else 403
+                    )
+                    assert response.status == expected, await response.text()
+                    listing = await (
+                        await client.get("/api/library", params={"scope": scope}, headers=owner)
+                    ).json()
+                    if scope == "other":
+                        assert listing["records"] == [record]
+                    elif method == "DELETE":
+                        assert [item["name"] for item in listing["records"]] == ["Another"]
+                response = await client.get(
+                    f"/api/assets/{digest}", params={"scope": scope}, headers=editor
+                )
+                assert response.status == 200
+                assert await response.read() == payload
+
+    run_scenario(scenario())
+
+
 def test_project_http_routes_enforce_read_and_write_permissions(tmp_path: Path) -> None:
     from dinkster_library import LibraryClient
     from dinkster_server.auth import Principal, StaticBearerAuthenticator

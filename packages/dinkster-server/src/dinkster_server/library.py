@@ -2054,7 +2054,7 @@ def _unwrap_library_error(exc: BaseException, *, mutating: bool = False) -> web.
 async def handle_library_create(request: web.Request) -> web.Response:
     library = request.app[LIBRARY_KEY]
     body = await json_body(request)
-    scope = _require_scope(body.get("scope"))
+    scope = resolve_scope(principal_for(request), "assets:write", _require_scope(body.get("scope")))
     digest = body.get("digest")
     if not isinstance(digest, str) or not is_digest(digest):
         return _json_error(400, "digest must be 'blake3:<64 hex>'")
@@ -2185,7 +2185,7 @@ async def handle_library_get(request: web.Request) -> web.Response:
 async def handle_library_update(request: web.Request) -> web.Response:
     library = request.app[LIBRARY_KEY]
     body = await json_body(request)
-    scope = _require_scope(body.get("scope"))
+    scope = resolve_scope(principal_for(request), "assets:write", _require_scope(body.get("scope")))
     revision = body.get("revision")
     if not isinstance(revision, int) or isinstance(revision, bool):
         return _json_error(400, "revision is required (optimistic concurrency)")
@@ -2271,7 +2271,9 @@ async def handle_library_update(request: web.Request) -> web.Response:
 
 async def handle_library_delete(request: web.Request) -> web.Response:
     library = request.app[LIBRARY_KEY]
-    scope = _require_scope(request.query.get("scope"))
+    scope = resolve_scope(
+        principal_for(request), "assets:write", _require_scope(request.query.get("scope"))
+    )
     from dinkster_library import LibraryError
 
     try:
