@@ -677,6 +677,88 @@ def test_resolver_management_and_filename_guess_api(
     run_scenario(scenario())
 
 
+def test_resolver_machine_permissions_protect_persisted_subscriptions(tmp_path: Path) -> None:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dinkster_security.forwarding import CALLER_HEADER, sign_caller
+    from dinkster_server import Principal
+
+    source = tmp_path / "index.json"
+    write_document(source, resolver_document(resolver_entry()))
+    provenance = ProvenanceStore(tmp_path / "provenance.json")
+    store = ResolverSubscriptionStore(tmp_path / "subscriptions.json", provenance)
+
+    async def scenario() -> None:
+        signer = Ed25519PrivateKey.generate()
+        app = create_app(
+            make_engine,
+            SCHEMAS,
+            settings=resolver_settings(),
+            forwarded_by=signer.public_key().public_bytes_raw(),
+        )
+        add_resolver_index_routes(app, store)
+        async with TestClient(TestServer(app)) as client:
+
+            async def call(
+                method: str, path: str, permission: str, body: dict[str, object] | None = None
+            ):
+                principal = Principal(
+                    "person",
+                    {"local": frozenset({"assets:read", "assets:write"})},
+                    machine_permissions=frozenset({permission}) if permission else frozenset(),
+                )
+                return await client.request(
+                    method,
+                    path,
+                    json=body,
+                    headers={
+                        CALLER_HEADER: sign_caller(
+                            signer,
+                            principal,
+                            method=method,
+                            target=path,
+                            local_to_machine=False,
+                            machine_access_enabled=True,
+                        )
+                    },
+                )
+
+            path = "/api/assets/resolver-indexes"
+            for permission in ("", "see-machine-details"):
+                assert (await call("POST", path, permission, {"source": str(source)})).status == 403
+                assert store.subscriptions() == ()
+            response = await call("POST", path, "manage-storage", {"source": str(source)})
+            assert response.status == 201, await response.text()
+            subscription = await response.json()
+            assert provenance.sources(MODEL_DIGEST) == (
+                "https://models.example/default.safetensors",
+            )
+            assert (await call("GET", path, "manage-storage")).status == 403
+            response = await call("GET", path, "see-machine-details")
+            assert response.status == 200
+            assert (await response.json())["subscriptions"][0]["source"] == str(source)
+
+            write_document(source, resolver_document(resolver_entry(digest=OTHER_DIGEST)))
+            for permission in ("", "see-machine-details"):
+                assert (await call("POST", path + "/refresh", permission, {})).status == 403
+                assert provenance.sources(OTHER_DIGEST) == ()
+                assert (
+                    await call("DELETE", path + "/" + subscription["id"], permission)
+                ).status == 403
+                assert len(store.subscriptions()) == 1
+            assert (await call("POST", path + "/refresh", "manage-storage", {})).status == 200
+            assert provenance.sources(MODEL_DIGEST) == ()
+            assert provenance.sources(OTHER_DIGEST) == (
+                "https://models.example/default.safetensors",
+            )
+            assert (
+                await call("DELETE", path + "/" + subscription["id"], "manage-storage")
+            ).status == 200
+            assert store.subscriptions() == ()
+            assert provenance.sources(OTHER_DIGEST) == ()
+
+    run_scenario(scenario())
+
+
 def test_resolver_api_refreshes_local_subscriptions_on_startup(tmp_path: Path) -> None:
     source = tmp_path / "index.json"
     write_document(source, resolver_document(resolver_entry()))
