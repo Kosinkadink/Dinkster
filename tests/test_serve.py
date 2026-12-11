@@ -2044,55 +2044,6 @@ runpy.run_module("dinkster_library", run_name="__main__")
                 bases = [f"http://127.0.0.1:{port}" for port in (first_port, second_port)]
                 await submit_job(bases[1], "peer unfinished work")
                 async with aiohttp.ClientSession() as session:
-                    with LibraryClient(library) as helper:
-                        grants = helper.call("folders.grants.get")["folders"]
-                        helper.call(
-                            "folders.grants.patch",
-                            revision=grants["revision"],
-                            patch={"mounts": {"inspected": {"path": str(folder), "mode": "read"}}},
-                        )
-                    async with session.get(bases[1] + "/api/models/settings") as response:
-                        assert response.status == 200, await response.text()
-                        before = await response.json()
-                    with FileLock(gate):
-                        inspection = asyncio.ensure_future(
-                            session.get(bases[0] + "/api/mounts/inspected/removal")
-                        )
-                        try:
-                            async with asyncio.timeout(15):
-                                while not entered.exists():
-                                    await asyncio.sleep(0.01)
-                            async with session.get(bases[1] + "/api/models/settings") as response:
-                                assert response.status == 200, await response.text()
-                                assert (await response.json())["settings"] == before["settings"]
-                            settings = {**before["settings"], "readFoldersWhileRunning": True}
-                            async with session.put(
-                                bases[1] + "/api/models/settings",
-                                json={"settings": settings, "revision": before["revision"]},
-                            ) as response:
-                                assert response.status == 200, await response.text()
-                                saved = await response.json()
-                                assert saved["settings"] == settings
-                            assert not inspection.done()
-                        except BaseException:
-                            inspection.cancel()
-                            await asyncio.gather(inspection, return_exceptions=True)
-                            raise
-                    async with await inspection as response:
-                        assert response.status == 200, await response.text()
-                        rows = (await response.json())["folders"]
-                        inspected = next(row for row in rows if row["id"] == "inspected")
-                        assert inspected["files"] == 1
-                        assert inspected["bytes"] == len(b"shared contents")
-                    for base in bases:
-                        async with session.get(base + "/api/models/settings") as response:
-                            assert response.status == 200, await response.text()
-                            assert (await response.json())["settings"] == settings
-                    async with session.put(
-                        bases[0] + "/api/models/settings",
-                        json={"settings": before["settings"], "revision": before["revision"]},
-                    ) as response:
-                        assert response.status == 409, await response.text()
                     for base in bases:
                         async with session.get(
                             base + "/api/jobs/shared-client/same-key"
@@ -2154,6 +2105,55 @@ runpy.run_module("dinkster_library", run_name="__main__")
                             changed(first_socket, {"project"}),
                             changed(second_socket, {"project"}),
                         )
+                    with LibraryClient(library) as helper:
+                        grants = helper.call("folders.grants.get")["folders"]
+                        helper.call(
+                            "folders.grants.patch",
+                            revision=grants["revision"],
+                            patch={"mounts": {"inspected": {"path": str(folder), "mode": "read"}}},
+                        )
+                    async with session.get(bases[1] + "/api/models/settings") as response:
+                        assert response.status == 200, await response.text()
+                        before = await response.json()
+                    with FileLock(gate):
+                        inspection = asyncio.ensure_future(
+                            session.get(bases[0] + "/api/mounts/inspected/removal")
+                        )
+                        try:
+                            async with asyncio.timeout(15):
+                                while not entered.exists():
+                                    await asyncio.sleep(0.01)
+                            async with session.get(bases[1] + "/api/models/settings") as response:
+                                assert response.status == 200, await response.text()
+                                assert (await response.json())["settings"] == before["settings"]
+                            settings = {**before["settings"], "readFoldersWhileRunning": True}
+                            async with session.put(
+                                bases[1] + "/api/models/settings",
+                                json={"settings": settings, "revision": before["revision"]},
+                            ) as response:
+                                assert response.status == 200, await response.text()
+                                saved = await response.json()
+                                assert saved["settings"] == settings
+                            assert not inspection.done()
+                        except BaseException:
+                            inspection.cancel()
+                            await asyncio.gather(inspection, return_exceptions=True)
+                            raise
+                    async with await inspection as response:
+                        assert response.status == 200, await response.text()
+                        rows = (await response.json())["folders"]
+                        inspected = next(row for row in rows if row["id"] == "inspected")
+                        assert inspected["files"] == 1
+                        assert inspected["bytes"] == len(b"shared contents")
+                    for base in bases:
+                        async with session.get(base + "/api/models/settings") as response:
+                            assert response.status == 200, await response.text()
+                            assert (await response.json())["settings"] == settings
+                    async with session.put(
+                        bases[0] + "/api/models/settings",
+                        json={"settings": before["settings"], "revision": before["revision"]},
+                    ) as response:
+                        assert response.status == 409, await response.text()
                     alpha, beta = await asyncio.gather(
                         save(bases[0], "Alpha workflow"), save(bases[1], "Beta workflow")
                     )
