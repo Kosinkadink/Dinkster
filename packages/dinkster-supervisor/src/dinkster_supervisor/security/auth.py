@@ -36,6 +36,16 @@ _DELEGATION_TOKEN_PREFIX = "dinkster_delegate_"
 _AUTHENTICATED = object()
 WS_TICKET_TTL_SECONDS = 30
 
+SINGLE_ENGINE_ACTIONS = frozenset(
+    {
+        ("POST", "/memory/shed"),
+        ("POST", "/memory/free"),
+        ("POST", "/cache/trim"),
+        ("POST", "/api/generation/models/load"),
+        ("POST", "/api/generation/models/unload"),
+    }
+)
+
 CAPABILITIES = frozenset(
     {
         "jobs:submit",
@@ -975,6 +985,8 @@ _CATALOG_PREFIXES = ("/api/choices/", "/api/packs/", "/packs/")
 def required_capability(method: str, path: str) -> str | object | None:
     """Map the existing HTTP route matrix onto the frozen vocabulary."""
     read = method in {"GET", "HEAD"}
+    if (method, path) in SINGLE_ENGINE_ACTIONS:
+        return "jobs:submit"
     if read and (
         path in _CATALOG_PATHS or any(path.startswith(prefix) for prefix in _CATALOG_PREFIXES)
     ):
@@ -993,8 +1005,6 @@ def required_capability(method: str, path: str) -> str | object | None:
         return "jobs:cancel" if method == "DELETE" else "jobs:read"
     if path in {"/api/generation/models", "/v1/models"}:
         return _AUTHENTICATED
-    if path in {"/api/generation/models/load", "/api/generation/models/unload"}:
-        return "jobs:submit"
     if path.startswith("/api/generation/sessions/"):
         return "sessions:write"
     if path == "/api/generation" or path in {
@@ -1025,8 +1035,6 @@ def required_capability(method: str, path: str) -> str | object | None:
         return "sessions:read" if read else "sessions:write"
     if path.startswith("/api/queue"):
         return "queue:control"
-    if method == "POST" and path in {"/memory/shed", "/memory/free", "/cache/trim"}:
-        return "jobs:submit"
     if path.startswith("/memory"):
         return "memory:read"
     if path.startswith("/cache"):

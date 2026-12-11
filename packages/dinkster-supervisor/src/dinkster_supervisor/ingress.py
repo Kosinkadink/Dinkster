@@ -23,6 +23,7 @@ from .limits import (
     INGRESS_EVENT_QUEUE_LIMIT_BYTES,
     INGRESS_JOB_SUBMISSION_LIMIT_BYTES,
 )
+from .security.auth import SINGLE_ENGINE_ACTIONS
 from .supervisor import EngineLink, install_cors, install_host_validation
 
 
@@ -640,8 +641,19 @@ def create_ingress_app(
         raise ValueError("ingress members must be non-empty and contain the primary")
     if any(name != member.owner_id for name, member in members.items()):
         raise ValueError("ingress member keys must match their owner ids")
+
+    @web.middleware
+    async def single_engine_actions(
+        request: web.Request,
+        handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
+    ) -> web.StreamResponse:
+        if (request.method, request.path) in SINGLE_ENGINE_ACTIONS:
+            return web.json_response({"error": "single-engine-action-required"}, status=403)
+        return await handler(request)
+
     app = web.Application(
-        middlewares=[_ownership_errors], client_max_size=INGRESS_CLIENT_MAX_SIZE_BYTES
+        middlewares=[_ownership_errors, single_engine_actions],
+        client_max_size=INGRESS_CLIENT_MAX_SIZE_BYTES,
     )
     app[MEMBERS_KEY], app[PRIMARY_KEY], app[STORE_KEY] = dict(members), primary, store
     app.cleanup_ctx.append(_session)

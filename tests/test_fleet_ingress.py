@@ -425,6 +425,16 @@ def test_exact_primary_and_local_route_matrix(tmp_path: Path) -> None:
             assert response.status == 200
             assert (await response.json())["engine"] == "alpha"
             for route in (
+                "/memory/shed",
+                "/memory/free",
+                "/cache/trim",
+                "/api/generation/models/load",
+                "/api/generation/models/unload",
+            ):
+                response = await client.post(route, json={})
+                assert response.status == 403, (route, await response.text())
+                assert await response.json() == {"error": "single-engine-action-required"}
+            for route in (
                 "/api/compat/comfy/prompt",
                 "/api/compat/comfy/prompt?dryRun=1",
                 "/api/compat/comfy/prompt/extra",
