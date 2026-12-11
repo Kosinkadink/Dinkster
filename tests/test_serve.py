@@ -1911,12 +1911,38 @@ def test_helper_engines_share_library_and_survive_peer_exit(
 ) -> None:
     from dinkster_assets import digest_bytes
     from dinkster_graph import Graph, GraphNode, graph_to_wire
+    from dinkster_library import LibraryClient
     from dinkster_store import library_lock
+    from filelock import FileLock
 
     library = tmp_path / "library"
     manifest = write_iso_manifest(tmp_path / "pack")
-    pack_args = ("--no-default-packs", "--pack", str(manifest))
+    pack_args = ("--no-default-packs", "--pack", str(manifest), "--allow-mount-changes")
     environment = dict(os.environ, PYTHONPATH=str(TESTS_DIR))
+    folder = tmp_path / "inspected"
+    folder.mkdir()
+    (folder / "kept.txt").write_bytes(b"shared contents")
+    entered = tmp_path / "inspection-entered"
+    gate = tmp_path / "inspection.lock"
+    helper_command = f"""
+import os, runpy, sys
+from pathlib import Path
+from filelock import FileLock
+
+identity = Path({str(folder)!r}).stat()
+def observe(event, arguments):
+    if event not in ("os.listdir", "os.scandir"):
+        return
+    target = arguments[0]
+    current = os.fstat(target) if isinstance(target, int) else os.stat(target)
+    if (current.st_dev, current.st_ino) == (identity.st_dev, identity.st_ino):
+        Path({str(entered)!r}).touch()
+        with FileLock({str(gate)!r}, timeout=30):
+            pass
+
+sys.addaudithook(observe)
+runpy.run_module("dinkster_library", run_name="__main__")
+"""
     first_port = free_port()
     arguments = serve_with_library_command(first_port, library, *pack_args)[3:]
     engine = "sha256:" + "ab" * 32
@@ -1933,7 +1959,10 @@ def test_helper_engines_share_library_and_survive_peer_exit(
             "--",
             *arguments,
         ],
-        env=environment,
+        env={
+            **environment,
+            "DINKSTER_LIBRARY_COMMAND": json.dumps([sys.executable, "-c", helper_command]),
+        },
         cwd=tmp_path,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -2015,6 +2044,55 @@ def test_helper_engines_share_library_and_survive_peer_exit(
                 bases = [f"http://127.0.0.1:{port}" for port in (first_port, second_port)]
                 await submit_job(bases[1], "peer unfinished work")
                 async with aiohttp.ClientSession() as session:
+                    with LibraryClient(library) as helper:
+                        grants = helper.call("folders.grants.get")["folders"]
+                        helper.call(
+                            "folders.grants.patch",
+                            revision=grants["revision"],
+                            patch={"mounts": {"inspected": {"path": str(folder), "mode": "read"}}},
+                        )
+                    async with session.get(bases[1] + "/api/models/settings") as response:
+                        assert response.status == 200, await response.text()
+                        before = await response.json()
+                    with FileLock(gate):
+                        inspection = asyncio.ensure_future(
+                            session.get(bases[0] + "/api/mounts/inspected/removal")
+                        )
+                        try:
+                            async with asyncio.timeout(15):
+                                while not entered.exists():
+                                    await asyncio.sleep(0.01)
+                            async with session.get(bases[1] + "/api/models/settings") as response:
+                                assert response.status == 200, await response.text()
+                                assert (await response.json())["settings"] == before["settings"]
+                            settings = {**before["settings"], "readFoldersWhileRunning": True}
+                            async with session.put(
+                                bases[1] + "/api/models/settings",
+                                json={"settings": settings, "revision": before["revision"]},
+                            ) as response:
+                                assert response.status == 200, await response.text()
+                                saved = await response.json()
+                                assert saved["settings"] == settings
+                            assert not inspection.done()
+                        except BaseException:
+                            inspection.cancel()
+                            await asyncio.gather(inspection, return_exceptions=True)
+                            raise
+                    async with await inspection as response:
+                        assert response.status == 200, await response.text()
+                        rows = (await response.json())["folders"]
+                        inspected = next(row for row in rows if row["id"] == "inspected")
+                        assert inspected["files"] == 1
+                        assert inspected["bytes"] == len(b"shared contents")
+                    for base in bases:
+                        async with session.get(base + "/api/models/settings") as response:
+                            assert response.status == 200, await response.text()
+                            assert (await response.json())["settings"] == settings
+                    async with session.put(
+                        bases[0] + "/api/models/settings",
+                        json={"settings": before["settings"], "revision": before["revision"]},
+                    ) as response:
+                        assert response.status == 409, await response.text()
                     for base in bases:
                         async with session.get(
                             base + "/api/jobs/shared-client/same-key"
