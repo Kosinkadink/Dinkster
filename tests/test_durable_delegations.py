@@ -260,7 +260,7 @@ def test_delegation_and_revocation_survive_restart(
 def test_freshness_suspends_http_and_both_sockets_then_resumes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import dinkster_server.auth as auth_module
+    import dinkster_security.auth as auth_module
 
     freshness_time = 100.0
     monkeypatch.setattr(
@@ -448,8 +448,8 @@ def test_persisted_unrevoked_delegation_caps(tmp_path: Path) -> None:
 def test_auth_off_agents_do_not_need_a_fresh_jwt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import dinkster_security.auth as auth_module
     import dinkster_server.app as app_module
-    import dinkster_server.auth as auth_module
 
     freshness_time = 100.0
     monkeypatch.setattr(

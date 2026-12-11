@@ -774,9 +774,9 @@ def test_ws_ticket_is_single_use_expiring_and_never_authenticates_plain_http(
             ws = await client.ws_connect(f"/api/events?ticket={near_miss_ticket['ticket']}")
             await ws.close()
 
-            monkeypatch.setattr("dinkster_server.auth.time.monotonic", lambda: 100.0)
+            monkeypatch.setattr("dinkster_security.auth.time.monotonic", lambda: 100.0)
             expiring = await (await client.post("/api/auth/ws-ticket", headers=headers)).json()
-            monkeypatch.setattr("dinkster_server.auth.time.monotonic", lambda: 131.0)
+            monkeypatch.setattr("dinkster_security.auth.time.monotonic", lambda: 131.0)
             with pytest.raises(aiohttp.WSServerHandshakeError) as expired:
                 await client.ws_connect(f"/api/events?ticket={expiring['ticket']}")
             assert expired.value.status == 401

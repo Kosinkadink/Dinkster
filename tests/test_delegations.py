@@ -264,7 +264,7 @@ def test_delegate_ceiling_ownership_kind_revocation_and_durable_attribution(
 def test_helper_delegations_reopen_owner_revocation_expiry_and_limits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import dinkster_server.auth as auth_module
+    import dinkster_security.auth as auth_module
 
     root = tmp_path / "library"
     owner = Principal("owner", {"scope": CAPABILITIES})
@@ -338,8 +338,8 @@ def test_helper_delegations_reopen_owner_revocation_expiry_and_limits(
 def test_job_event_stream_closes_when_delegate_authority_is_withdrawn(
     monkeypatch: pytest.MonkeyPatch, withdrawal: str, idle_close: bool
 ) -> None:
+    import dinkster_security.auth as auth_module
     import dinkster_server.app as app_module
-    import dinkster_server.auth as auth_module
     from dinkster_server.app import create_app
     from test_server import SCHEMAS, echo_graph, make_engine, submit_body
 
