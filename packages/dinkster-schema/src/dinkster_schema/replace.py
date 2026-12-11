@@ -8,8 +8,8 @@ are testable against golden corpora, and are safe on a wire.
 
 Shape: one rule migrates one source node type (``ReplacementRule.from_type``,
 ``"from"`` on the wire). Its cases are evaluated top-down against the source
-node's document state; the FIRST matching case wins and the last case must be
-unconditional (the required fallback). Each case names its own target ``to``,
+node's document state; the FIRST matching case wins. If no case matches, the
+source node stays unchanged. Each case names its own target ``to``,
 so one predecessor can fan out to different successors under guards - a rule
 carried on a successor's schema is deliberately NOT constrained to target
 that schema.
@@ -881,8 +881,7 @@ class ReplacementMigration:
 @dataclass(frozen=True)
 class ReplacementRule:
     """One rule migrates one source node type. Cases evaluate top-down,
-    first match wins, and the last case must be unconditional so every node
-    receives a deterministic migration target."""
+    first match wins, and a node with no matching case stays unchanged."""
 
     from_type: str  # "from" on the wire (Python keyword)
     cases: tuple[ReplacementCase, ...] = ()
@@ -913,11 +912,6 @@ class ReplacementRule:
             self.migration, ReplacementMigration
         ):
             raise ValueError("replacement rule migration must be ReplacementMigration")
-        if not self.cases[-1].unconditional:
-            raise ValueError(
-                f"rule for {self.from_type}: the last case must be unconditional "
-                "(the required fallback)"
-            )
 
 
 # -- wire encoding (exact field names of replace/model.ts) --------------------
