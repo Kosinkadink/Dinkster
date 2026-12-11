@@ -162,6 +162,10 @@ _MACHINE_ROUTES = {
     ("GET", "/api/mounts/locations"): "see-machine-details",
     ("POST", "/api/mounts/locations"): "see-machine-details",
     ("POST", "/api/mounts/resolve-path"): "manage-storage",
+    ("POST", "/api/mounts"): "manage-storage",
+    ("POST", "/api/mounts/import-file"): "manage-storage",
+    ("PUT", "/api/mounts/output"): "manage-storage",
+    ("GET", "/api/mounts/removal"): "manage-storage",
     ("POST", "/memory/reset-peak"): "control-engine",
     ("POST", "/memory/reserve"): "control-engine",
     ("GET", "/supervisor/status"): "see-machine-details",
@@ -209,6 +213,12 @@ _MACHINE_ROUTES = {
     ("GET", "/supervisor/setup/active"): "see-machine-details",
 }
 _MACHINE_ROUTE_PATTERNS = {
+    ("DELETE", r"/api/mounts/[^/]+"): "manage-storage",
+    ("PUT", r"/api/mounts/[^/]+/access"): "manage-storage",
+    ("PUT", r"/api/mounts/projects/[^/]+"): "manage-storage",
+    ("GET", r"/api/mounts/[^/]+/removal"): "manage-storage",
+    ("POST", r"/api/mounts/[^/]+/removal"): "manage-storage",
+    ("DELETE", r"/api/mounts/[^/]+/removal"): "manage-storage",
     ("DELETE", r"/api/assets/resolver-indexes/[^/]+"): "manage-storage",
     ("GET", r"/api/packs/[^/]+/settings"): "see-machine-details",
     ("PUT", r"/api/packs/[^/]+/settings"): "control-engine",

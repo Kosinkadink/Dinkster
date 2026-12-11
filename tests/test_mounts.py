@@ -941,9 +941,12 @@ async def make_client(service: MountService) -> TestClient:
     return client
 
 
+@pytest.mark.parametrize("machine_access", [False, True])
 def test_storage_folder_deletion_requires_operator_and_unused_writable_grant(
     tmp_path: Path,
+    machine_access: bool,
 ) -> None:
+    from dinkster_security.machine_access import MachineAccessPolicy
     from dinkster_server.auth import Principal, StaticBearerAuthenticator
 
     folder = tmp_path / "user-added"
@@ -957,17 +960,25 @@ def test_storage_folder_deletion_requires_operator_and_unused_writable_grant(
     async def scenario() -> None:
         with LibraryClient(tmp_path / "library") as helper:
             MountConfiguration.load(helper).save((MountDef("added", folder, "read"),))
-            service = MountService(MountTable(), library=helper, allow_changes=True)
+            service = MountService(MountTable(), library=helper, allow_changes=not machine_access)
             app = create_app(
                 make_engine,
                 SCHEMAS,
+                machine_access=MachineAccessPolicy() if machine_access else None,
                 authenticator=StaticBearerAuthenticator(
                     {
                         "operator": Principal(
                             "operator",
-                            {"local": frozenset({"settings:write", "assets:read", "assets:write"})},
+                            {
+                                "local": frozenset(
+                                    {"assets:read", "assets:write"}
+                                    | (set() if machine_access else {"settings:write"})
+                                )
+                            },
                         ),
-                        "reader": Principal("reader", {"local": frozenset({"assets:read"})}),
+                        "reader": Principal(
+                            "reader", {"local": frozenset({"assets:read"})}, kind="agent"
+                        ),
                     }
                 ),
             )
@@ -1975,7 +1986,13 @@ def test_mount_entries_cursor_binds_every_filter(tmp_path: Path) -> None:
     run_scenario(scenario())
 
 
-def test_mount_grant_and_revoke_at_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("machine_access", [False, True])
+def test_mount_grant_and_revoke_at_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, machine_access: bool
+) -> None:
+    from dinkster_security.machine_access import MachineAccessPolicy
+    from dinkster_server.auth import Principal, StaticBearerAuthenticator
+
     config = tmp_path / "mounts.toml"
     snapshot = tmp_path / "snap.json"
     granted = tmp_path / "granted"
@@ -1983,10 +2000,28 @@ def test_mount_grant_and_revoke_at_runtime(tmp_path: Path, monkeypatch: pytest.M
     monkeypatch.setenv("DINKSTER_MOUNTS_SNAPSHOT", str(snapshot))
     table = MountTable(snapshot)
     table.add(MountDef(id="comfy-input", path=tmp_path), source="derived")
-    service = MountService(table, config, allow_changes=True)
+    service = MountService(table, config, allow_changes=not machine_access)
 
     async def scenario() -> None:
-        client = await make_client(service)
+        if machine_access:
+            app = create_app(
+                make_engine,
+                SCHEMAS,
+                machine_access=MachineAccessPolicy(),
+                authenticator=StaticBearerAuthenticator(
+                    {
+                        "editor": Principal(
+                            "editor",
+                            {"local": frozenset({"assets:read", "assets:write", "jobs:read"})},
+                        )
+                    }
+                ),
+            )
+            add_mount_routes(app, service)
+            client = TestClient(TestServer(app), headers={"Authorization": "Bearer editor"})
+            await client.start_server()
+        else:
+            client = await make_client(service)
         ws = await client.ws_connect("/api/events?clientId=c1")
 
         listing = await (await client.get("/api/mounts")).json()
@@ -2896,6 +2931,37 @@ def test_mount_paths_and_cached_controls_use_separate_machine_permissions(tmp_pa
                         {"local": frozenset(grants)},
                         machine_permissions=frozenset(permissions),
                     )
+                    if "manage-storage" not in permissions:
+                        for method, path in (
+                            ("POST", "/api/mounts"),
+                            ("DELETE", "/api/mounts/files"),
+                            ("PUT", "/api/mounts/output"),
+                            ("PUT", "/api/mounts/projects/default"),
+                            ("PUT", "/api/mounts/files/access"),
+                            ("POST", "/api/mounts/import-file"),
+                            ("GET", "/api/mounts/removal"),
+                            ("GET", "/api/mounts/files/removal"),
+                            ("POST", "/api/mounts/files/removal"),
+                            ("DELETE", "/api/mounts/files/removal"),
+                        ):
+                            response = await client.request(
+                                method,
+                                path,
+                                headers={
+                                    CALLER_HEADER: sign_caller(
+                                        signer,
+                                        principal,
+                                        method=method,
+                                        target=path,
+                                        local_to_machine=False,
+                                        machine_access_enabled=True,
+                                    )
+                                },
+                            )
+                            assert response.status == 403
+                            assert (await response.json())["permission"] == "manage-storage"
+                            assert table.get("files") is not None
+                            assert (root / "a.txt").read_bytes() == b"content"
                     for method, path, body in (
                         ("GET", "/api/mounts", None),
                         ("GET", "/api/mounts/locations", None),

@@ -21,9 +21,9 @@ module is the seam.
 - PUT    /api/mounts/{id}/access         {mode, revision} change save access
 - DELETE /api/mounts/{id}                revoke a config-sourced grant
 
-The mutation half is policy-gated (--allow-mount-changes): the routes
-are always registered but answer 403 {"error": "mount-changes-disabled"}
-when the operator did not opt in - a machine-readable refusal in the
+The mutation half requires Manage storage when machine access is enabled.
+Legacy launches use --allow-mount-changes: the routes are always registered
+but answer 403 {"error": "mount-changes-disabled"} without that opt-in, in the
 engine-not-ready mold, so a client can tell "disabled by policy" from
 "no such endpoint". Runtime changes are DURABLE:
 config-sourced mounts rewrite mounts.toml atomically, or use joint helper
@@ -815,7 +815,8 @@ async def handle_mounts_list(request: web.Request) -> web.Response:
     project = request.query.get("project", "default")
     await validate_project(request, project)
     principal = principal_for(request)
-    can_see_paths = can_manage_storage = principal.is_operator
+    can_see_paths = principal.is_operator
+    can_manage_storage = principal.is_operator and service.allow_changes
     if machine_access_enabled(request):
         can_see_paths = "see-machine-details" in principal.machine_permissions
         can_manage_storage = "manage-storage" in principal.machine_permissions
@@ -892,8 +893,7 @@ async def handle_mounts_list(request: web.Request) -> web.Response:
                 service.scan_soon(request.app, mount_id, pending_only=True)
     except MountsError as exc:
         return _folder_error(exc)
-    if not can_manage_storage:
-        body["mountChangesAllowed"] = False
+    body["mountChangesAllowed"] = can_manage_storage
     if not can_see_paths:
         for row in cast(list[dict[str, object]], body["mounts"]):
             row.pop("path", None)
@@ -1046,7 +1046,8 @@ async def handle_mount_locations(request: web.Request) -> web.Response:
     await validate_project(request, project)
     body: dict[str, object] = {
         "importMount": None,
-        "resolvePath": True,
+        "resolvePath": not machine_access_enabled(request)
+        or "manage-storage" in principal_for(request).machine_permissions,
         "importFile": False,
         "importProgress": False,
     }
@@ -1055,8 +1056,13 @@ async def handle_mount_locations(request: web.Request) -> web.Response:
         body["vault"] = str(library.vault.root.resolve())
         if library.upload_writer is not None and library.project_folders_for is not None:
             body["importMount"] = library.import_mount_for(project)
-            body["importFile"] = service.allow_changes
-            body["importProgress"] = service.allow_changes
+            can_import = (
+                "manage-storage" in principal_for(request).machine_permissions
+                if machine_access_enabled(request)
+                else service.allow_changes
+            )
+            body["importFile"] = can_import
+            body["importProgress"] = can_import
     if "digest" in request.query:
         scope = resolve_scope(principal_for(request), "assets:read", request.query.get("scope"))
         try:
@@ -1136,7 +1142,7 @@ async def handle_mount_locations_batch(request: web.Request) -> web.Response:
 async def handle_mount_import_file(request: web.Request) -> web.StreamResponse:
     _require_operator(request)
     service = request.app[MOUNTS_KEY]
-    if not service.allow_changes:
+    if not machine_access_enabled(request) and not service.allow_changes:
         return _json_error(403, "mount-changes-disabled")
     if LIBRARY_KEY not in request.app:
         return _json_error(503, "file-import-unavailable")
@@ -1540,7 +1546,7 @@ async def handle_mount_entries(request: web.Request) -> web.Response:
 async def handle_mount_add(request: web.Request) -> web.Response:
     _require_operator(request)
     service = request.app[MOUNTS_KEY]
-    if not service.allow_changes:
+    if not machine_access_enabled(request) and not service.allow_changes:
         return _json_error(403, "mount-changes-disabled")
     try:
         raw = await request.json()
@@ -1624,7 +1630,7 @@ async def handle_mount_add(request: web.Request) -> web.Response:
 async def handle_mount_access(request: web.Request) -> web.Response:
     _require_operator(request)
     service = request.app[MOUNTS_KEY]
-    if not service.allow_changes:
+    if not machine_access_enabled(request) and not service.allow_changes:
         return _json_error(403, "mount-changes-disabled")
     try:
         body = await request.json()
@@ -1655,7 +1661,9 @@ async def handle_mount_access(request: web.Request) -> web.Response:
         ):
             return _json_error(409, "select replacement output folders before stopping saving")
         if current.mode == body["mode"]:
-            return web.json_response(service.project_response(project))
+            return web.json_response(
+                service.project_response(project) | {"mountChangesAllowed": True}
+            )
         candidate = service.copy_settings(refresh=False)
         mounts = tuple(
             replace(mount, mode=body["mode"]) if mount.id == mount_id else mount
@@ -1672,7 +1680,7 @@ async def handle_mount_access(request: web.Request) -> web.Response:
             service.scan_soon(request.app, mount_id)
         service.refresh_resolution_store()
         service.publish(request.app, mount_ids=(mount_id,))
-        return web.json_response(service.project_response(project))
+        return web.json_response(service.project_response(project) | {"mountChangesAllowed": True})
     except (MountSettingsConflict, StoreLockTimeout) as exc:
         return _json_error(409, str(exc))
     except MountsError as exc:
@@ -1682,7 +1690,7 @@ async def handle_mount_access(request: web.Request) -> web.Response:
 async def handle_mount_remove(request: web.Request) -> web.Response:
     _require_operator(request)
     service = request.app[MOUNTS_KEY]
-    if not service.allow_changes:
+    if not machine_access_enabled(request) and not service.allow_changes:
         return _json_error(403, "mount-changes-disabled")
     mount_id = request.match_info["mountId"]
     try:
@@ -1723,7 +1731,7 @@ async def handle_folder_removal(request: web.Request) -> web.Response:
     """Inspect or remove a known folder through the shared helper's safety checks."""
     _require_operator(request)
     service = request.app[MOUNTS_KEY]
-    if not service.allow_changes:
+    if not machine_access_enabled(request) and not service.allow_changes:
         return _json_error(403, "mount-changes-disabled")
     if service.library is None:
         return _json_error(503, "folder removal requires updated library tools")
@@ -1778,7 +1786,7 @@ async def handle_folder_removal(request: web.Request) -> web.Response:
 async def handle_output_mount_update(request: web.Request) -> web.Response:
     _require_operator(request)
     service = request.app[MOUNTS_KEY]
-    if not service.allow_changes:
+    if not machine_access_enabled(request) and not service.allow_changes:
         return _json_error(403, "mount-changes-disabled")
     try:
         body = await request.json()
@@ -1809,7 +1817,7 @@ def _is_operator(request: web.Request) -> bool:
 
 
 def _require_operator(request: web.Request) -> None:
-    if not _is_operator(request):
+    if not machine_access_enabled(request) and not _is_operator(request):
         raise web.HTTPForbidden(
             text='{"error":"operator-required"}', content_type="application/json"
         )
@@ -1818,7 +1826,7 @@ def _require_operator(request: web.Request) -> None:
 async def handle_project_update(request: web.Request) -> web.Response:
     _require_operator(request)
     service = request.app[MOUNTS_KEY]
-    if not service.allow_changes:
+    if not machine_access_enabled(request) and not service.allow_changes:
         return _json_error(403, "mount-changes-disabled")
     try:
         body = await request.json()
@@ -1849,7 +1857,7 @@ async def handle_project_update(request: web.Request) -> web.Response:
     except MountsError as exc:
         return _folder_error(exc)
     service.publish(request.app, mount_ids=service.mount_ids())
-    return web.json_response(service.project_response(project))
+    return web.json_response(service.project_response(project) | {"mountChangesAllowed": True})
 
 
 async def handle_mount_retry(request: web.Request) -> web.Response:
