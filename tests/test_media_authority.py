@@ -28,6 +28,7 @@ from dinkster_assets import (
     MediaClassification,
     MediaGrant,
     MountDef,
+    MountSnapshotWriter,
     MountTable,
     classify_media,
     classify_media_file,
@@ -1096,18 +1097,37 @@ def _media_headers(media_type: str, token: str | None = None) -> dict[str, str]:
         (_glb(), "media/model3d", "model/gltf-binary"),
     ),
 )
+@pytest.mark.parametrize("unrelated_scan", (False, True))
 def test_named_media_upload_uses_project_folder_without_vault_copy(
-    tmp_path: Path, data: bytes, kind: str, media_type: str
+    tmp_path: Path, data: bytes, kind: str, media_type: str, unrelated_scan: bool
 ) -> None:
     async def scenario() -> None:
         mounts = MountTable()
+        entered, release = threading.Event(), threading.Event()
+
+        def held_scan(_root: Path, _index: Path, _progress: object) -> None:
+            entered.set()
+            if not release.wait(30):
+                raise RuntimeError("model scan barrier deadline")
+
+        scan = None
+        if unrelated_scan:
+            models = tmp_path / "models"
+            models.mkdir()
+            mounts.add(MountDef(id="models", path=models, mode="readwrite", kind="model/diffusion"))
+            scan = asyncio.create_task(
+                asyncio.to_thread(mounts.scan, "models", scan_index=held_scan)
+            )
         for mount_id in ("imports", "project"):
             root = tmp_path / mount_id
             root.mkdir()
             mounts.add(MountDef(id=mount_id, path=root, mode="readwrite"))
-            mounts.scan(mount_id)
+            if not unrelated_scan:
+                mounts.scan(mount_id)
         client, library = await _media_client(tmp_path, mounts=mounts)
         try:
+            if unrelated_scan:
+                assert await asyncio.to_thread(entered.wait, 10)
             # The same bytes added to a folder again reuse the copy already there.
             for destination, folder, expected, status in (
                 (None, None, "mounts/imports/portrait.png", 201),
@@ -1158,14 +1178,31 @@ def test_named_media_upload_uses_project_folder_without_vault_copy(
                 "mounts/project/plates/portrait.png",
             ]
             assert str(tmp_path) not in json.dumps(catalog)
+            if unrelated_scan:
+                assert not release.is_set()
         finally:
+            release.set()
+            if scan is not None:
+                await asyncio.wait_for(scan, 10)
             await client.close()
+            mounts.close()
 
     run_scenario(scenario())
 
 
 @pytest.mark.parametrize(
-    "condition", ("readonly", "offline", "revoked", "other-project", "traversal", "symlink")
+    "condition",
+    (
+        "readonly",
+        "offline",
+        "pending-offline",
+        "failed",
+        "scanning",
+        "revoked",
+        "other-project",
+        "traversal",
+        "symlink",
+    ),
 )
 @pytest.mark.parametrize("route", ("/api/assets/media", "/api/assets"))
 def test_named_media_upload_refuses_destination_without_fallback(
@@ -1174,15 +1211,33 @@ def test_named_media_upload_refuses_destination_without_fallback(
     async def scenario() -> None:
         root = tmp_path / "project"
         root.mkdir()
-        mounts = MountTable()
+        snapshot = tmp_path / "mounts.json"
+        mounts = MountTable(snapshot)
         mounts.add(
             MountDef(
                 id="project", path=root, mode="read" if condition == "readonly" else "readwrite"
             )
         )
-        mounts.scan("project")
-        if condition == "offline":
+        if condition != "pending-offline":
+            mounts.scan("project")
+        entered, release = threading.Event(), threading.Event()
+
+        def held_scan(_root: Path, _index: Path, _progress: object) -> None:
+            entered.set()
+            if not release.wait(30):
+                raise RuntimeError("destination scan barrier deadline")
+
+        scan = None
+        if condition == "scanning":
+            scan = asyncio.create_task(
+                asyncio.to_thread(mounts.scan, "project", scan_index=held_scan)
+            )
+        if condition in {"offline", "pending-offline", "failed"}:
             root.rename(tmp_path / "disconnected")
+            if condition == "failed":
+                with pytest.raises(AssetError):
+                    mounts.scan("project")
+                (tmp_path / "disconnected").rename(root)
         elif condition == "revoked":
             mounts.remove("project")
         elif condition == "symlink":
@@ -1193,6 +1248,24 @@ def test_named_media_upload_refuses_destination_without_fallback(
             symlink_or_skip(root / "plates", outside, target_is_directory=True)
         client, library = await _media_client(tmp_path, mounts=mounts)
         try:
+            if condition == "scanning":
+                assert await asyncio.to_thread(entered.wait, 10)
+            if condition in {
+                "readonly",
+                "offline",
+                "pending-offline",
+                "failed",
+                "scanning",
+                "revoked",
+            }:
+                worker = AssetWriter(MountSnapshotWriter(snapshot))
+                with pytest.raises(AssetError):
+                    worker.save_bytes(
+                        {"mount": "project", "prefix": "plates/worker"},
+                        b"worker bytes",
+                        suffix=".bin",
+                    )
+                assert not list(root.glob("plates/worker*"))
             params = {
                 "scope": "local",
                 "name": "portrait.png",
@@ -1216,10 +1289,14 @@ def test_named_media_upload_refuses_destination_without_fallback(
             assert not (root / "plates" / "portrait.png").exists()
             assert not (tmp_path / "outside" / "portrait.png").exists()
             assert library.store.media_grant("local", digest_bytes(_png()), "media/image") is None
-            if condition == "offline":
+            if condition in {"offline", "pending-offline"}:
                 assert not root.exists()
         finally:
+            release.set()
+            if scan is not None:
+                await asyncio.wait_for(scan, 10)
             await client.close()
+            mounts.close()
 
     run_scenario(scenario())
 
