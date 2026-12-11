@@ -1852,10 +1852,11 @@ async def handle_project_update(request: web.Request) -> web.Response:
 
 
 async def handle_mount_retry(request: web.Request) -> web.Response:
-    _require_operator(request)
     service = request.app[MOUNTS_KEY]
-    if not service.allow_changes:
-        return _json_error(403, "mount-changes-disabled")
+    if not machine_access_enabled(request):
+        _require_operator(request)
+        if not service.allow_changes:
+            return _json_error(403, "mount-changes-disabled")
     mount_id = request.match_info["mountId"]
     if service.table.get(mount_id) is None:
         return _json_error(404, f"unknown mount: {mount_id}")

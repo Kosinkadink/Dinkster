@@ -3788,7 +3788,15 @@ def test_sandbox_folder_edits_preserve_live_grants_until_restart(tmp_path: Path)
     assert (tmp_path / "old" / "file.bin").read_bytes() == b"old"
 
 
-def test_offline_folder_retry_retains_location_and_digest(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "access_level", (None, "locked", "this-computer-only", "signed-in-people", "open")
+)
+def test_offline_folder_retry_retains_location_and_digest(
+    tmp_path: Path, access_level: str | None
+) -> None:
+    from dinkster_security.machine_access import MachineAccessPolicy
+    from dinkster_server.auth import Principal, StaticBearerAuthenticator
+
     root = tmp_path / "mounted-network-share" / "Project A"
     detached = tmp_path / "detached-share"
     seed(root, {"source.bin": b"network source"})
@@ -3797,18 +3805,45 @@ def test_offline_folder_retry_retains_location_and_digest(tmp_path: Path) -> Non
     table.scan("network")
     digest = table.ref("mounts/network/source.bin").digest
     root.rename(detached)
-    service = MountService(table, tmp_path / "mounts.toml", allow_changes=True)
+    service = MountService(table, tmp_path / "mounts.toml", allow_changes=access_level is None)
     service.persist()
 
     async def scenario() -> None:
-        client = await make_client(service)
+        if access_level is None:
+            client = await make_client(service)
+        else:
+            app = create_app(
+                make_engine,
+                SCHEMAS,
+                machine_access=MachineAccessPolicy(access_level),
+                authenticator=StaticBearerAuthenticator(
+                    {
+                        "editor": Principal(
+                            "editor",
+                            {"local": frozenset({"assets:read", "assets:write"})},
+                            kind="agent",
+                        ),
+                        "reader": Principal(
+                            "reader", {"local": frozenset({"assets:read"})}, kind="agent"
+                        ),
+                    }
+                ),
+            )
+            add_mount_routes(app, service)
+            client = TestClient(TestServer(app), headers={"Authorization": "Bearer editor"})
+            await client.start_server()
         try:
+            if access_level is not None:
+                response = await client.post(
+                    "/api/mounts/network/retry", headers={"Authorization": "Bearer reader"}
+                )
+                assert response.status == 403
             response = await client.post("/api/mounts/network/retry")
             assert response.status == 202
             await wait_for_state(client, "network", "failed")
-            response = await client.get("/api/mounts/locations")
+            response = await client.get("/api/mounts")
             (row,) = (await response.json())["mounts"]
-            assert row["path"] == str(root)
+            assert row.get("path") == (str(root) if access_level is None else None)
             assert row["state"] == "failed"
             assert not root.exists()
             assert table.resolve(digest) is None
