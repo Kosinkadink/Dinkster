@@ -19,7 +19,7 @@ from yarl import URL
 
 if TYPE_CHECKING:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-    from dinkster_security.auth import Authenticator
+    from dinkster_security.auth import Authenticator, PrincipalPermissionStore
 
 from .leases import LeaseStore, LeaseStoreError
 from .limits import (
@@ -659,6 +659,7 @@ def create_ingress_app(
     allow_hosts: tuple[str, ...] = (),
     allow_origins: tuple[str, ...] = (),
     authenticator: Authenticator | None = None,
+    principal_permissions: PrincipalPermissionStore | None = None,
     forward_to: Ed25519PrivateKey | None = None,
 ) -> web.Application:
     if not members or primary not in members:
@@ -702,7 +703,9 @@ def create_ingress_app(
     if authenticator is not None or forward_to is not None:
         from dinkster_security.auth import install_auth
 
-        install_auth(app, authenticator, forward_to=forward_to)
+        install_auth(
+            app, authenticator, permission_store=principal_permissions, forward_to=forward_to
+        )
     app.router.add_get("/supervisor/status", _status)
     app.router.add_route(
         "*",

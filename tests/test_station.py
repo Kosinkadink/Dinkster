@@ -35,7 +35,9 @@ from tests.async_scenarios import run_scenario
 
 # Ports below the kernel's ephemeral range (32768+) cannot be claimed by
 # outgoing connections between this probe and the eventual server bind.
-_port_candidates = iter(range(21100, 32000))
+# The suite's eight workers reserve disjoint ranges before listeners bind.
+_port_start = 21100 + 1000 * int(os.environ.get("PYTEST_XDIST_WORKER", "gw0").removeprefix("gw"))
+_port_candidates = iter(range(_port_start, _port_start + 1000))
 
 
 def free_port() -> int:
@@ -292,6 +294,99 @@ def write_pack(directory: Path, name: str) -> Path:
     (directory / name).mkdir(exist_ok=True)
     (directory / name / "__init__.py").write_text("NODES = []\n")
     return directory
+
+
+def test_station_authentication_covers_management_install_and_ingress_ports(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dinkster_security.auth import (
+        Principal,
+        PrincipalPermissionStore,
+        StaticBearerAuthenticator,
+    )
+
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "model-settings.json").write_text('{"locations": []}')
+    monkeypatch.setenv("DINKSTER_HOME", str(home))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local-app-data"))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "app-data"))
+    monkeypatch.setenv("DINKSTER_LIBRARY_ROOT", str(tmp_path / "library"))
+    root = tmp_path / "install"
+    root.mkdir()
+    install = InstallDef(
+        name="private",
+        root=root,
+        port=free_port(),
+        autostart=True,
+        engine=(sys.executable, "-m", "dinkster.serve", "--no-default-packs", "--library-root", ""),
+    )
+    management = free_port()
+    ingress = IngressDef(free_port(), ("private",), "private", tmp_path / "leases.sqlite3")
+
+    async def scenario() -> None:
+        permissions = PrincipalPermissionStore()
+        station = await start_station(
+            (install,),
+            port=management,
+            ingress=ingress,
+            authenticator=StaticBearerAuthenticator(
+                {
+                    "reader-key": Principal(
+                        "reader", {"project-a": frozenset({"jobs:read"})}, kind="agent"
+                    )
+                }
+            ),
+            principal_permissions=permissions,
+        )
+        try:
+            entry = station.managed["private"]
+            await wait_for(lambda: entry.link.state in {"ready", "failed"})
+            assert entry.link.state == "ready", entry.link.detail
+            async with aiohttp.ClientSession() as session:
+                for port in (management, install.port, ingress.port):
+                    response = await session.get(f"http://127.0.0.1:{port}/supervisor/status")
+                    assert response.status == 401
+                for action in ("start", "stop", "restart"):
+                    response = await session.post(
+                        f"http://127.0.0.1:{management}/supervisor/installs/private/{action}"
+                    )
+                    assert response.status == 401
+                assert entry.link.state == "ready"
+                for port in (install.port, ingress.port):
+                    url = f"http://127.0.0.1:{port}/api/jobs"
+                    response = await session.get(url)
+                    assert response.status == 401
+                    response = await session.get(
+                        url, headers={"Authorization": "Bearer reader-key"}
+                    )
+                    assert response.status == 200, await response.text()
+                    assert (await response.json())["jobs"] == []
+                    response = await session.post(
+                        url, headers={"Authorization": "Bearer reader-key"}, json={}
+                    )
+                    assert response.status == 403
+                    assert (await response.json())["capability"] == "jobs:submit"
+                response = await session.get(
+                    entry.link.base_url + "/api/jobs",
+                    headers={"Authorization": "Bearer reader-key"},
+                )
+                assert response.status == 403
+                assert await response.json() == {"error": "invalid-forwarded-caller"}
+                permissions.update("reader", {"read": False})
+                for port in (install.port, ingress.port):
+                    response = await session.get(
+                        f"http://127.0.0.1:{port}/api/jobs",
+                        headers={"Authorization": "Bearer reader-key"},
+                    )
+                    assert response.status == 403
+                    assert (await response.json())["capability"] == "jobs:read"
+        finally:
+            await station.close()
+
+    run_scenario(scenario())
 
 
 def test_station_two_real_engines_share_one_store(

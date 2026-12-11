@@ -109,7 +109,7 @@ from .process_family import ProcessFamily
 
 if TYPE_CHECKING:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-    from dinkster_security.auth import Authenticator
+    from dinkster_security.auth import Authenticator, PrincipalPermissionStore
 
 __all__ = [
     "PROTOCOL_VERSION",
@@ -856,6 +856,7 @@ def create_supervisor_app(
     validate_origins: bool = False,
     runtime_offline: bool = False,
     authenticator: Authenticator | None = None,
+    principal_permissions: PrincipalPermissionStore | None = None,
     forwarded_by: bytes | None = None,
     forward_to: Ed25519PrivateKey | None = None,
 ) -> web.Application:
@@ -912,7 +913,13 @@ def create_supervisor_app(
     if authenticator is not None or forwarded_by is not None or forward_to is not None:
         from dinkster_security.auth import install_auth
 
-        install_auth(app, authenticator, forwarded_by=forwarded_by, forward_to=forward_to)
+        install_auth(
+            app,
+            authenticator,
+            permission_store=principal_permissions,
+            forwarded_by=forwarded_by,
+            forward_to=forward_to,
+        )
 
     async def manage_session(app: web.Application) -> None:
         # No total timeout: proxied requests may legitimately stream for a

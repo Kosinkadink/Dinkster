@@ -51,8 +51,12 @@ import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from aiohttp import web
+
+if TYPE_CHECKING:
+    from dinkster_security.auth import Authenticator, PrincipalPermissionStore
 
 from .ingress import IngressMember, create_ingress_app
 from .installs import (
@@ -193,6 +197,8 @@ def create_station_app(
     host: str = "127.0.0.1",
     allow_hosts: tuple[str, ...] = (),
     allow_origins: tuple[str, ...] = (),
+    authenticator: Authenticator | None = None,
+    principal_permissions: PrincipalPermissionStore | None = None,
 ) -> web.Application:
     """The management surface. Proxies nothing - install engines answer on
     their own ports through the ordinary supervisor app."""
@@ -200,6 +206,10 @@ def create_station_app(
     app[MANAGED_KEY] = managed
     install_host_validation(app, (host, *allow_hosts))
     install_cors(app, frozenset(allow_origins))
+    if authenticator is not None:
+        from dinkster_security.auth import install_auth
+
+        install_auth(app, authenticator, permission_store=principal_permissions)
     app.router.add_get(STATUS_PATH, _handle_station_status)
     app.router.add_get("/supervisor/installs", _handle_installs)
     app.router.add_post("/supervisor/installs/{name}/start", _handle_start)
@@ -234,6 +244,8 @@ async def start_station(
     startup_timeout: float = 600.0,
     default_engine: list[str] | None = None,
     ingress: IngressDef | None = None,
+    authenticator: Authenticator | None = None,
+    principal_permissions: PrincipalPermissionStore | None = None,
 ) -> Station:
     """Bind the management port and every install's port, then autostart
     the installs that ask for it. Every port answers immediately; a
@@ -257,6 +269,13 @@ async def start_station(
         or ingress.primary not in ingress.members
     ):
         raise InstallsError("ingress members and primary must name configured installs")
+    entry_signer = None
+    if authenticator is not None:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from dinkster_security.auth import PrincipalPermissionStore
+
+        entry_signer = Ed25519PrivateKey.generate()
+        principal_permissions = principal_permissions or PrincipalPermissionStore()
     managed: dict[str, ManagedInstall] = {}
     for install in installs:
         link = EngineLink(state="stopped")
@@ -265,6 +284,7 @@ async def start_station(
             link,
             startup_timeout=startup_timeout,
             bound_endpoint=True,
+            entry_signer=entry_signer,
         )
         managed[install.name] = ManagedInstall(install, link, engine, asyncio.Lock())
 
@@ -279,7 +299,12 @@ async def start_station(
     try:
         await bind(
             create_station_app(
-                managed, host=host, allow_hosts=allow_hosts, allow_origins=allow_origins
+                managed,
+                host=host,
+                allow_hosts=allow_hosts,
+                allow_origins=allow_origins,
+                authenticator=authenticator,
+                principal_permissions=principal_permissions,
             ),
             port,
         )
@@ -291,6 +316,9 @@ async def start_station(
                     host=host,
                     allow_hosts=allow_hosts,
                     allow_origins=allow_origins,
+                    authenticator=authenticator,
+                    principal_permissions=principal_permissions,
+                    forward_to=entry_signer,
                 ),
                 entry.install.port,
             )
@@ -308,6 +336,9 @@ async def start_station(
                     host=host,
                     allow_hosts=allow_hosts,
                     allow_origins=allow_origins,
+                    authenticator=authenticator,
+                    principal_permissions=principal_permissions,
+                    forward_to=entry_signer,
                 ),
                 ingress.port,
             )
