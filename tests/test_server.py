@@ -616,7 +616,6 @@ def test_private_proxy_preserves_caller_and_rejects_direct_bypass(
 
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from dinkster_security import forwarding
-    from dinkster_security.auth import install_auth
     from dinkster_supervisor import EngineLink, create_supervisor_app
     from yarl import URL
 
@@ -635,8 +634,12 @@ def test_private_proxy_preserves_caller_and_rejects_direct_bypass(
             )
         )
         await engine.start_server()
-        entry = create_supervisor_app(EngineLink(state="ready", base_url=str(engine.make_url(""))))
-        install_auth(entry, auth, forward_to=key)
+        link = EngineLink(state="ready", base_url=str(engine.make_url("")))
+        entry = create_supervisor_app(
+            link,
+            authenticator=auth,
+            forward_to=key,
+        )
         public = TestClient(TestServer(entry), headers={"Authorization": "Bearer alice-key"})
         await public.start_server()
         try:
@@ -673,6 +676,30 @@ def test_private_proxy_preserves_caller_and_rejects_direct_bypass(
                 "/api/jobs", json=submit_body(echo_graph(), ["s"], scope="project-b", jobId="no")
             )
             assert response.status == 403
+
+            link.state = "starting"
+            ticket_response = await public.post("/api/auth/ws-ticket")
+            assert ticket_response.status == 200, await ticket_response.text()
+            ticket = (await ticket_response.json())["ticket"]
+            link.state = "ready"
+            assert (
+                await public.get(f"/api/nodes?ticket={ticket}", headers={"Authorization": ""})
+            ).status == 401
+            with pytest.raises(aiohttp.WSServerHandshakeError) as wrong_path:
+                await public.ws_connect(
+                    f"/api/sessions/a/extra/events?ticket={ticket}",
+                    headers={"Authorization": ""},
+                )
+            assert wrong_path.value.status == 401
+            async with public.ws_connect(
+                f"/api/events?ticket={ticket}", headers={"Authorization": ""}
+            ) as ws:
+                assert not ws.closed
+            with pytest.raises(aiohttp.WSServerHandshakeError) as reused:
+                await public.ws_connect(
+                    f"/api/events?ticket={ticket}", headers={"Authorization": ""}
+                )
+            assert reused.value.status == 401
 
             signed = forwarding.sign_caller(
                 key, alice, method="GET", target="/api/jobs", local_to_machine=False

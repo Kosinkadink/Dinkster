@@ -1145,6 +1145,7 @@ def install_auth(
     app.router.add_get("/api/auth/delegations", handle_delegations)
     app.router.add_post("/api/auth/delegations", handle_delegations)
     app.router.add_delete("/api/auth/delegations/{delegation_id}", handle_delegations)
+    app.router.add_post("/api/auth/ws-ticket", handle_ws_ticket)
 
     @web.middleware
     async def authenticate(
@@ -1227,9 +1228,11 @@ def install_auth(
                     principal = await authenticator.authenticate(token)
                     if principal is not None:
                         request.app[USER_SESSIONS_KEY].verified(principal)
-            is_ws_route = request.method == "GET" and canonical in (
-                "/api/events",
-                "/api/sessions/{session_id}/events",
+            # The entry's proxy route is a catch-all; recognize only the two
+            # event paths, not arbitrary paths carrying a ticket query.
+            is_ws_route = request.method == "GET" and (
+                request.path == "/api/events"
+                or re.fullmatch(r"/api/sessions/[^/]+/events", request.path) is not None
             )
             if (
                 principal is None

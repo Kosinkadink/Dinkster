@@ -342,7 +342,6 @@ from .auth import (
     PrincipalPermissionStore,
     add_principal_routes,
     authorization_reason,
-    handle_ws_ticket,
     install_auth,
     principal_for,
     resolve_scope,
@@ -5758,7 +5757,6 @@ def create_app(
         forwarded_by=forwarded_by,
     )
     app.router.add_get("/api/health", handle_health)
-    app.router.add_post("/api/auth/ws-ticket", handle_ws_ticket)
     add_principal_routes(app, authenticator, permission_store)
     app.router.add_get("/api/nodes", handle_nodes)
     app.router.add_get("/api/workers", handle_workers)
