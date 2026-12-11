@@ -145,6 +145,10 @@ class MachineAccessPolicy:
 
 _MACHINE_ROUTES = {
     ("GET", "/api/settings"): "see-machine-details",
+    ("GET", "/api/workers"): "see-machine-details",
+    ("GET", "/api/diagnostics"): "see-machine-details",
+    ("GET", "/api/environment"): "see-machine-details",
+    ("GET", "/memory/status"): "see-machine-details",
     ("GET", "/api/library/storage"): "see-machine-details",
     ("PUT", "/api/library/storage/policy"): "manage-storage",
     ("POST", "/api/library/storage/clear"): "manage-storage",

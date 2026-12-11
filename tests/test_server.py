@@ -1059,6 +1059,58 @@ def test_ingress_keeps_project_authority_for_submissions_lists_history_and_event
     run_scenario(scenario())
 
 
+def test_machine_facts_require_details_without_restricting_catalog_use(tmp_path: Path) -> None:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dinkster_security.forwarding import CALLER_HEADER, sign_caller
+    from dinkster_server.projects import add_project_routes
+
+    async def scenario() -> None:
+        signer = Ed25519PrivateKey.generate()
+        app = create_app(make_engine, SCHEMAS, forwarded_by=signer.public_key().public_bytes_raw())
+        add_project_routes(app, tmp_path / "library", engine_version="0.0.15")
+        async with TestClient(TestServer(app)) as client:
+            for details in (False, True):
+                principal = Principal(
+                    "person",
+                    {"local": frozenset({"assets:read", "memory:read"})},
+                    machine_permissions=frozenset({"see-machine-details"})
+                    if details
+                    else frozenset(),
+                )
+                for path in (
+                    "/api/workers",
+                    "/api/diagnostics",
+                    "/api/environment",
+                    "/memory/status",
+                    "/api/nodes",
+                ):
+                    response = await client.get(
+                        path,
+                        headers={
+                            CALLER_HEADER: sign_caller(
+                                signer,
+                                principal,
+                                method="GET",
+                                target=path,
+                                local_to_machine=False,
+                                machine_access_enabled=True,
+                            )
+                        },
+                    )
+                    assert response.status == (200 if details or path == "/api/nodes" else 403), (
+                        await response.text()
+                    )
+                    if details:
+                        body = await response.json()
+                        if path == "/api/workers":
+                            assert body["workers"][0]["name"] == "local"
+                            assert "test.echo" in body["workers"][0]["routedNodeTypes"]
+                        elif path == "/api/environment":
+                            assert body == {"environment": None}
+
+    run_scenario(scenario())
+
+
 def test_missing_capability_is_403_for_every_route_family() -> None:
     routes = (
         ("POST", "/api/jobs", "jobs:submit"),
@@ -3582,12 +3634,17 @@ def test_memory_shed_and_cache_trim(kind: str, level: str) -> None:
             if level == "locked":
                 return
 
-            # Consumer names are discoverable through status.
-            data = await (await client.get("/memory/status")).json()
-            assert data["memoryGovernor"]["ram"]["consumers"] == {
-                "cache": 40,
-                "pool": 30,
-            }
+            # Execution authority does not grant machine inspection to an agent.
+            response = await client.get("/memory/status")
+            if kind == "agent":
+                assert response.status == 403
+            else:
+                assert response.status == 200
+                data = await response.json()
+                assert data["memoryGovernor"]["ram"]["consumers"] == {
+                    "cache": 40,
+                    "pool": 30,
+                }
 
             # Shed asks everyone in priority order; freed is honest.
             resp = await client.post("/memory/shed", json={"device": "ram", "bytes": 50})
