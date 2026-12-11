@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import re
+import secrets
 import sqlite3
 from collections.abc import Mapping
 from contextlib import closing
@@ -15,6 +18,7 @@ MACHINE_PERMISSIONS = frozenset(
     {"manage-storage", "manage-software", "control-engine", "see-machine-details", "manage-access"}
 )
 ACCESS_LEVELS = frozenset({"locked", "this-computer-only", "signed-in-people", "open"})
+MACHINE_KEY_PREFIX = "dinkster_machine_"
 
 
 class MachineAccessPolicy:
@@ -32,6 +36,7 @@ class MachineAccessPolicy:
         self.level = level
         self._path = path
         self._grants: dict[tuple[str | None, str], frozenset[str]] = {}
+        self._keys: dict[str, tuple[str, str]] = {}
         if path is not None:
             path.parent.mkdir(parents=True, exist_ok=True)
             with closing(sqlite3.connect(path)) as database, database:
@@ -40,8 +45,60 @@ class MachineAccessPolicy:
                     "issuer TEXT NOT NULL, principal_id TEXT NOT NULL, permission TEXT NOT NULL, "
                     "PRIMARY KEY (issuer, principal_id, permission))"
                 )
+                database.execute(
+                    "CREATE TABLE IF NOT EXISTS machine_keys ("
+                    "key_id TEXT PRIMARY KEY, principal_id TEXT NOT NULL, digest TEXT NOT NULL)"
+                )
         for (issuer, principal_id), permissions in (grants or {}).items():
             self.set_permissions(issuer, principal_id, permissions)
+
+    def create_key(self, principal_id: str) -> tuple[str, str]:
+        """Return a revocation ID and a secret shown only at creation."""
+        if not principal_id:
+            raise ValueError("principal_id must be non-empty")
+        key_id = secrets.token_hex(16)
+        secret = secrets.token_urlsafe(32)
+        digest = hashlib.sha256(secret.encode("ascii")).hexdigest()
+        if self._path is not None:
+            with closing(sqlite3.connect(self._path)) as database, database:
+                database.execute(
+                    "INSERT INTO machine_keys (key_id, principal_id, digest) VALUES (?, ?, ?)",
+                    (key_id, principal_id, digest),
+                )
+        else:
+            self._keys[key_id] = (principal_id, digest)
+        return key_id, f"{MACHINE_KEY_PREFIX}{key_id}.{secret}"
+
+    def revoke_key(self, key_id: str) -> None:
+        if self._path is not None:
+            with closing(sqlite3.connect(self._path)) as database, database:
+                database.execute("DELETE FROM machine_keys WHERE key_id = ?", (key_id,))
+        else:
+            self._keys.pop(key_id, None)
+
+    def _key_record(self, key_id: str) -> tuple[str, str] | None:
+        if self._path is not None:
+            with closing(sqlite3.connect(self._path)) as database:
+                row = database.execute(
+                    "SELECT principal_id, digest FROM machine_keys WHERE key_id = ?", (key_id,)
+                ).fetchone()
+            return (row[0], row[1]) if row is not None else None
+        return self._keys.get(key_id)
+
+    def authenticate_key(self, token: str) -> Principal | None:
+        key_id, separator, secret = token.removeprefix(MACHINE_KEY_PREFIX).partition(".")
+        if not token.startswith(MACHINE_KEY_PREFIX) or not separator:
+            return None
+        record = self._key_record(key_id)
+        if record is None or not hmac.compare_digest(
+            record[1], hashlib.sha256(secret.encode("utf-8")).hexdigest()
+        ):
+            return None
+        return Principal(record[0], {}, machine_key_id=key_id)
+
+    def key_is_current(self, principal: Principal) -> bool:
+        record = self._key_record(principal.machine_key_id or "")
+        return record is not None and record[0] == principal.principal_id
 
     def set_permissions(
         self, issuer: str | None, principal_id: str, permissions: frozenset[str]

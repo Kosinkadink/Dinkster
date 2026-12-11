@@ -95,6 +95,61 @@ def test_machine_access_keeps_ordinary_use_separate_from_local_management(level:
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize("protected", [False, True])
+def test_machine_keys_preserve_project_authentication_and_revoke(
+    tmp_path: Path, protected: bool
+) -> None:
+    from dinkster_security.auth import Principal, StaticBearerAuthenticator
+    from dinkster_security.machine_access import MachineAccessPolicy
+
+    async def scenario() -> None:
+        path = tmp_path / "machine.db"
+        writer = MachineAccessPolicy("signed-in-people", path=path)
+        key_id, token = writer.create_key("person")
+        authenticator = (
+            StaticBearerAuthenticator(
+                {"project-key": Principal("reader", {"project": frozenset({"jobs:read"})})}
+            )
+            if protected
+            else None
+        )
+        app = create_supervisor_app(
+            EngineLink(state="stopped"),
+            machine_access=MachineAccessPolicy("signed-in-people", path=path),
+            authenticator=authenticator,
+        )
+        headers = {"Authorization": f"Bearer {token}"}
+        async with TestClient(TestServer(app)) as client:
+            for credentials in ({}, headers):
+                response = await client.get("/api/jobs", headers=credentials)
+                assert response.status == (401 if protected else 503)
+                assert (await response.json())["error"] == (
+                    "authentication-required" if protected else "engine-not-ready"
+                )
+            if protected:
+                response = await client.get(
+                    "/api/jobs", headers={"Authorization": "Bearer project-key"}
+                )
+                assert response.status == 503
+            response = await client.get("/supervisor/status", headers=headers)
+            assert response.status == 200
+            assert (await response.json())["state"] == "stopped"
+            response = await client.get(
+                "/supervisor/status", headers={**headers, "X-Dinkster-Actor-Kind": "agent"}
+            )
+            assert response.status == 403
+            writer.revoke_key(key_id)
+            response = await client.get("/supervisor/status", headers=headers)
+            assert response.status == 401
+            response = await client.get("/api/jobs")
+            assert response.status == (401 if protected else 503)
+            response = await client.get("/api/health", headers=headers)
+            assert response.status == 503
+            assert (await response.json())["error"] == "engine-not-ready"
+
+    run_scenario(scenario())
+
+
 def make_engine_app() -> web.Application:
     """A stand-in engine: enough surface to prove the proxy is transparent
     (JSON, echo with query/body/headers, streaming, 404s, WebSocket)."""

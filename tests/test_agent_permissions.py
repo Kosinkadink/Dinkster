@@ -51,6 +51,22 @@ def test_machine_grants_do_not_inherit_project_authority_or_another_issuer(
     assert policy.permissions_for(
         other_issuer, local_to_machine=False, authenticated=True
     ) == frozenset({"manage-storage"})
+    key_id, token = writer.create_key("person")
+    second_id, second_token = writer.create_key("person")
+    key_person = policy.authenticate_key(token)
+    assert key_person is not None
+    assert not key_person.grants
+    assert not policy.permissions_for(key_person, local_to_machine=False, authenticated=True)
+    writer.set_permissions(None, "person", frozenset({"control-engine"}))
+    assert policy.permissions_for(
+        key_person, local_to_machine=False, authenticated=True
+    ) == frozenset({"control-engine"})
+    assert policy.authenticate_key(token + "altered") is None
+    writer.revoke_key(key_id)
+    assert policy.authenticate_key(token) is None
+    assert not policy.key_is_current(key_person)
+    assert policy.authenticate_key(second_token) is not None
+    writer.revoke_key(second_id)
     for level in ("locked", "this-computer-only"):
         restricted = MachineAccessPolicy(
             level, grants={("issuer-a", "person"): frozenset({"see-machine-details"})}

@@ -41,7 +41,7 @@ from .forwarding import (
     sign_caller,
     verify_caller,
 )
-from .machine_access import MachineAccessPolicy, required_machine_permission
+from .machine_access import MACHINE_KEY_PREFIX, MachineAccessPolicy, required_machine_permission
 
 _BEARER_TOKEN = re.compile(r"[A-Za-z0-9\-._~+/]+=*")
 _DELEGATION_TOKEN_PREFIX = "dinkster_delegate_"
@@ -471,6 +471,10 @@ def _resource_principal_for(request: web.Request) -> Principal:
     if _RAW_PRINCIPAL_KEY not in request:
         return principal
     principal = request[_RAW_PRINCIPAL_KEY]
+    if principal.machine_key_id is not None:
+        policy = request.app.get(_MACHINE_ACCESS_KEY)
+        if policy is None or not policy.key_is_current(principal):
+            return replace(principal, grants={}, authorization_error="machine-key-revoked")
     if principal.browser_session_id is not None:
         browser = request.app.get(BROWSER_AUTH_KEY)
         if browser is None or not browser.current(principal):
@@ -1231,9 +1235,39 @@ def install_auth(
             if forwarded is None and browser is not None and "Authorization" not in request.headers
             else None
         )
+        machine_principal = None
+        scheme, separator, token = request.headers.get("Authorization", "").partition(" ")
+        if (
+            forwarded is None
+            and machine_access is not None
+            and separator
+            and scheme.lower() == "bearer"
+            and token.startswith(MACHINE_KEY_PREFIX)
+            and not (request.method in {"GET", "HEAD"} and request.path == "/api/health")
+        ):
+            machine_principal = machine_access.authenticate_key(token)
+            if machine_principal is None or (
+                authenticator is not None
+                and required_machine_permission(request.method, request.path) is None
+            ):
+                return web.json_response(
+                    {"error": "authentication-required"},
+                    status=401,
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+            if authenticator is None:
+                # A machine key names the caller; it does not protect or open
+                # projects. Keep the existing anonymous shared-use authority.
+                machine_principal = replace(
+                    machine_principal, grants=LOCAL_PRINCIPAL.grants, local=True
+                )
         if forwarded is not None:
             request[_RAW_PRINCIPAL_KEY] = forwarded.principal
             request[PRINCIPAL_KEY] = forwarded.principal
+        elif machine_principal is not None:
+            request[_CREDENTIAL_CALLER_KEY] = True
+            request[_RAW_PRINCIPAL_KEY] = machine_principal
+            request[PRINCIPAL_KEY] = machine_principal
         elif browser_principal is not None:
             request[_CREDENTIAL_CALLER_KEY] = True
             if (
@@ -1256,6 +1290,7 @@ def install_auth(
                 local = replace(LOCAL_PRINCIPAL, kind="agent")
             if request.headers.get("Upgrade", "").lower() == "websocket":
                 local = request.app[WS_TICKETS_KEY].redeem(request.query.get("ticket", "")) or local
+            request[_CREDENTIAL_CALLER_KEY] = local.machine_key_id is not None
             request[PRINCIPAL_KEY] = local
             request[_RAW_PRINCIPAL_KEY] = local
         elif request.method in {"GET", "HEAD"} and request.path == "/api/health":
@@ -1324,7 +1359,7 @@ def install_auth(
             return web.json_response({"error": "account-session-ended"}, status=401)
         if (
             forwarded is None
-            and authenticator is not None
+            and (authenticator is not None or raw.machine_key_id is not None)
             and raw.kind != "agent"
             and request.headers.get("X-Dinkster-Actor-Kind") == "agent"
         ):

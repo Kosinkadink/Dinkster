@@ -25,6 +25,7 @@ class Principal:
     issuer: str | None = None
     """The identity issuer that verified ``principal_id``; None when an operator named it."""
     machine_permissions: frozenset[str] = frozenset()
+    machine_key_id: str | None = None
 
     def __post_init__(self) -> None:
         if not self.principal_id:
