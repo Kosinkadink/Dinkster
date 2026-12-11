@@ -1315,17 +1315,18 @@ def test_identity_replacement_starts_a_choice_with_nothing_stored_where_the_edit
 
 def test_number_shape_pairs_round_trip_in_a_choice_without_storing_the_known_value() -> None:
     from dinkster_schema.body import Choice, Formula, Option
-    from dinkster_schema.model import Input, NodeSchema, NumberWidget, TypeExpr
+    from dinkster_schema.model import Input, NodeSchema, NumberChain, NumberWidget, TypeExpr
     from dinkster_schema.wire import schema_from_wire, schema_to_wire
 
     whole = TypeExpr.concrete("INT")
+    chain = NumberChain(("width", "height"), "follow_picture")
     width = Input(
         "width",
         whole,
         default=512,
         widget=NumberWidget(
             special={0: "auto"},
-            shape_pair="height",
+            chain=chain,
             auto_value=Formula("round(width(input) * height / height(input))"),
         ),
     )
@@ -1335,7 +1336,7 @@ def test_number_shape_pairs_round_trip_in_a_choice_without_storing_the_known_val
         default=0,
         widget=NumberWidget(
             special={0: "auto"},
-            shape_pair="width",
+            chain=chain,
             auto_value=Formula("round(height(input) * width / width(input))"),
         ),
     )
@@ -1365,25 +1366,39 @@ def test_number_shape_pairs_round_trip_in_a_choice_without_storing_the_known_val
     wire = schema_to_wire(schema)
     assert schema_from_wire(wire).body == schema.body
     rows = cast("Any", wire["body"])[1]["options"][0]["rows"]
-    assert rows[0]["widget"]["shapePair"] == "height"
-    assert rows[1]["widget"]["shapePair"] == "width"
+    assert rows[0]["widget"]["chain"] == {
+        "members": ["width", "height"],
+        "behavior": "follow_picture",
+    }
+    assert rows[1]["widget"]["chain"] == rows[0]["widget"]["chain"]
     assert rows[1]["default"] == 0
     assert rows[1]["widget"]["autoValue"] == {
         "formula": "round(height(input) * width / width(input))"
     }
-    with pytest.raises(ValueError, match="pairs back"):
+    with pytest.raises(ValueError, match="same chain declaration"):
         NodeSchema(
             "test.bad",
-            body=(
-                Input(
-                    "width", whole, widget=NumberWidget(special={0: "auto"}, shape_pair="height")
-                ),
-            ),
+            body=(Input("width", whole, widget=NumberWidget(special={0: "auto"}, chain=chain)),),
         )
     with pytest.raises(ValueError, match="special label for zero"):
-        NumberWidget(min=1, shape_pair="height")
-    with pytest.raises(ValueError, match="needs a shape_pair"):
+        NumberWidget(min=1, chain=chain)
+    with pytest.raises(ValueError, match="needs a follow-picture chain"):
         NumberWidget(special={0: "auto"}, auto_value=Formula("1"))
+    for behavior, members in (
+        ("keep_ratio", ("width", "height")),
+        ("share_number", ("left", "top", "right", "bottom")),
+    ):
+        chain = NumberChain(members, cast("Any", behavior))
+        schema = NodeSchema(
+            "test.chain",
+            body=tuple(
+                Input(member, whole, default=32, widget=NumberWidget(chain=chain))
+                for member in members
+            ),
+        )
+        assert schema_from_wire(schema_to_wire(schema)).body == schema.body
+    with pytest.raises(ValueError, match="exactly two"):
+        NumberChain(("left", "top", "right"), "keep_ratio")
 
 
 def test_a_number_field_declares_its_step_offset_special_values_and_reason() -> None:

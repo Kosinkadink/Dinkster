@@ -40,6 +40,7 @@ from .model import (
     MountWidget,
     MultiComboWidget,
     NodeSchema,
+    NumberChain,
     NumberWidget,
     Output,
     OutputKnownValue,
@@ -224,8 +225,11 @@ def _widget_descriptor_to_wire(
             ]
         if widget.reason is not None:
             number_wire["reason"] = widget.reason
-        if widget.shape_pair is not None:
-            number_wire["shapePair"] = widget.shape_pair
+        if widget.chain is not None:
+            number_wire["chain"] = {
+                "members": list(widget.chain.members),
+                "behavior": widget.chain.behavior,
+            }
         if widget.auto_value is not None:
             number_wire["autoValue"] = _formula_to_wire(widget.auto_value)
         if len(number_wire) == 1:
@@ -577,7 +581,7 @@ def _widget_descriptor_from_wire(
         if strict:
             allowed = {"type", "min", "max", "step"}
             allowed.update(("display", "precision", "multiple", "offset", "special", "reason"))
-            allowed.update(("shapePair", "autoValue"))
+            allowed.update(("chain", "autoValue"))
             _reject_unknown_fields(widget_data, frozenset(allowed), "NUMBER widget")
         bounds: dict[str, Any] = {}
         for field in ("min", "max", "step", "offset"):
@@ -609,7 +613,15 @@ def _widget_descriptor_from_wire(
         reason = widget_data.get("reason")
         if "reason" in widget_data and not isinstance(reason, str):
             raise ValueError("NUMBER widget reason must be a string")
-        shape_pair = widget_data.get("shapePair")
+        raw_chain = widget_data.get("chain")
+        chain = None
+        if raw_chain is not None:
+            raw_chain = _expect_object(raw_chain, "NUMBER widget chain")
+            _reject_unknown_fields(raw_chain, frozenset({"members", "behavior"}), "number chain")
+            chain = NumberChain(
+                _expect_strings(raw_chain.get("members"), "number chain members"),
+                cast("Any", raw_chain.get("behavior")),
+            )
         auto_value = widget_data.get("autoValue")
         if auto_value is not None and not isinstance(auto_value, dict):
             raise ValueError("NUMBER widget autoValue must be a formula")
@@ -623,7 +635,7 @@ def _widget_descriptor_from_wire(
             offset=bounds["offset"],
             special=special,
             reason=cast("str | None", reason),
-            shape_pair=cast("str | None", shape_pair),
+            chain=chain,
             auto_value=cast(
                 "body.Formula | None",
                 None
