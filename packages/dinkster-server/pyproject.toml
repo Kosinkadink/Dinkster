@@ -7,6 +7,7 @@ dependencies = [
     "aiohttp>=3.10",
     "cryptography>=44",
     "dinkster-token-verifier==0.1.2",
+    "dinkster-supervisor",
     "dinkster-schema",
     "dinkster-values",
     "dinkster-graph",
@@ -31,6 +32,7 @@ build-backend = "hatchling.build"
 packages = ["src/dinkster_server"]
 
 [tool.uv.sources]
+dinkster-supervisor = { workspace = true }
 dinkster-schema = { workspace = true }
 dinkster-values = { workspace = true }
 dinkster-graph = { workspace = true }
