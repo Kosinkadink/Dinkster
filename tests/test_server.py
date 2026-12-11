@@ -616,13 +616,15 @@ def test_private_proxy_preserves_caller_and_rejects_direct_bypass(
 
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from dinkster_security import forwarding
+    from dinkster_security.auth import PRINCIPAL_PERMISSIONS_KEY
     from dinkster_supervisor import EngineLink, create_supervisor_app
     from yarl import URL
 
     async def scenario() -> None:
         key = Ed25519PrivateKey.generate()
         alice = Principal("alice", {"project-a": frozenset({"jobs:submit", "jobs:read"})})
-        auth = MappingAuthenticator({"alice-key": alice})
+        agent = replace(alice, principal_id="agent", kind="agent")
+        auth = MappingAuthenticator({"alice-key": alice, "agent-key": agent})
         engine = TestClient(
             TestServer(
                 create_app(
@@ -700,6 +702,52 @@ def test_private_proxy_preserves_caller_and_rejects_direct_bypass(
                     f"/api/events?ticket={ticket}", headers={"Authorization": ""}
                 )
             assert reused.value.status == 401
+
+            async with (
+                public.ws_connect(
+                    "/api/events", headers={"Authorization": "Bearer agent-key"}
+                ) as ws,
+                public.ws_connect(
+                    "/api/events?clientId=idle", headers={"Authorization": "Bearer agent-key"}
+                ) as idle,
+            ):
+                # Expiry limits admission, not the life of an already accepted
+                # connection. The entry still owns revocation of that connection.
+                with monkeypatch.context() as clock:
+                    clock.setattr(
+                        forwarding, "time", SimpleNamespace(time=lambda: time.time() + 31)
+                    )
+                    clock.setattr(
+                        "dinkster_security.auth.time",
+                        SimpleNamespace(time=lambda: time.time() + 31, monotonic=time.monotonic),
+                    )
+                    engine.app[STATE_KEY].hub.publish(
+                        {"type": "after-admission-expiry", "jobRef": result["jobRef"]},
+                        client_id=None,
+                        droppable=False,
+                    )
+                    async with asyncio.timeout(5):
+                        while (await ws.receive_json())["type"] != "after-admission-expiry":
+                            pass
+                entry[PRINCIPAL_PERMISSIONS_KEY].update("agent", {"read": False})
+                engine.app[STATE_KEY].hub.publish(
+                    {"type": "after-revocation", "jobRef": result["jobRef"]},
+                    client_id="c1",
+                    droppable=False,
+                )
+                async with asyncio.timeout(5):
+                    while (message := await ws.receive()).type == aiohttp.WSMsgType.TEXT:
+                        assert json.loads(message.data)["type"] != "after-revocation"
+                assert ws.closed
+                async with asyncio.timeout(5):
+                    while (await idle.receive()).type == aiohttp.WSMsgType.TEXT:
+                        pass
+                assert idle.closed
+            with pytest.raises(aiohttp.WSServerHandshakeError) as revoked:
+                await public.ws_connect(
+                    "/api/events", headers={"Authorization": "Bearer agent-key"}
+                )
+            assert revoked.value.status == 403
 
             signed = forwarding.sign_caller(
                 key, alice, method="GET", target="/api/jobs", local_to_machine=False

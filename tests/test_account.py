@@ -31,7 +31,6 @@ from dinkster_library import AsyncLibraryClient, LibraryClient
 from dinkster_server.auth import (
     BROWSER_ORIGINS_KEY,
     Principal,
-    handle_ws_ticket,
     install_auth,
     principal_for,
 )
@@ -1285,7 +1284,6 @@ async def _browser_account_native_flow(identity, tmp_path):
 
     app.router.add_get("/who", who)
     app.router.add_get("/api/events", events)
-    app.router.add_post("/api/auth/ws-ticket", handle_ws_ticket)
     async with TestClient(TestServer(app)) as client:
         out = await client.get("/api/account")
         assert await out.json() == {

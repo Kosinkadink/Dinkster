@@ -9,7 +9,9 @@ agent may end a session is therefore a session ACL concern.
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import contextlib
 import hashlib
 import ipaddress
 import json
@@ -415,13 +417,22 @@ def forwarding_headers(request: web.Request) -> dict[str, str]:
     return headers
 
 
+def require_current_forwarding_authority(request: web.Request) -> None:
+    """Stop forwarding before releasing data under changed entry permissions."""
+    if _FORWARD_SIGNER_KEY in request.app and principal_for(request) != request[PRINCIPAL_KEY]:
+        if request.transport is not None:
+            request.transport.close()
+        raise web.HTTPForbidden(text="caller authority changed")
+
+
 def principal_for(request: web.Request) -> Principal:
     """Read the request-bound principal; there is no ambient identity."""
     forwarded = request.get(_FORWARDED_CALLER_KEY)
     if forwarded is not None:
         principal = forwarded.principal
-        deadline = min(forwarded.expires_at, principal.expires_at or forwarded.expires_at)
-        if time.time() >= deadline:
+        # Assertion expiry bounds admission. The entry retains the connection
+        # and closes it when its caller's authority changes.
+        if principal.expires_at is not None and time.time() >= principal.expires_at:
             return replace(principal, grants={}, authorization_error="authorization-expired")
         return principal
     principal = request[PRINCIPAL_KEY]
@@ -1297,6 +1308,7 @@ def install_auth(
             (request.method, cast(str, canonical))
         ) or required_capability(request.method, request.path)
         principal = principal_for(request)
+        request[PRINCIPAL_KEY] = principal
         if principal.authorization_error is not None:
             error: dict[str, object] = {"error": principal.authorization_error}
             if (
@@ -1347,7 +1359,21 @@ def install_auth(
                 },
                 status=403,
             )
-        return await handler(request)
+        if forward_to is None:
+            return await handler(request)
+
+        pending = asyncio.ensure_future(handler(request))
+        try:
+            while True:
+                done, _ = await asyncio.wait({pending}, timeout=1)
+                if done:
+                    return await pending
+                require_current_forwarding_authority(request)
+        finally:
+            if not pending.done():
+                pending.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await pending
 
     @web.middleware
     async def federated_authority_errors(
