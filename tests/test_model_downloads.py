@@ -3861,6 +3861,8 @@ def test_provider_oauth_pkce_device_and_cancellation_are_owner_bound(
 
     import aiohttp
     from aiohttp.test_utils import TestClient, TestServer
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dinkster_security.forwarding import CALLER_HEADER, sign_caller
     from dinkster_security.machine_access import MachineAccessPolicy
     from dinkster_server import create_app
     from dinkster_server.auth import Principal, StaticBearerAuthenticator
@@ -3919,12 +3921,49 @@ def test_provider_oauth_pkce_device_and_cancellation_are_owner_bound(
 
     async def scenario() -> None:
         nonlocal now, outcome
+        path = "/api/models/providers/huggingface/sign-in"
+        signer = Ed25519PrivateKey.generate()
+        private = create_app(
+            make_engine, SCHEMAS, forwarded_by=signer.public_key().public_bytes_raw()
+        )
+        module.add_provider_sign_in_routes(private, credentials, lambda: changed.append(True))
+        async with TestClient(TestServer(private)) as child:
+            for local, origin, status in (
+                (False, "http://localhost:47659", 409),
+                (True, "https://remote.example", 409),
+                (True, "http://localhost:47659", 201),
+            ):
+                assertion = sign_caller(
+                    signer,
+                    Principal(
+                        "owner",
+                        {"local": frozenset({"settings:write"})},
+                        machine_permissions=frozenset({"manage-access"}),
+                    ),
+                    method="POST",
+                    target=path + "?scope=local",
+                    local_to_machine=local,
+                    machine_access_enabled=machine_access,
+                    request_origin=origin,
+                )
+                result = await child.post(
+                    path + "?scope=local",
+                    json={"method": "pkce"},
+                    headers={CALLER_HEADER: assertion},
+                )
+                assert result.status == status
+                if status == 409:
+                    assert await result.json() == {"error": "device-sign-in-required"}
+                else:
+                    query = parse_qs(urlsplit((await result.json())["authorizationUrl"]).query)
+                    assert urlsplit(query["redirect_uri"][0]).hostname == "127.0.0.1"
+                assert exchanges == []
+                assert not credentials.path.exists()
         policy = MachineAccessPolicy() if machine_access else None
         app = create_app(make_engine, SCHEMAS, authenticator=auth, machine_access=policy)
         module.add_provider_sign_in_routes(app, credentials, lambda: changed.append(True))
         client = TestClient(TestServer(app), headers={"Authorization": "Bearer owner"})
         await client.start_server()
-        path = "/api/models/providers/huggingface/sign-in"
         try:
             if policy is not None:
                 policy.level = "locked"

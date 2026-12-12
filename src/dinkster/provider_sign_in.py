@@ -15,7 +15,12 @@ from urllib.parse import urlencode, urlsplit
 from aiohttp import web
 from dinkster_assets import AssetError
 from dinkster_assets.fetch import post_huggingface_form
-from dinkster_security.auth import browser_origin_for, entry_origin, machine_access_enabled
+from dinkster_security.auth import (
+    browser_origin_for,
+    caller_is_local,
+    entry_origin,
+    machine_access_enabled,
+)
 from dinkster_server.auth import principal_for, resolve_scope
 
 from .provider_credentials import (
@@ -146,12 +151,11 @@ def add_provider_sign_in_routes(
             method = str(body["method"])
             if method == "pkce":
                 try:
-                    host = urlsplit(f"http://{request.host}").hostname or ""
+                    host = urlsplit(entry_origin(request)).hostname or ""
                     local_host = host == "localhost" or ipaddress.ip_address(host).is_loopback
-                    local_peer = ipaddress.ip_address(request.remote or "").is_loopback
                 except ValueError:
-                    local_host = local_peer = False
-                if not local_host or not local_peer:
+                    local_host = False
+                if not local_host or not caller_is_local(request):
                     return reply({"error": "device-sign-in-required"}, 409)
             for flow_id, flow in tuple(pending.items()):
                 if flow.expires <= time.monotonic() or (flow.owner, flow.scope) == (owner, scope):
