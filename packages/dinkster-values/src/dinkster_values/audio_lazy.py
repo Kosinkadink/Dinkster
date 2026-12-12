@@ -137,7 +137,7 @@ def probe_audio_handle(handle: BinaryIO, stream_index: int = 0) -> dict[str, obj
             Fraction(stream.duration) * stream.time_base
             if stream.duration is not None and stream.time_base is not None
             else Fraction(container.duration, av.time_base)
-            if container.duration is not None
+            if container.duration is not None and not container.streams.video
             else None
         )
         # Ogg Opus granule duration includes pre-skip; decoded timestamps exclude it.
@@ -147,11 +147,12 @@ def probe_audio_handle(handle: BinaryIO, stream_index: int = 0) -> dict[str, obj
             and stream.codec_context.name == "opus"
         ):
             duration = max(Fraction(0), duration - Fraction(stream.codec_context.delay, rate))
-        if (
-            duration is None
-            and "webm" in container.format.name.split(",")
-            and stream.codec_context.name in {"opus", "vorbis"}
-            and not container.streams.video
+        if duration is None and (
+            container.streams.video
+            or (
+                "webm" in container.format.name.split(",")
+                and stream.codec_context.name in {"opus", "vorbis"}
+            )
         ):
             duration = Fraction(
                 _decoded_frame_count(
