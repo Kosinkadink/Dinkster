@@ -15,6 +15,7 @@ from urllib.parse import urlencode, urlsplit
 from aiohttp import web
 from dinkster_assets import AssetError
 from dinkster_assets.fetch import post_huggingface_form
+from dinkster_security.auth import machine_access_enabled
 from dinkster_server.auth import principal_for, resolve_scope
 
 from .provider_credentials import (
@@ -66,6 +67,8 @@ def add_provider_sign_in_routes(
 
     def authority(request: web.Request) -> tuple[str, str]:
         principal = principal_for(request)
+        if machine_access_enabled(request):
+            return principal.principal_id, ""
         if not principal.is_operator:
             raise web.HTTPForbidden(
                 text='{"error":"operator-required"}', content_type="application/json"

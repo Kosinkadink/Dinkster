@@ -165,6 +165,7 @@ _MACHINE_ROUTES = {
     ("GET", "/api/models/providers/huggingface"): "see-machine-details",
     ("PUT", "/api/models/providers/huggingface"): "manage-access",
     ("DELETE", "/api/models/providers/huggingface"): "manage-access",
+    ("POST", "/api/models/providers/huggingface/sign-in"): "manage-access",
     ("GET", "/api/models/settings"): "see-machine-details",
     ("PUT", "/api/models/settings"): "manage-storage",
     ("POST", "/api/models/inspect"): "manage-storage",
@@ -222,6 +223,8 @@ _MACHINE_ROUTES = {
     ("GET", "/supervisor/setup/active"): "see-machine-details",
 }
 _MACHINE_ROUTE_PATTERNS = {
+    ("POST", r"/api/models/providers/huggingface/sign-in/[^/]+"): "manage-access",
+    ("DELETE", r"/api/models/providers/huggingface/sign-in/[^/]+"): "manage-access",
     ("PUT", r"/api/principals/[^/]+/permissions"): "manage-access",
     ("DELETE", r"/api/auth/delegations/[^/]+"): "manage-access",
     ("DELETE", r"/api/mounts/[^/]+"): "manage-storage",

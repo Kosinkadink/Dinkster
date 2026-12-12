@@ -3810,8 +3810,9 @@ def test_provider_revoke_wins_while_refresh_response_is_blocked(
     "verification_uri",
     ["https://huggingface.co/oauth/authorize_device", "https://hf.co/oauth/device"],
 )
+@pytest.mark.parametrize("machine_access", [False, True])
 def test_provider_oauth_pkce_device_and_cancellation_are_owner_bound(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verification_uri: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verification_uri: str, machine_access: bool
 ) -> None:
     import asyncio
     import base64
@@ -3821,6 +3822,7 @@ def test_provider_oauth_pkce_device_and_cancellation_are_owner_bound(
 
     import aiohttp
     from aiohttp.test_utils import TestClient, TestServer
+    from dinkster_security.machine_access import MachineAccessPolicy
     from dinkster_server import create_app
     from dinkster_server.auth import Principal, StaticBearerAuthenticator
 
@@ -3869,19 +3871,29 @@ def test_provider_oauth_pkce_device_and_cancellation_are_owner_bound(
     monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: now))
     auth = StaticBearerAuthenticator(
         {
-            name: Principal(name, {"local": frozenset({"settings:write"})})
+            name: Principal(
+                name, {"local": frozenset() if machine_access else frozenset({"settings:write"})}
+            )
             for name in ("owner", "other")
         }
     )
 
     async def scenario() -> None:
         nonlocal now, outcome
-        app = create_app(make_engine, SCHEMAS, authenticator=auth)
+        policy = MachineAccessPolicy() if machine_access else None
+        app = create_app(make_engine, SCHEMAS, authenticator=auth, machine_access=policy)
         module.add_provider_sign_in_routes(app, credentials, lambda: changed.append(True))
         client = TestClient(TestServer(app), headers={"Authorization": "Bearer owner"})
         await client.start_server()
         path = "/api/models/providers/huggingface/sign-in"
         try:
+            if policy is not None:
+                policy.level = "locked"
+                denied = await client.post(path + "?scope=local", json={"method": "device"})
+                assert denied.status == 403
+                assert exchanges == []
+                assert not credentials.path.exists()
+                policy.level = "this-computer-only"
             remote = await client.post(
                 path + "?scope=local", json={"method": "pkce"}, headers={"Host": "remote.example"}
             )
@@ -3902,6 +3914,13 @@ def test_provider_oauth_pkce_device_and_cancellation_are_owner_bound(
             assert query["scope"] == ["openid profile gated-repos"]
             assert query["code_challenge_method"] == ["S256"]
             poll = path + "/" + flow["flowId"] + "?scope=local"
+            if policy is not None:
+                policy.level = "locked"
+                for method in ("POST", "DELETE"):
+                    assert (await client.request(method, poll)).status == 403
+                assert exchanges == []
+                assert not credentials.path.exists()
+                policy.level = "this-computer-only"
             foreign = await client.post(poll, headers={"Authorization": "Bearer other"})
             assert foreign.status == 404
             async with aiohttp.ClientSession() as browser:
