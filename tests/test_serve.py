@@ -456,18 +456,71 @@ def test_invalid_private_entry_key_refuses_startup(
     assert "invalid private entry public key" in capsys.readouterr().err
 
 
-def test_non_loopback_bind_without_authentication_refuses_startup(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+@pytest.mark.parametrize("level", [None, "locked", "signed-in-people", "open"])
+@pytest.mark.parametrize("project_auth", [False, True])
+def test_standalone_machine_access_preserves_project_authentication(
+    tmp_path: Path, level: str | None, project_auth: bool
 ) -> None:
-    from dinkster import serve
+    from dinkster_security.machine_access import MachineAccessPolicy
 
-    monkeypatch.setattr(sys, "argv", ["dinkster-serve", "--library-root", "", "--host", "0.0.0.0"])
+    policy = MachineAccessPolicy(path=Path(os.environ["DINKSTER_HOME"]) / "machine-access.sqlite3")
+    key_id, key = policy.create_key("machine-person")
+    port = free_port()
+    options = ["--host", "0.0.0.0", "--no-default-packs", "--allow-settings-changes", "jobs"]
+    if level is not None:
+        options.extend(["--machine-access", level])
+    if project_auth:
+        auth = tmp_path / "auth.toml"
+        auth.write_text(
+            'version = 1\n[[tokens]]\ntoken = "reader"\nprincipalId = "reader"\n'
+            '[tokens.grants]\nlocal = ["assets:read"]\n'
+        )
+        options.extend(["--auth", str(auth)])
+    process, log = start_logged_serve(serve_command(port, *options), tmp_path)
+    error: BaseException | None = None
 
-    with pytest.raises(SystemExit, match="2"):
-        serve.main()
+    async def scenario() -> None:
+        base = f"http://127.0.0.1:{port}"
+        async with aiohttp.ClientSession() as client:
+            async with asyncio.timeout(60):
+                while True:
+                    assert process.poll() is None, "serve process died"
+                    try:
+                        ready = await client.get(base + "/api/health")
+                        if ready.status in {200, 401}:
+                            break
+                    except aiohttp.ClientError:
+                        pass
+                    await asyncio.sleep(0.05)
+            for credential in (None, key, "reader"):
+                headers = {} if credential is None else {"Authorization": f"Bearer {credential}"}
+                catalog = await client.get(base + "/api/nodes", headers=headers)
+                assert catalog.status == (401 if project_auth and credential != "reader" else 200)
+                if catalog.status == 200:
+                    assert "nodes" in await catalog.json()
+            headers = {"Authorization": "Bearer reader"} if project_auth else {}
+            details = await client.get(base + "/api/settings", headers=headers)
+            changed = await client.put(
+                base + "/api/settings/jobs", headers=headers, json={"maxRunningJobs": 4}
+            )
+            assert details.status == changed.status == (403 if level == "locked" else 200)
+            if changed.status == 200:
+                assert (await changed.json())["value"] == {"maxRunningJobs": 4}
+                saved = await client.get(base + "/api/settings", headers=headers)
+                assert (await saved.json())["settings"]["jobs"]["value"] == {"maxRunningJobs": 4}
+            policy.revoke_key(key_id)
+            revoked = await client.get(
+                base + "/api/nodes", headers={"Authorization": f"Bearer {key}"}
+            )
+            assert revoked.status == 401
 
-    assert "a non-loopback --host requires --auth" in capsys.readouterr().err
+    try:
+        run_scenario(scenario())
+    except BaseException as exc:
+        error = exc
+        raise
+    finally:
+        stop_logged_serve(process, log, error)
 
 
 def test_partial_identity_auth_configuration_refuses_startup(
@@ -1156,7 +1209,7 @@ def test_serve_explicit_generation_uses_only_its_sources(
                         with LibraryClient(library_root) as helper:
                             assert existing_mount in MountConfiguration.load(helper).mounts
                     assert not (library_root / "mounts.toml").exists()
-                    assert mounts["mountChangesAllowed"] is False
+                    assert mounts["mountChangesAllowed"] is True
                     workflow = {
                         "format": "dinkster-workflow",
                         "formatVersion": 1,

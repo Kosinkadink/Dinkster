@@ -19,10 +19,10 @@ This is a complete reference for every command-line argument, grounded in
 
 Default: `127.0.0.1`. Bind address for the HTTP server.
 
-Non-loopback binds require an existing inbound credential configuration:
-`--auth`, or all three identity-token options. This fails closed before the
-server binds. Static deployments should use the existing `auth.toml` Bearer
-tokens documented in [auth.md](auth.md), not a separate server secret.
+Non-loopback binds allow ordinary project use without sign-in unless `--auth`
+or identity-token authentication is configured. Machine administration follows
+`--machine-access`, which defaults to this computer only. Configured project
+authentication remains required even when a caller presents a machine key.
 
 ### --port
 
@@ -638,6 +638,22 @@ Requires inbound Bearer authentication using a strict static-token TOML file.
 only when explicitly named. Invalid files refuse startup. Tokens never enter
 runtime settings, API responses, or logs. See [auth.md](auth.md) for the file
 format, capability route matrix, and 401/403 contracts.
+
+### --machine-access
+
+Default: `this-computer-only`.
+
+Selects who may hold machine permissions on a standalone engine:
+
+- `locked`: nobody, including callers on this computer.
+- `this-computer-only`: callers on this computer.
+- `signed-in-people`: this computer and authenticated people with explicit grants.
+- `open`: anyone who can reach the address; not recommended.
+
+Ordinary project use remains separate. Grants and revocable machine-key hashes
+are stored in `$DINKSTER_HOME/machine-access.sqlite3` (default home: `~/.dinkster`).
+A private engine pinned to an upstream entry uses that entry's resolved
+permissions instead of applying its own startup level.
 
 ### --identity-jwks-url, --identity-issuer, --identity-audience
 

@@ -2,8 +2,10 @@
 
 Inbound authentication is off by default. Without static or identity-service
 authentication configuration, requests without a bound native account session
-receive an implicit `local` principal with the `local` scope and all capabilities.
-Existing local deployments retain their authentication default.
+receive an implicit `local` principal with the `local` scope and ordinary
+project capabilities. Standalone `dinkster-serve` separately restricts machine
+permissions to this computer by default; `--machine-access` selects another
+startup level. A machine key does not bypass configured project authentication.
 
 ## Native browser accounts
 

@@ -32,7 +32,6 @@ import asyncio
 import base64
 import hashlib
 import importlib
-import ipaddress
 import json
 import logging
 import math
@@ -103,6 +102,7 @@ from dinkster_schema import (
 )
 from dinkster_security.auth import machine_access_enabled
 from dinkster_security.host import SecurityHost
+from dinkster_security.machine_access import ACCESS_LEVELS, MachineAccessPolicy
 from dinkster_server import (
     SETTINGS_CATEGORIES,
     STATE_KEY,
@@ -653,16 +653,6 @@ _FEDERATED_ASSET_PATHS = {
     "candidates": "/api/catalog/candidates",
 }
 _PROVIDER_ID = re.compile(r"[a-z0-9][a-z0-9._/-]*")
-
-
-def _is_loopback_bind(host: str) -> bool:
-    normalized = host.rstrip(".").lower()
-    if normalized == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(normalized).is_loopback
-    except ValueError:
-        return False
 
 
 def _with_remote_config(
@@ -1482,6 +1472,13 @@ def main(argv: list[str] | None = None) -> None:
         "(default: off; <library-root>/auth.toml is the conventional location)",
     )
     parser.add_argument(
+        "--machine-access",
+        choices=sorted(ACCESS_LEVELS),
+        default="this-computer-only",
+        help="who may hold machine permissions (default: this-computer-only); "
+        "ordinary project use remains separate; open is not recommended",
+    )
+    parser.add_argument(
         "--trusted-upload-origin",
         action="append",
         default=[],
@@ -1923,8 +1920,15 @@ def _serve(
         authenticator = CompositeAuthenticator(static_authenticator, token_authenticator)
     else:
         authenticator = static_authenticator or token_authenticator
-    if not _is_loopback_bind(args.host) and authenticator is None and entry_public_key is None:
-        parser.error("a non-loopback --host requires --auth or identity token authentication")
+    machine_access = (
+        MachineAccessPolicy(
+            args.machine_access,
+            path=Path(os.environ.get("DINKSTER_HOME", Path.home() / ".dinkster")).expanduser()
+            / "machine-access.sqlite3",
+        )
+        if entry_public_key is None
+        else None
+    )
     try:
         federated_asset_config = _load_federated_asset_config(
             args.federated_assets_store,
@@ -2924,6 +2928,7 @@ def _serve(
                 runtime_offline=runtime_offline,
                 authenticator=authenticator,
                 forwarded_by=entry_public_key,
+                machine_access=machine_access,
                 principal_permissions=principal_permissions,
                 user_session_freshness_seconds=args.user_session_freshness_seconds,
                 library=library if library_helper is None else None,
