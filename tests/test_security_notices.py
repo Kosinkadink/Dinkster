@@ -1041,6 +1041,8 @@ def test_supervised_host_refreshes_pending_restart_and_stops_running_work(
     import aiohttp
     from dinkster_graph import Graph, GraphNode, Link, RegionNode, RegionOutput, graph_to_wire
     from dinkster_schema import TypeExpr
+    from dinkster_security.forwarding import CALLER_HEADER, sign_caller
+    from dinkster_server.auth import Principal, load_authenticator
     from dinkster_supervisor.supervisor import EngineLink, EngineProcess
     from dinkster_values import CORE_INT
 
@@ -1063,8 +1065,8 @@ def test_supervised_host_refreshes_pending_restart_and_stops_running_work(
 
     auth_args: list[str] = []
     headers: dict[str, str] = {}
+    auth = tmp_path / "auth.toml"
     if stop_reason == "denied":
-        auth = tmp_path / "auth.toml"
         auth.write_text(
             'version = 1\n[[tokens]]\ntoken = "operator-token"\n'
             'principalId = "operator"\n[tokens.grants]\n'
@@ -1079,6 +1081,41 @@ def test_supervised_host_refreshes_pending_restart_and_stops_running_work(
 
     async def scenario() -> None:
         link = EngineLink()
+        signer = Ed25519PrivateKey.generate() if stop_reason == "denied" else None
+
+        async def forward(request, handler):
+            if signer is not None and CALLER_HEADER not in request.headers:
+                principal = await load_authenticator(auth).authenticate(
+                    request.headers["Authorization"].removeprefix("Bearer ")
+                )
+                assert principal is not None
+                request.headers[CALLER_HEADER] = sign_caller(
+                    signer,
+                    principal,
+                    method=request.method,
+                    target=request.url.raw_path_qs,
+                    local_to_machine=False,
+                )
+            return await handler(request)
+
+        def machine_headers(method: str, path: str, permission: str | None) -> dict[str, str]:
+            assert signer is not None
+            principal = Principal(
+                "machine-reader",
+                {},
+                machine_permissions=frozenset({permission} if permission else ()),
+            )
+            return {
+                CALLER_HEADER: sign_caller(
+                    signer,
+                    principal,
+                    method=method,
+                    target=path,
+                    local_to_machine=False,
+                    machine_access_enabled=True,
+                )
+            }
+
         engine = EngineProcess(
             [
                 sys.executable,
@@ -1093,8 +1130,9 @@ def test_supervised_host_refreshes_pending_restart_and_stops_running_work(
             ],
             link,
             probe_interval=0.05,
+            entry_signer=signer,
         )
-        async with aiohttp.ClientSession(headers=headers) as client:
+        async with aiohttp.ClientSession(headers=headers, middlewares=(forward,)) as client:
 
             async def ready() -> None:
                 async with asyncio.timeout(60):
@@ -1196,6 +1234,23 @@ def test_supervised_host_refreshes_pending_restart_and_stops_running_work(
                     "approved": True,
                 }
                 if stop_reason == "denied":
+                    for permission in (None, "see-machine-details"):
+                        async with client.get(
+                            link.base_url + "/api/security",
+                            headers=machine_headers("GET", "/api/security", permission),
+                        ) as result:
+                            assert result.status == (200 if permission else 403)
+                            if permission:
+                                assert (await result.json())["findings"][0]["decision"] == "pending"
+                    async with client.post(
+                        link.base_url + "/api/security/answers",
+                        json=answer,
+                        headers=machine_headers(
+                            "POST", "/api/security/answers", "see-machine-details"
+                        ),
+                    ) as result:
+                        assert result.status == 403
+                    assert store.decision(REGISTRY, UUID(NOTICE), 1) == "pending"
                     async with client.post(
                         link.base_url + "/api/security/answers",
                         json=answer,
@@ -1210,7 +1265,9 @@ def test_supervised_host_refreshes_pending_restart_and_stops_running_work(
                             assert result.status == 400, await result.text()
                         assert store.decision(REGISTRY, UUID(NOTICE), 1) == "pending"
                     async with client.post(
-                        link.base_url + "/api/security/answers", json=answer
+                        link.base_url + "/api/security/answers",
+                        json=answer,
+                        headers=machine_headers("POST", "/api/security/answers", "manage-software"),
                     ) as result:
                         assert result.status == 200, await result.text()
                         answered = await result.json()

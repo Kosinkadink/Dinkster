@@ -145,6 +145,8 @@ class MachineAccessPolicy:
 
 _MACHINE_ROUTES = {
     ("GET", "/api/settings"): "see-machine-details",
+    ("GET", "/api/security"): "see-machine-details",
+    ("POST", "/api/security/answers"): "manage-software",
     ("GET", "/api/workers"): "see-machine-details",
     ("GET", "/api/diagnostics"): "see-machine-details",
     ("GET", "/api/environment"): "see-machine-details",

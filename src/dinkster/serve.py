@@ -101,6 +101,7 @@ from dinkster_schema import (
     core_logger,
     validate_name,
 )
+from dinkster_security.auth import machine_access_enabled
 from dinkster_security.host import SecurityHost
 from dinkster_server import (
     SETTINGS_CATEGORIES,
@@ -3040,7 +3041,7 @@ def _serve(
             return web.json_response(result)
 
         async def security_answer(request: web.Request) -> web.Response:
-            if not principal_for(request).is_operator:
+            if not machine_access_enabled(request) and not principal_for(request).is_operator:
                 raise web.HTTPForbidden(text="Security answers require human settings authority.")
             if security is None:
                 raise web.HTTPConflict(text="Security trust is not provisioned for this install.")
