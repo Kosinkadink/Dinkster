@@ -431,6 +431,8 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
                     )
             service.projects.set_model_hidden(project, selected, request.method == "PUT")
             service.publish(app, kinds=(selected.kind,))
+            if not machine_access_enabled(request):
+                return await response(project, request)
             scan_pending_models()
             return web.json_response(
                 {"hiddenModels": service.projects.hidden_model_preferences(project)},

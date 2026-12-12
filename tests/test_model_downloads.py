@@ -325,7 +325,14 @@ def test_individual_model_hiding_is_project_scoped_and_revision_bound(
             )
             assert result.status == 200, await result.text()
             visibility = await result.json()
-            assert set(visibility) == {"hiddenModels"}
+            if machine_access:
+                assert set(visibility) == {"hiddenModels"}
+            else:
+                assert visibility["project"] == "first"
+                assert {row["id"] for row in visibility["settings"]["locations"]} == {
+                    "earlier",
+                    "studio",
+                }
             preferences = visibility["hiddenModels"]
             identity = preferences[0]["identities"][0]
             assert str(root) not in json.dumps(preferences)
