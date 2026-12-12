@@ -1718,13 +1718,47 @@ def test_account_project_link_is_sanitized_authorized_and_revision_guarded(ident
     run_scenario(scenario())
 
 
-def test_unconfigured_account_routes_do_not_offer_sign_in():
+@pytest.mark.parametrize("machine_details", [None, False, True])
+def test_unconfigured_account_routes_do_not_offer_sign_in(machine_details):
+    from dinkster_security.forwarding import CALLER_HEADER, sign_caller
+
     async def scenario():
         app = web.Application()
-        install_auth(app)
+        signer = Ed25519PrivateKey.generate()
+        install_auth(
+            app,
+            forwarded_by=signer.public_key().public_bytes_raw()
+            if machine_details is not None
+            else None,
+        )
         add_account_routes(app, None)
         async with TestClient(TestServer(app)) as client:
-            response = await client.get("/api/account")
+            headers = {}
+            if machine_details is not None:
+                principal = Principal(
+                    "reader",
+                    {
+                        "local": frozenset()
+                        if machine_details
+                        else frozenset({"settings:read", "settings:write"})
+                    },
+                    machine_permissions=frozenset(
+                        {"see-machine-details"} if machine_details else ()
+                    ),
+                )
+                headers[CALLER_HEADER] = sign_caller(
+                    signer,
+                    principal,
+                    method="GET",
+                    target="/api/account",
+                    local_to_machine=False,
+                    machine_access_enabled=True,
+                )
+            response = await client.get("/api/account", headers=headers)
+            if machine_details is False:
+                assert response.status == 403
+                return
+            assert response.status == 200
             assert await response.json() == {
                 "available": False,
                 "canStartSignIn": False,
@@ -1734,6 +1768,8 @@ def test_unconfigured_account_routes_do_not_offer_sign_in():
                 "profile": None,
                 "signIn": {"state": "idle"},
             }
+            if machine_details is not None:
+                return
             response = await client.post("/api/account/sign-in", json={})
             assert response.status == 409
             assert await response.json() == {"error": "account-unavailable"}

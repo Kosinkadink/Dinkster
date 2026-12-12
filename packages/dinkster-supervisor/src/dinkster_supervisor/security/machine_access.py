@@ -157,6 +157,7 @@ _MACHINE_ROUTES = {
     ("POST", "/api/assets/resolver-indexes/refresh"): "manage-storage",
     ("GET", "/api/principals"): "manage-access",
     ("POST", "/api/auth/delegations"): "manage-access",
+    ("GET", "/api/account"): "see-machine-details",
     ("GET", "/api/models/providers/huggingface"): "see-machine-details",
     ("PUT", "/api/models/providers/huggingface"): "manage-access",
     ("DELETE", "/api/models/providers/huggingface"): "manage-access",

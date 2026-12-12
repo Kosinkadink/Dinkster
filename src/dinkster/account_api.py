@@ -13,6 +13,7 @@ from uuid import UUID
 
 from aiohttp import web
 from dinkster_library import LibraryError
+from dinkster_security.auth import machine_access_enabled
 from dinkster_server.auth import BROWSER_AUTH_KEY, BROWSER_ORIGINS_KEY, Principal, principal_for
 from dinkster_server.machines import INSTALL_ACCOUNT_KEY
 from dinkster_server.projects import PROJECTS_KEY
@@ -279,7 +280,8 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
         pending = None
 
     async def status(request: web.Request) -> web.Response:
-        authority(request)
+        if not machine_access_enabled(request):
+            authority(request)
         response = reply(await snapshot(request))
         if browser is not None and _COOKIE in request.cookies and not browser.owns(request):
             response.del_cookie(_COOKIE, path="/")
