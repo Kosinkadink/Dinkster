@@ -766,6 +766,37 @@ def test_group_key_formulas_use_current_member_order_and_inactive_scope() -> Non
     assert (empty["order"].value, empty["order"].worked_out) == ("", True)
 
 
+def test_number_precision_formula_round_trips_and_checks_its_field_reads() -> None:
+    from dinkster_schema import Formula, Input, NodeSchema, NumberWidget, TypeExpr
+    from dinkster_schema.wire import schema_from_wire, schema_to_wire
+
+    def schema(precision: object) -> NodeSchema:
+        return NodeSchema(
+            "test.precision",
+            body=(
+                Input("unit", TypeExpr.concrete("STRING"), default="pixels"),
+                Input(
+                    "size",
+                    TypeExpr.concrete("FLOAT"),
+                    default=640.0,
+                    widget=NumberWidget(precision=cast("Any", precision)),
+                ),
+            ),
+        )
+
+    for precision in (0, 1, Formula("0 if unit == 'pixels' else 1")):
+        original = schema(precision)
+        restored = schema_from_wire(schema_to_wire(original))
+        assert restored.inputs[1].widget == original.inputs[1].widget
+    for precision in (-1, 101, 0.5, True):
+        with pytest.raises(ValueError, match="precision"):
+            schema(precision)
+    with pytest.raises(ValueError, match="missing"):
+        schema(Formula("missing"))
+    with pytest.raises(ValueError, match="fallback"):
+        schema(Formula("unit", fallback="0"))
+
+
 def test_options_completions_and_limits_take_a_formula_or_a_lookup() -> None:
     from dinkster_schema.body import Formula, Lookup, State
     from dinkster_schema.model import (

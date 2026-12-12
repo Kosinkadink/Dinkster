@@ -2916,7 +2916,7 @@ def numeric_limit_diagnostics(schema: NodeSchema) -> list[dict[str, object]]:
     for index, descriptor, active in widgets:
         for widget in _shown_widgets(descriptor):
             if isinstance(widget, NumberWidget):
-                for limit in ("min", "max", "step", "offset"):
+                for limit in ("min", "max", "step", "offset", "precision"):
                     value = getattr(widget, limit)
                     if isinstance(value, (Formula, Lookup)):
                         limits.append((index, limit, value, active))

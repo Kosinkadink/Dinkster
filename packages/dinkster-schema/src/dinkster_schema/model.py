@@ -981,9 +981,11 @@ class NumberWidget:
     ``display`` is an explicit editor presentation when present. Bounds and
     step are independent constraints: they never imply a slider or any other
     presentation. For decimals, ``step`` only controls movement. ``precision``
-    limits decimal places at commit (six when absent), and ``multiple`` snaps
-    a committed value to the nearest increment. Display shows the stored value
-    without rounding or trailing zeros, keeping one decimal on whole values.
+    limits decimal places at commit (six when absent) and may be a ``Formula``
+    reading another field. Zero precision shows whole numbers and rounds halves
+    upward at commit. ``multiple`` snaps a committed value to the nearest increment.
+    Otherwise display shows the stored value without rounding or trailing zeros,
+    keeping one decimal on whole values.
     A whole number is on a step when it is ``offset`` plus a multiple of ``step``; ``offset`` is
     ``min`` when not given, and 0 when there is no ``min``. ``special`` maps
     values allowed outside the limits and off the step to their labels.
@@ -1003,7 +1005,7 @@ class NumberWidget:
     max: int | float | Formula | Lookup | None = None
     step: int | float | Formula | Lookup | None = None
     display: Literal["number", "slider", "knob", "gradientslider", "color"] | None = None
-    precision: int | None = None
+    precision: int | Formula | None = None
     multiple: int | float | None = None
     offset: int | float | Formula | Lookup | None = None
     special: Mapping[int | float, str] = field(
@@ -1097,11 +1099,13 @@ class NumberWidget:
                     f"number widget {name} must fit the supported integer range "
                     f"({_DECIMAL_WIRE_INT_MIN}..{_DECIMAL_WIRE_INT_MAX}), got {bound}"
                 )
-        if self.precision is not None and (
-            type(self.precision) is not int or not 0 <= self.precision <= 100
+        if (
+            self.precision is not None
+            and not isinstance(self.precision, Formula)
+            and (type(self.precision) is not int or not 0 <= self.precision <= 100)
         ):
             raise ValueError(
-                "number widget precision must be a whole number from 0 to 100, "
+                "number widget precision must be a whole number from 0 to 100 or a Formula, "
                 f"got {self.precision!r}"
             )
         if self.multiple is not None and (

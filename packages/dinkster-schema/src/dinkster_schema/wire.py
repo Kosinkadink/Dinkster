@@ -213,7 +213,11 @@ def _widget_descriptor_to_wire(
             if encoded is not None:
                 number_wire[field] = encoded
         if widget.precision is not None:
-            number_wire["precision"] = widget.precision
+            number_wire["precision"] = (
+                _formula_to_wire(widget.precision)
+                if isinstance(widget.precision, body.Formula)
+                else widget.precision
+            )
         if widget.multiple is not None:
             number_wire["multiple"] = widget.multiple
         if widget.display is not None:
@@ -594,6 +598,10 @@ def _widget_descriptor_from_wire(
                 else _number_constraint_from_wire(raw, field, wire_version)
             )
         precision = widget_data.get("precision")
+        if isinstance(precision, dict):
+            precision = _formula_from_wire(
+                cast("dict[str, object]", precision), "NUMBER widget precision"
+            )
         multiple = widget_data.get("multiple")
         display = widget_data.get("display")
         if "display" in widget_data:
@@ -629,7 +637,7 @@ def _widget_descriptor_from_wire(
             min=bounds["min"],
             max=bounds["max"],
             step=bounds["step"],
-            precision=cast("int | None", precision),
+            precision=cast("int | body.Formula | None", precision),
             multiple=cast("int | float | None", multiple),
             display=cast("Any", display),
             offset=bounds["offset"],
