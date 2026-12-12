@@ -12,19 +12,15 @@ from dinkster_values import (
     AUDIO_ENCODER_TYPE,
     AUDIO_TYPE,
     BACKGROUND_REMOVAL_TYPE,
-    BOUNDING_BOXES_TYPE,
-    CAMERA_INFO_STATE_TYPE,
     CLIP_TYPE,
     CLIP_VISION_OUTPUT_TYPE,
     CLIP_VISION_TYPE,
     COLOR_TYPE,
-    COLORS_TYPE,
     CONTROL_NET_TYPE,
     GLIGEN_TYPE,
     GUIDER_TYPE,
     HOOK_KEYFRAMES_TYPE,
     HOOKS_TYPE,
-    IMAGECOMPARE_TYPE,
     INFERENCE_LATENT_OPERATION_TYPE,
     KIMODO_POSE_DATA_TYPE,
     LATENT_UPSCALE_MODEL_TYPE,
@@ -33,10 +29,8 @@ from dinkster_values import (
     LOAD3D_MODEL_INFO_TYPE,
     MODEL_PATCH_TYPE,
     MODEL_TYPE,
-    MOGE_GEOMETRY_TYPE,
     MOGE_MODEL_TYPE,
     NOISE_TYPE,
-    POSE_KEYPOINT_TYPE,
     SAMPLER_TYPE,
     SIGMAS_TYPE,
     STYLE_MODEL_TYPE,
@@ -70,7 +64,6 @@ from .media_wire import (
     materialize_latent,
     register_media_types,
 )
-from .pose_keypoint import register_pose_keypoint_type
 from .sampling_wire import register_sampling_type
 from .shape_subdivides_wire import materialize_shape_subdivides, register_shape_subdivides_type
 from .splat_wire import materialize_splat
@@ -153,16 +146,9 @@ def register_inference_types(registry: TypeRegistry) -> tuple[TypeSpec, ...]:
         )
     registered.extend(register_box_types(registry))
     registered.extend(register_vision_packet_types(registry, type_ids=(KIMODO_POSE_DATA_TYPE,)))
-    for type_id in (
-        BOUNDING_BOXES_TYPE,
-        CAMERA_INFO_STATE_TYPE,
-        COLOR_TYPE,
-        COLORS_TYPE,
-        IMAGECOMPARE_TYPE,
-    ):
-        registered.append(
-            registry.spec(type_id) if type_id in registry else registry.register(type_id)
-        )
+    registered.append(
+        registry.spec(COLOR_TYPE) if COLOR_TYPE in registry else registry.register(COLOR_TYPE)
+    )
     registered.append(
         registry.spec(TIMESTEPS_RANGE_TYPE)
         if TIMESTEPS_RANGE_TYPE in registry
@@ -187,20 +173,6 @@ def register_inference_types(registry: TypeRegistry) -> tuple[TypeSpec, ...]:
         if LOAD3D_MODEL_INFO_TYPE in registry
         else register_load3d_model_info_type(registry)
     )
-    registered.append(
-        registry.spec(POSE_KEYPOINT_TYPE)
-        if POSE_KEYPOINT_TYPE in registry
-        else register_pose_keypoint_type(registry)
-    )
-    if MOGE_GEOMETRY_TYPE not in registry:
-        registry.register(
-            MOGE_GEOMETRY_TYPE,
-            encode=encode_latent,
-            decode=partial(decode_latent, require_samples=False),
-            fingerprint=latent_fingerprint(MOGE_GEOMETRY_TYPE),
-            validate_encoded=partial(validate_latent_encoded, require_samples=False),
-        )
-    registered.append(registry.spec(MOGE_GEOMETRY_TYPE))
     if LAYERS_TYPE not in registry:
         registry.register(
             LAYERS_TYPE,

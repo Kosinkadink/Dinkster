@@ -83,6 +83,7 @@ from dinkster_values import (
     stable_hash,
     value_children,
 )
+from dinkster_values.lists import list_child_matches_type
 from dinkster_values.records import record_fields
 from dinkster_values.storage import encoded_storage_meta
 
@@ -918,6 +919,8 @@ def encode_invocation(
         header["assetFolders"] = invocation.asset_folders.to_wire()
     if invocation.connected_undemanded_inputs:
         header["connectedUndemandedInputs"] = list(invocation.connected_undemanded_inputs)
+    if invocation.needed_outputs is not None:
+        header["neededOutputs"] = list(invocation.needed_outputs)
     if invocation.export_snapshot is not None:
         snapshot_wire: dict[str, object] = {}
         if invocation.export_snapshot.prompt is not None:
@@ -1110,6 +1113,12 @@ def decode_invocation(
     except ValueError as exc:
         raise BoundaryError(f"malformed invocation preview animation: {exc}") from exc
     undemanded_raw = cast("object", header.get("connectedUndemandedInputs", ()))
+    needed_raw = cast("object", header.get("neededOutputs"))
+    if needed_raw is not None and (
+        not isinstance(needed_raw, list)
+        or not all(isinstance(item, str) for item in cast("list[object]", needed_raw))
+    ):
+        raise BoundaryError("invocation neededOutputs must be a list of output ids")
     saved_file_previews_enabled = header.get("savedFilePreviewsEnabled", False)
     if type(saved_file_previews_enabled) is not bool:
         raise BoundaryError("savedFilePreviewsEnabled must be boolean")
@@ -1170,6 +1179,7 @@ def decode_invocation(
             attempt_id=attempt_id_raw,
             output_members=output_members,
             connected_undemanded_inputs=tuple(cast("Sequence[str]", undemanded_raw)),
+            needed_outputs=None if needed_raw is None else tuple(cast("list[str]", needed_raw)),
             arm=arm_raw,
             expected_execution_identity=identity_raw,
             extension_snapshot_digest=extension_digest_raw,
@@ -1599,7 +1609,11 @@ def _preflight_value_tree(root: Value, budget: list[int]) -> None:
                     raise BoundaryError("result algebra tuple child types do not match positions")
             elif not record and (
                 not isinstance(value.payload, ListPayload)
-                or any(element_type != "*" and child.type_id != element_type for child in children)
+                or element_type is None
+                or any(
+                    not list_child_matches_type(element_type, child.type_id, child.meta.entries)
+                    for child in children
+                )
             ):
                 raise BoundaryError("result algebra list child type does not match its envelope")
             pending.extend((child, depth + 1) for child in children)
@@ -1789,6 +1803,7 @@ def _validate_value_descriptor(
     budget: list[int],
     depth: int = 0,
     expected_type: str | None = None,
+    allow_absent: bool = False,
 ) -> None:
     """Validate the exact ValueCodec wire shape before invoking its permissive decoder."""
     from dinkster_protocol import RESULT_ALGEBRA_MAX_COUNT, RESULT_ALGEBRA_MAX_NESTING
@@ -1802,9 +1817,13 @@ def _validate_value_descriptor(
         or type(wire.get("fingerprint")) is not str
     ):
         raise BoundaryError("invalid result algebra value descriptor")
-    if expected_type is not None and wire["typeId"] != expected_type:
-        raise BoundaryError("result algebra list child type does not match its envelope")
     _blob_index(wire.get("metaBlob"), blobs, used)
+    if expected_type is not None and wire["typeId"] != expected_type:
+        meta = default_decode(blobs[wire["metaBlob"]]) if allow_absent else None
+        if not isinstance(meta, Mapping) or not list_child_matches_type(
+            expected_type, wire["typeId"], meta
+        ):
+            raise BoundaryError("result algebra list child type does not match its envelope")
     element_type = parse_list_type_id(wire["typeId"])
     positions = parse_tuple_type_id(wire["typeId"])
     if "elements" in wire:
@@ -1844,6 +1863,7 @@ def _validate_value_descriptor(
                 used,
                 budget=budget,
                 depth=depth + 1,
+                allow_absent=element_type is not None,
                 expected_type=(
                     positions[index]
                     if positions is not None

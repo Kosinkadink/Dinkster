@@ -6,6 +6,7 @@ import importlib
 from collections.abc import Mapping
 from typing import Any, cast
 
+from dinkster_assets import AssetResolver, bind_image_value, bind_mask_value
 from dinkster_values import (
     IMAGE_BATCH_MERGER_ID,
     IMAGE_FILE_DECODER_ID,
@@ -22,6 +23,7 @@ from dinkster_values import (
     decode_image_array,
     decode_image_file,
     decode_latent,
+    decode_mask_array,
     decode_svg,
     encode_image_array,
     encode_latent,
@@ -30,6 +32,7 @@ from dinkster_values import (
     image_array_meta,
     image_input,
     latent_fingerprint,
+    latent_meta,
     mask_array_meta,
     merge_image_batches,
     prepare_image_array_encoding,
@@ -43,15 +46,20 @@ from dinkster_values import (
 )
 from dinkster_values.audio_codec import audio_window, effective_audio_facts
 from dinkster_values.audio_lazy import AUDIO_WINDOW_LIMIT
-from dinkster_values.image_codec import normalize_image_png_request
+from dinkster_values.image_codec import normalize_image_png_request, normalize_mask_png_request
+from dinkster_values.image_edits import is_edited_media, materialize_media
 
 from .latents import MultiStreamLatent
 
 
 def materialize_image(value: object) -> Any:
     """Load portable pixels at a Torch consumer without moving live tensors."""
+    if is_edited_media(value):
+        value = materialize_media(value, normalize=True, writable=True)
     if hasattr(value, "detach"):
         return value
+    if hasattr(value, "flags") and not getattr(cast(Any, value).flags, "writeable", True):
+        value = cast(Any, value).copy()
     torch = importlib.import_module("torch")
     return torch.as_tensor(value)
 
@@ -112,24 +120,45 @@ def materialize_audio(value: object) -> Mapping[str, object]:
     return {**window, "waveform": torch.as_tensor(window["waveform"])}
 
 
-def register_media_types(registry: TypeRegistry) -> tuple[TypeSpec, ...]:
+def register_media_types(
+    registry: TypeRegistry, *, resolver: AssetResolver | None = None
+) -> tuple[TypeSpec, ...]:
     """Register exact media atoms with process-independent byte contracts."""
     registered: list[TypeSpec] = []
-    for type_id, meta, render in (
-        (IMAGE_TYPE, image_array_meta, render_image_png),
-        (MASK_TYPE, mask_array_meta, render_mask_png),
+    for type_id, meta, render, decoder_fn, binder_fn, expected_kind in (
+        (
+            IMAGE_TYPE,
+            image_array_meta,
+            render_image_png,
+            decode_image_array,
+            bind_image_value,
+            "image",
+        ),
+        (
+            MASK_TYPE,
+            mask_array_meta,
+            render_mask_png,
+            decode_mask_array,
+            bind_mask_value,
+            "mask",
+        ),
     ):
         if type_id not in registry:
             registry.register(
                 type_id,
                 encode=encode_image_array,
-                decode=decode_image_array,
+                decode=lambda data, d=decoder_fn, b=binder_fn: b(d(data), resolver),
+                coerce=lambda obj, b=binder_fn: b(obj, resolver),
                 prepare_buffer_encoding=prepare_image_array_encoding,
                 fingerprint=image_array_fingerprint(type_id),
                 meta=meta,
                 input_convert=image_input,
-                validate_encoded=validate_image_encoded,
-                validate_encoded_buffer=validate_image_encoded,
+                validate_encoded=lambda data, m, k=expected_kind: validate_image_encoded(
+                    data, m, expected_kind=k
+                ),
+                validate_encoded_buffer=lambda data, m, k=expected_kind: validate_image_encoded(
+                    data, m, expected_kind=k
+                ),
                 asset_references_complete=True,
             )
         registered.append(registry.spec(type_id))
@@ -140,9 +169,13 @@ def register_media_types(registry: TypeRegistry) -> tuple[TypeSpec, ...]:
                 mime="image/png",
                 render=render,
                 version=PNG_CONTAINER_VERSION,
-                parameters=("batch",) if type_id == IMAGE_TYPE else (),
-                defaults={"batch": "0"} if type_id == IMAGE_TYPE else None,
-                normalize=normalize_image_png_request if type_id == IMAGE_TYPE else None,
+                parameters=("batch",),
+                defaults={"batch": "0"},
+                normalize=(
+                    normalize_image_png_request
+                    if type_id == IMAGE_TYPE
+                    else normalize_mask_png_request
+                ),
             )
     if registry.asset_decoder_for(IMAGE_TYPE) is None:
         registry.register_asset_decoder(
@@ -158,6 +191,7 @@ def register_media_types(registry: TypeRegistry) -> tuple[TypeSpec, ...]:
             encode=encode_latent,
             decode=decode_latent,
             fingerprint=latent_fingerprint(LATENT_TYPE),
+            meta=latent_meta,
             validate_encoded=validate_latent_encoded,
         )
     registered.append(registry.spec(LATENT_TYPE))

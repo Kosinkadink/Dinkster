@@ -233,7 +233,7 @@ def executable_release(
             "version": version,
             "workerProtocol": 11,
             **({"baseWorkerProtocols": base_protocols} if base_protocols is not None else {}),
-            "capabilities": ["bound-endpoint/1", "build-metadata/1"],
+            "capabilities": ["bound-endpoint/1", "build-metadata/1", "library-move-health/2"],
             "artifacts": [artifact("constraints.txt", constraints), artifact(path.name, payload)],
         }
         data = canonical_json(engine) + b"\n"

@@ -1,6 +1,6 @@
 [project]
 name = "dinkster"
-version = "0.0.19"
+version = "0.0.21"
 description = "Dinkster - a clean-slate ComfyUI backend (umbrella dev package + demo CLI)"
 requires-python = ">=3.12"
 dependencies = [
@@ -8,10 +8,10 @@ dependencies = [
     "blake3>=0.4",
     "comfy-angle==0.1.1; sys_platform != 'darwin' or platform_machine == 'arm64'",
     "comfy-aimdo==0.6.0",
-    "comfy-kitchen==0.2.41",
+    "comfy-kitchen==0.2.42",
     "cryptography>=44",
-    "dinkster-api==0.0.19",
-    "dinkster-engine==0.0.19",
+    "dinkster-api==0.0.21",
+    "dinkster-engine==0.0.21",
     "dinkster-token-verifier==0.1.2",
     "dinkster-supervisor",
     "opencv-contrib-python-headless>=5.0,<5.1",
@@ -36,7 +36,7 @@ dinkster-pack = "dinkster.manager:main"
 dinkster-isolated = "dinkster.isolated_demo:main"
 
 [project.optional-dependencies]
-inference = ["dinkster-inference==0.1.3.dev6205"]
+inference = ["dinkster-inference==0.1.16.dev6313"]
 default = [
     "dinkster-supervisor",
 ]
@@ -55,7 +55,7 @@ angle = [
 release-publication = ["boto3>=1.40,<2", "dinkster-supervisor"]
 dev = [
     "boto3>=1.40,<2",
-    "dinkster-frontend==0.1.1.dev1124",
+    "dinkster-frontend==0.1.1.dev1669",
     "dinkster-supervisor",
     "hypothesis>=6",
     "onnxruntime==1.29.0",
@@ -110,9 +110,9 @@ build-backend = "hatchling.build"
 
 [tool.dinkster]
 base-worker-protocols = [14, 15]
-engine-capabilities = ["bound-endpoint/1", "build-metadata/1", "library-helper/1", "library-overlap/1", "node-table-record/1"]
+engine-capabilities = ["bound-endpoint/1", "build-metadata/1", "library-helper/1", "library-overlap/1", "node-table-record/1", "library-move-health/2"]
 library-api = 1
-library-capabilities = ["projects", "changes", "changes.head", "index.scan", "index.progress", "index.scan.selected", "records.list", "records.migrate", "projects.needs.workflows", "projects.pack-selection"]
+library-capabilities = ["projects", "changes", "changes.head", "index.scan", "index.progress", "index.scan.selected", "records.list", "records.migrate", "records.coordination", "projects.needs.workflows", "projects.pack-selection"]
 
 [tool.hatch.build.targets.sdist]
 exclude = ["/.amp"]

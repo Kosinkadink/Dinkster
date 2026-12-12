@@ -45,11 +45,110 @@ def test_lookup_asset_parameter_names_the_class_execute_receives() -> None:
     assert (AssetRef.__module__, AssetRef.__qualname__) == ASSET_REF_CLASS
 
 
+def test_preview_places_a_surface_without_changing_the_execution_interface() -> None:
+    from dinkster_schema import Input, NodeSchema, Output, Preview, Section, TypeExpr, elaborate
+    from dinkster_schema.wire import schema_from_wire, schema_signature, schema_to_wire
+
+    number = TypeExpr.concrete("FLOAT")
+    expression = Input("expression", TypeExpr.concrete("STRING"), default="a * 3")
+    a = Input("a", number, default=7.0)
+    result = Output("result", number)
+    plain = NodeSchema("test.math", body=(expression, a, result))
+    placed = NodeSchema("test.math", body=(expression, Preview(), a, result))
+    decoded = schema_from_wire(schema_to_wire(placed))
+    assert decoded.body == placed.body
+    assert schema_signature(decoded) == schema_signature(plain)
+    effective = elaborate(decoded, {})
+    assert [row.id for row in effective.inputs] == ["a", "expression"]
+    assert [row.id for row in effective.outputs] == ["result"]
+    with pytest.raises(ValueError, match="one Preview"):
+        NodeSchema("test.two", body=(Preview(), Preview("second")))
+    with pytest.raises(ValueError, match="top level"):
+        NodeSchema("test.nested", body=(Section("values", rows=(Preview(),)),))
+
+
+def test_choice_outputs_keep_their_id_while_changing_type() -> None:
+    from dinkster_schema import elaborate
+    from dinkster_schema.body import Choice, Option
+    from dinkster_schema.model import NodeSchema, Output, TypeExpr
+
+    image = TypeExpr.concrete("IMAGE")
+    images = TypeExpr.list_of(image)
+    schema = NodeSchema(
+        "test.load",
+        body=(
+            Choice(
+                "load_as",
+                options=(
+                    Option("list", rows=(Output("images", images),)),
+                    Option("batch", rows=(Output("images", image),)),
+                ),
+            ),
+        ),
+    )
+    for key, expected in (("list", images), ("batch", image)):
+        effective = elaborate(schema, {}, slot_variants={"load_as": key})
+        assert [(row.id, row.type) for row in effective.outputs] == [("load_as.images", expected)]
+    with pytest.raises(ValueError, match="declared twice"):
+        NodeSchema(
+            "test.bad",
+            body=(
+                Choice(
+                    "load_as",
+                    options=(
+                        Option("batch", rows=(Output("images", image), Output("images", image))),
+                    ),
+                ),
+            ),
+        )
+
+
 def test_each_declared_field_moves_the_signatures_its_class_names() -> None:
     from tools.probe_declaration_signatures import main
 
     lines: list[str] = []
     assert main(lines.append) == 0, "\n".join(line for line in lines if "DIFFERS" in line)
+
+
+def test_output_follows_first_present_member_without_constraining_later_media() -> None:
+    from dinkster_schema import elaborate
+    from dinkster_schema.body import Group, Numbered
+    from dinkster_schema.model import Input, NodeSchema, Output, TypeExpr
+    from dinkster_schema.solve import bind_type_variables, resolved_type_id
+    from dinkster_schema.wire import schema_from_wire, schema_to_wire
+
+    media = TypeExpr.variable("media", ("IMAGE", "MASK"))
+    schema = NodeSchema(
+        "test.stitch",
+        body=(
+            Output("out", media, type_from_first="items"),
+            Group(
+                "items",
+                value=Input("item", media, required=False),
+                keys=Numbered("item", start=0),
+                grows="link",
+                min_members=1,
+                max_members=50,
+                independent_types=True,
+                optional_after_minimum=True,
+            ),
+        ),
+    )
+    schema = schema_from_wire(schema_to_wire(schema))
+    for members, expected in (
+        ((), None),
+        (("item0",), "IMAGE"),
+        (("item0", "item7"), "IMAGE"),
+        (("item7",), "MASK"),
+        (("item7", "item0"), "MASK"),
+    ):
+        received = {f"items.{key}": "IMAGE" if key == "item0" else "MASK" for key in members}
+        effective = elaborate(schema, received, {"items": members})
+        bindings = bind_type_variables(effective.inputs, received)
+        assert resolved_type_id(effective.outputs[0].type, bindings) == expected
+        assert effective.outputs[0].type.types == ("IMAGE", "MASK")
+        for spec in effective.inputs:
+            assert resolved_type_id(spec.type, bindings) == received[spec.id]
 
 
 def test_a_body_schema_takes_a_replaced_body_and_derives_its_inputs_again() -> None:
@@ -154,6 +253,54 @@ def test_identity_replacement_migrates_into_a_body_with_groups_and_choices() -> 
     ]
 
 
+def test_identity_replacement_migrates_a_fixed_input_to_the_default_type_choice() -> None:
+    from dinkster_graph import Graph, GraphNode, Link
+    from dinkster_graph.migrate import migrate_node_replacements
+    from dinkster_schema import elaborate
+    from dinkster_schema.body import TypeChoice, Variant
+    from dinkster_schema.identity import with_identity_replacement
+    from dinkster_schema.model import Input, NodeSchema, Output, TypeExpr
+
+    image = TypeExpr.concrete("IMAGE")
+    integer = TypeExpr.concrete("INT")
+    schema = with_identity_replacement(
+        NodeSchema(
+            "new.save",
+            body=(
+                TypeChoice(
+                    "images",
+                    variants=(
+                        Variant("many", TypeExpr.list_of(image)),
+                        Variant("one", image, rows=(Input("quality", integer, default=73),)),
+                    ),
+                    type_variable="T",
+                    default="one",
+                ),
+                Input("prefix", TypeExpr.concrete("STRING"), default="image"),
+                Output("images", TypeExpr.variable("T")),
+            ),
+        ),
+        "Old.Save",
+    )
+    source = Link("load", "image")
+    graph = Graph(
+        {
+            "save": GraphNode("Old.Save", {"images": source, "prefix": "holiday"}),
+            "sink": GraphNode("sink", {"image": Link("save", "images")}),
+        }
+    )
+    migrated = migrate_node_replacements(graph, {schema.node_type: schema})
+    saved = migrated.nodes["save"]
+    assert isinstance(saved, GraphNode)
+    assert saved.node_type == "new.save"
+    assert dict(saved.inputs) == {"images": source, "prefix": "holiday", "images.quality": 73}
+    assert dict(saved.slot_variants) == {"images": "one"}
+    assert migrated.nodes["sink"].inputs["image"] == Link("save", "images")
+    effective = elaborate(schema, saved.inputs, slot_variants=saved.slot_variants)
+    assert effective.inputs[0].type == image
+    assert effective.outputs[0].type == image
+
+
 def test_identity_replacement_offers_only_the_options_a_use_names() -> None:
     from dinkster_schema.body import Choice, Option, Use
     from dinkster_schema.identity import with_identity_replacement
@@ -175,13 +322,17 @@ def test_identity_replacement_offers_only_the_options_a_use_names() -> None:
 
 
 def test_a_fields_change_applies_only_steps_that_set_fields_and_may_read_previous() -> None:
-    from dinkster_schema.body import Button, Choice, Formula, Option, Reset, Set, Toggle
+    from dinkster_schema import elaborate
+    from dinkster_schema.body import Button, Choice, Formula, Keep, Option, Reset, Set, Toggle, Use
     from dinkster_schema.model import Input, NodeSchema, TypeExpr
     from dinkster_schema.wire import schema_from_wire, schema_signature, schema_to_wire
 
     float_type = TypeExpr.concrete("FLOAT")
     x = Input("x", float_type, default=0.0)
-    convert = (Set("x", Formula('x / 100 if previous(unit) == "percent" else x * 100')),)
+    convert = (
+        Set("x", Formula('x / 100 if previous(unit) == "percent" else x * 100')),
+        Keep(("x",), Formula('previous(unit) == "pixels"'), "No conversion is available."),
+    )
     unit = Choice("unit", (Option("pixels"), Option("percent")), on_edit=convert)
     schema = NodeSchema("test.crop", body=(x, unit, Input("y", float_type, on_edit=(Reset("x"),))))
     back = schema_from_wire(schema_to_wire(schema))
@@ -193,6 +344,59 @@ def test_a_fields_change_applies_only_steps_that_set_fields_and_may_read_previou
         NodeSchema("test.toggle", body=(x, Choice("unit", unit.options, on_edit=(Toggle("x"),))))
     with pytest.raises(ValueError, match="previous"):
         NodeSchema("test.button", body=(x, Button("convert", "Convert", steps=convert)))
+
+    inherited = (Reset("x"),)
+    replaced = (Set("x", Formula("previous(x) + x")),)
+    shared = Input("unit", float_type, default=1.0, on_edit=inherited)
+    placed = Choice(
+        "box",
+        shared=(shared, x),
+        options=(
+            Option("inherit", rows=(Use("unit"), Use("x"))),
+            Option("replace", rows=(Use("unit", on_edit=replaced), Use("x"))),
+            Option("clear", rows=(Use("unit", on_edit=()), Use("x"))),
+        ),
+        default="replace",
+    )
+    for selection, expected in (("inherit", inherited), ("replace", replaced), ("clear", ())):
+        restored = schema_from_wire(schema_to_wire(NodeSchema("test.placed", body=(placed,))))
+        effective = elaborate(restored, {}, slot_variants={"box": selection})
+        assert (
+            next(field for field in effective.inputs if field.id == "box.unit").on_edit == expected
+        )
+
+    for override, expected in (
+        (Use("unit"), replaced),
+        (Use("unit", on_edit=()), ()),
+        (Use("unit", on_edit=inherited), inherited),
+    ):
+        outer = Choice(
+            "mode",
+            shared=(placed,),
+            options=(Option("crop", rows=(Use("box", inside=(override,)),)),),
+        )
+        restored = schema_from_wire(schema_to_wire(NodeSchema("test.inner", body=(outer,))))
+        effective = elaborate(restored, {}, slot_variants={"mode": "crop", "mode.box": "replace"})
+        assert (
+            next(field for field in effective.inputs if field.id == "mode.box.unit").on_edit
+            == expected
+        )
+
+    for target in (Input("field", float_type), Choice("field", (Option("one"),))):
+        steps = (Toggle("field"),) if isinstance(target, Input) else ()
+        with pytest.raises(
+            ValueError, match="Toggle is not allowed|on_edit applies to a shared input"
+        ):
+            NodeSchema(
+                "test.refused",
+                body=(
+                    Choice(
+                        "mode",
+                        shared=(target,),
+                        options=(Option("one", rows=(Use("field", on_edit=steps),)),),
+                    ),
+                ),
+            )
 
 
 def test_input_and_output_labels_and_visible_take_formulas_outside_the_signature() -> None:
@@ -813,8 +1017,49 @@ def looks_with_context(context: CallContext, folder: str) -> list[str]:
     return [folder]
 
 
+def test_rule_messages_report_the_values_that_failed_and_keep_unknown_checks_quiet() -> None:
+    from dinkster_graph import Graph, GraphNode, Link, validate
+    from dinkster_schema import Formula, Input, NodeSchema, Output, Rule, TypeExpr
+    from dinkster_schema.wire import schema_from_wire, schema_to_wire
+
+    integer = TypeExpr.concrete("INT")
+    schema = NodeSchema(
+        "test.sizes",
+        body=(Input("width", integer), Input("height", integer)),
+        validate=(
+            Rule(Formula("width == height"), Formula("str(width) + ' x ' + str(height)")),
+            Rule(Formula("width > 0"), "Width must be positive."),
+            Rule(Formula("height > 0"), Formula("str(1 // 0)", fallback="Height is invalid.")),
+        ),
+    )
+    decoded = schema_from_wire(schema_to_wire(schema))
+    source = NodeSchema("test.source", body=(Output("out", integer),))
+
+    def messages(width: object, height: int) -> list[str]:
+        graph = Graph(
+            {
+                "sizes": GraphNode("test.sizes", {"width": width, "height": height}),
+                "source": GraphNode("test.source", {}),
+            }
+        )
+        return [
+            item.message
+            for item in validate(graph, {"test.sizes": decoded, "test.source": source}, ["sizes"])
+            if item.code == "rule-failed"
+        ]
+
+    assert messages(512, 312) == ["test.sizes: 512 x 312"]
+    assert messages(312, 312) == []
+    assert messages(-2, -3) == [
+        "test.sizes: -2 x -3",
+        "test.sizes: Width must be positive.",
+        "test.sizes: Height is invalid.",
+    ]
+    assert messages(Link("source", "out"), 312) == []
+
+
 def test_rule_fixes_keep_their_declared_button_label_and_refuse_unlabeled_fixes() -> None:
-    from dinkster_schema.body import Formula, Rule, Set
+    from dinkster_schema.body import Formula, Lookup, Queue, Randomize, Rule, Set
     from dinkster_schema.model import Input, NodeSchema, TypeExpr
     from dinkster_schema.wire import schema_from_wire, schema_to_wire
 
@@ -831,7 +1076,49 @@ def test_rule_fixes_keep_their_declared_button_label_and_refuse_unlabeled_fixes(
     wire = schema_to_wire(labeled)
     wire_rule = cast("list[dict[str, Any]]", wire["validate"])[0]
     assert wire_rule["fixLabel"] == "Use three"
+    assert "automaticFix" not in wire_rule
     assert schema_from_wire(wire) == labeled
+
+    automatic = schema(
+        Rule(
+            Formula("count > 0"),
+            "Needs a count",
+            fix=(Set("count", Formula("3")),),
+            fix_label="Use three",
+            automatic_fix="itemOutsideList",
+        )
+    )
+    automatic_wire = schema_to_wire(automatic)
+    assert cast("list[dict[str, Any]]", automatic_wire["validate"])[0]["automaticFix"] == (
+        "itemOutsideList"
+    )
+    assert schema_from_wire(automatic_wire) == automatic
+    for invalid in ("", "numberOutsideLimits", False, 1, []):
+        with pytest.raises(ValueError, match="automatic"):
+            Rule(
+                Formula("count > 0"),
+                "Needs a count",
+                fix,
+                "Use three",
+                automatic_fix=cast("Any", invalid),
+            )
+        cast("list[dict[str, Any]]", automatic_wire["validate"])[0]["automaticFix"] = invalid
+        with pytest.raises(ValueError, match="automatic"):
+            schema_from_wire(automatic_wire)
+    for unsafe in (
+        (),
+        (Randomize("count"),),
+        (Queue(),),
+        (Set("count", Lookup(widest, ("count",))),),
+    ):
+        with pytest.raises(ValueError, match="automatic"):
+            Rule(
+                Formula("count > 0"),
+                "Needs a count",
+                unsafe,
+                "Use three",
+                automatic_fix="itemOutsideList",
+            )
 
     with pytest.raises(ValueError, match="label"):
         Rule(Formula("count > 0"), "Needs a count", fix=fix)
@@ -849,6 +1136,21 @@ def test_rule_fixes_keep_their_declared_button_label_and_refuse_unlabeled_fixes(
     no_fix_wire = schema_to_wire(no_fix)
     assert "fixLabel" not in cast("list[dict[str, Any]]", no_fix_wire["validate"])[0]
     assert schema_from_wire(no_fix_wire) == no_fix
+    assert "severity" not in cast("list[dict[str, Any]]", no_fix_wire["validate"])[0]
+    for severity in ("warning", "error"):
+        explicit = schema(
+            Rule(Formula("count > 0"), "Needs a count", severity=cast("Any", severity))
+        )
+        assert schema_from_wire(schema_to_wire(explicit)) == explicit
+    for severity in ("info", "", False, 1, []):
+        with pytest.raises(ValueError, match="severity"):
+            Rule(Formula("count > 0"), "Needs a count", severity=cast("Any", severity))
+        cast("list[dict[str, Any]]", no_fix_wire["validate"])[0]["severity"] = severity
+        with pytest.raises(ValueError, match="severity"):
+            schema_from_wire(no_fix_wire)
+    cast("list[dict[str, Any]]", no_fix_wire["validate"])[0]["severity"] = None
+    with pytest.raises(ValueError, match="severity"):
+        schema_from_wire(no_fix_wire)
 
 
 def test_button_steps_are_checked_where_they_run() -> None:
@@ -1009,6 +1311,94 @@ def test_identity_replacement_starts_a_choice_with_nothing_stored_where_the_edit
     assert fallback(Choice("c", options, default="b")) == (["c.y"], {"c": "b"})
     assert fallback(Choice("c", options)) == (["c.x"], {"c": "a"})
     assert fallback(Choice("c", options, required=False)) == ([], {})
+
+
+def test_number_shape_pairs_round_trip_in_a_choice_without_storing_the_known_value() -> None:
+    from dinkster_schema.body import Choice, Formula, Option
+    from dinkster_schema.model import Input, NodeSchema, NumberChain, NumberWidget, TypeExpr
+    from dinkster_schema.wire import schema_from_wire, schema_to_wire
+
+    whole = TypeExpr.concrete("INT")
+    chain = NumberChain(("width", "height"), "follow_picture")
+    width = Input(
+        "width",
+        whole,
+        default=512,
+        widget=NumberWidget(
+            special={0: "auto"},
+            chain=chain,
+            auto_value=Formula("round(width(input) * height / height(input))"),
+        ),
+    )
+    height = Input(
+        "height",
+        whole,
+        default=0,
+        widget=NumberWidget(
+            special={0: "auto"},
+            chain=chain,
+            auto_value=Formula("round(height(input) * width / width(input))"),
+        ),
+    )
+    schema = NodeSchema(
+        "test.resize",
+        body=(
+            Input("input", TypeExpr.concrete("IMAGE")),
+            Choice(
+                "size",
+                options=(
+                    Option(
+                        "pixels",
+                        rows=(
+                            width,
+                            height,
+                            Choice(
+                                "fit",
+                                options=(Option("stretch"), Option("crop")),
+                                disabled=Formula("(width == 0) != (height == 0)"),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+    wire = schema_to_wire(schema)
+    assert schema_from_wire(wire).body == schema.body
+    rows = cast("Any", wire["body"])[1]["options"][0]["rows"]
+    assert rows[0]["widget"]["chain"] == {
+        "members": ["width", "height"],
+        "behavior": "follow_picture",
+    }
+    assert rows[1]["widget"]["chain"] == rows[0]["widget"]["chain"]
+    assert rows[1]["default"] == 0
+    assert rows[1]["widget"]["autoValue"] == {
+        "formula": "round(height(input) * width / width(input))"
+    }
+    with pytest.raises(ValueError, match="same chain declaration"):
+        NodeSchema(
+            "test.bad",
+            body=(Input("width", whole, widget=NumberWidget(special={0: "auto"}, chain=chain)),),
+        )
+    with pytest.raises(ValueError, match="special label for zero"):
+        NumberWidget(min=1, chain=chain)
+    with pytest.raises(ValueError, match="needs a follow-picture chain"):
+        NumberWidget(special={0: "auto"}, auto_value=Formula("1"))
+    for behavior, members in (
+        ("keep_ratio", ("width", "height")),
+        ("share_number", ("left", "top", "right", "bottom")),
+    ):
+        chain = NumberChain(members, cast("Any", behavior))
+        schema = NodeSchema(
+            "test.chain",
+            body=tuple(
+                Input(member, whole, default=32, widget=NumberWidget(chain=chain))
+                for member in members
+            ),
+        )
+        assert schema_from_wire(schema_to_wire(schema)).body == schema.body
+    with pytest.raises(ValueError, match="exactly two"):
+        NumberChain(("left", "top", "right"), "keep_ratio")
 
 
 def test_a_number_field_declares_its_step_offset_special_values_and_reason() -> None:
@@ -1382,3 +1772,52 @@ def test_mirror_only_derived_values_cannot_drive_execution_or_invalidate_caches(
             "computed"
         )
         assert effective.inputs[0].id == next(iter(values))
+
+
+def test_an_output_represents_a_drawn_state_row_while_its_condition_holds() -> None:
+    from dinkster_schema import (
+        Formula,
+        Input,
+        NodeSchema,
+        Output,
+        OutputRepresents,
+        Section,
+        State,
+        TypeExpr,
+    )
+    from dinkster_schema.wire import schema_from_wire, schema_to_wire
+
+    def boxes(input_id: str, when: Formula | None) -> NodeSchema:
+        return NodeSchema(
+            "test.boxes",
+            body=(
+                Input("incoming", TypeExpr.concrete("REGION"), required=False),
+                Input("keep", TypeExpr.concrete("BOOLEAN"), default=False),
+                # A section is layout only: the state row stays at top level.
+                Section("editor", rows=(State("drawn", TypeExpr.concrete("json"), default=None),)),
+                Output(
+                    "regions",
+                    TypeExpr.concrete("REGION"),
+                    represents=OutputRepresents(input_id, "regions", when=when),
+                ),
+            ),
+        )
+
+    schema = boxes("drawn", Formula("not linked(incoming) or keep"))
+    wire = schema_to_wire(schema)
+    represents = next(
+        row["represents"]
+        for row in cast("list[dict[str, Any]]", wire["body"])
+        if row["id"] == "regions"
+    )
+    assert represents == {
+        "input": "drawn",
+        "rendition": "regions",
+        "when": {"formula": "not linked(incoming) or keep"},
+    }
+    assert schema_from_wire(wire).outputs[0].represents == schema.outputs[0].represents
+    # A plain input is neither a chosen asset nor a drawn value.
+    with pytest.raises(ValueError, match="asset widget or be a state row"):
+        boxes("keep", None)
+    with pytest.raises(ValueError):
+        boxes("drawn", Formula("linked(missing)"))

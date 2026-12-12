@@ -77,11 +77,14 @@ def bind_type_variables(
             expression = (
                 _type_expr_from_runtime_id(received) if isinstance(received, str) else received
             )
+            declared = spec.type
             if spec.accepts_list and spec.type.kind != "list":
                 if expression.kind == "list":
                     assert expression.element is not None
                     expression = expression.element
-            _unify(spec.id, spec.type, expression, bindings)
+                    if isinstance(spec.accepts_list, str):
+                        declared = TypeExpr.concrete(spec.accepts_list)
+            _unify(spec.id, declared, expression, bindings)
     return bindings
 
 

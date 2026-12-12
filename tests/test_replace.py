@@ -18,6 +18,7 @@ from dinkster_schema import (
     Input,
     InputFamilyMapping,
     InputFamilyMember,
+    JoinReplacementRule,
     MappingSource,
     Named,
     NodeSchema,
@@ -27,10 +28,12 @@ from dinkster_schema import (
     OutputFamilyMapping,
     OutputFamilyMember,
     ReplacementCase,
+    ReplacementJoin,
     ReplacementLink,
     ReplacementNode,
     ReplacementPredicate,
     ReplacementRule,
+    State,
     TypeChoice,
     TypeExpr,
     ValueTransform,
@@ -52,10 +55,114 @@ def _rule(*cases: ReplacementCase, from_type: str = "old.node") -> ReplacementRu
 FALLBACK = ReplacementCase.build("new.node")
 
 
+@pytest.mark.parametrize("input_id", ["execution_context", "input_values", "input_types"])
+def test_historical_source_pins_do_not_relax_native_reserved_names(input_id: str) -> None:
+    body = (
+        Input(input_id, INT),
+        Input("width", INT, default=100),
+        Input("height", INT, default=100),
+        Output("MASK", INT),
+    )
+    with pytest.raises(ValueError, match="reserved input id"):
+        NodeSchema("native.node", body=body)
+
+    rule = ReplacementRule(
+        "old.node",
+        source_body=body,
+        cases=(
+            ReplacementCase.build(
+                "new.node",
+                inputs={"value": MappingSource.copy(input_id)},
+                outputs={"mask": "MASK"},
+            ),
+        ),
+    )
+    assert rule_from_wire(rule_to_wire(rule)) == rule
+    source = NodeSchema("old.node", body=(Input("previous", INT),))
+    target = NodeSchema(
+        "new.node",
+        body=(Input("value", INT), Output("mask", INT)),
+        replacements=(rule,),
+    )
+    assert (
+        validate_replacement_references({source.node_type: source, target.node_type: target}) == ()
+    )
+
+    join = JoinReplacementRule(
+        "old.node", apply="automatic", joins=(ReplacementJoin(input_id, "MASK"),), source_body=body
+    )
+    assert join.to_wire()["joins"] == [{"input": input_id, "output": "MASK"}]
+
+
 # -- predicate wire shapes ----------------------------------------------------
 
 
 # -- transforms and mapping sources -------------------------------------------
+
+
+def test_stored_row_value_mappings_do_not_create_connection_targets() -> None:
+    source = NodeSchema("old.preview", body=(Input("fps", INT), Output("frames", INT)))
+    target = NodeSchema(
+        "preview",
+        body=(State("frame_rate", INT, default=24, part_of_run=False), Output("frames", INT)),
+    )
+    for mapping in (
+        MappingSource.from_value("fps"),
+        MappingSource.constant(13),
+        MappingSource.copy("fps"),
+    ):
+        case = ReplacementCase.build(
+            target.node_type,
+            inputs={"frame_rate": mapping, "helper:frame_rate": MappingSource.constant(17)},
+            nodes={"helper": ReplacementNode.build(target.node_type)},
+        )
+        rule = ReplacementRule(source.node_type, (case,))
+        schemas = {
+            source.node_type: source,
+            target.node_type: dataclasses.replace(target, replacements=(rule,)),
+        }
+        assert validate_replacement_references(schemas) == ()
+        for invalid in (
+            dataclasses.replace(case, inputs=(("frame_rate", MappingSource.link("fps")),)),
+            dataclasses.replace(
+                case, inputs=(), links=(ReplacementLink("helper:frames", "frame_rate"),)
+            ),
+            dataclasses.replace(case, inputs=(("missing", mapping),)),
+        ):
+            schemas[target.node_type] = dataclasses.replace(
+                target, replacements=(dataclasses.replace(rule, cases=(invalid,)),)
+            )
+            assert validate_replacement_references(schemas)
+
+
+def test_internally_wired_family_member_needs_no_source_mapping() -> None:
+    source = NodeSchema("old.number", body=(Input("number", INT),))
+    number = NodeSchema("number", body=(Input("value", INT), Output("value", INT)))
+    target = NodeSchema(
+        "new.number",
+        body=(Group("values", value=Input("value", INT), keys=Named(("a",))),),
+    )
+    case = ReplacementCase.build(
+        target.node_type,
+        nodes={"number": ReplacementNode.build(number.node_type)},
+        inputs={"number:value": MappingSource.copy("number")},
+        input_families={
+            "values": InputFamilyMapping.from_members(InputFamilyMember.build("a", inputs={}))
+        },
+        links=(ReplacementLink("number:value", "values.a"),),
+    )
+    rule = ReplacementRule(source.node_type, (case,))
+    assert rule_from_wire(rule_to_wire(rule)) == rule
+    schemas = {schema.node_type: schema for schema in (source, number)}
+    schemas[target.node_type] = dataclasses.replace(target, replacements=(rule,))
+    assert validate_replacement_references(schemas) == ()
+    invalid = dataclasses.replace(case, links=(ReplacementLink("number:value", "values.missing"),))
+    schemas[target.node_type] = dataclasses.replace(
+        target, replacements=(dataclasses.replace(rule, cases=(invalid,)),)
+    )
+    assert validate_replacement_references(schemas)
+    with pytest.raises(ValueError, match="invalid input family member suffix"):
+        InputFamilyMember.build("not.a.member", inputs={})
 
 
 def test_input_family_source_template_checks_an_available_predecessor() -> None:
@@ -94,6 +201,18 @@ def test_rule_wire_roundtrip_full() -> None:
         from_type="old.sampler",
         from_signature="old-interface",
         from_version="1.2.3",
+        source_body=(
+            Input("model", INT),
+            Choice(
+                "scheduler",
+                options=(
+                    Option("karras", rows=(Input("steps", INT),)),
+                    Option("normal"),
+                ),
+                default="normal",
+            ),
+            Output("latent", INT),
+        ),
         cases=(
             ReplacementCase.build(
                 "new.sampler",
@@ -108,6 +227,9 @@ def test_rule_wire_roundtrip_full() -> None:
                     ),
                     "noise": MappingSource.link("noise"),
                     "mode": MappingSource.constant("default"),
+                    "width": MappingSource.from_value(
+                        "region", ValueTransform.field("crop", "width")
+                    ),
                 },
                 outputs={"latent_out": "latent", "info": "meta"},
             ),
@@ -116,8 +238,19 @@ def test_rule_wire_roundtrip_full() -> None:
     )
     wire = cast("Any", rule_to_wire(rule))
     assert rule_from_wire(wire) == rule
+    assert wire["cases"][0]["inputs"]["width"]["transform"] == {
+        "kind": "field",
+        "path": ["crop", "width"],
+    }
+    field = ValueTransform.field("crop", "width")
+    assert field.pick({"crop": {"width": 64}}) == (True, 64)
+    assert field.pick({"crop": {}}) == (False, None)
     assert wire["fromSignature"] == "old-interface"
     assert wire["fromVersion"] == "1.2.3"
+    for invalid in (None, {}, "body", [None], [{"kind": "unknown"}]):
+        with pytest.raises((ValueError, TypeError)):
+            rule_from_wire({**wire, "sourceBody": invalid})
+    assert "sourceBody" not in rule_to_wire(_rule(FALLBACK))
     for field in ("fromSignature", "fromVersion"):
         for invalid in (None, "", 3, False):
             with pytest.raises(ValueError, match=field):
@@ -169,6 +302,28 @@ PREDECESSOR = NodeSchema(
 
 def _successor_with(rule: ReplacementRule) -> NodeSchema:
     return dataclasses.replace(SUCCESSOR, replacements=(rule,))
+
+
+@pytest.mark.parametrize("output", ["result", "picture", "missing"])
+def test_output_connection_guard_checks_source_outputs_not_inputs(output: str) -> None:
+    rule = ReplacementRule(
+        from_type="old.node",
+        cases=(
+            ReplacementCase.build(
+                "new.node",
+                when=ReplacementPredicate.not_(ReplacementPredicate.output_connected(output)),
+            ),
+            FALLBACK,
+        ),
+    )
+    target = _successor_with(rule_from_wire(rule_to_wire(rule)))
+    problems = validate_replacement_references(
+        {PREDECESSOR.node_type: PREDECESSOR, target.node_type: target}
+    )
+    if output == "result":
+        assert problems == ()
+    else:
+        assert [(problem.ref, problem.ref_kind) for problem in problems] == [(output, "output")]
 
 
 def test_reference_check_clean() -> None:
@@ -514,6 +669,54 @@ def test_reference_check_flags_unknown_static_ids() -> None:
     assert by_ref["nope"].ref_kind == "output"
     assert by_ref["missing_target"].target == "new.node"
     assert by_ref["missing_out"].ref_kind == "output"
+
+
+def test_same_type_replacement_checks_historical_rows_and_selected_outputs() -> None:
+    node_type = "images.load"
+    rule = ReplacementRule(
+        from_type=node_type,
+        from_signature="old-interface",
+        source_body=(Input("folder", INT), Output("images", INT)),
+        cases=(
+            ReplacementCase.build(
+                node_type,
+                inputs={"path": MappingSource.copy("folder")},
+                outputs={"load_as.images": "images"},
+                slot_variants={"load_as": "list"},
+            ),
+        ),
+    )
+    target = NodeSchema(
+        node_type,
+        body=(
+            Input("path", INT),
+            Choice(
+                "load_as",
+                options=(
+                    Option("list", rows=(Output("images", TypeExpr.list_of(INT)),)),
+                    Option("batch", rows=(Output("batch", INT),)),
+                ),
+                default="list",
+            ),
+            Group("parts", value=Output("part", INT), keys=Named(("first",))),
+        ),
+        replacements=(rule,),
+    )
+    assert validate_replacement_references({node_type: target}) == ()
+
+    for output, predecessor in (
+        ("load_as.batch", "images"),
+        ("parts.first", "images"),
+        ("load_as.images", "missing"),
+    ):
+        invalid_case = dataclasses.replace(rule.cases[0], outputs=((output, predecessor),))
+        invalid = dataclasses.replace(
+            target, replacements=(dataclasses.replace(rule, cases=(invalid_case,)),)
+        )
+        problems = validate_replacement_references({node_type: invalid})
+        assert len(problems) == 1
+        assert problems[0].ref == (predecessor if predecessor == "missing" else output)
+        assert problems[0].ref_kind == "output"
 
 
 @pytest.mark.parametrize(
@@ -870,6 +1073,7 @@ def test_reference_check_skips_absent_schemas() -> None:
     unknown predecessor or target is unchecked, never an error."""
     rule = ReplacementRule(
         from_type="uninstalled.node",
+        source_body=(Input("picture", INT),),
         cases=(
             ReplacementCase.build(
                 "also.uninstalled",

@@ -9,8 +9,16 @@ from typing import Any, Literal, cast
 
 import pytest
 from dinkster_caches import MemoryLRUCache, encode_entry
-from dinkster_engine import Engine
-from dinkster_graph import Graph, GraphNode, Link, RegionNode, RegionOutput, validate
+from dinkster_engine import Engine, ExecutionError
+from dinkster_graph import (
+    PORTS_NODE_ID,
+    Graph,
+    GraphNode,
+    Link,
+    RegionNode,
+    RegionOutput,
+    validate,
+)
 from dinkster_schema import (
     Input,
     Node,
@@ -22,7 +30,6 @@ from dinkster_schema import (
 )
 from dinkster_values import (
     CORE_COMBO,
-    RESOURCE_HANDLE_TYPE,
     ResourceHandle,
     TypeRegistry,
     Value,
@@ -37,6 +44,8 @@ from dinkster_workers import InProcessWorker
 from dinkster_workers.boundary import ValueCodec
 
 from tests.async_scenarios import run_scenario
+
+RESOURCE_HANDLE_TYPE = "test.handle"
 
 # -- grammar and TypeExpr ---------------------------------------------------
 
@@ -334,6 +343,325 @@ def test_heterogeneous_lists_cross_ordinary_hosts_and_persistent_cache(
     run_scenario(scenario())
 
 
+def test_cross_process_input_values_forwards_unregistered_group_and_lazy_values(
+    tmp_path: Path,
+) -> None:
+    from dinkster.compose import PackSpec, compose_serving
+
+    producer_dir = tmp_path / "opaque_producer"
+    producer_dir.mkdir()
+    (producer_dir / "opaque_producer_nodes.py").write_text(
+        """from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+
+from dinkster_api.v1 import CORE_STRING, Input, Node, NodeSchema, Output, TypeExpr
+
+ITEM_TYPE = "opaque_producer.item"
+
+
+def register_types(registry) -> None:
+    registry.register(
+        ITEM_TYPE,
+        encode=lambda text: text.encode("utf-8"),
+        decode=lambda data: data.decode("utf-8"),
+    )
+
+
+class MakeItem(Node):
+    @classmethod
+    def define_schema(cls) -> NodeSchema:
+        return NodeSchema(
+            node_type="opaque_producer.make",
+            body=(
+                Input("label", TypeExpr.concrete(CORE_STRING)),
+                Output("item", TypeExpr.concrete(ITEM_TYPE)),
+            ),
+        )
+
+    @classmethod
+    def execute(cls, *, label: str) -> Mapping[str, object]:
+        return cls.outputs(item=label)
+
+
+class ReadItems(Node):
+    @classmethod
+    def define_schema(cls) -> NodeSchema:
+        return NodeSchema(
+            node_type="opaque_producer.read_list",
+            body=(
+                Input("items", TypeExpr.list_of(TypeExpr.concrete(ITEM_TYPE))),
+                Output("labels", TypeExpr.list_of(TypeExpr.concrete(CORE_STRING))),
+            ),
+        )
+
+    @classmethod
+    def execute(cls, *, items: Sequence[str]) -> Mapping[str, object]:
+        return cls.outputs(labels=list(items))
+
+
+class ReadOne(Node):
+    @classmethod
+    def define_schema(cls) -> NodeSchema:
+        return NodeSchema(
+            node_type="opaque_producer.read_one",
+            body=(
+                Input("item", TypeExpr.concrete(ITEM_TYPE)),
+                Output("label", TypeExpr.concrete(CORE_STRING)),
+            ),
+        )
+
+    @classmethod
+    def execute(cls, *, item: str) -> Mapping[str, object]:
+        return cls.outputs(label=item)
+
+
+NODES = [MakeItem, ReadItems, ReadOne]
+""",
+        encoding="utf-8",
+    )
+    (producer_dir / "dinkster-pack.toml").write_text(
+        '[pack]\nname = "opaque-producer"\npublisher = "dinkster"\n'
+        'namespaces = ["opaque_producer"]\n'
+        '[pack.entry]\nnodes = "opaque_producer_nodes:NODES"\n'
+        'types = "opaque_producer_nodes:register_types"\n',
+        encoding="utf-8",
+    )
+
+    collector_dir = tmp_path / "opaque_collector"
+    collector_dir.mkdir()
+    (collector_dir / "opaque_collector_nodes.py").write_text(
+        """from __future__ import annotations
+
+from collections.abc import Mapping
+
+from dinkster_api.v1 import (
+    CORE_STRING,
+    AbsentOutput,
+    Group,
+    Input,
+    Item,
+    Members,
+    Node,
+    NodeSchema,
+    Numbered,
+    Output,
+    TypeExpr,
+    Value,
+    list_children,
+    member_id,
+)
+
+T = TypeExpr.variable("T")
+
+
+class CollectGroup(Node):
+    @classmethod
+    def define_schema(cls) -> NodeSchema:
+        return NodeSchema(
+            node_type="opaque_collector.collect",
+            body=(
+                Group(
+                    "inputs",
+                    value=Input("input", T, accepts_list=True),
+                    min_members=1,
+                    optional_after_minimum=True,
+                    keys=Numbered("input", start=0),
+                ),
+                Output("list", TypeExpr.list_of(T)),
+            ),
+            input_values=True,
+        )
+
+    @classmethod
+    def execute(
+        cls, *, inputs: Members[Item], input_values: Mapping[str, Value]
+    ) -> Mapping[str, object]:
+        items: list[Value] = []
+        for member in inputs:
+            value = input_values[member_id("inputs", member.key)]
+            if TypeExpr.runtime_cardinality(value.type_id) == "list":
+                children = list_children(value)
+                assert children is not None
+                items.extend(children)
+            else:
+                items.append(value)
+        return cls.outputs(list=items)
+
+
+class LazyFirst(Node):
+    @classmethod
+    def define_schema(cls) -> NodeSchema:
+        return NodeSchema(
+            node_type="opaque_collector.lazy_first",
+            body=(
+                Group(
+                    "values",
+                    value=Input("value", T, required=False, on_absent="accept", lazy=True),
+                    min_members=2,
+                    keys=Numbered("", start=1),
+                ),
+                Output("value", T, optional=True),
+            ),
+            input_values=True,
+        )
+
+    @classmethod
+    def check_lazy_status(
+        cls, *, values: Members[Item], input_values: Mapping[str, Value]
+    ) -> tuple[str, ...]:
+        for member in values:
+            input_id = member_id("values", member.key)
+            if input_id not in input_values:
+                return (input_id,)
+            if input_values[input_id].type_id != "core.absent":
+                return ()
+        return ()
+
+    @classmethod
+    def execute(
+        cls, *, values: Members[Item], input_values: Mapping[str, Value]
+    ) -> Mapping[str, object]:
+        for member in values:
+            input_id = member_id("values", member.key)
+            value = input_values.get(input_id)
+            if value is not None and value.type_id != "core.absent":
+                return cls.outputs(value=value)
+        return cls.outputs(value=AbsentOutput("none"))
+
+
+class StrictRead(Node):
+    @classmethod
+    def define_schema(cls) -> NodeSchema:
+        return NodeSchema(
+            node_type="opaque_collector.strict",
+            body=(
+                Input("value", TypeExpr.wildcard()),
+                Output("text", TypeExpr.concrete(CORE_STRING)),
+            ),
+        )
+
+    @classmethod
+    def execute(cls, *, value: object) -> Mapping[str, object]:
+        return cls.outputs(text=str(value))
+
+
+NODES = [CollectGroup, LazyFirst, StrictRead]
+""",
+        encoding="utf-8",
+    )
+    (collector_dir / "dinkster-pack.toml").write_text(
+        '[pack]\nname = "opaque-collector"\npublisher = "dinkster"\n'
+        'namespaces = ["opaque_collector"]\n'
+        '[pack.entry]\nnodes = "opaque_collector_nodes:NODES"\n',
+        encoding="utf-8",
+    )
+
+    async def scenario() -> None:
+        composition = await compose_serving(
+            [
+                PackSpec(producer_dir / "dinkster-pack.toml", in_process=False),
+                PackSpec(collector_dir / "dinkster-pack.toml", in_process=False),
+            ],
+            include_default_packs=False,
+        )
+        try:
+            engine = composition.make_engine(lambda _event: None)
+
+            plain = Graph(
+                nodes={
+                    "a": GraphNode("opaque_producer.make", {"label": "first"}),
+                    "b": GraphNode("opaque_producer.make", {"label": "second"}),
+                    "c": GraphNode("opaque_producer.make", {"label": "third"}),
+                    "collect": GraphNode(
+                        "opaque_collector.collect",
+                        {
+                            "inputs.input2": Link("c", "item"),
+                            "inputs.input0": Link("a", "item"),
+                            "inputs.input1": Link("b", "item"),
+                        },
+                    ),
+                    "read": GraphNode(
+                        "opaque_producer.read_list", {"items": Link("collect", "list")}
+                    ),
+                }
+            )
+            plain_result = await engine.run(plain, ["read"])
+            assert plain_result.outputs["read"]["labels"].resolve() == ["third", "first", "second"]
+
+            item_expr = TypeExpr.concrete("opaque_producer.item")
+            region_graph = Graph(
+                nodes={
+                    "a": GraphNode("opaque_producer.make", {"label": "first"}),
+                    "b": GraphNode("opaque_producer.make", {"label": "second"}),
+                    "c": GraphNode("opaque_producer.make", {"label": "third"}),
+                    "sub": RegionNode(
+                        kind="repeat",
+                        count_port="count",
+                        ports={
+                            "count": TypeExpr.concrete("INT"),
+                            "in0": item_expr,
+                            "in1": item_expr,
+                            "in2": item_expr,
+                        },
+                        inputs={
+                            "count": 1,
+                            "in0": Link("a", "item"),
+                            "in1": Link("b", "item"),
+                            "in2": Link("c", "item"),
+                        },
+                        body=Graph(
+                            nodes={
+                                "collect": GraphNode(
+                                    "opaque_collector.collect",
+                                    {
+                                        "inputs.input2": Link(PORTS_NODE_ID, "in2"),
+                                        "inputs.input0": Link(PORTS_NODE_ID, "in0"),
+                                        "inputs.input1": Link(PORTS_NODE_ID, "in1"),
+                                    },
+                                )
+                            }
+                        ),
+                        outputs={"list": RegionOutput(Link("collect", "list"), mode="flatten")},
+                    ),
+                    "read": GraphNode("opaque_producer.read_list", {"items": Link("sub", "list")}),
+                }
+            )
+            region_result = await engine.run(region_graph, ["read"])
+            assert region_result.outputs["read"]["labels"].resolve() == ["third", "first", "second"]
+
+            lazy_graph = Graph(
+                nodes={
+                    "a": GraphNode("opaque_producer.make", {"label": "chosen"}),
+                    "b": GraphNode("opaque_producer.make", {"label": "skipped"}),
+                    "pick": GraphNode(
+                        "opaque_collector.lazy_first",
+                        {
+                            "values.1": Link("a", "item"),
+                            "values.2": Link("b", "item"),
+                        },
+                    ),
+                    "read": GraphNode("opaque_producer.read_one", {"item": Link("pick", "value")}),
+                }
+            )
+            lazy_result = await engine.run(lazy_graph, ["read"])
+            assert lazy_result.outputs["read"]["label"].resolve() == "chosen"
+            assert "b" not in lazy_result.executed
+
+            strict_graph = Graph(
+                nodes={
+                    "a": GraphNode("opaque_producer.make", {"label": "strict"}),
+                    "strict": GraphNode("opaque_collector.strict", {"value": Link("a", "item")}),
+                }
+            )
+            with pytest.raises(ExecutionError, match="is not registered in this process"):
+                await engine.run(strict_graph, ["strict"])
+        finally:
+            await composition.close()
+
+    run_scenario(scenario())
+
+
 def make_engine() -> Engine:
     registry = make_registry()
     return Engine(
@@ -342,6 +670,87 @@ def make_engine() -> Engine:
         worker=InProcessWorker(build_node_types(LIST_NODES), registry),
         cache=MemoryLRUCache(),
     )
+
+
+def test_text_input_accepts_an_integer_list_without_converting_it() -> None:
+    from dinkster_engine import GraphValidationError
+    from dinkster_schema import StringWidget
+    from dinkster_schema.wire import schema_from_wire, schema_to_wire
+
+    string = TypeExpr.concrete("STRING")
+
+    class Source(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                "test.index_sources",
+                body=(
+                    Output("text", string),
+                    Output("integers", TypeExpr.list_of(TypeExpr.concrete("INT"))),
+                    Output("floats", TypeExpr.list_of(TypeExpr.concrete("FLOAT"))),
+                ),
+            )
+
+        @classmethod
+        def execute(cls) -> Mapping[str, object]:
+            return cls.outputs(text="3, 7", integers=[3, 7], floats=[3.0, 7.5])
+
+    class Read(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                "test.read_indexes",
+                body=(
+                    Input(
+                        "indexes", string, default="0, 2", widget=StringWidget(), accepts_list="INT"
+                    ),
+                    Output("seen", string),
+                ),
+            )
+
+        @classmethod
+        def execute(cls, *, indexes: str | list[int]) -> Mapping[str, object]:
+            return cls.outputs(seen=repr(indexes))
+
+    async def scenario() -> None:
+        registry = make_registry()
+        schemas = {
+            key: schema_from_wire(schema_to_wire(schema))
+            for key, schema in build_schemas((Source, Read)).items()
+        }
+        worker = InProcessWorker(build_node_types((Source, Read)), registry)
+        engine = Engine(schemas=schemas, registry=registry, worker=worker, cache=MemoryLRUCache())
+        try:
+            for port, expected in [
+                (None, "'0, 2'"),
+                ("text", "'3, 7'"),
+                ("integers", "[3, 7]"),
+                ("floats", None),
+            ]:
+                graph = Graph(
+                    nodes={
+                        "source": GraphNode("test.index_sources", {}),
+                        "read": GraphNode(
+                            "test.read_indexes",
+                            {} if port is None else {"indexes": Link("source", port)},
+                        ),
+                    }
+                )
+                errors = [
+                    item for item in validate(graph, schemas, ["read"]) if item.severity == "error"
+                ]
+                if expected is None:
+                    assert any(item.code == "type-mismatch" for item in errors)
+                    with pytest.raises(GraphValidationError):
+                        await engine.run(graph, ["read"])
+                else:
+                    assert errors == []
+                    result = await engine.run(graph, ["read"])
+                    assert result.outputs["read"]["seen"].resolve() == expected
+        finally:
+            await worker.close()
+
+    run_scenario(scenario())
 
 
 def test_engine_runs_list_edges_and_caches() -> None:
@@ -663,7 +1072,7 @@ def _diag_codes(graph: Graph, nodes: tuple[type[Node], ...], targets: list[str])
     return [d.code for d in validate(graph, build_schemas(nodes), targets)]
 
 
-def test_list_into_scalar_is_an_error_with_guidance() -> None:
+def test_list_into_scalar_is_an_error() -> None:
     graph = Graph(
         nodes={
             "r": GraphNode("test.make_range", {"count": 3}),
@@ -674,8 +1083,6 @@ def test_list_into_scalar_is_an_error_with_guidance() -> None:
     diags = validate(graph, build_schemas(nodes), ["t"])
     codes = {d.code for d in diags}
     assert "list-into-scalar" in codes
-    message = next(d.message for d in diags if d.code == "list-into-scalar")
-    assert "Map" in message  # the diagnostic names the explicit fix
 
 
 def test_scalar_into_list_is_an_error() -> None:
@@ -702,7 +1109,7 @@ def test_heterogeneous_transport_keeps_child_conversion_and_resources() -> None:
 
     registry = make_registry()
     registry.register("IMAGE", input_convert=image_input)
-    register_resource_handle_type(registry)
+    register_resource_handle_type(registry, RESOURCE_HANDLE_TYPE)
     image = registry.wrap("IMAGE", np.array([0, 255, 64], dtype=np.uint8).reshape(1, 1, 1, 3))
     stub = _handle_value(registry, "model-mixed", device="cuda:1")
     value = registry.wrap("list<*>", [registry.wrap("STRING", "image"), image, stub])

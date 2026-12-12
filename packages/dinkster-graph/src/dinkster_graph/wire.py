@@ -54,6 +54,7 @@ from .model import (
     RegionKind,
     RegionNode,
     RegionOutput,
+    SeedField,
     TypedLiteral,
 )
 
@@ -248,10 +249,28 @@ def graph_to_wire(graph: Graph) -> JsonObject:
             entry["slotVariants"] = dict(node.slot_variants)
         if node.schema_signature:
             entry["schemaSignature"] = node.schema_signature
+        if node.automatic_inputs:
+            entry["automaticInputs"] = sorted(node.automatic_inputs)
         if node.fixed_seed_inputs:
             entry["fixedSeedInputs"] = list(node.fixed_seed_inputs)
         nodes[node_id] = entry
-    return {"nodes": nodes}
+    document: JsonObject = {"nodes": nodes}
+    if graph.seed_fields:
+        document["seedFields"] = {
+            key: {
+                "node": source.node_id,
+                "nodeType": source.node_type,
+                "input": source.input_id,
+                "value": _input_to_wire(source.value),
+                **(
+                    {"context": graph_to_wire(Graph({source.node_id: source.context}))["nodes"]}
+                    if source.context is not None
+                    else {}
+                ),
+            }
+            for key, source in graph.seed_fields.items()
+        }
+    return document
 
 
 def _link_from_wire(value: Any, what: str) -> Link:
@@ -362,6 +381,13 @@ def graph_from_wire(wire: Any) -> Graph:
         if not isinstance(signature, str) or ("schemaSignature" in entry and not signature):
             raise GraphWireError(f"node {node_id}: 'schemaSignature' must be a non-empty string")
         inputs_wire = _as_object(entry.get("inputs", {}), f"node {node_id}: 'inputs'")
+        automatic_wire = entry.get("automaticInputs", [])
+        if not isinstance(automatic_wire, list) or not all(
+            isinstance(key, str) and key in inputs_wire for key in cast(list[Any], automatic_wire)
+        ):
+            raise GraphWireError(
+                f"node {node_id}: 'automaticInputs' must list materialized input ids"
+            )
         members_wire = _as_object(
             entry.get("outputMembers", {}), f"node {node_id}: 'outputMembers'"
         )
@@ -390,8 +416,35 @@ def graph_from_wire(wire: Any) -> Graph:
             output_members=output_members,
             slot_variants=slot_variants,
             schema_signature=signature,
+            automatic_inputs=frozenset(cast(list[str], automatic_wire)),
             fixed_seed_inputs=_str_list(
                 entry.get("fixedSeedInputs", []), f"node {node_id}: 'fixedSeedInputs'"
             ),
         )
-    return Graph(nodes=nodes)
+    fields: dict[str, SeedField] = {}
+    for key, raw in _as_object(document.get("seedFields", {}), "'seedFields'").items():
+        source = _as_object(raw, f"seed field {key!r}")
+        if (
+            not key
+            or set(source) - {"context"} != {"node", "nodeType", "input", "value"}
+            or any(
+                not isinstance(source[name], str) or not source[name]
+                for name in ("node", "nodeType", "input")
+            )
+        ):
+            raise GraphWireError(f"malformed seed field {key!r}")
+        value = _input_from_wire(source["value"])
+        if type(value) is not int:
+            raise GraphWireError(f"seed field {key!r}: value must be an integer literal")
+        context = None
+        if "context" in source:
+            context_nodes = graph_from_wire({"nodes": source["context"]}).nodes
+            context = context_nodes.get(source["node"])
+            if (
+                len(context_nodes) != 1
+                or not isinstance(context, GraphNode)
+                or context.node_type != source["nodeType"]
+            ):
+                raise GraphWireError(f"seed field {key!r}: context must describe its source node")
+        fields[key] = SeedField(source["node"], source["nodeType"], source["input"], value, context)
+    return Graph(nodes=nodes, seed_fields=fields)

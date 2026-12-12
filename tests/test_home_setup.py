@@ -66,11 +66,11 @@ def test_home_removal_guards_and_preserves_user_files(
             link.symlink_to(target, target_is_directory=True)
 
     root = cleanup_project
-    store = tmp_path.parent / (tmp_path.name + "-store")
+    store = tmp_path / "store"
     store.mkdir()
     for variable in ("XDG_DATA_HOME", "LOCALAPPDATA"):
         monkeypatch.setenv(variable, str(tmp_path / "account-data"))
-    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "account"))
+    monkeypatch.setenv("DINKSTER_HOME", str(root / "account"))
     monkeypatch.delenv("DINKSTER_LIBRARY_ROOT", raising=False)
     (root / "store").write_text(str(store))
     write_document(root / "environment.json", {"libraryRoot": str(root / "library")})
@@ -81,7 +81,7 @@ def test_home_removal_guards_and_preserves_user_files(
     protected = root / "workflows/sentinel"
     boundary = threading.Event()
     release = threading.Event()
-    peer = tmp_path.parent / (tmp_path.name + "-peer")
+    peer = tmp_path / "peer"
     original_delete = environment_removal.shutil.rmtree
     database: sqlite3.Connection | None = None
     if case in {"wal", "wal-preferences"}:
@@ -597,7 +597,7 @@ environment_move.preparation_progress = progress
                 assert home.target is not None and home.target.root == selected
                 assert all(target.root == selected for target in home.opened)
                 if expected != "completed":
-                    assert not destination.exists()
+                    assert read_current(destination) is None
                     assert job["installation"] is None
                     assert requested if cancel else job["error"]["code"] == "move-failed"
                 else:
@@ -1008,12 +1008,13 @@ def test_home_shutdown_reaps_pending_setup_plans(
             sys.executable,
             "-I",
             "-c",
-            "import threading; print('ready', flush=True); threading.Event().wait()",
+            "import sys, threading; sys.stdout.buffer.write(b'ready\\n'); "
+            "sys.stdout.buffer.flush(); threading.Event().wait()",
             **kwargs,
         )
+        children.append(child)
         assert child.stdout is not None
         assert await child.stdout.readline() == b"ready\n"
-        children.append(child)
         ready.set()
         return child
 
@@ -1052,7 +1053,7 @@ def test_home_shutdown_reaps_pending_setup_plans(
                 )
             closing = None
             try:
-                await ready.wait()
+                await asyncio.wait_for(ready.wait(), timeout=30)
                 if request_kind == "cancelled-plan":
                     request.cancel()
                 closing = asyncio.ensure_future(client.post("/supervisor/shutdown"))
@@ -1886,11 +1887,22 @@ def test_setup_job_is_shared_between_screens_and_finishes_cleanup_before_cancell
 
 
 @pytest.mark.parametrize(
-    ("torch", "cuda"),
-    [("2.14.1+cu132", "13.2"), ("2.9.1+cu126", "12.6"), ("2.14.1+cpu", None), (None, None)],
+    ("torch", "library"),
+    [
+        ("2.14.1+cu132", {"name": "CUDA", "version": "13.2"}),
+        ("2.9.1+cu126", {"name": "CUDA", "version": "12.6"}),
+        ("2.14.0+rocm10.2.0", {"name": "ROCm", "version": "10.2.0"}),
+        ("2.14.1+xpu", {"name": "Intel oneAPI", "version": "2026.1.0"}),
+        ("2.14.1+cpu", None),
+        ("2.14.1", None),
+        (None, None),
+    ],
 )
 def test_setup_details_follow_the_selected_build_not_the_planning_host(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, torch: str | None, cuda: str | None
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    torch: str | None,
+    library: dict[str, str] | None,
 ) -> None:
     from dinkster_supervisor import environment_hardware
 
@@ -1907,7 +1919,12 @@ def test_setup_details_follow_the_selected_build_not_the_planning_host(
             "second": {
                 **common,
                 "python": "3.13.8",
-                "wheels": [{"name": "torch", "version": torch}] if torch else [],
+                "wheels": [
+                    {"name": "torch", "version": torch},
+                    {"name": "intel-sycl-rt", "version": "2026.1.0"},
+                ]
+                if torch
+                else [],
             },
         },
         channel=SimpleNamespace(engine_release="release", base_for=lambda variant: variant),
@@ -1934,7 +1951,7 @@ def test_setup_details_follow_the_selected_build_not_the_planning_host(
             assert (await first.json())["plan"]["buildDetails"] == {
                 "python": "3.14.10",
                 "pytorch": "2.8.0+cpu",
-                "cuda": None,
+                "graphicsLibrary": None,
                 "dinkster": "0.0.19.dev123",
             }
             second = await client.get(
@@ -1945,7 +1962,7 @@ def test_setup_details_follow_the_selected_build_not_the_planning_host(
                 {
                     "python": "3.13.8",
                     "pytorch": torch,
-                    "cuda": cuda,
+                    "graphicsLibrary": library,
                     "dinkster": "0.0.19.dev123",
                 }
                 if torch

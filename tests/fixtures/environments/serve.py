@@ -22,6 +22,9 @@ args = parser.parse_args()
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
+        if os.environ.get("DINKSTER_MOVE_HEALTH") is not None and self.path != "/api/health":
+            self.send_error(503)
+            return
         if self.path == "/" and args.frontend_root is not None:
             encoded = (args.frontend_root / "index.html").read_bytes()
             self.send_response(200)

@@ -213,6 +213,7 @@ _MEDIA_SOURCE_ROWS = frozenset(
         ("media/audio", "audio/mp4", "m4a"),
         ("media/video", "video/mp4", "mp4"),
         ("media/video", "video/webm", "webm"),
+        ("media/video", "video/x-matroska", "mkv"),
     }
 )
 
@@ -457,6 +458,8 @@ class Invocation:
     optional fields and empty container structure without loading values."""
     output_members: tuple[tuple[str, tuple[str, ...]], ...] = ()
     connected_undemanded_inputs: tuple[str, ...] = ()
+    needed_outputs: tuple[str, ...] | None = field(default=None, kw_only=True)
+    """Elaborated output ids needed by this run; None requires every output."""
     executor: str | None = None
     """Host-side execution selection (stage 6 dispatch): the arm name the
     engine's plan_execution hook chose, or None when the node type is not
@@ -518,6 +521,19 @@ class Invocation:
     """Host-authenticated resolver; never encoded as an input or execution identity."""
 
     def __post_init__(self) -> None:
+        if self.needed_outputs is not None:
+            if (
+                type(self.needed_outputs) is not tuple
+                or not all(
+                    isinstance(name, str)
+                    for name in cast("tuple[object, ...]", self.needed_outputs)
+                )
+                or len(set(self.needed_outputs)) != len(self.needed_outputs)
+                or not set(self.needed_outputs) <= {out.id for out in self.effective_schema.outputs}
+            ):
+                raise ValueError(
+                    "Invocation.needed_outputs must contain unique declared output ids"
+                )
         for input_id, declaration in self.input_types.items():
             value = self.inputs.get(input_id)
             if value is None or declaration.runtime_type_id() != value.type_id:

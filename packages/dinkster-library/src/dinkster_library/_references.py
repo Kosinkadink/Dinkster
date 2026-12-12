@@ -86,6 +86,7 @@ class References:
         self._snapshot: tuple[str, ...] = ()
         self._engine: str | None = None
         self._engine_lock: FileLock | None = None
+        self._suspended_manifest: str | None = None
 
     @property
     def engine_id(self) -> str:
@@ -109,7 +110,45 @@ class References:
         if self._engine_lock is not None:
             self._engine_lock.release()
             self._engine_lock = None
-            self._engine = None
+        self._engine = None
+        self._suspended_manifest = None
+
+    @property
+    def reserved(self) -> bool:
+        return self._lease is not None
+
+    def suspend(self, db: sqlite3.Connection) -> None:
+        if self.reserved:
+            raise LibraryError("busy", "asset references are reserved for collection")
+        if self._engine_lock is not None:
+            row = db.execute(
+                "SELECT document FROM engine_reference_manifests WHERE engine=?", (self._engine,)
+            ).fetchone()
+            if row is None:
+                raise LibraryError("references", "the engine reference binding was removed")
+            self._suspended_manifest = row[0]
+            self._engine_lock.release()
+            self._engine_lock = None
+
+    def resume(self, db: sqlite3.Connection) -> None:
+        if self._engine is None:
+            return
+        lock = FileLock(self._root / f"engine-references-{self._engine}.lock")
+        try:
+            lock.acquire(timeout=0)
+        except Timeout as error:
+            raise LibraryError("disconnected", "the engine reference publisher changed") from error
+        try:
+            row = db.execute(
+                "SELECT document FROM engine_reference_manifests WHERE engine=?", (self._engine,)
+            ).fetchone()
+            if row is None or row[0] != self._suspended_manifest:
+                raise LibraryError("disconnected", "the engine reference binding changed")
+            self._engine_lock = lock
+            self._suspended_manifest = None
+        except BaseException:
+            lock.release()
+            raise
 
     def _release(self) -> None:
         if self._lease is not None:
@@ -120,23 +159,10 @@ class References:
     def _lifetime_held(self, engine: str, token: object) -> bool:
         if not isinstance(token, str) or re.fullmatch(r"[0-9a-f]{32}", token) is None:
             raise LibraryError("invalid", "engine lifetime must be 32 lowercase hex digits")
-        path = self._root / f"engine-lifetime-{engine}-{token}.lock"
-        from .produced_scratch import is_link_or_junction
+        from ._engine_lifetime import held
 
         try:
-            if is_link_or_junction(path):
-                raise LibraryError("references", "engine lifetime lock must not be linked")
-            if not path.exists():
-                return False
-            if not path.is_file() or path.stat().st_nlink != 1:
-                raise LibraryError("references", "engine lifetime lock is invalid")
-            lock = FileLock(path)
-            try:
-                lock.acquire(timeout=0)
-            except Timeout:
-                return True
-            lock.release()
-            return False
+            return held(self._root, engine, token)
         except OSError as error:
             raise LibraryError("references", "engine lifetime cannot be verified") from error
 

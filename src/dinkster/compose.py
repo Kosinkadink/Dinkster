@@ -53,7 +53,7 @@ from collections.abc import (
 )
 from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass, field, replace
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal, TypeVar, cast
@@ -67,7 +67,6 @@ from dinkster_assets import (
     PackAssetCatalog,
     register_asset_type,
     register_file3d_types,
-    register_load3d_type,
     register_mount_type,
     register_save_target_type,
     register_video_value_type,
@@ -204,9 +203,7 @@ from dinkster_server import (
     WorkerInfo,
 )
 from dinkster_values import (
-    AUDIO_RECORD_TYPE,
     COMPOSITOR_TYPE,
-    LOAD_3D_TYPE,
     MEBIBYTE,
     RESOURCE_ID_META_KEY,
     RESOURCES_META_KEY,
@@ -3717,15 +3714,13 @@ class ServingComposer:
                 except ValueError as exc:
                     raise unavailable(stable_node_id, node.node_type) from exc
                 nodes[node_id] = replace(node, inputs={**node.inputs, "provider": provider})
-            return Graph(nodes=nodes)
+            return Graph(nodes=nodes, seed_fields=current.seed_fields)
 
         return resolve(graph)
 
-    async def _preflight_provider_assets(
+    def _remote_provider_asset_requirements(
         self,
         graph: Graph,
-        consented: frozenset[str],
-        hinted_sources: Mapping[str, Sequence[str]],
         *,
         topology: Topology,
         routes: Mapping[tuple[str, str], str],
@@ -3733,7 +3728,7 @@ class ServingComposer:
         provider_nodes: Collection[str],
         placement: Mapping[str, str],
         remote_names: Collection[str],
-    ) -> tuple[frozenset[str], list[dict[str, object]]]:
+    ) -> dict[str, tuple[RemoteWorker, set[str]]]:
         requirements: dict[str, tuple[RemoteWorker, set[str]]] = {}
 
         def add_arm(node_type: str, arm: ArmRecord) -> None:
@@ -3803,6 +3798,74 @@ class ServingComposer:
                     add_arm(node.node_type, selected)
 
         scan(graph)
+        return requirements
+
+    def _remote_model_needs(
+        self,
+        graph: Graph,
+        *,
+        topology: Topology,
+        routes: Mapping[tuple[str, str], str],
+        models: Mapping[tuple[str, str], str | None],
+        provider_nodes: Collection[str],
+        placement: Mapping[str, str],
+        remote_names: Collection[str],
+    ) -> list[dict[str, object]]:
+        requirements = self._remote_provider_asset_requirements(
+            graph,
+            topology=topology,
+            routes=routes,
+            models=models,
+            provider_nodes=provider_nodes,
+            placement=placement,
+            remote_names=remote_names,
+        )
+
+        def intrinsic(current: Graph) -> None:
+            for node in current.nodes.values():
+                if isinstance(node, RegionNode):
+                    intrinsic(node.body)
+                    continue
+                # Dispatch preparation reaches every arm before per-node selection.
+                for arm in topology.get(node.node_type, ()):
+                    worker = arm.owner_worker
+                    if arm.remote is None or not isinstance(worker, RemoteWorker):
+                        continue
+                    for asset in worker.declared_assets:
+                        if node.node_type in asset.nodes and asset.need.kind.startswith("model/"):
+                            requirements.setdefault(arm.remote, (worker, set()))[1].add(asset.id)
+
+        intrinsic(graph)
+        return [
+            asset.need.to_wire()
+            for worker, asset_ids in requirements.values()
+            for asset in worker.declared_assets
+            if asset.id in asset_ids
+            and (not asset.need.kind or asset.need.kind.startswith("model/"))
+        ]
+
+    async def _preflight_provider_assets(
+        self,
+        graph: Graph,
+        consented: frozenset[str],
+        hinted_sources: Mapping[str, Sequence[str]],
+        *,
+        topology: Topology,
+        routes: Mapping[tuple[str, str], str],
+        models: Mapping[tuple[str, str], str | None],
+        provider_nodes: Collection[str],
+        placement: Mapping[str, str],
+        remote_names: Collection[str],
+    ) -> tuple[frozenset[str], list[dict[str, object]]]:
+        requirements = self._remote_provider_asset_requirements(
+            graph,
+            topology=topology,
+            routes=routes,
+            models=models,
+            provider_nodes=provider_nodes,
+            placement=placement,
+            remote_names=remote_names,
+        )
         plan: list[dict[str, object]] = []
         selected_digests: set[str] = set()
         for remote_name in sorted(requirements):
@@ -4306,6 +4369,15 @@ class ServingComposer:
                 plan_execution=plan_execution,
                 resolve_providers=resolve_providers,
                 preflight_provider_assets=preflight_provider_assets,
+                remote_model_needs=partial(
+                    self._remote_model_needs,
+                    topology=topology,
+                    routes=vision_provider_routes,
+                    models=vision_provider_models,
+                    provider_nodes=vision_provider_nodes,
+                    placement={},
+                    remote_names=remote_names,
+                ),
                 run_finished=getattr(self._native_policy, "release_run", None),
                 run_context=produced_job_context if self._pack_scratch_root is not None else None,
                 owner_alive=lambda token: token in self._live_token_owners(topology),
@@ -4480,6 +4552,15 @@ class ServingComposer:
             plan_execution=plan_execution,
             resolve_providers=resolve_providers,
             preflight_provider_assets=preflight_provider_assets,
+            remote_model_needs=partial(
+                self._remote_model_needs,
+                topology=topology,
+                routes=vision_provider_routes,
+                models=vision_provider_models,
+                provider_nodes=vision_provider_nodes,
+                placement=copied,
+                remote_names=remote_names,
+            ),
             placement_worker=lambda node_id: self._hinted_worker(copied, node_id),
         )
 
@@ -8305,16 +8386,10 @@ class ServingComposer:
             register_video_value_type(registry, VIDEO_TYPE, resolver_from_env())
         if ASSET_TYPE in type_ids and ASSET_TYPE not in registry:
             register_asset_type(registry, resolver_from_env())
-        if AUDIO_RECORD_TYPE in type_ids and AUDIO_RECORD_TYPE not in registry:
-            register_asset_type(registry, resolver_from_env(), type_id=AUDIO_RECORD_TYPE)
         if MOUNT_TYPE in type_ids and MOUNT_TYPE not in registry:
             register_mount_type(registry)
         if SAVE_TARGET_TYPE in type_ids and SAVE_TARGET_TYPE not in registry:
             register_save_target_type(registry)
-        if LOAD_3D_TYPE in type_ids and LOAD_3D_TYPE not in registry:
-            if ASSET_TYPE not in registry:
-                register_asset_type(registry, resolver_from_env())
-            register_load3d_type(registry)
         if any(type_id in FILE3D_FORMATS and type_id not in registry for type_id in type_ids):
             register_file3d_types(registry, resolver_from_env())
 

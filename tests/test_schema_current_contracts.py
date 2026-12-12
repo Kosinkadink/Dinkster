@@ -21,6 +21,42 @@ from dinkster_schema import (
 )
 
 
+def test_output_presentation_survives_transport_without_changing_cache_identity() -> None:
+    from dinkster_schema import elaborate, schema_signature
+
+    integer = TypeExpr.concrete("INT")
+    plain = NodeSchema(
+        "test.media",
+        body=(
+            Input("width", integer, default=0, automatic=Formula("24")),
+            Output("image", TypeExpr.concrete("IMAGE")),
+        ),
+    )
+    advised = replace(
+        plain,
+        body=(
+            replace(plain.inputs[0], automatic_fallback_safe=True),
+            replace(plain.outputs[0], media_facts={"width": Formula("width")}, own_row=True),
+        ),
+    )
+    restored = schema_from_wire(schema_to_wire(advised))
+    assert restored.inputs[0].automatic_fallback_safe
+    assert restored.outputs[0].media_facts == {"width": Formula("width")}
+    assert restored.outputs[0].own_row
+    assert schema_signature(restored) == schema_signature(plain)
+    assert schema_signature(elaborate(restored, {})) == schema_signature(elaborate(plain, {}))
+    with pytest.raises(ValueError, match="unknown media fact"):
+        replace(plain.outputs[0], media_facts={"missing": Formula("1")})
+    with pytest.raises(ValueError):
+        replace(
+            plain,
+            body=(
+                *plain.inputs,
+                replace(plain.outputs[0], media_facts={"width": Formula("missing")}),
+            ),
+        )
+
+
 def test_hiding_the_preview_section_preserves_outputs_and_cached_computation() -> None:
     from dinkster_schema import elaborate, schema_signature
 

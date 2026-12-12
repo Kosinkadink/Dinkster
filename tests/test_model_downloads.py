@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import sys
 from collections.abc import Generator
 from contextlib import contextmanager
 from http.client import HTTPMessage
@@ -101,6 +102,9 @@ def test_download_through_kind_symlink_uses_destination_disk(
         async def scenario() -> None:
             app = create_app(make_engine, SCHEMAS)
             add_model_download_routes(app, downloads)
+            from dinkster.model_licenses_api import add_model_license_routes
+
+            add_model_license_routes(app, downloads)
             async with TestClient(TestServer(app)) as client:
                 response = await client.post(
                     "/api/models/downloads/plan",
@@ -118,10 +122,7 @@ def test_download_through_kind_symlink_uses_destination_disk(
                 assert plan["destinationSpace"]["freeBytes"] == observed_free[-1]
                 response = await client.post(
                     "/api/models/downloads/start",
-                    json={
-                        "planId": plan["planId"],
-                        "consent": True,
-                    },
+                    json={"planId": plan["planId"], "consent": True},
                 )
                 assert response.status == 202
                 job = await response.json()
@@ -143,7 +144,7 @@ def test_download_through_kind_symlink_uses_destination_disk(
                     assert not list(destination.glob(".dinkster-save-*"))
                     assert not (destination / name).exists()
                     return
-                assert job["status"] == "completed", job
+                assert job["status"] == "completed", job.get("error", job)
                 assert (destination / name).read_bytes() == payload
                 assert (models / "diffusion_models" / name).samefile(destination / name)
                 assert job["asset"]["digest"] == digest_bytes(payload)
@@ -650,6 +651,9 @@ def test_declared_model_plan_pins_metadata_without_downloading_and_respects_fold
             assert response.status == 200
             plan = await response.json()
             assert isinstance(plan.pop("planId"), str)
+            license_decision = plan.pop("licenseDecision")
+            assert license_decision["category"] == "unknown"
+            assert license_decision["permitted"] is True
             space = plan.pop("destinationSpace")
             assert space["status"] == "available"
             assert isinstance(space["freeBytes"], int) and space["freeBytes"] >= 0
@@ -1537,10 +1541,11 @@ def test_consented_model_job_streams_verifies_and_preserves_existing_bytes(
                     restarted_downloads = ModelDownloads(restarted, provenance)
                     vae_target = restarted_downloads.target("model/vae", "work")
                     assert vae_target is not None
+                    selection = HuggingFaceFile(
+                        "Comfy-Org/flux1-dev", "b" * 40, name, sha256, len(payload), ""
+                    )
                     vae_ref = restarted_downloads.download_selected(
-                        HuggingFaceFile(
-                            "Comfy-Org/flux1-dev", "b" * 40, name, sha256, len(payload), ""
-                        ),
+                        selection,
                         vae_target,
                         "work",
                         lambda _ref, _url: None,
@@ -2154,7 +2159,6 @@ def test_model_folder_modes_persist_project_choices_and_follow_shared_changes(
         "text-encoder",
         "diffusion",
         "controlnet",
-        "upscale",
         "upscaler",
         "embedding",
         "clip-vision",
@@ -2538,6 +2542,8 @@ def test_model_settings_preserve_fixed_project_authority_until_restart(
         client = await make_client(service)
         try:
             current = await (await client.get("/api/models/settings")).json()
+            assert current["restartRequired"] is False
+            assert current["changesNeedRestart"] is sandboxed
             response = await client.put(
                 "/api/models/settings", json={"settings": settings, "revision": current["revision"]}
             )
@@ -2545,6 +2551,7 @@ def test_model_settings_preserve_fixed_project_authority_until_restart(
             saved = await response.json()
             assert saved["settings"] == settings
             assert saved["restartRequired"] is sandboxed
+            assert saved["changesNeedRestart"] is sandboxed
             if change != "remove":
                 assert saved["locations"][0]["active"] is (not sandboxed)
             for project in before:
@@ -2875,6 +2882,7 @@ def test_model_child_discovery_is_authorized_bounded_and_revision_checked(
         {
             "operator": Principal("owner", {"local": grants}),
             "viewer": Principal("viewer", {"local": frozenset({"assets:read", "settings:read"})}),
+            "agent": Principal("agent", {"local": grants}, kind="agent"),
         }
     )
 
@@ -2923,7 +2931,7 @@ def test_model_child_discovery_is_authorized_bounded_and_revision_checked(
                 ("clip", ["model/text-encoder"], "available"),
                 ("linked", [], "symlink"),
                 ("not_a_known_kind", [], "available"),
-                ("upscale_models", ["model/upscale", "model/upscaler"], "available"),
+                ("upscale_models", ["model/upscaler"], "available"),
             ):
                 assert entries[name] == {"name": name, "kinds": kinds, "state": status}
             assert "plain.bin" not in entries and "nested" not in entries
@@ -2939,6 +2947,72 @@ def test_model_child_discovery_is_authorized_bounded_and_revision_checked(
             assert (await client.get("/api/models/locations/studio/children")).status == 400
             assert (await client.get(path.replace("studio", "missing"))).status == 404
             assert (await client.get(path.replace(state["revision"], "stale"))).status == 409
+
+            before_inspect = saved.read_text() if helper is None else None
+            response = await client.post("/api/models/inspect", json={"path": str(root)})
+            assert response.status == 200, await response.text()
+            assert response.headers["Cache-Control"] == "no-store"
+            inspected = await response.json()
+            assert inspected == {
+                "path": str(root),
+                "children": observed["children"],
+                "knownKinds": observed["knownKinds"],
+            }
+            assert "secret-name" not in json.dumps(inspected)
+            unsaved = tmp_path / "unsaved"
+            (unsaved / "loras").mkdir(parents=True)
+            response = await client.post("/api/models/inspect", json={"path": str(unsaved)})
+            assert (await response.json())["children"] == {
+                "status": "available",
+                "entries": [{"name": "loras", "kinds": ["model/lora"], "state": "available"}],
+            }
+            for missing, reason in (
+                (tmp_path / "absent", "missing"),
+                (root / "plain.bin", "changed" if sys.platform == "win32" else "read-failed"),
+            ):
+                response = await client.post("/api/models/inspect", json={"path": str(missing)})
+                assert response.status == 200
+                assert (await response.json())["children"] == {
+                    "status": "unavailable",
+                    "reason": reason,
+                }
+            for body in (
+                {"path": "relative/models"},
+                {"path": ""},
+                {"path": 3},
+                {"path": str(root), "kind": "model/lora"},
+                {"path": str(root) + "\0"},
+                [str(root)],
+            ):
+                assert (await client.post("/api/models/inspect", json=body)).status == 400, body
+            if sys.platform != "win32":
+                unknown_home = {"path": "~no-such-user-for-inspect/models"}
+                response = await client.post("/api/models/inspect", json=unknown_home)
+                assert response.status == 400
+            for caller, error in (
+                ("viewer", "capability-required"),
+                ("agent", "capability-required"),
+            ):
+                denied = await client.post(
+                    "/api/models/inspect",
+                    json={"path": str(root)},
+                    headers={"Authorization": f"Bearer {caller}"},
+                )
+                assert denied.status == 403
+                assert (await denied.json())["error"] == error
+                assert "checkpoints" not in await denied.text()
+            service.allow_changes = False
+            try:
+                locked = await client.post("/api/models/inspect", json={"path": str(root)})
+                assert locked.status == 403
+                assert (await locked.json())["error"] == "model-settings-disabled"
+            finally:
+                service.allow_changes = True
+            if helper is None:
+                assert saved.read_text() == before_inspect
+            assert (await (await client.get("/api/models/settings")).json())["settings"] == state[
+                "settings"
+            ]
 
             original_file = root / "not_a_known_kind" / "model.bin"
             original_file.write_bytes(b"existing model remains in place")
@@ -3077,7 +3151,8 @@ def test_model_child_discovery_is_authorized_bounded_and_revision_checked(
             clock = itertools.count(step=0.6)
             with monkeypatch.context() as patch:
                 patch.setattr(
-                    "dinkster.model_settings.time", SimpleNamespace(monotonic=lambda: next(clock))
+                    "dinkster_library.model_folders.time",
+                    SimpleNamespace(monotonic=lambda: next(clock)),
                 )
                 response = await client.get("/api/models/settings")
                 assert response.status == 400
@@ -4048,6 +4123,110 @@ def test_huggingface_credential_routes_keep_secrets_out_of_plans_and_revoke_cons
             assert downloads.credentials.token() is None
             assert not downloads.credentials.path.exists()
         finally:
+            await client.close()
+            await mounts.close()
+
+    run_scenario(scenario())
+
+
+def test_model_downloads_publish_change_events(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from aiohttp.test_utils import TestClient, TestServer
+    from dinkster_assets import MountTable, huggingface
+    from dinkster_assets.provenance import ProvenanceStore
+    from dinkster_server import STATE_KEY, create_app
+
+    from dinkster.model_downloads import ModelDownloads, shared_model_mounts
+    from dinkster.model_downloads_api import add_model_download_routes
+    from dinkster.mounts_api import MountService
+    from tests.async_scenarios import run_scenario
+    from tests.test_mounts import SCHEMAS, make_engine
+
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path))
+    models = tmp_path / "models"
+    (models / "diffusion_models").mkdir(parents=True)
+    (tmp_path / "model-settings.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "downloadLocation": "studio",
+                "locations": [{"id": "studio", "path": str(models), "mode": "readwrite"}],
+            }
+        )
+    )
+    table = MountTable(tmp_path / "snapshot.json", index_root=tmp_path / "indexes")
+    for mount in shared_model_mounts():
+        table.add(mount, source="shared-models")
+    mounts = MountService(table, tmp_path / "mounts.toml", shared_models=True)
+    downloads = ModelDownloads(mounts, ProvenanceStore(tmp_path / "provenance.json"))
+    payload = b"event-test-model-bytes"
+    sha = hashlib.sha256(payload).hexdigest()
+    name = "tiny.safetensors"
+
+    @contextmanager
+    def respond(url: str, **_kwargs: object) -> Generator[HTTPSResponse]:
+        if "/api/models/" in url:
+            body = {
+                "sha": "b" * 40,
+                "siblings": [
+                    {
+                        "rfilename": name,
+                        "size": len(payload),
+                        "lfs": {"sha256": sha, "size": len(payload)},
+                    }
+                ],
+            }
+            yield cast("HTTPSResponse", io.BytesIO(json.dumps(body).encode()))
+        else:
+            yield cast("HTTPSResponse", io.BytesIO(payload))
+
+    monkeypatch.setattr(huggingface, "open_model_response", respond)
+
+    async def scenario() -> None:
+        app = create_app(make_engine, SCHEMAS)
+        add_model_download_routes(app, downloads)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        events: list[str] = []
+        sub = app[STATE_KEY].hub.subscribe("events-test")
+        try:
+            plan_res = await client.post(
+                "/api/models/downloads/plan",
+                json={
+                    "name": name,
+                    "kind": "model/diffusion",
+                    "project": "default",
+                    "scope": "local",
+                    "source": f"https://huggingface.co/org/ev-model/resolve/main/{name}",
+                },
+            )
+            assert plan_res.status == 200, await plan_res.text()
+            plan = await plan_res.json()
+            start_res = await client.post(
+                "/api/models/downloads/start",
+                json={"planId": plan["planId"], "consent": True},
+            )
+            assert start_res.status == 202, await start_res.text()
+            started = await start_res.json()
+            job = started
+            async with asyncio.timeout(10):
+                while job["status"] not in ("completed", "failed", "canceled"):
+                    await asyncio.sleep(0.02)
+                    job = await (await client.get(f"/api/models/downloads/{job['jobId']}")).json()
+            # Give the background completion callback one event-loop turn to publish.
+            await asyncio.sleep(0.05)
+            app[STATE_KEY].hub.unsubscribe(sub)
+            sub.close()
+            while (msg := await sub.get()) is not None:
+                event_type = msg.get("type")
+                if isinstance(event_type, str):
+                    events.append(event_type)
+            assert events.count("model_downloads_changed") >= 2
+        finally:
+            app[STATE_KEY].hub.unsubscribe(sub)
             await client.close()
             await mounts.close()
 

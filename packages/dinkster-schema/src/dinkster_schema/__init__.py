@@ -21,6 +21,7 @@ from .body import (
     Formula,
     Group,
     Interrupt,
+    Keep,
     Lookup,
     Named,
     Note,
@@ -31,6 +32,7 @@ from .body import (
     Option,
     PasteImage,
     Pick,
+    Preview,
     Queue,
     Randomize,
     RemoveMember,
@@ -46,6 +48,7 @@ from .body import (
     Swap,
     Toggle,
     TypeChoice,
+    Upstream,
     Use,
     Variant,
     lookup,
@@ -70,7 +73,7 @@ from .elaborate import (
     elaborate,
     failed_rules,
 )
-from .execution import RunExecutionContext
+from .execution import RunExecutionContext, needed_outputs
 from .expansion import Expansion, ExpansionBuilder, ExpansionNode, ExpansionOutput
 from .flatten import member_id
 from .log import (
@@ -95,6 +98,7 @@ from .model import (
     CompositorWidget,
     CurveWidget,
     Deprecation,
+    FileReader,
     Input,
     MirrorBinding,
     MirrorSpec,
@@ -103,6 +107,7 @@ from .model import (
     MultiComboWidget,
     NamedList,
     NodeSchema,
+    NumberChain,
     NumberWidget,
     Output,
     OutputKnownValue,
@@ -152,12 +157,14 @@ from .node import (
 from .output_descriptors import output_descriptor_entries
 from .pack import PackCompatibility
 from .replace import (
+    IndexedInputChain,
     InputFamilyMapping,
     InputFamilyMember,
     MappingSource,
     OutputFamilyMapping,
     OutputFamilyMember,
     ReplacementCase,
+    ReplacementJoin,
     ReplacementLink,
     ReplacementMigration,
     ReplacementNode,
@@ -168,6 +175,8 @@ from .replace import (
     problem_to_wire,
     validate_replacement_references,
 )
+from .replace_join import JoinReplacementRule
+from .replace_repeat import RepeatReplacementRule
 from .reporting import (
     LOG_EVENT,
     PREVIEW_EVENT,
@@ -208,10 +217,12 @@ __all__ = [
     "FollowList",
     "NamedList",
     "Lookup",
+    "Upstream",
     "lookup",
     "pack_function",
     "CallContext",
     "Set",
+    "Keep",
     "Toggle",
     "Reset",
     "Swap",
@@ -239,6 +250,7 @@ __all__ = [
     "State",
     "Editor",
     "Note",
+    "Preview",
     "Button",
     "Section",
     "Row",
@@ -290,6 +302,8 @@ __all__ = [
     "AfterRunMode",
     "Deprecation",
     "ElaborationError",
+    "FileReader",
+    "IndexedInputChain",
     "InputFamilyMapping",
     "InputFamilyMember",
     "Input",
@@ -303,6 +317,7 @@ __all__ = [
     "NodeOutputError",
     "SecretRejected",
     "NodeSchema",
+    "NumberChain",
     "NumberWidget",
     "OutputFamilyMapping",
     "OutputFamilyMember",
@@ -313,12 +328,15 @@ __all__ = [
     "RecordField",
     "Output",
     "ReplacementCase",
+    "ReplacementJoin",
     "ReplacementLink",
     "ReplacementMigration",
     "ReplacementNode",
     "ReplacementPredicate",
     "ReplacementProblem",
     "ReplacementRule",
+    "JoinReplacementRule",
+    "RepeatReplacementRule",
     "Reporter",
     "SaveTargetWidget",
     "SearchVisibility",
@@ -354,6 +372,7 @@ __all__ = [
     "elaborate",
     "failed_rules",
     "install_stream_capture",
+    "needed_outputs",
     "output_descriptor_entries",
     "pack_logger",
     "plan_asset_coercion",

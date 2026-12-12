@@ -59,7 +59,12 @@
   that fails or has not answered by then gives the default. A lookup argument
   that names a file field is handed the picked file as an `AssetRef`, bound as
   the lookup route binds it; with no file picked the default is used. It never
-  blocks a run.
+  blocks a run. An `Upstream` automatic instead names a generation setting
+  (prompt, negative prompt, seed, steps, cfg, sampler, scheduler or model) and
+  one of the node's inputs, on an optional field of that setting's type with
+  no default; the engine never works it out, so a run with nothing stored for
+  it leaves the field absent. Finding the setting in the workflow is not
+  claimed here.
 - Backend choices can declare hidden presentation while retaining optionality
   and their complete option trees. The flag round-trips through the schema
   wire without changing execution choices. An optional choice declares no
@@ -131,7 +136,7 @@
 - Backend color widgets accept scalar COLOR or STRING sockets, retaining the
   declared type and stored color text. Palettes, lists, and unions are rejected.
   This does not claim frontend COLOR editor support.
-- Backend `CAMERA_INFO_STATE` values retain nested JSON camera-view state across
+- Backend `json` values retain nested camera-view state across
   pack boundaries. This does not claim a camera editor or CreateCameraInfo node.
 - Inputs can declare socketless presentation while retaining their type,
   widget, default and interface order, including nested combos and families.

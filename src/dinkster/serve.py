@@ -48,6 +48,7 @@ import tomllib
 import traceback
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
 from uuid import UUID
@@ -173,6 +174,7 @@ from .installer import Installer
 from .machine_identity import IdentityMachineIssuer
 from .model_downloads import QUICKSTART_CHECKPOINT, ModelDownloads, shared_model_mounts
 from .model_downloads_api import add_model_download_routes
+from .model_licenses_api import add_model_license_routes
 from .mounts_api import MountService, add_mount_routes
 from .pack_install_api import add_pack_install_routes
 from .reload_api import add_reload_routes, apply_reload
@@ -207,6 +209,8 @@ def _validate_collaboration_snapshot(
 
 def _add_collaboration_routes(app: web.Application, database: Path | None) -> bool:
     """Ask the optional collaboration package to register its server extension."""
+    from dinkster_server.projects import PROJECT_SESSIONS_KEY, PROJECTS_KEY, project_is_deleting
+
     try:
         collab = importlib.import_module("dinkster_collab")
     except ModuleNotFoundError as error:
@@ -230,6 +234,15 @@ def _add_collaboration_routes(app: web.Application, database: Path | None) -> bo
             return number_write_refusal(before, after, app[STATE_KEY].schemas, held)
 
     def admit_document(request: web.Request, scope: str, kind: str, document: object) -> None:
+        if scope.startswith("shared:board:"):
+            identifier = scope.removeprefix("shared:board:")
+            if project_is_deleting(app, identifier):
+                raise web.HTTPConflict(text="project deletion is in progress")
+            helper = app.get(PROJECTS_KEY)
+            if helper is not None:
+                project = helper.sync.call("projects.get", id=identifier)["project"]
+                if project is None or cast("dict[str, object]", project)["deleted"]:
+                    raise web.HTTPNotFound(text="project is unavailable")
         if not isinstance(document, dict):
             return
         document = cast("dict[str, object]", document)
@@ -305,6 +318,48 @@ def _add_collaboration_routes(app: web.Application, database: Path | None) -> bo
         write_check=NumberLimits(),
         document_admission=admit_document,
     )
+
+    class BoardSessions:
+        def count(self, identifier: str) -> int:
+            return len(app[collab.SESSIONS_KEY].sessions(f"shared:board:{identifier}"))
+
+        async def close(self, identifier: str) -> None:
+            await collab.close_scope(app, f"shared:board:{identifier}")
+
+        async def prune(self) -> None:
+            helper = app.get(PROJECTS_KEY)
+            if helper is None:
+                return
+            scopes = {
+                session.scope
+                for session in app[collab.SESSIONS_KEY].sessions()
+                if session.scope.startswith("shared:board:")
+            }
+            for scope in scopes:
+                project = helper.sync.call("projects.get", id=scope.removeprefix("shared:board:"))[
+                    "project"
+                ]
+                if project is None:
+                    await collab.close_scope(app, scope)
+                else:
+                    created = cast("dict[str, object]", project)["created"]
+                    await collab.close_scope(
+                        app,
+                        scope,
+                        created_before=datetime.fromisoformat(cast(str, created)).timestamp(),
+                    )
+
+    app[PROJECT_SESSIONS_KEY] = BoardSessions()
+
+    @web.middleware
+    async def check_board_projects(
+        request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
+    ) -> web.StreamResponse:
+        if request.path.startswith("/api/sessions"):
+            await app[PROJECT_SESSIONS_KEY].prune()
+        return await handler(request)
+
+    app.middlewares.append(check_board_projects)
     return True
 
 
@@ -2701,6 +2756,9 @@ def _serve(
                 ),
                 hidden_model_name=model_downloads.hidden_name if model_downloads else None,
                 hidden_model=model_downloads.hidden_digest if model_downloads else None,
+                model_license_review=(
+                    model_downloads.licenses.review_selection if model_downloads else None
+                ),
                 # Acquisition leads (templates/asset distribution): where
                 # bytes for a digest can be obtained. Leads, never
                 # authorities - fetched bytes verify or land nowhere.
@@ -2812,7 +2870,10 @@ def _serve(
             async def prepare_project_run(project: str) -> None:
                 if mount_service is not None:
                     output = mount_service.project_context(project).output_mount
-                    if output is not None and output in mount_service.table.pending():
+                    if output is not None and any(
+                        row["id"] == output and row["state"] in {"pending", "scanning"}
+                        for row in mount_service.table.descriptors()
+                    ):
                         await mount_service.scan(app, output, pending_only=True)
 
             redactor = PathRedactor(redaction_roots)
@@ -3000,6 +3061,11 @@ def _serve(
                 }
             )
 
+        async def folder_places(_request: web.Request) -> web.Response:
+            # Only Home browses the host filesystem; standalone forms accept typed paths.
+            return web.json_response({"places": []})
+
+        app.router.add_get("/supervisor/folders/places", folder_places)
         add_account_routes(app, account)
         app.router.add_get("/api/security", security_status)
         app.router.add_post("/api/security/answers", security_answer)
@@ -3025,6 +3091,7 @@ def _serve(
             add_mount_routes(app, mount_service)
         if model_downloads is not None:
             add_model_download_routes(app, model_downloads)
+            add_model_license_routes(app, model_downloads)
         add_workflow_requirement_routes(
             app,
             manifests=lambda: {

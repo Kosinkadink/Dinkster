@@ -24,7 +24,7 @@ import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, cast
+from typing import TYPE_CHECKING, ClassVar, Final, Literal, cast
 
 # The list and asset type-id grammars are owned by dinkster-values (type ids
 # are registry namespace); importing them here is the one place schema
@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Final, Literal, cast
 # runtime type ids can never drift apart.
 from dinkster_values import (
     ASSET_TYPE,
+    AUDIO_TYPE,
     COLOR_TYPE,
     COMPOSITOR_TYPE,
     CORE_BOOLEAN,
@@ -40,8 +41,10 @@ from dinkster_values import (
     CORE_INT,
     CORE_STRING,
     CURVE_TYPE,
+    IMAGE_TYPE,
     MOUNT_TYPE,
     SAVE_TARGET_TYPE,
+    VIDEO_TYPE,
     CustomWidgetDescriptor,
     asset_type_id,
     list_type_id,
@@ -57,6 +60,8 @@ from dinkster_values.tuples import parse_tuple_type_id, tuple_type_id
 
 from .names import validate_name
 from .replace import ReplacementRule
+from .replace_join import JoinReplacementRule
+from .replace_repeat import RepeatReplacementRule
 
 if TYPE_CHECKING:
     from .body import (
@@ -68,6 +73,7 @@ if TYPE_CHECKING:
         Rule,
         Step,
         TextOrFormula,
+        Upstream,
     )
 
 TypeExprKind = Literal[
@@ -527,6 +533,27 @@ class SourceFilenameSpec:
 
 
 @dataclass(frozen=True)
+class FileReader:
+    """Read a file row through an ordinary declared node.
+
+    File-to-file wires retain the row's file value. Other wires run this
+    reader, selecting an output by the receiving type, or ``output`` when
+    the receiver accepts any value. Reader nodes receive the file or made
+    media unchanged, so their own decoding semantics remain authoritative.
+    """
+
+    node_type: str
+    input: str
+    output: str
+
+    def __post_init__(self) -> None:
+        for name in ("node_type", "input", "output"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"file reader {name} must be a non-empty string")
+
+
+@dataclass(frozen=True)
 class AssetWidget:
     """Presentation request for an asset picker/upload control.
 
@@ -544,6 +571,7 @@ class AssetWidget:
     kind: str = ""
     allow_upload: bool = False
     selection: bool = False
+    place: bool = False
 
     def __post_init__(self) -> None:
         if any(not media_type for media_type in self.accept):
@@ -557,6 +585,8 @@ class AssetWidget:
             raise ValueError("asset widget allow_upload must be a bool")
         if type(self.selection) is not bool:
             raise ValueError("asset widget selection must be a bool")
+        if type(self.place) is not bool or self.place and (self.selection or self.allow_upload):
+            raise ValueError("asset place selection forbids file selection and upload")
         if self.selection and (
             self.kind
             not in {"model/vae", "model/diffusers", "directory/input", "directory/dataset"}
@@ -725,6 +755,8 @@ class ComboWidget:
     input that the editor fills with the authored options, in order, on every
     submission, so the node can read them. Empty means the options stay in the
     editor."""
+    fit_options: bool = False
+    """Reserve the longest static option label in the node's automatic width."""
 
     @property
     def static_options(self) -> tuple[str | bool | int | float | ComboOption, ...]:
@@ -734,6 +766,8 @@ class ComboWidget:
     def __post_init__(self) -> None:
         from .body import Formula, Lookup
 
+        if type(self.fit_options) is not bool:
+            raise ValueError("combo widget fit_options must be a bool")
         if isinstance(self.options, (Formula, Lookup)):
             remote_policy = (
                 self.control_after_refresh,
@@ -910,6 +944,28 @@ _DECIMAL_WIRE_INT_MAX = 2**64 - 1
 
 
 @dataclass(frozen=True)
+class NumberChain:
+    """Number rows in one scope that share a chain control."""
+
+    members: tuple[str, ...]
+    behavior: Literal["follow_picture", "keep_ratio", "share_number"]
+
+    def __post_init__(self) -> None:
+        from .body import check_id
+
+        if self.behavior not in ("follow_picture", "keep_ratio", "share_number"):
+            raise ValueError("number chain has an unknown behavior")
+        members = tuple(self.members)
+        if len(members) < 2 or len(set(members)) != len(members):
+            raise ValueError("number chain needs at least two distinct members")
+        if self.behavior != "share_number" and len(members) != 2:
+            raise ValueError("number chain ratio behaviors need exactly two members")
+        for member in members:
+            check_id(member, "number chain member")
+        object.__setattr__(self, "members", members)
+
+
+@dataclass(frozen=True)
 class NumberWidget:
     """Presentation request for a numeric input's editor.
 
@@ -924,10 +980,11 @@ class NumberWidget:
 
     ``display`` is an explicit editor presentation when present. Bounds and
     step are independent constraints: they never imply a slider or any other
-    presentation. ``round`` is an independent finite positive rendering
-    precision, or literal False to disable rounding, using FLOAT semantics;
-    it never implies display or changes bounds/step. A whole number is on a
-    step when it is ``offset`` plus a multiple of ``step``; ``offset`` is
+    presentation. For decimals, ``step`` only controls movement. ``precision``
+    limits decimal places at commit (six when absent), and ``multiple`` snaps
+    a committed value to the nearest increment. Display shows the stored value
+    without rounding or trailing zeros, keeping one decimal on whole values.
+    A whole number is on a step when it is ``offset`` plus a multiple of ``step``; ``offset`` is
     ``min`` when not given, and 0 when there is no ``min``. ``special`` maps
     values allowed outside the limits and off the step to their labels.
     ``reason`` is the short text that explains a limit. Absence of the descriptor means "no
@@ -946,12 +1003,17 @@ class NumberWidget:
     max: int | float | Formula | Lookup | None = None
     step: int | float | Formula | Lookup | None = None
     display: Literal["number", "slider", "knob", "gradientslider", "color"] | None = None
-    round: int | float | Literal[False] | None = None
+    precision: int | None = None
+    multiple: int | float | None = None
     offset: int | float | Formula | Lookup | None = None
     special: Mapping[int | float, str] = field(
         default_factory=lambda: cast("Mapping[int | float, str]", {})
     )
     reason: str | None = None
+    chain: NumberChain | None = None
+    """Shared by every member. Follow-picture state is derived from exactly one zero."""
+    auto_value: Formula | None = None
+    """The known number shown beside the zero label; never stored or executed."""
     """``min``, ``max``, ``step`` and ``offset`` may also be a ``Formula`` the
     editor works out or a ``Lookup`` the host calls; ``None`` from either means
     no bound and no offset. While an offset is not known the editor draws no
@@ -981,11 +1043,13 @@ class NumberWidget:
             self.min is None
             and self.max is None
             and self.step is None
-            and self.round is None
+            and self.precision is None
+            and self.multiple is None
             and self.display is None
             and self.offset is None
             and not self.special
             and self.reason is None
+            and self.chain is None
         ):
             raise ValueError(
                 "number widget needs at least one constraint or a display "
@@ -993,6 +1057,19 @@ class NumberWidget:
             )
         from .body import Formula, Lookup
 
+        if self.chain is not None:
+            if not isinstance(cast("object", self.chain), NumberChain):
+                raise ValueError("number widget chain must be a NumberChain")
+            if self.chain.behavior == "follow_picture" and 0 not in self.special:
+                raise ValueError("follow-picture chain needs a special label for zero")
+        if self.auto_value is not None:
+            if (
+                not isinstance(cast("object", self.auto_value), Formula)
+                or self.auto_value.fallback is not None
+            ):
+                raise ValueError("number widget auto_value must be a Formula without a fallback")
+            if self.chain is None or self.chain.behavior != "follow_picture":
+                raise ValueError("number widget auto_value needs a follow-picture chain")
         for name in ("min", "max", "step", "offset"):
             value = getattr(self, name)
             if value is not None and type(value) not in (int, float):
@@ -1020,17 +1097,20 @@ class NumberWidget:
                     f"number widget {name} must fit the supported integer range "
                     f"({_DECIMAL_WIRE_INT_MIN}..{_DECIMAL_WIRE_INT_MAX}), got {bound}"
                 )
-        if (
-            self.round is not None
-            and self.round is not False
-            and (
-                type(self.round) not in (int, float)
-                or not math.isfinite(self.round)
-                or self.round <= 0
-            )
+        if self.precision is not None and (
+            type(self.precision) is not int or not 0 <= self.precision <= 100
         ):
             raise ValueError(
-                f"number widget round must be False or a finite positive number, got {self.round!r}"
+                "number widget precision must be a whole number from 0 to 100, "
+                f"got {self.precision!r}"
+            )
+        if self.multiple is not None and (
+            type(self.multiple) not in (int, float)
+            or not math.isfinite(self.multiple)
+            or self.multiple <= 0
+        ):
+            raise ValueError(
+                f"number widget multiple must be a finite positive number, got {self.multiple!r}"
             )
         literal = dict(self.numbers())
         low, high, step = literal["min"], literal["max"], literal["step"]
@@ -1435,9 +1515,10 @@ def _validate_widget_binding(input_id: str, input_type: TypeExpr, widget: Widget
                 f"input {input_id}: number widget offset applies to whole numbers, "
                 "not a FLOAT input"
             )
-        if widget.round is not None and socket != CORE_FLOAT:
+        if (widget.precision is not None or widget.multiple is not None) and socket != CORE_FLOAT:
             raise ValueError(
-                f"input {input_id}: number widget round requires a concrete FLOAT input"
+                f"input {input_id}: number widget precision and multiple "
+                "require a concrete FLOAT input"
             )
     if isinstance(widget, StringWidget) and primitive_type != TypeExpr.concrete(CORE_STRING):
         raise ValueError(f"input {input_id}: string widget requires a concrete STRING input")
@@ -1527,9 +1608,11 @@ class Input:
     hidden: bool = False
     lazy: bool = False
     source_filename: SourceFilenameSpec | None = None
+    file_reader: FileReader | None = None
     accepts_storage: bool = False
+    accepts_edits: bool = False
     accepts_stream: bool = False
-    accepts_list: bool = False
+    accepts_list: bool | str = False
     alpha_policy: Literal["preserve", "require", "create_if_missing", "drop"] = "preserve"
     mask_polarity: Literal["coverage", "transparency"] | None = None
     mask_semantic: Literal["alpha", "selection", "other"] | None = None
@@ -1542,7 +1625,7 @@ class Input:
     read_only: FlagOrFormula = False
     disabled: FlagOrFormula = False
     disabled_reason: TextOrFormula = ""
-    automatic: Formula | Lookup | None = None
+    automatic: Formula | Lookup | Upstream | None = None
     sent: bool = True
     list_count_of: str | None = None
     """Store a known list input's count with the causing editor command.
@@ -1587,8 +1670,11 @@ class Input:
     formula or a lookup the editor works out to show and the host works out
     again when a run is queued. When it cannot be worked out the field's
     ``default`` is used, so a field that declares it must declare a default.
-    A formula form joins both signatures; a lookup form joins neither. The
-    value worked out is the field's value for the run.
+    An upstream form is found by the editor alone and sent as a stored value;
+    its field is optional with no default, and is absent from a run when
+    nothing was found. A formula form joins both signatures; a lookup or an
+    upstream form joins neither. The value worked out is the field's value
+    for the run.
 
     ``on_edit`` holds the steps the host applies with the user's own change of
     this field, in the same undo step. The engine never runs them.
@@ -1601,8 +1687,9 @@ class Input:
     dtypes without input conversion. It joins execution identity only when true.
 
     ``accepts_list`` admits a whole list of the declared input type as well as
-    one value. The node consumes the unchanged envelope; this never requests
-    repeated execution or scalar wrapping.
+    one value. An atom type id instead of True admits lists of that type,
+    without changing the scalar input or its widget. The node consumes the
+    unchanged envelope; this never requests repeated execution or scalar wrapping.
 
     ``on_absent`` is what happens when this input's *linked* value arrives absent
     (DESIGN 3.15). Applied by the engine before invocation - node code never
@@ -1617,6 +1704,9 @@ class Input:
     - ``"fail"``: the run fails loudly, naming the origin.
 
     None means "use the default for this input's required-ness"."""
+
+    automatic_fallback_safe: bool = False
+    """The runtime default safely handles facts only available during execution."""
 
     def __post_init__(self) -> None:
         if type(self.secret) is not bool:
@@ -1661,7 +1751,7 @@ class Input:
             raise ValueError(f"input {self.id}: hidden must be a bool")
         if type(self.on_edit) is not tuple:
             raise ValueError(f"input {self.id}: on_edit is a tuple of steps")
-        from .body import check_automatic, check_flag_or_formula, check_text_or_formula
+        from .body import Formula, check_automatic, check_flag_or_formula, check_text_or_formula
 
         check_text_or_formula(self.label, f"input {self.id} label")
         check_flag_or_formula(self.visible, f"input {self.id} visible")
@@ -1669,6 +1759,10 @@ class Input:
         check_flag_or_formula(self.disabled, f"input {self.id} disabled")
         check_text_or_formula(self.disabled_reason, f"input {self.id} disabled_reason")
         check_automatic(self)
+        if type(self.automatic_fallback_safe) is not bool or (
+            self.automatic_fallback_safe and not isinstance(self.automatic, Formula)
+        ):
+            raise ValueError(f"input {self.id}: automatic_fallback_safe needs a formula")
         if self.after_run is not None:
             if self.after_run not in AFTER_RUN_MODES:
                 raise ValueError(
@@ -1711,20 +1805,56 @@ class Input:
                 raise ValueError(f"input {self.id}: seed limits contain no step-grid value")
         if type(self.accepts_storage) is not bool:
             raise ValueError(f"input {self.id}: accepts_storage must be a bool")
+        if type(self.accepts_edits) is not bool:
+            raise ValueError(f"input {self.id}: accepts_edits must be a bool")
         if type(self.accepts_stream) is not bool:
             raise ValueError(f"input {self.id}: accepts_stream must be a bool")
-        if type(self.accepts_list) is not bool:
-            raise ValueError(f"input {self.id}: accepts_list must be a bool")
+        if type(self.accepts_list) is not bool and (
+            not isinstance(cast(object, self.accepts_list), str)
+            or TypeExpr.runtime_type_atom(self.accepts_list) != self.accepts_list
+            or self.accepts_list == "*"
+            or self.type.kind == "list"
+        ):
+            raise ValueError(
+                f"input {self.id}: accepts_list must be a bool or an atom type id on a scalar input"
+            )
         _validate_media_policy(self.alpha_policy, self.mask_polarity, self.mask_semantic)
         descriptors = (
             tuple(item.widget for item in self.widget.representations)
             if isinstance(self.widget, WidgetRepresentations)
             else (self.widget,)
         )
+        if self.file_reader is not None:
+            content = self.type.element if self.type.kind == "list" else self.type
+            if (
+                not isinstance(cast("object", self.file_reader), FileReader)
+                or not isinstance(self.widget, AssetWidget)
+                or self.widget.kind not in {"media/image", "media/video", "media/audio"}
+                or content is None
+                or content.kind != "union"
+                or len(content.types) != 2
+                or set(content.types)
+                != {
+                    ASSET_TYPE,
+                    {
+                        "media/image": IMAGE_TYPE,
+                        "media/video": VIDEO_TYPE,
+                        "media/audio": AUDIO_TYPE,
+                    }.get(self.widget.kind),
+                }
+            ):
+                raise ValueError(
+                    f"input {self.id}: file reader requires a media asset widget and "
+                    "a file/content union, or a list of that union"
+                )
         if self.source_filename is not None:
             source_type = TypeExpr.concrete(ASSET_TYPE)
             typed_asset = self.type.kind == "asset" and self.type.runtime_type_id() is not None
-            if not typed_asset and self.type not in (source_type, TypeExpr.list_of(source_type)):
+            if (
+                self.file_reader is None
+                and not typed_asset
+                and self.type not in (source_type, TypeExpr.list_of(source_type))
+            ):
                 raise ValueError(
                     f"input {self.id}: source filename requires a scalar asset or list of assets"
                 )
@@ -1757,7 +1887,7 @@ class Input:
             for representation in self.widget.representations:
                 _validate_widget_binding(self.id, self.type, representation.widget)
         elif self.widget is not None:
-            _validate_widget_binding(self.id, self.type, self.widget)
+            _validate_widget_binding(self.id, self.file_literal_type(), self.widget)
         default: object = self.default
         if (
             self.type == TypeExpr.concrete(CORE_COMBO)
@@ -1781,6 +1911,13 @@ class Input:
             and default is not None
         ):
             raise ValueError(f"input {self.id}: multi combo default must be an array of strings")
+
+    def file_literal_type(self) -> TypeExpr:
+        """Picked files retain their reference type, including old plain literals."""
+        if self.file_reader is None:
+            return self.type
+        asset = TypeExpr.concrete(ASSET_TYPE)
+        return TypeExpr.list_of(asset) if self.type.kind == "list" else asset
 
     def absent_policy(self) -> AbsentPolicy:
         """The effective policy: the declaration, or the sane default -
@@ -1820,19 +1957,23 @@ def _freeze_applies(
 
 @dataclass(frozen=True)
 class OutputRepresents:
-    """One selected asset that can estimate an output before execution.
+    """A value the node holds that can estimate an output before execution.
 
-    ``input`` names a top-level asset-widget input. ``rendition`` names the
-    client-side conversion from that asset to this output; clients render
-    only rendition kinds they understand. ``applies`` limits the promise to
-    declared required combo values. This is presentation metadata only:
-    estimates never become execution values and authoritative outputs always
-    replace them.
+    ``input`` names a top-level asset-widget input holding a selected asset,
+    or a top-level state row holding a value drawn in the node, such as its
+    boxes. ``rendition`` names the client-side conversion from that value to
+    this output; clients render only rendition kinds they understand.
+    ``applies`` limits the promise to declared required combo values, and
+    ``when`` to the node states where the formula is true, such as while an
+    input that would replace the held value is not wired. This is
+    presentation metadata only: estimates never become execution values and
+    authoritative outputs always replace them.
     """
 
     input: str
     rendition: str
     applies: Mapping[str, tuple[str, ...]] | None = None
+    when: Formula | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(cast("object", self.input), str) or not self.input:
@@ -1844,6 +1985,10 @@ class OutputRepresents:
             "applies",
             _freeze_applies(self.applies, "output represents"),
         )
+        from .body import Formula
+
+        if self.when is not None and not isinstance(cast("object", self.when), Formula):
+            raise ValueError("output represents when must be a Formula")
 
 
 KNOWN_VALUE_LIMITS: Final = ("min", "max", "step", "default")
@@ -1946,6 +2091,8 @@ class Output:
     Presentation only: never submitted, hashed, scheduled, or executed."""
     known_value: OutputKnownValue | None = None
     """Optional exact primitive identity sourced from one top-level input."""
+    type_from_first: str | None = None
+    """Top-level independent value group whose first present member binds this variable."""
     mirror: Formula | None = None
     """A presentation-only estimate over held values, never an execution value."""
     label: TextOrFormula = ""
@@ -1960,15 +2107,33 @@ class Output:
     """An item count, its input source, or a formula, separate from the type.
     File-derived formula answers are estimates, not document-known counts.
     Editor metadata only: never an execution value or part of cache identity."""
+    media_facts: Mapping[str, Formula] = field(
+        default_factory=lambda: cast("Mapping[str, Formula]", MappingProxyType({})), hash=False
+    )
+    """Pre-run media facts over held inputs, never execution values or cache identity."""
+    own_row: bool = False
+    """Keep this output at its declared position on a row without an input."""
 
     def __post_init__(self) -> None:
-        from .body import Formula, check_flag_or_formula, check_text_or_formula
+        from .body import Formula, check_flag_or_formula, check_id, check_text_or_formula
 
         _validate_media_policy(self.alpha_policy, self.mask_polarity, self.mask_semantic)
+        if self.type_from_first is not None:
+            check_id(self.type_from_first, f"output {self.id} type_from_first")
         check_text_or_formula(self.label, f"output {self.id} label")
         check_flag_or_formula(self.visible, f"output {self.id} visible")
+        if not isinstance(cast("object", self.media_facts), Mapping):
+            raise ValueError(f"output {self.id}: media_facts must be a mapping")
+        for name, formula in self.media_facts.items():
+            if name not in {"width", "height", "frames", "fps", "duration"}:
+                raise ValueError(f"output {self.id}: unknown media fact {name}")
+            if not isinstance(cast("object", formula), Formula) or formula.fallback is not None:
+                raise ValueError(f"output {self.id}: media facts need formulas without fallbacks")
+        object.__setattr__(self, "media_facts", MappingProxyType(dict(self.media_facts)))
         if type(self.preview) is not bool:
             raise ValueError(f"output {self.id}: preview must be a bool")
+        if type(self.own_row) is not bool:
+            raise ValueError(f"output {self.id}: own_row must be a bool")
         if self.represents is not None and not isinstance(
             cast("object", self.represents), OutputRepresents
         ):
@@ -2398,6 +2563,8 @@ class MirrorBinding:
 
 @dataclass(frozen=True)
 class NodeSchema:
+    _reserved_input_ids: ClassVar[frozenset[str]] = RESERVED_INPUT_IDS
+
     node_type: str
     version: int = 1
     display_name: str = ""
@@ -2456,6 +2623,10 @@ class NodeSchema:
     replacement engine (mirror of Dinkster-Frontend replace/model.ts); like
     deprecation, lifecycle metadata that never joins the schema signature -
     shipping migration advice must not invalidate caches."""
+    import_rules: tuple[RepeatReplacementRule | JoinReplacementRule, ...] = ()
+    """Import-only graph rewrites, published alongside ordinary replacements.
+    They consume foreign nodes, not saved native nodes, and never
+    participate in graph-admission or document-load migration."""
     search_terms: tuple[str, ...] = ()
     """Extra names node search also matches when offering this type
     (ComfyUI's search-alias concept): legacy class names, synonyms,
@@ -2530,10 +2701,10 @@ class NodeSchema:
     validate: tuple[Rule, ...] = ()
     """Rules about the node as a whole, shown on its title.
 
-    When a run is queued, a rule whose check is false on the stored values
-    fails the run before any node runs, or, when the rule declares a fix,
-    leaves a warning on the node and the run goes on; the engine never runs
-    the fix. A check that reads a wired input has no answer then and passes."""
+    When a run is queued, a false check with error severity fails the run;
+    warning severity leaves a warning and permits execution. Omitted severity
+    means warning when a fix is declared, otherwise error. The engine never
+    runs the fix. A check that reads a wired input has no answer then and passes."""
     title_suffix: TextOrFormula = ""
     """Text or a formula added to the node's title."""
     menu: tuple[Button, ...] = ()
@@ -2767,7 +2938,7 @@ class NodeSchema:
             raise ValueError(f"{self.node_type}: duplicate output ids")
         if self.selector is not None:
             self._check_selector(self.selector)
-        reserved = RESERVED_INPUT_IDS & set(input_ids)
+        reserved = self._reserved_input_ids & set(input_ids)
         if reserved:
             raise ValueError(
                 f"{self.node_type}: reserved input id(s): {', '.join(sorted(reserved))}"
@@ -2929,6 +3100,15 @@ class NodeSchema:
             represents = output.represents
             if represents is None:
                 continue
+            from .body import State, scope_rows
+
+            # An effective schema has no body; its state rows are inputs with
+            # no pin and no field.
+            held_states = (
+                {row.id for row in scope_rows(self.body) if isinstance(row, State)}
+                if self.body
+                else {spec.id for spec in self.inputs if spec.hidden and not spec.pin}
+            )
             represented_input = inputs_by_id.get(represents.input)
             if represented_input is None:
                 raise ValueError(
@@ -2943,10 +3123,10 @@ class NodeSchema:
                     for representation in widget.representations
                 )
             )
-            if not has_asset_widget:
+            if not has_asset_widget and represents.input not in held_states:
                 raise ValueError(
                     f"{self.node_type}: output {output.id!r} represents input "
-                    f"{represents.input!r} must use an asset widget"
+                    f"{represents.input!r} must use an asset widget or be a state row"
                 )
             if represents.applies is not None:
                 _validate_applies_against_combos(
@@ -3006,15 +3186,21 @@ class NodeSchema:
         return None
 
 
+class ImportSourceSchema(NodeSchema):
+    """Historical pins are external names, not native execution parameters."""
+
+    _reserved_input_ids: ClassVar[frozenset[str]] = frozenset()
+
+
 def _body_has_structure(body: Sequence[object], *, allowed: object = None) -> bool:
-    from .body import Button, Editor, Note, Row, Section, State
+    from .body import Button, Editor, Note, Preview, Row, Section, State
 
     for row in body:
         if isinstance(row, (Section, Row)):
             if _body_has_structure(row.rows, allowed=allowed):
                 return True
         elif row is not allowed and not isinstance(
-            row, (Input, Output, State, Note, Button, Editor)
+            row, (Input, Output, State, Note, Button, Editor, Preview)
         ):
             return True
     return False

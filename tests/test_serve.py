@@ -20,7 +20,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import aiohttp
 import pytest
@@ -1911,12 +1911,38 @@ def test_helper_engines_share_library_and_survive_peer_exit(
 ) -> None:
     from dinkster_assets import digest_bytes
     from dinkster_graph import Graph, GraphNode, graph_to_wire
+    from dinkster_library import LibraryClient
     from dinkster_store import library_lock
+    from filelock import FileLock
 
     library = tmp_path / "library"
     manifest = write_iso_manifest(tmp_path / "pack")
-    pack_args = ("--no-default-packs", "--pack", str(manifest))
+    pack_args = ("--no-default-packs", "--pack", str(manifest), "--allow-mount-changes")
     environment = dict(os.environ, PYTHONPATH=str(TESTS_DIR))
+    folder = tmp_path / "inspected"
+    folder.mkdir()
+    (folder / "kept.txt").write_bytes(b"shared contents")
+    entered = tmp_path / "inspection-entered"
+    gate = tmp_path / "inspection.lock"
+    helper_command = f"""
+import os, runpy, sys
+from pathlib import Path
+from filelock import FileLock
+
+identity = Path({str(folder)!r}).stat()
+def observe(event, arguments):
+    if event not in ("os.listdir", "os.scandir"):
+        return
+    target = arguments[0]
+    current = os.fstat(target) if isinstance(target, int) else os.stat(target)
+    if (current.st_dev, current.st_ino) == (identity.st_dev, identity.st_ino):
+        Path({str(entered)!r}).touch()
+        with FileLock({str(gate)!r}, timeout=30):
+            pass
+
+sys.addaudithook(observe)
+runpy.run_module("dinkster_library", run_name="__main__")
+"""
     first_port = free_port()
     arguments = serve_with_library_command(first_port, library, *pack_args)[3:]
     engine = "sha256:" + "ab" * 32
@@ -1933,7 +1959,10 @@ def test_helper_engines_share_library_and_survive_peer_exit(
             "--",
             *arguments,
         ],
-        env=environment,
+        env={
+            **environment,
+            "DINKSTER_LIBRARY_COMMAND": json.dumps([sys.executable, "-c", helper_command]),
+        },
         cwd=tmp_path,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -2044,20 +2073,89 @@ def test_helper_engines_share_library_and_survive_peer_exit(
                             assert response.status == 201, await response.text()
                             return await response.json()
 
-                    async def changed(socket: aiohttp.ClientWebSocketResponse) -> None:
+                    async def changed(
+                        socket: aiohttp.ClientWebSocketResponse, expected: set[str]
+                    ) -> None:
+                        seen: set[str] = set()
                         async with asyncio.timeout(5):
                             while True:
                                 event = await socket.receive_json()
                                 if event["type"] == "library_changed":
-                                    assert event == {"type": "library_changed"}
-                                    return
+                                    assert set(event) == {"type", "kinds"}
+                                    seen.update(event["kinds"])
+                                    assert seen <= expected
+                                    if seen == expected:
+                                        return
 
                     async with (
                         session.ws_connect(bases[0] + "/api/events") as first_socket,
                         session.ws_connect(bases[1] + "/api/events") as second_socket,
                     ):
                         await save(bases[0], "Peer notification")
-                        await asyncio.gather(changed(first_socket), changed(second_socket))
+                        await asyncio.gather(
+                            changed(first_socket, {"grant", "record", "workflow"}),
+                            changed(second_socket, {"grant", "record", "workflow"}),
+                        )
+                        async with session.post(
+                            bases[0] + "/api/projects",
+                            json={"id": "another-project", "name": "Another project"},
+                        ) as response:
+                            assert response.status == 200, await response.text()
+                        await asyncio.gather(
+                            changed(first_socket, {"project"}),
+                            changed(second_socket, {"project"}),
+                        )
+                    with LibraryClient(library) as helper:
+                        grants = cast(
+                            "dict[str, object]", helper.call("folders.grants.get")["folders"]
+                        )
+                        helper.call(
+                            "folders.grants.patch",
+                            revision=grants["revision"],
+                            patch={"mounts": {"inspected": {"path": str(folder), "mode": "read"}}},
+                        )
+                    async with session.get(bases[1] + "/api/models/settings") as response:
+                        assert response.status == 200, await response.text()
+                        before = await response.json()
+                    with FileLock(gate):
+                        inspection = asyncio.ensure_future(
+                            session.get(bases[0] + "/api/mounts/inspected/removal")
+                        )
+                        try:
+                            async with asyncio.timeout(15):
+                                while not entered.exists():
+                                    await asyncio.sleep(0.01)
+                            async with session.get(bases[1] + "/api/models/settings") as response:
+                                assert response.status == 200, await response.text()
+                                assert (await response.json())["settings"] == before["settings"]
+                            settings = {**before["settings"], "readFoldersWhileRunning": True}
+                            async with session.put(
+                                bases[1] + "/api/models/settings",
+                                json={"settings": settings, "revision": before["revision"]},
+                            ) as response:
+                                assert response.status == 200, await response.text()
+                                saved = await response.json()
+                                assert saved["settings"] == settings
+                            assert not inspection.done()
+                        except BaseException:
+                            inspection.cancel()
+                            await asyncio.gather(inspection, return_exceptions=True)
+                            raise
+                    async with await inspection as response:
+                        assert response.status == 200, await response.text()
+                        rows = (await response.json())["folders"]
+                        inspected = next(row for row in rows if row["id"] == "inspected")
+                        assert inspected["files"] == 1
+                        assert inspected["bytes"] == len(b"shared contents")
+                    for base in bases:
+                        async with session.get(base + "/api/models/settings") as response:
+                            assert response.status == 200, await response.text()
+                            assert (await response.json())["settings"] == settings
+                    async with session.put(
+                        bases[0] + "/api/models/settings",
+                        json={"settings": before["settings"], "revision": before["revision"]},
+                    ) as response:
+                        assert response.status == 409, await response.text()
                     alpha, beta = await asyncio.gather(
                         save(bases[0], "Alpha workflow"), save(bases[1], "Beta workflow")
                     )
@@ -2174,19 +2272,23 @@ def wait_for_composition(
     process: subprocess.Popen[bytes], port: int, *, complete: bool = True
 ) -> dict[str, object]:
     async def wait() -> dict[str, object]:
-        timeout = aiohttp.ClientTimeout(total=5)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with asyncio.timeout(60):
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 60
+        async with aiohttp.ClientSession() as session:
+            async with asyncio.timeout_at(deadline):
                 while True:
                     assert process.poll() is None, "serve process died"
                     try:
                         async with session.get(
-                            f"http://127.0.0.1:{port}/api/composition"
+                            f"http://127.0.0.1:{port}/api/composition",
+                            timeout=aiohttp.ClientTimeout(
+                                total=deadline - loop.time(), ceil_threshold=float("inf")
+                            ),
                         ) as response:
                             report = await response.json()
                         if not complete or "composing" not in report:
                             return report
-                    except aiohttp.ClientError:
+                    except (aiohttp.ClientError, TimeoutError):
                         pass
                     await asyncio.sleep(0.05)
 
@@ -2552,6 +2654,14 @@ def test_library_startup_composes_without_pack_workers(
     extra = ("--no-default-packs",) if no_defaults else ()
     command = serve_with_library_command(port, tmp_path, *extra)
     command[1:3] = ["-c", entry]
+    trace = tmp_path / "child.stack"
+    command = [
+        command[0],
+        str(TESTS_DIR / "supervisor_subprocess.py"),
+        "async-snapshot",
+        str(trace),
+        *command[1:],
+    ]
     if launcher:
         command = [
             sys.executable,
@@ -2609,9 +2719,33 @@ def test_library_startup_composes_without_pack_workers(
         children = terminate_children(process.pid)
         if process.poll() is None:
             process.terminate()
-        process.wait(timeout=15)
-        _, alive = psutil.wait_procs(children, timeout=15)
-        assert not alive, f"server descendants survived teardown: {alive}"
+        try:
+            process.wait(timeout=15)
+            _, alive = psutil.wait_procs(children, timeout=15)
+            assert not alive, f"server descendants survived teardown: {alive}"
+        except BaseException as error:
+            if isinstance(error, subprocess.TimeoutExpired):
+                error.cmd = "direct server shutdown"
+            try:
+                error.add_note(_request_snapshot(tmp_path))
+                error.add_note(
+                    "server output:\n" + log.read_text(encoding="utf-8", errors="replace")
+                )
+                if trace.exists():
+                    error.add_note(
+                        "server stacks:\n" + trace.read_text(encoding="utf-8", errors="replace")
+                    )
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                for child in children:
+                    try:
+                        child.kill()
+                    except psutil.NoSuchProcess:
+                        pass
+                process.wait(timeout=15)
+                psutil.wait_procs(children, timeout=15)
+            raise
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX directory aliases such as macOS /var")
@@ -3347,6 +3481,9 @@ def test_serve_runtime_mounts_end_to_end(
                     except aiohttp.ClientError:
                         pass
                     await asyncio.sleep(0.05)
+            async with session.get(base + "/supervisor/folders/places") as resp:
+                assert resp.status == 200
+                assert await resp.json() == {"places": []}
             async with session.get(base + "/api/mounts") as resp:
                 listing = await resp.json()
                 rows = {row["id"]: row for row in listing["mounts"]}
@@ -4295,11 +4432,10 @@ def test_serve_mounted_save_end_to_end(
         stop_logged_serve(process, log, pending_error)
 
 
-def test_serve_checks_node_rules_when_a_job_is_queued(tmp_path: Path) -> None:
-    """A job submitted through the API meets the node's rules before any
-    node runs: a failed rule with no fix fails the run naming the node, a
-    failed rule with a fix leaves one warning on the node and the run goes
-    on, and a rule that reads a wired value has no answer yet and passes."""
+@pytest.mark.parametrize("severity", [None, "warning", "error"])
+def test_serve_checks_node_rules_when_a_job_is_queued(tmp_path: Path, severity: str | None) -> None:
+    """Explicit severity controls run eligibility and numeric corrections;
+    omission preserves fix-derived behavior and unknown checks pass."""
     from dinkster_graph import Graph, GraphNode, Link, graph_to_wire
 
     pack = tmp_path / "rules"
@@ -4336,9 +4472,12 @@ def test_serve_checks_node_rules_when_a_job_is_queued(tmp_path: Path) -> None:
         "                        widget=NumberWidget(min=8, max=50, step=4)),\n"
         "                  Input('frames', INT, default=16)),\n"
         "            validate=(\n"
-        "                Rule(Formula('steps <= 50'), 'steps must be 50 or fewer'),\n"
+        "                Rule(Formula('steps <= 50'), 'steps must be 50 or fewer',"
+        f"                     severity={severity!r}),\n"
         "                Rule(Formula('frames <= 32'), 'frames above 32 run slowly',\n"
-        "                     fix=(Set('frames', 32),), fix_label='Use 32 frames'),\n"
+        f"                     fix=() if {severity!r} == 'warning' else (Set('frames', 32),),"
+        "                     fix_label='Use 32 frames',"
+        f"                     severity={severity!r}),\n"
         "            ))\n"
         "    @classmethod\n"
         "    def execute(cls, *, steps, frames):\n"
@@ -4409,26 +4548,56 @@ def test_serve_checks_node_rules_when_a_job_is_queued(tmp_path: Path) -> None:
             refused = await run(
                 "too-many-steps", {"s": GraphNode("rules.sampler", {"steps": 12000})}
             )
-            assert refused["state"] == "failed", refused
-            assert refused["error"] == {
-                "kind": "validation",
-                "diagnostics": [
+            if severity == "warning":
+                assert refused["state"] == "completed", refused
+                assert refused["correctedValues"] == [
                     {
-                        "severity": "error",
-                        "code": "rule-failed",
                         "nodeId": "s",
-                        "inputId": None,
-                        "message": "rules.sampler: steps must be 50 or fewer",
+                        "inputId": "steps",
+                        "value": 48,
+                        "source": "number-outside-limits",
                     }
-                ],
-            }
-            assert not ran.exists()
+                ]
+                assert ran.read_text().splitlines() == ["sampler 48 16"]
+            else:
+                assert refused["state"] == "failed", refused
+                assert refused["error"] == {
+                    "kind": "validation",
+                    "diagnostics": [
+                        {
+                            "severity": "error",
+                            "code": "rule-failed",
+                            "nodeId": "s",
+                            "inputId": None,
+                            "message": "rules.sampler: steps must be 50 or fewer",
+                        }
+                    ],
+                }
+                assert not ran.exists()
 
-            slow = await run("slow-frames", {"s": GraphNode("rules.sampler", {"frames": 48})})
-            assert slow["state"] == "completed", slow
-            assert await warnings(slow) == [("s", "rules.sampler: frames above 32 run slowly")]
-            # The engine does not run the fix: the node receives the value as stored.
-            assert ran.read_text().splitlines() == ["sampler 20 48"]
+            slow = await run(
+                "slow-frames", {"s": GraphNode("rules.sampler", {"steps": 19, "frames": 48})}
+            )
+            if severity == "error":
+                assert slow["state"] == "failed", slow
+                assert "correctedValues" not in slow
+                assert slow["error"]["diagnostics"][0]["message"] == (  # type: ignore[index]
+                    "rules.sampler: frames above 32 run slowly"
+                )
+                assert not ran.exists()
+                fixed = await run(
+                    "corrected-frames", {"s": GraphNode("rules.sampler", {"frames": 32})}
+                )
+                assert fixed["state"] == "completed", fixed
+                assert await warnings(fixed) == []
+                assert ran.read_text().splitlines() == ["sampler 20 32"]
+            else:
+                assert slow["state"] == "completed", slow
+                assert await warnings(slow) == [("s", "rules.sampler: frames above 32 run slowly")]
+                # The engine does not run the fix: the node receives the value as stored.
+                assert ran.read_text().splitlines()[-1] == "sampler 20 48"
+
+            before_wired = len(ran.read_text().splitlines())
 
             wired = await run(
                 "wired-steps",
@@ -4439,7 +4608,7 @@ def test_serve_checks_node_rules_when_a_job_is_queued(tmp_path: Path) -> None:
             )
             assert wired["state"] == "completed", wired
             assert await warnings(wired) == []
-            assert ran.read_text().splitlines()[1:] == ["source", "sampler 12000 16"]
+            assert ran.read_text().splitlines()[before_wired:] == ["source", "sampler 12000 16"]
 
             off_step = await run(
                 "wired-off-step",
@@ -4450,7 +4619,10 @@ def test_serve_checks_node_rules_when_a_job_is_queued(tmp_path: Path) -> None:
             )
             assert off_step["state"] == "completed", off_step
             assert await warnings(off_step) == []
-            assert ran.read_text().splitlines()[3:] == ["source", "sampler 12001 16"]
+            assert ran.read_text().splitlines()[before_wired + 2 :] == [
+                "source",
+                "sampler 12001 16",
+            ]
 
     pending_error: BaseException | None = None
     try:

@@ -5,9 +5,10 @@ it and no wire feeds it. Its value is worked out over the node's values in
 use: a stored value, the worked-out value of another automatic field, or a
 default. When it cannot be worked out, the field's default is used.
 
-A lookup form is not called here. Its arguments are worked out, and the
-caller calls the lookup and works the node out again with the answers, so a
-formula that reads a looked-up field reads the answer.
+An upstream form is never worked out here: it is unknown, and its field has
+no default. A lookup form is not called here. Its arguments are worked out,
+and the caller calls the lookup and works the node out again with the
+answers, so a formula that reads a looked-up field reads the answer.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from typing import Final, Literal, cast
 from .body import (
     Formula,
     Lookup,
+    Upstream,
     automatic_kind,
     automatic_value_fits,
     function_name,
@@ -137,14 +139,17 @@ class _WorkingOut:
         self,
         sites: Mapping[str, InputSite],
         answers: Mapping[LookupCall, LookupAnswer],
+        known_only: bool = False,
     ) -> None:
         self.evaluator = SiteEvaluator(
             lambda _formula, _site: UNKNOWN,
             lambda _name, _site: UNKNOWN,
             lambda _formula, _site: set(),
+            lambda _body, _port: set(),
         )
         self.sites = sites
         self.answers = answers
+        self.known_only = known_only
         self.outcomes: dict[str, AutomaticOutcome] = {}
         self.working: set[str] = set()
 
@@ -153,7 +158,7 @@ class _WorkingOut:
         its default when it cannot be worked out, unknown while its lookup is
         to come (or when reading it would go round in a circle)."""
         outcome = self.outcome(flat_id)
-        if outcome is None or outcome.pending:
+        if outcome is None or outcome.pending or (self.known_only and not outcome.worked_out):
             return UNKNOWN
         return outcome.value
 
@@ -195,7 +200,12 @@ class _WorkingOut:
         default = spec.default
         automatic = spec.automatic
         call: LookupCall | None = None
+        if isinstance(automatic, Upstream):
+            # Only the editor can see the workflow behind the node.
+            return AutomaticOutcome(spec.id, default, False, "unknown")
         if isinstance(automatic, Lookup):
+            if self.known_only:
+                return AutomaticOutcome(spec.id, default, False, "unknown")
             args: list[object] = []
             for argument in automatic.args:
                 found = self.argument(argument, site)
@@ -248,12 +258,18 @@ def work_out_automatic(
     literal: Callable[[object], object] | None = None,
     answers: Mapping[LookupCall, LookupAnswer] | None = None,
     file_facts: Mapping[str, Mapping[str, object]] | None = None,
+    list_count_of: Callable[[str], int | None] | None = None,
+    linked_list_of: Callable[[str], bool | None] | None = None,
+    known_only: bool = False,
+    input_ids: set[str] | None = None,
 ) -> dict[str, AutomaticOutcome]:
     """The value in use of every automatic field of one node with nothing
     stored and no wire, by flattened id.
 
     ``answers`` holds the answers of lookup calls made so far; an outcome
-    whose ``pending`` is true names a call still to make."""
+    whose ``pending`` is true names a call still to make. ``known_only``
+    derives formulas without lookup answers, file facts or default fallbacks.
+    ``input_ids`` limits the requested outcomes; their dependencies stay lazy."""
     answers = answers or {}
     previous: dict[str, object] = {}
     outcomes: dict[str, AutomaticOutcome] = {}
@@ -268,9 +284,11 @@ def work_out_automatic(
             linked=linked,
             literal=literal,
             in_use=previous,
+            list_count_of=list_count_of,
+            linked_list_of=linked_list_of,
         )
         sites = {site.input.id: site for site in flat.automatic}
-        working = _WorkingOut(sites, answers)
+        working = _WorkingOut(sites, answers, known_only)
         working.evaluator = site_evaluator(
             stored,
             output_members,
@@ -282,15 +300,24 @@ def work_out_automatic(
             literal=literal,
             in_use=_InUse(working.in_use, tuple(sites)),
             file_facts=file_facts,
+            list_count_of=list_count_of,
+            linked_list_of=linked_list_of,
+            known_only=known_only,
         )
         outcomes = {}
-        for flat_id in sites:
+        for flat_id in sites if input_ids is None else sites.keys() & input_ids:
             outcome = working.outcome(flat_id)
             assert outcome is not None
             outcomes[flat_id] = outcome
-        in_use = {
-            flat_id: outcome.value for flat_id, outcome in outcomes.items() if not outcome.pending
-        }
+        in_use = (
+            {flat_id: working.in_use(flat_id) for flat_id in outcomes}
+            if known_only
+            else {
+                flat_id: outcome.value
+                for flat_id, outcome in outcomes.items()
+                if not outcome.pending
+            }
+        )
         if in_use == previous:
             break
         previous = in_use

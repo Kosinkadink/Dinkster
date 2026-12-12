@@ -839,11 +839,21 @@ def register_types(registry):
                     }
                 )
             from aiohttp.test_utils import TestClient, TestServer
+            from dinkster_assets import AssetVault, LibraryStore, MountTable
             from dinkster_graph import graph_to_wire
-            from dinkster_server import STATE_KEY, create_app
+            from dinkster_server import STATE_KEY, ServerLibrary, create_app
+
+            from dinkster.model_licenses import ModelLicenseRules
 
             composition = composer.composition
-            app = create_app(composition.make_engine, composition.schemas)
+            mounts = MountTable(tmp_path / "mounts.json", index_root=tmp_path / "indexes")
+            library = ServerLibrary(
+                AssetVault(tmp_path / "vault"),
+                LibraryStore(tmp_path / "library.sqlite"),
+                resolver=mounts,
+                model_license_review=ModelLicenseRules(mounts).review_selection,
+            )
+            app = create_app(composition.make_engine, composition.schemas, library=library)
             async with TestClient(TestServer(app)) as client:
                 catalog = await (await client.get("/api/nodes")).json()
                 assert (

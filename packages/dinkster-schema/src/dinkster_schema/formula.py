@@ -46,7 +46,7 @@ VALUE_KINDS: Final = frozenset({"int", "float", "bool", "text", "choice"})
 """Kinds of a name that has a value. ``<kind>[]`` is a group row across members."""
 NAME_KINDS: Final = VALUE_KINDS | {f"{kind}[]" for kind in VALUE_KINDS} | {"opaque", "group"}
 
-ASSET_FACTS: Final = ("width", "height", "frames", "fps", "duration", "kind", "filename")
+ASSET_FACTS: Final = ("width", "height", "frames", "fps", "duration", "kind", "filename", "sizes")
 
 
 class FormulaRefused(ValueError):
@@ -94,8 +94,9 @@ class FormulaScope:
     """What a formula may name, known when the pack loads.
 
     ``names`` maps each visible name (a dotted name is one name) to its kind,
-    one of :data:`NAME_KINDS`. ``inputs`` are the names ``linked`` and
-    ``linked_type`` may ask about; ``assets`` the names the asset facts may.
+    one of :data:`NAME_KINDS`. ``inputs`` are the names ``linked``,
+    ``linked_type``, ``linked_list`` and ``list_count`` may ask about;
+    ``assets`` the names the asset facts may.
     ``derived`` holds the node's named formulas; ``in_member`` allows
     ``index()`` and ``key()``; ``in_on_edit`` allows ``previous()``, in the
     formulas of steps applied with the user's own change of a field.
@@ -119,6 +120,8 @@ class FormulaScope:
     counted: frozenset[str] = frozenset()
     mirror_names: Mapping[str, str] = field(default_factory=dict[str, str])
     """Mirror-only scalar/list aliases; never part of ordinary row names."""
+    type_choices: frozenset[str] = frozenset()
+    """Closed TypeChoice inputs whose declared variant key a formula may read."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,6 +130,8 @@ class FormulaValues:
 
     A name missing from ``values``, or bound to :data:`UNKNOWN`, is unknown.
     ``facts`` is keyed by ``(fact, name)``, such as ``("fps", "video")``.
+    ``("list_count", input)`` holds a known count without the list's values;
+    an estimate or an unknown count has no entry.
     ``previous`` is the state before the user's change, for ``previous()``;
     without it ``previous()`` is unknown.
     """
@@ -341,13 +346,18 @@ _ARITY: Final[Mapping[str, tuple[int, int | None]]] = {
     "get": (3, 3),
     "linked": (1, 1),
     "linked_type": (1, 1),
+    "linked_list": (1, 1),
+    "selected_variant": (1, 1),
+    "list_count": (1, 1),
     "index": (0, 0),
     "key": (0, 0),
     "known": (1, 1),
     "previous": (1, 1),
     **{fact: (1, 1) for fact in ASSET_FACTS},
 }
-_NAME_ARGUMENT_FACTS: Final = frozenset({"linked", "linked_type", *ASSET_FACTS})
+_NAME_ARGUMENT_FACTS: Final = frozenset(
+    {"linked", "linked_type", "linked_list", "selected_variant", "list_count", *ASSET_FACTS}
+)
 
 
 def _dotted(node: ast.expr) -> str | None:
@@ -532,11 +542,19 @@ class _Checker:
         if name in _NAME_ARGUMENT_FACTS:
             target = _dotted(node.args[0])
             allowed = (
-                self.scope.inputs
-                if name in ("linked", "linked_type")
+                self.scope.type_choices
+                if name == "selected_variant"
+                else self.scope.inputs
+                if name in ("linked", "linked_type", "linked_list", "list_count")
                 else (self.scope.assets | self.scope.inputs)
             )
+            if name in ("sizes", "kind"):
+                allowed = allowed | {
+                    name for name, kind in self.scope.names.items() if kind == "group"
+                }
             if target is None or target not in allowed:
+                if name == "selected_variant":
+                    raise _refuse("selected_variant() takes the name of a closed TypeChoice input")
                 raise _refuse(f"{name}() takes the name of an input")
             self.count()
             return
@@ -561,7 +579,8 @@ class _Checker:
             if not (
                 isinstance(argument, ast.Call)
                 and isinstance(argument.func, ast.Name)
-                and argument.func.id in ASSET_FACTS
+                and argument.func.id
+                in (*ASSET_FACTS, "linked_list", "list_count", "selected_variant")
             ):
                 raise _refuse("known() takes a name or a fact")
         for argument in node.args:
@@ -825,6 +844,8 @@ def _bind(kind: str, value: object) -> object:
         items = cast(Sequence[object], value)
         bound = tuple(_bind(item_kind, item) for item in items)
         return UNKNOWN if any(item is UNKNOWN for item in bound) else bound
+    if type(value) is list:
+        return tuple(cast(list[object], value))
     if kind == "float" and type(value) in (int, bool):
         return float(cast(int, value))
     if kind == "int" and type(value) is bool:
@@ -1221,15 +1242,23 @@ class _Evaluator:
 
     def call(self, node: ast.Call, formula: Formula) -> object:
         name = cast(ast.Name, node.func).id
-        if name in ("linked", "linked_type") or name in ASSET_FACTS:
+        if name in _NAME_ARGUMENT_FACTS:
             target = cast(str, _dotted(node.args[0]))
             if name == "linked":
                 return bool(self.values.linked.get(target, False))
             if name == "linked_type":
                 return self.values.linked_types.get(target)
+            if name == "linked_list" and not self.values.linked.get(target, False):
+                return False
             fact = self.values.facts.get((name, target), UNKNOWN)
             if fact is UNKNOWN:
                 raise _Stop(UNKNOWN)
+            if name == "sizes":
+                if not isinstance(fact, (list, tuple)):
+                    raise _Stop(UNKNOWN)
+                fact = tuple(cast(Sequence[object], fact))
+                if not all(isinstance(item, str) for item in fact):
+                    raise _Stop(UNKNOWN)
             return _check(fact)
         if name == "index" or name == "key":
             value = self.values.member_index if name == "index" else self.values.member_key

@@ -188,7 +188,8 @@ class LocalAssetLibrary:
     """Scan ``root`` into virtual paths ``<namespace>/<relative-path>``.
 
     ``index_path`` defaults to ``<root>/.dinkster-asset-index.json``; pass an
-    explicit path to keep the root read-only. Hidden files (dot-prefixed),
+    external path to cache a read-only root's index and set ``root_writable=False``
+    to prevent all library writes inside that root. Hidden files (dot-prefixed),
     the index file itself, and anything matching ``ignore`` patterns
     (DEFAULT_IGNORE unless given: placeholders, OS junk, partial downloads)
     are skipped.
@@ -202,10 +203,12 @@ class LocalAssetLibrary:
         index_path: Path | str | None = None,
         legacy_index_path: Path | str | None = None,
         ignore: Iterable[str] = DEFAULT_IGNORE,
+        root_writable: bool = True,
     ) -> None:
         self._root = Path(root)
         if not self._root.is_dir():
             raise AssetError(f"asset library root is not a directory: {self._root}")
+        self._root_writable = root_writable
         self._namespace = namespace
         self._index_path = Path(index_path) if index_path is not None else self._root / INDEX_NAME
         self._legacy_index_path = Path(legacy_index_path) if legacy_index_path is not None else None
@@ -236,11 +239,20 @@ class LocalAssetLibrary:
         snapshot must point its IndexedAssetResolver at."""
         return self._index_path
 
-    def folder_size(self, *, deadline: float) -> tuple[int, dict[tuple[int, int], int]] | None:
-        """Observe logical file bytes without reading contents. Run off-loop.
+    @property
+    def can_persist_index(self) -> bool:
+        """Read grants may cache indexes only outside the granted root."""
+        return self._root_writable or not self._index_path.resolve().is_relative_to(
+            self._root.resolve()
+        )
+
+    def folder_size(
+        self, *, deadline: float, visited_dirs: list[Path] | None = None
+    ) -> tuple[int, dict[tuple[int, int], int], int] | None:
+        """Observe logical file bytes and filename count without reading contents. Run off-loop.
 
         Hidden/ignored files, partial downloads, the index and child symlinks
-        are excluded. Each file identity counts once. Multiply-linked files
+        are excluded. Each file identity contributes bytes once. Multiply-linked files
         also return their sizes so callers can combine overlapping observations.
         A failed or budget-limited traversal never reports a partial total.
         """
@@ -248,13 +260,14 @@ class LocalAssetLibrary:
             root = self._root.resolve(strict=True)
             original = root.stat()
             visited = 0
+            files = 0
             seen: set[tuple[int, int]] = set()
             hardlinks: dict[tuple[int, int], int] = {}
             descriptor_reads = os.scandir in os.supports_fd and os.open in os.supports_dir_fd
             flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 
             def read(directory: Path, descriptor: int | None) -> int | None:
-                nonlocal visited
+                nonlocal visited, files
                 if (
                     time.monotonic() >= deadline
                     or len(directory.relative_to(root).parts) >= 64
@@ -266,6 +279,8 @@ class LocalAssetLibrary:
                     descriptor is not None and not os.path.samestat(before, os.fstat(descriptor))
                 ):
                     return None
+                if visited_dirs is not None:
+                    visited_dirs.append(directory)
                 total = 0
                 with os.scandir(descriptor if descriptor is not None else directory) as entries:
                     for entry in entries:
@@ -301,6 +316,7 @@ class LocalAssetLibrary:
                                 return None
                             total += size
                         elif stat.S_ISREG(metadata.st_mode):
+                            files += 1
                             identity = metadata.st_dev, metadata.st_ino
                             if not metadata.st_ino:
                                 return None
@@ -325,7 +341,7 @@ class LocalAssetLibrary:
             current = self._root.stat()
             if (current.st_dev, current.st_ino) != (original.st_dev, original.st_ino):
                 return None
-            return (total, hardlinks) if total is not None else None
+            return (total, hardlinks, files) if total is not None else None
         except (OSError, RuntimeError):
             return None
 
@@ -598,6 +614,8 @@ class LocalAssetLibrary:
         publish_index: Callable[[Path, Path, str], None] | None = None,
     ) -> AssetRef | None:
         """Verify and catalog one selected file without rescanning its directory."""
+        if not self.can_persist_index:
+            publish_index = None
         try:
             validate_virtual_path(relative)
             if any(part.startswith(".") for part in Path(relative).parts) or self._ignore.matches(
@@ -650,7 +668,7 @@ class LocalAssetLibrary:
                         },
                         index.get(relative),
                     )
-                if not self._save_index(index):
+                if self.can_persist_index and not self._save_index(index):
                     raise OSError("asset index publication failed")
                 with self._lock:
                     self._current_index = index
@@ -664,6 +682,8 @@ class LocalAssetLibrary:
 
     def _prune_sidecar(self, fresh_index: dict[str, dict[str, object]]) -> None:
         """Drop only publications fully covered by the successfully persisted index."""
+        if not self._root_writable:
+            return
         sidecar = self._root / WRITES_SIDECAR_NAME
         try:
             with _sidecar_lock(self._root):
@@ -819,6 +839,8 @@ class LocalAssetLibrary:
         Initial writer publication uses a hard link so it cannot replace an
         index that the helper published after this library loaded its rows.
         """
+        if not self.can_persist_index:
+            return False
         with self._index_write_lock:
             serialized = json.dumps(index, indent=1)
             try:

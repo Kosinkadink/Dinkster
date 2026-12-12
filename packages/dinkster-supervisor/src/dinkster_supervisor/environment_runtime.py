@@ -63,6 +63,7 @@ __all__ = [
     "generation_runtime_lock",
     "generation_runtime_reason",
     "preserve_stopped_engine",
+    "record_stopped_engine",
     "require_idle",
     "start_engine",
     "stop_engine",
@@ -293,6 +294,8 @@ def start_engine(
     frontend_dev: str | None = None,
     sandbox_packs: bool = False,
     selected_packs: bool = False,
+    library_move: dict[str, object] | None = None,
+    move_health: bool = False,
 ) -> dict[str, object]:
     """Start one generation through its identity-bound managed supervisor."""
     root = Path(root)
@@ -317,6 +320,8 @@ def start_engine(
             frontend_dev,
             sandbox_packs,
             selected_packs,
+            library_move,
+            move_health or library_move is not None,
         )
 
 
@@ -331,6 +336,8 @@ def _start_engine(
     frontend_dev: str | None,
     sandbox_packs: bool,
     selected_packs: bool,
+    library_move: dict[str, object] | None,
+    move_health: bool,
 ) -> dict[str, object]:
     from .environment_nodes import read_node_exclusions
     from .environment_packs import read_pack_selection
@@ -372,6 +379,10 @@ def _start_engine(
         existing = _inspect(previous)
         if existing["state"] == "ready":
             if _assignment(existing) == (generation, port, gpus):
+                if previous.get("libraryMove") != library_move:
+                    raise EnvironmentError("library move admission changed; stop the engine first")
+                if previous.get("moveHealth", False) != move_health:
+                    raise EnvironmentError("move health mode changed; stop the engine first")
                 if runtime_offline != previous.get("runtimeOffline", False):
                     raise EnvironmentError("runtime network policy changed; stop the engine first")
                 if allow_settings_changes != previous.get("allowSettingsChanges", False):
@@ -406,6 +417,10 @@ def _start_engine(
     from .environment_tools import library_command
 
     helper = library_command(root, read_document(manifest) if manifest.is_file() else {})
+    if move_health:
+        capabilities = read_document(manifest).get("capabilities") if manifest.is_file() else None
+        if not isinstance(capabilities, list) or "library-move-health/2" not in capabilities:
+            raise EnvironmentError("active engine does not support restricted move health checks")
 
     identity = read_environment_identity(root)
     if identity is None:
@@ -446,6 +461,8 @@ def _start_engine(
         "excludedNodeTypes": excluded_nodes,
         "scratchStorage": settings.get("scratchStorage", {}),
         "previewStorage": settings.get("previewStorage", {}),
+        **({"moveHealth": True} if move_health else {}),
+        **({"libraryMove": library_move} if library_move is not None else {}),
         **({"frontendRoot": frontend_root} if frontend_root is not None else {}),
         **({"frontendDev": frontend_dev} if frontend_dev is not None else {}),
     }
@@ -462,11 +479,24 @@ def _start_engine(
         environment["CUDA_VISIBLE_DEVICES"] = environment["HIP_VISIBLE_DEVICES"]
         environment.pop("GPU_DEVICE_ORDINAL", None)
     environment["DINKSTER_LIBRARY_COMMAND"] = json.dumps(helper)
+    environment.pop("DINKSTER_LIBRARY_MOVE", None)
+    environment.pop("DINKSTER_MOVE_HEALTH", None)
+    if move_health:
+        environment["DINKSTER_MOVE_HEALTH"] = "1"
+    if library_move is not None:
+        from dinkster_library import LibraryClient
+
+        environment["DINKSTER_LIBRARY_MOVE"] = json.dumps(library_move)
+        with LibraryClient(library_path, command=helper, environment=environment):
+            pass
+    from .environment_stores import installation_environment_ids
+
     environment["DINKSTER_ENGINE_IDENTITY"] = json.dumps(
         {
             "environment": identity,
             "snapshot": str(generation),
             "identityVersion": 1,
+            "installationEnvironments": sorted(installation_environment_ids(root)),
         }
     )
     manifest = target / "engine-manifest.json"
@@ -895,6 +925,47 @@ def preserve_stopped_engine(root: Path, name: str, previous: int, target: int, p
                 "shutdownToken": secrets.token_urlsafe(32),
                 "pid": 0,
                 "state": "stopped",
+            },
+        )
+
+
+def record_stopped_engine(
+    root: Path,
+    generation: int,
+    name: str,
+    port: int,
+    gpus: tuple[str, ...] = (),
+    *,
+    sandbox_packs: bool = False,
+) -> None:
+    """Persist a stopped binding when relocating an installation."""
+    validate_assignment(generation, name, port, gpus)
+    listener = PublicListener.project(root)
+    with generation_runtime_lock(root):
+        existing = _load_record(root, name, generation)
+        if existing is not None:
+            if _inspect(existing)["state"] != "stopped":
+                raise EnvironmentError("target binding is not safely stopped")
+            return
+        instance = secrets.token_urlsafe(24)
+        lifecycle = _process_directory(_runtime_path(root, name, generation), instance)
+        prepare_process(lifecycle, instance)
+        cancel_pending_process(lifecycle, instance)
+        _write_record(
+            root,
+            name,
+            {
+                "publicListener": listener.document(),
+                "name": name,
+                "generation": generation,
+                "port": port,
+                "gpus": list(gpus),
+                "instance": instance,
+                "shutdownToken": secrets.token_urlsafe(32),
+                "pid": 0,
+                "url": listener.url(port),
+                "state": "stopped",
+                "sandboxPacks": sandbox_packs,
             },
         )
 

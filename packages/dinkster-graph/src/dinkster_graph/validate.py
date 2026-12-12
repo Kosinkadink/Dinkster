@@ -42,11 +42,13 @@ from dinkster_values import (
     parse_list_type_id,
 )
 
+from .counts import ListCounts
 from .model import (
     NODE_ID_FORBIDDEN_CHARS,
     PORTS_NODE_ID,
     REGION_INDEX_PORT_ID,
     REGION_INDEX_PORT_TYPE,
+    SEEDS_NODE_ID,
     AbsentInput,
     Graph,
     GraphNode,
@@ -278,6 +280,8 @@ def _region_port_type(ports: Mapping[str, TypeExpr], output_id: str) -> TypeExpr
 
 def _body_output_type(region: RegionNode, data: _RegionData, source: Link) -> TypeExpr | None:
     """The type of a body output referenced by a region declaration."""
+    if source.node_id == SEEDS_NODE_ID:
+        return REGION_INDEX_PORT_TYPE if source.output_id in region.body.seed_fields else None
     if source.node_id == PORTS_NODE_ID:
         return _region_port_type(region.ports, source.output_id)
     nested = data.body_regions.get(source.node_id)
@@ -294,6 +298,8 @@ def _body_output_type(region: RegionNode, data: _RegionData, source: Link) -> Ty
 
 
 def _body_output_exists(region: RegionNode, data: _RegionData, source: Link) -> bool:
+    if source.node_id == SEEDS_NODE_ID:
+        return source.output_id in region.body.seed_fields
     if source.node_id == PORTS_NODE_ID:
         return _region_port_type(region.ports, source.output_id) is not None
     nested = data.body_regions.get(source.node_id)
@@ -375,6 +381,8 @@ def _resolve_linked_output_types(
         )
 
     def source_type(link: Link) -> TypeExpr | None:
+        if link.node_id == SEEDS_NODE_ID:
+            return REGION_INDEX_PORT_TYPE if link.output_id in graph.seed_fields else None
         if link.node_id == PORTS_NODE_ID:
             return _region_port_type(ports, link.output_id)
         nested = regions.get(link.node_id)
@@ -524,6 +532,7 @@ class _Level:
     output_types: Mapping[str, Mapping[str, TypeExpr]] = field(
         default_factory=dict[str, Mapping[str, TypeExpr]]
     )
+    counts: ListCounts | None = None
 
 
 def _check_input_value(
@@ -536,7 +545,7 @@ def _check_input_value(
     diags: list[Diagnostic],
     *,
     asset_stamp_required: bool = False,
-    accepts_list: bool = False,
+    accepts_list: bool | str = False,
 ) -> None:
     """Every per-input check, shared by node inputs and region inputs:
     producer resolution, maybe-absent, cardinality (authoritative), advisory
@@ -561,7 +570,20 @@ def _check_input_value(
         out_type: TypeExpr | None
         out_optional = False
         producer_desc = f"'{value.node_id}'"
-        if value.node_id == PORTS_NODE_ID and level.ports is not None:
+        if value.node_id == SEEDS_NODE_ID:
+            if value.output_id not in level.graph.seed_fields:
+                diags.append(
+                    Diagnostic(
+                        "error",
+                        "dangling-seed-field",
+                        f"input '{input_id}' reads missing seed field '{value.output_id}'",
+                        where,
+                        input_id,
+                    )
+                )
+                return
+            out_type = REGION_INDEX_PORT_TYPE
+        elif value.node_id == PORTS_NODE_ID and level.ports is not None:
             out_type = _region_port_type(level.ports, value.output_id)
             if out_type is None:
                 diags.append(
@@ -648,7 +670,22 @@ def _check_input_value(
         if out_type is None:
             return  # unresolvable producer type; its own error is reported
         if accepts_list and out_type.kind == "list" and expected.kind != "list":
-            expected = TypeExpr.list_of(expected)
+            expected = TypeExpr.list_of(
+                TypeExpr.concrete(accepts_list) if isinstance(accepts_list, str) else expected
+            )
+            runtime = out_type.runtime_type_id()
+            if isinstance(accepts_list, str) and runtime is not None:
+                if not expected.accepts_concrete(runtime):
+                    diags.append(
+                        Diagnostic(
+                            "error",
+                            "type-mismatch",
+                            f"input '{input_id}' rejects {runtime}",
+                            where,
+                            input_id,
+                        )
+                    )
+                return
         if problem := expected.record_connection_problem(out_type):
             diags.append(Diagnostic("error", "record-field-mismatch", problem, where, input_id))
             return
@@ -686,9 +723,8 @@ def _check_input_value(
                         "error",
                         "list-into-scalar",
                         f"input '{input_id}' expects one value but is "
-                        f"driven by a list; apply the node per element "
-                        "with a Map region, reduce the list with a "
-                        "Gather/Fold, or pick one element explicitly",
+                        "wired to a list; repeat the node for each item "
+                        "or choose one item explicitly",
                         where,
                         input_id,
                     )
@@ -699,8 +735,7 @@ def _check_input_value(
                         "error",
                         "scalar-into-list",
                         f"input '{input_id}' expects a list but is "
-                        "driven by one value; collect values into a "
-                        "list explicitly (a MakeList/Collect node)",
+                        "wired to one value; put the value in a list explicitly",
                         where,
                         input_id,
                     )
@@ -728,7 +763,9 @@ def _check_input_value(
             and expected.kind != "list"
             and parse_list_type_id(value.type_id) is not None
         ):
-            expected = TypeExpr.list_of(expected)
+            expected = TypeExpr.list_of(
+                TypeExpr.concrete(accepts_list) if isinstance(accepts_list, str) else expected
+            )
         _check_typed_literal(level, node_id, input_id, value, expected, diags)
         return
     if expected is None:
@@ -1048,19 +1085,67 @@ def validate(
 
 
 def _validate_level(level: _Level, diags: list[Diagnostic]) -> None:
+    origins: set[tuple[str, str]] = set()
+    for key, source in level.graph.seed_fields.items():
+        schema = level.schemas.get(source.node_type)
+        try:
+            spec = None if schema is None else source.input(schema)
+        except ElaborationError:
+            spec = None
+        node = level.graph.nodes.get(source.node_id)
+        actual_schema = level.effective.get(source.node_id)
+        actual_spec = None if actual_schema is None else actual_schema.input(source.input_id)
+        origin = (source.node_id, source.input_id)
+        if (
+            not key
+            or not source.node_id
+            or source.node_id in (PORTS_NODE_ID, SEEDS_NODE_ID)
+            or any(ch in source.node_id for ch in NODE_ID_FORBIDDEN_CHARS)
+            or origin in origins
+            or spec is None
+            or not spec.seed
+            or type(source.value) is not int
+            or (
+                node is not None
+                and (
+                    not isinstance(node, GraphNode)
+                    or node.node_type != source.node_type
+                    or node.inputs.get(source.input_id) != Link(SEEDS_NODE_ID, key)
+                    or actual_spec is None
+                    or not actual_spec.seed
+                    or actual_spec.widget != spec.widget
+                )
+            )
+        ):
+            diags.append(
+                Diagnostic(
+                    "error",
+                    "seed-field",
+                    f"seed field '{key}' must bind one declared seed origin and its source input",
+                    level.prefix + source.node_id,
+                    source.input_id,
+                )
+            )
+        origins.add(origin)
     output_diagnostics: list[Diagnostic] = []
     output_types = _resolve_linked_output_types(
         level.graph, level.ports or {}, level.effective, level.regions, output_diagnostics
     )
-    level = replace(level, output_types=output_types)
+    level = replace(
+        level,
+        output_types=output_types,
+        counts=level.counts or ListCounts(level.graph, level.schemas),
+    )
     diags.extend(_prefixed(diag, level.prefix) for diag in output_diagnostics)
-    if PORTS_NODE_ID in level.graph.nodes:
+    for reserved in (PORTS_NODE_ID, SEEDS_NODE_ID):
+        if reserved not in level.graph.nodes:
+            continue
         diags.append(
             Diagnostic(
                 "error",
                 "reserved-node-id",
-                f"'{PORTS_NODE_ID}' is reserved for region port references",
-                level.prefix + PORTS_NODE_ID,
+                f"'{reserved}' is reserved for engine-owned field references",
+                level.prefix + reserved,
             )
         )
     for node_id in level.graph.nodes:
@@ -1417,6 +1502,7 @@ def _validate_region(
         ports=region.ports,
         prefix=f"{level.prefix}{node_id}/",
         known_types=level.known_types,
+        counts=level.counts,
     )
     _validate_level(body_level, diags)
     if not find_cycle(region.body):
@@ -1477,7 +1563,9 @@ def _validate_graph_node(
             node_id,
             input_id,
             value,
-            spec.type,
+            spec.type
+            if isinstance(value, (Link, TypedLiteral, AbsentInput))
+            else spec.file_literal_type(),
             spec.absent_policy(),
             diags,
             accepts_list=spec.accepts_list,
@@ -1485,13 +1573,18 @@ def _validate_graph_node(
                 (
                     (
                         isinstance(spec.widget, AssetWidget)
-                        and not (spec.widget.selection and isinstance(value, str))
+                        and not (
+                            (spec.widget.selection or spec.widget.place) and isinstance(value, str)
+                        )
                     )
                     or (
                         isinstance(spec.widget, WidgetRepresentations)
                         and all(
                             isinstance(representation.widget, AssetWidget)
-                            and not (representation.widget.selection and isinstance(value, str))
+                            and not (
+                                (representation.widget.selection or representation.widget.place)
+                                and isinstance(value, str)
+                            )
                             for representation in spec.widget.representations
                         )
                     )
@@ -1516,7 +1609,9 @@ def _validate_graph_node(
                 )
             )
 
-    # A failed rule with a fix is the editor's to fix; the run goes on.
+    # Without an explicit severity, a fix leaves the run eligible as before.
+    counts = level.counts
+    assert counts is not None
     for rule in failed_rules(
         base_schema,
         node.inputs,
@@ -1524,10 +1619,12 @@ def _validate_graph_node(
         node.slot_variants,
         linked=is_link,
         literal=literal_value,
+        list_count_of=lambda port: counts.input(f"{level.prefix}{node_id}", port),
+        linked_list_of=lambda port: counts.linked_list(f"{level.prefix}{node_id}", port),
     ):
         diags.append(
             Diagnostic(
-                "warning" if rule.fix else "error",
+                rule.severity or ("warning" if rule.fix else "error"),
                 "rule-failed",
                 f"{node.node_type}: {rule.message}",
                 where,

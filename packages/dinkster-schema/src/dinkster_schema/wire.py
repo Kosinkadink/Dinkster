@@ -32,6 +32,7 @@ from .model import (
     CompositorWidget,
     CurveWidget,
     Deprecation,
+    FileReader,
     Input,
     MirrorBinding,
     MirrorSpec,
@@ -39,6 +40,7 @@ from .model import (
     MountWidget,
     MultiComboWidget,
     NodeSchema,
+    NumberChain,
     NumberWidget,
     Output,
     OutputKnownValue,
@@ -60,6 +62,8 @@ from .model import (
     WidgetRepresentations,
 )
 from .replace import rule_from_wire, rule_to_wire
+from .replace_join import join_rule_from_wire
+from .replace_repeat import repeat_rule_from_wire
 
 SCHEMA_WIRE_VERSION = 2
 """Version 2 carries the node body tree and speaks formula language version 1."""
@@ -134,9 +138,13 @@ def _widget_descriptor_to_wire(
             asset_wire["allowUpload"] = True
         if widget.selection:
             asset_wire["selection"] = True
+        if widget.place:
+            asset_wire["place"] = True
         return asset_wire
     if isinstance(widget, ComboWidget):
         combo_wire: dict[str, object] = {"type": "COMBO"}
+        if widget.fit_options:
+            combo_wire["fitOptions"] = True
         if widget.editable_options:
             combo_wire["editableOptions"] = True
         if widget.options_input:
@@ -204,8 +212,10 @@ def _widget_descriptor_to_wire(
             encoded = _number_constraint_to_wire(constraint, wire_version)
             if encoded is not None:
                 number_wire[field] = encoded
-        if widget.round is not None:
-            number_wire["round"] = widget.round
+        if widget.precision is not None:
+            number_wire["precision"] = widget.precision
+        if widget.multiple is not None:
+            number_wire["multiple"] = widget.multiple
         if widget.display is not None:
             number_wire["display"] = widget.display
         if widget.special:
@@ -215,6 +225,13 @@ def _widget_descriptor_to_wire(
             ]
         if widget.reason is not None:
             number_wire["reason"] = widget.reason
+        if widget.chain is not None:
+            number_wire["chain"] = {
+                "members": list(widget.chain.members),
+                "behavior": widget.chain.behavior,
+            }
+        if widget.auto_value is not None:
+            number_wire["autoValue"] = _formula_to_wire(widget.auto_value)
         if len(number_wire) == 1:
             return None
         return number_wire
@@ -342,6 +359,7 @@ def _widget_descriptor_from_wire(
             allowed = {"type", "accept", "kind"}
             allowed.add("allowUpload")
             allowed.add("selection")
+            allowed.add("place")
             _reject_unknown_fields(widget_data, frozenset(allowed), "ASSET widget")
         accept = widget_data.get("accept", ())
         if not isinstance(accept, list):
@@ -360,6 +378,7 @@ def _widget_descriptor_from_wire(
             kind=asset_kind,
             allow_upload=allow_upload,
             selection=cast("bool", widget_data.get("selection", False)),
+            place=cast("bool", widget_data.get("place", False)),
         )
     if kind == "MOUNT":
         _reject_unknown_fields(widget_data, frozenset({"type"}), "MOUNT widget")
@@ -378,7 +397,7 @@ def _widget_descriptor_from_wire(
     if kind == "COMBO":
         if strict:
             allowed = {"type", "options", "remote"}
-            allowed.update({"editableOptions", "optionsInput"})
+            allowed.update({"editableOptions", "optionsInput", "fitOptions"})
             _reject_unknown_fields(widget_data, frozenset(allowed), "COMBO widget")
         options = widget_data.get("options", [])
         decoded_options: Any
@@ -444,6 +463,9 @@ def _widget_descriptor_from_wire(
             remote_refresh_ms = remote_data.get("refreshMs")
         return ComboWidget(
             options=decoded_options,
+            fit_options=_expect_bool(
+                widget_data.get("fitOptions", False), "COMBO widget fitOptions"
+            ),
             editable_options=_expect_bool(
                 widget_data.get("editableOptions", False), "COMBO widget editableOptions"
             ),
@@ -558,7 +580,8 @@ def _widget_descriptor_from_wire(
     if kind == "NUMBER":
         if strict:
             allowed = {"type", "min", "max", "step"}
-            allowed.update(("display", "round", "offset", "special", "reason"))
+            allowed.update(("display", "precision", "multiple", "offset", "special", "reason"))
+            allowed.update(("chain", "autoValue"))
             _reject_unknown_fields(widget_data, frozenset(allowed), "NUMBER widget")
         bounds: dict[str, Any] = {}
         for field in ("min", "max", "step", "offset"):
@@ -570,13 +593,8 @@ def _widget_descriptor_from_wire(
                 if isinstance(raw, dict)
                 else _number_constraint_from_wire(raw, field, wire_version)
             )
-        round_value = widget_data.get("round")
-        if (
-            "round" in widget_data
-            and round_value is not False
-            and type(round_value) not in (int, float)
-        ):
-            raise ValueError("NUMBER widget round must be False or a number")
+        precision = widget_data.get("precision")
+        multiple = widget_data.get("multiple")
         display = widget_data.get("display")
         if "display" in widget_data:
             if type(display) is not str:
@@ -595,15 +613,37 @@ def _widget_descriptor_from_wire(
         reason = widget_data.get("reason")
         if "reason" in widget_data and not isinstance(reason, str):
             raise ValueError("NUMBER widget reason must be a string")
+        raw_chain = widget_data.get("chain")
+        chain = None
+        if raw_chain is not None:
+            raw_chain = _expect_object(raw_chain, "NUMBER widget chain")
+            _reject_unknown_fields(raw_chain, frozenset({"members", "behavior"}), "number chain")
+            chain = NumberChain(
+                _expect_strings(raw_chain.get("members"), "number chain members"),
+                cast("Any", raw_chain.get("behavior")),
+            )
+        auto_value = widget_data.get("autoValue")
+        if auto_value is not None and not isinstance(auto_value, dict):
+            raise ValueError("NUMBER widget autoValue must be a formula")
         return NumberWidget(
             min=bounds["min"],
             max=bounds["max"],
             step=bounds["step"],
-            round=cast("int | float | Literal[False] | None", round_value),
+            precision=cast("int | None", precision),
+            multiple=cast("int | float | None", multiple),
             display=cast("Any", display),
             offset=bounds["offset"],
             special=special,
             reason=cast("str | None", reason),
+            chain=chain,
+            auto_value=cast(
+                "body.Formula | None",
+                None
+                if auto_value is None
+                else _formula_from_wire(
+                    cast("dict[str, object]", auto_value), "NUMBER widget autoValue"
+                ),
+            ),
         )
     if kind == "STRING":
         if strict:
@@ -929,20 +969,32 @@ def _input_entry_to_wire(spec: Input, wire_version: int) -> dict[str, object]:
         entry["disabledReason"] = _formula_to_wire(spec.disabled_reason)
     if spec.on_edit:
         entry["onEdit"] = _steps_to_wire(spec.on_edit, wire_version)
-    if spec.automatic is not None:
+    if isinstance(spec.automatic, body.Upstream):
+        entry["automatic"] = {"upstream": spec.automatic.setting, "input": spec.automatic.input}
+    elif spec.automatic is not None:
         entry["automatic"] = _formula_to_wire(spec.automatic)
+    if spec.automatic_fallback_safe:
+        entry["automaticFallbackSafe"] = True
     if spec.hidden:
         entry["hidden"] = True
     if spec.lazy:
         entry["lazy"] = True
     if spec.accepts_storage:
         entry["acceptsStorage"] = True
+    if spec.accepts_edits:
+        entry["acceptsEdits"] = True
     if spec.accepts_stream:
         entry["acceptsStream"] = True
     if spec.accepts_list:
-        entry["acceptsList"] = True
+        entry["acceptsList"] = spec.accepts_list
     if spec.list_count_of is not None:
         entry["listCountOf"] = spec.list_count_of
+    if spec.file_reader is not None:
+        entry["fileReader"] = {
+            "nodeType": spec.file_reader.node_type,
+            "input": spec.file_reader.input,
+            "output": spec.file_reader.output,
+        }
     if spec.source_filename is not None:
         entry["sourceFilename"] = {
             "kind": spec.source_filename.kind,
@@ -967,6 +1019,10 @@ def _output_entry_to_wire(out: Output, wire_version: int) -> dict[str, object]:
         out_entry["visible"] = _formula_to_wire(out.visible)
     if out.preview:
         out_entry["preview"] = True
+    if out.own_row:
+        out_entry["ownRow"] = True
+    if out.type_from_first is not None:
+        out_entry["typeFromFirst"] = out.type_from_first
     if out.represents is not None:
         represents: dict[str, object] = {
             "input": out.represents.input,
@@ -976,6 +1032,8 @@ def _output_entry_to_wire(out: Output, wire_version: int) -> dict[str, object]:
             represents["applies"] = {
                 combo_id: list(values) for combo_id, values in out.represents.applies.items()
             }
+        if out.represents.when is not None:
+            represents["when"] = _formula_to_wire(out.represents.when)
         out_entry["represents"] = represents
     if out.known_value is not None:
         known_value: dict[str, object] = {"input": out.known_value.input}
@@ -984,6 +1042,10 @@ def _output_entry_to_wire(out: Output, wire_version: int) -> dict[str, object]:
         out_entry["knownValue"] = known_value
     if out.mirror is not None:
         out_entry["mirror"] = _formula_to_wire(out.mirror)
+    if out.media_facts:
+        out_entry["mediaFacts"] = {
+            name: _formula_to_wire(formula) for name, formula in out.media_facts.items()
+        }
     if out.list_count is not None:
         if isinstance(out.list_count, OutputListCount):
             count: dict[str, object] = {"input": out.list_count.input}
@@ -1053,10 +1115,11 @@ def schema_to_wire(
         wire["searchVisibility"] = schema.search_visibility
     if schema.search_terms:
         wire["searchTerms"] = list(schema.search_terms)
-    if schema.replacements:
-        replacements = schema.replacements
-        if replacements:
-            wire["replacements"] = [rule_to_wire(rule) for rule in replacements]
+    if schema.replacements or schema.import_rules:
+        wire["replacements"] = [
+            *(rule_to_wire(rule) for rule in schema.replacements),
+            *(rule.to_wire() for rule in schema.import_rules),
+        ]
     if schema.output_node:
         wire["outputNode"] = True
     if schema.chunk_safe is not None:
@@ -1166,7 +1229,8 @@ def schema_signature(schema: NodeSchema) -> str:
             inputs=tuple(strip_editor_widget(input_spec) for input_spec in schema.inputs),
             replacements=(),
             outputs=tuple(
-                replace(output, known_value=None, mirror=None) for output in schema.outputs
+                replace(output, known_value=None, mirror=None, media_facts={})
+                for output in schema.outputs
             ),
         )
     )
@@ -1228,16 +1292,19 @@ def schema_signature(schema: NodeSchema) -> str:
         entry.pop("readOnly", None)
         entry.pop("disabled", None)
         entry.pop("disabledReason", None)
-        # A lookup's name and arguments join no signature; the value it gives
-        # does, as a stored value.
+        entry.pop("automaticFallbackSafe", None)
+        # A lookup's name and arguments, or the setting found upstream, join no
+        # signature; the value given does, as a stored value.
         automatic = entry.get("automatic")
-        if isinstance(automatic, dict) and "lookup" in automatic:
+        if isinstance(automatic, dict) and ("lookup" in automatic or "upstream" in automatic):
             entry.pop("automatic")
         entry.pop("hidden", None)
         entry.pop("preview", None)
+        entry.pop("ownRow", None)
         entry.pop("represents", None)
         entry.pop("knownValue", None)
         entry.pop("mirror", None)
+        entry.pop("mediaFacts", None)
         entry.pop("listCount", None)
         entry.pop("listCountOf", None)
 
@@ -1361,7 +1428,7 @@ def _signature_rows(
             found.extend(_signature_rows(row.rows, schema, strip))
             continue
         if (
-            isinstance(row, (body.Note, body.Button, body.Editor))
+            isinstance(row, (body.Note, body.Button, body.Editor, body.Preview))
             or (isinstance(row, body.State) and not row.part_of_run)
             or (isinstance(row, Input) and not row.sent)
         ):
@@ -1452,6 +1519,8 @@ def _signature_row(
         entry["rows"] = _signature_rows(row.rows, schema, strip)
         if row.type_variable:
             entry["typeVariable"] = row.type_variable
+        if row.default is not None:
+            entry["default"] = row.default
         return entry
     assert isinstance(row, body.Described)
     entry = {
@@ -1593,12 +1662,15 @@ _INPUT_FIELDS = _MEDIA_POLICY_FIELDS | {
     "disabledReason",
     "onEdit",
     "automatic",
+    "automaticFallbackSafe",
     "hidden",
     "lazy",
     "acceptsStorage",
+    "acceptsEdits",
     "acceptsStream",
     "acceptsList",
     "sourceFilename",
+    "fileReader",
     "listCountOf",
 }
 _OUTPUT_FIELDS = _MEDIA_POLICY_FIELDS | {
@@ -1609,9 +1681,12 @@ _OUTPUT_FIELDS = _MEDIA_POLICY_FIELDS | {
     "label",
     "visible",
     "preview",
+    "ownRow",
     "represents",
     "knownValue",
+    "typeFromFirst",
     "mirror",
+    "mediaFacts",
     "listCount",
 }
 
@@ -1621,6 +1696,17 @@ def _input_entry_from_wire(entry: dict[str, Any], wire_version: int) -> Input:
     on_absent = entry.get("onAbsent")
     widget_wire = entry.get("widget")
     widget = None if widget_wire is None else _widget_from_wire(widget_wire, wire_version)
+    file_reader = None
+    if "fileReader" in entry:
+        reader = _expect_object(entry["fileReader"], "input.fileReader")
+        _reject_unknown_fields(
+            reader, frozenset({"nodeType", "input", "output"}), "input.fileReader"
+        )
+        file_reader = FileReader(
+            node_type=_expect_str(reader.get("nodeType"), "input.fileReader.nodeType"),
+            input=_expect_str(reader.get("input"), "input.fileReader.input"),
+            output=_expect_str(reader.get("output"), "input.fileReader.output"),
+        )
     source_wire = entry.get("sourceFilename")
     source_filename = None
     if source_wire is not None:
@@ -1661,12 +1747,19 @@ def _input_entry_from_wire(entry: dict[str, Any], wire_version: int) -> Input:
         if "afterRun" not in entry
         else cast("AfterRunMode", _expect_str(entry["afterRun"], "input.afterRun")),
         automatic=_automatic_from_wire(entry.get("automatic")),
+        automatic_fallback_safe=_expect_bool(
+            entry.get("automaticFallbackSafe", False), "input.automaticFallbackSafe"
+        ),
         hidden=_expect_bool(entry.get("hidden", False), "input.hidden"),
         lazy=_expect_bool(entry.get("lazy", False), "input.lazy"),
         source_filename=source_filename,
+        file_reader=file_reader,
         accepts_storage=_expect_bool(entry.get("acceptsStorage", False), "input.acceptsStorage"),
+        accepts_edits=_expect_bool(entry.get("acceptsEdits", False), "input.acceptsEdits"),
         accepts_stream=_expect_bool(entry.get("acceptsStream", False), "input.acceptsStream"),
-        accepts_list=_expect_bool(entry.get("acceptsList", False), "input.acceptsList"),
+        accepts_list=entry["acceptsList"]
+        if isinstance(entry.get("acceptsList"), str)
+        else _expect_bool(entry.get("acceptsList", False), "input.acceptsList"),
         list_count_of=None
         if "listCountOf" not in entry
         else _expect_str(entry["listCountOf"], "input.listCountOf"),
@@ -1674,10 +1767,20 @@ def _input_entry_from_wire(entry: dict[str, Any], wire_version: int) -> Input:
     )
 
 
-def _automatic_from_wire(value: object) -> body.Formula | body.Lookup | None:
+def _automatic_from_wire(value: object) -> body.Formula | body.Lookup | body.Upstream | None:
     if value is None:
         return None
-    decoded = _formula_from_wire(_expect_object(value, "input.automatic"), "input.automatic")
+    data = _expect_object(value, "input.automatic")
+    if "upstream" in data:
+        _reject_unknown_fields(data, frozenset({"upstream", "input"}), "input.automatic")
+        return body.Upstream(
+            _expect_str(data.get("input"), "input.automatic.input"),
+            cast(
+                "body.UpstreamSetting",
+                _expect_str(data["upstream"], "input.automatic.upstream"),
+            ),
+        )
+    decoded = _formula_from_wire(data, "input.automatic")
     if not isinstance(decoded, (body.Formula, body.Lookup)):
         raise ValueError("input.automatic must be a formula or a lookup")
     return decoded
@@ -1692,15 +1795,21 @@ def _output_entry_from_wire(entry: dict[str, Any], wire_version: int) -> Output:
     if "represents" in entry:
         data = _expect_object(entry.get("represents"), "output.represents")
         _reject_unknown_fields(
-            data, frozenset({"input", "rendition", "applies"}), "output.represents"
+            data, frozenset({"input", "rendition", "applies", "when"}), "output.represents"
         )
         applies = None
         if "applies" in data:
             applies = _applies_from_wire(data.get("applies"), "output.represents.applies")
+        when = None
+        if "when" in data:
+            when = _formula_from_wire(data.get("when"), "output.represents.when")
+            if not isinstance(when, body.Formula):
+                raise ValueError("output.represents.when must be a formula")
         represents = OutputRepresents(
             input=_expect_str(data.get("input"), "output.represents.input"),
             rendition=_expect_str(data.get("rendition"), "output.represents.rendition"),
             applies=applies,
+            when=when,
         )
     known_value = None
     if "knownValue" in entry:
@@ -1745,11 +1854,21 @@ def _output_entry_from_wire(entry: dict[str, Any], wire_version: int) -> Output:
         tooltip=_expect_str(entry.get("tooltip", ""), "output.tooltip"),
         optional=_expect_bool(entry.get("optional", False), "output.optional"),
         preview=preview,
+        own_row=_expect_bool(entry.get("ownRow", False), "output.ownRow"),
         represents=represents,
         known_value=known_value,
+        type_from_first=None
+        if "typeFromFirst" not in entry
+        else _expect_str(entry["typeFromFirst"], "output.typeFromFirst"),
         mirror=None
         if "mirror" not in entry
         else cast("body.Formula", _formula_from_wire(entry["mirror"], "output.mirror")),
+        media_facts={
+            name: cast("body.Formula", _formula_from_wire(formula, f"output.mediaFacts.{name}"))
+            for name, formula in _expect_object(
+                entry.get("mediaFacts", {}), "output.mediaFacts"
+            ).items()
+        },
         list_count=list_count,
         label=_text_or_formula_from_wire(entry.get("label", ""), "output.label"),
         visible=True
@@ -1801,9 +1920,19 @@ def schema_from_wire(wire: dict[str, Any]) -> NodeSchema:
             _expect_str(data.get("group"), "selector.group"),
             _expect_str(data["names"], "selector.names") if "names" in data else None,
         )
-    replacements = tuple(
-        rule_from_wire(_expect_object(rule, "replacements entry"))
+    replacement_data = [
+        _expect_object(rule, "replacements entry")
         for rule in _expect_list(wire.get("replacements", []), "replacements")
+    ]
+    replacements = tuple(
+        rule_from_wire(rule)
+        for rule in replacement_data
+        if rule.get("kind") not in ("repeat", "join")
+    )
+    import_rules = tuple(
+        repeat_rule_from_wire(rule) if rule["kind"] == "repeat" else join_rule_from_wire(rule)
+        for rule in replacement_data
+        if rule.get("kind") in ("repeat", "join")
     )
     chunk_safe = None
     chunk_safe_applies = None
@@ -1852,6 +1981,7 @@ def schema_from_wire(wire: dict[str, Any]) -> NodeSchema:
         ),
         search_terms=_expect_strings(wire.get("searchTerms", []), "searchTerms"),
         replacements=replacements,
+        import_rules=import_rules,
         output_node=_expect_bool(wire.get("outputNode", False), "outputNode"),
         emits_previews=_expect_bool(wire.get("emitsPreviews", False), "emitsPreviews"),
         preview_section=_expect_bool(wire.get("previewSection", True), "previewSection"),
@@ -1952,6 +2082,7 @@ def _deprecation_from_wire(wire: Any) -> Deprecation | None:
 
 _STEP_KINDS: Final = {
     "set": body.Set,
+    "keep": body.Keep,
     "toggle": body.Toggle,
     "reset": body.Reset,
     "swap": body.Swap,
@@ -2113,7 +2244,7 @@ def _step_to_wire(step: body.Step, wire_version: int) -> dict[str, object]:
             wire["function"] = step.name
         elif isinstance(step, body.Call) and item.name == "args":
             wire["args"] = _arguments_to_wire(step.args)
-        elif item.name in ("value", "low", "high", "url", "options"):
+        elif item.name in ("value", "low", "high", "url", "options", "when"):
             wire[key] = _step_value_to_wire(value)
         elif item.name == "values":
             values = cast("Mapping[str, object]", value)
@@ -2150,7 +2281,7 @@ def _step_from_wire(value: object, wire_version: int) -> body.Step:
             kwargs[field_name] = _expect_str(raw, where)
         elif cls is body.Call and field_name == "args":
             kwargs[field_name] = _arguments_from_wire(raw, where)
-        elif field_name in ("value", "low", "high", "url", "options"):
+        elif field_name in ("value", "low", "high", "url", "options", "when"):
             kwargs[field_name] = _step_value_from_wire(raw, where)
         elif field_name == "values":
             kwargs[field_name] = {
@@ -2175,24 +2306,41 @@ def _steps_from_wire(value: object, field: str, wire_version: int) -> tuple[body
 
 
 def _rule_to_wire(rule: body.Rule, wire_version: int) -> dict[str, object]:
-    wire: dict[str, object] = {"check": _formula_to_wire(rule.check), "message": rule.message}
+    wire: dict[str, object] = {
+        "check": _formula_to_wire(rule.check),
+        "message": _formula_to_wire(rule.message),
+    }
     if rule.fix:
         wire["fix"] = _steps_to_wire(rule.fix, wire_version)
         wire["fixLabel"] = rule.fix_label
+    if rule.severity is not None:
+        wire["severity"] = rule.severity
+    if rule.automatic_fix is not None:
+        wire["automaticFix"] = rule.automatic_fix
     return wire
 
 
 def _rule_from_wire(value: object, wire_version: int) -> body.Rule:
     data = _expect_object(value, "rule")
-    _reject_unknown_fields(data, frozenset({"check", "message", "fix", "fixLabel"}), "rule")
+    _reject_unknown_fields(
+        data, frozenset({"check", "message", "fix", "fixLabel", "severity", "automaticFix"}), "rule"
+    )
     check = _formula_from_wire(data.get("check"), "rule.check")
     if not isinstance(check, body.Formula):
         raise ValueError("rule.check is a formula")
+    severity = data.get("severity")
+    if "severity" in data and severity not in ("error", "warning"):
+        raise ValueError("rule.severity is error or warning")
+    automatic_fix = data.get("automaticFix")
+    if "automaticFix" in data and automatic_fix != "itemOutsideList":
+        raise ValueError("rule.automaticFix is itemOutsideList")
     return body.Rule(
         check,
-        _expect_str(data.get("message"), "rule.message"),
+        _text_or_formula_from_wire(data.get("message"), "rule.message"),
         _steps_from_wire(data.get("fix", []), "rule.fix", wire_version),
         _expect_str(data.get("fixLabel", ""), "rule.fixLabel"),
+        cast("Literal['error', 'warning'] | None", severity),
+        cast("Literal['itemOutsideList'] | None", automatic_fix),
     )
 
 
@@ -2276,6 +2424,8 @@ def _use_to_wire(use: body.Use, wire_version: int) -> dict[str, object]:
         wire["default"] = use.default
     if use.required is not body.UNSET:
         wire["required"] = use.required
+    if use.on_edit is not body.UNSET:
+        wire["onEdit"] = _steps_to_wire(cast("tuple[body.Step, ...]", use.on_edit), wire_version)
     if use.only is not None:
         wire["only"] = list(use.only)
     if use.inside:
@@ -2284,7 +2434,18 @@ def _use_to_wire(use: body.Use, wire_version: int) -> dict[str, object]:
 
 
 def _use_from_wire(data: dict[str, Any], wire_version: int) -> body.Use:
-    allowed = {"kind", "id", "label", "tooltip", "widget", "default", "required", "only", "inside"}
+    allowed = {
+        "kind",
+        "id",
+        "label",
+        "tooltip",
+        "widget",
+        "default",
+        "required",
+        "onEdit",
+        "only",
+        "inside",
+    }
     _reject_unknown_fields(data, frozenset(allowed), "use")
     kwargs: dict[str, object] = {"id": _expect_str(data.get("id"), "use.id")}
     for name in ("label", "tooltip"):
@@ -2297,6 +2458,8 @@ def _use_from_wire(data: dict[str, Any], wire_version: int) -> body.Use:
         kwargs["default"] = data["default"]
     if "required" in data:
         kwargs["required"] = _expect_bool(data["required"], "use.required")
+    if "onEdit" in data:
+        kwargs["on_edit"] = _steps_from_wire(data["onEdit"], "use.onEdit", wire_version)
     if "only" in data:
         kwargs["only"] = _expect_strings(data["only"], "use.only")
     if "inside" in data:
@@ -2310,6 +2473,8 @@ def _use_from_wire(data: dict[str, Any], wire_version: int) -> body.Use:
 def body_row_to_wire(row: body.BodyRow | body.Use, wire_version: int) -> dict[str, object]:
     if isinstance(row, body.Use):
         return _use_to_wire(row, wire_version)
+    if isinstance(row, body.Preview):
+        return {"kind": "preview", "id": row.id}
     if isinstance(row, Input):
         return {"kind": "input", **_input_entry_to_wire(row, wire_version)}
     if isinstance(row, Output):
@@ -2379,11 +2544,14 @@ def body_row_to_wire(row: body.BodyRow | body.Use, wire_version: int) -> dict[st
         return wire
     if isinstance(row, body.Choice):
         wire = _common_to_wire(row, {"kind": "choice", "id": row.id})
+        if row.disabled is not False:
+            wire["disabled"] = _formula_to_wire(row.disabled)
         wire["options"] = [
             {
                 "key": option.key,
                 "rows": _rows_to_wire(option.rows, wire_version),
                 **({"label": option.label} if option.label else {}),
+                **({"info": option.info} if option.info else {}),
             }
             for option in row.options
         ]
@@ -2409,6 +2577,7 @@ def body_row_to_wire(row: body.BodyRow | body.Use, wire_version: int) -> dict[st
                     "type": type_expr_to_wire(variant.type, wire_version),
                     "rows": _rows_to_wire(variant.rows, wire_version),
                     **({"tooltip": variant.tooltip} if variant.tooltip else {}),
+                    **({"acceptsEdits": True} if variant.accepts_edits else {}),
                 }
                 for variant in row.variants
             ]
@@ -2420,6 +2589,10 @@ def body_row_to_wire(row: body.BodyRow | body.Use, wire_version: int) -> dict[st
         wire["required"] = bool(row.required)
         if row.type_variable:
             wire["typeVariable"] = row.type_variable
+        if row.default is not None:
+            wire["default"] = row.default
+        if row.accepts_edits:
+            wire["acceptsEdits"] = True
         return wire
     assert isinstance(row, body.Described)
     wire = _common_to_wire(row, {"kind": "described", "id": row.id})
@@ -2456,6 +2629,9 @@ def body_row_from_wire(data: dict[str, Any], wire_version: int) -> body.BodyRow 
     rest = {key: value for key, value in data.items() if key != "kind"}
     if kind == "use":
         return _use_from_wire(data, wire_version)
+    if kind == "preview":
+        _reject_unknown_fields(rest, frozenset({"id"}), "preview")
+        return body.Preview(_expect_str(rest.get("id"), "preview.id"))
     if kind == "input":
         return _input_entry_from_wire(rest, wire_version)
     if kind == "output":
@@ -2568,18 +2744,22 @@ def body_row_from_wire(data: dict[str, Any], wire_version: int) -> body.BodyRow 
             "default",
             "required",
             "hidden",
+            "disabled",
             "onEdit",
         }
         _reject_unknown_fields(rest, frozenset(allowed), "choice")
         options: list[body.Option] = []
         for raw in _expect_list(rest.get("options"), "choice.options"):
             option = _expect_object(raw, "choice.options")
-            _reject_unknown_fields(option, frozenset({"key", "rows", "label"}), "choice.options")
+            _reject_unknown_fields(
+                option, frozenset({"key", "rows", "label", "info"}), "choice.options"
+            )
             options.append(
                 body.Option(
                     _expect_str(option.get("key"), "choice.options.key"),
                     _rows_from_wire(option.get("rows", []), "choice.options.rows", wire_version),
                     _expect_str(option.get("label", ""), "choice.options.label"),
+                    _expect_str(option.get("info", ""), "choice.options.info"),
                 )
             )
         return body.Choice(
@@ -2594,11 +2774,23 @@ def body_row_from_wire(data: dict[str, Any], wire_version: int) -> body.BodyRow 
             else _expect_str(rest["default"], "choice.default"),
             required=_expect_bool(rest.get("required", True), "choice.required"),
             hidden=_expect_bool(rest.get("hidden", False), "choice.hidden"),
+            disabled=cast(
+                "Any", _formula_from_wire(rest.get("disabled", False), "choice.disabled")
+            ),
             on_edit=_steps_from_wire(rest.get("onEdit", []), "choice.onEdit", wire_version),
             **cast("Any", _common_from_wire(rest, "choice")),
         )
     if kind == "typeChoice":
-        allowed = _COMMON | {"id", "variants", "type", "rows", "required", "typeVariable"}
+        allowed = _COMMON | {
+            "id",
+            "variants",
+            "type",
+            "rows",
+            "required",
+            "typeVariable",
+            "default",
+            "acceptsEdits",
+        }
         _reject_unknown_fields(rest, frozenset(allowed), "typeChoice")
         variants: list[body.Variant] | None = None
         if "variants" in rest:
@@ -2606,7 +2798,9 @@ def body_row_from_wire(data: dict[str, Any], wire_version: int) -> body.BodyRow 
             for raw in _expect_list(rest["variants"], "typeChoice.variants"):
                 variant = _expect_object(raw, "typeChoice.variants")
                 _reject_unknown_fields(
-                    variant, frozenset({"key", "type", "rows", "tooltip"}), "typeChoice.variants"
+                    variant,
+                    frozenset({"key", "type", "rows", "tooltip", "acceptsEdits"}),
+                    "typeChoice.variants",
                 )
                 variants.append(
                     body.Variant(
@@ -2619,6 +2813,9 @@ def body_row_from_wire(data: dict[str, Any], wire_version: int) -> body.BodyRow 
                             variant.get("rows", []), "typeChoice.variants.rows", wire_version
                         ),
                         _expect_str(variant.get("tooltip", ""), "typeChoice.variants.tooltip"),
+                        accepts_edits=_expect_bool(
+                            variant.get("acceptsEdits", False), "typeChoice.variants.acceptsEdits"
+                        ),
                     )
                 )
         return body.TypeChoice(
@@ -2630,6 +2827,10 @@ def body_row_from_wire(data: dict[str, Any], wire_version: int) -> body.BodyRow 
             rows=_rows_from_wire(rest.get("rows", []), "typeChoice.rows", wire_version),
             required=_expect_bool(rest.get("required"), "typeChoice.required"),
             type_variable=_expect_str(rest.get("typeVariable", ""), "typeChoice.typeVariable"),
+            default=None
+            if "default" not in rest
+            else _expect_str(rest["default"], "typeChoice.default"),
+            accepts_edits=_expect_bool(rest.get("acceptsEdits", False), "typeChoice.acceptsEdits"),
             **cast("Any", _common_from_wire(rest, "typeChoice")),
         )
     if kind == "described":

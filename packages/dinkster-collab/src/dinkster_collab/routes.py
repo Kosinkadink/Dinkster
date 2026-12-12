@@ -103,7 +103,7 @@ import math
 import re
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, cast
 
@@ -201,9 +201,91 @@ class _Subscriber:
     authorized: Callable[[], bool]
     can_edit: Callable[[], bool]
     authorization_reason: Callable[[], str] = lambda: "authorization-expired"
+    session_id: str = ""
+    identities: dict[str, dict[str, object]] = field(default_factory=dict[str, dict[str, object]])
 
 
 _SUBSCRIBERS_KEY = web.AppKey("dinkster_collab_subscribers", dict[str, set[_Subscriber]])
+
+
+class _PresenceNames:
+    """One guest number across every live membership on this engine."""
+
+    def __init__(self) -> None:
+        self.members: set[_Subscriber] = set()
+        self.guests: dict[tuple[str, str], int] = {}
+        self.next_number = 1
+        self.guest_count = 0
+
+    def identity(self, subscriber: _Subscriber, actor_id: str) -> dict[str, object]:
+        identity = dict(subscriber.identities[actor_id])
+        number = self.guests.get((subscriber.principal_id, actor_id))
+        if (
+            number is not None
+            and identity.get("kind") == "human"
+            and not identity.get("displayName")
+        ):
+            identity.update(guestNumber=number, guestCount=self.guest_count)
+        return identity
+
+    def update(
+        self, subscriber: _Subscriber, actor_id: str, identity: dict[str, object] | None
+    ) -> None:
+        previous = subscriber.identities.get(actor_id)
+        if identity is None:
+            subscriber.identities.pop(actor_id, None)
+        else:
+            subscriber.identities[actor_id] = identity
+            self.members.add(subscriber)
+        if previous != identity:
+            self.refresh()
+
+    def remove(self, subscriber: _Subscriber) -> None:
+        self.members.discard(subscriber)
+        self.refresh()
+
+    def refresh(self) -> None:
+        active = {
+            (member.principal_id, actor_id)
+            for member in self.members
+            if member.authorized()
+            for actor_id, identity in member.identities.items()
+            if identity.get("kind") == "human" and not identity.get("displayName")
+        }
+        self.guest_count = len(active)
+        if not active:
+            self.guests.clear()
+            self.next_number = 1
+        for key in active:
+            if key not in self.guests:
+                self.guests[key] = self.next_number
+                self.next_number += 1
+        # Only the count is engine-wide. Names are disclosed within the same
+        # shared session, never across unrelated documents or scopes.
+        for recipient in list(self.members):
+            if not recipient.authorized():
+                continue
+            people = {
+                actor_id: self.identity(member, actor_id)
+                for member in self.members
+                if member.session_id == recipient.session_id and member.authorized()
+                for actor_id in member.identities
+            }
+            encoded = json.dumps(
+                {
+                    "type": "presence",
+                    "actorId": "_people",
+                    "payload": {"v": 1, "people": people},
+                }
+            )
+            try:
+                recipient.queue.put_nowait(encoded)
+            except asyncio.QueueFull:
+                recipient.sender.cancel()
+                asyncio.create_task(recipient.ws.close())
+
+
+_PRESENCE_NAMES_KEY = web.AppKey("dinkster_collab_presence_names", _PresenceNames)
 
 
 @dataclass
@@ -397,13 +479,13 @@ def _can_access(
     return True
 
 
-async def _broadcast(request: web.Request, session_id: str, payload: dict[str, object]) -> None:
+async def _broadcast(app: web.Application, session_id: str, payload: dict[str, object]) -> None:
     """Queue best-effort fan-out without doing socket I/O in mutation paths.
 
     Each socket has a bounded sender queue. A dead or overflowing subscriber
     is dropped and closed rather than delaying an append response.
     """
-    subscribers = request.app[_SUBSCRIBERS_KEY].get(session_id)
+    subscribers = app[_SUBSCRIBERS_KEY].get(session_id)
     if not subscribers:
         return
     encoded = json.dumps(payload)
@@ -528,7 +610,9 @@ async def handle_put_title(request: web.Request) -> web.Response:
         )
     except ValueError as exc:
         raise _bad_request(str(exc)) from exc
-    await _broadcast(request, session.session_id, {"type": "session_title", "title": updated.title})
+    await _broadcast(
+        request.app, session.session_id, {"type": "session_title", "title": updated.title}
+    )
     return web.json_response(_session_wire(updated, request))
 
 
@@ -539,8 +623,21 @@ async def handle_close_session(request: web.Request) -> web.Response:
         service.close(session.session_id, principal_id=_principal(request).principal_id)
     except SessionRoleError:
         return _error(403, {"error": "session-role"})
-    await _broadcast(request, session.session_id, {"type": "session_closed"})
-    subscribers = request.app[_SUBSCRIBERS_KEY].pop(session.session_id, set())
+    await _close_subscribers(request.app, session.session_id)
+    return web.json_response({"closed": True})
+
+
+async def close_scope(
+    app: web.Application, scope: str, *, created_before: float | None = None
+) -> None:
+    """Close a removed host resource's sessions and notify its connected clients."""
+    for session in app[SESSIONS_KEY].close_scope(scope, created_before=created_before):
+        await _close_subscribers(app, session.session_id)
+
+
+async def _close_subscribers(app: web.Application, session_id: str) -> None:
+    await _broadcast(app, session_id, {"type": "session_closed"})
+    subscribers = app[_SUBSCRIBERS_KEY].pop(session_id, set())
     if subscribers:
         await asyncio.gather(*(subscriber.queue.join() for subscriber in subscribers))
     for subscriber in list(subscribers):
@@ -549,7 +646,6 @@ async def handle_close_session(request: web.Request) -> web.Response:
             await subscriber.ws.close()
         except (ConnectionError, RuntimeError):
             pass
-    return web.json_response({"closed": True})
 
 
 async def handle_bind_actor(request: web.Request) -> web.Response:
@@ -656,7 +752,7 @@ async def handle_append_op(request: web.Request) -> web.Response:
         wire["replayed"] = True
     else:
         await _broadcast(
-            request, session.session_id, {"type": "op", **_op_wire(session.session_id, op)}
+            request.app, session.session_id, {"type": "op", **_op_wire(session.session_id, op)}
         )
     return web.json_response(wire)
 
@@ -756,6 +852,7 @@ async def handle_session_events(request: web.Request) -> web.WebSocketResponse:
         queue=queue,
         sender=placeholder,
         principal_id=principal_id,
+        session_id=session.session_id,
         authorized=lambda: _principal(request).allows_in(session.scope, "sessions:read"),
         can_edit=lambda: (
             _principal(request).allows_in(session.scope, "sessions:write")
@@ -841,16 +938,29 @@ async def handle_session_events(request: web.Request) -> web.WebSocketResponse:
                     "identity" in payload or cast("dict[str, object]", payload).get("v") == 1
                 ):
                     payload = dict(cast(dict[str, object], payload))
+                    # The roster and guest ordinals are server-owned, not
+                    # client display hints that can impersonate another guest.
+                    payload.pop("people", None)
                     identity = payload.get("identity")
                     identity = (
                         dict(cast(dict[str, object], identity))
                         if isinstance(identity, dict)
                         else {}
                     )
+                    identity.pop("guestNumber", None)
+                    identity.pop("guestCount", None)
                     identity.update(kind=kind, owner=principal_id)
                     name = getattr(principal, "display_name", None)
-                    if name is not None:
+                    if isinstance(name, str) and name.strip():
                         identity["displayName"] = name
+                    elif kind == "human":
+                        identity.pop("displayName", None)
+                    names = request.app[_PRESENCE_NAMES_KEY]
+                    if payload.get("gone") is True:
+                        names.update(subscriber, actor_id, None)
+                    else:
+                        names.update(subscriber, actor_id, identity)
+                        identity = names.identity(subscriber, actor_id)
                     payload["identity"] = identity
                 relay["payload"] = payload
             encoded = json.dumps(relay)
@@ -865,6 +975,7 @@ async def handle_session_events(request: web.Request) -> web.WebSocketResponse:
                     asyncio.create_task(peer.ws.close())
     finally:
         subscribers.discard(subscriber)
+        request.app[_PRESENCE_NAMES_KEY].remove(subscriber)
         subscriber.sender.cancel()
         if not subscribers:
             # A subscriber that lost the DELETE race recreated this
@@ -957,6 +1068,7 @@ def add_session_routes(
     if document_admission is not None:
         app[_DOCUMENT_ADMISSION_KEY] = document_admission
     app[_SUBSCRIBERS_KEY] = {}
+    app[_PRESENCE_NAMES_KEY] = _PresenceNames()
     app[_OPS_LIMITER_KEY] = _TokenBucketLimiter(op_rate, op_burst, monotonic_clock)
     app[_PRESENCE_LIMITER_KEY] = _TokenBucketLimiter(presence_rate, presence_burst, monotonic_clock)
     app.router.add_post("/api/sessions", handle_create_session)

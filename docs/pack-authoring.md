@@ -19,6 +19,41 @@ resources it needs, but that declaration grants nothing by itself. Dinkster-owne
 packs may run in-process in the same environment, where sandbox declarations
 do not apply and updating one may require restarting the inference process.
 
+## Making only needed outputs
+
+Inside `execute()`, `needed_outputs()` from `dinkster_api.v1` returns a
+frozen set of the elaborated output ids needed by the invocation. `None`
+means all outputs are needed, including ordinary calls outside an engine.
+In dynamic graphs, non-idempotent and run-controlling nodes are asked for all
+outputs so that a later consumer cannot repeat a side effect.
+Existing nodes can ignore the query and keep returning every output.
+
+```python
+needed = needed_outputs()
+outputs = {"fps": read_fps(video)}
+if needed is None or "images" in needed:
+    outputs["images"] = decode_frames(video)
+return cls.outputs(**outputs)
+```
+
+Omit an unneeded output from the returned mapping. Do not return `None` or
+`ABSENT` to mean unmade: those retain their value and deliberate-absence
+semantics. Omitting a needed output or returning an undeclared output is an
+error. Dotted ids identify nested outputs and dynamic members; return their
+normal nested mappings, with only unneeded leaves omitted.
+
+Demand is invocation-local and crosses isolated and remote worker boundaries.
+It includes participating consumers and preview-marked outputs; a direct node
+target requests all its outputs unless `Engine.run()` or `run_compiled()`
+receives `requested_outputs={"node_id": ["output_id"]}`. Selection keys must
+be target node ids; each selection contains unique declared output ids.
+Region output bindings request only their corresponding body outputs, with
+state and loop conditions retained for iteration. A cached result is reusable only when it
+contains every output the new invocation needs. Otherwise the node executes
+again with the union of the old and new demand, retaining the fuller result.
+The value of an output that is made must not depend on which other
+outputs were requested, so complete cached results can serve smaller requests.
+
 Start from [dinkster-pack-template](https://github.com/Kosinkadink/dinkster-pack-template).
 Click **Use this template**, clone your new repository, and follow its README.
 It includes a node, tests, a wheel build and guarded registry publication,
@@ -482,9 +517,9 @@ or none of them.
 Contracts and requirements are checked before execution. A host/API contract
 mismatch, missing or incompatible capability, duplicate capability provider,
 or dependency cycle refuses the candidate composition.
-Dependencies determine provider ordering but do not grant Python imports
-between pack implementations; share behavior through registered ids or a
-deliberately versioned library.
+Pack dependencies determine provider ordering and permit imports of public
+helpers. Capability requirements do not grant Python imports between pack
+implementations.
 
 Every resolved composition has one canonical digest over its mode, pack
 versions, artifact digests, and requirement-to-provider mapping. Production
@@ -803,7 +838,8 @@ from signatures:
   workflows.
 - `NodeSchema(replacements=(ReplacementRule(...),))` on the *successor*
   schema ships declarative migration rules (guarded cases, copy/value/link/
-  constant mappings, enumRename/scale transforms). Rules are closed data,
+  constant mappings, enumRename/scale/field/prefix transforms). `prefix` prepends
+  its fixed `text` string to a copied string and refuses non-text values. Rules are closed data,
   never code; the frontend auto-applies unambiguous ordinary replacements and
   offers ambiguous ones for review. `slot_variants` maps materialized combo or
   slot construct paths to literal declared keys. Source-dependent selections
@@ -868,7 +904,7 @@ ownership; removing the provider does not retract the built-in identity.
 Import built-in type constants from `dinkster_values.builtin_types` (or the
 public `dinkster_api.v1` exports) rather than spelling socket ids in schemas,
 validators, codecs or generators. Dinkster-specific built-ins use bare
-uppercase names, for example `ASSET`, `CURVE` and `VIDEO_DOCUMENT`. Node ids,
+uppercase names, for example `ASSET`, `CURVE` and `VIDEO`. Node ids,
 widget tags and external ComfyUI protocol labels keep their own identities.
 `core.absent` remains an internal execution envelope, not a socket type.
 

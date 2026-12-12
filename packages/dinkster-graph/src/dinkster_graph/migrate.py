@@ -32,7 +32,10 @@ def _input_family(schema: NodeSchema, family_id: str) -> InputGroupView | None:
 
 def _stores_members(schema: NodeSchema, family_id: str) -> bool:
     """Whether a node stores this group's members: a group grown by a button
-    has no wires or count to derive them from."""
+    has no wires or count to derive them from, and a selector's pick names its
+    group's members by key and position, so an unwired one must stay."""
+    if schema.selector is not None and schema.selector.group == family_id:
+        return True
     return any(
         isinstance(row, Group) and row.id == family_id and row.grows == "button"
         for row in scope_rows(schema.body)
@@ -58,7 +61,14 @@ def _equal_value(left: object, right: object) -> bool:
     return type(cast("object", left)) is type(right) and left == right
 
 
-_UNION_STAMPS: dict[type, str] = {bool: "BOOLEAN", int: "INT", float: "FLOAT", str: "STRING"}
+_UNION_STAMPS: dict[type, str] = {
+    bool: "BOOLEAN",
+    int: "INT",
+    float: "FLOAT",
+    str: "STRING",
+    dict: "json",
+    list: "json",
+}
 
 
 def _stored_value(node: GraphNode, input_id: str) -> tuple[bool, object]:
@@ -68,17 +78,24 @@ def _stored_value(node: GraphNode, input_id: str) -> tuple[bool, object]:
     return input_id in node.slot_variants, node.slot_variants.get(input_id)
 
 
-def _matches(predicate: ReplacementPredicate | None, node: GraphNode) -> bool:
+def _matches(
+    predicate: ReplacementPredicate | None, node: GraphNode, connected_outputs: frozenset[str]
+) -> bool:
     if predicate is None or predicate.kind == "always":
         return True
     if predicate.kind == "not":
-        return not _matches(predicate.of[0], node)
+        return not _matches(predicate.of[0], node, connected_outputs)
     if predicate.kind == "all":
-        return all(_matches(child, node) for child in predicate.of)
+        return all(_matches(child, node, connected_outputs) for child in predicate.of)
     if predicate.kind == "any":
-        return any(_matches(child, node) for child in predicate.of)
+        return any(_matches(child, node, connected_outputs) for child in predicate.of)
     if predicate.kind == "inputConnected":
         return isinstance(node.inputs.get(predicate.input), Link)
+    if predicate.kind == "inputTypeNotIn":
+        # Executable graphs carry no saved ComfyUI source-output types.
+        return False
+    if predicate.kind == "outputConnected":
+        return predicate.output in connected_outputs
     present, value = _stored_value(node, predicate.input)
     if predicate.kind == "valuePresent":
         return present
@@ -97,6 +114,12 @@ def _mapped_value(mapping: MappingSource, node: GraphNode) -> tuple[bool, object
     if not present or mapping.transform is None:
         return present, value
     transform = mapping.transform
+    if transform.kind == "field":
+        return transform.pick(value)
+    if transform.kind == "prefix":
+        if not isinstance(value, str):
+            raise ValueError(f"replacement value {mapping.input!r} must be text to prefix")
+        return True, transform.text + value
     if transform.kind == "enumRename":
         names = dict(transform.map)
         if not isinstance(value, str) or value not in names:
@@ -149,8 +172,18 @@ def _apply_case(
     }
     for local_id, helper in case.nodes or ():
         inputs[local_id].update(dict(helper.values))
+    automatic_inputs: dict[str, set[str]] = {
+        local_id: {
+            spec.id
+            for spec in schemas[target_type].inputs
+            if spec.default is not None and spec.automatic is not None
+        }
+        for local_id, (_, target_type) in targets.items()
+    }
+    for local_id, helper in case.nodes or ():
+        automatic_inputs[local_id].difference_update(dict(helper.values))
     fixed_seeds: dict[str, set[str]] = {local_id: set() for local_id in targets}
-    consumed_connections: set[str] = set()
+    consumed_connections: set[str] = set(case.discard_inputs)
 
     def consume(input_id: str, mapping: MappingSource) -> None:
         if mapping.kind not in ("copy", "link") or not isinstance(
@@ -166,6 +199,9 @@ def _apply_case(
         present, value = _mapped_value(mapping, source)
         if present:
             inputs[local_id][port] = value
+            automatic_inputs[local_id].discard(port)
+            if mapping.kind != "constant" and mapping.input in source.automatic_inputs:
+                automatic_inputs[local_id].add(port)
             if mapping.kind != "constant" and mapping.input in source.fixed_seed_inputs:
                 fixed_seeds[local_id].add(port)
             consume(mapping.input, mapping)
@@ -236,6 +272,7 @@ def _apply_case(
                         ) from None
                 source_inputs: dict[str, object] = {}
                 source_variants: dict[str, str] = {}
+                source_automatic: set[str] = set()
                 for input_id in mapping.source_template:
                     path = (
                         prefix
@@ -244,6 +281,8 @@ def _apply_case(
                     )
                     if path in source.inputs:
                         source_inputs[input_id] = source.inputs[path]
+                        if path in source.automatic_inputs:
+                            source_automatic.add(input_id)
                     if path in source.slot_variants:
                         source_variants[input_id] = source.slot_variants[path]
                 for _, value_mapping in mapping.inputs:
@@ -261,6 +300,7 @@ def _apply_case(
                             source,
                             inputs=source_inputs,
                             slot_variants=source_variants,
+                            automatic_inputs=frozenset(source_automatic),
                             fixed_seed_inputs=tuple(
                                 input_id
                                 for input_id in mapping.source_template
@@ -280,11 +320,20 @@ def _apply_case(
                 port = f"{member_path}.{spec.id}" if family.records else member_path
                 if spec.default is not None:
                     inputs[local_id][port] = spec.default
+                    automatic_inputs[local_id].discard(port)
+                    if spec.automatic is not None:
+                        automatic_inputs[local_id].add(port)
             for input_id, value_mapping in mappings:
                 port = f"{member_path}.{input_id}" if family.records else member_path
                 present, value = _mapped_value(value_mapping, member_source)
                 if present:
                     inputs[local_id][port] = value
+                    automatic_inputs[local_id].discard(port)
+                    if (
+                        value_mapping.kind != "constant"
+                        and value_mapping.input in member_source.automatic_inputs
+                    ):
+                        automatic_inputs[local_id].add(port)
                     if (
                         value_mapping.kind != "constant"
                         and value_mapping.input in member_source.fixed_seed_inputs
@@ -293,6 +342,9 @@ def _apply_case(
             if suffix in spread_items:
                 port = f"{member_path}.{mapping.member_input}" if family.records else member_path
                 inputs[local_id][port] = spread_items[suffix]
+                automatic_inputs[local_id].discard(port)
+                if mapping.source_input in source.automatic_inputs:
+                    automatic_inputs[local_id].add(port)
                 if mapping.source_input in source.fixed_seed_inputs:
                     fixed_seeds[local_id].add(port)
     for input_id, value in source.inputs.items():
@@ -306,6 +358,7 @@ def _apply_case(
         from_local, output = address(internal.from_address)
         to_local, port = address(internal.to)
         inputs[to_local][port] = Link(targets[from_local][0], output)
+        automatic_inputs[to_local].discard(port)
         fixed_seeds[to_local].discard(port)
 
     outputs: dict[str, Link] = {}
@@ -353,8 +406,10 @@ def _apply_case(
             literal=literal_value,
         )
         for spec in effective.inputs:
-            if spec.default is not None:
-                inputs[local_id].setdefault(spec.id, spec.default)
+            if spec.default is not None and spec.id not in inputs[local_id]:
+                inputs[local_id][spec.id] = spec.default
+                if spec.automatic is not None:
+                    automatic_inputs[local_id].add(spec.id)
             value = inputs[local_id].get(spec.id)
             stamp = _UNION_STAMPS.get(type(value)) if spec.type.kind == "union" else None
             # A plain literal needs a concrete input; on a union it carries its member type.
@@ -366,13 +421,14 @@ def _apply_case(
             output_members=membership,
             slot_variants=variants[local_id],
             schema_signature=schema_signature(schemas[target_type]),
+            automatic_inputs=frozenset(automatic_inputs[local_id]),
             fixed_seed_inputs=tuple(sorted(fixed_seeds[local_id])),
         )
     target_ids = {target_id for target_id, _ in targets.values()}
     for key, node in tuple(nodes.items()):
         if key not in target_ids:
             nodes[key] = replace(node, inputs=mapped_inputs(node.inputs))
-    return Graph(nodes), outputs
+    return Graph(nodes, graph.seed_fields), outputs
 
 
 def migrate_node_replacements(graph: Graph, schemas: Mapping[str, NodeSchema]) -> Graph:
@@ -398,13 +454,31 @@ def _migrate(
     graph: Graph,
     schemas: Mapping[str, NodeSchema],
     rules: Mapping[str, list[ReplacementRule]],
+    exports: tuple[Link, ...] = (),
 ) -> tuple[Graph, dict[str, dict[str, Link]]]:
     current = graph
     output_moves: dict[str, dict[str, Link]] = {}
+    connected: dict[str, set[str]] = {}
+    for consumer in graph.nodes.values():
+        for value in consumer.inputs.values():
+            if isinstance(value, Link):
+                connected.setdefault(value.node_id, set()).add(value.output_id)
+    for link in exports:
+        connected.setdefault(link.node_id, set()).add(link.output_id)
     for node_id in graph.nodes:
         original = current.nodes[node_id]
         if isinstance(original, RegionNode):
-            body, body_moves = _migrate(original.body, schemas, rules)
+            body, body_moves = _migrate(
+                original.body,
+                schemas,
+                rules,
+                tuple(output.source for output in original.outputs.values())
+                + tuple(
+                    link
+                    for link in (original.continue_source, original.until_source)
+                    if link is not None
+                ),
+            )
 
             def moved(link: Link, moves: Mapping[str, dict[str, Link]] = body_moves) -> Link:
                 ports = moves.get(link.node_id)
@@ -432,10 +506,12 @@ def _migrate(
                             if original.until_source is None
                             else moved(original.until_source),
                         ),
-                    }
+                    },
+                    current.seed_fields,
                 )
             continue
         node = original
+        connected_outputs = frozenset(connected.get(node_id, ()))
         seen: set[str] = set()
         while True:
             served = schemas.get(node.node_type)
@@ -467,8 +543,19 @@ def _migrate(
                 break
             failures: list[str] = []
             for rule in candidates:
-                case = next(case for case in rule.cases if _matches(case.when, node))
+                case = next(
+                    (case for case in rule.cases if _matches(case.when, node, connected_outputs)),
+                    None,
+                )
+                if case is None:
+                    continue
                 try:
+                    if case.indexed_inputs is not None:
+                        chain = case.indexed_inputs
+                        if isinstance(node.inputs.get(chain.count_input), Link):
+                            raise ValueError("indexed input count must be a saved widget value")
+                        present, count = _stored_value(node, chain.count_input)
+                        case = case.expand_indexed_inputs(count if present else chain.min_count)
                     migrated, ports = _apply_case(current, node_id, node, case, schemas)
                 except ValueError as exc:
                     failures.append(str(exc))
@@ -476,8 +563,17 @@ def _migrate(
                 current = migrated
                 break
             else:
-                raise ValueError(f"no replacement for {node.node_type!r}: {'; '.join(failures)}")
+                if failures:
+                    raise ValueError(
+                        f"no replacement for {node.node_type!r}: {'; '.join(failures)}"
+                    )
+                break
             output_moves[node_id] = ports
+            connected_outputs = frozenset(
+                ports[output].output_id
+                for output in connected_outputs
+                if output in ports and ports[output].node_id == node_id
+            )
             replaced = current.nodes[node_id]
             assert isinstance(replaced, GraphNode)
             node = replaced

@@ -19,6 +19,7 @@ from dinkster_values import (
     iter_value_tree,
     value_resource_ids,
 )
+from dinkster_values.model import PyObjPayload
 
 
 def _values_cost(values: Iterable[Value], device: str) -> int:
@@ -30,20 +31,31 @@ def _values_cost(values: Iterable[Value], device: str) -> int:
     are *references* to owner-resolved state (resident stubs, resource
     handles): their cost is the owner's footprint, not this cache's, and
     counting it here would show the governor the same gigabytes twice.
-    Aliases across keys and list positions count once. Separate payload
+    Aliases across keys and list positions count once. Derived edited media
+    values sharing one resident source charge that backing source once while
+    still counting each entry's recipe overhead. Separate unrelated payload
     objects count separately even when their encoded bytes are identical.
     Conflicting declarations for one payload use the largest declared cost.
     """
-    costs: dict[int, int] = {}
+    costs: dict[object, int] = {}
     for top in values:
         for value in iter_value_tree(top):
             if value.meta.get(RESOURCE_ID_META_KEY) is not None:
                 continue
+            if isinstance(value.payload, PyObjPayload):
+                residency = getattr(value.payload.obj, "residency_items", None)
+                if callable(residency):
+                    for item_id, item_bytes in cast(
+                        "Iterable[tuple[object, int]]", residency(device)
+                    ):
+                        if type(item_bytes) is int and item_bytes > 0:
+                            costs[item_id] = max(costs.get(item_id, 0), item_bytes)
+                    continue
             cost = value.meta.get(COST_META_KEY)
             if isinstance(cost, Mapping):
                 declared = cast("Mapping[str, object]", cost).get(device, 0)
                 if type(declared) is int and declared > 0:
-                    identity = id(value.payload)
+                    identity: object = id(value.payload)
                     costs[identity] = max(costs.get(identity, 0), declared)
     return sum(costs.values())
 

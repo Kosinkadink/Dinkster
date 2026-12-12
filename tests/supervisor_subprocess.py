@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import faulthandler
 import importlib.util
+import io
 import json
 import os
 import runpy
@@ -12,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from collections.abc import Iterable
 from contextlib import ExitStack, contextmanager, nullcontext
 from itertools import count
@@ -485,6 +488,17 @@ def _trace_nested_commands(directory: Path) -> None:
 
 def _main() -> None:
     mode, location, module, *arguments = sys.argv[1:]
+    snapshot_only = mode in {"snapshot", "async-snapshot"}
+    loop: asyncio.AbstractEventLoop | None = None
+    if mode == "async-snapshot":
+        new_event_loop = asyncio.new_event_loop
+
+        def observed_event_loop() -> asyncio.AbstractEventLoop:
+            nonlocal loop
+            loop = new_event_loop()
+            return loop
+
+        asyncio.new_event_loop = observed_event_loop
     if (
         mode == "supervisor"
         and not sys.flags.isolated
@@ -504,7 +518,7 @@ def _main() -> None:
         _trace_nested_commands(Path(location))
     else:
         trace_path = Path(location).with_suffix(".stack")
-        if mode != "snapshot":
+        if not snapshot_only:
             # A Windows virtualenv launcher has a different PID from its interpreter.
             temporary = Path(location).with_suffix(".pid.tmp")
             temporary.write_text(str(os.getpid()))
@@ -516,7 +530,7 @@ def _main() -> None:
         else nullcontext()
     )
     with ExitStack() as trace_files, operations:
-        trace = None if mode == "snapshot" else trace_files.enter_context(_open_trace(trace_path))
+        trace = None if snapshot_only else trace_files.enter_context(_open_trace(trace_path))
         if trace is not None:
             faulthandler.enable(file=trace)
         finished = threading.Event()
@@ -529,7 +543,7 @@ def _main() -> None:
             next_sample = time.monotonic() + interval
             while not finished.wait(0.05):
                 requested = request.exists() and not acknowledgment.exists()
-                if not requested and (mode == "snapshot" or time.monotonic() < next_sample):
+                if not requested and (snapshot_only or time.monotonic() < next_sample):
                     continue
                 if trace is None:
                     trace = trace_files.enter_context(_open_trace(trace_path))
@@ -548,6 +562,8 @@ def _main() -> None:
                 stage = "dump"
                 try:
                     faulthandler.dump_traceback(file=trace, all_threads=True)
+                    if mode == "async-snapshot":
+                        trace.write(_task_snapshot(loop))
                     trace.write(f"Snapshot dump completed in {time.monotonic() - started:.6f}s\n")
                     trace.flush()
                     if requested:
@@ -572,8 +588,39 @@ def _main() -> None:
         finally:
             finished.set()
             observer.join()
-            if mode != "snapshot":
+            if not snapshot_only:
                 faulthandler.enable()
+
+
+def _task_snapshot(loop: asyncio.AbstractEventLoop | None) -> str:
+    if loop is None:
+        return "No asyncio event loop observed\n"
+    completed = threading.Event()
+    output = io.StringIO()
+
+    def capture() -> None:
+        try:
+            for task in asyncio.all_tasks():
+                output.write(f"Asyncio task {task.get_name()}:\n")
+                coroutine = task.get_coro()
+                while coroutine is not None:
+                    frame = getattr(coroutine, "cr_frame", getattr(coroutine, "gi_frame", None))
+                    if frame is not None:
+                        traceback.print_stack(frame, file=output)
+                    coroutine = getattr(
+                        coroutine, "cr_await", getattr(coroutine, "gi_yieldfrom", None)
+                    )
+        finally:
+            completed.set()
+
+    try:
+        loop.call_soon_threadsafe(capture)
+    except RuntimeError:
+        return "Asyncio event loop closed before task snapshot\n"
+    # The parent timeout has already failed; do not wait on a blocked event loop.
+    if completed.wait(0.5):
+        return output.getvalue() or "No pending asyncio tasks\n"
+    return "Asyncio task snapshot not acknowledged: event loop unresponsive\n"
 
 
 if __name__ == "__main__":

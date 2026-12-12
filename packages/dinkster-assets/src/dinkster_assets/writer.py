@@ -100,9 +100,9 @@ class MountSnapshotWriter:
     Stdlib-only and stateless: the snapshot is re-read on every call, so
     grants and revokes made while this process runs apply to the next
     save with no restart and no control-channel message (the same
-    contract MountSnapshotResolver gives reads). Only READY mounts appear
-    in the snapshot, so writing into a mount that never scanned - or
-    whose directory is gone - refuses with a reason."""
+    contract MountSnapshotResolver gives reads). Catalog presence does not
+    grant write readiness: failed destinations and active non-model scans
+    refuse even when previously indexed files remain readable."""
 
     def __init__(self, snapshot_path: Path | str) -> None:
         self._path = Path(snapshot_path)
@@ -163,6 +163,11 @@ class MountSnapshotWriter:
                 )
             if entry.get("saveError"):
                 raise AssetError(str(entry["saveError"]))
+            state = entry.get("state", "ready")
+            if state not in {"ready", "pending"} and not (
+                str(entry.get("kind", "")).startswith("model/") and state == "scanning"
+            ):
+                raise AssetError(f"mount {mount_id!r} is not ready (state {state!r})")
             return entry
         raise AssetError(
             f"no ready mount {mount_id!r}: it was never granted, was "
@@ -253,8 +258,14 @@ class AssetWriter:
         suffix: str,
         media_type: str = "application/octet-stream",
         limit: int,
+        counter_position: str = "after the name",
+        counter_digits: int = 5,
     ) -> AssetRef:
         """Boundedly copy a held seekable source and atomically publish it."""
+        if counter_position not in {"after the name", "before the name"}:
+            raise AssetError("counter position must be before or after the name")
+        if type(counter_digits) is not int or not 1 <= counter_digits <= 12:
+            raise AssetError("counter digits must be between 1 and 12")
         parsed = self._validated_target(target, suffix, limit)
         _, folder = self._writable_folder(parsed)
         with self._directory_claim(folder):
@@ -264,6 +275,8 @@ class AssetWriter:
                 suffix=suffix,
                 media_type=media_type,
                 limit=limit,
+                counter_position=counter_position,
+                counter_digits=counter_digits,
             )
         return ref
 
@@ -295,6 +308,34 @@ class AssetWriter:
                 before_publish=before_publish,
             )
         return ref
+
+    def find_identical(
+        self, target: object, digest: str, *, size: int, media_type: str
+    ) -> AssetRef | None:
+        """The file already in the target's folder whose bytes have this digest."""
+        require_digest(digest)
+        parsed = self._validated_named_target(target, size)
+        root = self._authority.writable_root(_mount(parsed))
+        folder = root.joinpath(*Path(parsed.subfolder).parts)
+        if not folder.is_dir():
+            return None
+        self._require_contained(root, folder, parsed)
+        for path in sorted(folder.iterdir()):
+            if path.name.startswith(".") or path.is_symlink() or not path.is_file():
+                continue
+            try:
+                if path.stat().st_size != size or digest_file_with_record(path)[0] != digest:
+                    continue
+            except (AssetError, OSError):
+                continue
+            return AssetRef(
+                digest,
+                path.name,
+                size,
+                media_type,
+                f"{MOUNT_NAMESPACE}/{parsed.mount}/{path.relative_to(root).as_posix()}",
+            )
+        return None
 
     def save_model_stream(
         self,
@@ -708,6 +749,8 @@ class AssetWriter:
         expected_sha256: str = "",
         expected_digest: str = "",
         progress: Callable[[str, int], None] | None = None,
+        counter_position: str = "after the name",
+        counter_digits: int = 5,
     ) -> tuple[AssetRef, int]:
         stem = parsed.stem if stem is None else stem
         for text in (parsed.prefix, parsed.mount or "", stem, suffix, media_type):
@@ -791,6 +834,8 @@ class AssetWriter:
                 prefer_exact_name=prefer_exact_name,
                 before_publish=prepare if before_publish is not None or expected_sha256 else None,
                 model_sha256=expected_sha256,
+                counter_position=counter_position,
+                counter_digits=counter_digits,
             )
         finally:
             tmp.unlink(missing_ok=True)
@@ -1055,6 +1100,8 @@ class AssetWriter:
         prefer_exact_name: bool = False,
         before_publish: Callable[[Path], None] | None = None,
         model_sha256: str = "",
+        counter_position: str = "after the name",
+        counter_digits: int = 5,
     ) -> tuple[Path, int]:
         """Publish the temp file under the next free counter name.
 
@@ -1118,7 +1165,13 @@ class AssetWriter:
         if counter is None:
             counter = AssetWriter._next_counter_for_suffix(folder, stem, suffix)
         while True:
-            final = folder / f"{stem}_{counter:05d}{suffix}"
+            number = f"{counter:0{counter_digits}d}"
+            name = (
+                f"{number}_{stem}{suffix}"
+                if counter_position == "before the name"
+                else f"{stem}_{number}{suffix}"
+            )
+            final = folder / name
             if before_publish is not None:
                 before_publish(final)
             try:

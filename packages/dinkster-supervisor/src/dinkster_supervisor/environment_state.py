@@ -375,9 +375,49 @@ def write_document(path: Path, value: dict[str, object]) -> None:
     atomic_write(path, json.dumps(value, indent=2, sort_keys=True, ensure_ascii=True) + "\n")
 
 
-def durable_rename(source: Path, destination: Path) -> None:
+def durable_rename(source: Path, destination: Path, *, replace_existing: bool = True) -> None:
     """Publish a same-volume move and flush both affected directory entries."""
-    os.rename(source, destination)
+    if replace_existing:
+        os.rename(source, destination)
+    else:
+        import ctypes
+        import sys
+
+        if os.name == "nt":
+            from ctypes import wintypes
+
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            move = kernel.MoveFileExW
+            move.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
+            move.restype = wintypes.BOOL
+            # WRITE_THROUGH without REPLACE_EXISTING or COPY_ALLOWED.
+            if not move(str(source), str(destination), 0x8):
+                raise ctypes.WinError(ctypes.get_last_error())
+        else:
+            native = ctypes.CDLL(None, use_errno=True)
+            if sys.platform == "linux":
+                rename = getattr(native, "renameat2", None)
+                arguments = (-100, os.fsencode(source), -100, os.fsencode(destination), 1)
+                types = [
+                    ctypes.c_int,
+                    ctypes.c_char_p,
+                    ctypes.c_int,
+                    ctypes.c_char_p,
+                    ctypes.c_uint,
+                ]
+            elif sys.platform == "darwin":
+                rename = getattr(native, "renamex_np", None)
+                arguments = (os.fsencode(source), os.fsencode(destination), 0x4)
+                types = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+            else:
+                rename = None
+            if rename is None:
+                raise EnvironmentError("atomic no-replace directory publication is unavailable")
+            rename.argtypes = types
+            rename.restype = ctypes.c_int
+            if rename(*arguments):
+                number = ctypes.get_errno()
+                raise OSError(number, os.strerror(number), str(destination))
     if os.name != "nt":
         for parent in {source.parent, destination.parent}:
             directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
@@ -902,13 +942,54 @@ class Journal:
             target_root = Path(cast("str", relocation["targetRoot"]))
             if source_root.is_relative_to(target_root) or target_root.is_relative_to(source_root):
                 raise EnvironmentError("relocation roots must be separate trees")
-            files = relocation.get("sourceFiles", {})
-            if not isinstance(files, dict):
-                raise EnvironmentError("relocation sourceFiles must be an object")
-            for name, identity in cast("dict[str, object]", files).items():
-                relative_file(name)
-                if not isinstance(identity, str):
-                    raise EnvironmentError("relocation source identities must be strings")
+            if "sourceLibrary" in relocation or "targetLibrary" in relocation:
+                for key in ("sourceLibrary", "targetLibrary"):
+                    selected = relocation.get(key)
+                    if not isinstance(selected, str) or not Path(selected).is_absolute():
+                        raise EnvironmentError("relocation requires absolute library bindings")
+                source_library = Path(cast("str", relocation["sourceLibrary"]))
+                target_library = Path(cast("str", relocation["targetLibrary"]))
+                if source_library != target_library and (
+                    not source_library.is_relative_to(source_root)
+                    or target_library != target_root / source_library.relative_to(source_root)
+                ):
+                    raise EnvironmentError("relocated library must follow its installation")
+            if "transaction" in relocation:
+                transaction = relocation["transaction"]
+                if (
+                    not isinstance(transaction, str)
+                    or re.fullmatch(r"[0-9a-f]{32}", transaction) is None
+                    or relocation.get("sourceLibrary") == relocation.get("targetLibrary")
+                ):
+                    raise EnvironmentError("invalid library move transaction")
+                for key in ("sourceLibraryIdentity", "targetLibraryIdentity"):
+                    identity = relocation.get(key)
+                    if (
+                        identity is None
+                        and stage in {"planned", "building", "rolled-back"}
+                        and not any(
+                            name in relocation
+                            for name in ("sourceLibraryIdentity", "targetLibraryIdentity")
+                        )
+                    ):
+                        continue
+                    if (
+                        not isinstance(identity, list)
+                        or len(cast("list[object]", identity)) != 2
+                        or any(
+                            type(part) is not int or part < 0
+                            for part in cast("list[object]", identity)
+                        )
+                    ):
+                        raise EnvironmentError("invalid library move directory identity")
+            for key in ("sourceFiles", "targetFiles"):
+                files = relocation.get(key, {})
+                if not isinstance(files, dict):
+                    raise EnvironmentError(f"relocation {key} must be an object")
+                for name, identity in cast("dict[str, object]", files).items():
+                    relative_file(name)
+                    if not isinstance(identity, str):
+                        raise EnvironmentError("relocation file identities must be strings")
         entry = value.get("historyEntry")
         if entry is not None:
             if not isinstance(entry, dict):

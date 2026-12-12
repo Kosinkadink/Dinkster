@@ -15,6 +15,7 @@ from ._settings import preference
 from ._workflows import WORKFLOW_MEDIA_TYPE, text
 from .asset_identity import digest_bytes, digest_file
 from .client import LibraryError
+from .media import grants
 
 if TYPE_CHECKING:
     from ._records import Records
@@ -47,6 +48,17 @@ def _create_project(
     created: list[Path],
     published: list[Path],
 ) -> dict[str, object]:
+    if "browserImport" in arguments and arguments["browserImport"] is not True:
+        raise LibraryError("invalid", "browserImport must be true")
+    if "defaultFilesFolder" in arguments and type(arguments["defaultFilesFolder"]) is not bool:
+        raise LibraryError("invalid", "defaultFilesFolder must be a boolean")
+    if (
+        arguments.get("browserImport") is True
+        and records.db.execute(
+            "SELECT 1 FROM deleted_project_ids WHERE id=?", (identifier,)
+        ).fetchone()
+    ):
+        raise LibraryError("retired", "this project was permanently deleted")
     existing = records.get_project(identifier)
     if existing is not None:
         return {"project": existing}
@@ -97,6 +109,7 @@ def _create_project(
                     "name": start.get("name"),
                     "digest": digest_bytes(workflow_data),
                     "mediaType": WORKFLOW_MEDIA_TYPE,
+                    "labels": ["workflow"],
                 },
             )
         )
@@ -109,6 +122,7 @@ def _create_project(
         arguments.get("name", identifier),
         files_folder=arguments.get("filesFolder"),
         created_folders=created,
+        default_files_folder=arguments.get("defaultFilesFolder") is True,
     )
     if source is not None:
         document["packs"] = dict(object_value(source["packs"], "packs"))
@@ -153,4 +167,18 @@ def _create_project(
                     raise LibraryError("invalid", "stored workflow content is corrupt") from None
             else:
                 published.append(target)
+        grants(
+            records,
+            "grants.put",
+            {
+                "scope": "local",
+                "grant": {
+                    "digest": digest,
+                    "kind": "asset/file",
+                    "mediaType": "application/octet-stream",
+                    "extension": "bin",
+                    "byteSize": len(workflow_data),
+                },
+            },
+        )
     return {"project": document}

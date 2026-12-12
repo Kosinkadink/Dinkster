@@ -64,6 +64,8 @@ from dinkster_protocol import (
 from dinkster_schema.reporting import ImageDocumentArtifact
 from dinkster_values import Value
 
+from .preflight import ModelLicenseRequired
+from .projects import ProjectEnvironmentError
 from .redaction import PathRedactor
 
 JobState = Literal["queued", "running", "completed", "failed", "cancelled"]
@@ -105,6 +107,7 @@ class Job:
     """Immutable admission-compiled artifact, separate from submitted graph."""
     scope: str = "local"
     project: str = field(default="default", kw_only=True)
+    project_uid: str | None = field(default=None, kw_only=True)
     principal_id: str = "local"
     principal_kind: str = "human"
     source_document: str = ""
@@ -151,6 +154,7 @@ class Job:
     finished_at: float | None = None
     result: RunResult | None = None
     error: dict[str, Any] | None = None  # heterogeneous JSON error payload
+    unmade_outputs: dict[str, list[str]] = field(default_factory=lambda: {})
     node_receipts: dict[str, dict[str, str]] = field(default_factory=lambda: {})
     result_offers: dict[str, dict[str, dict[str, object]]] = field(default_factory=lambda: {})
     artifact_offers: list[dict[str, object]] = field(default_factory=lambda: [])
@@ -284,6 +288,7 @@ class JobQueue:
         priority: int = 0,
         scope: str = "local",
         project: str = "default",
+        project_uid: str | None = None,
         principal_id: str = "local",
         principal_kind: str = "human",
         source_document: str = "",
@@ -393,6 +398,7 @@ class JobQueue:
             compiled_graph=compiled_graph,
             scope=scope,
             project=project,
+            project_uid=project_uid,
             principal_id=principal_id,
             principal_kind=principal_kind,
             source_document=source_document,
@@ -516,6 +522,27 @@ class JobQueue:
         elif job.task is not None:
             job.task.cancel()  # _run_job's handler marks it cancelled
         return job
+
+    async def remove_project(self, project: str, *, submitted_before: float | None = None) -> None:
+        """Stop a project's work, settle its publications, then forget its jobs."""
+        jobs = [
+            job
+            for job in self.jobs()
+            if job.project == project
+            and (submitted_before is None or job.submitted_at < submitted_before)
+        ]
+        for job in jobs:
+            self.cancel(job.key.client_id, job.key.job_id)
+        await asyncio.gather(
+            *(job.task for job in jobs if job.task is not None), return_exceptions=True
+        )
+        removed = {job.run_id for job in jobs}
+        self._history = deque(job for job in self._history if job.run_id not in removed)
+        for job in jobs:
+            self._by_run.pop(job.run_id, None)
+            if self._jobs.get(job.key) is job:
+                del self._jobs[job.key]
+                del self._order[job.key]
 
     def status(self) -> dict[str, object]:
         return {
@@ -641,6 +668,13 @@ class JobQueue:
         except asyncio.CancelledError:
             terminal_state = "cancelled"
             raise
+        except ModelLicenseRequired as exc:
+            terminal_state = "failed"
+            error = {
+                "kind": "model-license",
+                "message": str(exc),
+                "models": exc.decisions,
+            }
         except GraphCompileError as exc:
             terminal_state = "failed"
             error = {"kind": "compile", "code": exc.code, "message": self._clean(str(exc))}
@@ -678,6 +712,8 @@ class JobQueue:
                 # boundary, and the terminal log above keeps the raw form.
                 "traceback": self._clean(exc.error.traceback),
             }
+            if isinstance(exc.validation_error, ModelLicenseRequired):
+                error.update(kind="model-license", models=exc.validation_error.decisions)
             if exc.error.hints:
                 error["hints"] = [
                     {
@@ -692,6 +728,9 @@ class JobQueue:
                     }
                     for hint in exc.error.hints
                 ]
+        except ProjectEnvironmentError as exc:
+            terminal_state = "failed"
+            error = {"kind": "project-environment", "message": self._clean(str(exc))}
         except Exception as exc:  # noqa: BLE001 - a job must never kill the server
             terminal_state = "failed"
             log.exception("job %s failed with %s", job.key, type(exc).__name__)

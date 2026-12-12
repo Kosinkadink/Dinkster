@@ -25,7 +25,7 @@ from dinkster_schema.formula import (
 )
 
 VECTORS = Path(__file__).parent / "fixtures" / "formula_v1.json"
-VECTORS_SHA256 = "01491d32e4dd0d17ce33c2914b282e13a54fa89706b0b9cb1e87a4a924a68011"
+VECTORS_SHA256 = "4c6b0f465a8befc2b00798121b76aabf12488ed9bc30a54143b1a6a3461e8687"
 
 
 def _decode(data: object) -> object:
@@ -134,6 +134,23 @@ def test_engine_gives_every_vector_answer() -> None:
     assert not mismatches, "\n".join(mismatches[:50])
 
 
+def test_sizes_rejects_malformed_host_facts_without_claiming_known_sizes() -> None:
+    scope = FormulaScope(names={"items": "group"})
+    sizes = parse_formula("sizes(items)", scope)
+    known = parse_formula("known(sizes(items))", scope)
+    second = parse_formula("sizes(items)[1]", scope)
+    for fact in ("512 x 512", 512, None, True, {}, [512, 512], [None], [["512 x 512"]], [UNKNOWN]):
+        values = FormulaValues(facts={("sizes", "items"): fact})
+        assert sizes.evaluate(values) is UNKNOWN
+        assert known.evaluate(values) is False
+        assert second.evaluate(values) is UNKNOWN
+    for fact in (["512 x 512", "768 x 512"], ("512 x 512", "768 x 512")):
+        values = FormulaValues(facts={("sizes", "items"): fact})
+        assert sizes.evaluate(values) == ("512 x 512", "768 x 512")
+        assert known.evaluate(values) is True
+        assert second.evaluate(values) == "768 x 512"
+
+
 def test_group_keys_preserve_member_identity_order_and_unknown_state() -> None:
     scope = FormulaScope(names={"layers": "group", "mode.layers": "group", "count": "int"})
     formula = parse_formula('join(",", keys(layers))', scope)
@@ -183,3 +200,41 @@ def test_mirror_aliases_preserve_primitive_kinds_and_lazy_unknowns() -> None:
     assert parse_formula("value", scope).evaluate(FormulaValues()) is UNKNOWN
     with pytest.raises(FormulaRefused, match="unknown name 'value'"):
         parse_formula("value", FormulaScope())
+
+
+def test_list_count_rules_read_facts_without_reading_opaque_list_values() -> None:
+    scope = FormulaScope(
+        names={"left": "opaque", "right": "opaque", "index": "int"},
+        inputs=frozenset({"left", "right", "index"}),
+        derived={
+            "first_index": "index[0]",
+            "effective_index": "first_index if known(first_index) else index",
+        },
+    )
+    bounds = parse_formula("-list_count(left) <= effective_index < list_count(left)", scope)
+    paired = parse_formula("list_count(left) == list_count(right)", scope)
+    available = parse_formula("known(list_count(left))", scope)
+    for index, expected in ((-5, False), (-4, True), (3, True), (4, False)):
+        for stored in (index, [index, 99], (index, 99)):
+            values = FormulaValues(
+                values={"index": stored},
+                facts={("list_count", "left"): 4, ("list_count", "right"): 3},
+            )
+            assert bounds.evaluate(values) is expected
+            assert paired.evaluate(values) is False
+            assert available.evaluate(values) is True
+    empty = FormulaValues(values={"index": 0}, facts={("list_count", "left"): 0})
+    assert bounds.evaluate(empty) is False
+    assert available.evaluate(empty) is True
+    assert paired.evaluate(empty) is UNKNOWN
+    assert bounds.evaluate(FormulaValues(values={"index": 0})) is UNKNOWN
+    assert available.evaluate(FormulaValues()) is False
+    assert (
+        paired.evaluate(
+            FormulaValues(facts={("list_count", "left"): 4, ("list_count", "right"): 4})
+        )
+        is True
+    )
+    for text in ("list_count(missing)", 'list_count("left")', "len(left)"):
+        with pytest.raises(FormulaRefused):
+            parse_formula(text, scope)

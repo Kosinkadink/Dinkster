@@ -148,13 +148,12 @@ def pytest_sessionstart(session: pytest.Session) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _isolate_dinkster_home(
-    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
-) -> None:
+def _isolate_dinkster_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     # Setup binds new installations to the library in the Dinkster home folder,
-    # so a test that sets none up must never reach the user's own.
-    if "DINKSTER_HOME" not in os.environ:
-        monkeypatch.setenv("DINKSTER_HOME", str(tmp_path_factory.mktemp("dinkster-home")))
+    # so even an inherited contributor home must not be shared between tests.
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "dinkster-home"))
+    for variable in ("XDG_DATA_HOME", "LOCALAPPDATA", "APPDATA"):
+        monkeypatch.setenv(variable, str(tmp_path / "user-data"))
 
 
 @pytest.fixture(autouse=True)
@@ -186,7 +185,6 @@ def shared_model_folders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dic
         "shared-text-encoder": models / "text_encoders",
         "shared-diffusion": models / "diffusion_models",
         "shared-controlnet": models / "controlnet",
-        "shared-upscale": models / "upscale_models",
         "shared-upscaler": models / "upscale_models",
         "shared-embedding": models / "embeddings",
         "shared-clip-vision": models / "clip_vision",

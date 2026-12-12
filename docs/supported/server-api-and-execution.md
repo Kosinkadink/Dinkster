@@ -332,12 +332,15 @@
   project folder updates. Changing the shared mode updates project selection
   without deleting model files or changing read-only filesystem grants.
   Operators can read and replace shared locations through `/api/models/settings`
-  using its revision to reject stale edits. A location can name a complete
+  using its revision to reject stale edits, and can POST a path to
+  `/api/models/inspect` before adding it to learn which model sub-folders it
+  holds, without reading files. A location can name a complete
   ComfyUI-layout root or one existing category directory. Read-only-only
   configurations have no download default. Per-project location switches
   include all category mounts together. Removing a location leaves its files
   on disk. With fixed sandboxes, saved grant and visibility edits remain
-  restart-required; live project selection and disabled-folder preflight keep
+  restart-required, which the settings answer announces in advance as
+  `changesNeedRestart`; live project selection and disabled-folder preflight keep
   the running grants' settings until restart. Project folder updates return
   a restart-required conflict while shared model settings are pending, so an
   unrelated project switch cannot partially change a running location. Mount Browse,

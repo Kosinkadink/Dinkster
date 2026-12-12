@@ -12,9 +12,11 @@ from .body import (
     Editor,
     Group,
     Note,
+    Preview,
     Row,
     Section,
     State,
+    TypeChoice,
     Use,
     scope_rows,
     shared_rows,
@@ -46,6 +48,17 @@ def _body_interfaces(rows: Sequence[BodyRow | Use], prefix: str = "") -> list[_I
         branches: list[_Interface]
         if isinstance(row, (Input, State)):
             branches = [((path,), (), ())]
+        elif isinstance(row, TypeChoice) and row.default is not None:
+            # A fixed predecessor input has no type selection to copy. The
+            # declared default identifies its type without inspecting a value.
+            variant = row.variant(row.default)
+            assert variant is not None
+            branches = [
+                ((path, *inputs), ((path, variant.key), *variants), predicates)
+                for inputs, variants, predicates in _body_interfaces(
+                    (*row.rows, *variant.rows), path
+                )
+            ]
         elif isinstance(row, Choice):
             # Nothing stored starts a required choice on its default, else its
             # first option, and leaves an optional one on none. That branch
@@ -71,7 +84,7 @@ def _body_interfaces(rows: Sequence[BodyRow | Use], prefix: str = "") -> list[_I
                         (inputs, ((path, option.key), *variants), (predicate, *predicates))
                     )
             branches = [*starting, *others]
-        elif isinstance(row, (Output, Button, Note, Editor)):
+        elif isinstance(row, (Output, Button, Note, Editor, Preview)):
             continue
         elif isinstance(row, Group) and not prefix:
             continue

@@ -48,11 +48,28 @@ jobs:
           from pathlib import Path
           import subprocess
           import tempfile
+          import time
+          import urllib.error
           import urllib.request
+          import uuid
 
           release = 'https://github.com/Kosinkadink/dinkster-opentimelineio/releases/download/v0.19.0/'
-          with urllib.request.urlopen(release + 'SHA256SUMS') as response:
-              hashes = {line.split()[1]: line.split()[0] for line in response.read().decode().splitlines()}
+          for attempt in range(3):
+              url = release + 'SHA256SUMS'
+              if attempt:
+                  # A new release URL avoids replaying a cached expired signed redirect.
+                  url += '?download=' + uuid.uuid4().hex
+              try:
+                  with urllib.request.urlopen(url, timeout=30) as response:
+                      checksum_text = response.read().decode()
+                  break
+              except urllib.error.HTTPError as error:
+                  error.close()
+                  if error.code != 618 or attempt == 2:
+                      raise
+                  print('Expired GitHub release redirect; requesting a fresh redirect', flush=True)
+                  time.sleep(2 ** attempt)
+          hashes = {line.split()[1]: line.split()[0] for line in checksum_text.splitlines()}
           with urllib.request.urlopen('https://pypi.org/pypi/dinkster-opentimelineio/0.19.0/json') as response:
               files = json.load(response)['urls']
           assert len(files) == 15, len(files)

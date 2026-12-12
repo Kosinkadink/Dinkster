@@ -66,6 +66,7 @@ def saved(records: Records, operation: str, arguments: dict[str, object]) -> dic
     if set(arguments) - allowed:
         raise LibraryError("invalid", "unknown saved-record field")
     scope = text(arguments.get("scope"), "record scope")
+    name_changed = operation == "records.create"
     if operation == "records.create":
         document = object_value(arguments.get("record"), "saved record")
         if set(document) - _FIELDS:
@@ -107,7 +108,23 @@ def saved(records: Records, operation: str, arguments: dict[str, object]) -> dic
             patch = object_value(arguments.get("patch"), "record patch")
             if set(patch) - _FIELDS:
                 raise LibraryError("invalid", "unknown or immutable record patch field")
+            previous = (document["name"], document["mediaType"])
             document.update(_fields(patch))
+            name_changed = previous != (document["name"], document["mediaType"])
+    media_type = document.get("mediaType")
+    document_kind = {
+        "application/x-dinkster-workflow+json": "workflow",
+        "application/x-dinkster-board+json": "board",
+    }.get(str(media_type))
+    if document_kind is not None and name_changed:
+        duplicate = records.db.execute(
+            "SELECT 1 FROM saved_records WHERE scope=? AND project=? AND deleted=0 "
+            "AND id<>? AND json_extract(document,'$.mediaType')=? "
+            "AND json_extract(document,'$.name')=? LIMIT 1",
+            (scope, project, identifier, media_type, document["name"]),
+        ).fetchone()
+        if duplicate is not None:
+            raise LibraryError("invalid", f"A {document_kind} with this name already exists.")
     latest = records.db.execute("SELECT MAX(modified) FROM saved_records").fetchone()[0]
     modified = time.time()
     if latest is not None and modified <= latest:
@@ -146,7 +163,7 @@ def list_saved(
     clauses = ["scope=?", "deleted=0"]
     parameters: list[object] = [bound["scope"]]
     if bound["project"] is not None:
-        clauses.append("project=?")
+        clauses.append("(project=? OR project='')")
         parameters.append(bound["project"])
     if bound["mediaType"]:
         clauses.append("json_extract(document,'$.mediaType')=?")

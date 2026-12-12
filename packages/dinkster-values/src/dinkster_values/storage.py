@@ -92,8 +92,12 @@ def storage_array(obj: object) -> Any:
 
 
 def image_input(obj: object) -> object:
-    """Normalize integer pixels and upcast only at a consumer boundary."""
+    """Normalize integer pixels and materialize recorded edits at a consumer boundary."""
     from .image_codec import copy_media_semantics, media_semantics
+    from .image_edits import EditedMedia, materialize_media
+
+    if isinstance(obj, EditedMedia):
+        return materialize_media(obj, normalize=True, writable=True)
 
     kind = storage_dtype(obj)
     if hasattr(obj, "detach"):
@@ -105,6 +109,8 @@ def image_input(obj: object) -> object:
         np = cast(Any, importlib.import_module("numpy"))
         array = np.asarray(obj)
         if kind == "fp32":
+            if not array.flags.writeable:
+                array = array.copy()
             return copy_media_semantics(obj, array)
         if kind == "bf16":
             result = (array[BFLOAT16_FIELD].astype(np.uint32) << 16).view(np.float32)
@@ -117,6 +123,30 @@ def image_input(obj: object) -> object:
     if kind in ("uint8", "uint16") and media_semantics(obj).get("polarity") == "transparency":
         result = 1.0 - result
     return copy_media_semantics(obj, result)
+
+
+def image_storage_input(obj: object) -> object:
+    """Materialize recorded edits into writable compact storage for accepts_storage-only nodes."""
+    from .image_codec import copy_media_semantics
+    from .image_edits import EditedMedia, materialize_media
+
+    if isinstance(obj, EditedMedia):
+        return materialize_media(obj, normalize=False, writable=True)
+    if isinstance(obj, (list, tuple)):
+        items = cast("list[object] | tuple[object, ...]", obj)
+        converted = [image_storage_input(item) for item in items]
+        if all(a is b for a, b in zip(converted, items, strict=True)):
+            return items
+        return tuple(converted) if isinstance(obj, tuple) else converted
+    if isinstance(obj, dict):
+        mapping = cast("dict[object, object]", obj)
+        converted_map = {k: image_storage_input(v) for k, v in mapping.items()}
+        if all(converted_map[k] is mapping[k] for k in mapping):
+            return mapping
+        return converted_map
+    if hasattr(obj, "flags") and not getattr(cast(Any, obj).flags, "writeable", True):
+        return copy_media_semantics(obj, cast(Any, obj).copy())
+    return obj
 
 
 def audio_input(obj: object) -> object:

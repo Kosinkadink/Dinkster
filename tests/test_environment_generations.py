@@ -242,6 +242,7 @@ def test_development_inference_override_runs_selected_library_but_ordinary_insta
     monkeypatch.setenv("UV_NO_INDEX", "1")
     monkeypatch.setenv("UV_FIND_LINKS", str(index))
     monkeypatch.setenv("UV_OFFLINE", "1")
+    monkeypatch.setenv("UV_PYTHON", sys.executable)
     build_system = '\n[build-system]\nrequires=["hatchling"]\nbuild-backend="hatchling.build"\n'
 
     def project(path: Path, name: str, version: str, extra: str = "") -> None:
@@ -1008,7 +1009,7 @@ def test_generation_requires_dependency_locks_for_the_complete_admitted_catalog(
         "version": "1.0.0",
         "commit": "d" * 40,
         "workerProtocol": PROTOCOL_VERSION,
-        "capabilities": ["bound-endpoint/1", "library-helper/1"],
+        "capabilities": ["bound-endpoint/1", "library-helper/1", "library-move-health/2"],
         "libraryApi": 1,
         "artifacts": [
             {
@@ -1353,18 +1354,34 @@ def test_generation_requires_dependency_locks_for_the_complete_admitted_catalog(
                     assert (target / "library/asset").read_bytes() == b"preserve this project asset"
 
             if cross_volume:
-                # Exercise volume-dependent branches without requiring another filesystem.
-                def volume(path: Path) -> str:
-                    return (
-                        "1"
-                        if path.resolve().is_relative_to(root)
-                        or path.resolve().is_relative_to(store)
-                        else "2"
-                    )
+                shm = Path("/dev/shm")
+                if (
+                    sys.platform == "linux"
+                    and shm.is_dir()
+                    and os.access(shm, os.W_OK)
+                    and shm.stat().st_dev != tmp_path.stat().st_dev
+                    and shutil.disk_usage(shm).free >= 2 * 1024**3
+                ):
+                    import tempfile
 
-                monkeypatch.setattr(environment_move, "volume", volume)
-                monkeypatch.setattr(environment_stores, "volume", volume)
-                target_store = tmp_path / "destination-store"
+                    other_volume = Path(tempfile.mkdtemp(prefix="dinkster-xvol-", dir=shm))
+                    request.addfinalizer(partial(shutil.rmtree, other_volume, ignore_errors=True))
+                    destination = other_volume / "moved project"
+                    again = other_volume / "moved again"
+                    target_store = other_volume / "destination-store"
+                else:
+                    # Exercise volume-dependent branches when only one filesystem is writable.
+                    def volume(path: Path) -> str:
+                        return (
+                            "1"
+                            if path.resolve().is_relative_to(root)
+                            or path.resolve().is_relative_to(store)
+                            else "2"
+                        )
+
+                    monkeypatch.setattr(environment_move, "volume", volume)
+                    monkeypatch.setattr(environment_stores, "volume", volume)
+                    target_store = tmp_path / "destination-store"
                 if problem == "move-cross-volume-plain":
                     label = "stable_fixture-1.0-py3-none-any"
                     transfer = tmp_path / "wheel-transfer"
@@ -1384,7 +1401,7 @@ def test_generation_requires_dependency_locks_for_the_complete_admitted_catalog(
                     for category in ("bases", "engines", "wheels"):
                         environment_move.copy_tree(store / category, target_store / category)
                 if problem == "move-cross-volume-corrupt-wheel-cache":
-                    warm = tmp_path / "warm-cache-project"
+                    warm = target_store.with_name("warm-cache-project")
                     warm.mkdir()
                     invoke(root=warm, store=target_store)
                     cached = next((target_store / "uv-cache").rglob("stable_fixture.py"))
@@ -1407,7 +1424,7 @@ def test_generation_requires_dependency_locks_for_the_complete_admitted_catalog(
                     assert (
                         root / "builds/1" / missing
                     ).read_bytes() == b"sealed non-startup resource"
-                    assert not destination.exists()
+                    assert environment_move._reusable_target(destination)
                     assert all(
                         not Journal.read(path).incomplete
                         for path in (root / "journal").glob("*.json")
@@ -1473,6 +1490,7 @@ def test_generation_requires_dependency_locks_for_the_complete_admitted_catalog(
                 p.relative_to(root): content_digest(p)
                 for p in root.rglob("*")
                 if p.is_file()
+                and not environment_move._retained_lock(p.name)
                 and not (p.is_relative_to(root / "runtime") and p.name.endswith((".log", ".lock")))
             }
             for flags in ((), ("--plan",)):
@@ -1486,6 +1504,7 @@ def test_generation_requires_dependency_locks_for_the_complete_admitted_catalog(
                     p.relative_to(root): content_digest(p)
                     for p in root.rglob("*")
                     if p.is_file()
+                    and not environment_move._retained_lock(p.name)
                     and not (
                         p.is_relative_to(root / "runtime") and p.name.endswith((".log", ".lock"))
                     )
@@ -1496,8 +1515,8 @@ import os, sys
 from dinkster_supervisor import environment, environment_move
 hook = sys.argv[3]
 original = getattr(environment_move, hook)
-def interrupt(*args):
-    original(*args)
+def interrupt(*args, **kwargs):
+    original(*args, **kwargs)
     os._exit(73)
 setattr(environment_move, hook, interrupt)
 sys.argv = ['dinkster-env', '--root', sys.argv[1], 'move', sys.argv[2], '--yes', '--json']
@@ -1510,14 +1529,15 @@ environment.main()
                         script,
                         str(root),
                         str(destination),
-                        "_resume" if assignments is not None else "_prepare",
+                        "start_engine" if assignments is not None else "_prepare",
                     ],
                     timeout=60,
                 )
                 assert child.returncode == 73
                 assert (root / "library/asset").read_bytes() == b"preserve this project asset"
-                assert _run(root, "stop", "--engine", "spare", "--yes")[0] == 0
-                assert not destination.exists()
+                code, stop_result = _run(root, "stop", "--engine", "spare", "--yes")
+                assert code == 0, stop_result
+                assert environment_move._reusable_target(destination)
                 assert read_current(root) == 1
                 if assignments is not None:
                     assert engine_assignments(root, 1) == assignments
