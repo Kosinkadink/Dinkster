@@ -106,9 +106,7 @@ def test_controller_guard_keeps_resolved_executable_inputs_convertible() -> None
         )
     )
     schema = schema_from_wire(
-        schema_to_wire(
-            NodeSchema("new.node", body=(Input("amount", INT),), replacements=(rule,))
-        )
+        schema_to_wire(NodeSchema("new.node", body=(Input("amount", INT),), replacements=(rule,)))
     )
     # Executable inputs have already resolved document controllers. A null
     # literal must not be mistaken for a controller by the predicate fallback.
