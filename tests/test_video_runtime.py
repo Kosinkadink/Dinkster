@@ -13,6 +13,7 @@ from typing import Any, BinaryIO, cast
 import av
 import numpy as np
 import pytest
+from av.filter import Graph
 from dinkster_api.v1 import VIDEO_TYPE
 from dinkster_assets import AssetRef, AssetVault, digest_bytes, register_video_value_type
 from dinkster_assets.value import value_asset_references
@@ -40,7 +41,14 @@ from dinkster_video_runtime import (
 from tests.async_scenarios import run_scenario
 
 
-def _source(*, depth: int = 8, b_frames: int = 0, container: str = "mp4", offset: int = 0) -> bytes:
+def _source(
+    *,
+    depth: int = 8,
+    b_frames: int = 0,
+    container: str = "mp4",
+    offset: int = 0,
+    patterned: bool = False,
+) -> bytes:
     output = io.BytesIO()
     with av.open(output, "w", format=container) as opened:
         mux = cast(Any, opened)
@@ -57,9 +65,11 @@ def _source(*, depth: int = 8, b_frames: int = 0, container: str = "mp4", offset
             stream.codec_context.colorspace = 9
             stream.codec_context.color_range = 1
         for i in range(20):
-            frame = av.VideoFrame.from_ndarray(
-                np.full((32, 64, 3), (i * 10 + offset) % 256, np.uint8), format="rgb24"
-            )
+            pixels = np.full((32, 64, 3), (i * 10 + offset) % 256, np.uint8)
+            if patterned:
+                y, x, c = np.indices(pixels.shape)
+                pixels = ((x * 17 + y * 31 + c * 71 + i * 19) % 256).astype(np.uint8)
+            frame = av.VideoFrame.from_ndarray(pixels, format="rgb24")
             frame.pts, frame.time_base = i, Fraction(1, 10)
             for packet in stream.encode(frame):
                 mux.mux(packet)
@@ -504,6 +514,73 @@ def test_shared_resize_preserves_pixels_across_video_readers_and_saving(
     )
     with pytest.raises(ValueError, match="unsupported resize method"):
         edit_video(value, {"resize": {"width": 44, "height": 28, "method": "unknown"}})
+
+
+@pytest.mark.parametrize("depth", (8, 10))
+@pytest.mark.parametrize("reverse", (False, True))
+@pytest.mark.parametrize("components", (False, True))
+def test_ffmpeg_resize_filters_yuv_before_rgb_across_readers(
+    depth: int, reverse: bool, components: bool
+) -> None:
+    from dinkster_api.v1 import open_media_window
+
+    data = _source(depth=depth, patterned=True)
+    expected = []
+    source_pixels = []
+    with av.open(io.BytesIO(data), mode="r") as container:
+        graph = None
+        for frame in container.decode(video=0):
+            if components:
+                pixels = frame.to_ndarray(format="rgb24")
+                source_pixels.append(pixels)
+                original = frame
+                frame = av.VideoFrame.from_ndarray(pixels, format="rgb24")
+                frame.pts, frame.time_base = original.pts, original.time_base
+            if graph is None:
+                graph = Graph()
+                graph.link_nodes(
+                    graph.add_buffer(
+                        width=frame.width,
+                        height=frame.height,
+                        format=frame.format,
+                        time_base=frame.time_base,
+                    ),
+                    graph.add("crop", "if(gt(23/15,a),iw,ih*23/15):if(gt(23/15,a),iw*15/23,ih)"),
+                    graph.add("scale", "23:15"),
+                    graph.add("format", "rgba64le"),
+                    graph.add("buffersink"),
+                )
+                graph.configure()
+            graph.push(frame)
+            expected.append(graph.pull().to_ndarray()[..., :3].astype(np.float32) / 65535)
+    expected = np.stack(expected)[[2, 5, 8]]
+    source = edit_video(
+        assemble_video(np.stack(source_pixels), fps=10) if components else video_from_source(data),
+        {"frames": {"start_frame": 2, "frame_count": 8, "pick": {"kind": "every-nth", "nth": 3}}},
+    )
+    if reverse:
+        source = edit_video(source, {"reverse": {}})
+        expected = expected[::-1]
+    value = edit_video(
+        source,
+        {
+            "resize": {
+                "width": 23,
+                "height": 15,
+                "method": "bicubic",
+                "kernel": "ffmpeg",
+                "fit": "crop",
+            }
+        },
+    )
+    value = decode_video(encode_video(value))
+    np.testing.assert_array_equal(np.stack([p for _, p in iter_video_pixels(value)]), expected)
+    for deferred in (False, True):
+        images = disassemble_video(value, deferred=deferred)["images"]
+        np.testing.assert_array_equal(image_input(images), expected)
+        with open_media_window(images) as reader:
+            np.testing.assert_array_equal(reader.read(2, 1, normalize=False), expected[2:3])
+            np.testing.assert_array_equal(reader.read(0, 2), expected[:2])
 
 
 def test_explicit_shared_resize_keeps_unchanged_size_precision_consistent() -> None:
