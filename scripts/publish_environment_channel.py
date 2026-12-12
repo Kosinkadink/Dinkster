@@ -405,7 +405,7 @@ def recover_engine_mirrors(report_path: Path) -> None:
                     and (
                         "engine" not in pin
                         or SpecifierSet(pin["engine"]).contains(
-                            manifest["version"], prereleases=True
+                            cast("str", manifest["version"]), prereleases=True
                         )
                     )
                 ]
@@ -552,10 +552,10 @@ def publish(
             for row in artifact_rows(tools_manifest["artifacts"], "name"):
                 fetch_artifact(
                     (tools_url,),
-                    row["name"],
-                    work / "verified-tools" / row["name"],
-                    row["sha256"],
-                    row["size"],
+                    cast("str", row["name"]),
+                    work / "verified-tools" / cast("str", row["name"]),
+                    cast("str", row["sha256"]),
+                    cast("int", row["size"]),
                 )
             document = parse_metadata(path.read_bytes())
             document["tools"] = tools_reference(
