@@ -39,9 +39,12 @@ from tests.async_scenarios import run_scenario
 
 @pytest.mark.parametrize("jwt_auth", [False, True])
 @pytest.mark.parametrize("helper_backed", [False, True])
+@pytest.mark.parametrize("machine_access", [False, True])
 def test_delegate_ceiling_ownership_kind_revocation_and_durable_attribution(
-    tmp_path: Path, jwt_auth: bool, helper_backed: bool
+    tmp_path: Path, jwt_auth: bool, helper_backed: bool, machine_access: bool
 ) -> None:
+    from dinkster_security.machine_access import MachineAccessPolicy
+
     async def scenario() -> None:
         key = OKPKey.generate_key("Ed25519")
         jwks = _JwksService(key)
@@ -73,7 +76,8 @@ def test_delegate_ceiling_ownership_kind_revocation_and_durable_attribution(
         store = SessionStore(tmp_path / "sessions.sqlite")
         service = SessionService(store=store)
         app = web.Application()
-        install_auth(app, authenticator, permission_store=permissions)
+        policy = MachineAccessPolicy() if machine_access else None
+        install_auth(app, authenticator, permission_store=permissions, machine_access=policy)
         add_principal_routes(app, authenticator, permissions)
         add_session_routes(app, service, principal_for=principal_for, resolve_scope=resolve_scope)
         client = TestClient(TestServer(app))
@@ -102,6 +106,16 @@ def test_delegate_ceiling_ownership_kind_revocation_and_durable_attribution(
             readonly = {"Authorization": f"Bearer {readonly_token}"}
             assert (await client.get(path + "/acl", headers=readonly)).status == 200
             assert (await client.put(path + "/acl", headers=readonly, json={})).status == 403
+            if policy is not None:
+                policy.level = "locked"
+                denied = await client.post(
+                    "/api/auth/delegations",
+                    headers=human,
+                    json={"scope": SCOPE, "sessionId": sid, "displayName": "Refused"},
+                )
+                assert denied.status == 403
+                assert await (await client.get("/api/auth/delegations", headers=human)).json() == []
+                policy.level = "this-computer-only"
             response = await client.post(
                 "/api/auth/delegations",
                 headers=human,
@@ -230,6 +244,14 @@ def test_delegate_ceiling_ownership_kind_revocation_and_durable_attribution(
             response = await client.post(path + "/ops", headers=agent, json=body)
             assert response.status == 403
             assert (await response.json())["error"] == "session-role"
+            if policy is not None:
+                policy.level = "locked"
+                assert (
+                    await client.delete("/api/auth/delegations/" + issued["id"], headers=human)
+                ).status == 403
+                entries = await (await client.get("/api/auth/delegations", headers=human)).json()
+                assert [entry["id"] for entry in entries] == [issued["id"]]
+                policy.level = "this-computer-only"
             assert (
                 await client.delete("/api/auth/delegations/" + issued["id"], headers=human)
             ).status == 200
