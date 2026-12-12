@@ -13,7 +13,7 @@ from uuid import UUID
 
 from aiohttp import web
 from dinkster_library import LibraryError
-from dinkster_security.auth import machine_access_enabled
+from dinkster_security.auth import caller_is_local, machine_access_enabled
 from dinkster_server.auth import BROWSER_AUTH_KEY, BROWSER_ORIGINS_KEY, Principal, principal_for
 from dinkster_server.machines import INSTALL_ACCOUNT_KEY
 from dinkster_server.projects import PROJECTS_KEY
@@ -188,7 +188,7 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
         try:
             host = urlsplit(f"http://{request.host}").hostname or ""
             local_host = host == "localhost" or ipaddress.ip_address(host).is_loopback
-            return local_host and ipaddress.ip_address(request.remote or "").is_loopback
+            return local_host and caller_is_local(request)
         except ValueError:
             return False
 

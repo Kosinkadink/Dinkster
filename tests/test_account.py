@@ -1782,6 +1782,62 @@ def test_account_routes_require_operator_and_bind_pending_owner(identity, tmp_pa
     run_scenario(_account_route_authority(identity, tmp_path, machine_access))
 
 
+def test_account_sign_in_uses_entry_locality_behind_private_proxy(identity, tmp_path):
+    from dinkster_security.forwarding import CALLER_HEADER, sign_caller
+
+    async def scenario():
+        session = AccountSession(
+            resolve_services(identity_base=identity["base"], catalog_base=identity["base"]),
+            home=tmp_path,
+        )
+        app = web.Application()
+        signer = Ed25519PrivateKey.generate()
+        install_auth(app, forwarded_by=signer.public_key().public_bytes_raw())
+        add_account_routes(app, session)
+        principal = Principal(
+            "shared",
+            {"local": frozenset()},
+            local=True,
+            machine_permissions=frozenset({"manage-access", "see-machine-details"}),
+        )
+        async with TestClient(TestServer(app)) as client:
+
+            async def request(method, path, local):
+                return await client.request(
+                    method,
+                    path,
+                    json={} if method == "POST" else None,
+                    headers={
+                        CALLER_HEADER: sign_caller(
+                            signer,
+                            principal,
+                            method=method,
+                            target=path,
+                            local_to_machine=local,
+                            machine_access_enabled=True,
+                        ),
+                    },
+                )
+
+            for local in (False, True):
+                status = await request("GET", "/api/account", local)
+                assert status.status == 200
+                assert (await status.json())["canStartSignIn"] is local
+            for path in ("/api/account/sign-in", "/api/account/sign-in/code"):
+                denied = await request("POST", path, False)
+                assert denied.status == 409
+                assert (await denied.json())["error"] == "account-sign-in-requires-engine-machine"
+            status = await request("GET", "/api/account", True)
+            assert (await status.json())["signIn"] == {"state": "idle"}
+            started = await request("POST", "/api/account/sign-in", True)
+            assert started.status == 202
+            cancelled = await request("DELETE", "/api/account/sign-in", True)
+            assert cancelled.status == 200
+            assert (await cancelled.json())["signIn"] == {"state": "idle"}
+
+    run_scenario(scenario())
+
+
 async def _account_route_authority(identity, tmp_path, machine_access):
     from dinkster_security.machine_access import MachineAccessPolicy
 

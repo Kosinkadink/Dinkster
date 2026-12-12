@@ -443,6 +443,11 @@ def machine_access_enabled(request: web.Request) -> bool:
     )
 
 
+def caller_is_local(request: web.Request) -> bool:
+    """Read the entry's locality, preserved across authenticated private hops."""
+    return request[_LOCAL_CALLER_KEY]
+
+
 def principal_for(request: web.Request) -> Principal:
     """Read current resource and machine authority from the entry's caller."""
     principal = _resource_principal_for(request)
