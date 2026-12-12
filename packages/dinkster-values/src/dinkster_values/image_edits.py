@@ -1205,6 +1205,13 @@ def _decode_video_frames_by_index(
             ) from exc
         if idx in needed_raw_indices:
             if resizers:
+                matrix = probe.get("matrix")
+                if matrix not in (None, 2) and (
+                    probe.get("video_codec") == "vp8" or frame.colorspace in (0, 2)
+                ):
+                    frame.colorspace = matrix
+                if frame.color_range == 0 and probe.get("range"):
+                    frame.color_range = probe["range"]
                 for resizer in resizers:
                     frame = resizer.apply(frame)
                 arr = frame.to_ndarray()[..., : 4 if has_alpha else 3].astype(np.float32) / 65535.0

@@ -48,18 +48,20 @@ def _source(
     container: str = "mp4",
     offset: int = 0,
     patterned: bool = False,
+    codec: str = "libx264",
 ) -> bytes:
     output = io.BytesIO()
     with av.open(output, "w", format=container) as opened:
         mux = cast(Any, opened)
-        stream = mux.add_stream("libx264", rate=10)
+        stream = mux.add_stream(codec, rate=10)
         stream.width, stream.height = 64, 32
         stream.pix_fmt = "yuv420p10le" if depth == 10 else "yuv420p"
         stream.codec_context.thread_count = 1
         stream.codec_context.max_b_frames = b_frames
         stream.gop_size = 5
-        stream.options = {"crf": "0", "x264-params": "scenecut=0"}
-        if depth == 10:
+        if codec == "libx264":
+            stream.options = {"crf": "0", "x264-params": "scenecut=0"}
+        if depth == 10 or codec == "libvpx":
             stream.codec_context.color_primaries = 9
             stream.codec_context.color_trc = 18
             stream.codec_context.colorspace = 9
@@ -516,20 +518,27 @@ def test_shared_resize_preserves_pixels_across_video_readers_and_saving(
         edit_video(value, {"resize": {"width": 44, "height": 28, "method": "unknown"}})
 
 
-@pytest.mark.parametrize("depth", (8, 10))
+@pytest.mark.parametrize(("depth", "codec"), ((8, "libx264"), (10, "libx264"), (8, "libvpx")))
 @pytest.mark.parametrize("reverse", (False, True))
 @pytest.mark.parametrize("components", (False, True))
 def test_ffmpeg_resize_filters_yuv_before_rgb_across_readers(
-    depth: int, reverse: bool, components: bool
+    depth: int, codec: str, reverse: bool, components: bool
 ) -> None:
     from dinkster_api.v1 import open_media_window
 
-    data = _source(depth=depth, patterned=True)
+    data = _source(
+        depth=depth,
+        patterned=True,
+        codec=codec,
+        container="matroska" if codec == "libvpx" else "mp4",
+    )
     expected = []
     source_pixels = []
     with av.open(io.BytesIO(data), mode="r") as container:
         graph = None
         for frame in container.decode(video=0):
+            if codec == "libvpx":
+                frame.colorspace = 9
             if components:
                 pixels = frame.to_ndarray(format="rgb24")
                 source_pixels.append(pixels)
@@ -553,11 +562,22 @@ def test_ffmpeg_resize_filters_yuv_before_rgb_across_readers(
                 graph.configure()
             graph.push(frame)
             expected.append(graph.pull().to_ndarray()[..., :3].astype(np.float32) / 65535)
-    expected = np.stack(expected)[[2, 5, 8]]
-    source = edit_video(
-        assemble_video(np.stack(source_pixels), fps=10) if components else video_from_source(data),
-        {"frames": {"start_frame": 2, "frame_count": 8, "pick": {"kind": "every-nth", "nth": 3}}},
+    expected = np.stack(expected)
+    source = (
+        assemble_video(np.stack(source_pixels), fps=10) if components else video_from_source(data)
     )
+    if codec != "libvpx":
+        expected = expected[[2, 5, 8]]
+        source = edit_video(
+            source,
+            {
+                "frames": {
+                    "start_frame": 2,
+                    "frame_count": 8,
+                    "pick": {"kind": "every-nth", "nth": 3},
+                }
+            },
+        )
     if reverse:
         source = edit_video(source, {"reverse": {}})
         expected = expected[::-1]
