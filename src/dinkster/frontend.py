@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 import aiohttp
 from aiohttp import WSMsgType, web
 from aiohttp.abc import AbstractStreamWriter
+from dinkster_security.auth import FRONTEND_ROUTE_NAME
 from yarl import URL
 
 _HOP_BY_HOP = frozenset(
@@ -192,7 +193,7 @@ def install_frontend(
                 )
 
         app.cleanup_ctx.append(proxy_context)
-        app.router.add_route("*", "/{path:.*}", proxy)
+        app.router.add_route("*", "/{path:.*}", proxy, name=FRONTEND_ROUTE_NAME)
         return
 
     root = cast("Path", bundle).resolve()
@@ -212,4 +213,4 @@ def install_frontend(
             asset, headers={"Content-Type": content_type or "application/octet-stream"}
         )
 
-    app.router.add_route("*", "/{path:.*}", static)
+    app.router.add_route("*", "/{path:.*}", static, name=FRONTEND_ROUTE_NAME)

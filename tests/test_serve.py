@@ -467,6 +467,11 @@ def test_standalone_machine_access_preserves_project_authentication(
     key_id, key = policy.create_key("machine-person")
     port = free_port()
     options = ["--host", "0.0.0.0", "--no-default-packs", "--allow-settings-changes", "jobs"]
+    bundle = tmp_path / "frontend"
+    bundle.mkdir()
+    (bundle / "index.html").write_text("<!doctype html><title>Machine access</title>")
+    (bundle / "app.js").write_text("export const application = true;")
+    options.extend(["--frontend-root", str(bundle)])
     if level is not None:
         options.extend(["--machine-access", level])
     if project_auth:
@@ -498,7 +503,15 @@ def test_standalone_machine_access_preserves_project_authentication(
                 assert catalog.status == (401 if project_auth and credential != "reader" else 200)
                 if catalog.status == 200:
                     assert "nodes" in await catalog.json()
+                for path, filename in (("/", "index.html"), ("/app.js", "app.js")):
+                    page = await client.get(base + path, headers=headers)
+                    assert page.status == catalog.status
+                    if page.status == 200:
+                        assert await page.text() == (bundle / filename).read_text()
             headers = {"Authorization": "Bearer reader"} if project_auth else {}
+            missing = await client.get(base + "/api/unclassified", headers=headers)
+            assert missing.status == 403
+            assert (await missing.json())["error"] == "authorization-policy-missing"
             details = await client.get(base + "/api/settings", headers=headers)
             changed = await client.put(
                 base + "/api/settings/jobs", headers=headers, json={"maxRunningJobs": 4}

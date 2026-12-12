@@ -1331,8 +1331,12 @@ def test_static_frontend_preserves_api_routes_and_spa_fallback(tmp_path: Path, m
     run_scenario(scenario())
 
 
-def test_frontend_dev_proxies_http_and_websockets() -> None:
+@pytest.mark.parametrize("machine_access", [False, True])
+def test_frontend_dev_proxies_http_and_websockets(machine_access: bool) -> None:
     import gzip
+
+    from dinkster_security.auth import install_auth
+    from dinkster_security.machine_access import MachineAccessPolicy
 
     async def scenario() -> None:
         vite = web.Application()
@@ -1363,6 +1367,8 @@ def test_frontend_dev_proxies_http_and_websockets() -> None:
         vite_server = TestServer(vite, host="localhost")
         await vite_server.start_server()
         app = web.Application()
+        if machine_access:
+            install_auth(app, machine_access=MachineAccessPolicy("locked"))
 
         async def health(_request: web.Request) -> web.Response:
             return web.json_response({"ok": True})
@@ -1379,18 +1385,23 @@ def test_frontend_dev_proxies_http_and_websockets() -> None:
             for path in ("/api", "/api/", "/api/compat/comfy/schemas"):
                 for method in ("GET", "HEAD", "POST"):
                     response = await client.request(method, path)
-                    assert response.status == 404
+                    assert response.status == (403 if machine_access else 404)
                     if method == "HEAD":
                         assert await response.read() == b""
             for path in ("/project/one", "/apiary"):
                 response = await client.get(path)
                 assert response.status == 200
                 assert await response.text() == f"GET {path} "
+                assert (await client.head(path)).status == 200
             compressed_response = await client.get("/compressed", auto_decompress=False)
             assert compressed_response.headers["Content-Encoding"] == "gzip"
             assert await compressed_response.read() == compressed
             response = await client.post("/asset?version=2", data="body")
-            assert await response.text() == "POST /asset?version=2 body"
+            if machine_access:
+                assert response.status == 403
+                assert (await response.json())["error"] == "authorization-policy-missing"
+            else:
+                assert await response.text() == "POST /asset?version=2 body"
             for path in ("/hmr", "/redirect-hmr"):
                 socket = await client.ws_connect(path)
                 await socket.send_str("change")

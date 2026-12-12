@@ -48,6 +48,8 @@ _DELEGATION_TOKEN_PREFIX = "dinkster_delegate_"
 _AUTHENTICATED = object()
 WS_TICKET_TTL_SECONDS = 30
 
+FRONTEND_ROUTE_NAME = "browser-frontend"
+
 SINGLE_ENGINE_ACTIONS = frozenset(
     {
         ("POST", "/memory/shed"),
@@ -1467,6 +1469,13 @@ def install_auth(
         capability = (route_capabilities or {}).get(
             (request.method, cast(str, canonical))
         ) or required_capability(request.method, request.path)
+        if (
+            capability is None
+            and resource is not None
+            and resource.name == FRONTEND_ROUTE_NAME
+            and request.method in {"GET", "HEAD"}
+        ):
+            capability = _AUTHENTICATED
         principal = principal_for(request)
         request[PRINCIPAL_KEY] = principal
         machine_permission = required_machine_permission(request.method, request.path)
