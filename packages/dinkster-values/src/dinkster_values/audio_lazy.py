@@ -154,6 +154,21 @@ def probe_audio_handle(handle: BinaryIO, stream_index: int = 0) -> dict[str, obj
                 samples = int.from_bytes(streaminfo[10:18], "big") & ((1 << 36) - 1)
                 if samples:
                     duration = Fraction(samples, rate)
+        pcm_bytes = {
+            "pcm_s16le": 2,
+            "pcm_s16be": 2,
+            "pcm_s32le": 4,
+            "pcm_s32be": 4,
+        }.get(stream.codec_context.name)
+        if duration is None and pcm_bytes is not None:
+            # Interleaved PCM packets contain only complete sample frames, without codec headers.
+            frame_bytes = pcm_bytes * channels
+            samples = 0
+            for packet in container.demux(stream):
+                if packet.size % frame_bytes:
+                    raise ValueError("PCM packet does not contain complete sample frames")
+                samples += packet.size // frame_bytes
+            duration = Fraction(samples, rate)
         if duration is None and (
             container.streams.video
             or (
