@@ -53,7 +53,7 @@ def test_home_removal_guards_and_preserves_user_files(
     import sqlite3
 
     from dinkster_supervisor import environment_removal
-    from dinkster_supervisor.environment_stores import registry_path, volume
+    from dinkster_supervisor.environment_stores import installation_name, registry_path, volume
 
     def directory_link(link: Path, target: Path) -> None:
         if os.name == "nt":
@@ -104,8 +104,9 @@ def test_home_removal_guards_and_preserves_user_files(
         shutil.copytree(root, peer)
         write_document(
             peer / "environment.json",
-            {"name": "Other installation", "libraryRoot": str(peer / "library")},
+            {"libraryRoot": str(peer / "library")},
         )
+        installation_name(peer, name="Other installation")
         write_document(
             store / "projects.json",
             {"format": "dinkster.store/1", "projects": [str(root), str(peer)]},
@@ -596,7 +597,7 @@ environment_move.preparation_progress = progress
                 assert home.target is not None and home.target.root == selected
                 assert all(target.root == selected for target in home.opened)
                 if expected != "completed":
-                    assert not destination.exists()
+                    assert read_current(destination) is None
                     assert job["installation"] is None
                     assert requested if cancel else job["error"]["code"] == "move-failed"
                 else:
@@ -761,6 +762,8 @@ environment.main()
                 str(tmp_path / "store"),
                 "--port",
                 str(free_port()),
+                "--name",
+                "Feature branch",
                 "--yes",
             )
         )["current"] == 1
@@ -780,6 +783,7 @@ environment.main()
                     "root": str(root),
                     "engine": {"kind": "folder", "location": str(source)},
                     "editor": {"kind": "folder", "location": str(editor)},
+                    "name": "Source build",
                 },
             )
             assert response.status == 200, await response.text()
@@ -818,6 +822,10 @@ environment.main()
                 assert not progress.with_name(progress.name + ".cancel").exists()
                 return
             assert job["state"] == "completed", json.dumps(job)
+            installations = await (await client.get("/supervisor/installations")).json()
+            assert [(row["root"], row.get("name")) for row in installations["installations"]] == [
+                (str(root), "Source build")
+            ]
             engine_url = str(
                 next(row for row in engine_status(root) if row["name"] == "main")["url"]
             )
@@ -852,6 +860,10 @@ environment.main()
             assert job["state"] == "completed", job
             current = (root / "current").read_text().strip()
             assert current == "3"
+            installations = await (await client.get("/supervisor/installations")).json()
+            assert [(row["root"], row.get("name")) for row in installations["installations"]] == [
+                (str(root), "Source build")
+            ]
             restored = json.loads(
                 (root / "builds" / current / "development-sources.json").read_text()
             )
@@ -1130,6 +1142,41 @@ def test_home_git_refs_preserves_symbolic_default_branch(
             assert observed["defaultBranch"] == "main"
             assert "aaa-same-commit" in observed["branches"] and "main" in observed["branches"]
             assert "release" in observed["tags"]
+
+    run_scenario(scenario())
+
+
+def test_retained_setup_job_discovery_does_not_wait_for_planning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> None:
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def blocked_plan(
+            self: home_setup.SetupJobs,
+            root: Path,
+            channel: str,
+            variant: str | None,
+            name: str | None = None,
+        ) -> dict[str, object]:
+            entered.set()
+            await release.wait()
+            return {"refusal": None}
+
+        monkeypatch.setattr(home_setup.SetupJobs, "plan", blocked_plan)
+        home = Home(installations=frozenset)
+        async with TestClient(TestServer(create_home_app(home, frontend=None))) as client:
+            planning = asyncio.ensure_future(client.get("/supervisor/setup"))
+            try:
+                await entered.wait()
+                response = await client.get("/supervisor/setup/active")
+                assert response.status == 200
+                assert await response.json() == {"activeJob": None}
+                assert not planning.done()
+            finally:
+                release.set()
+                response = await planning
+                assert response.status == 200
 
     run_scenario(scenario())
 
@@ -1786,6 +1833,9 @@ def test_setup_job_is_shared_between_screens_and_finishes_cleanup_before_cancell
                 "total": 83,
                 "unit": "bytes",
             }
+            active = await (await client.get("/supervisor/setup/active")).json()
+            assert active["activeJob"] == await (await client.get(path)).json()
+            assert active["activeJob"]["state"] == "running"
             reloaded = await (
                 await client.get("/supervisor/setup", params={"root": str(root)})
             ).json()
@@ -1795,6 +1845,9 @@ def test_setup_job_is_shared_between_screens_and_finishes_cleanup_before_cancell
             if cancel:
                 response = await client.delete(path)
                 assert response.status == 202 and (await response.json())["state"] == "cancelling"
+                active = await (await client.get("/supervisor/setup/active")).json()
+                assert active["activeJob"]["id"] == job["id"]
+                assert active["activeJob"]["state"] == "cancelling"
                 finish.set()
                 await asyncio.sleep(0)
                 assert (await (await client.get(path)).json())["state"] == "cancelling"
@@ -1825,17 +1878,31 @@ def test_setup_job_is_shared_between_screens_and_finishes_cleanup_before_cancell
                     "message": "installation registration is unavailable",
                 }
             assert opened == ([root] if outcome == "completed" else [])
+            assert await (await client.get("/supervisor/setup/active")).json() == {
+                "activeJob": final
+            }
             assert (await client.delete(path)).status == 200
 
     run_scenario(scenario())
 
 
 @pytest.mark.parametrize(
-    ("torch", "cuda"),
-    [("2.14.1+cu132", "13.2"), ("2.9.1+cu126", "12.6"), ("2.14.1+cpu", None), (None, None)],
+    ("torch", "library"),
+    [
+        ("2.14.1+cu132", {"name": "CUDA", "version": "13.2"}),
+        ("2.9.1+cu126", {"name": "CUDA", "version": "12.6"}),
+        ("2.14.0+rocm10.2.0", {"name": "ROCm", "version": "10.2.0"}),
+        ("2.14.1+xpu", {"name": "Intel oneAPI", "version": "2026.1.0"}),
+        ("2.14.1+cpu", None),
+        ("2.14.1", None),
+        (None, None),
+    ],
 )
 def test_setup_details_follow_the_selected_build_not_the_planning_host(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, torch: str | None, cuda: str | None
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    torch: str | None,
+    library: dict[str, str] | None,
 ) -> None:
     from dinkster_supervisor import environment_hardware
 
@@ -1852,7 +1919,12 @@ def test_setup_details_follow_the_selected_build_not_the_planning_host(
             "second": {
                 **common,
                 "python": "3.13.8",
-                "wheels": [{"name": "torch", "version": torch}] if torch else [],
+                "wheels": [
+                    {"name": "torch", "version": torch},
+                    {"name": "intel-sycl-rt", "version": "2026.1.0"},
+                ]
+                if torch
+                else [],
             },
         },
         channel=SimpleNamespace(engine_release="release", base_for=lambda variant: variant),
@@ -1879,7 +1951,7 @@ def test_setup_details_follow_the_selected_build_not_the_planning_host(
             assert (await first.json())["plan"]["buildDetails"] == {
                 "python": "3.14.10",
                 "pytorch": "2.8.0+cpu",
-                "cuda": None,
+                "graphicsLibrary": None,
                 "dinkster": "0.0.19.dev123",
             }
             second = await client.get(
@@ -1890,7 +1962,7 @@ def test_setup_details_follow_the_selected_build_not_the_planning_host(
                 {
                     "python": "3.13.8",
                     "pytorch": torch,
-                    "cuda": cuda,
+                    "graphicsLibrary": library,
                     "dinkster": "0.0.19.dev123",
                 }
                 if torch
@@ -1993,7 +2065,9 @@ environment.preparation_progress = progress
         async with TestClient(TestServer(app)) as client:
             created = await client.post("/api/projects", json={"id": "film", "name": "Film"})
             assert created.status == 200
-            response = await client.get("/supervisor/setup", params={"root": str(root)})
+            response = await client.get(
+                "/supervisor/setup", params={"root": str(root), "name": "Feature branch"}
+            )
             assert response.status == 200, await response.text()
             plan = (await response.json())["plan"]
             assert plan["refusal"] is None and plan["variant"] == "fixture-cpu"
@@ -2154,6 +2228,12 @@ environment.preparation_progress = progress
                 assert all(path.read_bytes() == content for path, content in journals.items())
             assert job["state"] == "completed", job.get("error")
             assert job["installation"] == {"root": str(root), "engine": "main"}
+            installations = await (await client.get("/supervisor/installations")).json()
+            assert [(row["root"], row.get("name")) for row in installations["installations"]] == [
+                (str(root), "Feature branch")
+            ]
+            status = await (await client.get("/supervisor/status")).json()
+            assert status["open"]["name"] == "Feature branch"
             assert root in known_installations()
             assert (root / "current").read_text().strip() == "1"
             assert home.target is not None and home.target.root == root
@@ -2258,6 +2338,7 @@ def test_held_library_preserves_read_only_facts_and_refuses_start_without_acquis
             assert refused.status == 409 and (await refused.json())["error"] == "library-held"
             for method, path in (
                 ("GET", "/supervisor/setup"),
+                ("GET", "/supervisor/setup/active"),
                 ("POST", "/supervisor/setup"),
                 ("DELETE", "/supervisor/setup/job"),
             ):

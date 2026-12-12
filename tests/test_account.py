@@ -14,6 +14,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import cast
@@ -22,19 +23,37 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 import pytest
-from aiohttp import web
+from aiohttp import ClientSession, WSServerHandshakeError, web
 from aiohttp.test_utils import TestClient, TestServer
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from dinkster_library import AsyncLibraryClient, LibraryClient
-from dinkster_server.auth import Principal, install_auth
+from dinkster_server.auth import (
+    BROWSER_ORIGINS_KEY,
+    Principal,
+    handle_ws_ticket,
+    install_auth,
+    principal_for,
+)
+from dinkster_server.machines import INSTALL_ACCOUNT_KEY
 from dinkster_server.projects import PROJECTS_KEY, project_request
 
-from dinkster.account import AccountError, AccountSession, AccountSignIn
+from dinkster.account import (
+    AccountError,
+    AccountSession,
+    AccountSignIn,
+    AccountSignInDenied,
+    AccountSignInExpired,
+)
 from dinkster.account_api import add_account_routes
 from dinkster.cli import main
 from dinkster.services import resolve_services
 from tests.async_scenarios import run_scenario
 
 PROJECT = "89790f18-fdad-4f48-bf67-823fdddb89da"
+MACHINE_CLIENT = "native-machine-client"
+MACHINE_REQUEST = "urn:dinkster:machine-request:pending-sign-in"
+MACHINE_CODE = "KQ7M-2XPD"
 
 
 def _legacy_selection(
@@ -77,7 +96,7 @@ def identity():
                     return
                 self.reply(
                     {
-                        "sub": "account-id",
+                        "sub": observed.get("subject", "account-id"),
                         "name": observed.get("name", "  Test Person  "),
                         "email": observed.get("email", " person@example.test "),
                         "picture": "https://images.example.test/avatar.png",
@@ -106,6 +125,10 @@ def identity():
             )
             self.reply(rows)
 
+        def do_DELETE(self):
+            observed["requests"].append((self.path, self.headers.get("Authorization")))
+            self.reply({"revoked": True})
+
         def do_POST(self):
             raw = self.rfile.read(int(self.headers["Content-Length"]))
             assert not self.headers.get("Cookie")
@@ -117,12 +140,32 @@ def identity():
                 assert document["grant_types"] == ["authorization_code", "refresh_token"]
                 assert document["redirect_uris"][0].startswith("http://127.0.0.1:")
                 self.reply({"client_id": "public-install-client"})
+            elif self.path == "/oauth/machine-requests":
+                observed.setdefault("machine_requests", []).append(parse_qs(raw.decode()))
+                self.reply(
+                    {
+                        "request_uri": MACHINE_REQUEST,
+                        "user_code": MACHINE_CODE,
+                        "expires_in": observed.get("machine_lifetime", 600),
+                    },
+                    201,
+                )
+            elif self.path == "/revoke":
+                if observed.get("revoke_down"):
+                    self.connection.close()
+                    return
+                observed.setdefault("revocations", []).append(parse_qs(raw.decode()))
+                self.reply({})
+            elif self.path == "/oauth/machine-requests/cancel":
+                observed.setdefault("machine_cancels", []).append(parse_qs(raw.decode()))
+                self.send_response(204)
+                self.end_headers()
             elif self.path == "/token":
                 fields = parse_qs(raw.decode())
                 if observed.get("lost_refresh") and fields["grant_type"] == ["refresh_token"]:
                     self.connection.close()
                     return
-                assert fields["client_id"] == ["public-install-client"]
+                assert fields["client_id"] == [observed.get("client_id", "public-install-client")]
                 if fields["grant_type"] == ["authorization_code"]:
                     assert fields["code"] == ["one-use-code"]
                     challenge = (
@@ -207,9 +250,19 @@ def browser(identity: dict):
                 with pytest.raises(HTTPError) as failure:
                     urlopen(target + "?" + urlencode(params), timeout=5)
                 identity["callback_statuses"].append(failure.value.code)
+                page = failure.value.read().decode()
+                assert failure.value.headers.get_content_type() == "text/html"
+                assert "This page does not belong to a sign-in that is waiting." in page
+                assert "<a " not in page
+                assert "one-use-code" not in page
             params = {"state": fields["state"][0], "iss": identity["base"], "code": "one-use-code"}
             with urlopen(target + "?" + urlencode(params), timeout=5) as response:
                 identity["callback_statuses"].append(response.status)
+                page = response.read().decode()
+                assert response.headers.get_content_type() == "text/html"
+                assert "You can close this tab." in page
+                assert "<a " not in page
+                assert "one-use-code" not in page
 
         thread = threading.Thread(target=callback, daemon=True)
         thread.start()
@@ -390,6 +443,62 @@ def test_run_credentials_stay_project_bound_and_cannot_survive_new_consent(ident
     session.finish_run("signed-out-run")
 
 
+def _signed_in(identity: dict, tmp_path: Path) -> AccountSession:
+    services = resolve_services(identity_base=identity["base"], catalog_base=identity["base"])
+    session = AccountSession(services, home=tmp_path)
+    opener, callbacks = browser(identity)
+    session.login(open_browser=opener, timeout=5)
+    for thread in callbacks:
+        thread.join(timeout=5)
+    return session
+
+
+def test_sign_out_revokes_the_session_at_identity(identity, tmp_path):
+    session = _signed_in(identity, tmp_path)
+    session.logout()
+    assert identity["revocations"] == [
+        {
+            "token": ["refresh-first"],
+            "token_type_hint": ["refresh_token"],
+            "client_id": ["public-install-client"],
+        }
+    ]
+    assert not session.state_path.exists()
+    # Unreachable identity never keeps this install signed in.
+    session = _signed_in(identity, tmp_path)
+    identity["revoke_down"] = True
+    session.logout()
+    assert not session.state_path.exists()
+    assert len(identity["revocations"]) == 1
+
+
+def test_stop_trusting_revokes_the_enrollment_with_the_account_token(identity, tmp_path):
+    enrollment = "0193b2a4-7c1e-7d2f-9a3b-5c6d7e8f9a0b"
+
+    def install_account(home: Path):
+        app = web.Application()
+        add_account_routes(app, _signed_in(identity, home))
+        return app[INSTALL_ACCOUNT_KEY]
+
+    async def scenario() -> None:
+        identity["scope"] = "openid profile email projects:gateway offline_access machines:manage"
+        install = install_account(tmp_path / "machine")
+        # Machine trust controls recognize the same account this install signed in with.
+        assert await install.subject() == "account-id"
+        await install.revoke_machine(enrollment)
+        # The refreshed account token goes only to identity's enrollment endpoint.
+        assert identity["requests"][-1] == (
+            f"/machines/enrollments/{enrollment}",
+            "Bearer oauth-next",
+        )
+        # Identity revokes enrollments only for a session with machine permission,
+        # so an install signed in without it holds no machines.
+        identity["scope"] = "openid profile email projects:gateway offline_access"
+        assert await install_account(tmp_path / "plain").subject() is None
+
+    run_scenario(scenario())
+
+
 def test_server_run_credentials_use_library_links_and_settle_all_terminal_states(
     identity: dict, tmp_path: Path
 ) -> None:
@@ -398,10 +507,10 @@ def test_server_run_credentials_use_library_links_and_settle_all_terminal_states
     from dinkster_caches import MemoryLRUCache
     from dinkster_engine import Engine
     from dinkster_schema import (
-        InputSpec,
+        Input,
         Node,
         NodeSchema,
-        OutputSpec,
+        Output,
         TypeExpr,
         build_node_types,
         build_schemas,
@@ -433,8 +542,7 @@ def test_server_run_credentials_use_library_links_and_settle_all_terminal_states
                 string = TypeExpr.concrete("STRING")
                 return NodeSchema(
                     node_type="test.run-account",
-                    inputs=(InputSpec("action", string),),
-                    outputs=(OutputSpec("result", string),),
+                    body=(Input("action", string), Output("result", string)),
                     idempotent=False,
                     io_bound=True,
                 )
@@ -629,9 +737,7 @@ def test_engine_migrates_only_a_known_project_without_refreshing_legacy_authorit
             )
     identity["gateway_token"] = "engine-startup-bearer"
     identity["gateway_lifetime"] = 600
-    with socket.socket() as reservation:
-        reservation.bind(("127.0.0.1", 0))
-        port = reservation.getsockname()[1]
+    endpoint = tmp_path / "bound-endpoint.json"
     log = tmp_path / "engine.log"
     with log.open("w") as output:
         process = subprocess.Popen(
@@ -653,7 +759,9 @@ def test_engine_migrates_only_a_known_project_without_refreshing_legacy_authorit
                 "--host",
                 "127.0.0.1",
                 "--port",
-                str(port),
+                "0",
+                "--bound-endpoint",
+                str(endpoint),
             ],
             env={
                 **os.environ,
@@ -670,6 +778,7 @@ def test_engine_migrates_only_a_known_project_without_refreshing_legacy_authorit
         while True:
             assert process.poll() is None, log.read_text()
             try:
+                port = json.loads(endpoint.read_text())["port"]
                 with urlopen(f"http://127.0.0.1:{port}/api/health", timeout=5) as response:
                     assert response.status == 200
                 break
@@ -717,8 +826,12 @@ def test_engine_migrates_only_a_known_project_without_refreshing_legacy_authorit
         assert not list(session.run_token_directory.iterdir())
         with urlopen(f"http://127.0.0.1:{port}/api/account", timeout=5) as response:
             status = json.load(response)
-        assert status["signedIn"] is True
-        assert status["profile"] == {"displayName": "Test Person", "email": "person@example.test"}
+        assert status["signedIn"] is False
+        assert status["profile"] is None
+        assert session.status() == {
+            "signedIn": True,
+            "profile": {"displayName": "Test Person", "email": "person@example.test"},
+        }
         request = Request(
             f"http://127.0.0.1:{port}/api/account/sign-out",
             data=b"{}",
@@ -812,7 +925,7 @@ def test_legacy_link_migration_resumes_without_retargeting(
             assert film["accountProject"] is None
             assert film["revision"] == 4
         else:
-            assert film["deleted"] is True
+            assert film is None
             assert (
                 cast(dict, library.call("projects.get", id="replacement")["project"])[
                     "accountProject"
@@ -841,6 +954,11 @@ def test_consent_denial_never_exchanges_or_persists_tokens(identity: dict, tmp_p
         def callback() -> None:
             with urlopen(target + "?" + urlencode(params), timeout=5) as response:
                 statuses.append(response.status)
+                page = response.read().decode()
+                assert "Sign-in was not allowed" in page
+                assert "Nothing was allowed. To sign in, start again from Dinkster." in page
+                assert "access_denied" not in page
+                assert "<a " not in page
 
         thread = threading.Thread(target=callback, daemon=True)
         thread.start()
@@ -880,6 +998,263 @@ def test_cancel_during_exchange_never_saves_late_tokens(identity, tmp_path):
     assert not session.token_path.exists()
 
 
+def _local_get(url: str) -> tuple[int, str | None]:
+    parsed = urlsplit(url)
+    connection = HTTPConnection(parsed.hostname or "", parsed.port, timeout=5)
+    try:
+        connection.request("GET", f"{parsed.path}?{parsed.query}" if parsed.query else parsed.path)
+        response = connection.getresponse()
+        response.read()
+        return response.status, response.getheader("Location")
+    finally:
+        connection.close()
+
+
+def _machine_services(identity: dict):
+    identity["client_id"] = MACHINE_CLIENT
+    return resolve_services(
+        identity_base=identity["base"],
+        catalog_base=identity["base"],
+        machine_client_id=MACHINE_CLIENT,
+    )
+
+
+def _callback(form: dict, identity: dict, **result: str) -> str:
+    return (
+        form["redirect_uri"][0]
+        + "?"
+        + urlencode({"state": form["state"][0], "iss": identity["base"], **result})
+    )
+
+
+def _unpadded(value: str) -> bytes:
+    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+
+
+def test_machine_sign_in_confirms_on_this_computer_with_the_install_key(identity, tmp_path):
+    session = AccountSession(_machine_services(identity), home=tmp_path)
+    opened: list[str] = []
+    visits: list[dict[str, tuple[int, str | None]]] = []
+    refused_pages: list[tuple[int, dict[str, str], bytes]] = []
+    threads = []
+
+    def open_browser(url: str) -> None:
+        opened.append(url)
+        form = identity["machine_requests"][-1]
+        identity["challenge"] = form["code_challenge"][0]
+
+        def visit() -> None:
+            local = url.split("/start?", 1)[0]
+
+            def confirm(request_uri: str) -> tuple[int, str | None]:
+                return _local_get(
+                    local
+                    + "/confirm?"
+                    + urlencode({"request_uri": request_uri, "challenge": "identity-challenge"})
+                )
+
+            # /start needs the token only the opened browser has. Each page then
+            # answers once, and /confirm only after /start, so another local
+            # process can neither take the request nor sign for its browser.
+            refused = HTTPConnection("127.0.0.1", urlsplit(local).port, timeout=5)
+            try:
+                refused.request("GET", "/start?token=guess")
+                answer = refused.getresponse()
+                refused_pages.append((answer.status, dict(answer.getheaders()), answer.read()))
+            finally:
+                refused.close()
+            outcomes = {
+                "early": confirm(MACHINE_REQUEST),
+                "start without token": _local_get(local + "/start"),
+                "start with another token": _local_get(local + "/start?token=guess"),
+                "start": _local_get(url),
+            }
+            outcomes["start again"] = _local_get(url)
+            outcomes["foreign"] = confirm(MACHINE_REQUEST + "-other")
+            outcomes["own"] = confirm(MACHINE_REQUEST)
+            outcomes["own again"] = confirm(MACHINE_REQUEST)
+            visits.append(outcomes)
+            _local_get(_callback(form, identity, code="one-use-code"))
+
+        thread = threading.Thread(target=visit, daemon=True)
+        thread.start()
+        threads.append(thread)
+
+    session.login(open_browser=open_browser, timeout=5)
+    session.login(open_browser=open_browser, timeout=5)
+    for thread in threads:
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+    assert session.state_path.exists()
+    assert not any(path == "/register" for path, _ in identity["requests"])
+    first, second = identity["machine_requests"]
+    # One key per install: a later sign-in proves the same machine.
+    assert first["public_key"] == second["public_key"]
+    stored = serialization.load_pem_private_key(session.machine_key_path.read_bytes(), None)
+    assert isinstance(stored, Ed25519PrivateKey)
+    public = stored.public_key()
+    assert _unpadded(first["public_key"][0]) == public.public_bytes_raw()
+    if os.name != "nt":
+        assert session.machine_key_path.stat().st_mode & 0o777 == 0o600
+    assert first["public_key"][0] not in session.state_path.read_text()
+    for url, form in zip(opened, (first, second), strict=True):
+        port = urlsplit(form["redirect_uri"][0]).port
+        start = urlsplit(url)
+        assert f"{start.scheme}://{start.netloc}{start.path}" == f"http://127.0.0.1:{port}/start"
+        assert len(parse_qs(start.query)["token"][0]) >= 32
+        assert form["local_port"] == [str(port)]
+        assert form["machine_name"] == [socket.gethostname()]
+        assert form["client_id"] == [MACHINE_CLIENT]
+        assert "machines:manage" in form["scope"][0].split()
+        assert form["code_challenge_method"] == ["S256"]
+    # A refused local page is the shared sign-in failure page, never a redirect.
+    for status, headers, page in refused_pages:
+        assert status == 400 and "Location" not in headers
+        assert headers["Cache-Control"] == "no-store"
+        assert headers["Referrer-Policy"] == "no-referrer"
+        assert b"This page does not belong to a sign-in that is waiting." in page
+        assert b"<a " not in page
+    for outcomes in visits:
+        status, location = outcomes["start"]
+        assert status == 303 and location is not None
+        start = urlsplit(location)
+        assert f"{start.scheme}://{start.netloc}{start.path}" == identity["base"] + "/authorize"
+        assert parse_qs(start.query) == {
+            "client_id": [MACHINE_CLIENT],
+            "request_uri": [MACHINE_REQUEST],
+            "local": ["1"],
+        }
+        for refused in (
+            "early",
+            "start without token",
+            "start with another token",
+            "start again",
+            "foreign",
+            "own again",
+        ):
+            assert outcomes[refused] == (400, None)
+        status, location = outcomes["own"]
+        assert status == 303 and location is not None
+        confirm = urlsplit(location)
+        assert f"{confirm.scheme}://{confirm.netloc}{confirm.path}" == (
+            identity["base"] + "/authorize/local-confirm"
+        )
+        fields = parse_qs(confirm.query)
+        assert fields["client_id"] == [MACHINE_CLIENT]
+        assert fields["request_uri"] == [MACHINE_REQUEST]
+        assert fields["challenge"] == ["identity-challenge"]
+        public.verify(
+            _unpadded(fields["signature"][0]),
+            b"dinkster-machine-local-confirm\0"
+            + identity["base"].encode()
+            + b"\0"
+            + MACHINE_REQUEST.encode()
+            + b"\0identity-challenge",
+        )
+    assert "machine_cancels" not in identity
+
+
+def test_machine_sign_in_ends_its_pending_request_when_it_fails(identity, tmp_path):
+    session = AccountSession(_machine_services(identity), home=tmp_path)
+    attempt = AccountSignIn()
+    with pytest.raises(AccountError, match="cancelled"):
+        session.login(open_browser=lambda _: attempt.cancel(), timeout=5, sign_in=attempt)
+    assert attempt.code == ""
+    # Identity's shorter request lifetime bounds the wait.
+    identity["machine_lifetime"] = 1
+    started = time.monotonic()
+    with pytest.raises(AccountSignInExpired):
+        session.login(open_browser=lambda _: None, timeout=30)
+    assert time.monotonic() - started < 10
+    threads = []
+
+    def deny(_: str) -> None:
+        form = identity["machine_requests"][-1]
+        thread = threading.Thread(
+            target=_local_get, args=(_callback(form, identity, error="access_denied"),)
+        )
+        thread.start()
+        threads.append(thread)
+
+    with pytest.raises(AccountSignInDenied):
+        session.login(open_browser=deny, timeout=5)
+    for thread in threads:
+        thread.join(timeout=5)
+    assert (
+        identity["machine_cancels"]
+        == [{"client_id": [MACHINE_CLIENT], "request_uri": [MACHINE_REQUEST]}] * 3
+    )
+    assert not session.state_path.exists()
+    assert not any(path == "/token" for path, _ in identity["requests"])
+
+
+def test_machine_sign_in_code_reaches_only_its_owner_on_this_computer(identity, tmp_path):
+    run_scenario(_machine_sign_in_code(identity, tmp_path))
+
+
+async def _machine_sign_in_code(identity, tmp_path):
+    class Auth:
+        async def authenticate(self, token):
+            if token in {"operator", "other"}:
+                return Principal(
+                    "owner" if token == "operator" else "other",
+                    {"*": frozenset({"settings:read", "settings:write"})},
+                )
+            return None
+
+    session = AccountSession(_machine_services(identity), home=tmp_path)
+    app = web.Application()
+    install_auth(app, Auth())
+    add_account_routes(app, session)
+    owner = {"Authorization": "Bearer operator"}
+    async with TestClient(TestServer(app)) as client:
+        started = await client.post("/api/account/sign-in", json={}, headers=owner)
+        assert started.status == 202
+        assert MACHINE_CODE not in await started.text()
+        assert urlsplit((await started.json())["authorizationUrl"]).path == "/start"
+        status = await client.get("/api/account", headers=owner)
+        assert MACHINE_CODE not in await status.text()
+        assert (await status.json())["signIn"] == {
+            "state": "pending",
+            "machineSignIn": True,
+            "computerName": socket.gethostname(),
+        }
+        other = await client.post(
+            "/api/account/sign-in/code", headers={"Authorization": "Bearer other"}
+        )
+        assert other.status == 403
+        assert MACHINE_CODE not in await other.text()
+        remote = await client.post(
+            "/api/account/sign-in/code", headers={**owner, "Host": "remote.example"}
+        )
+        assert remote.status == 409
+        assert MACHINE_CODE not in await remote.text()
+        code = await client.post("/api/account/sign-in/code", headers=owner)
+        assert code.status == 200
+        assert code.headers["Cache-Control"] == "no-store"
+        assert await code.json() == {"code": MACHINE_CODE}
+        await client.delete("/api/account/sign-in", headers=owner)
+        assert identity["machine_cancels"] == [
+            {"client_id": [MACHINE_CLIENT], "request_uri": [MACHINE_REQUEST]}
+        ]
+        ended = await client.post("/api/account/sign-in/code", headers=owner)
+        assert ended.status == 409
+        assert MACHINE_CODE not in await ended.text()
+        await client.post("/api/account/sign-in", json={}, headers=owner)
+        form = identity["machine_requests"][-1]
+
+        def deny() -> None:
+            assert _local_get(_callback(form, identity, error="access_denied"))[0] == 200
+
+        await asyncio.to_thread(deny)
+        async with asyncio.timeout(5):
+            while (
+                state := (await (await client.get("/api/account", headers=owner)).json())["signIn"]
+            )["state"] == "pending":
+                await asyncio.sleep(0.01)
+        assert state == {"state": "failed", "error": "account-sign-in-denied"}
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 def test_browser_account_native_flow_cancel_profile_and_local_logout(identity, tmp_path, legacy):
     if legacy:
@@ -888,11 +1263,29 @@ def test_browser_account_native_flow_cancel_profile_and_local_logout(identity, t
 
 
 async def _browser_account_native_flow(identity, tmp_path):
+    legacy = bool(identity.get("scope"))
     services = resolve_services(identity_base=identity["base"], catalog_base=identity["base"])
     session = AccountSession(services, home=tmp_path)
     app = web.Application()
     install_auth(app)
     add_account_routes(app, session)
+
+    async def who(request):
+        return web.json_response({"principal": principal_for(request).principal_id})
+
+    async def events(request):
+        socket = web.WebSocketResponse()
+        await socket.prepare(request)
+        async for _ in socket:
+            principal = principal_for(request)
+            await socket.send_json(
+                {"principal": principal.principal_id, "allowed": principal.allows("history:read")}
+            )
+        return socket
+
+    app.router.add_get("/who", who)
+    app.router.add_get("/api/events", events)
+    app.router.add_post("/api/auth/ws-ticket", handle_ws_ticket)
     async with TestClient(TestServer(app)) as client:
         out = await client.get("/api/account")
         assert await out.json() == {
@@ -901,6 +1294,7 @@ async def _browser_account_native_flow(identity, tmp_path):
             "signInUnavailableReason": None,
             "signedIn": False,
             "profile": None,
+            "principalRevision": "local",
             "signIn": {"state": "idle"},
         }
         start = await client.post("/api/account/sign-in", json={})
@@ -910,6 +1304,8 @@ async def _browser_account_native_flow(identity, tmp_path):
         choices = await client.get("/api/account/projects")
         assert choices.status == 409
         assert await choices.json() == {"error": "account-sign-in-pending"}
+        code = await client.post("/api/account/sign-in/code")
+        assert code.status == 409
         fields = parse_qs(urlsplit(pending["authorizationUrl"]).query)
         assert fields["nonce"]
         duplicate = await client.post("/api/account/sign-in", json={})
@@ -965,14 +1361,49 @@ async def _browser_account_native_flow(identity, tmp_path):
         for _ in range(100):
             response = await client.get("/api/account")
             document = await response.json()
-            if document.get("signedIn"):
+            if document["signIn"]["state"] != "pending":
                 break
             await asyncio.sleep(0.01)
+        revision = document.pop("principalRevision")
+        assert (revision != "local") is (not legacy)
+        assert (await (await client.get("/who")).json())["principal"] == (
+            "local" if legacy else "account-id"
+        )
+        async with ClientSession() as other:
+            unbound = await other.get(client.make_url("/api/account"))
+            unbound_status = await unbound.json()
+            assert unbound_status["principalRevision"] == "local"
+            assert unbound_status["signedIn"] is False
+            assert unbound_status["profile"] is None
+            assert (await (await other.get(client.make_url("/who"))).json())["principal"] == "local"
+            if not legacy:
+                browser_ticket = (await (await client.post("/api/auth/ws-ticket")).json())["ticket"]
+                try:
+                    async with other.ws_connect(
+                        client.make_url("/api/events"), params={"ticket": browser_ticket}
+                    ):
+                        pytest.fail("Unbound browser redeemed an account WebSocket ticket")
+                except WSServerHandshakeError as error:
+                    if error.status != 401:
+                        pytest.fail(f"Unbound browser ticket returned HTTP {error.status}")
+            forged = await other.get(
+                client.make_url("/who"), headers={"Cookie": "dinkster_account=forged"}
+            )
+            assert forged.status == 401
+        refused = await client.post(
+            "/api/account/sign-out", json={}, headers={"Origin": "https://foreign.example"}
+        )
+        assert refused.status == 403
         assert document == {
             "available": True,
             "canStartSignIn": True,
             "signInUnavailableReason": None,
-            "signedIn": True,
+            "signedIn": not legacy,
+            **(
+                {"machinesUrl": identity["base"] + "/account/security#signed-in-computers"}
+                if not legacy
+                else {}
+            ),
             "profile": None
             if identity.get("scope")
             else {"displayName": "Test Person", "email": "person@example.test"},
@@ -994,10 +1425,87 @@ async def _browser_account_native_flow(identity, tmp_path):
             session.prepare_run, "browser-run", {"issuer": identity["base"], "id": PROJECT}
         )
         assert list(session.run_token_directory.iterdir())
+        old_cookie = client.session.cookie_jar.filter_cookies(client.make_url("/"))[
+            "dinkster_account"
+        ].value
+        ticket = (await (await client.post("/api/auth/ws-ticket")).json())["ticket"]
+        live_ticket = (await (await client.post("/api/auth/ws-ticket")).json())["ticket"]
+        socket = await client.ws_connect("/api/events", params={"ticket": live_ticket})
+        await socket.send_str("read")
+        assert await socket.receive_json() == {
+            "principal": "local" if legacy else "account-id",
+            "allowed": True,
+        }
         signed_out = await client.post("/api/account/sign-out", json={})
-        assert (await signed_out.json())["signedIn"] is False
+        out_document = await signed_out.json()
+        assert out_document["signedIn"] is False
+        assert out_document["principalRevision"] == "local"
+        assert (await (await client.get("/who")).json())["principal"] == "local"
+        stale = await client.get("/who", headers={"Cookie": f"dinkster_account={old_cookie}"})
+        assert stale.status == 401
+        await socket.send_str("read")
+        assert (await socket.receive_json())["allowed"] is legacy
+        await socket.close()
+        if not legacy:
+            old_ticket = await client.get(
+                "/api/events", params={"ticket": ticket}, headers={"Upgrade": "websocket"}
+            )
+            assert old_ticket.status == 401
+            assert await old_ticket.json() == {"error": "account-session-ended"}
         assert not session.state_path.exists()
         assert not session.token_path.exists()
+        if not legacy:
+            identity["profile_denied"] = False
+            for subject, invalidation in (
+                ("other-account", "sign-out"),
+                ("account-id", "sign-out"),
+                ("account-id", "expiry"),
+                ("account-id", "replacement"),
+            ):
+                identity["subject"] = subject
+                start = await client.post("/api/account/sign-in", json={})
+                fields = parse_qs(urlsplit((await start.json())["authorizationUrl"]).query)
+                identity["challenge"] = fields["code_challenge"][0]
+                callback = (
+                    fields["redirect_uri"][0]
+                    + "?"
+                    + urlencode(
+                        {
+                            "state": fields["state"][0],
+                            "iss": identity["base"],
+                            "code": "one-use-code",
+                        }
+                    )
+                )
+                await asyncio.to_thread(finish)
+                async with asyncio.timeout(5):
+                    while True:
+                        status = await (await client.get("/api/account")).json()
+                        if status["signIn"]["state"] != "pending":
+                            break
+                        await asyncio.sleep(0.01)
+                assert (await (await client.get("/who")).json())["principal"] == subject
+                assert status["principalRevision"] not in {"local", revision}
+                revision = status["principalRevision"]
+                if invalidation != "sign-out":
+                    state = json.loads(session.state_path.read_text())
+                    invalid = dict(state)
+                    if invalidation == "expiry":
+                        invalid["expires_at"] = time.time() - 1
+                    else:
+                        invalid["session_id"] = "replacement-native-session"
+                    session.state_path.write_text(json.dumps(invalid))
+                    refused = await client.get("/who")
+                    assert refused.status == 401
+                    assert await refused.json() == {"error": "account-session-ended"}
+                    # A later valid native state cannot revive a revoked browser binding.
+                    session.state_path.write_text(json.dumps(state))
+                    status = await (await client.get("/api/account")).json()
+                    assert status["principalRevision"] == "local"
+                    assert status["signedIn"] is False
+                    assert status["profile"] is None
+                    assert (await (await client.get("/who")).json())["principal"] == "local"
+                await client.post("/api/account/sign-out", json={})
 
 
 def test_cli_account_link_changes_only_the_named_library_project(
@@ -1223,6 +1731,7 @@ def test_unconfigured_account_routes_do_not_offer_sign_in():
                 "available": False,
                 "canStartSignIn": False,
                 "signInUnavailableReason": "account-unavailable",
+                "principalRevision": "local",
                 "signedIn": False,
                 "profile": None,
                 "signIn": {"state": "idle"},
@@ -1256,6 +1765,8 @@ async def _account_route_authority(identity, tmp_path):
         home=tmp_path,
     )
     app = web.Application()
+    # The supervisor passes its browser-facing origin to the engine it proxies.
+    app[BROWSER_ORIGINS_KEY] = frozenset({"http://127.0.0.1:3"})
     install_auth(app, Auth())
     add_account_routes(app, session)
     async with TestClient(TestServer(app)) as client:
@@ -1306,9 +1817,17 @@ async def _account_route_authority(identity, tmp_path):
         )
         assert remote.status == 409
         assert (await remote.json())["error"] == "account-sign-in-requires-engine-machine"
-        started = await client.post(
-            "/api/account/sign-in", json={}, headers={"Authorization": "Bearer operator"}
+        # Through the supervisor's proxy the browser's origin is the public port,
+        # never the engine's own Host.
+        proxied = {"Authorization": "Bearer operator", "Origin": "http://127.0.0.1:1"}
+        other_site = await client.post(
+            "/api/account/sign-in", json={}, headers={**proxied, "Sec-Fetch-Site": "same-site"}
         )
+        assert other_site.status == 403
+        started = await client.post(
+            "/api/account/sign-in", json={}, headers={**proxied, "Sec-Fetch-Site": "same-origin"}
+        )
+        assert started.status == 202
         fields = parse_qs(urlsplit((await started.json())["authorizationUrl"]).query)
         identity["challenge"] = fields["code_challenge"][0]
         callback_url = (
@@ -1329,6 +1848,11 @@ async def _account_route_authority(identity, tmp_path):
             if (await response.json()).get("signedIn"):
                 break
             await asyncio.sleep(0.01)
+        # A WebSocket handshake carries the account cookie and only an Origin:
+        # an origin the operator allows passes, any other is still refused.
+        for origin, status in (("http://127.0.0.1:3", 200), ("http://127.0.0.1:1", 403)):
+            response = await client.get("/api/account", headers={"Origin": origin})
+            assert response.status == status
         response = await client.post(
             "/api/account/sign-out", json={}, headers={"Authorization": "Bearer other"}
         )

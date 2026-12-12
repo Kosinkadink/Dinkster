@@ -86,6 +86,15 @@ def development_arguments(body: dict[str, object]) -> tuple[list[str], dict[str,
     """Validate all source fields before asking the CLI for aggregate approval."""
     arguments = ["develop"]
     refusals: dict[str, object] = {}
+    if "name" in body:
+        from .environment_stores import display_name
+
+        try:
+            if not isinstance(body["name"], str):
+                raise ValueError("installation name must be text")
+            arguments.extend(("--name", display_name(body["name"])))
+        except ValueError as error:
+            refusals["name"] = {"code": "invalid-name", "detail": str(error)}
 
     def source(value: object, field: str, kind: str) -> None:
         code = "invalid-source"

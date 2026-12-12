@@ -13,16 +13,15 @@ makes, and these rules keep it that way as the codebase grows.
 - **Every bug fix ships with the regression test that would have caught it.**
   No exceptions - if it broke once without a test noticing, the suite has a
   hole exactly there.
-- **Every wire and API contract has golden tests.** Schema wire, engine
-  events, job wires, the boundary protocol, and `dinkster_api.v1` all pin their
-  exact shapes (`tests/test_graph_wire.py`, `tests/test_server.py`,
-  `tests/test_api_v1.py`). Goldens are generated through the real encoders,
+- **Wire contracts have golden tests.** Schema wire, engine
+  events, job wires and the boundary protocol pin their
+  exact shapes (`tests/test_graph_wire.py`, `tests/test_server.py`).
+  Goldens are generated through the real encoders,
   never hand-written, and a golden diff is a deliberate, reviewed act.
   Frontend fixtures are generated the same way - if the encoder changes, the
   fixtures change in the same commit.
-- **`dinkster_api.v1` only grows.** The golden-surface test enforces it: a
-  removed or renamed name fails CI; additions are a visible diff to
-  `GOLDEN_V1_SURFACE`.
+- **`dinkster_api.v1` supports pack behavior.** The authoring test executes a
+  pack through the public API, including a custom value, reporting and absence.
 - **Concurrency tests assert semantics, not timing.** Wait for the event or
   state that proves the property (with a generous deadline), never a bare
   `sleep` as the assertion. A test that only passes on a fast machine is a

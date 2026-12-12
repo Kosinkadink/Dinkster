@@ -12,8 +12,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from threading import Event
@@ -28,8 +29,10 @@ from dinkster_assets import (
     AssetWriter,
     LibraryStore,
     LocalAssetLibrary,
+    MountConfiguration,
     MountDef,
     MountSnapshotResolver,
+    MountSnapshotWriter,
     MountTable,
     digest_bytes,
     dump_mounts,
@@ -43,12 +46,13 @@ from dinkster_assets.resolution import MountMaterialization, ResolutionStore
 from dinkster_caches import MemoryLRUCache
 from dinkster_engine import Engine, EventListener
 from dinkster_graph import Graph, GraphNode, graph_to_wire
+from dinkster_library import LibraryClient
 from dinkster_protocol import AssetFolderContext
 from dinkster_schema import (
-    InputSpec,
+    Input,
     Node,
     NodeSchema,
-    OutputSpec,
+    Output,
     TypeExpr,
     build_node_types,
     build_schemas,
@@ -130,8 +134,7 @@ class Echo(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="test.echo",
-            inputs=(InputSpec("text", STRING),),
-            outputs=(OutputSpec("out", STRING),),
+            body=(Input("text", STRING), Output("out", STRING)),
         )
 
     @classmethod
@@ -266,7 +269,12 @@ runpy.run_module("dinkster_library", run_name="__main__")
             for identifier in ("models-upscale", "models-upscaler"):
                 table.add(MountDef(identifier, models))
             service = MountService(table, library / "mounts.toml")
-            app = create_app(make_engine, SCHEMAS)
+            server_library = ServerLibrary(
+                vault=AssetVault(library / "vault"),
+                store=LibraryStore(library / "catalog.sqlite"),
+                resolver=table,
+            )
+            app = create_app(make_engine, SCHEMAS, library=server_library)
             add_project_routes(app, library, engine_version="test")
             add_mount_routes(app, service)
             async with TestClient(TestServer(app)) as client:
@@ -296,6 +304,9 @@ runpy.run_module("dinkster_library", run_name="__main__")
                     assert table.ref(body["asset"]["virtualPath"]).local_path() == (
                         models / "selected.txt"
                     )
+                    response = await client.get("/api/assets/" + body["asset"]["digest"])
+                    assert response.status == 200
+                    assert await response.read() == b"selected without a folder scan"
                 assert opened.read_text("utf-8").splitlines() == ["model.bin", "selected.txt"]
                 await service.scan(app, "models-upscale")
                 assert (
@@ -308,6 +319,81 @@ runpy.run_module("dinkster_library", run_name="__main__")
         assert opened.read_text("utf-8").splitlines() == ["model.bin", "selected.txt"]
 
     run_scenario(scenario())
+
+
+@pytest.mark.parametrize("index_location", ("external", "default", "inside", "linked"))
+@pytest.mark.parametrize("sidecar", ("absent", "covered", "pending"))
+def test_read_grant_leaves_writable_root_unchanged(
+    tmp_path: Path, index_location: str, sidecar: str
+) -> None:
+    from dinkster_assets.library import WRITES_SIDECAR_NAME
+
+    root = tmp_path / "models"
+    seed(root, {"weights.bin": b"original weights"})
+    if sidecar != "absent":
+        observed = (root / "weights.bin").stat()
+        (root / WRITES_SIDECAR_NAME).write_text(
+            json.dumps(
+                {
+                    "path": "weights.bin" if sidecar == "covered" else "pending.bin",
+                    "digest": digest_bytes(b"original weights"),
+                    "size": observed.st_size,
+                    "mtimeNs": observed.st_mtime_ns,
+                }
+            )
+            + "\n",
+            "utf-8",
+        )
+    index_root = tmp_path / "indexes"
+    if index_location == "inside":
+        index_root = root / ".indexes"
+    elif index_location == "linked":
+        symlink_or_skip(index_root, root, target_is_directory=True)
+    table = MountTable(index_root=None if index_location == "default" else index_root)
+    table.add(MountDef("models", root, mode="read"))
+
+    def snapshot() -> dict[str, tuple[int, int, bytes | None]]:
+        return {
+            path.relative_to(root).as_posix(): (
+                path.stat().st_mtime_ns,
+                path.stat().st_ctime_ns,
+                path.read_bytes() if path.is_file() else None,
+            )
+            for path in (root, *root.rglob("*"))
+        }
+
+    before = snapshot()
+    assert table.scan("models") == 1
+    assert table.ref("mounts/models/weights.bin").read_bytes() == b"original weights"
+    assert snapshot() == before
+    table.refresh_publication("models")
+    service = MountService(table, tmp_path / "mounts.toml")
+    with LibraryClient(tmp_path / "library") as helper:
+        assert (
+            table.scan(
+                "models",
+                scan_index=lambda root, output, report: service._scan_index(
+                    helper, root, output, report
+                ),
+            )
+            == 1
+        )
+        selected = table.ref_path(
+            root / "weights.bin",
+            ("models",),
+            index_file=lambda root, output, relative: service._scan_index(
+                helper, root, output, relative=relative
+            ),
+        )
+    assert selected is not None and selected.read_bytes() == b"original weights"
+    writer = AssetWriter(table)
+    with pytest.raises(AssetError, match="read-only"):
+        writer.save_bytes({"mount": "models", "prefix": "nested/new"}, b"no write", suffix=".bin")
+    with pytest.raises(AssetError, match="read-only"):
+        writer.recover_named_asset(selected)
+    assert snapshot() == before
+    if index_location == "external":
+        assert (index_root / "models.json").is_file()
 
 
 def test_publication_before_scan_preserves_worker_index(tmp_path: Path) -> None:
@@ -601,12 +687,12 @@ def test_public_mount_roots_in_ordinary_hosts(
     )
     (pack / "root_probe.py").write_text(
         "import json\n"
-        "from dinkster_api.v1 import Node, NodeSchema, OutputSpec, TypeExpr, mount_roots_for_kind\n"
+        "from dinkster_api.v1 import Node, NodeSchema, Output, TypeExpr, mount_roots_for_kind\n"
         "class Probe(Node):\n"
         "    @classmethod\n"
         "    def define_schema(cls):\n"
-        "        return NodeSchema(node_type='rootprobe.read', inputs=(), "
-        "outputs=(OutputSpec('roots', TypeExpr.concrete('STRING')),))\n"
+        "        return NodeSchema(node_type='rootprobe.read',  "
+        "body=(Output('roots', TypeExpr.concrete('STRING')),))\n"
         "    @classmethod\n"
         "    def execute(cls):\n"
         "        roots = mount_roots_for_kind('model/embedding')\n"
@@ -855,6 +941,100 @@ async def make_client(service: MountService) -> TestClient:
     return client
 
 
+def test_storage_folder_deletion_requires_operator_and_unused_writable_grant(
+    tmp_path: Path,
+) -> None:
+    from dinkster_server.auth import Principal, StaticBearerAuthenticator
+
+    folder = tmp_path / "user-added"
+    folder.mkdir()
+    (folder / "inside.txt").write_bytes(b"remove only this")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "kept.txt").write_bytes(b"keep outside")
+    symlink_or_skip(folder / "outside-link", outside, target_is_directory=True)
+
+    async def scenario() -> None:
+        with LibraryClient(tmp_path / "library") as helper:
+            MountConfiguration.load(helper).save((MountDef("added", folder, "read"),))
+            service = MountService(MountTable(), library=helper, allow_changes=True)
+            app = create_app(
+                make_engine,
+                SCHEMAS,
+                authenticator=StaticBearerAuthenticator(
+                    {
+                        "operator": Principal(
+                            "operator",
+                            {"local": frozenset({"settings:write", "assets:read", "assets:write"})},
+                        ),
+                        "reader": Principal("reader", {"local": frozenset({"assets:read"})}),
+                    }
+                ),
+            )
+            add_mount_routes(app, service)
+            operator = {"Authorization": "Bearer operator"}
+            url = "/api/mounts/added/removal"
+            async with TestClient(TestServer(app)) as client:
+                try:
+                    assert (await client.get(url)).status == 401
+                    assert (
+                        await client.get(url, headers={"Authorization": "Bearer reader"})
+                    ).status == 403
+                    response = await client.get(url, headers=operator)
+                    assert response.status == 200, await response.text()
+                    preview = await response.json()
+                    row = preview["folders"][0]
+                    assert row["createdByProject"] is None and row["files"] == 2
+                    body = {"revision": preview["revision"], "confirmation": "added"}
+                    assert (await client.delete(url, headers=operator, json=body)).status == 403
+                    helper.call(
+                        "folders.grants.patch",
+                        revision=body["revision"],
+                        patch={"mounts": {"added": {"mode": "readwrite"}}},
+                    )
+                    assert (await client.delete(url, headers=operator, json=body)).status == 409
+                    body["revision"] = helper.call("folders.removal.list")["revision"]
+                    assert (
+                        await client.delete(
+                            url, headers=operator, json={"revision": body["revision"]}
+                        )
+                    ).status == 409
+                    helper.call("projects.register", id="film")
+                    membership = cast(
+                        "dict[str, object]", helper.call("folders.projects.get")["folders"]
+                    )
+                    helper.call(
+                        "folders.projects.patch",
+                        revision=membership["revision"],
+                        patch={"shared": [], "projects": {"film": ["added"]}},
+                    )
+                    assert (await client.delete(url, headers=operator, json=body)).status == 409
+                    assert (folder / "inside.txt").read_bytes() == b"remove only this"
+                    helper.call("projects.delete", id="film", revision=1)
+                    response = await client.delete(url, headers=operator, json=body)
+                    assert response.status == 403, await response.text()
+                    assert "Dinkster did not make this folder" in (await response.json())["error"]
+                    assert (folder / "inside.txt").read_bytes() == b"remove only this"
+                    assert (outside / "kept.txt").read_bytes() == b"keep outside"
+                    assert service.settings_table.get("added") is not None
+                    response = await client.post(
+                        url, headers=operator, json={"revision": body["revision"]}
+                    )
+                    assert response.status == 200, await response.text()
+                    assert (folder / "inside.txt").read_bytes() == b"remove only this"
+                    assert (outside / "kept.txt").read_bytes() == b"keep outside"
+                    assert "added" not in {
+                        row["id"]
+                        for row in (
+                            await (await client.get("/api/mounts/removal", headers=operator)).json()
+                        )["folders"]
+                    }
+                finally:
+                    await service.close()
+
+    run_scenario(scenario())
+
+
 def test_selection_options_api_uses_live_grants_without_exposing_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -907,6 +1087,149 @@ async def wait_for_state(
             if row is not None and row["state"] == state:
                 return
             await asyncio.sleep(0.02)
+
+
+def test_mount_folder_sizes_count_hardlinks_without_removing_names(tmp_path: Path) -> None:
+    root = tmp_path / "models"
+    seed(root, {"checkpoints/one.bin": b"1234567", "loras/other.bin": b"abc"})
+    (root / "checkpoints/alias.bin").hardlink_to(root / "checkpoints/one.bin")
+    (root / "loras/shared.bin").hardlink_to(root / "checkpoints/one.bin")
+    table = MountTable(tmp_path / "snapshot.json")
+    for mount_id, path, kind in (
+        ("models", root, ""),
+        ("checkpoints", root / "checkpoints", "model/checkpoint"),
+        ("loras", root / "loras", "model/lora"),
+    ):
+        table.add(MountDef(mount_id, path), kind=kind)
+        table.scan(mount_id)
+
+    async def scenario() -> None:
+        client = await make_client(MountService(table))
+        try:
+            response = await client.get("/api/mounts")
+            assert response.status == 200
+            rows = {row["id"]: row for row in (await response.json())["mounts"]}
+            assert rows["models"]["folderSize"]["bytes"] == 10
+            assert rows["checkpoints"]["folderSize"]["bytes"] == 7
+            assert rows["loras"]["folderSize"]["bytes"] == 10
+            assert [
+                rows[key]["folderSize"]["files"] for key in ("models", "checkpoints", "loras")
+            ] == [4, 2, 2]
+            shared = rows["checkpoints"]["folderSize"]["hardlinks"]
+            assert len(shared) == 1 and list(shared.values()) == [7]
+            assert rows["loras"]["folderSize"]["hardlinks"] == shared
+            assert rows["models"]["folderSize"]["hardlinks"] == shared
+            assert [rows[key]["entryCount"] for key in ("models", "checkpoints", "loras")] == [
+                4,
+                2,
+                2,
+            ]
+            entries = await client.get("/api/mounts/checkpoints/entries")
+            assert {row["name"] for row in (await entries.json())["entries"]} == {
+                "one.bin",
+                "alias.bin",
+            }
+        finally:
+            await client.close()
+
+    asyncio.run(scenario())
+
+
+def test_mount_folder_sizes_observe_current_files_without_hashing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "models"
+    seed(root, {"one.bin": b"abc", "nested/two.bin": b"elevenbytes"})
+    table = MountTable(tmp_path / "snapshot.json")
+    table.add(MountDef("models", root))
+    table.add(MountDef("alias", root))
+    table.add(MountDef("pending", tmp_path / "pending"))
+    table.scan("models")
+    table.scan("alias")
+    (root / ".hidden").write_bytes(b"ignored")
+    (root / "partial.part").write_bytes(b"unfinished")
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(b"outside the grant")
+    symlink_or_skip(root / "outside.bin", outside)
+
+    def no_hash(*args: object, **kwargs: object) -> None:
+        pytest.fail("folder size observation must not hash file contents")
+
+    monkeypatch.setattr("dinkster_assets.library.digest_file_with_record", no_hash)
+
+    async def scenario() -> None:
+        client = await make_client(MountService(table, allow_changes=True))
+
+        async def sizes() -> dict[str, object]:
+            response = await client.get("/api/mounts")
+            assert response.status == 200
+            return {row["id"]: row["folderSize"] for row in (await response.json())["mounts"]}
+
+        try:
+            observed = await sizes()
+            available = observed["models"]
+            assert isinstance(available, dict)
+            assert available["status"] == "available"
+            assert available["bytes"] == 14
+            assert available["files"] == 2
+            assert isinstance(available["folder"], str)
+            assert str(root) not in available["folder"]
+            assert observed["alias"] == available
+            assert observed["pending"] == {"status": "unavailable"}
+            (root / "one.bin").write_bytes(b"12345")
+            (root / "added.bin").write_bytes(b"seven!!")
+            assert (await sizes())["models"] == {**available, "bytes": 23, "files": 3}
+            response = await client.put(
+                "/api/mounts/projects/default", json={"mounts": ["models"], "outputMount": None}
+            )
+            assert response.status == 200
+            response = await client.get("/api/mounts/locations")
+            assert response.status == 200
+            locations = {row["id"]: row for row in (await response.json())["mounts"]}
+            assert locations["alias"]["folderSize"] == {**available, "bytes": 23, "files": 3}
+            (root / "nested/two.bin").unlink()
+            assert (await sizes())["models"] == {**available, "bytes": 12, "files": 2}
+            response = await client.get("/api/mounts/locations")
+            locations = {row["id"]: row for row in (await response.json())["mounts"]}
+            assert locations["alias"]["folderSize"] == {**available, "bytes": 12, "files": 2}
+            (root / "one.bin").unlink()
+            (root / "added.bin").unlink()
+            assert (await sizes())["models"] == {**available, "bytes": 0, "files": 0}
+            private = tmp_path / "private"
+            seed(private, {"secret.bin": b"private contents outside the grant"})
+            nested = root / "nested"
+            original_directory = nested.stat()
+            scandir = os.scandir
+            replaced = False
+
+            def replace_directory(path: int | str | os.PathLike[str]):
+                nonlocal replaced
+                selected = (
+                    os.path.samestat(original_directory, os.fstat(path))
+                    if isinstance(path, int)
+                    else Path(path) == nested
+                )
+                if selected and not replaced:
+                    replaced = True
+                    nested.rename(root / "retained")
+                    nested.symlink_to(private, target_is_directory=True)
+                return scandir(path)
+
+            with monkeypatch.context() as race:
+                race.setattr(os, "scandir", replace_directory)
+                if scandir in os.supports_fd:
+                    race.setattr(os, "supports_fd", os.supports_fd | {replace_directory})
+                # Force a re-walk so the in-walk symlink race is exercised even
+                # though warm GET /api/mounts serves cached folder sizes when
+                # nothing on disk changed.
+                table.invalidate_folder_sizes("models")
+                assert (await sizes())["models"] == {"status": "unavailable"}
+            root.rename(tmp_path / "removed")
+            assert (await sizes())["models"] == {"status": "unavailable"}
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
 
 
 def test_mounts_read_surface(tmp_path: Path) -> None:
@@ -974,7 +1297,9 @@ def test_mounts_read_surface(tmp_path: Path) -> None:
     run_scenario(scenario())
 
 
-def test_automatic_mount_scans_preserve_ready_catalog_until_explicit_retry(tmp_path: Path) -> None:
+def test_automatic_mount_scans_preserve_ready_catalog_until_explicit_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     root = tmp_path / "models"
     seed(root, {"first.bin": b"first"})
     table = MountTable(tmp_path / "mounts.json")
@@ -997,12 +1322,31 @@ def test_automatic_mount_scans_preserve_ready_catalog_until_explicit_retry(tmp_p
             assert row["state"] == "ready"
             assert row["entryCount"] == 1
 
+            scanned = asyncio.Event()
+            release = asyncio.Event()
+            scan = service.scan
+
+            async def hold_completion(app, mount_id: str, *, pending_only: bool = False) -> None:
+                await scan(app, mount_id, pending_only=pending_only)
+                scanned.set()
+                await release.wait()
+
+            monkeypatch.setattr(service, "scan", hold_completion)
             assert (await client.post("/api/mounts/models/retry")).status == 202
-            await asyncio.gather(*tuple(service._tasks))
+            await scanned.wait()
             response = await (await client.get("/api/mounts")).json()
             (row,) = response["mounts"]
             assert row["state"] == "ready"
             assert row["entryCount"] == 2
+            seed(root, {"last.bin": b"last"})
+            # An acknowledged retry must reread even if the old scan is still returning.
+            assert (await client.post("/api/mounts/models/retry")).status == 202
+            release.set()
+            await asyncio.gather(*tuple(service._tasks))
+            response = await (await client.get("/api/mounts")).json()
+            (row,) = response["mounts"]
+            assert row["state"] == "ready"
+            assert row["entryCount"] == 3
         finally:
             await service.close()
             await client.close()
@@ -1011,6 +1355,8 @@ def test_automatic_mount_scans_preserve_ready_catalog_until_explicit_retry(tmp_p
 
 
 def test_mounts_api_exposes_scan_progress(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from dinkster_library.reading import executing_workflow
+
     root = tmp_path / "models"
     seed(root, {"model.bin": b"model bytes"})
     table = MountTable(tmp_path / "library" / "mounts.json")
@@ -1028,9 +1374,29 @@ def test_mounts_api_exposes_scan_progress(tmp_path: Path, monkeypatch: pytest.Mo
     monkeypatch.setattr(library_module, "digest_file_with_record", held_digest)
 
     async def scenario() -> None:
-        client = await make_client(MountService(table))
+        service = MountService(table)
+        client = await make_client(service)
+        ws = await client.ws_connect("/api/events?clientId=scan-progress")
         try:
-            scan = asyncio.create_task(asyncio.to_thread(table.scan, "models"))
+            with executing_workflow():
+                scan = asyncio.create_task(
+                    service.scan(cast(TestServer, client.server).app, "models")
+                )
+                async with asyncio.timeout(5):
+                    while True:
+                        rows = (await (await client.get("/api/mounts")).json())["mounts"]
+                        progress = rows[0].get("scanProgress", {})
+                        if progress.get("waitingForRun") is True:
+                            break
+                        await asyncio.sleep(0.01)
+                assert progress["filesDone"] == 0
+                assert not hashing.is_set()
+                async with asyncio.timeout(5):
+                    while True:
+                        event = await ws.receive_json()
+                        if event.get("type") == "mounts_changed":
+                            break
+                assert event.get("progressOnly") is True
             assert await asyncio.to_thread(hashing.wait, 5)
             response = await client.get("/api/mounts")
             assert response.status == 200
@@ -1041,10 +1407,20 @@ def test_mounts_api_exposes_scan_progress(tmp_path: Path, monkeypatch: pytest.Mo
             assert row["scanProgress"]["bytesDone"] == 0
             assert row["scanProgress"]["bytesTotal"] == len(b"model bytes")
             assert row["scanProgress"]["elapsedSeconds"] >= 0
+            assert not row["scanProgress"].get("waitingForRun", False)
             release.set()
-            assert await scan == 1
+            await scan
+            async with asyncio.timeout(5):
+                while True:
+                    event = await ws.receive_json()
+                    if event.get("type") == "mounts_changed" and not event.get("progressOnly"):
+                        break
+            (row,) = (await (await client.get("/api/mounts")).json())["mounts"]
+            assert row["state"] == "ready"
+            assert row["entryCount"] == 1
         finally:
             release.set()
+            await ws.close()
             await client.close()
 
     run_scenario(scenario())
@@ -1057,6 +1433,8 @@ def test_mount_entries_emit_and_filter_semantic_model_kind(tmp_path: Path) -> No
         {
             "a.safetensors": b"first",
             "b.safetensors": b"second",
+            "notes.md": b"not model weights",
+            "preview.png": b"a model preview",
         },
     )
     table = MountTable(tmp_path / "snap.json")
@@ -1067,6 +1445,29 @@ def test_mount_entries_emit_and_filter_semantic_model_kind(tmp_path: Path) -> No
         kind="model/checkpoint",
     )
     table.scan(mount_id)
+    upscale = tmp_path / "upscale_models"
+    seed(upscale, {"upscale.PTH": b"upscale weights"})
+    table.add(MountDef("upscaler", upscale, kind="model/upscale"), kind="model/upscaler")
+    table.scan("upscaler")
+    table.write_snapshot()
+    for kind in ("model/upscale", "model/upscaler"):
+        assert table.roots_for_kind(kind) == (upscale,)
+        worker = MountSnapshotResolver(tmp_path / "snap.json")
+        assert worker.roots_for_kind(kind) == (upscale,)
+        assert (
+            worker.resolve_for_kind(digest_bytes(b"upscale weights"), kind)
+            == upscale / "upscale.PTH"
+        )
+    seed(root, {"same.PTH": b"upscale weights", "nested/deep.safetensors": b"nested weights"})
+    table.scan(mount_id)
+    table.add(MountDef("nested", root / "nested", kind="model/diffusion"))
+    table.scan("nested")
+    for mount, kind in (("z-first", "model/vae"), ("a-second", "model/lora")):
+        seed(tmp_path / mount, {"tie.safetensors": b"same sibling weights"})
+        table.add(
+            MountDef(mount, tmp_path / mount, kind=kind, priority=3 if mount == "z-first" else 4)
+        )
+        table.scan(mount)
 
     async def scenario() -> None:
         client = await make_client(MountService(table))
@@ -1078,6 +1479,36 @@ def test_mount_entries_emit_and_filter_semantic_model_kind(tmp_path: Path) -> No
         body = await response.json()
         assert body["entries"][0]["kind"] == "model/checkpoint"
         assert "cursor" in body
+        models = await client.get(
+            f"/api/mounts/{mount_id}/entries", params={"kind": "model/checkpoint"}
+        )
+        assert [entry["name"] for entry in (await models.json())["entries"]] == [
+            "a.safetensors",
+            "b.safetensors",
+        ]
+        inventory = await client.get("/api/mounts/entries")
+        entries = (await inventory.json())["entries"]
+        for payload, expected_kind, paths in (
+            (b"upscale weights", "model/upscaler", 2),
+            (b"nested weights", "model/diffusion", 2),
+            (b"same sibling weights", "model/vae", 2),
+        ):
+            found = [entry for entry in entries if entry["digest"] == digest_bytes(payload)]
+            assert len(found) == paths
+            assert {entry["kind"] for entry in found} == {expected_kind}
+        # Filtering one source must not change its model's inventory classification.
+        single = await client.get(f"/api/mounts/{mount_id}/entries", params={"q": "same.PTH"})
+        assert (await single.json())["entries"][0]["kind"] == "model/upscaler"
+        all_files = await client.get(f"/api/mounts/{mount_id}/entries")
+        kinds = {entry["name"]: entry.get("kind") for entry in (await all_files.json())["entries"]}
+        assert kinds["notes.md"] is None
+        assert kinds["preview.png"] == "media/image"
+        for kind in ("model/upscale", "model/upscaler"):
+            response = await client.get("/api/mounts/upscaler/entries", params={"kind": kind})
+            entries = (await response.json())["entries"]
+            assert [(entry["name"], entry["kind"]) for entry in entries] == [
+                ("upscale.PTH", "model/upscaler")
+            ]
 
         mismatch = await client.get(
             f"/api/mounts/{mount_id}/entries",
@@ -1122,6 +1553,134 @@ def _folder_paging_table(tmp_path: Path) -> MountTable:
     table.add(MountDef(id="mixed", path=root))
     table.scan("mixed")
     return table
+
+
+@pytest.mark.parametrize(
+    ("sort", "expected"),
+    [
+        ("newest", ["second/Zebra.png", "first/Zebra.png", "first/deep/apple.png"]),
+        ("name", ["first/deep/apple.png", "first/Zebra.png", "second/Zebra.png"]),
+        ("path", ["first/Zebra.png", "first/deep/apple.png", "second/Zebra.png"]),
+    ],
+)
+def test_mount_entries_order_across_enabled_mounts(
+    tmp_path: Path, sort: str, expected: list[str]
+) -> None:
+    import os
+
+    table = MountTable(tmp_path / "snap.json", index_root=tmp_path / "indexes")
+    files = {
+        "first/Zebra.png": 1_700_000_100.25,
+        "first/deep/apple.png": 1_700_000_100.25,
+        "second/Zebra.png": 1_700_000_200.5,
+        "second/notes.txt": 1_700_000_300.0,
+        "disabled/hidden.png": 1_700_000_400.0,
+    }
+    for relative, modified in files.items():
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(relative.encode())
+        os.utime(path, (modified, modified))
+    for mount_id in ("first", "second", "disabled"):
+        table.add(MountDef(mount_id, tmp_path / mount_id))
+        table.scan(mount_id)
+    service = MountService(table)
+    service.projects.update(
+        "default", ["first", "second"], available=service.mount_ids(), output=None
+    )
+
+    async def scenario() -> None:
+        async with await make_client(service) as client:
+            params = {"sort": sort, "kind": "media/image", "limit": "1"}
+            rows = []
+            cursor = None
+            for _ in expected:
+                response = await client.get(
+                    "/api/mounts/entries",
+                    params={**params, **({"cursor": cursor} if cursor else {})},
+                )
+                assert response.status == 200
+                body = await response.json()
+                assert body["total"] == 3
+                rows.extend(body["entries"])
+                cursor = body.get("cursor")
+            assert cursor is None
+            assert [row["virtualPath"] for row in rows] == [f"mounts/{p}" for p in expected]
+            assert [row["modifiedAt"] for row in rows] == [files[p] for p in expected]
+
+            response = await client.get("/api/mounts/entries", params={**params, "mount": "first"})
+            body = await response.json()
+            assert body["total"] == 2
+            selected_rows = body["entries"]
+            selected_cursor = body["cursor"]
+            response = await client.get(
+                "/api/mounts/entries",
+                params={**params, "mount": "first", "cursor": selected_cursor},
+            )
+            body = await response.json()
+            assert body["total"] == 2
+            assert "cursor" not in body
+            selected_rows.extend(body["entries"])
+            assert [row["virtualPath"] for row in selected_rows] == [
+                f"mounts/{p}" for p in expected if p.startswith("first/")
+            ]
+            for scope in ({}, {"mount": "second"}):
+                response = await client.get(
+                    "/api/mounts/entries",
+                    params={**params, **scope, "cursor": selected_cursor},
+                )
+                assert response.status == 400
+                assert await response.json() == {"error": "cursor does not match this query"}
+            response = await client.get(
+                "/api/mounts/entries",
+                params={**params, "mount": ["second", "first", "first"], "limit": "10"},
+            )
+            body = await response.json()
+            assert body["total"] == 3
+            assert [row["virtualPath"] for row in body["entries"]] == [
+                f"mounts/{p}" for p in expected
+            ]
+            for mount, status in (("disabled", 403), ("unknown", 404), ("", 400)):
+                response = await client.get(
+                    "/api/mounts/entries", params={"mount": ["first", mount]}
+                )
+                assert response.status == status
+            response = await client.get("/api/mounts/first/entries", params={"mount": "second"})
+            assert response.status == 400
+
+            response = await client.get(
+                "/api/mounts/first/entries",
+                params={"sort": sort, "path": "deep", "q": "APPLE", "recursive": "false"},
+            )
+            body = await response.json()
+            assert body["total"] == 1
+            assert [row["name"] for row in body["entries"]] == ["apple.png"]
+            response = await client.get(
+                "/api/mounts/entries", params={**params, "recursive": "false"}
+            )
+            assert (await response.json())["total"] == 2
+            response = await client.get("/api/mounts/disabled/entries", params=params)
+            assert response.status == 403
+            response = await client.get("/api/mounts/entries", params={"path": "deep"})
+            assert response.status == 400
+            response = await client.get("/api/mounts/entries", params={"sort": "invalid"})
+            assert response.status == 400
+            response = await client.get("/api/mounts/entries", params=params)
+            cursor = (await response.json())["cursor"]
+            service.projects.update(
+                "default", ["first"], available=service.mount_ids(), output=None
+            )
+            response = await client.get("/api/mounts/entries", params={**params, "cursor": cursor})
+            assert response.status == 400
+            assert await response.json() == {"error": "cursor does not match this query"}
+            response = await client.get(
+                "/api/mounts/entries",
+                params={**params, "mount": "first", "cursor": selected_cursor},
+            )
+            assert response.status == 400
+            assert await response.json() == {"error": "cursor does not match this query"}
+
+    run_scenario(scenario())
 
 
 def test_mount_entries_recursive_subtree_pages_stay_scoped(tmp_path: Path) -> None:
@@ -1172,6 +1731,7 @@ def test_mount_entries_immediate_children_include_first_page_folders(
         resp = await client.get("/api/mounts/mixed/entries", params=params)
         first = await resp.json()
         assert first["folders"] == listed["folders"] == ["deep", "other"]
+        assert first["folderCounts"] == {"deep": 2, "other": 1}
         assert [row["virtualPath"] for row in first["entries"]] == [
             "mounts/mixed/models/a-cat.safetensors"
         ]
@@ -1181,6 +1741,7 @@ def test_mount_entries_immediate_children_include_first_page_folders(
         )
         second = await resp.json()
         assert "folders" not in second
+        assert "folderCounts" not in second
         assert [row["virtualPath"] for row in second["entries"]] == [
             "mounts/mixed/models/b-dog.safetensors"
         ]
@@ -1188,9 +1749,174 @@ def test_mount_entries_immediate_children_include_first_page_folders(
         resp = await client.get("/api/mounts/mixed/entries", params={"recursive": "false"})
         root = await resp.json()
         assert root["folders"] == ["models", "notes"]
+        assert root["folderCounts"] == {"models": 5, "notes": 1}
         assert [row["name"] for row in root["entries"]] == [
             "alpha.txt",
             "root-dog.txt",
+        ]
+        resp = await client.get(
+            "/api/mounts/mixed/entries",
+            params={"path": "models", "recursive": "false", "q": "cat"},
+        )
+        filtered = await resp.json()
+        assert filtered["folderCounts"] == {"deep": 1, "other": 0}
+        assert [row["name"] for row in filtered["entries"]] == ["a-cat.safetensors"]
+
+        resp = await client.get("/api/mounts/mixed/entries", params={"recursive": "true"})
+        assert "folders" not in await resp.json()
+        resp = await client.get(
+            "/api/mounts/mixed/entries",
+            params={"recursive": "true", "limit": "1", "folders": "true"},
+        )
+        recursive = await resp.json()
+        assert recursive["folders"] == ["models", "notes"]
+        assert recursive["folderCounts"] == {"models": 5, "notes": 1}
+        assert recursive["total"] == 8
+        await client.close()
+
+    run_scenario(scenario())
+
+
+def test_mount_entries_search_names_matching_folders_at_any_depth(tmp_path: Path) -> None:
+    table = _folder_paging_table(tmp_path)
+
+    async def scenario() -> None:
+        client = await make_client(MountService(table))
+        resp = await client.get("/api/mounts/mixed/entries", params={"q": "e", "folders": "true"})
+        body = await resp.json()
+        # "deep" and "other" match by their own names; "models" and "notes" too.
+        assert body["folders"] == ["models", "models/deep", "models/other", "notes"]
+        assert body["folderCounts"]["models/deep"] == 2
+        resp = await client.get(
+            "/api/mounts/mixed/entries",
+            params={"q": "deep", "recursive": "false", "folders": "true"},
+        )
+        assert (await resp.json())["folders"] == []
+        resp = await client.get("/api/mounts/entries", params={"q": "other", "folders": "true"})
+        across = await resp.json()
+        assert across["folders"] == ["mixed/models/other"]
+        assert across["folderCounts"] == {"mixed/models/other": 1}
+        resp = await client.get("/api/mounts/entries", params={"folders": "true"})
+        assert "folders" not in await resp.json()
+        await client.close()
+
+    run_scenario(scenario())
+
+
+def test_image_folder_count_includes_image_written_after_empty_listing(tmp_path: Path) -> None:
+    import io
+
+    from PIL import Image
+
+    root = tmp_path / "images"
+    root.mkdir()
+    table = MountTable(tmp_path / "mounts.json")
+    table.add(MountDef("images", root, mode="readwrite"))
+    table.scan("images")
+
+    async def scenario() -> None:
+        client = await make_client(MountService(table))
+        try:
+            params = {"kind": "media/image", "recursive": "false", "limit": "1"}
+            empty = await (await client.get("/api/mounts/images/entries", params=params)).json()
+            assert empty["total"] == 0
+            mounts = await (await client.get("/api/mounts")).json()
+            assert mounts["mounts"][0]["entryCount"] == 0
+            assert mounts["mounts"][0]["kinds"] == []
+            encoded = io.BytesIO()
+            Image.new("RGBA", (3, 2), (19, 37, 89, 127)).save(encoded, "PNG")
+            encoded.seek(0)
+            AssetWriter(table).save_named_stream(
+                {"mount": "images", "prefix": "alpha.png"},
+                encoded,
+                media_type="image/png",
+                limit=len(encoded.getbuffer()),
+            )
+            mounts = await (await client.get("/api/mounts")).json()
+            assert mounts["mounts"][0]["entryCount"] == 1
+            assert mounts["mounts"][0]["kinds"] == ["media/image"]
+            listed = await (await client.get("/api/mounts/images/entries", params=params)).json()
+            assert listed["total"] == 1
+            assert [entry["name"] for entry in listed["entries"]] == ["alpha.png"]
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
+def test_generic_mount_entries_read_kinds_from_files_and_folders(tmp_path: Path) -> None:
+    root = tmp_path / "library"
+    seed(
+        root,
+        {
+            "photo.png": b"png",
+            "voice.wav": b"wav",
+            "chair.glb": b"glb",
+            "points.ply": b"ply",
+            "notes.txt": b"one\ntwo\n",
+            "saved.latent": b"latent",
+            "checkpoints/sdxl/base.safetensors": b"checkpoint",
+            "loras/style.safetensors": b"lora",
+            "unet/flux.gguf": b"diffusion",
+            "loose.ckpt": b"unknown",
+            "upscale_models/x4.pth": b"upscaler",
+            "decoder.safetensors": b"vae",
+            "archive.zip": b"zip",
+        },
+    )
+    seed(tmp_path / "vae", {"decoder.safetensors": b"vae"})
+    table = MountTable(tmp_path / "snap.json")
+    table.add(MountDef(id="library", path=root))
+    table.add(MountDef(id="vae", path=tmp_path / "vae", kind="model/vae"))
+    table.scan("library")
+    table.scan("vae")
+
+    async def scenario() -> None:
+        client = await make_client(MountService(table))
+        body = await (await client.get("/api/mounts/library/entries")).json()
+        kinds = {row["name"]: row.get("kind") for row in body["entries"]}
+        assert kinds == {
+            "photo.png": "media/image",
+            "voice.wav": "media/audio",
+            "chair.glb": "media/model3d",
+            "points.ply": "media/model3d",
+            "notes.txt": "document/text",
+            "saved.latent": "data/latent",
+            "base.safetensors": "model/checkpoint",
+            "style.safetensors": "model/lora",
+            "flux.gguf": "model/diffusion",
+            "loose.ckpt": "model/other",
+            "x4.pth": "model/upscaler",
+            # A plain copy of a file in a typed model folder reads that folder's kind.
+            "decoder.safetensors": "model/vae",
+            "archive.zip": None,
+        }
+        models = await (
+            await client.get(
+                "/api/mounts/library/entries", params={"kind": "model/lora", "folders": "true"}
+            )
+        ).json()
+        assert [row["name"] for row in models["entries"]] == ["style.safetensors"]
+        assert models["folderCounts"] == {
+            "checkpoints": 0,
+            "loras": 1,
+            "unet": 0,
+            "upscale_models": 0,
+        }
+        listed = await (await client.get("/api/mounts")).json()
+        row = next(row for row in listed["mounts"] if row["id"] == "library")
+        assert row["kinds"] == [
+            "data/latent",
+            "document/text",
+            "media/audio",
+            "media/image",
+            "media/model3d",
+            "model/checkpoint",
+            "model/diffusion",
+            "model/lora",
+            "model/other",
+            "model/upscaler",
+            "model/vae",
         ]
         await client.close()
 
@@ -1232,6 +1958,8 @@ def test_mount_entries_cursor_binds_every_filter(tmp_path: Path) -> None:
             {**base, "path": "models/deep", "cursor": cursor},
             {**base, "recursive": "false", "cursor": cursor},
             {**base, "q": "dog", "cursor": cursor},
+            {**base, "sort": "newest", "cursor": cursor},
+            {**base, "sort": "name", "cursor": cursor},
         )
         for params in mismatches:
             resp = await client.get("/api/mounts/mixed/entries", params=params)
@@ -1521,6 +2249,217 @@ def test_helper_project_edit_after_shared_model_location_change(
                 await client.close()
 
         run_scenario(scenario())
+
+
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("shared", [False, True])
+def test_mount_access_updates_refuse_stale_and_selected_then_persist(
+    tmp_path: Path, restart: bool, shared: bool
+) -> None:
+    config = tmp_path / "mounts.toml"
+    mounts = tuple(MountDef(name, tmp_path / name, "readwrite") for name in ("first", "second"))
+    config.write_text(dump_mounts(mounts, output_mount="first"))
+    table = MountTable(output_mount="first", index_root=tmp_path / "indexes")
+    for mount in mounts:
+        mount.path.mkdir()
+        table.add(mount)
+        table.scan(mount.id)
+    helper = LibraryClient(tmp_path / "library") if shared else None
+    if helper is not None:
+        MountConfiguration.load(helper).save(mounts, output_mount="first")
+    service = MountService(
+        table, config, allow_changes=True, restart_for_changes=restart, library=helper
+    )
+
+    async def scenario() -> None:
+        client = await make_client(service)
+        try:
+            state = await (await client.get("/api/mounts")).json()
+            revision = state["revision"]
+            refused = await client.put(
+                "/api/mounts/first/access", json={"mode": "read", "revision": revision}
+            )
+            assert refused.status == 409
+            assert "replacement" in (await refused.json())["error"]
+            response = await client.put(
+                "/api/mounts/second/access", json={"mode": "read", "revision": revision}
+            )
+            assert response.status == 200, await response.text()
+            changed = await response.json()
+            assert {row["id"]: row["mode"] for row in changed["mounts"]} == {
+                "first": "readwrite",
+                "second": "read",
+            }
+            assert changed["revision"] != revision
+            stale = await client.put(
+                "/api/mounts/second/access", json={"mode": "readwrite", "revision": revision}
+            )
+            assert stale.status == 409
+            persisted = (
+                MountConfiguration.load(helper).mounts
+                if helper is not None
+                else load_mounts(config)
+            )
+            assert {mount.id: mount.mode for mount in persisted}["second"] == "read"
+            restored_table = MountTable(output_mount="first")
+            for mount in persisted:
+                restored_table.add(mount)
+            restored = MountService(restored_table, config, library=helper)
+            restored_state = restored.project_response("default")
+            restored_rows = cast(list[dict[str, object]], restored_state["mounts"])
+            assert {row["id"]: row["mode"] for row in restored_rows} == {
+                "first": "readwrite",
+                "second": "read",
+            }
+            response = await client.put(
+                "/api/mounts/second/access",
+                json={"mode": "readwrite", "revision": changed["revision"]},
+            )
+            assert response.status == 200
+            persisted = (
+                MountConfiguration.load(helper).mounts
+                if helper is not None
+                else load_mounts(config)
+            )
+            assert {mount.id: mount.mode for mount in persisted} == {
+                "first": "readwrite",
+                "second": "readwrite",
+            }
+            revision = (await response.json())["revision"]
+            peer_mounts = tuple(
+                replace(mount, priority=37) if mount.id == "first" else mount for mount in persisted
+            )
+            if helper is not None:
+                MountConfiguration.load(helper).save(peer_mounts, output_mount="first")
+            else:
+                config.write_text(dump_mounts(peer_mounts, output_mount="first"))
+            refused = await client.put(
+                "/api/mounts/second/access", json={"mode": "read", "revision": revision}
+            )
+            assert refused.status == 409
+            persisted = (
+                MountConfiguration.load(helper).mounts
+                if helper is not None
+                else load_mounts(config)
+            )
+            assert {mount.id: (mount.mode, mount.priority) for mount in persisted} == {
+                "first": ("readwrite", 37),
+                "second": ("readwrite", 0),
+            }
+            if helper is None:
+                config.unlink()
+                refused = await client.put(
+                    "/api/mounts/second/access", json={"mode": "read", "revision": revision}
+                )
+                assert refused.status == 409
+                assert not config.exists()
+        finally:
+            await service.close()
+            await client.close()
+            if helper is not None:
+                helper.close()
+
+    run_scenario(scenario())
+
+
+def test_access_change_during_scan_keeps_catalog_readable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import dinkster_assets.library as library_module
+
+    root = tmp_path / "input"
+    seed(root, {"source.txt": b"retained contents"})
+    service = MountService(
+        MountTable(index_root=tmp_path / "indexes"), tmp_path / "mounts.toml", allow_changes=True
+    )
+    entered, release = Event(), Event()
+
+    def held_digest(path: Path):
+        entered.set()
+        assert release.wait(10)
+        return real_digest_file_with_record(path)
+
+    monkeypatch.setattr(library_module, "digest_file_with_record", held_digest)
+
+    async def scenario() -> None:
+        client = await make_client(service)
+        ws = await client.ws_connect("/api/events?clientId=scan-access")
+        try:
+            added = await client.post(
+                "/api/mounts", json={"id": "input", "path": str(root), "mode": "readwrite"}
+            )
+            assert added.status == 201
+            assert await asyncio.to_thread(entered.wait, 10)
+            state = await (await client.get("/api/mounts")).json()
+            changed = await client.put(
+                "/api/mounts/input/access", json={"mode": "read", "revision": state["revision"]}
+            )
+            assert changed.status == 200
+            release.set()
+            async with asyncio.timeout(10):
+                while True:
+                    state = await (await client.get("/api/mounts")).json()
+                    if state["mounts"][0]["state"] == "ready":
+                        break
+                    await ws.receive_json()
+            assert state["mounts"][0]["mode"] == "read"
+            assert service.table.ref("mounts/input/source.txt").read_bytes() == b"retained contents"
+        finally:
+            release.set()
+            await ws.close()
+            await service.close()
+            await client.close()
+
+    run_scenario(scenario())
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX directory permission fixture")
+def test_unwritable_mount_refuses_add_and_keeps_existing_files_readable(tmp_path: Path) -> None:
+    if sys.platform != "win32" and os.geteuid() == 0:
+        pytest.skip("run as an unprivileged user to exercise actual write refusal")
+    root = tmp_path / "readonly"
+    root.mkdir()
+    (root / "kept.txt").write_bytes(b"readable content")
+    root.chmod(0o555)
+    snapshot = tmp_path / "snapshot.json"
+    table = MountTable(snapshot, index_root=tmp_path / "indexes", output_mount="existing")
+    table.add(MountDef("existing", root, "readwrite"))
+    table.scan("existing")
+    service = MountService(table, tmp_path / "mounts.toml", allow_changes=True)
+
+    async def scenario() -> None:
+        client = await make_client(service)
+        try:
+            with pytest.raises(PermissionError):
+                (root / "not-created.txt").write_bytes(b"denied")
+            refused = await client.post(
+                "/api/mounts", json={"id": "new", "path": str(root), "mode": "readwrite"}
+            )
+            assert refused.status == 400
+            assert "Cannot save here" in (await refused.json())["error"]
+            state = await (await client.get("/api/mounts")).json()
+            assert [row["id"] for row in state["mounts"]] == ["existing"]
+            assert state["mounts"][0]["state"] == "ready"
+            assert "Permission denied" in state["mounts"][0]["saveError"]
+            assert state["outputMount"] is None
+            assert table.ref("mounts/existing/kept.txt").read_bytes() == b"readable content"
+            for authority in (table, MountSnapshotWriter(snapshot)):
+                with pytest.raises(AssetError, match="Cannot save here"):
+                    authority.writable_root("existing")
+            refused = await client.put("/api/mounts/output", json={"id": "existing"})
+            assert refused.status == 400
+            root.chmod(0o755)
+            table.scan("existing")
+            recovered = await (await client.get("/api/mounts")).json()
+            assert "saveError" not in recovered["mounts"][0]
+            assert recovered["outputMount"] == "existing"
+            assert MountSnapshotWriter(snapshot).writable_root("existing") == root
+        finally:
+            root.chmod(0o755)
+            await service.close()
+            await client.close()
+
+    run_scenario(scenario())
 
 
 def test_output_mount_selection_is_persisted_and_published(tmp_path: Path) -> None:
@@ -1864,12 +2803,13 @@ def test_project_asset_routes_require_live_library_projects(
             registered = await client.post("/api/projects", json={"id": "film"})
             assert registered.status == 200
             settings = await (await client.get("/api/models/settings")).json()
-            for project, available in (("film", True), ("missing", False), ("film", False)):
+            for project, available in (("film", True), ("missing", False)):
                 requests = (
                     ("GET", f"/api/mounts?project={project}", None),
                     ("GET", f"/api/mounts/locations?project={project}", None),
                     ("GET", f"/api/mounts/input/list?project={project}", None),
                     ("GET", f"/api/mounts/input/entries?project={project}", None),
+                    ("GET", f"/api/mounts/entries?project={project}", None),
                     (
                         "POST",
                         "/api/mounts/resolve-path",
@@ -1903,10 +2843,7 @@ def test_project_asset_routes_require_live_library_projects(
                     )
                     if not available:
                         assert "project is unavailable" in await response.text()
-                if available:
-                    deleted = await client.delete("/api/projects/film", json={"revision": 1})
-                    assert deleted.status == 200
-                else:
+                if not available:
                     for method, path, body in (
                         (
                             "POST",
@@ -1966,6 +2903,7 @@ def test_project_folder_paths_and_mutations_require_operator(tmp_path: Path) -> 
                     assert str(tmp_path) not in await response.text()
                 for method, path, body in (
                     ("GET", "/api/mounts/locations", None),
+                    ("POST", "/api/mounts/locations", {"digests": []}),
                     ("GET", "/api/models/settings", None),
                     ("PUT", "/api/models/settings", {}),
                     ("PUT", "/api/models/locations/models/projects/default", {"enabled": True}),
@@ -2050,6 +2988,428 @@ def test_operator_default_import_destination_matches_upload_and_survives_revocat
     run_scenario(scenario())
 
 
+def test_project_input_choices_route_uploads_and_survive_restart(tmp_path: Path) -> None:
+    from dinkster_assets import MountConfiguration
+    from dinkster_library import LibraryClient
+    from dinkster_server.projects import add_project_routes
+
+    root = tmp_path / "library"
+    mounts = tuple(
+        MountDef(name, tmp_path / name, "read" if name == "reference" else "readwrite")
+        for name in ("imports", "renders", "reference")
+    )
+    for mount in mounts:
+        mount.path.mkdir()
+
+    async def scenario() -> None:
+        for restarted in (False, True):
+            with LibraryClient(root) as helper:
+                if not restarted:
+                    MountConfiguration.load(helper).save(mounts, output_mount="renders")
+                table = MountTable()
+                service = MountService(table, library=helper, allow_changes=True)
+                for mount in mounts:
+                    table.scan(mount.id)
+                library = ServerLibrary(
+                    vault=AssetVault(root / "vault"),
+                    store=LibraryStore(helper),
+                    local_resolver=table,
+                    project_folders_for=service.project_context,
+                    upload_writer=AssetWriter(table),
+                    import_mount=lambda project, folders=service.projects: (
+                        folders.input(project, "imports") or "imports"
+                    ),
+                )
+                app = create_app(make_engine, SCHEMAS, library=library)
+                add_project_routes(app, helper, engine_version="0.0.18")
+                add_mount_routes(app, service)
+                async with TestClient(TestServer(app)) as client:
+                    if not restarted:
+                        for project in ("film", "portrait"):
+                            response = await client.post(
+                                "/api/projects",
+                                json={"id": project, "filesFolder": str(tmp_path / project)},
+                            )
+                            assert response.status == 200, await response.text()
+                            await wait_for_state(
+                                client, f"{project}-input", "ready", project=project
+                            )
+                            response = await client.post(
+                                "/api/assets",
+                                params={"scope": "local", "project": project, "name": "first.txt"},
+                                data=b"first " + project.encode(),
+                            )
+                            assert response.status == 201, await response.text()
+                            assert (
+                                tmp_path / project / "input" / "first.txt"
+                            ).read_bytes() == b"first " + project.encode()
+                            response = await client.put(
+                                f"/api/mounts/projects/{project}",
+                                json={
+                                    "mounts": [f"{project}-input", "renders"],
+                                    "outputMount": "renders",
+                                    "inputMount": f"{project}-input",
+                                },
+                            )
+                            assert response.status == 200, await response.text()
+                            response = await client.put(
+                                f"/api/mounts/projects/{project}",
+                                json={
+                                    "mounts": ["renders", f"{project}-input"],
+                                    "outputMount": "renders",
+                                },
+                            )
+                            assert response.status == 200, await response.text()
+                            response = await client.put(
+                                f"/api/mounts/projects/{project}",
+                                json={"mounts": ["renders"], "outputMount": "renders"},
+                            )
+                            assert response.status == 400, await response.text()
+                            response = await client.post(
+                                "/api/assets",
+                                params={"scope": "local", "project": project, "name": "source.txt"},
+                                data=project.encode(),
+                            )
+                            assert response.status == 201, await response.text()
+                            assert (
+                                tmp_path / project / "input" / "source.txt"
+                            ).read_bytes() == project.encode()
+                        for destination in ("reference", "unknown", "portrait-input"):
+                            response = await client.put(
+                                "/api/mounts/projects/film",
+                                json={
+                                    "mounts": ["film-input", "renders", "reference"],
+                                    "outputMount": "renders",
+                                    "inputMount": destination,
+                                },
+                            )
+                            assert response.status == 400, await response.text()
+                    else:
+                        for project in ("film", "portrait"):
+                            await wait_for_state(
+                                client, f"{project}-input", "ready", project=project
+                            )
+                            locations = await (
+                                await client.get(
+                                    "/api/mounts/locations", params={"project": project}
+                                )
+                            ).json()
+                            assert locations["importMount"] == f"{project}-input"
+                            settings = await (
+                                await client.get("/api/mounts", params={"project": project})
+                            ).json()
+                            assert settings["importMount"] == f"{project}-input"
+                        response = await client.put(
+                            "/api/mounts/projects/portrait",
+                            json={
+                                "mounts": ["film-input", "renders"],
+                                "outputMount": "renders",
+                                "inputMount": "film-input",
+                            },
+                        )
+                        assert response.status == 200, await response.text()
+                        response = await client.post(
+                            "/api/assets",
+                            params={"scope": "local", "project": "portrait", "name": "source.txt"},
+                            data=b"portrait",
+                        )
+                        assert response.status == 201, await response.text()
+                        assert (
+                            tmp_path / "film" / "input" / "source_00001.txt"
+                        ).read_bytes() == b"portrait"
+                        assert (tmp_path / "film" / "input" / "source.txt").read_bytes() == b"film"
+                        assert (await client.delete("/api/mounts/film-input")).status == 200
+                        response = await client.post(
+                            "/api/assets",
+                            params={"scope": "local", "project": "portrait", "name": "refused.txt"},
+                            data=b"refused",
+                        )
+                        assert response.status == 403, await response.text()
+                        assert not (tmp_path / "imports" / "refused.txt").exists()
+                        assert not (tmp_path / "renders" / "refused.txt").exists()
+                await service.close()
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("limited", (False, True))
+@pytest.mark.parametrize("streaming", (False, True))
+def test_native_file_import_copies_with_upload_policy_and_operator_authority(
+    tmp_path: Path, limited: bool, streaming: bool
+) -> None:
+    import io
+
+    import numpy as np
+    from dinkster_assets import LATENT_MEDIA_TYPE
+    from dinkster_server.auth import Principal, StaticBearerAuthenticator
+    from PIL import Image
+    from safetensors.numpy import save
+
+    source = tmp_path / "outside-mounts.bin"
+    data = b"native source\n" * 700_000
+    source.write_bytes(data)
+    encoded = io.BytesIO()
+    Image.new("RGB", (3, 2), (19, 37, 89)).save(encoded, "PNG")
+    image = encoded.getvalue()
+    image_source = tmp_path / "outside-mounts.png"
+    image_source.write_bytes(image)
+    latent = save({"latent_tensor": np.array([1.25], dtype=np.float32)})
+    latent_source = tmp_path / "outside-mounts.latent"
+    latent_source.write_bytes(latent)
+    small = bytes(range(63))
+    small_source = tmp_path / "below-limit.bin"
+    small_source.write_bytes(small)
+    imports = tmp_path / "imports"
+    imports.mkdir()
+    table = MountTable(index_root=tmp_path / "indexes")
+    table.add(MountDef("imports", imports, "readwrite"))
+    table.scan("imports")
+    service = MountService(table, allow_changes=True)
+    store = LibraryStore(tmp_path / "catalog.sqlite")
+
+    async def scenario() -> None:
+        library = ServerLibrary(
+            vault=AssetVault(tmp_path / "vault"),
+            store=store,
+            local_resolver=table,
+            project_folders_for=service.project_context,
+            upload_writer=AssetWriter(table),
+            upload_limits={
+                "generic": 64,
+                "media/image": len(image) - 1,
+                "data/latent": len(latent) - 1,
+            }
+            if limited
+            else None,
+        )
+        app = create_app(
+            make_engine,
+            SCHEMAS,
+            library=library,
+            authenticator=StaticBearerAuthenticator(
+                {
+                    "operator": Principal(
+                        "operator",
+                        {"local": frozenset({"settings:write", "assets:write", "assets:read"})},
+                    ),
+                    "writer": Principal("writer", {"local": frozenset({"assets:write"})}),
+                }
+            ),
+        )
+        add_mount_routes(app, service)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            for native, body, media_type, kind in (
+                (source, data, "application/octet-stream", None),
+                (small_source, small, "application/octet-stream", None),
+                (image_source, image, "image/png", "media/image"),
+                (latent_source, latent, LATENT_MEDIA_TYPE, "data/latent"),
+            ):
+                params = {"scope": "local", "name": native.name}
+                if kind is not None:
+                    params["kind"] = kind
+                payload = {"path": str(native), "mediaType": media_type}
+                url = "/api/mounts/import-file"
+                response = await client.post(
+                    url, params=params, json=payload, headers={"Authorization": "Bearer writer"}
+                )
+                assert response.status == 403
+                service.allow_changes = False
+                locations = await client.get(
+                    "/api/mounts/locations", headers={"Authorization": "Bearer operator"}
+                )
+                assert locations.status == 200, await locations.text()
+                assert (await locations.json())["importProgress"] is False
+                response = await client.post(
+                    url, params=params, json=payload, headers={"Authorization": "Bearer operator"}
+                )
+                assert response.status == 403
+                service.allow_changes = True
+                locations = await client.get(
+                    "/api/mounts/locations", headers={"Authorization": "Bearer operator"}
+                )
+                assert locations.status == 200, await locations.text()
+                assert (await locations.json())["importProgress"] is True
+                response = await client.post(
+                    url,
+                    params=params,
+                    json=payload,
+                    headers={
+                        "Authorization": "Bearer operator",
+                        **({"Accept": "application/x-ndjson"} if streaming else {}),
+                    },
+                )
+                if limited and native != small_source:
+                    if streaming:
+                        assert response.status == 200, await response.text()
+                        events = [json.loads(line) for line in (await response.text()).splitlines()]
+                        assert events[-1]["type"] == "result"
+                        assert events[-1]["status"] == 413
+                    else:
+                        assert response.status == 413, await response.text()
+                    assert not (imports / native.name).exists()
+                    assert library.vault.resolve(digest_bytes(body)) is None
+                    assert native.read_bytes() == body
+                    continue
+                assert response.status == (200 if streaming else 201), await response.text()
+                assert str(tmp_path) not in await response.text()
+                if streaming:
+                    events = [json.loads(line) for line in (await response.text()).splitlines()]
+                    assert events[-1]["type"] == "result"
+                    assert events[-1]["status"] == 201
+                    result = events[-1]["body"]
+                    copying = [
+                        event["received"] for event in events[:-1] if event["phase"] == "copying"
+                    ]
+                    assert copying[0] == 0 and copying[-1] == len(body)
+                    assert copying == sorted(copying)
+                    assert all(event["total"] == len(body) for event in events[:-1])
+                    assert events[-2]["phase"] == "publishing"
+                else:
+                    result = await response.json()
+                assert result["asset"] == {
+                    "digest": digest_bytes(body),
+                    "name": native.name,
+                    "size": len(body),
+                    "mediaType": media_type,
+                    "virtualPath": "" if kind == "data/latent" else f"mounts/imports/{native.name}",
+                }
+                if kind == "data/latent":
+                    stored = library.vault.resolve(digest_bytes(body))
+                    assert stored is not None and stored.read_bytes() == body
+                else:
+                    assert (imports / native.name).read_bytes() == body
+                if kind is not None:
+                    assert store.media_grant("local", digest_bytes(body), kind) is not None
+                assert native.read_bytes() == body
+            if streaming:
+                response = await client.post(
+                    "/api/mounts/import-file",
+                    params={"scope": "local", "name": "invalid.bin", "unknown": "value"},
+                    json={"path": str(small_source), "mediaType": "application/octet-stream"},
+                    headers={"Authorization": "Bearer operator", "Accept": "application/x-ndjson"},
+                )
+                events = [json.loads(line) for line in (await response.text()).splitlines()]
+                assert response.status == 200
+                assert len(events) == 1 and events[0]["type"] == "result"
+                assert events[0]["status"] == 400
+                assert not (imports / "invalid.bin").exists()
+            response = await client.post(
+                "/api/mounts/import-file",
+                params={"scope": "local", "name": "not-a-file.bin"},
+                json={"path": str(tmp_path), "mediaType": "application/octet-stream"},
+                headers={"Authorization": "Bearer operator"},
+            )
+            assert response.status == 400
+            assert str(tmp_path) not in await response.text()
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("latent", (False, True))
+def test_native_import_disconnect_before_publication_leaves_no_asset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, latent: bool
+) -> None:
+    import numpy as np
+    from aiohttp import web
+    from aiohttp.web_protocol import RequestHandler
+    from safetensors.numpy import save
+
+    data = (
+        save({"latent_tensor": np.array([2.5], dtype=np.float32)}) if latent else b"uncopied file"
+    )
+    source = tmp_path / "source.bin"
+    source.write_bytes(data)
+    imports = tmp_path / "imports"
+    imports.mkdir()
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    table = MountTable(index_root=tmp_path / "indexes")
+    table.add(MountDef("imports", imports, "readwrite"))
+    table.scan("imports")
+    service = MountService(table, allow_changes=True)
+    store = LibraryStore(tmp_path / "catalog.sqlite")
+
+    async def scenario() -> None:
+        disconnected = asyncio.Event()
+        completed = asyncio.Event()
+        connection_lost = RequestHandler.connection_lost
+
+        def closed(handler: RequestHandler, exc: Exception | None) -> None:
+            connection_lost(handler, exc)
+            disconnected.set()
+
+        monkeypatch.setattr(RequestHandler, "connection_lost", closed)
+
+        @web.middleware
+        async def completion(
+            request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
+        ) -> web.StreamResponse:
+            try:
+                return await handler(request)
+            finally:
+                completed.set()
+
+        library = ServerLibrary(
+            vault=AssetVault(tmp_path / "vault"),
+            store=store,
+            local_resolver=table,
+            project_folders_for=service.project_context,
+            upload_writer=AssetWriter(table),
+            upload_limits=None,
+            upload_staging_root=staging,
+        )
+        app = create_app(make_engine, SCHEMAS, library=library)
+        app.middlewares.append(completion)
+        add_mount_routes(app, service)
+        async with TestClient(TestServer(app)) as client:
+            assert client.server.runner is not None and client.server.runner.server is not None
+            # Exercise disconnect detection without the test server cancelling the handler.
+            client.server.runner.server.handler_cancellation = False
+            existing_files = set(imports.iterdir())
+            await library.media_ingest_lock.acquire()
+            try:
+                response = await client.post(
+                    "/api/mounts/import-file",
+                    params={
+                        "scope": "local",
+                        "name": "stopped.bin",
+                        **({"kind": "data/latent"} if latent else {}),
+                    },
+                    json={"path": str(source), "mediaType": "application/octet-stream"},
+                    headers={"Accept": "application/x-ndjson"},
+                )
+                async with asyncio.timeout(5):
+                    while True:
+                        line = await response.content.readline()
+                        assert line
+                        event = json.loads(line)
+                        if event["type"] == "progress" and event["received"] == len(data):
+                            break
+                response.close()
+                await asyncio.wait_for(disconnected.wait(), timeout=5)
+            finally:
+                library.media_ingest_lock.release()
+            await asyncio.wait_for(completed.wait(), timeout=5)
+            assert list(staging.iterdir()) == []
+            assert set(imports.iterdir()) == existing_files
+            assert store.query_assets("local", limit=10) == []
+            assert library.vault.resolve(digest_bytes(data)) is None
+            assert source.read_bytes() == data
+            response = await client.post(
+                "/api/mounts/import-file",
+                params={"scope": "local", "name": "kept.bin"},
+                json={"path": str(source), "mediaType": "application/octet-stream"},
+            )
+            assert response.status == 201, await response.text()
+            assert (imports / "kept.bin").read_bytes() == data
+
+    run_scenario(scenario())
+
+
 def test_operator_asset_locations_verify_scoped_project_content(tmp_path: Path) -> None:
     table = MountTable()
     seed(tmp_path / "imports", {"first.bin": b"first", "other.bin": b"other"})
@@ -2096,6 +3456,8 @@ def test_operator_asset_locations_verify_scoped_project_content(tmp_path: Path) 
             assert response.status == 201
             uploaded = await response.json()
             body = await locations(scope="local", digest=uploaded["digest"])
+            assert "mounts" not in body
+            assert "activeMounts" not in body
             assert body["locations"] == [
                 {
                     "storage": "mount",
@@ -2104,6 +3466,40 @@ def test_operator_asset_locations_verify_scoped_project_content(tmp_path: Path) 
                     "path": str(tmp_path / "imports" / "just-uploaded.bin"),
                 }
             ]
+
+            batch_response = await client.post(
+                "/api/mounts/locations",
+                json={
+                    "scope": "local",
+                    "project": "default",
+                    "digests": [uploaded["digest"], first.digest, uploaded["digest"]],
+                },
+            )
+            assert batch_response.status == 200
+            assert batch_response.headers["Cache-Control"] == "no-store"
+            batch_body = await batch_response.json()
+            assert set(batch_body) == {"locationsByDigest"}
+            assert batch_body["locationsByDigest"][uploaded["digest"]] == body["locations"]
+            assert batch_body["locationsByDigest"][first.digest] == [
+                {"storage": "vault", "path": str(vault.resolve(first.digest))},
+                {
+                    "storage": "mount",
+                    "mount": "imports",
+                    "virtualPath": first.virtual_path,
+                    "path": str(tmp_path / "imports" / "first.bin"),
+                },
+            ]
+            for bad_payload in (
+                {"digests": "not-a-list"},
+                {"digests": ["bad"]},
+                {"digests": [], "extra": True},
+            ):
+                bad_batch = await client.post("/api/mounts/locations", json=bad_payload)
+                assert bad_batch.status == 400
+            bad_query_batch = await client.post(
+                "/api/mounts/locations", params={"digest": first.digest}, json={"digests": []}
+            )
+            assert bad_query_batch.status == 400
 
             body = await locations(scope="local", digest=first.digest)
             assert body["vault"] == str(vault.root)
@@ -2586,6 +3982,241 @@ def test_resolve_path_rechecks_live_authority_and_reports_storage_errors(
         finally:
             release.set()
             await pending
+            await client.close()
+
+    run_scenario(scenario())
+
+
+def test_mounts_list_warm_cache_and_invalidation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "models"
+    seed(root, {"a.safetensors": b"alpha", "nested/b.safetensors": b"bravo"})
+    table = MountTable(tmp_path / "snapshot.json")
+    table.add(MountDef("models", root, kind="model/diffusion"))
+    table.scan("models")
+
+    async def scenario() -> None:
+        service = MountService(table, allow_changes=True)
+        client = await make_client(service)
+        try:
+            first = await client.get("/api/mounts")
+            assert first.status == 200
+            first_body = await first.json()
+            assert first_body["mounts"][0]["folderSize"]["files"] == 2
+            assert first_body["mounts"][0]["kinds"] == ["model/diffusion"]
+
+            scandir_calls = 0
+            real_scandir = os.scandir
+
+            def counting_scandir(path: int | str | os.PathLike[str]):
+                nonlocal scandir_calls
+                scandir_calls += 1
+                return real_scandir(path)
+
+            with monkeypatch.context() as patched:
+                patched.setattr(os, "scandir", counting_scandir)
+                if real_scandir in os.supports_fd:
+                    patched.setattr(os, "supports_fd", os.supports_fd | {counting_scandir})
+                warm = await client.get("/api/mounts")
+                assert warm.status == 200
+                assert await warm.json() == first_body
+                if sys.platform == "linux":
+                    assert scandir_calls == 0
+
+            (root / "nested" / "c.safetensors").write_bytes(b"charlie")
+            after_write = await client.get("/api/mounts")
+            assert after_write.status == 200
+            after_body = await after_write.json()
+            assert after_body["mounts"][0]["folderSize"]["files"] == 3
+            assert after_body["mounts"][0]["folderSize"]["bytes"] == 17
+
+            other = tmp_path / "other"
+            seed(other, {"photo.png": b"png"})
+            added = await client.post("/api/mounts", json={"id": "other", "path": str(other)})
+            assert added.status == 201
+            after_add = await (await client.get("/api/mounts")).json()
+            assert {row["id"] for row in after_add["mounts"]} == {"models", "other"}
+        finally:
+            await service.close()
+            await client.close()
+
+    run_scenario(scenario())
+
+
+def test_project_folder_names_follow_renames_without_changing_mounts(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        with LibraryClient(tmp_path / "library") as helper:
+            legacy_id = "p-952187ef-32b1-4fad-85aa-0eb7f32d530e-input"
+            legacy_path = tmp_path / "mp4-drop-check-2031" / "input"
+            legacy_path.mkdir(parents=True)
+            MountConfiguration.load(helper).save(
+                (
+                    MountDef("film-output", tmp_path / "other"),
+                    MountDef(legacy_id, legacy_path),
+                )
+            )
+            parent = tmp_path / "film"
+            (parent / "input").mkdir(parents=True)
+            helper.call("projects.register", id="film", name="KiryuAnims", filesFolder=str(parent))
+            service = MountService(MountTable(), library=helper, allow_changes=True)
+            client = await make_client(service)
+            try:
+                first = await (await client.get("/api/mounts?project=film")).json()
+                rows = {row["id"]: row for row in first["mounts"]}
+                assert rows["film-output-2"]["name"] == "KiryuAnims output"
+                assert rows["film-input"]["name"] == "KiryuAnims input"
+                assert "name" not in rows["film-output"]
+                helper.call("projects.patch", id="film", revision=1, patch={"name": "Night shots"})
+                renamed = await (await client.get("/api/mounts?project=film")).json()
+                changed = {row["id"]: row for row in renamed["mounts"]}
+                assert changed["film-output-2"]["name"] == "Night shots output"
+                assert changed["film-input"]["name"] == "Night shots input"
+                assert changed.keys() == rows.keys()
+                assert renamed["outputMount"] == first["outputMount"] == "film-output-2"
+                assert renamed["inputMount"] == first["inputMount"] == "film-input"
+                assert service.table.get("film-output-2") == MountDef(
+                    "film-output-2", parent / "output", "readwrite"
+                )
+                assert service.table.get("film-input") == MountDef(
+                    "film-input", parent / "input", "readwrite"
+                )
+                preview = helper.call("projects.removal", id="film")
+                folders = cast("list[dict[str, object]]", preview["folders"])
+                assert {row["name"] for row in folders} == {
+                    "Night shots input",
+                    "Night shots output",
+                }
+                helper.call("projects.delete", id="film", revision=2)
+                anonymous = tmp_path / "p-9f6ea9ef-237c-4c89-a41e-b5ef3fc028d6"
+                helper.call(
+                    "projects.register", id="deleted", name="Old name", filesFolder=str(anonymous)
+                )
+                helper.call("projects.delete", id="deleted", revision=1)
+                orphaned = await (await client.get("/api/mounts/removal")).json()
+                orphan_rows = {row["id"]: row for row in orphaned["folders"]}
+                assert orphan_rows["film-input"].get("name") == "film input"
+                assert orphan_rows["film-output-2"].get("name") == "film output"
+                assert orphan_rows["deleted-input"].get("name") == "Deleted project input"
+                assert orphan_rows["deleted-output"].get("name") == "Deleted project output"
+                assert orphan_rows[legacy_id].get("name") == "mp4-drop-check-2031 input"
+                assert orphan_rows["film-output"]["name"] == "film-output"
+                for mount in ("film-input", "film-output-2", "deleted-input", "deleted-output"):
+                    assert orphan_rows[mount]["usedBy"] == []
+                assert orphan_rows[legacy_id]["createdByProject"] is None
+                assert service.table.get("film-input") == MountDef(
+                    "film-input", parent / "input", "readwrite"
+                )
+            finally:
+                await service.close()
+                await client.close()
+
+    run_scenario(scenario())
+
+
+def test_mount_entries_kind_prefix_filter(tmp_path: Path) -> None:
+    diff_root = tmp_path / "diffusion"
+    lora_root = tmp_path / "loras"
+    img_root = tmp_path / "images"
+    seed(diff_root, {"base.safetensors": b"d"})
+    seed(lora_root, {"style.safetensors": b"l"})
+    seed(img_root, {"photo.png": b"\x89PNG\r\n\x1a\n"})
+    table = MountTable(tmp_path / "snapshot.json")
+    table.add(MountDef("diffusion", diff_root, kind="model/diffusion"))
+    table.add(MountDef("loras", lora_root, kind="model/lora"))
+    table.add(MountDef("images", img_root))
+    table.scan("diffusion")
+    table.scan("loras")
+    table.scan("images")
+
+    async def scenario() -> None:
+        service = MountService(table)
+        client = await make_client(service)
+        try:
+            page1 = await client.get(
+                "/api/mounts/entries", params={"kind": "model/*", "limit": "1"}
+            )
+            assert page1.status == 200
+            body1 = await page1.json()
+            assert body1["total"] == 2
+            assert len(body1["entries"]) == 1
+            assert "cursor" in body1
+
+            page2 = await client.get(
+                "/api/mounts/entries",
+                params={"kind": "model/*", "limit": "1", "cursor": body1["cursor"]},
+            )
+            assert page2.status == 200
+            body2 = await page2.json()
+            assert body2["total"] == 2
+            seen = {row["virtualPath"] for row in body1["entries"] + body2["entries"]}
+            assert seen == {
+                "mounts/diffusion/base.safetensors",
+                "mounts/loras/style.safetensors",
+            }
+
+            mismatch = await client.get(
+                "/api/mounts/entries",
+                params={"kind": "model/diffusion", "limit": "1", "cursor": body1["cursor"]},
+            )
+            assert mismatch.status == 400
+
+            for bad_kind in ("/*", "model/*/extra", "MODEL/*"):
+                bad = await client.get("/api/mounts/entries", params={"kind": bad_kind})
+                assert bad.status == 400
+        finally:
+            await service.close()
+            await client.close()
+
+    run_scenario(scenario())
+
+
+def test_entries_cursor_stays_compact_across_many_mounts(tmp_path: Path) -> None:
+    """Cursor binds the mount set by digest so pagination works past HTTP line limits."""
+    table = MountTable(tmp_path / "snapshot.json")
+    for idx in range(120):
+        root = tmp_path / f"m-{idx:03d}"
+        seed(root, {f"model_{idx:03d}.safetensors": f"payload-{idx}".encode()})
+        table.add(MountDef(f"mount-library-folder-{idx:03d}", root, kind="model/lora"))
+        table.scan(f"mount-library-folder-{idx:03d}")
+
+    async def scenario() -> None:
+        service = MountService(table)
+        client = await make_client(service)
+        try:
+            page1 = await client.get(
+                "/api/mounts/entries", params={"kind": "model/*", "limit": "50"}
+            )
+            assert page1.status == 200
+            body1 = await page1.json()
+            assert body1["total"] == 120
+            assert len(body1["entries"]) == 50
+            cursor = body1["cursor"]
+            assert len(cursor) < 1024
+
+            page2 = await client.get(
+                "/api/mounts/entries",
+                params={"kind": "model/*", "limit": "50", "cursor": cursor},
+            )
+            assert page2.status == 200
+            body2 = await page2.json()
+            assert len(body2["entries"]) == 50
+            assert len(body2["cursor"]) < 1024
+
+            page3 = await client.get(
+                "/api/mounts/entries",
+                params={"kind": "model/*", "limit": "50", "cursor": body2["cursor"]},
+            )
+            assert page3.status == 200
+            body3 = await page3.json()
+            assert len(body3["entries"]) == 20
+            assert "cursor" not in body3
+            all_paths = {
+                row["virtualPath"] for row in body1["entries"] + body2["entries"] + body3["entries"]
+            }
+            assert len(all_paths) == 120
+        finally:
+            await service.close()
             await client.close()
 
     run_scenario(scenario())

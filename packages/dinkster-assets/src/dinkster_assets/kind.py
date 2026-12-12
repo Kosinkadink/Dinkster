@@ -18,6 +18,7 @@ cache keys.
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 from .identity import AssetError
 
@@ -35,6 +36,23 @@ KIND_MODEL_LORA = "model/lora"
 KIND_MODEL_VAE = "model/vae"
 KIND_MODEL_TEXT_ENCODER = "model/text-encoder"
 KIND_MODEL_EMBEDDING = "model/embedding"
+
+MODEL_EXTENSIONS = frozenset(
+    {".ckpt", ".pt", ".pt2", ".bin", ".pth", ".safetensors", ".pkl", ".sft", ".gguf", ".onnx"}
+)
+
+
+def canonical_asset_kind(kind: str) -> str:
+    return "model/upscaler" if kind == "model/upscale" else kind
+
+
+def file_asset_kind(name: str, media_type: str, mount_kind: str) -> str:
+    if mount_kind and (
+        not mount_kind.startswith("model/") or Path(name).suffix.lower() in MODEL_EXTENSIONS
+    ):
+        return canonical_asset_kind(mount_kind)
+    major = media_type.partition("/")[0]
+    return f"media/{major}" if major in {"audio", "image", "video"} else ""
 
 
 def is_asset_kind(text: str) -> bool:

@@ -33,12 +33,17 @@ Three pieces, one file:
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import glob
 import hashlib
 import json
 import logging
 import os
 import re
+import struct
+import sys
+import tempfile
 import threading
 import time
 import tomllib
@@ -54,8 +59,14 @@ from dinkster_values.asset_folders import current_asset_folders, use_asset_folde
 from .catalog import AssetEntry, FolderListing, validate_virtual_path
 from .identity import AssetError, require_digest
 from .integrity import AssetVerificationRecord, verified_local_path
-from .kind import KIND_MODEL_EMBEDDING, require_asset_kind
-from .library import INDEX_NAME, AssetScanProgress, IndexedAssetResolver, LocalAssetLibrary
+from .kind import KIND_MODEL_EMBEDDING, canonical_asset_kind, file_asset_kind, require_asset_kind
+from .library import (
+    INDEX_NAME,
+    WRITES_SIDECAR_NAME,
+    AssetScanProgress,
+    IndexedAssetResolver,
+    LocalAssetLibrary,
+)
 from .model import (
     AssetRef,
     AssetResolution,
@@ -304,6 +315,16 @@ class MountDef:
                 require_asset_kind(kind)
             except AssetError as exc:
                 raise MountsError(f"mount {self.id!r}: {exc}") from exc
+        object.__setattr__(self, "kind", canonical_asset_kind(self.kind))
+
+    def require_writable(self) -> None:
+        """Test actual create/write/remove access, including ACLs and read-only filesystems."""
+        try:
+            with tempfile.NamedTemporaryFile(prefix=".dinkster-write-", dir=self.path) as probe:
+                probe.write(b"\0")
+                probe.flush()
+        except OSError as exc:
+            raise MountsError(f"Cannot save here: {exc}") from exc
 
 
 @dataclass(frozen=True)
@@ -321,6 +342,7 @@ class ModelFileSelection:
 
     def __post_init__(self) -> None:
         require_asset_kind(self.kind)
+        object.__setattr__(self, "kind", canonical_asset_kind(self.kind))
         validate_virtual_path(self.relative)
         for alias in self.aliases:
             validate_virtual_path(alias)
@@ -621,12 +643,181 @@ class _MountRow:
         self.kind = kind
         self.state = "pending"
         self.error: str | None = None
+        self.save_error: str | None = None
         self.library: LocalAssetLibrary | None = None
         self.entry_count: int | None = None
         self.missing_entry_count: int | None = None
         self.progress: AssetScanProgress | None = None
         self.scan_started: float | None = None
         self.local_binding_capability = mount_revision_capability(mount.path)
+
+
+_IN_NONBLOCK = 0x00000800
+_IN_CLOEXEC = 0x00080000
+_IN_WATCH_MASK = (
+    0x00000002  # IN_MODIFY
+    | 0x00000004  # IN_ATTRIB
+    | 0x00000008  # IN_CLOSE_WRITE
+    | 0x00000040  # IN_MOVED_FROM
+    | 0x00000080  # IN_MOVED_TO
+    | 0x00000100  # IN_CREATE
+    | 0x00000200  # IN_DELETE
+    | 0x00000400  # IN_DELETE_SELF
+    | 0x00000800  # IN_MOVE_SELF
+)
+_IN_Q_OVERFLOW = 0x00004000
+_IN_IGNORED = 0x00008000
+_IN_EVENT_STRUCT = struct.Struct("iIII")
+_MAX_TOTAL_WATCHES = 8192
+_MAX_WATCHES_PER_ROOT = 4096
+
+
+class _DirectoryWatcher:
+    """Bounded Linux inotify watcher used to invalidate cached folder sizes.
+
+    Events are queued synchronously by the kernel before VFS syscalls return,
+    so draining the non-blocking descriptor before reading the cache observes
+    external writes, unlinks and renames without polling the filesystem.
+    Non-Linux platforms return False from ``watch_root`` so unwatched mounts
+    never serve stale cached observations.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._fd: int | None = None
+        self._libc: ctypes.CDLL | None = None
+        self._wd_to_roots: dict[int, set[tuple[int, int]]] = {}
+        self._root_to_wds: dict[tuple[int, int], set[int]] = {}
+        if sys.platform == "linux":
+            try:
+                libc = ctypes.CDLL("libc.so.6", use_errno=True)
+                libc.inotify_init1.argtypes = [ctypes.c_int]
+                libc.inotify_init1.restype = ctypes.c_int
+                libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+                libc.inotify_add_watch.restype = ctypes.c_int
+                libc.inotify_rm_watch.argtypes = [ctypes.c_int, ctypes.c_int]
+                libc.inotify_rm_watch.restype = ctypes.c_int
+                fd = int(libc.inotify_init1(_IN_NONBLOCK | _IN_CLOEXEC))
+                if fd >= 0:
+                    self._libc = libc
+                    self._fd = fd
+            except (OSError, AttributeError):
+                self._fd = None
+                self._libc = None
+
+    @property
+    def active(self) -> bool:
+        return self._fd is not None and self._libc is not None
+
+    def watch_root(self, root_identity: tuple[int, int], dirs: Sequence[Path]) -> bool:
+        with self._lock:
+            if self._fd is None or self._libc is None:
+                return False
+            if not dirs or len(dirs) > _MAX_WATCHES_PER_ROOT:
+                return False
+            self._unwatch_root_locked(root_identity)
+            added: set[int] = set()
+            for directory in dirs:
+                if len(self._wd_to_roots) >= _MAX_TOTAL_WATCHES:
+                    self._remove_root_wds_locked(root_identity, added)
+                    return False
+                raw = os.fsencode(directory)
+                wd = int(self._libc.inotify_add_watch(self._fd, raw, _IN_WATCH_MASK))
+                if wd < 0:
+                    self._remove_root_wds_locked(root_identity, added)
+                    return False
+                self._wd_to_roots.setdefault(wd, set()).add(root_identity)
+                added.add(wd)
+            self._root_to_wds[root_identity] = added
+            return True
+
+    def drain_dirty(self) -> tuple[bool, set[tuple[int, int]]]:
+        with self._lock:
+            if self._fd is None:
+                return (False, set())
+            overflow = False
+            dirty: set[tuple[int, int]] = set()
+            while True:
+                try:
+                    data = os.read(self._fd, 65536)
+                except BlockingIOError:
+                    break
+                except OSError as exc:
+                    if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                        break
+                    overflow = True
+                    break
+                if not data:
+                    break
+                offset = 0
+                total = len(data)
+                while offset + _IN_EVENT_STRUCT.size <= total:
+                    wd, mask, _cookie, name_len = _IN_EVENT_STRUCT.unpack_from(data, offset)
+                    offset += _IN_EVENT_STRUCT.size + name_len
+                    if mask & _IN_Q_OVERFLOW:
+                        overflow = True
+                        continue
+                    roots = self._wd_to_roots.get(wd)
+                    if roots:
+                        dirty.update(roots)
+                    if mask & _IN_IGNORED:
+                        removed = self._wd_to_roots.pop(wd, None)
+                        if removed:
+                            for root in removed:
+                                wds = self._root_to_wds.get(root)
+                                if wds is not None:
+                                    wds.discard(wd)
+            if overflow:
+                self._clear_locked()
+                return (True, set())
+            for root in dirty:
+                self._unwatch_root_locked(root)
+            return (False, dirty)
+
+    def unwatch_root(self, root_identity: tuple[int, int]) -> None:
+        with self._lock:
+            self._unwatch_root_locked(root_identity)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._clear_locked()
+
+    def _clear_locked(self) -> None:
+        if self._fd is not None and self._libc is not None:
+            for wd in tuple(self._wd_to_roots):
+                self._libc.inotify_rm_watch(self._fd, wd)
+        self._wd_to_roots.clear()
+        self._root_to_wds.clear()
+
+    def _remove_root_wds_locked(self, root_identity: tuple[int, int], wds: set[int]) -> None:
+        for wd in wds:
+            roots = self._wd_to_roots.get(wd)
+            if roots is not None:
+                roots.discard(root_identity)
+                if not roots:
+                    del self._wd_to_roots[wd]
+                    if self._fd is not None and self._libc is not None:
+                        self._libc.inotify_rm_watch(self._fd, wd)
+
+    def _unwatch_root_locked(self, root_identity: tuple[int, int]) -> None:
+        wds = self._root_to_wds.pop(root_identity, None)
+        if wds is not None:
+            self._remove_root_wds_locked(root_identity, wds)
+
+    def close(self) -> None:
+        with self._lock:
+            fd = self._fd
+            if fd is not None:
+                self._fd = None
+                self._wd_to_roots.clear()
+                self._root_to_wds.clear()
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def __del__(self) -> None:
+        self.close()
 
 
 class MountTable:
@@ -649,10 +840,103 @@ class MountTable:
         self._rows: dict[str, _MountRow] = {}
         self._lock = threading.RLock()
         self._snapshot_path = Path(snapshot_path) if snapshot_path is not None else None
-        self._index_root = Path(index_root) if index_root is not None else None
+        self._index_root = (
+            Path(index_root)
+            if index_root is not None
+            else self._snapshot_path.parent / "asset-indexes"
+            if self._snapshot_path is not None
+            else None
+        )
         self._output_mount = output_mount
         self._local_bindings: dict[str, tuple[MountDef, str, LocalFileSignature]] = {}
         self._model_files: tuple[ModelFileSelection, ...] = ()
+        self._catalog_version = 0
+        self._folder_size_version = 0
+        self._folder_size_cache: dict[tuple[int, int], dict[str, object]] = {}
+        self._mount_root_identity: dict[str, tuple[_MountRow, tuple[int, int]]] = {}
+        self._folder_size_watcher = _DirectoryWatcher()
+        self._entry_kinds_cache: dict[
+            tuple[tuple[str, ...], object],
+            tuple[tuple[object, ...], dict[str, str], dict[str, list[str]]],
+        ] = {}
+
+    @property
+    def catalog_version(self) -> int:
+        with self._lock:
+            return self._catalog_version
+
+    def _drain_folder_watches_locked(self) -> None:
+        overflow, dirty = self._folder_size_watcher.drain_dirty()
+        if overflow:
+            if self._folder_size_cache or self._mount_root_identity:
+                self._folder_size_cache.clear()
+                self._mount_root_identity.clear()
+                self._folder_size_version += 1
+            return
+        if dirty:
+            for ident in dirty:
+                self._folder_size_cache.pop(ident, None)
+            self._mount_root_identity = {
+                mid: pair for mid, pair in self._mount_root_identity.items() if pair[1] not in dirty
+            }
+            self._folder_size_version += 1
+
+    @property
+    def folder_size_version(self) -> int:
+        with self._lock:
+            self._drain_folder_watches_locked()
+            return self._folder_size_version
+
+    def all_mounts_watched(self, mount_ids: Sequence[str]) -> bool:
+        with self._lock:
+            if not self._folder_size_watcher.active:
+                return False
+            self._drain_folder_watches_locked()
+            for mount_id in mount_ids:
+                row = self._rows.get(mount_id)
+                if row is None or row.state != "ready":
+                    continue
+                cached = self._mount_root_identity.get(mount_id)
+                if (
+                    cached is None
+                    or cached[0] is not row
+                    or cached[1] not in self._folder_size_cache
+                ):
+                    return False
+            return True
+
+    def invalidate_folder_sizes(self, mount_id: str | None = None) -> None:
+        with self._lock:
+            if mount_id is None:
+                self._folder_size_cache.clear()
+                self._mount_root_identity.clear()
+                self._folder_size_watcher.clear()
+                self._folder_size_version += 1
+                return
+            entry = self._mount_root_identity.pop(mount_id, None)
+            if entry is not None:
+                ident = entry[1]
+                self._folder_size_cache.pop(ident, None)
+                self._folder_size_watcher.unwatch_root(ident)
+                self._mount_root_identity = {
+                    mid: pair for mid, pair in self._mount_root_identity.items() if pair[1] != ident
+                }
+            else:
+                self._folder_size_cache.clear()
+                self._mount_root_identity.clear()
+                self._folder_size_watcher.clear()
+            self._folder_size_version += 1
+
+    def _bump_catalog_locked(self, *, invalidate_sizes: str | None | bool = False) -> None:
+        self._catalog_version += 1
+        self._entry_kinds_cache.clear()
+        if invalidate_sizes is True:
+            self.invalidate_folder_sizes()
+        elif isinstance(invalidate_sizes, str):
+            self.invalidate_folder_sizes(invalidate_sizes)
+
+    def close(self) -> None:
+        self._folder_size_watcher.close()
 
     @property
     def output_mount(self) -> str | None:
@@ -669,6 +953,7 @@ class MountTable:
             if require_config and row.source != "config":
                 raise MountsError(f"mount {mount_id!r} is not persisted in mounts.toml")
             self._output_mount = mount_id
+            self._bump_catalog_locked()
         self.write_snapshot()
 
     def add(self, mount: MountDef, *, source: str = "config", kind: str = "") -> None:
@@ -676,6 +961,7 @@ class MountTable:
         A missing directory is not an add-time error - a config mount whose
         drive is unplugged should surface as a failed row, not take the
         whole server down - but a duplicate id is always a refusal."""
+        kind = canonical_asset_kind(kind)
         if kind and mount.kind and kind != mount.kind:
             raise MountsError(f"mount {mount.id!r}: conflicting purpose kinds")
         kind = kind or mount.kind
@@ -688,6 +974,7 @@ class MountTable:
             if mount.id in self._rows:
                 raise MountsError(f"mount id {mount.id!r} already exists")
             self._rows[mount.id] = _MountRow(mount, source, kind)
+            self._bump_catalog_locked(invalidate_sizes=True)
 
     def remove(self, mount_id: str) -> MountDef:
         """Drop a mount and republish the snapshot without it. Documents
@@ -702,6 +989,8 @@ class MountTable:
                 for token, registered in self._local_bindings.items()
                 if registered[0].id != mount_id
             }
+            if row is not None:
+                self._bump_catalog_locked(invalidate_sizes=mount_id)
         if row is None:
             raise MountsError(f"unknown mount: {mount_id!r}")
         self.write_snapshot()
@@ -734,6 +1023,7 @@ class MountTable:
                 for token, binding in self._local_bindings.items()
                 if binding[0].id in rows and rows[binding[0].id].mount == binding[0]
             }
+            self._bump_catalog_locked(invalidate_sizes=True)
         self.write_snapshot()
 
     def get(self, mount_id: str) -> MountDef | None:
@@ -754,6 +1044,7 @@ class MountTable:
 
     def mounts_for_kind(self, kind: str) -> tuple[str, ...]:
         """Mount ids for a semantic kind in authoritative priority order."""
+        kind = canonical_asset_kind(kind)
         with self._lock:
             return tuple(
                 row.mount.id
@@ -773,6 +1064,119 @@ class MountTable:
         every boot and never persisted."""
         with self._lock:
             return tuple(row.mount for row in self._rows.values() if row.source == "config")
+
+    def folder_sizes(self, mount_ids: Sequence[str]) -> dict[str, dict[str, object]]:
+        """Observe finished grants off-loop, sharing a one-second read budget.
+
+        Canonical-root identities let clients count alias grants once. Pending,
+        failed, replaced or incompletely observed grants have no byte count.
+        Observations covered by active directory watches are reused until a
+        watch event, scan or mount change invalidates them.
+        """
+        deadline = time.monotonic() + 1.0
+        with self._lock:
+            self._drain_folder_watches_locked()
+            rows = {mount_id: self._rows.get(mount_id) for mount_id in mount_ids}
+            cached_identities = dict(self._mount_root_identity)
+            cached_sizes = dict(self._folder_size_cache)
+        observations: dict[tuple[int, int], dict[str, object]] = {}
+        fresh_cache: dict[tuple[int, int], tuple[dict[str, object], list[Path]]] = {}
+        fresh_mount_identities: dict[str, tuple[_MountRow, tuple[int, int]]] = {}
+        result: dict[str, dict[str, object]] = {}
+        for mount_id, row in rows.items():
+            observation: dict[str, object] = {"status": "unavailable"}
+            if row is not None and row.state == "ready" and row.library is not None:
+                try:
+                    cached = cached_identities.get(mount_id)
+                    if cached is not None and cached[0] is row:
+                        ident = cached[1]
+                        cached_obs = cached_sizes.get(ident)
+                        if cached_obs is not None:
+                            current_stat = row.mount.path.stat()
+                            if (current_stat.st_dev, current_stat.st_ino) == ident:
+                                with self._lock:
+                                    if self._rows.get(mount_id) is row and row.state == "ready":
+                                        result[mount_id] = cached_obs
+                                        continue
+                    if time.monotonic() >= deadline:
+                        result[mount_id] = observation
+                        continue
+                    root = row.mount.path.resolve(strict=True)
+                    original = root.stat()
+                    identity = original.st_dev, original.st_ino
+                    if not original.st_ino:
+                        result[mount_id] = observation
+                        continue
+                    if identity in cached_sizes and identity not in observations:
+                        observations[identity] = cached_sizes[identity]
+                        fresh_mount_identities[mount_id] = (row, identity)
+                    elif identity not in observations:
+                        visited_dirs: list[Path] = []
+                        size = row.library.folder_size(
+                            deadline=deadline,
+                            visited_dirs=visited_dirs if self._folder_size_watcher.active else None,
+                        )
+                        current = row.mount.path.stat()
+                        if row.mount.path.resolve(strict=True) != root or (
+                            original.st_dev,
+                            original.st_ino,
+                        ) != (current.st_dev, current.st_ino):
+                            size = None
+                        obs: dict[str, object] = (
+                            {
+                                "status": "available",
+                                "bytes": size[0],
+                                "files": size[2],
+                                **(
+                                    {
+                                        "hardlinks": {
+                                            hashlib.sha256(
+                                                f"{device}:{inode}".encode("ascii")
+                                            ).hexdigest(): byte_count
+                                            for (device, inode), byte_count in size[1].items()
+                                        }
+                                    }
+                                    if size[1]
+                                    else {}
+                                ),
+                                "folder": hashlib.sha256(
+                                    f"{original.st_dev}:{original.st_ino}".encode("ascii")
+                                ).hexdigest(),
+                            }
+                            if size is not None
+                            else {"status": "unavailable"}
+                        )
+                        observations[identity] = obs
+                        if size is not None and visited_dirs:
+                            fresh_cache[identity] = (obs, visited_dirs)
+                            fresh_mount_identities[mount_id] = (row, identity)
+                    else:
+                        if identity in fresh_cache or identity in cached_sizes:
+                            fresh_mount_identities[mount_id] = (row, identity)
+                    observation = observations[identity]
+                except (OSError, RuntimeError):
+                    pass
+                with self._lock:
+                    if self._rows.get(mount_id) is not row or row.state != "ready":
+                        observation = {"status": "unavailable"}
+                        fresh_mount_identities.pop(mount_id, None)
+            result[mount_id] = observation
+        if fresh_cache or fresh_mount_identities:
+            with self._lock:
+                self._drain_folder_watches_locked()
+                watched_identities: set[tuple[int, int]] = set(self._folder_size_cache)
+                for ident, (obs, visited_dirs) in fresh_cache.items():
+                    if self._folder_size_watcher.watch_root(ident, visited_dirs):
+                        self._folder_size_cache[ident] = obs
+                        watched_identities.add(ident)
+                for mount_id, (row, ident) in fresh_mount_identities.items():
+                    if (
+                        ident in watched_identities
+                        and self._rows.get(mount_id) is row
+                        and row.state == "ready"
+                    ):
+                        self._mount_root_identity[mount_id] = (row, ident)
+        return result
 
     def descriptors(self) -> list[dict[str, object]]:
         """Wire rows for GET /api/mounts, sorted by id.
@@ -814,9 +1218,14 @@ class MountTable:
                         "bytesDone": progress.bytes_done,
                         "bytesTotal": progress.bytes_total,
                         "elapsedSeconds": progress.elapsed_seconds,
+                        **({"waitingForRun": True} if progress.waiting_for_run else {}),
                     }
                 if row.error is not None:
                     wire["error"] = "model root unavailable" if hidden_semantic_root else row.error
+                if row.save_error is not None:
+                    wire["saveError"] = (
+                        "Cannot save here" if hidden_semantic_root else row.save_error
+                    )
                 out.append(wire)
             return out
 
@@ -831,6 +1240,7 @@ class MountTable:
             progress.bytes_done,
             progress.bytes_total,
             max(progress.elapsed_seconds, time.monotonic() - row.scan_started),
+            progress.waiting_for_run,
         )
 
     def scan_progress(self, mount_id: str) -> AssetScanProgress | None:
@@ -859,13 +1269,25 @@ class MountTable:
             row.progress = None
             row.scan_started = time.monotonic()
             row.local_binding_capability = mount_revision_capability(row.mount.path)
+            self._bump_catalog_locked()
             logging.getLogger(__name__).info(
                 "Mount %s local binding capability: %s", mount_id, row.local_binding_capability
             )
+            self.write_snapshot()
         try:
             if not row.mount.path.is_dir():
                 raise AssetError(f"asset library root is not a directory: {row.mount.path}")
+            # Recursive globbing suppresses read errors, including at the granted root.
+            with os.scandir(row.mount.path) as children:
+                next(children, None)
+            save_error = None
+            if row.mount.mode == "readwrite":
+                try:
+                    row.mount.require_writable()
+                except MountsError as exc:
+                    save_error = str(exc)
             with self._lock:
+                row.save_error = save_error
                 library = self._library_for(row)
 
             with self._lock:
@@ -879,12 +1301,14 @@ class MountTable:
                     previous_files_done = row.progress.files_done if row.progress is not None else 0
                     row.progress = update
                     row.entry_count = len(library.entries())
+                    if update.files_done > previous_files_done:
+                        self._bump_catalog_locked()
                 if update.files_done > previous_files_done:
                     self.write_snapshot()
                 if on_progress is not None:
                     on_progress(update)
 
-            if scan_index is None:
+            if scan_index is None or not library.can_persist_index:
                 count = library.scan(
                     on_progress=progress,
                     progress_interval=progress_interval,
@@ -892,7 +1316,8 @@ class MountTable:
             else:
 
                 def published(update: AssetScanProgress) -> None:
-                    library.refresh_index()
+                    if not update.waiting_for_run:
+                        library.refresh_index()
                     progress(update)
 
                 scan_index(row.mount.path, library.index_path, published)
@@ -906,6 +1331,8 @@ class MountTable:
                     row.entry_count = None
                     row.progress = None
                     row.scan_started = None
+                    self._bump_catalog_locked(invalidate_sizes=mount_id)
+                    self.write_snapshot()
             raise
         with self._lock:
             if self._rows.get(mount_id) is not row:
@@ -918,6 +1345,7 @@ class MountTable:
             row.state = "ready"
             row.progress = None
             row.scan_started = None
+            self._bump_catalog_locked(invalidate_sizes=mount_id)
             self.write_snapshot()
         return count
 
@@ -931,6 +1359,7 @@ class MountTable:
                 namespace=f"{MOUNT_NAMESPACE}/{row.mount.id}",
                 index_path=index_path,
                 legacy_index_path=row.mount.path / INDEX_NAME if index_path is not None else None,
+                root_writable=row.mount.mode == "readwrite",
             )
         return row.library
 
@@ -944,6 +1373,7 @@ class MountTable:
             library.refresh_writes()
             library.persist_index(only_if_missing=True)
             row.entry_count = len(library.entries())
+            self._bump_catalog_locked(invalidate_sizes=mount_id)
         self.write_snapshot()
 
     def entries(self, mount_id: str) -> tuple[AssetEntry, ...]:
@@ -963,6 +1393,117 @@ class MountTable:
                 raise MountsError(f"unknown mount: {mount_id!r}")
             library = row.library
         return library.missing_entries() if library is not None else ()
+
+    def _compute_entry_kinds(
+        self,
+        mount_ids: Sequence[str],
+        plain_kind: Callable[[AssetEntry], str] | None = None,
+    ) -> tuple[dict[str, str], dict[str, list[str]]]:
+        key = (tuple(mount_ids), plain_kind)
+        with self._lock:
+            rows = [self._rows[item] for item in mount_ids if item in self._rows]
+            # Writers publish sidecars without mutating this table's catalog generation.
+            publications: list[tuple[int, int, int, int] | None] = []
+            for row in rows:
+                try:
+                    stat = (row.mount.path / WRITES_SIDECAR_NAME).stat()
+                    publications.append(
+                        (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+                    )
+                except OSError:
+                    publications.append(None)
+            version = (self._catalog_version, tuple(publications))
+            cached = self._entry_kinds_cache.get(key)
+            if cached is not None and cached[0] == version:
+                return cached[1], cached[2]
+        kinds: dict[str, str] = {}
+        models: dict[str, list[tuple[AssetEntry, Path, Path, str, int]]] = {}
+        plain_models: dict[str, list[AssetEntry]] = {}
+        entry_counts: dict[str, int] = {}
+        for order, row in enumerate(rows):
+            root = row.mount.path.resolve()
+            entries = row.library.entries() if row.library is not None else ()
+            entry_counts[row.mount.id] = len(entries)
+            for entry in entries:
+                if not row.kind and plain_kind is not None:
+                    kind = plain_kind(entry)
+                    kinds[entry.virtual_path] = kind
+                    if kind.startswith("model/"):
+                        plain_models.setdefault(entry.digest, []).append(entry)
+                    continue
+                kind = file_asset_kind(entry.name, entry.media_type, row.kind)
+                kinds[entry.virtual_path] = kind
+                if kind.startswith("model/"):
+                    relative = entry.virtual_path.split("/", 2)[2]
+                    models.setdefault(entry.digest, []).append(
+                        (entry, root, root / relative, kind, order)
+                    )
+        generic = {"model/diffusion", "model/checkpoint", "model/diffusers"}
+        for candidates in models.values():
+            owners = [
+                candidate
+                for candidate in candidates
+                if not any(
+                    other[1] != candidate[1]
+                    and other[1].is_relative_to(candidate[1])
+                    and candidate[2].is_relative_to(other[1])
+                    for other in candidates
+                )
+            ]
+            winner = min(owners, key=lambda item: (item[3] in generic, item[4]))
+            for entry, _root, _path, _kind, _order in candidates:
+                kinds[entry.virtual_path] = winner[3]
+            for entry in plain_models.get(winner[0].digest, ()):
+                kinds[entry.virtual_path] = winner[3]
+        per_mount_sets: dict[str, set[str]] = {}
+        for path, kind in kinds.items():
+            if not kind:
+                continue
+            parts = path.split("/", 2)
+            if len(parts) == 3 and parts[0] == MOUNT_NAMESPACE:
+                per_mount_sets.setdefault(parts[1], set()).add(kind)
+        per_mount = {mount_id: sorted(found) for mount_id, found in per_mount_sets.items()}
+        with self._lock:
+            if self._catalog_version == version[0]:
+                changed = False
+                for mount_id, count in entry_counts.items():
+                    row = self._rows[mount_id]
+                    if row.state == "ready" and row.entry_count != count:
+                        row.entry_count = count
+                        changed = True
+                if changed:
+                    self._bump_catalog_locked()
+                    version = (self._catalog_version, version[1])
+                if len(self._entry_kinds_cache) >= 16:
+                    self._entry_kinds_cache.clear()
+                self._entry_kinds_cache[key] = (version, kinds, per_mount)
+        return kinds, per_mount
+
+    def entry_kinds(
+        self,
+        mount_ids: Sequence[str],
+        plain_kind: Callable[[AssetEntry], str] | None = None,
+    ) -> dict[str, str]:
+        """Classify the enabled inventory once per content identity, retaining every path.
+
+        A nested typed root owns its contained files. Across sibling roots a
+        specialized kind wins over a generic model kind, then grant order wins.
+        ``plain_kind`` reads an entry of a mount without a kind; such an
+        entry takes the typed winner's kind when the same file is in a typed
+        model folder, and never decides it.
+        This changes browse metadata, never the authority of an execution grant.
+        """
+        kinds, _per_mount = self._compute_entry_kinds(mount_ids, plain_kind)
+        return kinds
+
+    def mount_entry_kinds(
+        self,
+        mount_ids: Sequence[str],
+        plain_kind: Callable[[AssetEntry], str] | None = None,
+    ) -> dict[str, list[str]]:
+        """Sorted distinct classified entry kinds grouped by mount id."""
+        _kinds, per_mount = self._compute_entry_kinds(mount_ids, plain_kind)
+        return per_mount
 
     def ready_snapshot(self) -> tuple[ReadyMountSnapshot, ...]:
         """Capture indexed mount rows and their exact catalog generation."""
@@ -997,9 +1538,10 @@ class MountTable:
         return library.list_folder(prefix)
 
     def writable_root(self, mount_id: str) -> Path:
-        """Require a writable grant; model publication need not await hash enrichment.
+        """Require a writable grant without waiting for unrelated catalog scans.
 
-        Other saves retain the ready-state gate used by MountSnapshotWriter.
+        Probe unscanned destinations directly; active non-model scans and failed
+        destinations retain their readiness gate.
         """
         with self._lock:
             row = self._rows.get(mount_id)
@@ -1009,6 +1551,15 @@ class MountTable:
                 raise AssetError(
                     f"mount {mount_id!r} is granted read-only; saving needs a readwrite mount"
                 )
+            if row.save_error is not None:
+                raise AssetError(row.save_error)
+            if row.state == "pending" and not row.kind.startswith("model/"):
+                try:
+                    row.mount.require_writable()
+                except MountsError as exc:
+                    raise AssetError(str(exc)) from exc
+                self._library_for(row)
+                return row.mount.path
             if row.state != "ready" and not (
                 row.kind.startswith("model/")
                 and row.state in {"pending", "scanning"}
@@ -1040,6 +1591,7 @@ class MountTable:
 
     def _rows_for_kind(self, kind: str) -> list[_MountRow]:
         require_asset_kind(kind)
+        kind = canonical_asset_kind(kind)
         with self._lock:
             rows = sorted(
                 (row for row in self._rows.values() if row.kind == kind),
@@ -1061,11 +1613,13 @@ class MountTable:
             if self._model_files == updated:
                 return
             self._model_files = updated
+            self._bump_catalog_locked()
         self.write_snapshot()
 
     def model_file_refs(
         self, kind: str, *, include_unavailable: bool = False
     ) -> tuple[AssetRef, ...]:
+        kind = canonical_asset_kind(kind)
         rows = {row.mount.id: row for row in self._rows_for_kind(kind)}
         with self._lock:
             selections = self._model_files
@@ -1175,6 +1729,8 @@ class MountTable:
         return None
 
     def _bind_file(self, row: _MountRow, path: Path, name: str) -> AssetRef | LocalAssetRef | None:
+        if path.name.endswith(":Zone.Identifier"):
+            return None
         try:
             root = row.mount.path.resolve()
             if not path.is_file() or not path.resolve(strict=True).is_relative_to(root):
@@ -1331,6 +1887,7 @@ class MountTable:
                 publish = self._rows.get(parts[1]) is row and available > (row.entry_count or 0)
                 if publish:
                     row.entry_count = available
+                    self._bump_catalog_locked()
             if publish:
                 self.write_snapshot()
         return replace(ref, resolver=self)
@@ -1411,6 +1968,7 @@ class MountTable:
                     return None
                 row.entry_count = len(library.entries())
                 row.missing_entry_count = len(library.missing_entries())
+                self._bump_catalog_locked(invalidate_sizes=row.mount.id)
             try:
                 if path.resolve(strict=True) != selected or not ref.local_path().samefile(selected):
                     return None
@@ -1435,6 +1993,8 @@ class MountTable:
                     "root": str(row.mount.path),
                     "index": str(row.library.index_path) if row.library is not None else "",
                     "mode": row.mount.mode,
+                    "state": row.state,
+                    "saveError": row.save_error,
                     "kind": row.kind,
                     "priority": row.mount.priority,
                     "localBindingCapability": row.local_binding_capability,
@@ -1514,9 +2074,12 @@ class MountSnapshotResolver:
         """Authorized directory roots in priority then mount-id order.
 
         Directory grants do not require a readable file index. Only exact
-        kind matches in the current snapshot participate; nothing is discovered.
+        kind matches in the current snapshot participate; an empty kind selects
+        general-purpose mounts. Nothing is discovered.
         """
-        require_asset_kind(kind)
+        if kind:
+            require_asset_kind(kind)
+        kind = canonical_asset_kind(kind)
         with self._lock:
             self._refresh_locked()
             roots = [
@@ -1532,6 +2095,7 @@ class MountSnapshotResolver:
         self, kind: str, *, include_unavailable: bool = False
     ) -> tuple[AssetRef, ...]:
         require_asset_kind(kind)
+        kind = canonical_asset_kind(kind)
         self._refresh()
         with self._lock:
             selections = self._model_files
@@ -1623,6 +2187,7 @@ class MountSnapshotResolver:
         Reusing an engine-issued revision grant lets unindexed files return to
         that engine. Newly selected files without such a grant stay invocation-local.
         """
+        kind = canonical_asset_kind(kind)
         if (
             not relative
             or "\\" in relative
@@ -1795,6 +2360,7 @@ class MountSnapshotResolver:
         snapshot's authoritative priority and mount-id order.
         """
         require_asset_kind(kind)
+        kind = canonical_asset_kind(kind)
         for _mount_id, row_kind, _root, resolver in self._refresh():
             if row_kind != kind:
                 continue
@@ -1806,6 +2372,7 @@ class MountSnapshotResolver:
 
     def resolve_asset_for_kind(self, digest: str, kind: str) -> AssetResolution | None:
         require_asset_kind(kind)
+        kind = canonical_asset_kind(kind)
         for _mount_id, row_kind, _root, resolver in self._refresh():
             if row_kind != kind:
                 continue
@@ -1869,6 +2436,7 @@ class MountSnapshotResolver:
                 continue
             if not isinstance(kind, str):
                 kind = ""
+            kind = canonical_asset_kind(kind)
             capability = entry.get("localBindingCapability")
             self._mount_status[Path(root).resolve()] = {
                 **entry,

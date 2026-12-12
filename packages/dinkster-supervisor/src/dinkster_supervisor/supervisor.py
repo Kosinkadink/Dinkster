@@ -66,14 +66,15 @@ responses so a CORS-configured child can never double-stamp. The child
 engine needs no CORS configuration behind a supervisor.
 
 Status wire: {"protocol": 1, "state": "starting"|"ready"|"failed"|
-"stopped", "detail"?: str, "engine"?: {"pid"?: int, "exitCode"?: int},
+"stopped", "detail"?: str, "engine"?: {"pid"?: int, "instance"?: str, "exitCode"?: int},
 "progress"?: {"done": int, "total": int, "phase"?: str}, "instance"?: str}.
 Optional fields are omitted when unknown, never null. "progress" is the
 settled frontend contract: emitted exactly while the engine's health body
 reports in-flight composition, absent otherwise; protocol stays 1 because
 the growth is additive. Launchers may supply an opaque instance identifier
 and require the same value in status responses to bind readiness to the
-process they started.
+process they started. engine.instance is a random incarnation value for each
+engine-child launch, including restarts under an unchanged supervisor.
 """
 
 from __future__ import annotations
@@ -95,6 +96,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
+from uuid import uuid4
 
 import aiohttp
 from aiohttp import WSMsgType, web
@@ -232,7 +234,7 @@ def install_runtime_network_policy(app: web.Application, *, offline: bool) -> No
             websocket_origin = f"{'wss' if request.secure else 'ws'}://{request.host}"
             response.headers["Content-Security-Policy"] = (
                 "default-src 'self' data: blob:; "
-                f"connect-src 'self' {websocket_origin}; "
+                f"connect-src 'self' {websocket_origin} http://127.0.0.1:*/prove; "
                 "script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; "
                 "style-src 'self' 'unsafe-inline'; "
                 "worker-src 'self' blob:; frame-src 'self'; "
@@ -301,19 +303,25 @@ class EngineLink:
     detail: str = ""
     base_url: str = ""
     pid: int | None = None
+    instance: str | None = None
     exit_code: int | None = None
     progress: dict[str, object] | None = None
     """Mirrored composition progress from the engine's health body
     ({"done": int, "total": int, "phase"?: str}); None once (or while)
     the engine reports no in-flight composition."""
+    reason: dict[str, str] | None = None
 
     def status_wire(self) -> dict[str, object]:
         wire: dict[str, object] = {"protocol": PROTOCOL_VERSION, "state": self.state}
         if self.detail:
             wire["detail"] = self.detail
+        if self.state == "failed" and self.reason is not None:
+            wire["reason"] = dict(self.reason)
         engine: dict[str, object] = {}
         if self.pid is not None:
             engine["pid"] = self.pid
+        if self.instance is not None:
+            engine["instance"] = self.instance
         if self.exit_code is not None:
             engine["exitCode"] = self.exit_code
         if engine:
@@ -362,6 +370,18 @@ def progress_from_health(body: object) -> dict[str, object] | None:
     return wire
 
 
+def _loopback_origin(host: str, listeners: Sequence[socket.socket], port: int) -> str | None:
+    """This plain loopback listener's exact browser origin, or None for any other listener."""
+    try:
+        loopback = host == "localhost" or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return None
+    if not loopback:
+        return None
+    bound = listeners[0].getsockname()[1] if listeners else port
+    return f"http://{f'[{host}]' if ':' in host else host}:{bound}" if bound else None
+
+
 def _free_port(host: str) -> int:
     """Legacy admission for engines without bound-endpoint/1.
 
@@ -403,6 +423,7 @@ class EngineProcess:
         self._lifecycle_lock = asyncio.Lock()
         self._process_family = process_family
         self.bound_endpoint = bound_endpoint
+        self.frontend_listener_origins: tuple[str, ...] = ()
         self._endpoint_directory: tempfile.TemporaryDirectory[str] | None = None
         self._endpoint_file: Path | None = None
 
@@ -413,6 +434,7 @@ class EngineProcess:
     async def _start(self) -> None:
         self.link.state = "starting"
         self.link.detail = ""
+        self.link.reason = None
         self.link.exit_code = None
         self.link.progress = None
         if self.bound_endpoint:
@@ -434,8 +456,16 @@ class EngineProcess:
             self.link.base_url = f"http://{self.host}:{port}"
             command = [*self.command, "--host", self.host, "--port", str(port)]
         log.info("starting engine: %s", " ".join(command))
-        self._process = await asyncio.create_subprocess_exec(*command)
+        self._process = await asyncio.create_subprocess_exec(
+            *command,
+            env={
+                **os.environ,
+                # The engine admits these only when it actually serves a frontend.
+                "DINKSTER_FRONTEND_LISTENER_ORIGINS": json.dumps(self.frontend_listener_origins),
+            },
+        )
         self.link.pid = self._process.pid
+        self.link.instance = uuid4().hex
         self._watch_task = asyncio.create_task(self._watch(self._process))
 
     async def _watch(self, process: asyncio.subprocess.Process) -> None:
@@ -458,7 +488,13 @@ class EngineProcess:
                         if self.link.state == "ready"
                         else "engine exited during startup"
                     )
-                    self._mark_dead(process.returncode, label)
+                    self._mark_dead(
+                        process.returncode,
+                        label,
+                        "engine-exited"
+                        if self.link.state == "ready"
+                        else "engine-exited-during-startup",
+                    )
                     return
                 remaining = deadline - time.monotonic()
                 if self.link.state != "ready" and remaining <= 0:
@@ -471,6 +507,7 @@ class EngineProcess:
                     self._mark_dead(
                         exit_code,
                         f"engine did not become healthy within {self.startup_timeout}s",
+                        "startup-timeout",
                     )
                     return
                 if not self.link.base_url:
@@ -487,7 +524,9 @@ class EngineProcess:
                         continue
                     except (OSError, ValueError, KeyError, TypeError, AttributeError):
                         process.kill()
-                        self._mark_dead(await process.wait(), "invalid engine bound endpoint")
+                        self._mark_dead(
+                            await process.wait(), "invalid engine bound endpoint", "startup-failed"
+                        )
                         return
                     self.link.base_url = f"http://{self.host}:{port}"
                 probe_url = self.link.base_url + HEALTH_PATH
@@ -521,12 +560,13 @@ class EngineProcess:
                 await asyncio.sleep(self.probe_interval)
         exit_code = await process.wait()
         if not self._closing:
-            self._mark_dead(exit_code, "engine exited")
+            self._mark_dead(exit_code, "engine exited", "engine-exited")
 
-    def _mark_dead(self, exit_code: int, detail: str) -> None:
+    def _mark_dead(self, exit_code: int, detail: str, reason: str) -> None:
         self.link.state = "failed"
         self.link.exit_code = exit_code
         self.link.detail = f"{detail} (exit code {exit_code})"
+        self.link.reason = {"code": reason}
         self.link.progress = None
         log.error("%s (exit code %d)", detail, exit_code)
 
@@ -640,13 +680,43 @@ async def proxy_to_engine(request: web.Request) -> web.StreamResponse:
     headers = {
         name: value for name, value in request.headers.items() if name.lower() not in _HOP_BY_HOP
     }
-    data = request.content if request.body_exists else None
+    replayable = request.method in {"GET", "HEAD", "OPTIONS"}
+    data = (
+        (await request.read() if replayable else request.content) if request.body_exists else None
+    )
     tasks = request.app[HTTP_TASKS_KEY]
     tasks.add(request.task)
+    response: web.StreamResponse | None = None
     try:
-        async with session.request(
-            request.method, url, headers=headers, data=data, allow_redirects=False
-        ) as upstream:
+        async with contextlib.AsyncExitStack() as stack:
+            try:
+                upstream = await stack.enter_async_context(
+                    session.request(
+                        request.method, url, headers=headers, data=data, allow_redirects=False
+                    )
+                )
+            except aiohttp.ClientConnectionError as error:
+                if not replayable or isinstance(
+                    error, (aiohttp.ClientConnectorError, aiohttp.ServerTimeoutError)
+                ):
+                    raise
+                # A second pooled socket may be closing too. Retry before headers only,
+                # with a private connector, and keep mutations and response streams single-shot.
+                fresh = await stack.enter_async_context(
+                    aiohttp.ClientSession(
+                        connector=aiohttp.TCPConnector(force_close=True),
+                        timeout=session.timeout,
+                        auto_decompress=False,
+                        skip_auto_headers={"Accept-Encoding"},
+                    )
+                )
+                # aiohttp has no public switch for its own implicit connection retry.
+                fresh._retry_connection = False  # pyright: ignore[reportPrivateUsage]
+                upstream = await stack.enter_async_context(
+                    fresh.request(
+                        request.method, url, headers=headers, data=data, allow_redirects=False
+                    )
+                )
             response = web.StreamResponse(status=upstream.status)
             # When the supervisor owns CORS, upstream CORS headers are
             # stripped: the stamp hook is the single writer, so a child
@@ -665,6 +735,8 @@ async def proxy_to_engine(request: web.Request) -> web.StreamResponse:
             await response.write_eof()
             return response
     except aiohttp.ClientError as exc:
+        if response is not None and response.prepared:
+            raise
         log.warning("proxy error for %s %s: %s", request.method, url, exc)
         return web.json_response({"error": "engine-unreachable", "status": STATUS_PATH}, status=502)
     finally:
@@ -749,6 +821,25 @@ def create_supervisor_app(
     is the caller's (main() wires an EngineProcess; tests drive the link
     directly and point base_url at an in-process engine)."""
     app = web.Application()
+    if (
+        os.environ.get("DINKSTER_MOVE_HEALTH") is not None
+        or os.environ.get("DINKSTER_LIBRARY_MOVE") is not None
+    ):
+
+        @web.middleware
+        async def restrict_move_health(
+            request: web.Request,
+            handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
+        ) -> web.StreamResponse:
+            if (request.method, request.path) not in {
+                ("GET", STATUS_PATH),
+                ("GET", HEALTH_PATH),
+                ("POST", "/supervisor/shutdown"),
+            }:
+                return web.json_response({"error": "library-move-prepared"}, status=503)
+            return await handler(request)
+
+        app.middlewares.append(restrict_move_health)
     install_runtime_network_policy(app, offline=runtime_offline)
     app[LINK_KEY] = link
     app[WEBSOCKETS_KEY] = set()
@@ -785,6 +876,8 @@ def create_supervisor_app(
             auto_decompress=False,
             skip_auto_headers={"Accept-Encoding"},
         )
+        # The proxy owns the one fresh-connection retry, including replaying request bodies.
+        app[SESSION_KEY]._retry_connection = False  # pyright: ignore[reportPrivateUsage]
 
     async def close_session(app: web.Application) -> None:
         await app[SESSION_KEY].close()
@@ -907,6 +1000,7 @@ def main() -> None:
 
     from .environment_listener import PublicListener, read_runtime_offline
     from .environment_state import read_document
+    from .security.origins import listener_origins
 
     runtime_offline = (
         read_runtime_offline(
@@ -1026,6 +1120,13 @@ def main() -> None:
                 )
             elif public_listener is not None and public_listener != PublicListener():
                 listeners = bind_listeners(args.port)
+            if not listeners:
+                listeners = bind_listeners(args.port)
+            engine.frontend_listener_origins = listener_origins(
+                public_listener.addresses if public_listener else (args.host,),
+                listeners[0].getsockname()[1],
+                secure=bool(public_listener and public_listener.certificate),
+            )
             if public_listener is not None and public_listener != PublicListener():
                 port = listeners[0].getsockname()[1]
                 origins = list(public_listener.allowed_origins)
@@ -1037,6 +1138,10 @@ def main() -> None:
                         origins.append(f"{scheme}://{host}")
                 for origin in origins:
                     engine.command.extend(["--allow-origin", origin])
+            elif (origin := _loopback_origin(args.host, listeners, args.port)) is not None:
+                # The browser's origin is this listener's, which the engine
+                # behind this proxy never sees as its own Host.
+                engine.command.extend(["--allow-origin", origin])
             await runner.setup()
             if listeners:
                 for bound in listeners:

@@ -70,7 +70,8 @@ Surface:
 - POST   /api/jobs                       submit {clientId, jobId, graph,
                                          targets, priority?, attention?,
                                          singleJobMultiGpu?,
-                                         sourceDocument?, scope?, placement?}
+                                         sourceDocument?, workflowName?, scope?,
+                                         placement?}
                                          (placement maps top-level node ids
                                          to worker names; scope is
                                          selected from jobs:submit grants;
@@ -78,7 +79,11 @@ Surface:
                                          canonical asset digest of the
                                          workflow document the job came
                                          from - execution-opaque provenance,
-                                         echoed on the job wire). The 202
+                                         echoed on the job wire; workflowName:
+                                         the workflow's name when submitted,
+                                         at most 1024 characters, kept with
+                                         the run and echoed on the job and
+                                         history wires). The 202
                                          response carries jobRef: the
                                          server-assigned globally unique
                                          job reference (platform plan;
@@ -215,7 +220,7 @@ import ipaddress
 import json
 import os
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -227,8 +232,11 @@ from aiohttp.web_response import ContentCoding
 from dinkster_assets import (
     AssetError,
     AssetIntegrityError,
+    AssetNeed,
     DeclaredAsset,
+    LibraryStore,
     MountsError,
+    RemoteSource,
     asset_selection_options,
     digest_bytes,
     is_digest,
@@ -247,6 +255,7 @@ from dinkster_engine import (
     ProviderResolutionError,
     RunResult,
 )
+from dinkster_engine.automatic import AutomaticRecord, resolve_run_values
 from dinkster_graph import (
     Graph,
     GraphNode,
@@ -272,8 +281,10 @@ from dinkster_protocol import (
     AssetFolderContext,
     AttentionPolicy,
     AttentionPolicyConfig,
+    CachedResult,
     CompatGateDiagnostic,
     ExportSnapshot,
+    MachineIdentity,
     PackSettingsSchema,
     PreviewPolicy,
     SavedArtifact,
@@ -303,12 +314,17 @@ from dinkster_schema import (
     validate_remote_choice_authority,
     validate_replacement_references,
 )
-from dinkster_schema.reporting import ImageDocumentArtifact
+from dinkster_schema.body import numeric_limit_diagnostics
+from dinkster_schema.model import schema_type_atoms
+from dinkster_schema.reporting import EncodedPreviewArtifact, ImageDocumentArtifact
 from dinkster_values import (
+    CORE_COMBO,
+    CORE_STRING,
     ENGINE_EVENT_FRAME_LIMIT_BYTES,
     ENGINE_JOB_SUBMISSION_LIMIT_BYTES,
     MEBIBYTE,
     InvalidRenditionRequest,
+    Rendition,
     RenditionUnavailable,
     TypeRegistry,
     UnresolvablePayload,
@@ -320,6 +336,7 @@ from dinkster_values.asset_folders import use_asset_folders
 from ._federated_asset_catalog import add_federated_asset_routes
 from .asset_stream import open_verified_sized, stream_verified
 from .auth import (
+    BROWSER_ORIGINS_KEY,
     Authenticator,
     Principal,
     PrincipalPermissionStore,
@@ -330,6 +347,7 @@ from .auth import (
     principal_for,
     resolve_scope,
 )
+from .call_budget import CALL_BUDGETS_KEY, call_budgets
 from .events import (
     BINARY_BLOB_KEY,
     DROPPABLE_KINDS,
@@ -341,26 +359,51 @@ from .events import (
 from .execution_journal import ExecutionJournal, add_execution_journal_routes
 from .history import HistoryStore, add_history_routes
 from .library import (
+    ASSET_GRANTS_KEY,
     LIBRARY_KEY,
     ServerLibrary,
     add_library_routes,
+    effective_upload_limits,
     recover_asset_observations,
+    require_asset_read,
     run_media_publication,
     run_owned_thread,
 )
+from .lookups import (
+    LOOKUP_DISPATCH_KEY,
+    LookupDispatch,
+    LookupMarks,
+    announce_asset_kinds,
+    install_lookups,
+    lookups_changed,
+    recorded_asset_kinds,
+)
+from .machines import MachineTrustStore, add_machine_routes
+from .pack_functions import PackFunctionDispatch, install_pack_functions
 from .pack_settings import PackSettingsStore
 from .pack_surfaces import FrontendModuleRead, PackRouteDispatch, install_pack_surfaces
 from .paging import decode_cursor, encode_cursor
 from .preflight import (
+    ModelLicenseRequired,
     asset_preflight,
     bind_model_names,
     graph_asset_names,
+    graph_model_assets,
     graph_node_types,
     graph_provider_selections,
+    model_input_license_problems,
+    model_license_problems,
     parse_asset_consent,
 )
 from .queue import TERMINAL_STATES, Job, JobGraphAdmissionError, JobQueue, JobState
 from .redaction import PathRedactor
+from .secrets import (
+    SECRETS_KEY,
+    SecretStore,
+    SecretStoreError,
+    SecretWorker,
+    add_secret_routes,
+)
 from .settings import SETTINGS_CATEGORIES, RuntimeSettings, add_settings_routes
 from .training_sessions import TrainingSessionStore, add_training_routes
 
@@ -534,6 +577,7 @@ _NODE_STATE_FOR_KIND = {
     "node_started": "running",
     "node_cached": "cached",
     "node_finished": "completed",
+    "region_finished": "completed",
     "node_failed": "failed",
     "node_skipped": "skipped",
 }
@@ -624,6 +668,7 @@ def job_to_wire(
         "startedAt": job.started_at,
         "finishedAt": job.finished_at,
         "nodeStates": dict(node_states or {}),
+        "unmadeOutputs": {node: list(outputs) for node, outputs in job.unmade_outputs.items()},
         "latestSeq": job.latest_seq,
         "cacheEnabled": job.cache_enabled,
     }
@@ -631,12 +676,20 @@ def job_to_wire(
         wire["extensionSnapshotDigest"] = job.execution.extension_snapshot_digest
     if job.source_document:
         wire["sourceDocument"] = job.source_document
+    if job.workflow_name:
+        wire["workflowName"] = job.workflow_name
+    if job.automatic:
+        wire["automaticValues"] = [record.to_wire() for record in job.automatic]
+    if job.corrected:
+        wire["correctedValues"] = [record.to_wire() for record in job.corrected]
     if job.error is not None:
         wire["error"] = job.error
     if job.result_offers:
         wire["resultOffers"] = {node: dict(offers) for node, offers in job.result_offers.items()}
     if job.artifact_offers:
         wire["artifactOffers"] = list(job.artifact_offers)
+    if job.artifacts_published:
+        wire["artifacts"] = [_artifact_wire(artifact) for artifact in job.artifacts]
     if job.result is not None:
         wire["outputs"] = {
             node_id: {out: value_descriptor(v, registry) for out, v in outs.items()}
@@ -926,6 +979,10 @@ class PackInfo:
     'local:<path>') - where the bytes came from, never identity."""
     publisher: str = ""
     """Canonical publisher id ('local' for unpublished installs)."""
+    type_storage: tuple[tuple[str, str], ...] = ()
+    """Borrowed type ids and the packs selected to store their values in this worker."""
+    type_storage_choices: tuple[str, ...] = ()
+    """Types with competing installed storage providers and no installed owner."""
     blueprints: tuple[PackBlueprintAsset, ...] = ()
     """Starter workflow documents the pack ships; descriptors ride the
     packs table inline, bodies ride the lazy per-pack endpoint. Never
@@ -980,6 +1037,10 @@ class PackInfo:
             wire["source"] = self.source
         if self.publisher:
             wire["publisher"] = self.publisher
+        if self.type_storage:
+            wire["typeStorage"] = dict(self.type_storage)
+        if self.type_storage_choices:
+            wire["typeStorageChoices"] = list(self.type_storage_choices)
         if self.icon is not None:
             # Descriptor only - bytes ride /api/packs/{packId}/icon, never
             # inline (the table would re-download on every schema refresh).
@@ -1028,6 +1089,15 @@ class WorkerInfo:
     status: str
     node_types: tuple[str, ...]
     device_qualifiers: tuple[str, ...] = ()
+    machine_id: str | None = None
+    """Host-authenticated identity, not a worker-supplied display name."""
+    last_machine_id: str | None = None
+    """The identity its last authenticated connection presented, kept while it
+    is offline so that a mark on it can still be seen and cleared."""
+    approve: Callable[[], Awaitable[MachineIdentity | None]] | None = field(
+        default=None, compare=False, repr=False
+    )
+    """Ask the machine for a fresh account proof and the issuer whether it is active."""
 
     def to_wire(self) -> dict[str, object]:
         return {
@@ -1153,7 +1223,7 @@ class ServerState:
             Callable[[str, Sequence[ImageDocumentArtifact]], Awaitable[tuple[SavedArtifact, ...]]]
             | None
         ) = None,
-        cache_hit_valid: Callable[[Mapping[str, Value]], bool] | None = None,
+        cache_hit_valid: Callable[[str, Mapping[str, Value]], bool] | None = None,
     ) -> None:
         # Outbound text (errors, pack failures, node-reported data) is
         # path-redacted through this instance; hosts that know their
@@ -1248,6 +1318,10 @@ class ServerState:
         for problem in self.replacement_problems:
             _log.warning("replacement rule problem: %s", problem.message)
         self.hub = EventHub()
+        self._rendition_cache: OrderedDict[str, Rendition] = OrderedDict()
+        self._rendition_cache_bytes = 0
+        self._rendition_cache_max_entries = 64
+        self._rendition_cache_max_bytes = 16 * MEBIBYTE
         self.governor = governor
         # Leases exist exactly when a governor does: the broker adds TTL
         # mortality to reservations for holders on the other end of a wire.
@@ -1334,6 +1408,7 @@ class ServerState:
                     name="local",
                     status="connected",
                     node_types=tuple(sorted(self.schemas)),
+                    machine_id="local",
                 ),
             )
         workers = tuple(self._workers())
@@ -1458,7 +1533,7 @@ class ServerState:
 
         Validates the delta against the same rules construction applies -
         node-type collisions refused, pack-table entries may repeat only
-        when identical (two compat workers both contributing "comfy"),
+        when their identity agrees (type storage may change as packs load),
         every attribution names a known type and a known table entry -
         then merges state, re-derives the cross-pack replacement
         diagnostics over the COMPLETE mapping, bumps the surface epoch,
@@ -1475,7 +1550,9 @@ class ServerState:
         merged_packs = dict(self.packs)
         for pack_id, info in packs.items():
             existing = merged_packs.get(pack_id)
-            if existing is not None and existing != info:
+            if existing is not None and replace(
+                existing, type_storage=(), type_storage_choices=()
+            ) != replace(info, type_storage=(), type_storage_choices=()):
                 raise ValueError(f"announce redeclares pack {pack_id!r} with different info")
             merged_packs[pack_id] = info
         for node_type, pack_id in node_packs.items():
@@ -1791,7 +1868,9 @@ class ServerState:
         }
         for pack_id, info in packs.items():
             existing = merged_packs.get(pack_id)
-            if existing is not None and existing != info:
+            if existing is not None and replace(
+                existing, type_storage=(), type_storage_choices=()
+            ) != replace(info, type_storage=(), type_storage_choices=()):
                 raise ValueError(f"replace redeclares pack {pack_id!r} with different info")
             merged_packs[pack_id] = info
         for node_type in node_packs:
@@ -2062,6 +2141,27 @@ class ServerState:
     def run_cache_key(self, run_id: str, node_id: str) -> str | None:
         return self._run_keys.get(run_id, {}).get(node_id)
 
+    def cached_rendition(self, key: str) -> Rendition | None:
+        cached = self._rendition_cache.get(key)
+        if cached is not None:
+            self._rendition_cache.move_to_end(key)
+        return cached
+
+    def store_rendition(self, key: str, rendition: Rendition) -> None:
+        if len(rendition.data) > self._rendition_cache_max_bytes:
+            return
+        previous = self._rendition_cache.pop(key, None)
+        if previous is not None:
+            self._rendition_cache_bytes -= len(previous.data)
+        self._rendition_cache[key] = rendition
+        self._rendition_cache_bytes += len(rendition.data)
+        while (
+            len(self._rendition_cache) > self._rendition_cache_max_entries
+            or self._rendition_cache_bytes > self._rendition_cache_max_bytes
+        ):
+            _, evicted = self._rendition_cache.popitem(last=False)
+            self._rendition_cache_bytes -= len(evicted.data)
+
     def _on_engine_event(self, event: EngineEvent) -> None:  # listener is sync
         if event.kind == "node_event" and event.detail.get("name") == PROGRESS_EVENT:
             data = event.detail.get("data")
@@ -2077,6 +2177,36 @@ class ServerState:
             if isinstance(key, str):
                 self._run_keys.setdefault(event.run_id, {})[event.node_id] = key
         job = self.queue.job_for_run(event.run_id)
+        if (
+            job is not None
+            and event.node_id is not None
+            and event.kind in ("node_finished", "node_cached", "region_finished")
+        ):
+            unmade = event.detail.get("unmadeOutputs")
+            if isinstance(unmade, list) and all(
+                isinstance(output, str) for output in cast("list[object]", unmade)
+            ):
+                job.unmade_outputs[event.node_id] = list(cast("list[str]", unmade))
+        if (
+            job is not None
+            and event.node_id is not None
+            and event.kind == "node_event"
+            and event.detail.get("name") == "round_seed"
+        ):
+            data = cast("Mapping[str, object]", event.detail["data"])
+            value = data["value"]
+            if isinstance(value, dict):
+                value = int(cast("dict[str, str]", value)["$int"])
+            job.automatic = (
+                *job.automatic,
+                AutomaticRecord(
+                    event.node_id,
+                    cast(str, data["inputId"]),
+                    value,
+                    True,
+                    round_numbers=tuple(cast("list[int]", data["roundNumbers"])),
+                ),
+            )
         if job is not None and event.node_id is not None:
             disposition = {
                 "node_started": "running",
@@ -2150,6 +2280,10 @@ class ServerState:
         # Run-scoped maps live exactly as long as their job is queryable.
         # Check on every transition because terminal-key resubmission retires
         # its predecessor while emitting the new job's queued transition.
+        self.prune_job_state()
+
+    def prune_job_state(self) -> None:
+        """Release replay and node state after jobs leave the queryable queue."""
         known = {j.run_id for j in self.queue.jobs()}
         for run_id in [r for r in self._node_states if r not in known]:
             del self._node_states[run_id]
@@ -2257,6 +2391,7 @@ def install_browser_request_security(
             raise ValueError("allowed hosts must be hostnames or IP address literals")
         allowed_hosts.add(hostname)
     allowed_origins = frozenset(allow_origins)
+    app[BROWSER_ORIGINS_KEY] = allowed_origins - {"*"}
 
     @web.middleware
     async def validate_browser_boundary(
@@ -2305,7 +2440,7 @@ def install_runtime_network_policy(app: web.Application, *, offline: bool) -> No
             websocket_origin = f"{'wss' if request.secure else 'ws'}://{request.host}"
             response.headers["Content-Security-Policy"] = (
                 "default-src 'self' data: blob:; "
-                f"connect-src 'self' {websocket_origin}; "
+                f"connect-src 'self' {websocket_origin} http://127.0.0.1:*/prove; "
                 "script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; "
                 "style-src 'self' 'unsafe-inline'; "
                 "worker-src 'self' blob:; frame-src 'self'; "
@@ -2327,7 +2462,7 @@ def install_response_compression(app: web.Application) -> None:
         if (
             response.prepared
             or not isinstance(response, (web.Response, web.FileResponse))
-            or request.method != "GET"
+            or request.method not in {"GET", "HEAD"}
             or response.status != 200
             or "Range" in request.headers
             or "Content-Encoding" in response.headers
@@ -2342,9 +2477,15 @@ def install_response_compression(app: web.Application) -> None:
             or media_type.endswith(("+json", "+xml"))
         ):
             return response
-        if isinstance(response, web.Response) and (
-            not isinstance(response.body, bytes) or len(response.body) < 1024
-        ):
+        if isinstance(response, web.FileResponse):
+            try:
+                # aiohttp exposes no public path or size until FileResponse prepares.
+                size = (await asyncio.to_thread(response._path.stat)).st_size  # pyright: ignore[reportPrivateUsage]
+            except OSError:
+                return response
+            if size < 1024:
+                return response
+        elif not isinstance(response.body, bytes) or len(response.body) < 1024:
             return response
         if not any(
             item.strip().lower() in {"accept-encoding", "*"}
@@ -2367,11 +2508,18 @@ def install_response_compression(app: web.Application) -> None:
                 qualities[coding.strip()] = quality if 0 <= quality <= 1 else 0.0
         gzip_quality = qualities.get("gzip", qualities.get("*", 0.0))
         if gzip_quality > 0 and gzip_quality >= qualities.get("identity", 0.0):
-            response.enable_compression(force=ContentCoding.gzip)
+            if request.method == "HEAD":
+                response.headers["Content-Encoding"] = "gzip"
+            else:
+                response.enable_compression(force=ContentCoding.gzip)
         return response
 
-    async def weaken_etag(_request: web.Request, response: web.StreamResponse) -> None:
+    async def weaken_etag(request: web.Request, response: web.StreamResponse) -> None:
         if response.headers.get("Content-Encoding") == "gzip":
+            # HEAD advertises GET's encoding without flushing a gzip body or claiming
+            # the uncompressed file length is its encoded length.
+            if request.method == "HEAD":
+                response.headers.popall("Content-Length", None)
             etag = response.headers.get("ETag")
             if etag and not etag.startswith("W/"):
                 response.headers["ETag"] = "W/" + etag
@@ -2419,9 +2567,10 @@ def install_cors(app: web.Application, allow_origins: Sequence[str]) -> None:
         if origin is None:
             return
         response.headers["Access-Control-Allow-Origin"] = origin
-        # ETag drives the immutable icon/blueprint/value caching contract;
-        # cross-origin scripts must be able to read it.
-        response.headers["Access-Control-Expose-Headers"] = "ETag"
+        response.headers["Access-Control-Expose-Headers"] = (
+            "ETag, X-Dinkster-Type-Id, X-Dinkster-Fingerprint, X-Dinkster-Rendition, "
+            "X-Dinkster-Frame-Index, X-Dinkster-Frame-Time"
+        )
         if origin != "*" and not any(
             "origin" in value.lower() for value in response.headers.getall("Vary", [])
         ):
@@ -2498,14 +2647,27 @@ async def handle_nodes(request: web.Request) -> web.Response:
         try:
             needs = await project_needs(request, request.query["project"])
         except LibraryError as error:
+            from dinkster_library.http_routes import library_error_body
+
             status = {"missing": 404, "invalid": 400}.get(error.code, 503)
-            return web.json_response({"error": str(error)}, status=status)
+            return web.json_response(library_error_body(error), status=status)
         enabled = {
             CORE_PACK_ID,
             *cast("list[str]", needs["extra"]),
             *(str(pack["pack"]) for pack in cast("list[dict[str, object]]", needs["packs"])),
         }
-    return web.json_response(nodes_wire(state, enabled))
+    wire = nodes_wire(state, enabled)
+    library = request.app.get(LIBRARY_KEY)
+    if library is not None:
+        limits = effective_upload_limits(request)
+        header = cast("dict[str, object]", wire["dinkster"])
+        header["uploadLimits"] = dict(limits) if limits is not None else None
+        header["uploadLimitsPartial"] = limits is library.local_upload_limits
+        header["uploadLimitsDefault"] = (
+            dict(library.upload_limits) if library.upload_limits is not None else None
+        )
+        header["localUploadProof"] = True
+    return web.json_response(wire, headers={"Cache-Control": "no-store"})
 
 
 def nodes_wire(state: ServerState, enabled: set[str] | None = None) -> dict[str, object]:
@@ -2587,7 +2749,14 @@ def nodes_wire(state: ServerState, enabled: set[str] | None = None) -> dict[str,
         "dinkster": {
             "version": _dinkster_version(),
             "schemaWire": SCHEMA_WIRE_VERSION,
-            "graphFeatures": ["typedLiteral", "decimalInt", "regions", "placement"],
+            "graphFeatures": [
+                "typedLiteral",
+                "decimalInt",
+                "regions",
+                "placement",
+                "absentInput",
+                "seedFields",
+            ],
             "mergeableTypes": sorted(
                 type_id
                 for type_id in state.engine.registry.type_ids()
@@ -2604,11 +2773,23 @@ def nodes_wire(state: ServerState, enabled: set[str] | None = None) -> dict[str,
             if enabled is None or pack_id in enabled
         },
         "nodes": nodes,
-        "typeOwners": state.engine.registry.type_owners(),
     }
     authority = (
         execution.known_types if execution.known_types is not None else state.engine.registry
     )
+    atoms = set(state.engine.registry.type_owners()) | set(state.engine.registry.type_ids())
+    for schema in state.schemas.values():
+        atoms.update(schema_type_atoms(schema))
+    for info in state.packs.values():
+        atoms.update(type_id for type_id, _provider in info.type_storage)
+    if isinstance(authority, TypeAcceptanceProvider):
+        atoms.update(authority.type_ids())
+    # Storage providers never own borrowed types. Claims remain authoritative
+    # even before their codecs load; execution parts share a public pack name.
+    wire["typeOwners"] = {
+        atom: owner.partition("~")[0] if (owner := state.engine.registry.owner_of(atom)) else None
+        for atom in sorted(atoms)
+    }
     if isinstance(authority, TypeAcceptanceProvider):
         # Equivalence is pairwise at the runtime atom, not recursively lifted
         # through lists or other wrappers. Exact structural acceptance still
@@ -2700,6 +2881,11 @@ async def handle_diagnostics(request: web.Request) -> web.Response:
         {
             "replacementProblems": [
                 problem_to_wire(problem) for problem in state.replacement_problems
+            ],
+            "numericLimitProblems": [
+                problem
+                for schema in state.schemas.values()
+                for problem in numeric_limit_diagnostics(schema)
             ],
             "compatSkips": [
                 {
@@ -2859,7 +3045,9 @@ async def handle_pack_settings_get(request: web.Request) -> web.Response:
     try:
         values = await asyncio.to_thread(request.app[PACK_SETTINGS_KEY].read, pack_id, schema)
     except LibraryError as exc:
-        return web.json_response({"error": str(exc)}, status=503)
+        from dinkster_library.http_routes import library_error_body
+
+        return web.json_response(library_error_body(exc), status=503)
     except ValueError as exc:
         return web.json_response({"error": str(exc)}, status=500)
     return web.json_response(_pack_settings_wire(pack_id, info, schema, values))
@@ -2878,7 +3066,11 @@ async def handle_pack_settings_put(request: web.Request) -> web.Response:
             cast(Mapping[str, object], body),
         )
     except LibraryError as exc:
-        return web.json_response({"error": str(exc)}, status=409 if exc.code == "stale" else 503)
+        from dinkster_library.http_routes import library_error_body
+
+        return web.json_response(
+            library_error_body(exc, mutating=True), status=409 if exc.code == "stale" else 503
+        )
     except (json.JSONDecodeError, ValueError) as exc:
         return web.json_response({"error": str(exc)}, status=400)
     except OSError as exc:
@@ -3288,6 +3480,59 @@ def _parse_previews(
         return f"'previews' is invalid: {exc}"
 
 
+# The key savers embed a run's own Dinkster document under, beside ComfyUI's
+# "workflow", so a saved file reopens the workflow that made it.
+SOURCE_DOCUMENT_METADATA_KEY = "dinkster_workflow"
+
+
+async def _with_source_document(
+    request: web.Request,
+    library: ServerLibrary | None,
+    snapshot: ExportSnapshot | None,
+    digest: str,
+    scope: str,
+) -> ExportSnapshot | None:
+    """Add the submitted source document to the metadata output nodes embed.
+
+    The document is advisory: one the submitter cannot read in this scope, one
+    not held here, or one larger than the editor reads back is left out.
+    """
+    if not digest or library is None:
+        return snapshot
+    try:
+        await require_asset_read(request, digest, scope=scope)
+    except web.HTTPClientError:
+        return snapshot
+    path = await asyncio.to_thread(library.locate, digest)
+    if path is None:
+        return snapshot
+    try:
+        # Check the size before hashing, so a digest naming a large model costs nothing.
+        if (await asyncio.to_thread(path.stat)).st_size > MEBIBYTE:
+            return snapshot
+        handle, _size = await open_verified_sized(path, digest)
+    except (AssetError, OSError):
+        return snapshot
+    with handle:
+        data = await asyncio.to_thread(handle.read, MEBIBYTE + 1)
+    if len(data) > MEBIBYTE:
+        return snapshot
+    try:
+        document: object = json.loads(data)
+    except ValueError:
+        return snapshot
+    if not isinstance(document, dict):
+        return snapshot
+    submitted = snapshot or ExportSnapshot()
+    return ExportSnapshot(
+        prompt=submitted.prompt,
+        extra_pnginfo={
+            **(submitted.extra_pnginfo or {}),
+            SOURCE_DOCUMENT_METADATA_KEY: cast("dict[str, object]", document),
+        },
+    )
+
+
 async def handle_submit(request: web.Request) -> web.Response:
     state = request.app[STATE_KEY]
     body = await _json_body(request)
@@ -3297,6 +3542,7 @@ async def handle_submit(request: web.Request) -> web.Response:
         "jobs:submit",
         None if principal.local else body.get("scope"),
     )
+    allow_local = scope == "local" and principal.allows_in(scope, "assets:read")
     client_id = body.get("clientId")
     job_id = body.get("jobId")
     if not isinstance(client_id, str) or not client_id:
@@ -3339,6 +3585,12 @@ async def handle_submit(request: web.Request) -> web.Response:
     source_document = body.get("sourceDocument", "")
     if not isinstance(source_document, str) or (source_document and not is_digest(source_document)):
         raise _bad_request("'sourceDocument' must be a canonical asset digest ('blake3:<64 hex>')")
+    # The name the person sees for the workflow, kept for the run's record. Like
+    # sourceDocument it never joins execution or cache identity.
+    workflow_name = body.get("workflowName", "")
+    if not isinstance(workflow_name, str) or len(workflow_name) > 1024:
+        raise _bad_request("'workflowName' must be a string of at most 1024 characters")
+    workflow_name = workflow_name.strip()
     export_snapshot = None
     if "exportSnapshot" in body:
         raw_snapshot = body["exportSnapshot"]
@@ -3385,12 +3637,46 @@ async def handle_submit(request: web.Request) -> web.Response:
     project = body.get("project", "default")
     from .projects import validate_project
 
-    await validate_project(request, project)
+    project_uid = await validate_project(request, project)
     asset_folders = _project_asset_folders(library, project)
     parsed = parse_asset_consent(body)
     if isinstance(parsed, str):
         raise _bad_request(parsed)
     consented, hinted_sources = parsed
+
+    async def preflight_assets(
+        referenced: Mapping[str, str], graph: Graph
+    ) -> list[dict[str, object]]:
+        # Selectable model inputs and defaults are never downloaded during submission.
+        models = (
+            graph_model_assets(graph, execution.schemas) if execution.schemas is not None else {}
+        )
+        referenced = {**{digest: name for digest, (name, _kind) in models.items()}, **referenced}
+        if not referenced:
+            return []
+        resolve_scope(principal, "assets:read", scope)
+        if library is None:
+            for digest in referenced:
+                await require_asset_read(request, digest, scope=scope)
+            return []
+        await run_media_publication(
+            library, lambda library=library: recover_asset_observations(library)
+        )
+        acquired_kinds: set[str] = set()
+        plan = await asyncio.to_thread(
+            asset_preflight,
+            library,
+            referenced,
+            consented,
+            hinted_sources,
+            scope=scope,
+            project=project,
+            acquired_kinds=acquired_kinds,
+            model_kinds={digest: kind for digest, (_name, kind) in models.items()},
+        )
+        announce_asset_kinds(request.app, acquired_kinds)
+        return plan
+
     fingerprint_payload: dict[str, object] = {
         "graph": body.get("graph"),
         "targets": targets,
@@ -3398,6 +3684,8 @@ async def handle_submit(request: web.Request) -> web.Response:
         "scope": scope,
         "sourceDocument": source_document,
     }
+    if workflow_name:
+        fingerprint_payload["workflowName"] = workflow_name
     if "project" in body:
         fingerprint_payload["project"] = project
     if export_snapshot is not None:
@@ -3440,7 +3728,10 @@ async def handle_submit(request: web.Request) -> web.Response:
     async with state.job_admission(client_id, job_id):
         existing = state.queue.get(client_id, job_id)
         if existing is not None and existing.state not in TERMINAL_STATES:
-            if existing.fingerprint != fingerprint:
+            if (
+                existing.principal_id != principal.principal_id
+                or existing.fingerprint != fingerprint
+            ):
                 return web.json_response(
                     {
                         "error": "job-key-in-use",
@@ -3493,10 +3784,40 @@ async def handle_submit(request: web.Request) -> web.Response:
             raise _bad_request(str(exc)) from exc
         graph = lowered.graph
         targets = list(lowered.targets)
+        # Facts and FILE_3D binding read source bytes, so admission must precede both.
+        try:
+            referenced = graph_asset_names(graph, execution.schemas, allow_local=allow_local)
+        except AssetError as error:
+            raise _bad_request(str(error)) from error
+        early_plan = await preflight_assets(referenced, graph)
+        if early_plan:
+            return web.json_response({"error": "assets-missing", "assets": early_plan}, status=409)
+        file_facts: dict[str, Mapping[str, object]] = {}
+        if library is not None:
+            for digest, name in referenced.items():
+                await require_asset_read(request, digest, scope=scope)
+                try:
+                    metadata = await asyncio.to_thread(library.metadata, digest)
+                except (AssetError, OSError) as error:
+                    _log.warning("Cannot read file facts for %s: %s", name, error)
+                    continue
+                if metadata is not None:
+                    facts = metadata.get("facts")
+                    if isinstance(facts, Mapping):
+                        file_facts[digest] = cast("Mapping[str, object]", facts)
+                    if reason := metadata.get("factsError"):
+                        _log.warning("File facts for %s: %s", name, reason)
+        graph, automatic, corrected = await resolve_run_values(
+            graph,
+            targets,
+            execution.schemas,
+            call_lookup=request.app.get(LOOKUP_DISPATCH_KEY),
+            file_facts=file_facts,
+        )
         with use_asset_folders(asset_folders):
             try:
                 graph, missing_names = await asyncio.to_thread(
-                    bind_model_names, graph, execution.schemas, library
+                    bind_model_names, graph, execution.schemas, library, allow_local=allow_local
                 )
             except (AssetError, OSError, ValueError) as error:
                 raise _bad_request(str(error)) from error
@@ -3505,6 +3826,26 @@ async def handle_submit(request: web.Request) -> web.Response:
                 {"error": "assets-missing", "assets": missing_names}, status=409
             )
         execution = state.place_execution(execution, placement)
+        if (remote_model_needs := execution.remote_model_needs) is not None and hinted_sources:
+            source_hints = {digest: tuple(urls) for digest, urls in hinted_sources.items()}
+
+            def review_remote_sources(current: Graph) -> list[dict[str, object]]:
+                needs: list[dict[str, object]] = []
+                for wire in remote_model_needs(current):
+                    need = AssetNeed.from_wire(wire)
+                    sources = tuple(
+                        dict.fromkeys(
+                            (
+                                *need.sources,
+                                *(RemoteSource(url) for url in source_hints.get(need.digest, ())),
+                            )
+                        )
+                    )
+                    needs.append(replace(need, sources=sources).to_wire())
+                return needs
+
+            # Queued and resolved-input review must retain the admitted source set.
+            execution = replace(execution, remote_model_needs=review_remote_sources)
         if asset_folders is not None:
             execution = replace(execution, asset_folders=asset_folders)
         execution_graph = graph
@@ -3551,6 +3892,26 @@ async def handle_submit(request: web.Request) -> web.Response:
             targets = list(compiled_graph.targets)
         else:
             preflight_graph = execution_graph
+        assert execution.schemas is not None
+        try:
+            secret_problems = await request.app[SECRETS_KEY].admission_preflight(
+                principal,
+                preflight_graph,
+                execution.schemas,
+                placement,
+            )
+        except SecretStoreError:
+            return web.json_response(
+                {"error": "secrets-unavailable", "message": "Cannot check secrets. Try again"},
+                status=503,
+                headers={"Cache-Control": "no-store"},
+            )
+        if secret_problems:
+            return web.json_response(
+                {"error": "secrets-not-ready", "problems": secret_problems},
+                status=409,
+                headers={"Cache-Control": "no-store"},
+            )
         pending = [("", preflight_graph)]
         while pending:
             prefix, level = pending.pop()
@@ -3591,6 +3952,22 @@ async def handle_submit(request: web.Request) -> web.Response:
                     },
                     status=400,
                 )
+        if library is not None:
+            with use_asset_folders(asset_folders):
+                license_problems = await asyncio.to_thread(
+                    model_license_problems,
+                    preflight_graph,
+                    execution.schemas,
+                    library,
+                    principal.principal_id,
+                    execution.remote_model_needs(preflight_graph)
+                    if execution.remote_model_needs is not None
+                    else (),
+                )
+            if license_problems:
+                return web.json_response(
+                    {"error": "model-license-required", "models": license_problems}, status=409
+                )
         remote_provider_digests = frozenset[str]()
         remote_provider_plan: list[dict[str, object]] = []
         if execution.preflight_provider_assets is not None:
@@ -3614,8 +3991,13 @@ async def handle_submit(request: web.Request) -> web.Response:
         # optionally supplying its own leads via 'assetSources'. Digest-exact
         # consent is TOCTOU-proof: verified ingest means a consented identity
         # can only ever land the exact bytes it names.
+        try:
+            referenced = graph_asset_names(
+                preflight_graph, execution.schemas, allow_local=allow_local
+            )
+        except AssetError as error:
+            raise _bad_request(str(error)) from error
         if library is not None:
-            referenced = graph_asset_names(preflight_graph)
             # Node-declared requirements ([[pack.assets]] nodes = [...]): a
             # fixed internal model a node type needs joins the preflight set
             # the moment the graph instantiates that type - no widget, no
@@ -3635,17 +4017,7 @@ async def handle_submit(request: web.Request) -> web.Response:
                     if digest in remote_provider_digests and digest not in remote_missing:
                         continue
                     referenced.setdefault(digest, need.name)
-            if referenced:
-                await run_media_publication(library, lambda: recover_asset_observations(library))
-                local_plan = await asyncio.to_thread(
-                    asset_preflight,
-                    library,
-                    referenced,
-                    consented,
-                    hinted_sources,
-                    scope=scope,
-                    project=project,
-                )
+        local_plan = await preflight_assets(referenced, preflight_graph)
         if (
             execution.preflight_provider_assets is not None
             and remote_provider_plan
@@ -3667,6 +4039,32 @@ async def handle_submit(request: web.Request) -> web.Response:
             return web.json_response(
                 {"error": "assets-missing", "assets": missing_assets}, status=409
             )
+        if library is not None:
+            with use_asset_folders(asset_folders):
+                license_problems = await asyncio.to_thread(
+                    model_license_problems,
+                    preflight_graph,
+                    execution.schemas,
+                    library,
+                    principal.principal_id,
+                    execution.remote_model_needs(preflight_graph)
+                    if execution.remote_model_needs is not None
+                    else (),
+                )
+            if license_problems:
+                return web.json_response(
+                    {"error": "model-license-required", "models": license_problems}, status=409
+                )
+        export_snapshot = await _with_source_document(
+            request, library, export_snapshot, source_document, scope
+        )
+        execution = replace(
+            execution,
+            resolve_secret=request.app[SECRETS_KEY].execution_resolver(principal),
+            secret_deployment_allowed=principal.is_operator or principal.allows("secrets:use"),
+        )
+        if await validate_project(request, project) != project_uid:
+            raise _bad_request("project is unavailable")
         try:
             job = state.queue.submit(
                 client_id,
@@ -3676,9 +4074,11 @@ async def handle_submit(request: web.Request) -> web.Response:
                 priority=priority,
                 scope=scope,
                 project=project,
+                project_uid=project_uid,
                 principal_id=principal.principal_id,
                 principal_kind=principal.kind,
                 source_document=source_document,
+                workflow_name=workflow_name,
                 export_snapshot=export_snapshot,
                 fingerprint=fingerprint,
                 execution=execution,
@@ -3687,6 +4087,8 @@ async def handle_submit(request: web.Request) -> web.Response:
                 attention_config=attention_config,
                 single_job_multi_gpu=single_job_multi_gpu,
                 cache_enabled=cache_enabled,
+                automatic=automatic,
+                corrected=corrected,
             )
         except JobGraphAdmissionError as exc:
             return web.json_response(
@@ -3955,16 +4357,54 @@ async def handle_value(request: web.Request) -> web.Response:
         else "private, no-cache"
     )
     library = request.app.get(LIBRARY_KEY)
+    for digest in value_asset_references({output_id: value}):
+        await require_asset_read(request, digest, scope=job.scope)
+        if library is not None and not await run_owned_thread(
+            lambda digest=digest: library.asset_available(digest)
+        ):
+            return _rendition_problem(
+                404, "rendition_unavailable", "rendition source is unavailable"
+            )
     document_rendition = library is not None and _mime == IMAGE_DOCUMENT_MEDIA_TYPE
     not_modified = any(tag.value in (etag_value, "*") for tag in (request.if_none_match or ()))
     if not_modified and not document_rendition:
         return web.Response(
             status=304,
-            headers={"ETag": f'"{etag_value}"', "Cache-Control": cache_control},
+            headers={
+                "ETag": f'"{etag_value}"',
+                "Cache-Control": cache_control,
+                "Vary": "Authorization",
+            },
         )
+    cacheable_thumbnail = not document_rendition and spec.kind in ("png", "frame", "poster")
+
+    async def _render_value() -> Rendition:
+        if spec.render_async is not None:
+            return await registry.render_async(value, spec.kind, normalized_parameters or None)
+        return await asyncio.to_thread(
+            registry.render, value, spec.kind, normalized_parameters or None
+        )
+
     try:
         if library is None:
-            rendition = await registry.render_async(value, spec.kind, normalized_parameters or None)
+            cached_rendition = state.cached_rendition(etag_value) if cacheable_thumbnail else None
+            if cached_rendition is not None:
+                rendition = cached_rendition
+            else:
+                rendering = asyncio.create_task(_render_value())
+                cancelled = False
+                while not rendering.done():
+                    try:
+                        await asyncio.wait({rendering})
+                    except asyncio.CancelledError:
+                        cancelled = True
+                if cancelled:
+                    if not rendering.cancelled():
+                        rendering.exception()
+                    raise asyncio.CancelledError
+                rendition = rendering.result()
+                if cacheable_thumbnail:
+                    state.store_rendition(etag_value, rendition)
         else:
             from dinkster_assets.scratch import hold_produced_vault
 
@@ -3978,21 +4418,27 @@ async def handle_value(request: web.Request) -> web.Response:
                     )
                 ):
                     raise AssetError("rendition source data is unavailable")
-                rendering = asyncio.create_task(
-                    registry.render_async(value, spec.kind, normalized_parameters or None)
+                cached_rendition = (
+                    state.cached_rendition(etag_value) if cacheable_thumbnail else None
                 )
-                cancelled = False
-                while not rendering.done():
-                    try:
-                        # Request cancellation must not interrupt a worker's source read.
-                        await asyncio.wait({rendering})
-                    except asyncio.CancelledError:
-                        cancelled = True
-                if cancelled:
-                    if not rendering.cancelled():
-                        rendering.exception()
-                    raise asyncio.CancelledError
-                rendition = rendering.result()
+                if cached_rendition is not None:
+                    rendition = cached_rendition
+                else:
+                    rendering = asyncio.create_task(_render_value())
+                    cancelled = False
+                    while not rendering.done():
+                        try:
+                            # Request cancellation must not interrupt a worker's source read.
+                            await asyncio.wait({rendering})
+                        except asyncio.CancelledError:
+                            cancelled = True
+                    if cancelled:
+                        if not rendering.cancelled():
+                            rendering.exception()
+                        raise asyncio.CancelledError
+                    rendition = rendering.result()
+                    if cacheable_thumbnail:
+                        state.store_rendition(etag_value, rendition)
                 if rendition.mime == IMAGE_DOCUMENT_MEDIA_TYPE:
                     if offer is None:
                         raise AssetError("rendition source has no retained publication")
@@ -4032,7 +4478,11 @@ async def handle_value(request: web.Request) -> web.Response:
     if not_modified:
         return web.Response(
             status=304,
-            headers={"ETag": f'"{etag_value}"', "Cache-Control": cache_control},
+            headers={
+                "ETag": f'"{etag_value}"',
+                "Cache-Control": cache_control,
+                "Vary": "Authorization",
+            },
         )
     return web.Response(
         body=rendition.data,
@@ -4040,9 +4490,18 @@ async def handle_value(request: web.Request) -> web.Response:
         headers={
             "ETag": f'"{etag_value}"',
             "Cache-Control": cache_control,
+            "Vary": "Authorization",
             "X-Dinkster-Type-Id": value.type_id,
             "X-Dinkster-Fingerprint": value.fingerprint,
             "X-Dinkster-Rendition": rendition.kind,
+            **(
+                {
+                    "X-Dinkster-Frame-Index": str(rendition.frame_index),
+                    "X-Dinkster-Frame-Time": str(rendition.frame_time),
+                }
+                if rendition.frame_index is not None
+                else {}
+            ),
         },
     )
 
@@ -4621,9 +5080,19 @@ async def handle_cache_blob(request: web.Request) -> web.Response:
 
 
 async def handle_assets_list(request: web.Request) -> web.Response:
+    if len(request.query.getall("scope", [])) > 1:
+        return web.json_response({"error": "at most one scope is allowed"}, status=400)
+    scope = resolve_scope(principal_for(request), "assets:read", request.query.get("scope"))
     export = request.app[ASSET_EXPORT_KEY]
-    digests = await asyncio.to_thread(export.digests)
-    return web.json_response({"digests": sorted(digests)})
+    store = request.app.get(ASSET_GRANTS_KEY)
+
+    def available() -> list[str]:
+        if store is None:
+            return []
+        return [digest for digest in export.digests() if store.has_asset_grant(scope, digest)]
+
+    digests = await asyncio.to_thread(available)
+    return web.json_response({"digests": sorted(digests)}, headers={"Cache-Control": "no-store"})
 
 
 async def handle_asset_selections(request: web.Request) -> web.Response:
@@ -4660,6 +5129,7 @@ async def handle_asset_bytes(request: web.Request) -> web.StreamResponse:
         return web.json_response(
             {"error": "malformed digest (expected 'blake3:<64 hex>')"}, status=400
         )
+    await require_asset_read(request, digest)
     export = request.app[ASSET_EXPORT_KEY]
     path = await asyncio.to_thread(export.resolve, digest)
     if path is None:
@@ -4688,6 +5158,9 @@ def create_app(
     schemas: Mapping[str, NodeSchema],
     *,
     pack_route_dispatch: PackRouteDispatch | None = None,
+    pack_function_dispatch: PackFunctionDispatch | None = None,
+    lookup_dispatch: LookupDispatch | None = None,
+    lookup_marks: LookupMarks | None = None,
     frontend_module_read: FrontendModuleRead | None = None,
     max_running_jobs: int = 1,
     governor: MemoryGovernor | None = None,
@@ -4702,6 +5175,7 @@ def create_app(
     execution_arms: Mapping[str, Sequence[ExecutionArm]] | None = None,
     allow_hosts: Sequence[str] = (),
     allow_origins: Sequence[str] = (),
+    trusted_upload_origins: Callable[[], Sequence[str]] = lambda: (),
     response_compression: bool = False,
     runtime_offline: bool = False,
     authenticator: Authenticator | None = None,
@@ -4718,6 +5192,10 @@ def create_app(
     compat_skips: Mapping[str, Mapping[str, CompatGateDiagnostic]] | None = None,
     settings: RuntimeSettings | None = None,
     pack_settings_root: Path | LibraryClient | None = None,
+    secrets_root: Path | None = None,
+    machine_trust_path: Path | None = None,
+    secret_execution_available: bool = True,
+    secret_workers: Callable[[str, str | None], Sequence[SecretWorker]] | None = None,
     memory_headroom_changed: Callable[[int], None] | None = None,
     residency_memory_budgets: Callable[[], Mapping[str, Mapping[str, int]]] | None = None,
     applied_aimdo_policies: Callable[[], Mapping[str, str]] | None = None,
@@ -4730,6 +5208,7 @@ def create_app(
     redactor: PathRedactor | None = None,
     execution_journal: ExecutionJournal | None = None,
     full_free: FullFree | None = None,
+    prepare_project_run: Callable[[str], Awaitable[None]] | None = None,
     prepare_remote_run: Callable[[str, Mapping[str, object] | None], Awaitable[None]] | None = None,
     finish_remote_run: Callable[[str], Awaitable[None]] | None = None,
     federated_asset_paths: Mapping[str, str] | None = None,
@@ -4755,6 +5234,9 @@ def create_app(
     if library is not None and make_library is not None:
         raise ValueError("supply a library or its factory, not both")
     has_library = library is not None or make_library is not None
+    export_grants = (
+        LibraryStore(":memory:") if asset_export is not None and not has_library else None
+    )
 
     async def publish_image_documents(
         node_id: str, claims: Sequence[ImageDocumentArtifact]
@@ -4772,6 +5254,8 @@ def create_app(
                 retain_produced_asset_path(path)
 
     async def publish_outputs(run_id: str, node_id: str, outputs: Mapping[str, Value]) -> None:
+        from .cleanup import grant_produced_publications
+
         assert library is not None
         with contextlib.suppress(AssetError):
             retain_output_files(outputs)
@@ -4782,6 +5266,14 @@ def create_app(
         store = library.store
 
         def persist() -> dict[str, dict[str, object]]:
+            if library is not None and library.scratch_root is not None:
+                grant_produced_publications(
+                    library.scratch_root,
+                    store,
+                    job=job.run_id,
+                    attempt=job.attempt,
+                    scope=job.scope,
+                )
             offers: dict[str, dict[str, object]] = {}
             for output_id, value in outputs.items():
                 complete = True
@@ -4811,31 +5303,51 @@ def create_app(
 
         job.result_offers[node_id] = await run_owned_thread(persist)
 
-    def cache_hit_valid(outputs: Mapping[str, Value]) -> bool:
-        if library is None:
-            return True
+    def cache_hit_valid(scope: str, outputs: Mapping[str, Value]) -> bool:
+        store = library.store if library is not None else export_grants
+        assert store is not None
         try:
-            references = value_asset_references(outputs)
-            if not all(library.asset_available(digest) for digest in references):
+            references = set(value_asset_references(outputs))
+            previews: set[str] = set()
+            if isinstance(outputs, CachedResult):
+                for artifact in outputs.artifacts:
+                    references.add(artifact.digest)
+                    if artifact.preview is not None:
+                        previews.add(artifact.preview.digest)
+            if not all(store.has_asset_grant(scope, digest) for digest in references | previews):
                 return False
-            retain_output_files(outputs)
+            if library is not None:
+                # Missing optional previews are stripped on replay, not regenerated by saving
+                # another original. Required output bytes must still be available.
+                if not all(library.asset_available(digest) for digest in references):
+                    return False
+                retain_output_files(outputs)
             return True
         except AssetError:
             return False
 
-    async def complete_result(job: Job, result: RunResult) -> RunResult:
-        for node_id, outputs in result.outputs.items():
-            if node_id not in job.result_offers:
-                await publish_outputs(job.run_id, node_id, outputs)
+    async def publish_artifacts(job: Job) -> None:
         assert library is not None
         store = library.store
-        if result.artifacts:
-            record_outputs = library.record_saved_outputs
-            result = await run_media_publication(library, lambda: record_outputs(job, result))
+        # Retention may create files before a later catalog write fails; never retry it here.
+        job.artifacts_publication_started = True
+        if job.artifacts:
+            record_artifacts = library.record_saved_artifacts
+            artifacts = await run_media_publication(
+                library, lambda: record_artifacts(job, job.artifacts)
+            )
+            announce_asset_kinds(
+                app,
+                {
+                    kind
+                    for artifact in artifacts
+                    for kind in recorded_asset_kinds("asset/file", artifact.media_type)
+                },
+            )
 
             def persist_artifacts() -> list[dict[str, object]]:
                 offers: list[dict[str, object]] = []
-                for index, artifact in enumerate(result.artifacts):
+                for index, artifact in enumerate(artifacts):
                     roots = [artifact.digest]
                     if artifact.preview is not None:
                         roots.append(artifact.preview.digest)
@@ -4854,7 +5366,16 @@ def create_app(
                 return offers
 
             job.artifact_offers = await run_owned_thread(persist_artifacts)
-        return result
+            job.artifacts = artifacts
+        job.artifacts_published = True
+
+    async def complete_result(job: Job, result: RunResult) -> RunResult:
+        for node_id, outputs in result.outputs.items():
+            if node_id not in job.result_offers:
+                await publish_outputs(job.run_id, node_id, outputs)
+        job.artifacts = result.artifacts
+        await publish_artifacts(job)
+        return replace(result, artifacts=job.artifacts)
 
     async def settle_job(job: Job, terminal_state: JobState) -> None:
         from dinkster_library import LibraryError
@@ -4863,6 +5384,14 @@ def create_app(
         from .library import run_owned_thread
         from .projects import record_project_run
 
+        if terminal_state == "completed" and lookup_marks is not None:
+            changed = lookups_changed(graph_node_types(job.graph), lookup_marks, after_run=True)
+            if changed:
+                state.hub.publish(
+                    {"type": "lookups_changed", "functions": changed},
+                    client_id=None,
+                    droppable=False,
+                )
         if finish_remote_run is not None:
             try:
                 await finish_remote_run(job.run_id)
@@ -4870,7 +5399,9 @@ def create_app(
                 _log.warning("could not remove remote credentials for completed run")
         if job.execution_started_at is not None:
             try:
-                await record_project_run(app, job.project, job.execution_started_at)
+                await record_project_run(
+                    app, job.project, job.execution_started_at, project_uid=job.project_uid
+                )
             except (LibraryError, ValueError):
                 _log.exception("could not record project environment for job %s", job.key)
         if library is None:
@@ -4896,10 +5427,12 @@ def create_app(
                     "principalId": job.principal_id,
                     "principalKind": job.principal_kind,
                 },
-                artifacts_complete=job.result is not None,
+                artifacts_complete=job.artifacts_published,
             )
 
         try:
+            if not job.artifacts_publication_started:
+                await publish_artifacts(job)
             if library.scratch_root is not None:
                 scratch = library.scratch_root
                 vault = library.vault
@@ -4948,12 +5481,146 @@ def create_app(
     async def prepare_job(job: Job) -> None:
         from .projects import project_for_run
 
-        project = await project_for_run(app, job.project)
+        if (
+            library is not None
+            and library.model_license_review is not None
+            and job.execution is not None
+            and job.execution.schemas is not None
+        ):
+            with use_asset_folders(job.execution.asset_folders):
+                license_graph = job.compiled_graph.graph if job.compiled_graph else job.graph
+                if job.execution.resolve_providers is not None:
+                    license_graph = job.execution.resolve_providers(license_graph)
+                license_problems = await asyncio.to_thread(
+                    model_license_problems,
+                    license_graph,
+                    job.execution.schemas,
+                    library,
+                    job.principal_id,
+                    job.execution.remote_model_needs(license_graph)
+                    if job.execution.remote_model_needs is not None
+                    else (),
+                )
+            if license_problems:
+                raise ModelLicenseRequired(license_problems)
+            execution = job.execution
+            validate_inputs = execution.validate_inputs
+
+            async def validate_model_inputs(
+                node_id: str, schema: NodeSchema, inputs: Mapping[str, Value]
+            ) -> None:
+                assert library is not None
+                if validate_inputs is not None:
+                    await validate_inputs(node_id, schema, inputs)
+                selectors: dict[str, str] = {}
+                for key in ("provider", "model"):
+                    value = inputs.get(key)
+                    if value is None or value.type_id not in (CORE_STRING, CORE_COMBO):
+                        continue
+                    resolved = value.resolve()
+                    if isinstance(resolved, str):
+                        selectors[key] = resolved
+                remote_needs = (
+                    execution.remote_model_needs(
+                        Graph({node_id: GraphNode(schema.node_type, selectors)})
+                    )
+                    if execution.remote_model_needs is not None
+                    else ()
+                )
+                with use_asset_folders(execution.asset_folders):
+                    problems = await asyncio.to_thread(
+                        model_input_license_problems,
+                        schema,
+                        inputs,
+                        library,
+                        job.principal_id,
+                        remote_needs,
+                    )
+                if problems:
+                    raise ModelLicenseRequired(problems)
+
+            job.execution = replace(execution, validate_inputs=validate_model_inputs)
+        if export_grants is not None:
+            assert job.execution is not None
+            store = export_grants
+            execution = job.execution
+            publisher = execution.publish_preview_artifacts
+
+            async def publish_previews(
+                node_id: str, claims: Sequence[EncodedPreviewArtifact]
+            ) -> tuple[SavedArtifact, ...]:
+                assert publisher is not None
+                artifacts = await publisher(node_id, claims)
+                for claim in claims:
+                    await run_owned_thread(
+                        lambda claim=claim: store.grant_asset(
+                            job.scope, digest_bytes(claim.data), claim.data
+                        )
+                    )
+                return artifacts
+
+            job.execution = replace(
+                execution,
+                publish_preview_artifacts=publish_previews if publisher is not None else None,
+            )
+        if library is not None:
+            assert job.execution is not None
+            execution = job.execution
+            validate_saved = execution.validate_saved_artifacts
+            publish_saved_previews = execution.publish_saved_file_previews
+
+            async def grant_saved(
+                artifacts: tuple[SavedArtifact, ...],
+            ) -> tuple[SavedArtifact, ...]:
+                assert library is not None
+
+                def persist() -> None:
+                    assert library is not None
+                    for artifact in artifacts:
+                        for ref in (artifact, artifact.preview):
+                            if ref is None:
+                                continue
+                            path = library.locate(ref.digest)
+                            if path is None:
+                                raise AssetError("published saved artifact bytes are unavailable")
+                            library.store.grant_asset(job.scope, ref.digest, path)
+
+                await run_media_publication(library, persist)
+                return artifacts
+
+            async def validate_saved_artifacts(
+                node_id: str, claims: Sequence[Mapping[str, object]], started_at_ns: int
+            ) -> tuple[SavedArtifact, ...]:
+                assert validate_saved is not None
+                return await grant_saved(await validate_saved(node_id, claims, started_at_ns))
+
+            async def publish_saved_file_previews(
+                artifacts: Sequence[SavedArtifact], claims: Sequence[Mapping[str, object]]
+            ) -> tuple[SavedArtifact, ...]:
+                assert publish_saved_previews is not None
+                return await grant_saved(await publish_saved_previews(artifacts, claims))
+
+            # Only fresh, host-validated publications reach these callbacks. Grant
+            # them before inflight/cache reuse, not after the whole job completes.
+            job.execution = replace(
+                execution,
+                validate_saved_artifacts=(
+                    validate_saved_artifacts if validate_saved is not None else None
+                ),
+                publish_saved_file_previews=(
+                    publish_saved_file_previews if publish_saved_previews is not None else None
+                ),
+            )
+        project = await project_for_run(app, job.project, project_uid=job.project_uid)
+        if prepare_project_run is not None:
+            await prepare_project_run(job.project)
         if prepare_remote_run is not None:
             link = (
                 cast("Mapping[str, object] | None", project["accountProject"]) if project else None
             )
             await prepare_remote_run(job.run_id, link)
+        if prepare_project_run is not None or prepare_remote_run is not None:
+            await project_for_run(app, job.project, project_uid=job.project_uid)
 
     def prepare_engine(on_event: EventListener) -> Engine:
         nonlocal library
@@ -5010,11 +5677,27 @@ def create_app(
         job_context=job_context if has_library else None,
         publish_outputs=publish_outputs if has_library else None,
         publish_image_documents=publish_image_documents if has_library else None,
-        cache_hit_valid=cache_hit_valid if has_library else None,
+        cache_hit_valid=cache_hit_valid if has_library or export_grants is not None else None,
     )
     app = web.Application(client_max_size=ENGINE_JOB_SUBMISSION_LIMIT_BYTES)
+    if (
+        os.environ.get("DINKSTER_MOVE_HEALTH") is not None
+        or os.environ.get("DINKSTER_LIBRARY_MOVE") is not None
+    ):
+
+        @web.middleware
+        async def restrict_move_health(
+            request: web.Request,
+            handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
+        ) -> web.StreamResponse:
+            if request.method != "GET" or request.path != "/api/health":
+                return web.json_response({"error": "library-move-prepared"}, status=503)
+            return await handler(request)
+
+        app.middlewares.append(restrict_move_health)
     app[STATE_KEY] = state
     app[PACK_SETTINGS_KEY] = PackSettingsStore(pack_settings_root)
+    app[CALL_BUDGETS_KEY] = call_budgets()
     permission_store = principal_permissions or PrincipalPermissionStore()
     install_browser_request_security(
         app,
@@ -5027,6 +5710,26 @@ def create_app(
         install_response_compression(app)
     route_capabilities = install_pack_surfaces(
         app, lambda: state.engine.extension_snapshot, pack_route_dispatch, frontend_module_read
+    )
+    route_capabilities.update(
+        install_pack_functions(
+            app,
+            pack_function_dispatch,
+            app[CALL_BUDGETS_KEY]["press"],
+            schemas=lambda: state.schemas,
+        )
+    )
+    route_capabilities.update(
+        install_lookups(
+            app,
+            schemas=lambda: state.schemas,
+            node_pack=lambda node_type: state.node_packs.get(node_type, CORE_PACK_ID),
+            epoch=lambda: state.schema_epoch,
+            dispatch=lookup_dispatch,
+            budgets=app[CALL_BUDGETS_KEY],
+            marks=lookup_marks,
+            publish=lambda event: state.hub.publish(dict(event), client_id=None, droppable=False),
+        )
     )
     federated_paths = frozenset[str]()
     if federated_asset_paths is not None:
@@ -5091,6 +5794,17 @@ def create_app(
     app.router.add_post("/api/queue/resume", handle_queue_resume)
     app.router.add_post("/api/queue/clear", handle_queue_clear)
     app.router.add_get("/api/events", handle_events)
+    machine_trust = MachineTrustStore(machine_trust_path)
+    add_secret_routes(
+        app,
+        SecretStore(
+            secrets_root,
+            execution_available=secret_execution_available,
+            workers=secret_workers,
+            machine_trust=machine_trust,
+        ),
+    )
+    add_machine_routes(app, machine_trust, state.workers)
     add_settings_routes(app, state.settings)
     app.router.add_get("/memory/status", handle_memory_status)
     app.router.add_post("/memory/reset-peak", handle_memory_reset_peak)
@@ -5110,7 +5824,9 @@ def create_app(
         app.router.add_get("/assets/{digest}", handle_asset_bytes)
     app.router.add_get("/api/assets/selections", handle_asset_selections)
     if library is not None:
-        add_library_routes(app, library)
+        add_library_routes(app, library, trusted_origins=trusted_upload_origins)
+    elif export_grants is not None:
+        app[ASSET_GRANTS_KEY] = export_grants
     if history is not None:
         add_history_routes(app, history)
     if training_sessions is not None:
@@ -5148,6 +5864,8 @@ def create_app(
             with contextlib.suppress(asyncio.CancelledError):
                 await sampler_task
         await state.queue.close()
+        if export_grants is not None:
+            await asyncio.to_thread(export_grants.close)
         if library is not None and not library.keep_temporary_files:
             from .cleanup import inspect_engine_temporary
 

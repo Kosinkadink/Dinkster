@@ -37,16 +37,15 @@ from dinkster_engine import Engine
 from dinkster_graph import Graph, GraphNode, TypedLiteral
 from dinkster_schema import (
     AssetWidget,
-    InputSpec,
+    Input,
     Node,
     NodeSchema,
-    OutputSpec,
+    Output,
     TypeExpr,
     build_node_types,
     build_schemas,
 )
 from dinkster_values import (
-    AUDIO_RECORD_TYPE,
     CORE_INT,
     CORE_STRING,
     TypeRegistry,
@@ -196,9 +195,11 @@ def test_library_custom_ignore_replaces_defaults(tmp_path: Path) -> None:
 def test_library_rejects_partial_downloads_even_with_custom_ignore(
     tmp_path: Path, extension: str
 ) -> None:
-    (tmp_path / f"model.safetensors{extension}").write_bytes(b"partial model")
-    (tmp_path / "finished.safetensors").write_bytes(b"finished model")
-    library = LocalAssetLibrary(tmp_path, ignore=())
+    root = tmp_path / "models"
+    root.mkdir()
+    (root / f"model.safetensors{extension}").write_bytes(b"partial model")
+    (root / "finished.safetensors").write_bytes(b"finished model")
+    library = LocalAssetLibrary(root, ignore=())
     assert library.scan() == 1
     assert [entry.name for entry in library.entries()] == ["finished.safetensors"]
 
@@ -207,9 +208,11 @@ def test_library_rejects_partial_downloads_even_with_custom_ignore(
 def test_library_defers_unstable_file_until_a_later_scan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
-    path = tmp_path / "downloading.safetensors"
+    root = tmp_path / "models"
+    root.mkdir()
+    path = root / "downloading.safetensors"
     path.write_bytes(b"initial")
-    stable = tmp_path / "stable.safetensors"
+    stable = root / "stable.safetensors"
     stable.write_bytes(b"stable")
     first = path.stat()
 
@@ -220,7 +223,7 @@ def test_library_defers_unstable_file_until_a_later_scan(
         else:
             os.utime(path, ns=(first.st_atime_ns, first.st_mtime_ns + 1_000_000))
 
-    library = LocalAssetLibrary(tmp_path)
+    library = LocalAssetLibrary(root)
     with monkeypatch.context() as patch:
         patch.setattr("dinkster_assets.library.time.sleep", change_between_stats)
         assert library.scan() == 1
@@ -271,7 +274,6 @@ def asset_registry(resolver: AssetResolver | None = None) -> TypeRegistry:
     registry = TypeRegistry()
     register_core_types(registry)
     register_asset_type(registry, resolver)
-    register_asset_type(registry, resolver, type_id=AUDIO_RECORD_TYPE)
     return registry
 
 
@@ -297,9 +299,8 @@ def test_complete_asset_references_traverse_beyond_display_limits() -> None:
 
 def test_wrap_rejects_paths() -> None:
     registry = asset_registry()
-    for type_id in (ASSET_TYPE, AUDIO_RECORD_TYPE):
-        with pytest.raises(AssetError, match="never.*filesystem paths"):
-            registry.wrap(type_id, "/etc/passwd")
+    with pytest.raises(AssetError, match="never.*filesystem paths"):
+        registry.wrap(ASSET_TYPE, "/etc/passwd")
 
 
 def test_codec_crossing_carries_identity_not_bytes(tmp_path: Path) -> None:
@@ -400,8 +401,8 @@ def test_text_encoder_relative_preflight_preserves_ranked_file_authority(
     assert table.bind_name("encoder.bin", "model/text-encoder") is None
     schema = NodeSchema(
         "encoder.load",
-        inputs=(
-            InputSpec(
+        body=(
+            Input(
                 "file", TypeExpr.concrete(ASSET_TYPE), widget=AssetWidget(kind="model/text-encoder")
             ),
         ),
@@ -447,9 +448,7 @@ def test_missing_model_names_offer_template_leads_without_download_authority(
     schemas = {
         kind: NodeSchema(
             kind,
-            inputs=(
-                InputSpec("file", TypeExpr.concrete(ASSET_TYPE), widget=AssetWidget(kind=kind)),
-            ),
+            body=(Input("file", TypeExpr.concrete(ASSET_TYPE), widget=AssetWidget(kind=kind)),),
         )
         for kind in ("model/vae", "model/diffusion", "model/text-encoder", "model/checkpoint")
     }
@@ -586,8 +585,7 @@ class AssetStat(Node):
             node_type="test.asset.stat",
             display_name="Asset Stat",
             category="test",
-            inputs=(InputSpec("asset", ASSET),),
-            outputs=(OutputSpec("bytes", INT), OutputSpec("name", STRING)),
+            body=(Input("asset", ASSET), Output("bytes", INT), Output("name", STRING)),
         )
 
     @classmethod
@@ -625,62 +623,6 @@ def test_engine_run_with_asset_literal(tmp_path: Path) -> None:
             Graph(nodes={"s": GraphNode("test.asset.stat", {"asset": alias})}), ["s"]
         )
         assert again.executed == ()
-
-    run_scenario(scenario())
-
-
-def test_engine_cache_separates_asset_and_audio_record_type(tmp_path: Path) -> None:
-    class Identity(Node):
-        @classmethod
-        def define_schema(cls) -> NodeSchema:
-            generic = TypeExpr.variable("T")
-            return NodeSchema(
-                node_type="test.asset.identity",
-                inputs=(InputSpec("asset", generic),),
-                outputs=(OutputSpec("asset", generic),),
-            )
-
-        @classmethod
-        def execute(cls, *, asset: AssetRef) -> Mapping[str, object]:
-            return cls.outputs(asset=asset)
-
-    async def scenario() -> None:
-        root = make_models_dir(tmp_path)
-        library = LocalAssetLibrary(root)
-        library.scan()
-        registry = asset_registry(library)
-        nodes: list[type[Node]] = [Identity]
-        engine = Engine(
-            schemas=build_schemas(nodes),
-            registry=registry,
-            worker=InProcessWorker(build_node_types(nodes), registry),
-            cache=MemoryLRUCache(),
-        )
-        literal = library.ref("models/checkpoints/tiny.safetensors").to_wire()
-
-        def graph(type_id: str) -> Graph:
-            return Graph(
-                nodes={
-                    "s": GraphNode("test.asset.identity", {"asset": TypedLiteral(type_id, literal)})
-                }
-            )
-
-        asset_result = await engine.run(graph(ASSET_TYPE), ["s"])
-        record_result = await engine.run(graph(AUDIO_RECORD_TYPE), ["s"])
-        assert asset_result.executed == ("s",)
-        assert record_result.executed == ("s",)
-        assert asset_result.outputs["s"]["asset"].type_id == ASSET_TYPE
-        assert record_result.outputs["s"]["asset"].type_id == AUDIO_RECORD_TYPE
-        assert (
-            asset_result.outputs["s"]["asset"].fingerprint
-            == record_result.outputs["s"]["asset"].fingerprint
-        )
-        record = record_result.outputs["s"]["asset"].resolve()
-        assert isinstance(record, AssetRef)
-        assert record.read_bytes() == b"tiny checkpoint bytes"
-        again = await engine.run(graph(ASSET_TYPE), ["s"])
-        assert again.cached == ("s",)
-        assert again.outputs["s"]["asset"].type_id == ASSET_TYPE
 
     run_scenario(scenario())
 
@@ -733,7 +675,7 @@ def test_file3d_canonical_submission_checks_declared_resources(
     literal = TypedLiteral(FILE_3D_TYPE, wire)
     graph = Graph({"preview": GraphNode("preview-file", {"model": literal})})
     schema = NodeSchema(
-        "preview-file", inputs=(InputSpec("model", TypeExpr.union(CORE_STRING, FILE_3D_TYPE)),)
+        "preview-file", body=(Input("model", TypeExpr.union(CORE_STRING, FILE_3D_TYPE)),)
     )
     library = ServerLibrary(
         AssetVault(tmp_path / "vault"), LibraryStore(tmp_path / "library.sqlite"), resolver=table

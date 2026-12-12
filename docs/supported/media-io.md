@@ -42,7 +42,7 @@
   and preserves optional camera and background values. Unlike ComfyUI's deprecated
   zero-output node, it declares these three outputs; rich preview composition
   from the sibling camera/background outputs is not verified.
-- Authored `LOAD_3D` viewport values retain camera, transform and JSON scene state.
+- Authored `json` viewport values retain camera, transform and scene state.
   Image, mask, normal and recording captures carry existing granted asset
   identities, rebound to the receiving host, rather than filesystem paths.
   Omitted captures and an empty recording remain distinct authored states.
