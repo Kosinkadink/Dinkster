@@ -3777,9 +3777,14 @@ def make_installation(root: Path, current: int, record: dict[str, object] | None
     return root.resolve()
 
 
+@pytest.mark.parametrize("machine_access", [False, True])
 def test_provisional_nodes_serve_the_last_recorded_table_whatever_the_engine_state(
     tmp_path: Path,
+    machine_access: bool,
 ) -> None:
+    from dinkster_security.auth import Principal, StaticBearerAuthenticator
+    from dinkster_security.machine_access import MachineAccessPolicy
+
     async def scenario() -> None:
         recorded = make_installation(tmp_path / "recorded", 2, recorded_table("2"))
         empty = make_installation(tmp_path / "empty", 1, None)
@@ -3789,7 +3794,20 @@ def test_provisional_nodes_serve_the_last_recorded_table_whatever_the_engine_sta
             raise RuntimeError("the engine does not start")
 
         home = Home(installations=lambda: known["roots"], default_root=recorded, start=start)
-        client = TestClient(TestServer(create_home_app(home, frontend=None)))
+        policy = MachineAccessPolicy(level="locked") if machine_access else None
+        client = TestClient(
+            TestServer(
+                create_home_app(
+                    home,
+                    frontend=None,
+                    authenticator=StaticBearerAuthenticator({"reader": Principal("reader", {})})
+                    if machine_access
+                    else None,
+                    machine_access=policy,
+                )
+            ),
+            headers={"Authorization": "Bearer reader"} if machine_access else {},
+        )
         await client.start_server()
         try:
             # Nothing is open: the installation restart would open answers.
@@ -3802,6 +3820,8 @@ def test_provisional_nodes_serve_the_last_recorded_table_whatever_the_engine_sta
             assert (await client.get("/api/nodes")).status == 503
 
             # An open engine that failed to start still has its last record served.
+            if policy is not None:
+                policy.level = "this-computer-only"
             await client.post("/supervisor/engine", json={"root": str(recorded)})
             await wait_for(client, lambda s: s["state"] == "failed")
             assert (await (await client.get("/api/nodes/provisional")).json())["provisional"]

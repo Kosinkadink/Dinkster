@@ -1073,6 +1073,8 @@ async def handle_delegations(request: web.Request) -> web.Response:
 _CATALOG_PATHS = frozenset(
     {
         "/api/nodes",
+        "/api/nodes/provisional",
+        "/api/docs",
         "/api/comfy-translations",
         "/api/workers",
         "/api/composition",
