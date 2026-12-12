@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -24,7 +25,14 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 import pytest
-from aiohttp import ClientSession, ServerDisconnectedError, WSMsgType, WSServerHandshakeError, web
+from aiohttp import (
+    ClientSession,
+    ServerDisconnectedError,
+    TCPConnector,
+    WSMsgType,
+    WSServerHandshakeError,
+    web,
+)
 from aiohttp.test_utils import TestClient, TestServer
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -1296,13 +1304,30 @@ async def _browser_account_native_flow(identity, tmp_path, proxied):
 
     app.router.add_get("/api/jobs", who)
     app.router.add_get("/api/events", events)
+    tls_dir = Path(__file__).parent / "tls"
+    client_tls = ssl.create_default_context(cafile=str(tls_dir / "service-cert.pem"))
     async with AsyncExitStack() as stack:
         client = await stack.enter_async_context(TestClient(TestServer(app)))
         if proxied:
             link = EngineLink(state="ready", base_url=str(client.make_url("")).rstrip("/"))
             entry = create_supervisor_app(link, forward_to=signer)
             entry[BROWSER_AUTH_KEY] = BrowserAccount(session.state_path, path=binding_path)
-            client = await stack.enter_async_context(TestClient(TestServer(entry)))
+            server_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            server_tls.load_cert_chain(tls_dir / "service-cert.pem", tls_dir / "service-key.pem")
+            public = TestServer(entry)
+            await public.start_server(ssl=server_tls)
+            client = await stack.enter_async_context(
+                TestClient(public, connector=TCPConnector(ssl=client_tls))
+            )
+        public_origin = str(client.make_url("")).rstrip("/")
+        client.session.headers.update(
+            {
+                "Origin": public_origin,
+                "X-Forwarded-Proto": "http" if proxied else "https",
+                "X-Forwarded-Host": "untrusted.example",
+                "Forwarded": "proto=http;host=untrusted.example",
+            }
+        )
         out = await client.get("/api/account")
         assert await out.json() == {
             "available": True,
@@ -1315,6 +1340,7 @@ async def _browser_account_native_flow(identity, tmp_path, proxied):
         }
         start = await client.post("/api/account/sign-in", json={})
         assert start.status == 202
+        assert bool(start.cookies["dinkster_account"]["secure"]) is proxied
         pending = await start.json()
         assert pending["signIn"] == {"state": "pending"}
         choices = await client.get("/api/account/projects")
@@ -1370,6 +1396,7 @@ async def _browser_account_native_flow(identity, tmp_path, proxied):
         def finish():
             with urlopen(callback, timeout=5) as response:
                 assert response.status == 200
+                assert f'href="{public_origin}/"' in response.read().decode()
 
         await asyncio.to_thread(finish)
         document = {}
@@ -1385,7 +1412,7 @@ async def _browser_account_native_flow(identity, tmp_path, proxied):
         assert (await (await client.get("/api/jobs")).json())["principal"] == (
             "local" if legacy else "account-id"
         )
-        async with ClientSession() as other:
+        async with ClientSession(connector=TCPConnector(ssl=client_tls)) as other:
             unbound = await other.get(client.make_url("/api/account"))
             unbound_status = await unbound.json()
             assert unbound_status["principalRevision"] == "local"

@@ -15,7 +15,7 @@ from typing import Any, cast
 
 from aiohttp import web
 
-from .auth import BROWSER_ORIGINS_KEY, browser_owner_for
+from .auth import BROWSER_ORIGINS_KEY, browser_owner_for, entry_origin
 from .principals import Principal
 
 ACCOUNT_COOKIE = "dinkster_account"
@@ -225,7 +225,7 @@ class BrowserAccount:
             ACCOUNT_COOKIE,
             self._token,
             httponly=True,
-            secure=request.secure,
+            secure=entry_origin(request).startswith("https://"),
             samesite="Strict",
             path="/",
         )

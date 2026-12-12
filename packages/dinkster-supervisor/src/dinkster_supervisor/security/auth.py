@@ -414,6 +414,22 @@ def entry_request_id(request: web.Request) -> str:
     return request[_REQUEST_ID_KEY]
 
 
+def entry_origin(request: web.Request) -> str:
+    """The public listener's origin, never a client-supplied forwarding header."""
+    forwarded = request.get(_FORWARDED_CALLER_KEY)
+    if forwarded is not None and forwarded.request_origin is not None:
+        return forwarded.request_origin
+    return f"{request.scheme}://{request.host}"
+
+
+def browser_origin_for(request: web.Request) -> str | None:
+    """The Origin header admitted by the entry's browser boundary."""
+    forwarded = request.get(_FORWARDED_CALLER_KEY)
+    if forwarded is not None:
+        return forwarded.browser_origin
+    return request.headers.get("Origin")
+
+
 def browser_owner_for(request: web.Request) -> str | None:
     """Read the entry's browser binding, including ownership of pending sign-in.
 
@@ -451,6 +467,8 @@ def forwarding_headers(request: web.Request, *, target: str | None = None) -> di
             expires_at=forwarded.expires_at if forwarded is not None else None,
             browser_owner=browser_owner_for(request),
             request_id=entry_request_id(request),
+            request_origin=entry_origin(request),
+            browser_origin=browser_origin_for(request),
         )
     return headers
 

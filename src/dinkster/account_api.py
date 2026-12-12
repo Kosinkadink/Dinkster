@@ -14,8 +14,10 @@ from uuid import UUID
 from aiohttp import web
 from dinkster_library import LibraryError
 from dinkster_security.auth import (
+    browser_origin_for,
     browser_owner_for,
     caller_is_local,
+    entry_origin,
     entry_request_id,
     machine_access_enabled,
 )
@@ -131,7 +133,7 @@ def add_account_routes(
 
     def local_browser(request: web.Request) -> bool:
         try:
-            host = urlsplit(f"http://{request.host}").hostname or ""
+            host = urlsplit(entry_origin(request)).hostname or ""
             local_host = host == "localhost" or ipaddress.ip_address(host).is_loopback
             return local_host and caller_is_local(request)
         except ValueError:
@@ -263,8 +265,8 @@ def add_account_routes(
             pending = flow
             loop = asyncio.get_running_loop()
             return_url = browser_return_url(
-                request.headers.get("Origin"),
-                f"{request.scheme}://{request.host}",
+                browser_origin_for(request),
+                entry_origin(request),
                 same_origin=_same_origin(request),
             )
 

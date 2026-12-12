@@ -15,7 +15,7 @@ from urllib.parse import urlencode, urlsplit
 from aiohttp import web
 from dinkster_assets import AssetError
 from dinkster_assets.fetch import post_huggingface_form
-from dinkster_security.auth import machine_access_enabled
+from dinkster_security.auth import browser_origin_for, entry_origin, machine_access_enabled
 from dinkster_server.auth import principal_for, resolve_scope
 
 from .provider_credentials import (
@@ -167,8 +167,8 @@ def add_provider_sign_in_routes(
                 flow.state = secrets.token_urlsafe(32)
                 flow.verifier = secrets.token_urlsafe(48)
                 return_url = browser_return_url(
-                    request.headers.get("Origin"),
-                    f"{request.scheme}://{request.host}",
+                    browser_origin_for(request),
+                    entry_origin(request),
                     same_origin=request.headers.get("Sec-Fetch-Site") == "same-origin",
                 )
                 allowed_page, page_headers = sign_in_page(

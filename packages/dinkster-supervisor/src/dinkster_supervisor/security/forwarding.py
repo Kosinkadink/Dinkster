@@ -27,6 +27,8 @@ class ForwardedCaller:
     machine_access_enabled: bool
     browser_owner: str | None
     request_id: str
+    request_origin: str | None
+    browser_origin: str | None
 
 
 def sign_caller(
@@ -40,6 +42,8 @@ def sign_caller(
     expires_at: float | None = None,
     browser_owner: str | None = None,
     request_id: str = "",
+    request_origin: str | None = None,
+    browser_origin: str | None = None,
 ) -> str:
     """Sign the resolved caller, never headers supplied by the public client."""
     record = {field.name: getattr(principal, field.name) for field in fields(Principal)}
@@ -55,6 +59,8 @@ def sign_caller(
             "machineAccessEnabled": machine_access_enabled,
             "browserOwner": browser_owner,
             "requestId": request_id,
+            "requestOrigin": request_origin,
+            "browserOrigin": browser_origin,
             "expiresAt": min(time.time() + _CONTEXT_LIFETIME, expires_at)
             if expires_at is not None
             else time.time() + _CONTEXT_LIFETIME,
@@ -81,6 +87,8 @@ def verify_caller(
     machine_access = payload.get("machineAccessEnabled")
     browser_owner = payload.get("browserOwner")
     request_id = payload.get("requestId")
+    request_origin = payload.get("requestOrigin")
+    browser_origin = payload.get("browserOrigin")
     record = payload.get("principal")
     now = time.time()
     if (
@@ -94,6 +102,8 @@ def verify_caller(
             "machineAccessEnabled",
             "browserOwner",
             "requestId",
+            "requestOrigin",
+            "browserOrigin",
             "expiresAt",
         }
         or payload["format"] != _FORMAT
@@ -105,6 +115,8 @@ def verify_caller(
         or type(machine_access) is not bool
         or (browser_owner is not None and not isinstance(browser_owner, str))
         or not isinstance(request_id, str)
+        or (request_origin is not None and not isinstance(request_origin, str))
+        or (browser_origin is not None and not isinstance(browser_origin, str))
         or not isinstance(record, dict)
         or set(cast("dict[str, object]", record)) != {field.name for field in fields(Principal)}
     ):
@@ -115,5 +127,12 @@ def verify_caller(
     if principal.expires_at is not None and principal.expires_at <= now:
         raise ValueError("expired forwarded caller")
     return ForwardedCaller(
-        principal, local, cast(float, expiry), machine_access, browser_owner, request_id
+        principal,
+        local,
+        cast(float, expiry),
+        machine_access,
+        browser_owner,
+        request_id,
+        request_origin,
+        browser_origin,
     )
