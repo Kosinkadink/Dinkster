@@ -113,9 +113,11 @@ def test_controller_guard_keeps_resolved_executable_inputs_convertible() -> None
     for value in (None, 7):
         original = Graph({"n": GraphNode("old.node", {"amount": value})})
         migrated = migrate_node_replacements(original, {"new.node": schema})
-        assert migrated.nodes["n"].node_type == "new.node"
-        assert migrated.nodes["n"].inputs["amount"] == value
-        assert original.nodes["n"].node_type == "old.node"
+        result = migrated.nodes["n"]
+        assert isinstance(result, GraphNode)
+        assert result.node_type == "new.node"
+        assert dict(result.inputs) == {"amount": value}
+        assert original.nodes["n"] == GraphNode("old.node", {"amount": value})
 
 
 # -- transforms and mapping sources -------------------------------------------
