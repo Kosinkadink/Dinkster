@@ -1777,15 +1777,25 @@ def test_unconfigured_account_routes_do_not_offer_sign_in(machine_details):
     run_scenario(scenario())
 
 
-def test_account_routes_require_operator_and_bind_pending_owner(identity, tmp_path):
-    run_scenario(_account_route_authority(identity, tmp_path))
+@pytest.mark.parametrize("machine_access", [False, True])
+def test_account_routes_require_operator_and_bind_pending_owner(identity, tmp_path, machine_access):
+    run_scenario(_account_route_authority(identity, tmp_path, machine_access))
 
 
-async def _account_route_authority(identity, tmp_path):
+async def _account_route_authority(identity, tmp_path, machine_access):
+    from dinkster_security.machine_access import MachineAccessPolicy
+
     class Auth:
         async def authenticate(self, token):
             if token == "operator":
-                return Principal("owner", {"*": frozenset({"settings:read", "settings:write"})})
+                return Principal(
+                    "owner",
+                    {
+                        "*": frozenset()
+                        if machine_access
+                        else frozenset({"settings:read", "settings:write"})
+                    },
+                )
             if token == "other":
                 return Principal("other", {"*": frozenset({"settings:read", "settings:write"})})
             if token == "agent":
@@ -1801,7 +1811,8 @@ async def _account_route_authority(identity, tmp_path):
     app = web.Application()
     # The supervisor passes its browser-facing origin to the engine it proxies.
     app[BROWSER_ORIGINS_KEY] = frozenset({"http://127.0.0.1:3"})
-    install_auth(app, Auth())
+    policy = MachineAccessPolicy() if machine_access else None
+    install_auth(app, Auth(), machine_access=policy)
     add_account_routes(app, session)
     async with TestClient(TestServer(app)) as client:
         for method, path in (
@@ -1816,6 +1827,20 @@ async def _account_route_authority(identity, tmp_path):
                 method, path, json={}, headers={"Authorization": "Bearer agent"}
             )
             assert response.status == 403
+        if policy is not None:
+            policy.level = "locked"
+            for method, path in (
+                ("POST", "/api/account/sign-in"),
+                ("DELETE", "/api/account/sign-in"),
+                ("POST", "/api/account/sign-in/code"),
+                ("POST", "/api/account/sign-out"),
+            ):
+                denied = await client.request(
+                    method, path, json={}, headers={"Authorization": "Bearer other"}
+                )
+                assert denied.status == 403
+                assert (await denied.json())["error"] == "machine-permission-required"
+            policy.level = "this-computer-only"
         started = await client.post(
             "/api/account/sign-in", json={}, headers={"Authorization": "Bearer operator"}
         )

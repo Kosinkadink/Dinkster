@@ -162,13 +162,13 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
         app[BROWSER_AUTH_KEY] = browser
         app[INSTALL_ACCOUNT_KEY] = _InstallAccount(account)
 
-    def authority(request: web.Request) -> str:
+    def authority(request: web.Request, *, machine_action: bool = False) -> str:
         if request.method not in {"GET", "HEAD"} and not _same_origin(request):
             raise web.HTTPForbidden(
                 text='{"error":"same-origin-required"}', content_type="application/json"
             )
         principal = principal_for(request)
-        if not principal.is_operator:
+        if not (machine_action and machine_access_enabled(request)) and not principal.is_operator:
             raise web.HTTPForbidden(
                 text='{"error":"operator-required"}',
                 content_type="application/json",
@@ -289,7 +289,7 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
 
     async def start(request: web.Request) -> web.Response:
         nonlocal pending
-        owner = authority(request)
+        owner = authority(request, machine_action=True)
         if not local_browser(request):
             return reply({"error": "account-sign-in-requires-engine-machine"}, 409)
         try:
@@ -365,7 +365,7 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
             return response
 
     async def cancel(request: web.Request) -> web.Response:
-        owner = authority(request)
+        owner = authority(request, machine_action=True)
         async with control:
             was_pending = (
                 pending is not None and pending.task is not None and not pending.task.done()
@@ -379,7 +379,7 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
             return response
 
     async def code(request: web.Request) -> web.Response:
-        owner = authority(request)
+        owner = authority(request, machine_action=True)
         if not local_browser(request):
             return reply({"error": "account-sign-in-requires-engine-machine"}, 409)
         async with control:
@@ -393,7 +393,7 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
             return reply({"code": flow.attempt.code})
 
     async def sign_out(request: web.Request) -> web.Response:
-        owner = authority(request)
+        owner = authority(request, machine_action=True)
         try:
             if await request.json() != {}:
                 return reply({"error": "invalid-account-request"}, 400)
