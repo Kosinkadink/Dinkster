@@ -1896,10 +1896,14 @@ def _serve(
         )
     if args.identity_owner_scope and not all(identity_values):
         parser.error("--identity-owner-scope requires identity token authentication")
+    from dinkster_security.browser_account import BROWSER_BINDING_PATH_ENV
     from dinkster_security.forwarding import ENTRY_PUBLIC_KEY_ENV
 
     entry_public_key = None
     encoded_entry_key = os.environ.pop(ENTRY_PUBLIC_KEY_ENV, None)
+    browser_binding_path = os.environ.pop(BROWSER_BINDING_PATH_ENV, None)
+    if browser_binding_path is not None and encoded_entry_key is None:
+        parser.error("a shared browser binding requires a private entry public key")
     if encoded_entry_key is not None:
         try:
             entry_public_key = base64.b64decode(encoded_entry_key, validate=True)
@@ -2592,6 +2596,7 @@ def _serve(
                 protected_roots.append(str(account.state_path.parent.parent))
             secret_paths = (
                 args.auth,
+                browser_binding_path,
                 args.federated_assets_cursor_key,
                 args.advertise_assets_token_file,
                 args.remote_auth_token_file if token_directory is None else None,
@@ -3085,7 +3090,11 @@ def _serve(
             return web.json_response({"places": []})
 
         app.router.add_get("/supervisor/folders/places", folder_places)
-        add_account_routes(app, account)
+        add_account_routes(
+            app,
+            account,
+            browser_binding_path=Path(browser_binding_path) if browser_binding_path else None,
+        )
         app.router.add_get("/api/security", security_status)
         app.router.add_post("/api/security/answers", security_answer)
         _add_collaboration_routes(

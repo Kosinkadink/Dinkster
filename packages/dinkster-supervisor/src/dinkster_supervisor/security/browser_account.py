@@ -19,6 +19,7 @@ from .auth import BROWSER_ORIGINS_KEY, browser_owner_for, entry_origin
 from .principals import Principal
 
 ACCOUNT_COOKIE = "dinkster_account"
+BROWSER_BINDING_PATH_ENV = "DINKSTER_BROWSER_BINDING_PATH"
 
 
 def native_session_matches(path: Path, session_id: str) -> bool:
@@ -61,6 +62,7 @@ class _Binding:
     token_hash: str = field(default="", repr=False)
     revision: str = field(default_factory=lambda: secrets.token_hex(16))
     native_session: str | None = field(default=None, repr=False)
+    native_state_path: str | None = field(default=None, repr=False)
     principal: Principal | None = None
     initiator: Principal | None = None
     previous_revision: str | None = None
@@ -68,7 +70,7 @@ class _Binding:
 
 
 class BrowserAccount:
-    def __init__(self, native_state_path: Path, *, path: Path | None = None) -> None:
+    def __init__(self, native_state_path: Path | None = None, *, path: Path | None = None) -> None:
         self._native_state_path = native_state_path
         self._path = path
         self._binding = _Binding()
@@ -80,6 +82,12 @@ class BrowserAccount:
                     "CREATE TABLE IF NOT EXISTS browser_binding "
                     "(id INTEGER PRIMARY KEY CHECK (id = 1), revision TEXT, value TEXT)"
                 )
+        if native_state_path is not None:
+            binding = self._read()
+            if binding.native_session is not None and binding.native_state_path != str(
+                native_state_path.resolve()
+            ):
+                self._write(_Binding(), replacing=binding.revision)
 
     def _read(self) -> _Binding:
         if self._path is None:
@@ -169,9 +177,16 @@ class BrowserAccount:
         )
 
     def complete(self, revision: str, native_session: str, principal: Principal) -> None:
+        if self._native_state_path is None:
+            raise ValueError("Only the native account may complete a browser sign-in")
         binding = self._read()
         self._write(
-            replace(binding, native_session=native_session, principal=principal),
+            replace(
+                binding,
+                native_session=native_session,
+                native_state_path=str(self._native_state_path.resolve()),
+                principal=principal,
+            ),
             replacing=revision,
         )
 
@@ -195,7 +210,9 @@ class BrowserAccount:
         binding = self._read()
         if principal.browser_session_id != binding.revision or binding.native_session is None:
             return False
-        if not native_session_matches(self._native_state_path, binding.native_session):
+        if binding.native_state_path is None or not native_session_matches(
+            self._native_state_path or Path(binding.native_state_path), binding.native_session
+        ):
             self._write(_Binding(), replacing=binding.revision)
             return False
         return True

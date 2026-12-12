@@ -37,9 +37,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from dinkster_library import AsyncLibraryClient, LibraryClient
-from dinkster_security.browser_account import BrowserAccount
 from dinkster_server.auth import (
-    BROWSER_AUTH_KEY,
     BROWSER_ORIGINS_KEY,
     Principal,
     install_auth,
@@ -47,7 +45,7 @@ from dinkster_server.auth import (
 )
 from dinkster_server.machines import INSTALL_ACCOUNT_KEY
 from dinkster_server.projects import PROJECTS_KEY, project_request
-from dinkster_supervisor.supervisor import EngineLink, create_supervisor_app
+from dinkster_supervisor.supervisor import EngineLink, EngineProcess, create_supervisor_app
 
 from dinkster.account import (
     AccountError,
@@ -1279,6 +1277,134 @@ def test_browser_account_native_flow_cancel_profile_and_local_logout(
     run_scenario(_browser_account_native_flow(identity, tmp_path, proxied))
 
 
+@pytest.mark.parametrize("replace_account", [False, True])
+def test_browser_account_sign_in_and_logout_cross_engine_process(
+    identity, tmp_path, monkeypatch, replace_account
+):
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "model-settings.json").write_text('{"locations": []}')
+    for name, value in {
+        "DINKSTER_HOME": home,
+        "XDG_DATA_HOME": tmp_path / "xdg-data",
+        "LOCALAPPDATA": tmp_path / "local-app-data",
+        "APPDATA": tmp_path / "app-data",
+        "DINKSTER_LIBRARY_ROOT": tmp_path / "library",
+        "CUDA_VISIBLE_DEVICES": "",
+        "DINKSTER_ACCELERATOR": "cpu",
+    }.items():
+        monkeypatch.setenv(name, str(value))
+
+    async def scenario():
+        signer = Ed25519PrivateKey.generate()
+        binding_path = tmp_path / "browser.sqlite"
+        link = EngineLink()
+        engine = EngineProcess(
+            [
+                sys.executable,
+                "-m",
+                "dinkster.serve",
+                "--no-default-packs",
+                "--install-root",
+                "",
+                "--library-root",
+                "",
+                "--account-root",
+                str(tmp_path / "account"),
+                "--account-identity-base",
+                identity["base"],
+                "--remote-catalog-base",
+                identity["base"],
+                "--remote-gateway-base",
+                identity["base"],
+            ],
+            link,
+            bound_endpoint=True,
+            entry_signer=signer,
+            browser_binding_path=binding_path,
+        )
+        entry = create_supervisor_app(link, forward_to=signer, browser_binding_path=binding_path)
+        try:
+            await engine.start()
+            async with asyncio.timeout(30):
+                while link.state not in {"ready", "failed"}:
+                    await asyncio.sleep(0.05)
+            assert link.state == "ready", link.detail
+            async with TestClient(TestServer(entry)) as client, ClientSession() as other:
+                started = await client.post("/api/account/sign-in", json={})
+                assert started.status == 202, await started.text()
+                fields = parse_qs(urlsplit((await started.json())["authorizationUrl"]).query)
+                identity["challenge"] = fields["code_challenge"][0]
+                callback = (
+                    fields["redirect_uri"][0]
+                    + "?"
+                    + urlencode(
+                        {
+                            "state": fields["state"][0],
+                            "iss": identity["base"],
+                            "code": "one-use-code",
+                        }
+                    )
+                )
+                assert (await asyncio.to_thread(_local_get, callback))[0] == 200
+                async with asyncio.timeout(5):
+                    while True:
+                        response = await client.get("/api/account")
+                        assert response.status == 200, await response.text()
+                        document = await response.json()
+                        if document["signIn"]["state"] != "pending":
+                            break
+                        await asyncio.sleep(0.01)
+                assert document["signedIn"] is True
+                assert document["profile"]["displayName"] == "Test Person"
+                cookie = client.session.cookie_jar.filter_cookies(client.make_url("/"))[
+                    "dinkster_account"
+                ].value
+                assert cookie.encode() not in binding_path.read_bytes()
+                unbound = await other.get(client.make_url("/api/account"))
+                assert (await unbound.json())["signedIn"] is False
+                direct = await other.get(link.base_url + "/api/account")
+                assert direct.status == 403
+                if replace_account:
+                    identity.update(subject="other-account", name="Other Person")
+                    services = resolve_services(
+                        identity_base=identity["base"], catalog_base=identity["base"]
+                    )
+                    replacement = AccountSession(
+                        services, home=home, install_root=tmp_path / "other-account"
+                    )
+                    opener, threads = browser(identity)
+                    await asyncio.to_thread(replacement.login, open_browser=opener, timeout=5)
+                    for thread in threads:
+                        await asyncio.to_thread(thread.join, 5)
+                    engine.command.extend(["--account-root", str(replacement.install_root)])
+                await engine.restart()
+                async with asyncio.timeout(30):
+                    while link.state not in {"ready", "failed"}:
+                        await asyncio.sleep(0.05)
+                assert link.state == "ready", link.detail
+                after_restart = await client.get("/api/account")
+                assert after_restart.status == 200, await after_restart.text()
+                status = await after_restart.json()
+                assert status["signedIn"] is not replace_account
+                if replace_account:
+                    assert status["profile"] is None
+                    assert replacement.state_path.exists()
+                else:
+                    assert status["profile"]["displayName"] == "Test Person"
+                    ended = await client.post("/api/account/sign-out", json={})
+                    assert ended.status == 200, await ended.text()
+                    assert (await ended.json())["signedIn"] is False
+                stale = await client.get(
+                    "/api/jobs", headers={"Cookie": f"dinkster_account={cookie}"}
+                )
+                assert stale.status == 401
+        finally:
+            await engine.close()
+
+    run_scenario(scenario())
+
+
 async def _browser_account_native_flow(identity, tmp_path, proxied):
     legacy = bool(identity.get("scope"))
     services = resolve_services(identity_base=identity["base"], catalog_base=identity["base"])
@@ -1310,8 +1436,9 @@ async def _browser_account_native_flow(identity, tmp_path, proxied):
         client = await stack.enter_async_context(TestClient(TestServer(app)))
         if proxied:
             link = EngineLink(state="ready", base_url=str(client.make_url("")).rstrip("/"))
-            entry = create_supervisor_app(link, forward_to=signer)
-            entry[BROWSER_AUTH_KEY] = BrowserAccount(session.state_path, path=binding_path)
+            entry = create_supervisor_app(
+                link, forward_to=signer, browser_binding_path=binding_path
+            )
             server_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             server_tls.load_cert_chain(tls_dir / "service-cert.pem", tls_dir / "service-key.pem")
             public = TestServer(entry)

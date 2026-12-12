@@ -419,6 +419,7 @@ class EngineProcess:
         process_family: ProcessFamily | None = None,
         bound_endpoint: bool = False,
         entry_signer: Ed25519PrivateKey | None = None,
+        browser_binding_path: Path | None = None,
     ) -> None:
         self.command = list(command)
         self.link = link
@@ -432,6 +433,7 @@ class EngineProcess:
         self._process_family = process_family
         self.bound_endpoint = bound_endpoint
         self.entry_signer = entry_signer
+        self.browser_binding_path = browser_binding_path
         self.frontend_listener_origins: tuple[str, ...] = ()
         self._endpoint_directory: tempfile.TemporaryDirectory[str] | None = None
         self._endpoint_file: Path | None = None
@@ -471,11 +473,14 @@ class EngineProcess:
             "DINKSTER_FRONTEND_LISTENER_ORIGINS": json.dumps(self.frontend_listener_origins),
         }
         if self.entry_signer is not None:
+            from dinkster_security.browser_account import BROWSER_BINDING_PATH_ENV
             from dinkster_security.forwarding import ENTRY_PUBLIC_KEY_ENV
 
             environment[ENTRY_PUBLIC_KEY_ENV] = base64.b64encode(
                 self.entry_signer.public_key().public_bytes_raw()
             ).decode("ascii")
+            if self.browser_binding_path is not None:
+                environment[BROWSER_BINDING_PATH_ENV] = str(self.browser_binding_path.resolve())
         self._process = await asyncio.create_subprocess_exec(
             *command,
             env=environment,
@@ -861,6 +866,7 @@ def create_supervisor_app(
     forwarded_by: bytes | None = None,
     forward_to: Ed25519PrivateKey | None = None,
     machine_access: MachineAccessPolicy | None = None,
+    browser_binding_path: Path | None = None,
 ) -> web.Application:
     """The supervisor's HTTP surface over an EngineLink. Process management
     is the caller's (main() wires an EngineProcess; tests drive the link
@@ -917,9 +923,13 @@ def create_supervisor_app(
         or forwarded_by is not None
         or forward_to is not None
         or machine_access is not None
+        or browser_binding_path is not None
     ):
-        from dinkster_security.auth import install_auth
+        from dinkster_security.auth import BROWSER_AUTH_KEY, install_auth
+        from dinkster_security.browser_account import BrowserAccount
 
+        if browser_binding_path is not None:
+            app[BROWSER_AUTH_KEY] = BrowserAccount(path=browser_binding_path)
         install_auth(
             app,
             authenticator,
