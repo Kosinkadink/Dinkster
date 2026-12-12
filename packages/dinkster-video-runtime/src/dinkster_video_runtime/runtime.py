@@ -36,6 +36,7 @@ from dinkster_values import (
 )
 from dinkster_values.audio_codec import coerce_audio
 from dinkster_values.media_edits import (
+    FFmpegFrameResize,
     apply_flip_array,
     apply_resize_array,
     apply_rotate_90_array,
@@ -551,6 +552,47 @@ def _transform(array: np.ndarray, segment: _Segment, depth: int) -> np.ndarray:
     return np.ascontiguousarray(array)
 
 
+class _FrameTransform:
+    def __init__(self, segment: _Segment, depth: int) -> None:
+        self._segment = segment
+        self._depth = depth
+        probe = mapping(segment.value["probe"], "probe")
+        self._alpha = bool(probe["alpha"])
+        rotation = int(cast(float, probe["rotation"]))
+        self._resizers: list[FFmpegFrameResize] = []
+        for edit in segment.spatial:
+            if "resize" not in edit:
+                break
+            params = mapping(edit["resize"], "resize")
+            if params.get("kernel") != "ffmpeg":
+                break
+            self._resizers.append(FFmpegFrameResize(params, rotation=rotation))
+            rotation = 0
+        self._remaining = replace(
+            segment,
+            value={**segment.value, "probe": {**probe, "rotation": 0}},
+            spatial=segment.spatial[len(self._resizers) :],
+        )
+
+    def apply(self, frame: Any) -> np.ndarray:
+        import numpy as np
+
+        is_array = isinstance(frame, np.ndarray)
+        if not self._resizers:
+            pixels = (
+                cast("np.ndarray", frame) if is_array else _pixels(frame, self._depth, self._alpha)
+            )
+            return _transform(pixels, self._segment, self._depth)
+        for resizer in self._resizers:
+            frame = resizer.apply_array(frame) if is_array else resizer.apply(frame)
+        if is_array:
+            pixels = frame
+        else:
+            channels = 4 if self._alpha else 3
+            pixels = frame.to_ndarray()[..., :channels].astype(np.float32) / 65535.0
+        return _transform(pixels, self._remaining, 16)
+
+
 def _decoded_video(container: Any, stream: Any) -> Iterator[Any]:
     import av
 
@@ -618,6 +660,7 @@ def _video_frames(segments: list[_Segment]) -> Generator[tuple[Fraction, Any]]:
             offset += cast(Fraction, segment.duration)
             continue
         end = segment.start + segment.duration if segment.duration is not None else None
+        transform = _FrameTransform(segment, depth)
         if "timeline_value" in value:
             from dinkster_values.timeline_video import TimelineVideo
 
@@ -635,7 +678,7 @@ def _video_frames(segments: list[_Segment]) -> Generator[tuple[Fraction, Any]]:
                 )
             ) as frames:
                 for time, pixels in frames:
-                    yield offset + time - segment.start, _transform(pixels, segment, depth)
+                    yield offset + time - segment.start, transform.apply(pixels)
         elif "components" in value:
             components = mapping(value["components"], "components")
             rate = cast(Fraction, components["fps"])
@@ -661,7 +704,7 @@ def _video_frames(segments: list[_Segment]) -> Generator[tuple[Fraction, Any]]:
                                 t = Fraction(index) / rate
                                 if t >= segment.start and (end is None or t < end):
                                     array = copy_media_semantics(raw_images, chunk[local_idx])
-                                    transformed = _transform(array, segment, depth)
+                                    transformed = transform.apply(array)
                                     yield (
                                         offset + t - segment.start,
                                         copy_media_semantics(array, transformed),
@@ -673,7 +716,7 @@ def _video_frames(segments: list[_Segment]) -> Generator[tuple[Fraction, Any]]:
                     t = Fraction(index) / rate
                     if t >= segment.start and (end is None or t < end):
                         array = copy_media_semantics(images, raw)
-                        transformed = _transform(array, segment, depth)
+                        transformed = transform.apply(array)
                         yield offset + t - segment.start, copy_media_semantics(array, transformed)
         else:
             with open_video_source(video_source(value)) as handle, av.open(handle) as opened:
@@ -703,8 +746,7 @@ def _video_frames(segments: list[_Segment]) -> Generator[tuple[Fraction, Any]]:
                         break
                     t = Fraction(frame.pts) * frame.time_base - origin
                     if segment.spatial or probe["rotation"]:
-                        array = _pixels(frame, depth, bool(probe["alpha"]))
-                        yield offset + t - segment.start, _transform(array, segment, depth)
+                        yield offset + t - segment.start, transform.apply(frame)
                     else:
                         yield offset + t - segment.start, frame
         if segment.duration is not None:
