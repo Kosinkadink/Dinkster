@@ -1890,7 +1890,9 @@ def save_video_stream(
         audio_duration = Fraction(cast(int, facts["frame_count"]), rate)
         audio_plan = [replace(plan[0], duration=audio_duration)]
     color = {key: probe[key] for key in _COLOR_KEYS}
-    if source_components and all(color[key] == 2 for key in ("primaries", "transfer", "matrix")):
+    if "components" in value and all(
+        color[key] == 2 for key in ("primaries", "transfer", "matrix")
+    ):
         color.update(primaries=1, transfer=1, matrix=1, range=1)
     if pixel.is_rgb:
         color.update(matrix=0, range=2)
