@@ -46,7 +46,17 @@ VALUE_KINDS: Final = frozenset({"int", "float", "bool", "text", "choice"})
 """Kinds of a name that has a value. ``<kind>[]`` is a group row across members."""
 NAME_KINDS: Final = VALUE_KINDS | {f"{kind}[]" for kind in VALUE_KINDS} | {"opaque", "group"}
 
-ASSET_FACTS: Final = ("width", "height", "frames", "fps", "duration", "kind", "filename", "sizes")
+ASSET_FACTS: Final = (
+    "width",
+    "height",
+    "frames",
+    "fps",
+    "duration",
+    "kind",
+    "filename",
+    "sizes",
+    "clip_count",
+)
 
 
 class FormulaRefused(ValueError):
@@ -1252,6 +1262,8 @@ class _Evaluator:
                 return False
             fact = self.values.facts.get((name, target), UNKNOWN)
             if fact is UNKNOWN:
+                raise _Stop(UNKNOWN)
+            if name == "clip_count" and (type(fact) is not int or fact < 0):
                 raise _Stop(UNKNOWN)
             if name == "sizes":
                 if not isinstance(fact, (list, tuple)):
