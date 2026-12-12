@@ -6,13 +6,19 @@ import asyncio
 import ipaddress
 import socket
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import cast
 from urllib.parse import urlsplit
 from uuid import UUID
 
 from aiohttp import web
 from dinkster_library import LibraryError
-from dinkster_security.auth import caller_is_local, machine_access_enabled
+from dinkster_security.auth import (
+    browser_owner_for,
+    caller_is_local,
+    entry_request_id,
+    machine_access_enabled,
+)
 from dinkster_security.browser_account import (
     ACCOUNT_COOKIE as _COOKIE,
 )
@@ -84,10 +90,19 @@ class _SignIn:
     error: str | None = None
 
 
-def add_account_routes(app: web.Application, account: AccountSession | None) -> None:
+def add_account_routes(
+    app: web.Application,
+    account: AccountSession | None,
+    *,
+    browser_binding_path: Path | None = None,
+) -> None:
     pending: _SignIn | None = None
     control = asyncio.Lock()
-    browser = _BrowserAccount(account) if account is not None else None
+    browser = (
+        _BrowserAccount(account.state_path, path=browser_binding_path)
+        if account is not None
+        else None
+    )
     if account is not None and browser is not None:
         app[BROWSER_AUTH_KEY] = browser
         app[INSTALL_ACCOUNT_KEY] = _InstallAccount(account)
@@ -134,6 +149,9 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
             "signInUnavailableReason": reason,
             "principalRevision": (principal.browser_session_id or "local")
             if principal.authorization_error is None
+            and browser is not None
+            and browser.principal is not None
+            and principal.browser_session_id == browser.revision
             else "local",
         }
         if account is None:
@@ -213,7 +231,11 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
         if not machine_access_enabled(request):
             authority(request)
         response = reply(await snapshot(request))
-        if browser is not None and _COOKIE in request.cookies and not browser.owns(request):
+        if (
+            browser is not None
+            and browser_owner_for(request) is not None
+            and not browser.owns(request)
+        ):
             response.del_cookie(_COOKIE, path="/")
         return response
 
@@ -235,7 +257,7 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
                     return reply({"error": "account-sign-in-owner-required"}, 403)
                 return reply({**await snapshot(request), "authorizationUrl": pending.url}, 202)
             assert browser is not None
-            browser.begin(principal_for(request))
+            browser.begin(principal_for(request), request_id=entry_request_id(request))
             owner = browser.revision
             flow = _SignIn(owner)
             pending = flow
@@ -265,12 +287,15 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
                     identity = await asyncio.to_thread(account.authenticated_identity)
                     if identity is not None and browser.revision == flow.owner:
                         session_id, subject = identity
-                        browser.native_session = session_id
-                        browser.principal = replace(
-                            cast(Principal, browser.initiator),
-                            principal_id=subject,
-                            browser_session_id=browser.revision,
-                            issuer=account.services.identity_base,
+                        browser.complete(
+                            flow.owner,
+                            session_id,
+                            replace(
+                                cast(Principal, browser.initiator),
+                                principal_id=subject,
+                                browser_session_id=flow.owner,
+                                issuer=account.services.identity_base,
+                            ),
                         )
                 except AccountSignInDenied:
                     flow.error = "account-sign-in-denied"
@@ -302,7 +327,7 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
             )
             await stop(owner)
             if was_pending and browser is not None:
-                browser.end()
+                browser.end(request_id=entry_request_id(request))
             response = reply(await snapshot(request))
             if was_pending:
                 response.del_cookie(_COOKIE, path="/")
@@ -331,13 +356,13 @@ def add_account_routes(app: web.Application, account: AccountSession | None) -> 
             return reply({"error": "invalid-account-request"}, 400)
         async with control:
             await stop(owner)
+            if browser is not None:
+                browser.end(request_id=entry_request_id(request))
             if account is not None:
                 try:
                     await asyncio.to_thread(account.logout)
                 except (AccountError, OSError):
                     return reply({"error": "account-sign-out-failed"}, 503)
-            if browser is not None:
-                browser.end()
             response = reply(await snapshot(request))
             response.del_cookie(_COOKIE, path="/")
             return response

@@ -28,6 +28,7 @@ from uuid import UUID
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from dinkster_library import LibraryClient, LibraryError
+from dinkster_security.browser_account import native_session_matches
 
 from .services import Services, resolve_services
 from .setup import default_project
@@ -367,18 +368,7 @@ class AccountSession:
 
     def matches_session(self, session_id: str) -> bool:
         """Check revocation without refreshing credentials or contacting identity."""
-        try:
-            state = self._read()
-            expiry = state.get("expires_at")
-            return (
-                state.get("session_id") == session_id
-                and isinstance(expiry, (int, float))
-                and not isinstance(expiry, bool)
-                and math.isfinite(expiry)
-                and expiry > time.time()
-            )
-        except AccountError:
-            return False
+        return native_session_matches(self.state_path, session_id)
 
     def status(self) -> dict[str, object]:
         with hold_lock(self.lock_path, timeout=20):

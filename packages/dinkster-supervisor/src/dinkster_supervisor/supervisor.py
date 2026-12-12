@@ -763,10 +763,10 @@ async def proxy_to_engine(request: web.Request) -> web.StreamResponse:
                 if strip_cors and lowered.startswith("access-control-"):
                     continue
                 response.headers.add(name, value)
-            require_current_forwarding_authority(request)
+            require_current_forwarding_authority(request, response=True)
             await response.prepare(request)
             async for chunk in upstream.content.iter_chunked(64 * 1024):
-                require_current_forwarding_authority(request)
+                require_current_forwarding_authority(request, response=True)
                 await response.write(chunk)
             await response.write_eof()
             return response

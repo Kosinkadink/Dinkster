@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import AsyncExitStack
 from dataclasses import replace
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,12 +24,14 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 import pytest
-from aiohttp import ClientSession, WSServerHandshakeError, web
+from aiohttp import ClientSession, ServerDisconnectedError, WSMsgType, WSServerHandshakeError, web
 from aiohttp.test_utils import TestClient, TestServer
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from dinkster_library import AsyncLibraryClient, LibraryClient
+from dinkster_security.browser_account import BrowserAccount
 from dinkster_server.auth import (
+    BROWSER_AUTH_KEY,
     BROWSER_ORIGINS_KEY,
     Principal,
     install_auth,
@@ -36,6 +39,7 @@ from dinkster_server.auth import (
 )
 from dinkster_server.machines import INSTALL_ACCOUNT_KEY
 from dinkster_server.projects import PROJECTS_KEY, project_request
+from dinkster_supervisor.supervisor import EngineLink, create_supervisor_app
 
 from dinkster.account import (
     AccountError,
@@ -90,6 +94,9 @@ def identity():
                 self.end_headers()
                 return
             if self.path == "/userinfo":
+                if observed.get("profile_entered") is not None:
+                    observed["profile_entered"].set()
+                    assert observed["profile_release"].wait(5)
                 if observed.get("profile_denied"):
                     self.reply({"error": "private-provider-detail"}, 403)
                     return
@@ -1255,19 +1262,24 @@ async def _machine_sign_in_code(identity, tmp_path):
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-def test_browser_account_native_flow_cancel_profile_and_local_logout(identity, tmp_path, legacy):
+@pytest.mark.parametrize("proxied", [False, True])
+def test_browser_account_native_flow_cancel_profile_and_local_logout(
+    identity, tmp_path, legacy, proxied
+):
     if legacy:
         identity["scope"] = "projects:gateway offline_access"
-    run_scenario(_browser_account_native_flow(identity, tmp_path))
+    run_scenario(_browser_account_native_flow(identity, tmp_path, proxied))
 
 
-async def _browser_account_native_flow(identity, tmp_path):
+async def _browser_account_native_flow(identity, tmp_path, proxied):
     legacy = bool(identity.get("scope"))
     services = resolve_services(identity_base=identity["base"], catalog_base=identity["base"])
     session = AccountSession(services, home=tmp_path)
+    signer = Ed25519PrivateKey.generate() if proxied else None
+    binding_path = tmp_path / "browser.sqlite" if proxied else None
     app = web.Application()
-    install_auth(app)
-    add_account_routes(app, session)
+    install_auth(app, forwarded_by=signer.public_key().public_bytes_raw() if signer else None)
+    add_account_routes(app, session, browser_binding_path=binding_path)
 
     async def who(request):
         return web.json_response({"principal": principal_for(request).principal_id})
@@ -1282,9 +1294,15 @@ async def _browser_account_native_flow(identity, tmp_path):
             )
         return socket
 
-    app.router.add_get("/who", who)
+    app.router.add_get("/api/jobs", who)
     app.router.add_get("/api/events", events)
-    async with TestClient(TestServer(app)) as client:
+    async with AsyncExitStack() as stack:
+        client = await stack.enter_async_context(TestClient(TestServer(app)))
+        if proxied:
+            link = EngineLink(state="ready", base_url=str(client.make_url("")).rstrip("/"))
+            entry = create_supervisor_app(link, forward_to=signer)
+            entry[BROWSER_AUTH_KEY] = BrowserAccount(session.state_path, path=binding_path)
+            client = await stack.enter_async_context(TestClient(TestServer(entry)))
         out = await client.get("/api/account")
         assert await out.json() == {
             "available": True,
@@ -1364,7 +1382,7 @@ async def _browser_account_native_flow(identity, tmp_path):
             await asyncio.sleep(0.01)
         revision = document.pop("principalRevision")
         assert (revision != "local") is (not legacy)
-        assert (await (await client.get("/who")).json())["principal"] == (
+        assert (await (await client.get("/api/jobs")).json())["principal"] == (
             "local" if legacy else "account-id"
         )
         async with ClientSession() as other:
@@ -1373,7 +1391,9 @@ async def _browser_account_native_flow(identity, tmp_path):
             assert unbound_status["principalRevision"] == "local"
             assert unbound_status["signedIn"] is False
             assert unbound_status["profile"] is None
-            assert (await (await other.get(client.make_url("/who"))).json())["principal"] == "local"
+            assert (await (await other.get(client.make_url("/api/jobs"))).json())[
+                "principal"
+            ] == "local"
             if not legacy:
                 browser_ticket = (await (await client.post("/api/auth/ws-ticket")).json())["ticket"]
                 try:
@@ -1385,7 +1405,7 @@ async def _browser_account_native_flow(identity, tmp_path):
                     if error.status != 401:
                         pytest.fail(f"Unbound browser ticket returned HTTP {error.status}")
             forged = await other.get(
-                client.make_url("/who"), headers={"Cookie": "dinkster_account=forged"}
+                client.make_url("/api/jobs"), headers={"Cookie": "dinkster_account=forged"}
             )
             assert forged.status == 401
         refused = await client.post(
@@ -1438,11 +1458,14 @@ async def _browser_account_native_flow(identity, tmp_path):
         out_document = await signed_out.json()
         assert out_document["signedIn"] is False
         assert out_document["principalRevision"] == "local"
-        assert (await (await client.get("/who")).json())["principal"] == "local"
-        stale = await client.get("/who", headers={"Cookie": f"dinkster_account={old_cookie}"})
+        assert (await (await client.get("/api/jobs")).json())["principal"] == "local"
+        stale = await client.get("/api/jobs", headers={"Cookie": f"dinkster_account={old_cookie}"})
         assert stale.status == 401
-        await socket.send_str("read")
-        assert (await socket.receive_json())["allowed"] is legacy
+        if proxied and not legacy:
+            assert (await socket.receive(timeout=5)).type in {WSMsgType.CLOSE, WSMsgType.CLOSED}
+        else:
+            await socket.send_str("read")
+            assert (await socket.receive_json())["allowed"] is legacy
         await socket.close()
         if not legacy:
             old_ticket = await client.get(
@@ -1482,27 +1505,47 @@ async def _browser_account_native_flow(identity, tmp_path):
                         if status["signIn"]["state"] != "pending":
                             break
                         await asyncio.sleep(0.01)
-                assert (await (await client.get("/who")).json())["principal"] == subject
+                assert (await (await client.get("/api/jobs")).json())["principal"] == subject
                 assert status["principalRevision"] not in {"local", revision}
                 revision = status["principalRevision"]
                 if invalidation != "sign-out":
                     state = json.loads(session.state_path.read_text())
                     invalid = dict(state)
+                    profile_request = None
+                    if proxied and invalidation == "expiry":
+                        identity["profile_entered"] = threading.Event()
+                        identity["profile_release"] = threading.Event()
+                        profile_request = asyncio.ensure_future(
+                            client.delete("/api/account/sign-in")
+                        )
+                        assert await asyncio.to_thread(identity["profile_entered"].wait, 5)
                     if invalidation == "expiry":
                         invalid["expires_at"] = time.time() - 1
                     else:
                         invalid["session_id"] = "replacement-native-session"
                     session.state_path.write_text(json.dumps(invalid))
-                    refused = await client.get("/who")
+                    refused = await client.get("/api/jobs")
                     assert refused.status == 401
                     assert await refused.json() == {"error": "account-session-ended"}
+                    if profile_request is not None:
+                        identity["profile_release"].set()
+                        try:
+                            response = await profile_request
+                        except ServerDisconnectedError:
+                            pass
+                        else:
+                            assert response.status in {401, 403}, (
+                                "Released a revoked account profile"
+                            )
+                        identity.pop("profile_entered")
+                        identity.pop("profile_release")
                     # A later valid native state cannot revive a revoked browser binding.
                     session.state_path.write_text(json.dumps(state))
                     status = await (await client.get("/api/account")).json()
                     assert status["principalRevision"] == "local"
                     assert status["signedIn"] is False
                     assert status["profile"] is None
-                    assert (await (await client.get("/who")).json())["principal"] == "local"
+                    assert (await (await client.get("/api/jobs")).json())["principal"] == "local"
                 await client.post("/api/account/sign-out", json={})
 
 
@@ -1831,9 +1874,12 @@ def test_account_sign_in_uses_entry_locality_behind_private_proxy(identity, tmp_
             assert (await status.json())["signIn"] == {"state": "idle"}
             started = await request("POST", "/api/account/sign-in", True)
             assert started.status == 202
+            # The private listener cannot use a cookie to add ownership that
+            # was absent from the entry's signed caller assertion.
             cancelled = await request("DELETE", "/api/account/sign-in", True)
-            assert cancelled.status == 200
-            assert (await cancelled.json())["signIn"] == {"state": "idle"}
+            assert cancelled.status == 403
+            status = await request("GET", "/api/account", True)
+            assert (await status.json())["signIn"] == {"state": "pending"}
 
     run_scenario(scenario())
 

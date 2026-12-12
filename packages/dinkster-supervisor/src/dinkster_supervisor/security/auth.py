@@ -142,6 +142,10 @@ class BrowserAuthenticator(Protocol):
 
     def current(self, principal: Principal) -> bool: ...
 
+    def owner(self, request: web.Request) -> str | None: ...
+
+    def transitioned(self, principal: Principal, request_id: str) -> bool: ...
+
 
 BROWSER_AUTH_KEY: web.AppKey[BrowserAuthenticator] = web.AppKey("browser_auth")
 # Exact browser origins the operator allows, never "*". Behind a proxy such as
@@ -397,6 +401,30 @@ _LOCAL_CALLER_KEY: web.RequestKey[bool] = web.RequestKey("local_caller")
 _CREDENTIAL_CALLER_KEY: web.RequestKey[bool] = web.RequestKey("credential_caller")
 _MACHINE_ACCESS_KEY: web.AppKey[MachineAccessPolicy] = web.AppKey("machine_access")
 _FORWARD_SIGNER_KEY: web.AppKey[Ed25519PrivateKey] = web.AppKey("forward_signer")
+_REQUEST_ID_KEY: web.RequestKey[str] = web.RequestKey("entry_request_id")
+
+
+def entry_request_id(request: web.Request) -> str:
+    """Name the entry request across private hops without accepting a client ID."""
+    forwarded = request.get(_FORWARDED_CALLER_KEY)
+    if forwarded is not None:
+        return forwarded.request_id
+    if _REQUEST_ID_KEY not in request:
+        request[_REQUEST_ID_KEY] = secrets.token_hex(16)
+    return request[_REQUEST_ID_KEY]
+
+
+def browser_owner_for(request: web.Request) -> str | None:
+    """Read the entry's browser binding, including ownership of pending sign-in.
+
+    None means no cookie; an empty string means a stale or unknown cookie.
+    Neither grants account identity or resource authority.
+    """
+    forwarded = request.get(_FORWARDED_CALLER_KEY)
+    if forwarded is not None:
+        return forwarded.browser_owner
+    browser = request.app.get(BROWSER_AUTH_KEY)
+    return browser.owner(request) if browser is not None else None
 
 
 def forwarding_headers(request: web.Request, *, target: str | None = None) -> dict[str, str]:
@@ -421,13 +449,34 @@ def forwarding_headers(request: web.Request, *, target: str | None = None) -> di
             local_to_machine=request[_LOCAL_CALLER_KEY],
             machine_access_enabled=machine_access_enabled(request),
             expires_at=forwarded.expires_at if forwarded is not None else None,
+            browser_owner=browser_owner_for(request),
+            request_id=entry_request_id(request),
         )
     return headers
 
 
-def require_current_forwarding_authority(request: web.Request) -> None:
+def require_current_forwarding_authority(request: web.Request, *, response: bool = False) -> None:
     """Stop forwarding before releasing data under changed entry permissions."""
-    if _FORWARD_SIGNER_KEY in request.app and principal_for(request) != request[PRINCIPAL_KEY]:
+    if _FORWARD_SIGNER_KEY not in request.app:
+        return
+    current = principal_for(request)
+    browser = request.app.get(BROWSER_AUTH_KEY)
+    if (
+        response
+        and current.authorization_error == "account-session-ended"
+        and browser is not None
+        and browser.transitioned(request[PRINCIPAL_KEY], entry_request_id(request))
+        and (request.method, request.path)
+        in {
+            ("POST", "/api/account/sign-in"),
+            ("DELETE", "/api/account/sign-in"),
+            ("POST", "/api/account/sign-out"),
+        }
+    ):
+        # Only the request recorded as ending this binding may finish its
+        # cookie transition. A no-op or unrelated revocation gets no exception.
+        return
+    if current != request[PRINCIPAL_KEY]:
         if request.transport is not None:
             request.transport.close()
         raise web.HTTPForbidden(text="caller authority changed")
@@ -1477,9 +1526,9 @@ def install_auth(
                 done, _ = await asyncio.wait({pending}, timeout=1)
                 if done:
                     response = await pending
-                    require_current_forwarding_authority(request)
+                    require_current_forwarding_authority(request, response=True)
                     return response
-                require_current_forwarding_authority(request)
+                require_current_forwarding_authority(request, response=True)
         finally:
             if not pending.done():
                 pending.cancel()
