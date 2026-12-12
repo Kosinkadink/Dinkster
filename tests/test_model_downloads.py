@@ -157,12 +157,14 @@ def test_download_through_kind_symlink_uses_destination_disk(
 @pytest.mark.parametrize("indexed", [False, True])
 @pytest.mark.parametrize("authenticated", [False, True])
 @pytest.mark.parametrize("hidden_first", [False, True])
+@pytest.mark.parametrize("machine_access", [False, True])
 def test_individual_model_hiding_is_project_scoped_and_revision_bound(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     indexed: bool,
     authenticated: bool,
     hidden_first: bool,
+    machine_access: bool,
 ) -> None:
     import asyncio
 
@@ -172,6 +174,7 @@ def test_individual_model_hiding_is_project_scoped_and_revision_bound(
     from dinkster_assets.provenance import ProvenanceStore
     from dinkster_graph import Graph, GraphNode
     from dinkster_schema import AssetWidget, Input, NodeSchema, TypeExpr
+    from dinkster_security.machine_access import MachineAccessPolicy
     from dinkster_server import ServerLibrary, create_app
     from dinkster_server.auth import Principal, StaticBearerAuthenticator
     from dinkster_server.preflight import asset_preflight, bind_model_names
@@ -268,7 +271,11 @@ def test_individual_model_hiding_is_project_scoped_and_revision_bound(
             StaticBearerAuthenticator(
                 {
                     "operator": Principal(
-                        "owner", {"local": frozenset({"assets:read", "settings:write"})}
+                        "owner",
+                        {"local": frozenset({"assets:read", "assets:write", "settings:write"})},
+                    ),
+                    "editor": Principal(
+                        "editor", {"local": frozenset({"assets:read", "assets:write"})}
                     ),
                     "viewer": Principal("viewer", {"local": frozenset({"assets:read"})}),
                 }
@@ -276,7 +283,12 @@ def test_individual_model_hiding_is_project_scoped_and_revision_bound(
             if authenticated
             else None
         )
-        app = create_app(make_engine, SCHEMAS, authenticator=auth)
+        app = create_app(
+            make_engine,
+            SCHEMAS,
+            authenticator=auth,
+            machine_access=MachineAccessPolicy(level="locked") if machine_access else None,
+        )
         add_mount_routes(app, service)
         add_model_download_routes(app, downloads)
         client = TestClient(
@@ -284,6 +296,9 @@ def test_individual_model_hiding_is_project_scoped_and_revision_bound(
         )
         await client.start_server()
         try:
+            visibility_headers = (
+                {"Authorization": "Bearer editor"} if authenticated and machine_access else {}
+            )
             if authenticated:
                 denied = await client.put(
                     "/api/models/hidden/first",
@@ -306,11 +321,26 @@ def test_individual_model_hiding_is_project_scoped_and_revision_bound(
                     "asset": original,
                     "kind": "model/checkpoint",
                 },
+                headers=visibility_headers,
             )
             assert result.status == 200, await result.text()
-            preferences = (await result.json())["hiddenModels"]
+            visibility = await result.json()
+            assert set(visibility) == {"hiddenModels"}
+            preferences = visibility["hiddenModels"]
             identity = preferences[0]["identities"][0]
             assert str(root) not in json.dumps(preferences)
+            for project, expected_hidden in (("first", preferences), ("second", [])):
+                inventory = await client.get(
+                    f"/api/models/inventory?project={project}",
+                    headers={"Authorization": "Bearer viewer"} if authenticated else {},
+                )
+                assert inventory.status == 200, await inventory.text()
+                document = await inventory.json()
+                assert document["hiddenModels"] == expected_hidden
+                assert str(root) not in json.dumps(document)
+                assert str(earlier) not in json.dumps(document)
+                assert {row["id"] for row in document["locations"]} == {"earlier", "studio"}
+                assert all(row["enabled"] for row in document["locations"])
             context = service.project_context("first")
             assert AssetFolderContext.from_wire(context.to_wire()) == context
             with use_asset_folders(context):
@@ -509,7 +539,9 @@ def test_individual_model_hiding_is_project_scoped_and_revision_bound(
             with use_asset_folders(service.project_context("first")):
                 changed = table.bind_name(path.name, "model/checkpoint")
                 assert changed is not None and changed.read_bytes() == path.read_bytes()
-            result = await client.delete("/api/models/hidden/first", json={"identity": identity})
+            result = await client.delete(
+                "/api/models/hidden/first", json={"identity": identity}, headers=visibility_headers
+            )
             assert result.status == 200
             assert (await result.json())["hiddenModels"] == []
             assert path.read_bytes() == b"replacement is not the hidden revision"

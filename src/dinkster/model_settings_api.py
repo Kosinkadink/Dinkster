@@ -131,15 +131,18 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
             **service.pending_changes(),
         }
 
+    def scan_pending_models() -> None:
+        for mount_id in service.table.pending():
+            if service.table.source(mount_id) == "shared-models":
+                service.scan_soon(app, mount_id)
+
     async def response(project: str, request: web.Request) -> web.Response:
         result = await run_owned_thread(lambda: settings_document(project))
         if machine_access_enabled(request):
             result["changesAllowed"] = (
                 "manage-storage" in principal_for(request).machine_permissions
             )
-        for mount_id in service.table.pending():
-            if service.table.source(mount_id) == "shared-models":
-                service.scan_soon(app, mount_id)
+        scan_pending_models()
         return web.json_response(
             result,
             headers={"Cache-Control": "no-store"},
@@ -152,6 +155,49 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
         try:
             return await response(project, request)
         except MountsError as exc:
+            return error_response(exc)
+
+    async def handle_inventory(request: web.Request) -> web.Response:
+        project = request.query.get("project", "default")
+        await validate_project(request, project)
+
+        def inventory() -> dict[str, object]:
+            ProjectFolders.validate_project(project)
+            service.refresh_models()
+            settings = service.model_settings(settings=True)
+            locations = []
+            for location in settings.locations if settings is not None else ():
+                mounts = location.mounts(0)
+                choices = tuple(mount.id for mount in location.mounts(0, include_absent=True))
+                selected = service.projects.ordered(
+                    project, choices, modes=dict.fromkeys(choices, location.visibility)
+                )
+                locations.append(
+                    {
+                        "id": location.id,
+                        "mounts": [mount.id for mount in mounts],
+                        "mountPaths": {
+                            mount.id: (
+                                ""
+                                if mount.path == location.path
+                                else mount.path.relative_to(location.path).as_posix()
+                            )
+                            for mount in mounts
+                        },
+                        "enabled": len(selected) == len(choices),
+                    }
+                )
+            return {
+                "project": project,
+                "locations": locations,
+                "hiddenModels": service.projects.hidden_model_preferences(project),
+            }
+
+        try:
+            document = await run_owned_thread(inventory)
+            scan_pending_models()
+            return web.json_response(document, headers={"Cache-Control": "no-store"})
+        except (MountsError, ValueError) as exc:
             return error_response(exc)
 
     async def handle_children(request: web.Request) -> web.Response:
@@ -313,7 +359,8 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
             return error_response(exc)
 
     async def handle_hidden(request: web.Request) -> web.Response:
-        require_operator(request, write=True)
+        if not machine_access_enabled(request):
+            require_operator(request, write=True)
         try:
             project = request.match_info["project"]
             await validate_project(request, project)
@@ -384,7 +431,11 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
                     )
             service.projects.set_model_hidden(project, selected, request.method == "PUT")
             service.publish(app, kinds=(selected.kind,))
-            return await response(project, request)
+            scan_pending_models()
+            return web.json_response(
+                {"hiddenModels": service.projects.hidden_model_preferences(project)},
+                headers={"Cache-Control": "no-store"},
+            )
         except (AssetError, MountsError, ValueError) as exc:
             return error_response(exc)
         except OSError:
@@ -392,6 +443,7 @@ def add_model_settings_routes(app: web.Application, service: MountService) -> No
 
     app.router.add_put("/api/models/hidden/{project}", handle_hidden)
     app.router.add_delete("/api/models/hidden/{project}", handle_hidden)
+    app.router.add_get("/api/models/inventory", handle_inventory)
     app.router.add_get("/api/models/settings", handle_get)
     app.router.add_put("/api/models/settings", handle_put)
     app.router.add_get("/api/models/locations/{location}/children", handle_children)
