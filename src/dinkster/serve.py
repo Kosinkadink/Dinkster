@@ -34,7 +34,6 @@ import hashlib
 import importlib
 import json
 import logging
-import math
 import os
 import platform
 import re
@@ -101,13 +100,16 @@ from dinkster_schema import (
     validate_name,
 )
 from dinkster_security.auth import machine_access_enabled
+from dinkster_security.configuration import (
+    add_entry_arguments,
+    configured_authenticator,
+    parse_positive_float,
+)
 from dinkster_security.host import SecurityHost
-from dinkster_security.machine_access import ACCESS_LEVELS, MachineAccessPolicy
+from dinkster_security.machine_access import MachineAccessPolicy
 from dinkster_server import (
     SETTINGS_CATEGORIES,
     STATE_KEY,
-    AuthError,
-    CompositeAuthenticator,
     ExecutionJournal,
     HistoryStore,
     JournalStore,
@@ -117,11 +119,9 @@ from dinkster_server import (
     ServerLibrary,
     SettingsError,
     SettingsSource,
-    TokenAuthenticator,
     TrainingSessionStore,
     comfy_dtype_args,
     create_app,
-    load_authenticator,
     load_settings,
     principal_for,
     resolve_scope,
@@ -848,17 +848,6 @@ def parse_cuda_devices(value: str) -> tuple[int, ...]:
     return indices
 
 
-def parse_positive_float(value: str) -> float:
-    """Parse one finite positive float for an argparse option."""
-    try:
-        parsed = float(value)
-    except ValueError:
-        raise argparse.ArgumentTypeError("must be a number") from None
-    if not math.isfinite(parsed) or parsed <= 0.0:
-        raise argparse.ArgumentTypeError("must be finite and positive")
-    return parsed
-
-
 def parse_positive_int(value: str) -> int:
     """Parse one positive integer for an argparse option."""
     try:
@@ -1465,19 +1454,7 @@ def main(argv: list[str] | None = None) -> None:
         "any); default: no CORS headers, so pages from other origins "
         "cannot script this server",
     )
-    parser.add_argument(
-        "--auth",
-        metavar="PATH",
-        help="accept static Bearer credentials from PATH for inbound API access "
-        "(default: off; <library-root>/auth.toml is the conventional location)",
-    )
-    parser.add_argument(
-        "--machine-access",
-        choices=sorted(ACCESS_LEVELS),
-        default="this-computer-only",
-        help="who may hold machine permissions (default: this-computer-only); "
-        "ordinary project use remains separate; open is not recommended",
-    )
+    add_entry_arguments(parser)
     parser.add_argument(
         "--trusted-upload-origin",
         action="append",
@@ -1485,38 +1462,6 @@ def main(argv: list[str] | None = None) -> None:
         metavar="ORIGIN",
         help="exact trusted frontend origin eligible for same-computer upload proof; "
         "independent of API CORS grants (repeatable)",
-    )
-    parser.add_argument(
-        "--identity-jwks-url",
-        default=os.environ.get(_IDENTITY_JWKS_URL_ENV, ""),
-        metavar="URL",
-        help="identity-service JWKS endpoint (default: $DINKSTER_IDENTITY_JWKS_URL)",
-    )
-    parser.add_argument(
-        "--user-session-freshness-seconds",
-        type=parse_positive_float,
-        default=600,
-        help="how long a verified human JWT keeps delegations usable (default: 600 seconds)",
-    )
-    parser.add_argument(
-        "--identity-issuer",
-        default=os.environ.get(_IDENTITY_ISSUER_ENV, ""),
-        metavar="URL",
-        help="expected identity-service token issuer (default: $DINKSTER_IDENTITY_ISSUER)",
-    )
-    parser.add_argument(
-        "--identity-audience",
-        default=os.environ.get(_IDENTITY_AUDIENCE_ENV, ""),
-        metavar="AUDIENCE",
-        help="expected identity-service token audience (default: $DINKSTER_IDENTITY_AUDIENCE)",
-    )
-    parser.add_argument(
-        "--identity-owner-scope",
-        default=os.environ.get(_IDENTITY_OWNER_SCOPE_ENV, ""),
-        metavar="SCOPE",
-        help="identity scope this engine belongs to, such as project:<id>; only its "
-        "administrators change settings and deployment secrets "
-        "(default: $DINKSTER_IDENTITY_OWNER_SCOPE; unset means no identity account does)",
     )
     parser.add_argument(
         "--federated-assets-store",
@@ -1884,18 +1829,7 @@ def _serve(
         _IDENTITY_OWNER_SCOPE_ENV,
     ):
         os.environ.pop(name, None)
-    identity_values = (
-        args.identity_jwks_url,
-        args.identity_issuer,
-        args.identity_audience,
-    )
-    if any(identity_values) and not all(identity_values):
-        parser.error(
-            "identity token authentication requires --identity-jwks-url, "
-            "--identity-issuer, and --identity-audience"
-        )
-    if args.identity_owner_scope and not all(identity_values):
-        parser.error("--identity-owner-scope requires identity token authentication")
+    authenticator = configured_authenticator(args, parser)
     from dinkster_security.browser_account import BROWSER_BINDING_PATH_ENV
     from dinkster_security.forwarding import ENTRY_PUBLIC_KEY_ENV
 
@@ -1911,19 +1845,6 @@ def _serve(
                 raise ValueError("invalid public key length")
         except ValueError:
             parser.error("invalid private entry public key")
-    try:
-        static_authenticator = load_authenticator(Path(args.auth)) if args.auth else None
-    except AuthError as exc:
-        raise SystemExit(str(exc)) from exc
-    token_authenticator = (
-        TokenAuthenticator(*identity_values, owner_scope=args.identity_owner_scope or None)
-        if all(identity_values)
-        else None
-    )
-    if static_authenticator is not None and token_authenticator is not None:
-        authenticator = CompositeAuthenticator(static_authenticator, token_authenticator)
-    else:
-        authenticator = static_authenticator or token_authenticator
     machine_access = (
         MachineAccessPolicy(
             args.machine_access,
