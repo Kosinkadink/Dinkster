@@ -147,6 +147,13 @@ def probe_audio_handle(handle: BinaryIO, stream_index: int = 0) -> dict[str, obj
             and stream.codec_context.name == "opus"
         ):
             duration = max(Fraction(0), duration - Fraction(stream.codec_context.delay, rate))
+        if duration is None and stream.codec_context.name == "flac":
+            # STREAMINFO records the exact count even when the container omits stream duration.
+            streaminfo = stream.codec_context.extradata
+            if streaminfo is not None and len(streaminfo) == 34:
+                samples = int.from_bytes(streaminfo[10:18], "big") & ((1 << 36) - 1)
+                if samples:
+                    duration = Fraction(samples, rate)
         if duration is None and (
             container.streams.video
             or (

@@ -22,13 +22,14 @@ from dinkster_video_runtime import assemble_video, save_video_stream
 
 
 @pytest.mark.parametrize("samples", [3201, 16001])
-def test_audio_from_video_keeps_the_audio_stream_extent(samples: int) -> None:
+@pytest.mark.parametrize("codec", ["pcm_s16le", "flac"])
+def test_audio_from_video_keeps_the_audio_stream_extent(samples: int, codec: str) -> None:
     pcm = np.arange(samples * 2, dtype=np.int16).reshape(1, -1)
     output = io.BytesIO()
     with av.open(output, "w", format="matroska") as writer:
         video = writer.add_stream("ffv1", rate=10)
         video.width, video.height, video.pix_fmt = 16, 16, "bgr0"
-        audio = cast(AudioStream, writer.add_stream("pcm_s16le", rate=8000))
+        audio = cast(AudioStream, writer.add_stream(codec, rate=8000))
         audio.layout = "stereo"
         for index in range(8):
             picture = av.VideoFrame.from_ndarray(np.zeros((16, 16, 3), np.uint8), format="rgb24")
