@@ -312,7 +312,10 @@ def test_ffmpeg_resize_preserves_filter_precision_and_window_values(
         graph = Graph()
         filters = [
             graph.add_buffer(
-                width=frame.width, height=frame.height, format=frame.format, time_base=frame.time_base
+                width=frame.width,
+                height=frame.height,
+                format=frame.format,
+                time_base=frame.time_base,
             )
         ]
         if fit == "crop":

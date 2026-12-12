@@ -579,7 +579,9 @@ class _FrameTransform:
 
         is_array = isinstance(frame, np.ndarray)
         if not self._resizers:
-            pixels = cast("np.ndarray", frame) if is_array else _pixels(frame, self._depth, self._alpha)
+            pixels = (
+                cast("np.ndarray", frame) if is_array else _pixels(frame, self._depth, self._alpha)
+            )
             return _transform(pixels, self._segment, self._depth)
         for resizer in self._resizers:
             frame = resizer.apply_array(frame) if is_array else resizer.apply(frame)
