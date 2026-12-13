@@ -1049,8 +1049,29 @@ def disassemble_video(
             plan = _plan(value)
             _validate_concat(plan, video_only=value.get("complete_audio") is not None)
             count = cast(int, facts["frame_count"])
+            from dinkster_values.video_probe import video_has_constant_frame_clock
+
+            exact_samples = True
+            for segment in plan:
+                source_probe = dict(mapping(segment.value["probe"], "probe"))
+                rate = cast(Fraction, source_probe["fps"])
+                source_count = cast(int, source_probe["frame_count"])
+                if (
+                    segment.samples is None
+                    or not rate
+                    or not source_count
+                    or not all(
+                        (t * rate).denominator == 1 and 0 <= t * rate < source_count
+                        for t in segment.samples
+                    )
+                    or not video_has_constant_frame_clock(video_source(segment.value), source_probe)
+                ):
+                    exact_samples = False
+                    break
+            if exact_samples:
+                count = sum(len(cast(tuple[Fraction, ...], s.samples)) for s in plan)
             # PTS sampling can exhaust a VFR window before its nominal sample count.
-            if facts["frame_count_kind"] != "header" or any(s.samples is not None for s in plan):
+            elif facts["frame_count_kind"] != "header" or any(s.samples is not None for s in plan):
                 count = 0
                 with closing(_video_frames(plan, transform_pixels=False)) as frames:
                     for _ in frames:

@@ -99,6 +99,13 @@ def test_edited_source_extraction_reads_bounded_windows(monkeypatch: pytest.Monk
 
     source = video_from_source(_source(patterned=True))
     selected = edit_video(source, {"frames": {"start_frame": 2, "frame_count": 8}})
+    known_prefixes = [
+        selected,
+        edit_video(
+            video_from_source(_source(patterned=True, b_frames=2)),
+            {"frames": {"start_frame": 0, "frame_count": 12}},
+        ),
+    ]
     trimmed = edit_video(source, {"trim": {"start_time": 0.3, "duration": 0.7}})
     joined = edit_video(trimmed, {"concat": [selected]})
     variable = video_from_source(_source(patterned=True, timestamps=(0, 80, 310, 360, 920)))
@@ -107,7 +114,7 @@ def test_edited_source_extraction_reads_bounded_windows(monkeypatch: pytest.Monk
         for start, duration in ((0, 0.2), (0.05, 0.4), (0.1, 0.5))
     ]
     for value in (
-        selected,
+        *known_prefixes,
         trimmed,
         joined,
         *variable_trims,
@@ -119,7 +126,14 @@ def test_edited_source_extraction_reads_bounded_windows(monkeypatch: pytest.Monk
         # A whole extraction exceeds this budget, while an individual picture fits.
         with monkeypatch.context() as patch:
             patch.setattr(runtime, "VIDEO_DECODE_WORKING_SET_LIMIT_BYTES", expected[0].nbytes)
-            lazy = disassemble_video(value, deferred=True)
+            with monkeypatch.context() as construction:
+                if any(value is prefix for prefix in known_prefixes):
+                    construction.setattr(
+                        runtime,
+                        "_decoded_video",
+                        lambda *_: pytest.fail("known prefix decoded before the first window read"),
+                    )
+                lazy = disassemble_video(value, deferred=True)
             restored = decode_image_array(encode_image_array(lazy["images"]))
             with open_media_window(restored) as reader:
                 np.testing.assert_array_equal(reader.read(len(expected) - 1, 1), expected[-1:])
