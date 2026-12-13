@@ -992,7 +992,7 @@ class Records:
                     if field == "accountProject" and any(
                         nested.get(key, base.get(key)) != base.get(key) for key in required
                     ):
-                        base = {}
+                        base = {key: value for key, value in base.items() if key != "displayName"}
                     if field == "environment" and nested.get("id", base.get("id")) != base.get(
                         "id"
                     ):

@@ -1741,6 +1741,16 @@ def test_account_project_link_is_sanitized_authorized_and_revision_guarded(ident
                 )
                 await client.get("/api/account/projects")
                 assert helper.call("projects.get", id="film")["project"] == linked
+                retargeted = helper.call(
+                    "projects.patch",
+                    id="older",
+                    revision=4,
+                    patch={"accountProject": {"id": unknown}},
+                )
+                assert cast(dict, retargeted["project"])["accountProject"] == {
+                    "issuer": identity["base"],
+                    "id": unknown,
+                }
                 stale = await client.put(path, json={"revision": 1, "accountProject": None})
                 assert stale.status == 409
                 await asyncio.to_thread(session.logout)
