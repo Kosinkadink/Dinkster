@@ -689,9 +689,15 @@ class AccountSession:
 
     def project_link(self, project_id: str) -> dict[str, str] | None:
         project = str(UUID(project_id))
-        if not any(str(UUID(str(row.get("id", "")))) == project for row in self.projects()):
-            return None
-        return {"issuer": self.services.identity_base, "id": project}
+        for row in self.projects():
+            if str(UUID(str(row.get("id", "")))) != project:
+                continue
+            link = {"issuer": self.services.identity_base, "id": project}
+            name = row.get("display_name")
+            if isinstance(name, str) and name.strip() and len(name) <= 2048:
+                link["displayName"] = name.strip()
+            return link
+        return None
 
     def migrate_project_link(
         self, library: LibraryClient, *, library_root: Path, environment: str
