@@ -1641,13 +1641,16 @@ def save_video_stream(
         profile = "auto"
     if name not in (*_ENCODERS, "prores", "ffv1", "gif", "mjpeg", "png", "rawvideo"):
         name = "ffv1"
-    if alpha and (
-        name in ("h264", "hevc", "av1", "vp8", "mjpeg")
-        or name == "vp9"
-        and depth > 8
-        or name == "prores"
-        and profile not in ("auto", "4444", "4444xq")
-        or kind == "gif"
+    if (
+        alpha
+        and kind != "gif"
+        and (
+            name in ("h264", "hevc", "av1", "vp8", "mjpeg")
+            or name == "vp9"
+            and depth > 8
+            or name == "prores"
+            and profile not in ("auto", "4444", "4444xq")
+        )
     ):
         # An alpha channel alone must not change an opaque clip's requested format.
         # Replay the bounded frame reader so a later translucent frame is not lost.
