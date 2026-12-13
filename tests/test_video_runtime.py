@@ -87,6 +87,34 @@ def _packets(data: bytes) -> list[bytes]:
     return packets
 
 
+def test_edited_source_extraction_reads_bounded_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dinkster_values import decode_image_array, encode_image_array, open_media_window
+    from dinkster_video_runtime import runtime
+
+    source = video_from_source(_source(patterned=True))
+    selected = edit_video(source, {"frames": {"start_frame": 2, "frame_count": 8}})
+    trimmed = edit_video(source, {"trim": {"start_time": 0.3, "duration": 0.7}})
+    joined = edit_video(trimmed, {"concat": [selected]})
+    for value in (selected, trimmed, joined):
+        eager = disassemble_video(value)
+        expected = np.asarray(image_input(eager["images"]))
+        # A whole extraction exceeds this budget, while an individual picture fits.
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime, "VIDEO_DECODE_WORKING_SET_LIMIT_BYTES", expected[0].nbytes * 2)
+            lazy = disassemble_video(value, deferred=True)
+            restored = decode_image_array(encode_image_array(lazy["images"]))
+            with open_media_window(restored) as reader:
+                np.testing.assert_array_equal(reader.read(3, 2), expected[3:5])
+                np.testing.assert_array_equal(reader.read(0, 1), expected[:1])
+                actual = np.concatenate(list(reader.iter_chunks(chunk_frames=1)))
+        np.testing.assert_array_equal(actual, expected)
+        assert (lazy["frame_count"], lazy["fps"], lazy["duration"]) == (
+            eager["frame_count"],
+            eager["fps"],
+            eager["duration"],
+        )
+
+
 def test_frame_window_keeps_selected_pictures_and_lazy_timing(tmp_path: Path) -> None:
     from dinkster_values.audio_codec import audio_window
     from dinkster_values.timeline_video import TimelineVideo

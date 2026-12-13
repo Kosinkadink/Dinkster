@@ -1025,6 +1025,47 @@ def disassemble_video(
     import numpy as np
 
     value = coerce_video(obj)
+    if (
+        deferred
+        and images
+        and "source" in value
+        and not has_temporal_edits(value)
+        and any(
+            mapping(edit, "edit").keys() & {"concat", "trim", "frames"}
+            for edit in cast(list[object], value["edits"])
+        )
+        and all("source" in segment.value for segment in _plan(value))
+    ):
+        from dinkster_values.image_edits import VideoRecipeSource
+
+        facts = effective_video_facts(value)
+        if facts["frame_count"] and all(
+            facts[key] is not None for key in ("duration", "fps", "frame_count")
+        ):
+            plan = _plan(value)
+            _validate_concat(plan, video_only=value.get("complete_audio") is not None)
+            probe = mapping(value["probe"], "probe")
+            color = {"primaries": probe["primaries"], "transfer": probe["transfer"], "range": 2}
+            if probe["matrix"] not in (0, 2):
+                color["matrix"] = probe["matrix"]
+            if probe["bit_depth"] is not None:
+                color["bit_depth"] = probe["bit_depth"]
+            edited = annotate_image(EditedImage(VideoRecipeSource(value)), color=color)
+            duration = cast(Fraction, facts["duration"])
+            audio = (
+                temporal_extract_audio(value, duration)
+                if has_temporal_edits(value) or "complete_audio" in value
+                else _extract_audio(_plan(value, audio=True), duration, value.get("complete_audio"))
+            )
+            return {
+                "images": edited,
+                "audio": audio,
+                "frame_count": edited.batch_size,
+                "fps": float(cast(Fraction, facts["fps"])),
+                "duration": float(duration),
+                "bit_depth": probe["bit_depth"],
+                "color_space": probe["color_space"],
+            }
     if has_temporal_edits(value) or "complete_audio" in value:
         facts = effective_video_facts(value)
         probe = mapping(
