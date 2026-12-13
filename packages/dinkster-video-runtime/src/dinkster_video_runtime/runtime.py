@@ -2157,7 +2157,7 @@ def save_video_stream(
                             video_items,
                             rate,
                             depth,
-                            alpha,
+                            alpha or flatten_alpha,
                             ping_pong=ping_pong,
                             loop_count=loop_count,
                         )

@@ -529,14 +529,24 @@ def test_preserving_defaults_report_requested_and_actual(
 )
 @pytest.mark.parametrize("translucent", [False, True])
 @pytest.mark.parametrize("source", ["straight", "premultiplied", "file"])
+@pytest.mark.parametrize("ping_pong,loop_count", [(False, 0), (False, 1), (True, 0)])
 def test_chosen_format_composites_transparency_over_black(
-    codec: str, container: str, profile: str, depth: str, translucent: bool, source: str
+    codec: str,
+    container: str,
+    profile: str,
+    depth: str,
+    translucent: bool,
+    source: str,
+    ping_pong: bool,
+    loop_count: int,
 ) -> None:
     rgba = pixels(True)
     rgba[..., 3] = 1
     if translucent:
         rgba[1:, ..., 3] = np.linspace(0, 1, 64, dtype=np.float32)
     expected = rgba[..., :3] * rgba[..., 3:]
+    order = [0, 1, 2, 1] if ping_pong else [0, 1, 2]
+    expected = expected[order * (loop_count + 1)]
     if source == "premultiplied":
         rgba[..., :3] *= rgba[..., 3:]
         rgba = annotate_image(rgba, alpha="premultiplied")
@@ -554,6 +564,9 @@ def test_chosen_format_composites_transparency_over_black(
         container=container,
         profile=profile,
         bit_depth=depth,
+        crf=0 if codec == "av1" else None,
+        ping_pong=ping_pong,
+        loop_count=loop_count,
         on_diagnostic=diagnostics.append,
     )
     value = video_from_source(output.getvalue())
