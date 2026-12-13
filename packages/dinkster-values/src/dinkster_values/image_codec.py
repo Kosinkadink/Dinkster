@@ -329,7 +329,7 @@ def _encode_edited_media(obj: Any) -> bytes:
     if isinstance(source, VideoRecipeSource):
         from .video_codec import encode_video
 
-        src_wire = {"kind": "video-recipe"}
+        src_wire = {"kind": "video-recipe", "frame_count": source.frame_count}
         tail = encode_video(source.plain_video())
     elif isinstance(source, VideoFileSource):
         src_wire = {
@@ -467,9 +467,9 @@ def _decode_edited_media(data: bytes | memoryview, *, expected_kind: str | None 
     if src_kind == "video-recipe":
         from .video_codec import decode_video
 
-        if set(src_obj) != {"kind"}:
+        if set(src_obj) != {"kind", "frame_count"}:
             raise ValueError("video recipe source contains unknown fields")
-        source = VideoRecipeSource(decode_video(tail))
+        source = VideoRecipeSource(decode_video(tail), cast(int, src_obj["frame_count"]))
     elif src_kind == "video":
         allowed = {
             "kind",
@@ -774,7 +774,13 @@ def _edited_media_fingerprint(type_id: str, obj: Any) -> str:
     if isinstance(source, VideoRecipeSource):
         from .video_codec import video_fingerprint
 
-        parts.extend((b"video-recipe", video_fingerprint("VIDEO")(source.plain_video()).encode()))
+        parts.extend(
+            (
+                b"video-recipe",
+                str(source.frame_count).encode(),
+                video_fingerprint("VIDEO")(source.plain_video()).encode(),
+            )
+        )
     elif isinstance(source, VideoFileSource):
         parts.append(b"video")
         if isinstance(source.source, bytes):

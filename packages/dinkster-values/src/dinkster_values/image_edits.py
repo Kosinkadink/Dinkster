@@ -1,7 +1,7 @@
 """Immutable recorded-edit IMAGE and MASK values and bounded window reader.
 
 An :class:`EditedImage` or :class:`EditedMask` carries an immutable source
-descriptor (:class:`VideoFileSource` or :class:`ArrayPixelSource`), normalized
+descriptor (video file, video recipe, or array), normalized
 media semantics, and an immutable ordered tuple of validated edit descriptors.
 
 - Appending an edit returns a new value sharing the immutable source.
@@ -509,9 +509,10 @@ class ArrayPixelSource:
 
 @dataclass(frozen=True)
 class VideoRecipeSource:
-    """An edited file-backed VIDEO retained for bounded image-window evaluation."""
+    """An edited file-backed VIDEO; pixel reads use the optional VIDEO runtime."""
 
     video: Mapping[str, object]
+    frame_count: int
     residency_id: object = None
 
     def __post_init__(self) -> None:
@@ -541,8 +542,9 @@ class VideoRecipeSource:
                     raise ValueError("unsupported video image recipe edit")
                 pending.extend(cast(list[dict[str, object]], edit.get("concat", [])))
         facts = effective_video_facts(value)
+        if type(self.frame_count) is not int or not 1 <= self.frame_count <= MEDIA_MAX_BATCH:
+            raise ValueError("video image source requires a bounded exact frame count")
         for name, limit in (
-            ("frame_count", MEDIA_MAX_BATCH),
             ("height", MEDIA_MAX_DIMENSION),
             ("width", MEDIA_MAX_DIMENSION),
         ):
@@ -562,7 +564,7 @@ class VideoRecipeSource:
 
         facts = effective_video_facts(self.plain_video())
         return (
-            cast(int, facts["frame_count"]),
+            self.frame_count,
             cast(int, facts["height"]),
             cast(int, facts["width"]),
             4 if cast(Mapping[str, object], self.video["probe"])["alpha"] else 3,
@@ -625,6 +627,7 @@ class VideoRecipeSource:
                 self.plain_video(),
                 cast(Callable[[Mapping[str, object]], VideoAssetSource], factory),
             ),
+            self.frame_count,
             self.residency_id,
         )
 
