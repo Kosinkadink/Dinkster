@@ -913,6 +913,8 @@ class InProcessWorker:
                         raw = await raw
             kwargs.clear()
             result = await self._wrap_outputs(invocation, schema, raw, media_inputs, storage_owners)
+        except (AssetError, OSError):
+            raise
         except Exception as exc:  # noqa: BLE001 - node failures become NodeError
             result = InvocationResult(
                 error=NodeError(
