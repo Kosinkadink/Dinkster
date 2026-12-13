@@ -796,7 +796,10 @@ class AccountSession:
             path.unlink(missing_ok=True)
             if link is None:
                 return
-            if set(link) != {"issuer", "id"} or link["issuer"] != self.services.identity_base:
+            if (
+                set(link) not in ({"issuer", "id"}, {"issuer", "id", "displayName"})
+                or link["issuer"] != self.services.identity_base
+            ):
                 raise AccountError("Project account issuer does not match the configured service")
             project = str(UUID(_text(link, "id")))
             state = self._read()

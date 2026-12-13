@@ -387,7 +387,8 @@ def test_run_credentials_stay_project_bound_and_cannot_survive_new_consent(ident
     other = "c660f30c-c170-4312-a08a-542d6ce39e93"
     identity["project_tokens"] = {PROJECT: "film-bearer", other: "other-bearer"}
     identity["gateway_lifetime"] = 1
-    film = {"issuer": identity["base"], "id": PROJECT}
+    film = session.project_link(PROJECT)
+    assert film == {"issuer": identity["base"], "id": PROJECT, "displayName": "My project"}
     second = {"issuer": identity["base"], "id": other}
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(lambda item: session.prepare_run(*item), (("film", film), ("other", second))))
