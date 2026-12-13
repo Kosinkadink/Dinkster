@@ -323,6 +323,7 @@ from dinkster_values import (
     ENGINE_EVENT_FRAME_LIMIT_BYTES,
     ENGINE_JOB_SUBMISSION_LIMIT_BYTES,
     MEBIBYTE,
+    VIDEO_TYPE,
     InvalidRenditionRequest,
     Rendition,
     RenditionUnavailable,
@@ -4340,7 +4341,7 @@ async def handle_value(request: web.Request) -> web.Response:
             raw_parameters[name] = values[0]
 
     def unavailable(error: RenditionUnavailable) -> web.Response:
-        if value.type_id == "VIDEO" and spec.kind == "preview":
+        if value.type_id == VIDEO_TYPE and spec.kind == "preview":
             state.on_engine_event(
                 EngineEvent(
                     "node_event",
