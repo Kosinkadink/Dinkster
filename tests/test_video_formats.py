@@ -22,6 +22,7 @@ from dinkster_video_runtime import (
     save_video_frames,
     save_video_stream,
 )
+from dinkster_video_runtime.renditions import render_preview
 from PIL import Image, ImageSequence
 
 METADATA = {
@@ -626,7 +627,7 @@ def test_native_encoded_audio_endpoint_still_trims_video() -> None:
 
 
 @pytest.mark.parametrize("components", [False, True])
-@pytest.mark.parametrize("codec,container", [("h264", "mp4"), ("ffv1", "mkv")])
+@pytest.mark.parametrize("codec,container", [("h264", "mp4"), ("ffv1", "mkv"), ("preview", "mp4")])
 def test_unnamed_pair_is_written_as_ordered_stereo(
     components: bool, codec: str, container: str
 ) -> None:
@@ -653,16 +654,20 @@ def test_unnamed_pair_is_written_as_ordered_stereo(
         mux.mux(audio.encode())
     source = original.getvalue()
     value = video_from_source(source)
-    assert value["probe"]["audio"][0]["layout"] == "2 channels"
+    assert cast(Any, value["probe"])["audio"][0]["layout"] == "2 channels"
     if components:
         value = assemble_video(pixels(), audio=audio_from_source(source), fps=Fraction(15, 2))
     output = io.BytesIO()
-    suffix, mime = save_video_stream(value, output, codec=codec, container=container)
+    if codec == "preview":
+        output.write(render_preview(value))
+        suffix, mime = ".mp4", "video/mp4"
+    else:
+        suffix, mime = save_video_stream(value, output, codec=codec, container=container)
     assert (suffix, mime) == (
         "." + container,
         "video/mp4" if container == "mp4" else "video/x-matroska",
     )
-    with av.open(io.BytesIO(output.getvalue())) as decoded:
+    with av.open(io.BytesIO(output.getvalue()), "r") as decoded:
         stream = decoded.streams.audio[0]
         assert stream.layout.name == "stereo"
         assert stream.codec_context.name == ("aac" if container == "mp4" else "flac")
@@ -682,7 +687,7 @@ def test_unnamed_pair_is_written_as_ordered_stereo(
         mixed = np.mean((actual[channel] - expected.mean(axis=0)) ** 2)
         assert own < min(silence, swapped, mixed) / 10
     assert original.getvalue() == source
-    assert video_from_source(source)["probe"]["audio"][0]["layout"] == "2 channels"
+    assert cast(Any, video_from_source(source)["probe"])["audio"][0]["layout"] == "2 channels"
 
 
 @pytest.mark.parametrize("codec,container", [("h264", "mp4"), ("vp9", "webm"), ("ffv1", "mkv")])

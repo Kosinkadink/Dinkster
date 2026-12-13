@@ -2341,11 +2341,15 @@ def save_video_stream(
                     if isinstance(item, np.ndarray)
                     else cast(Any, item)
                 )
+            frame = cast(Any, frame)
             if index and _encoding_audio_layout(frame.layout.name) != frame.layout.name:
                 # Declare the pair before resampling so no speaker matrix mixes its samples.
                 sample_rate = frame.sample_rate
-                frame = av.AudioFrame.from_ndarray(
-                    frame.to_ndarray(), format=frame.format.name, layout="stereo"
+                frame = cast(
+                    Any,
+                    av.AudioFrame.from_ndarray(
+                        frame.to_ndarray(), format=frame.format.name, layout="stereo"
+                    ),
                 )
                 frame.sample_rate = sample_rate
             if index == 0 and not source_components:
@@ -2364,7 +2368,6 @@ def save_video_stream(
                     samples = np.zeros((plane.height, plane.line_size // dtype.itemsize), dtype)
                     samples[:, : frame.width] = np.rint(coverage * (2**component.bits - 1))
                     plane.update(samples.tobytes())
-            frame = cast(Any, frame)
             if index or not source_components or ping_pong or loop_count:
                 frame.time_base = (
                     Fraction(1, 1_000_000) if index == 0 else Fraction(1, frame.sample_rate)
