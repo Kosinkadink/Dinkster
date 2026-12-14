@@ -110,17 +110,20 @@ def _run(root: Path, *arguments: str, timeout: float = 120) -> tuple[int, dict]:
         return _run_subprocess(root, *arguments, timeout=timeout)
     from contextlib import ExitStack, redirect_stderr, redirect_stdout
 
-    from dinkster_supervisor import environment, environment_restore, environment_state
+    from dinkster_supervisor import environment
 
     stdout_buf = io.StringIO()
     stderr_buf = io.StringIO()
     with ExitStack() as stack:
         attr = "preparation_progress"
-        for mod in (environment, environment_restore, environment_state):
-            current = getattr(mod, attr)
-            if current is not _ORIG_PREPARATION_PROGRESS:
-                setattr(mod, attr, _ORIG_PREPARATION_PROGRESS)
-                stack.callback(setattr, mod, attr, current)
+        for mod in tuple(sys.modules.values()):
+            if getattr(mod, "__name__", "").startswith("dinkster_supervisor.") and hasattr(
+                mod, attr
+            ):
+                current = getattr(mod, attr)
+                if current is not _ORIG_PREPARATION_PROGRESS:
+                    setattr(mod, attr, _ORIG_PREPARATION_PROGRESS)
+                    stack.callback(setattr, mod, attr, current)
         stack.enter_context(redirect_stdout(stdout_buf))
         stack.enter_context(redirect_stderr(stderr_buf))
         try:
