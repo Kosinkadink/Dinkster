@@ -97,8 +97,9 @@ def _reset_verified_stats_after_fork() -> None:
     _verified_stats.clear()
 
 
-if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_reset_verified_stats_after_fork)
+_register_at_fork = getattr(os, "register_at_fork", None)
+if _register_at_fork is not None:
+    _register_at_fork(after_in_child=_reset_verified_stats_after_fork)
 
 
 def _stat_fingerprint(st: os.stat_result) -> tuple[int, int, int, int, int]:
