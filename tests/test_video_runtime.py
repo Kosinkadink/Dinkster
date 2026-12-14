@@ -550,15 +550,26 @@ def test_component_chroma_survives_transport_and_controls_encoded_color_resoluti
 
 
 @pytest.mark.parametrize(
-    ("depth", "color", "crf", "preset"),
-    [(8, "sRGB", None, None), (10, "HDR PQ", 18.5, "slow")],
+    ("depth", "color", "crf", "preset", "compact"),
+    [
+        (8, "sRGB", None, None, False),
+        (10, "HDR PQ", 18.5, "slow", False),
+        (8, "sRGB", None, None, True),
+    ],
 )
-def test_source_component_h264_matches_approved_source_encoding(
-    depth: int, color: str, crf: float | None, preset: str | None
+def test_source_component_h264_matches_nearest_encoding(
+    depth: int, color: str, crf: float | None, preset: str | None, compact: bool
 ) -> None:
     fps = Fraction(30000, 1001)
     images = np.linspace(-0.01, 1.01, 4 * 64 * 64 * 3, dtype=np.float64).reshape(4, 64, 64, 3)
-    value = assemble_video(images, fps=fps, bit_depth=str(depth), color_space=color)
+    if compact:
+        images = (np.arange(4 * 64 * 64 * 3) % 256).reshape(4, 64, 64, 3).astype(np.float32) / 255
+    value = assemble_video(
+        images.astype(np.float16).astype(np.float32) if compact else images,
+        fps=fps,
+        bit_depth=str(depth),
+        color_space=color,
+    )
     expected = _source_style_video(
         images, fps=fps, depth=depth, color=color, crf=crf, preset=preset
     )
@@ -1606,9 +1617,15 @@ def test_opaque_rgba_keeps_explicit_video_format(source_kind: str, codec: str) -
             alpha = frames[-1].to_ndarray(format="rgba")[5:19, 7:31, 3]
             assert np.all((alpha > 0) & (alpha < 255))
     else:
-        with pytest.raises(ValueError, match="cannot preserve opacity"):
-            save_video_stream(source(rgba), output, codec=codec, bit_depth="8")
-        assert output.getvalue() == b""
+        diagnostics = []
+        save_video_stream(
+            source(rgba), output, codec=codec, bit_depth="8", on_diagnostic=diagnostics.append
+        )
+        assert [notice["code"] for notice in diagnostics] == ["transparency_over_black"]
+        with av.open(io.BytesIO(output.getvalue()), mode="r") as container:
+            assert container.streams.video[0].codec_context.codec.canonical_name == (
+                "hevc" if codec == "h265" else codec
+            )
 
 
 def test_fractional_crf_reaches_h264_encoder_without_rounding() -> None:

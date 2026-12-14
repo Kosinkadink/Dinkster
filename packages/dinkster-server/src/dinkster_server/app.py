@@ -672,6 +672,7 @@ def job_to_wire(
         "unmadeOutputs": {node: list(outputs) for node, outputs in job.unmade_outputs.items()},
         "latestSeq": job.latest_seq,
         "cacheEnabled": job.cache_enabled,
+        "imageStorageFloat16": job.image_storage_float16,
     }
     if job.execution is not None:
         wire["extensionSnapshotDigest"] = job.execution.extension_snapshot_digest
@@ -1401,6 +1402,8 @@ class ServerState:
         # or nothing (evicted) - never a newer one.
         self._run_keys: dict[str, dict[str, str]] = {}
         self._job_admission_locks: dict[tuple[str, str], tuple[asyncio.Lock, int]] = {}
+        self.replacement_tables: tuple[int, dict[str, str]] = (0, {})
+        self.unfiltered_replacements: tuple[int, str] | None = None
 
     def workers(self) -> tuple[WorkerInfo, ...]:
         if self._workers is None:
@@ -2668,12 +2671,24 @@ async def handle_nodes(request: web.Request) -> web.Response:
             dict(library.upload_limits) if library.upload_limits is not None else None
         )
         header["localUploadProof"] = True
-    return web.json_response(wire, headers={"Cache-Control": "no-store"})
+    body = json.dumps(wire).encode("utf-8")
+    digest = hashlib.sha256(body).hexdigest()
+    headers = {"ETag": f'"{digest}"', "Cache-Control": "no-cache"}
+    if any(tag.value in (digest, "*") for tag in (request.if_none_match or ())):
+        return web.Response(status=304, headers=headers)
+    return web.Response(
+        body=body,
+        content_type="application/json",
+        charset="utf-8",
+        headers=headers,
+    )
 
 
 def nodes_wire(state: ServerState, enabled: set[str] | None = None) -> dict[str, object]:
     """The ``/api/nodes`` body, limited to the ``enabled`` packs when given."""
     nodes: dict[str, dict[str, object]] = {}
+    rules_by_successor: dict[str, list[dict[str, object]]] = {}
+    replacement_sources: set[str] = set()
     documented_nodes: set[tuple[str, str]] = set()
     documented_nodes = {
         (pack_id, page.id)
@@ -2682,11 +2697,15 @@ def nodes_wire(state: ServerState, enabled: set[str] | None = None) -> dict[str,
         if page.kind == "node"
     }
     execution = state.engine.pin_execution()
-    for type_id, schema in state.schemas.items():
+    for type_id, schema in sorted(state.schemas.items()):
         pack_id = state.node_packs.get(type_id, CORE_PACK_ID)
         if enabled is not None and pack_id not in enabled:
             continue
         entry = schema_to_wire(schema, replacement_schemas=state.schemas)
+        schema_rules = cast("list[dict[str, object]] | None", entry.pop("replacements", None))
+        if schema_rules:
+            rules_by_successor[type_id] = schema_rules
+            replacement_sources.update(str(rule["from"]) for rule in schema_rules)
         # Attribution rides the publication, never the schema: the host
         # attaches pack ids at collection, so a node cannot claim a pack.
         # The key is always present ("core" included) by frontend contract.
@@ -2719,6 +2738,15 @@ def nodes_wire(state: ServerState, enabled: set[str] | None = None) -> dict[str,
         # signature can never feed back into its own input.
         entry["signature"] = schema_signature(schema)
         nodes[type_id] = entry
+    canonical_replacements = json.dumps(rules_by_successor, sort_keys=True, separators=(",", ":"))
+    replacements_hash = hashlib.sha256(canonical_replacements.encode("utf-8")).hexdigest()
+    cached_epoch, cached_tables = state.replacement_tables
+    if cached_epoch != state.schema_epoch:
+        cached_tables = {}
+        state.replacement_tables = (state.schema_epoch, cached_tables)
+    cached_tables[replacements_hash] = canonical_replacements
+    if enabled is None:
+        state.unfiltered_replacements = (state.schema_epoch, canonical_replacements)
     wire: dict[str, object] = {
         "schemaVersion": SCHEMA_VERSION,
         # Surface epoch (settled contract with the frontend, distinct
@@ -2763,6 +2791,10 @@ def nodes_wire(state: ServerState, enabled: set[str] | None = None) -> dict[str,
                 for type_id in state.engine.registry.type_ids()
                 if state.engine.registry.batch_merge_for(type_id) is not None
             ),
+            "replacements": {
+                "hash": replacements_hash,
+                "sources": sorted(replacement_sources),
+            },
         },
         "packs": {
             pack_id: info.to_wire(
@@ -2770,7 +2802,7 @@ def nodes_wire(state: ServerState, enabled: set[str] | None = None) -> dict[str,
                     type_id for type_id, entry in nodes.items() if entry["pack"] == pack_id
                 ),
             )
-            for pack_id, info in state.packs.items()
+            for pack_id, info in sorted(state.packs.items())
             if enabled is None or pack_id in enabled
         },
         "nodes": nodes,
@@ -2842,6 +2874,8 @@ def write_node_table_record(state: ServerState, path: Path, snapshot: str | None
     the epoch, the extension snapshot digest, the composing flag and services.
     """
     wire = nodes_wire(state)
+    assert state.unfiltered_replacements is not None
+    canonical_replacements = state.unfiltered_replacements[1]
     for key in ("epoch", "extensionSnapshotDigest", "composing"):
         wire.pop(key, None)
     cast("dict[str, object]", wire["dinkster"]).pop("services", None)
@@ -2849,9 +2883,34 @@ def write_node_table_record(state: ServerState, path: Path, snapshot: str | None
     if snapshot is not None:
         wire["snapshot"] = snapshot
     path.parent.mkdir(parents=True, exist_ok=True)
+    replacements_path = path.with_name(f"{path.name.removesuffix('.json')}.replacements.json")
+    staged_replacements = replacements_path.with_name(f".{replacements_path.name}.pending")
+    staged_replacements.write_text(canonical_replacements, encoding="utf-8")
+    os.replace(staged_replacements, replacements_path)
     staged = path.with_name(f".{path.name}.pending")
     staged.write_text(json.dumps(wire, separators=(",", ":")), encoding="utf-8")
     os.replace(staged, path)
+
+
+async def handle_nodes_replacements(request: web.Request) -> web.Response:
+    state = request.app[STATE_KEY]
+    if (
+        state.unfiltered_replacements is None
+        or state.unfiltered_replacements[0] != state.schema_epoch
+    ):
+        nodes_wire(state)
+    requested_hash = request.match_info["hash"]
+    cached_epoch, cached_tables = state.replacement_tables
+    canonical_replacements = (
+        cached_tables.get(requested_hash) if cached_epoch == state.schema_epoch else None
+    )
+    if canonical_replacements is None:
+        return web.json_response({"error": "unknown-replacements-hash"}, status=404)
+    return web.Response(
+        text=canonical_replacements,
+        content_type="application/json",
+        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+    )
 
 
 async def handle_extension_snapshot(request: web.Request) -> web.Response:
@@ -3564,6 +3623,9 @@ async def handle_submit(request: web.Request) -> web.Response:
     cache_enabled = body.get("cacheEnabled", True)
     if type(cache_enabled) is not bool:
         raise _bad_request("'cacheEnabled' must be a boolean")
+    image_storage_float16 = body.get("imageStorageFloat16", False)
+    if type(image_storage_float16) is not bool:
+        raise _bad_request("'imageStorageFloat16' must be a boolean")
     try:
         submitted_attention = (
             attention_policy_config_from_wire(body["attention"]) if "attention" in body else None
@@ -3719,6 +3781,8 @@ async def handle_submit(request: web.Request) -> web.Response:
         )
     if not cache_enabled:
         fingerprint_payload["cacheEnabled"] = False
+    if image_storage_float16:
+        fingerprint_payload["imageStorageFloat16"] = True
     fingerprint = hashlib.sha256(
         json.dumps(
             fingerprint_payload,
@@ -4090,6 +4154,7 @@ async def handle_submit(request: web.Request) -> web.Response:
                 cache_enabled=cache_enabled,
                 automatic=automatic,
                 corrected=corrected,
+                image_storage_float16=image_storage_float16,
             )
         except JobGraphAdmissionError as exc:
             return web.json_response(
@@ -5781,6 +5846,7 @@ def create_app(
     app.router.add_post("/api/auth/ws-ticket", handle_ws_ticket)
     add_principal_routes(app, authenticator, permission_store)
     app.router.add_get("/api/nodes", handle_nodes)
+    app.router.add_get("/api/nodes/replacements/{hash}", handle_nodes_replacements)
     app.router.add_get("/api/workers", handle_workers)
     app.router.add_get("/api/extensions/snapshot", handle_extension_snapshot)
     app.router.add_get("/api/composition", handle_composition)
