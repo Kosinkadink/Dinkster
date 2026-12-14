@@ -28,7 +28,13 @@ from .environment_state import (
     write_document,
     writer_lock,
 )
-from .environment_stores import registered_stores, registry_path, store_projects
+from .environment_stores import (
+    installation_name,
+    registered_stores,
+    registry_path,
+    store_projects,
+    unregister_project,
+)
 from .home_context import installation_context
 
 
@@ -331,13 +337,13 @@ def removal_facts(root: Path) -> dict[str, object]:
             try:
                 _unlinked(peer)
                 _unlinked(peer / "environment.json")
-                settings = read_document(peer / "environment.json")
+                read_document(peer / "environment.json")
                 _unlinked(peer / "store")
                 if (peer / "store").read_text(encoding="utf-8").strip() != str(peer_store):
                     raise EnvironmentError("peer store reference disagrees")
                 _generations(peer)
                 users.extend(_user_paths(peer, include_sources=False))
-                identity = {"root": name, "name": str(settings.get("name") or peer.name)}
+                identity = {"root": name, "name": installation_name(peer) or peer.name}
                 for reference in _software_references(peer):
                     for tree in trees:
                         if any(
@@ -556,11 +562,5 @@ def remove_installation(
                 for path in sorted(root.iterdir())
             ],
         }
-        write_document(
-            store / "projects.json",
-            {
-                "format": "dinkster.store/1",
-                "projects": [name for name in store_projects(store) if name != str(root)],
-            },
-        )
+        unregister_project(root, store)
         return result

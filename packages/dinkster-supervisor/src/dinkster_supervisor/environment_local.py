@@ -386,6 +386,15 @@ def prepare_local(
         }
         effective = work / "effective.txt"
         engine_constraints = effective_constraints(exported.read_text(), base)
+        selected_libraries = {parse_wheel_filename(path.name)[0] for path in library_wheels}
+        lines: list[str] = []
+        for line in engine_constraints.replace("\\\n", "").splitlines():
+            if not line.strip():
+                continue
+            requirement = Requirement(re.sub(r"\s+--hash=sha256:[0-9a-f]{64}", "", line))
+            if canonicalize_name(requirement.name) not in selected_libraries:
+                lines.append(line)
+        engine_constraints = "\n".join(lines) + "\n"
         overrides = None
         if "development" in selection:
             inference = [

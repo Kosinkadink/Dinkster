@@ -58,8 +58,10 @@ from dinkster_protocol import (
     ReplicaId,
     WorkGroupDefinition,
 )
+from dinkster_protocol.pack_functions import PackFunctionAnswer, PackFunctionRequest
 from dinkster_protocol.pack_surfaces import PackRoute
 from dinkster_schema import NodeSchema
+from dinkster_schema.body import LookupMark
 from dinkster_values import Rendition, TypeRegistry, Value
 
 from .boundary import DEFAULT_SHM_THRESHOLD, ValueCodec
@@ -181,6 +183,7 @@ class IsolatedWorker:
             produced_asset_source=resolver_from_env(self._extra_env),
             saved_preview_vault=saved_preview_vault,
             on_schema_reload=on_schema_reload,
+            trusted_secret_channel=True,
         )
         self._proc: asyncio.subprocess.Process | None = None
         self._process_watch: asyncio.Task[None] | None = None
@@ -202,6 +205,10 @@ class IsolatedWorker:
     def alive(self) -> bool:
         """Whether the child's session is currently serving."""
         return self._session.alive
+
+    @property
+    def secret_execution_available(self) -> bool | None:
+        return self._session.secret_execution_available
 
     @property
     def instance_token(self) -> str | None:
@@ -292,6 +299,18 @@ class IsolatedWorker:
         self, route: PackRoute, data: Mapping[str, object]
     ) -> dict[str, object]:
         return await self._session.call_pack_route(route, data)
+
+    async def call_pack_function(
+        self, request: PackFunctionRequest, on_progress: Callable[[float, str], None]
+    ) -> PackFunctionAnswer:
+        return await self._session.call_pack_function(request, on_progress)
+
+    async def call_lookup(self, function: str, args: Sequence[object]) -> object:
+        return await self._session.call_lookup(function, args)
+
+    @property
+    def lookup_marks(self) -> Mapping[str, LookupMark]:
+        return self._session.lookup_marks
 
     @property
     def compat_skips(self) -> Mapping[str, CompatGateDiagnostic]:
@@ -530,6 +549,10 @@ class GroupMemberWorker:
         return self._session.alive
 
     @property
+    def secret_execution_available(self) -> bool | None:
+        return self._session.secret_execution_available
+
+    @property
     def instance_token(self) -> str | None:
         return self._session.instance_token
 
@@ -606,6 +629,18 @@ class GroupMemberWorker:
         self, route: PackRoute, data: Mapping[str, object]
     ) -> dict[str, object]:
         return await self._session.call_pack_route(route, data)
+
+    async def call_pack_function(
+        self, request: PackFunctionRequest, on_progress: Callable[[float, str], None]
+    ) -> PackFunctionAnswer:
+        return await self._session.call_pack_function(request, on_progress)
+
+    async def call_lookup(self, function: str, args: Sequence[object]) -> object:
+        return await self._session.call_lookup(function, args)
+
+    @property
+    def lookup_marks(self) -> Mapping[str, LookupMark]:
+        return self._session.lookup_marks
 
     @property
     def compat_skips(self):
@@ -764,6 +799,7 @@ class GroupIsolatedWorker:
                 produced_asset_source=resolver_from_env(self._extra_env),
                 saved_preview_vault=saved_preview_vault,
                 on_schema_reload=on_schema_reload,
+                trusted_secret_channel=True,
             )
             for m in self._manifests
         )

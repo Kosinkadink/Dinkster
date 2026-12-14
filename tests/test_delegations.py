@@ -207,6 +207,15 @@ def test_delegate_ceiling_ownership_kind_revocation_and_durable_attribution(
                 "displayName": "Delegate",
             }
             assert presence["payload"]["activity"]["status"] == "running"
+            roster = await asyncio.wait_for(sender.receive_json(), timeout=2)
+            assert roster == {
+                "type": "presence",
+                "actorId": "_people",
+                "payload": {
+                    "v": 1,
+                    "people": {"agent-one": presence["payload"]["identity"]},
+                },
+            }
             response = await client.put(
                 f"/api/principals/{PRINCIPAL_ID}/permissions", headers=human, json={"edit": False}
             )

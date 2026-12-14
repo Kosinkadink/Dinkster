@@ -33,10 +33,12 @@ management port on top narrates and drives the fleet:
 Engine command per install: the config's ``engine`` list (or the
 station's default, ``<this python> -m dinkster.serve``) plus
 ``--install-root <root>``; the supervisor protocol appends
-``--host/--port``. Different installs may name different interpreters -
-different Dinkster versions in different venvs - which is the whole point:
-this layer never imports engine code, so it can manage engines it could
-not import.
+``--host <host> --port 0 --bound-endpoint <path>``. Station engines must
+announce their held listener with bound-endpoint/1 before admission;
+legacy fixed-port engines are not supported. Different installs may name
+different interpreters - different Dinkster versions in different venvs -
+which is the whole point: this layer never imports engine code, so it can
+manage engines it could not import.
 """
 
 from __future__ import annotations
@@ -78,8 +80,8 @@ log = logging.getLogger("dinkster.station")
 
 def engine_command(install: InstallDef, default: list[str] | None = None) -> list[str]:
     """The full engine argv for an install: its configured command (or the
-    default engine) plus the install root. ``--host/--port`` ride the
-    supervisor protocol, appended at spawn."""
+    default engine) plus the install root. Listener arguments ride the
+    bound-endpoint/1 supervisor protocol, appended at spawn."""
     base = list(install.engine) if install.engine else (default or _default_engine())
     return [*base, "--install-root", str(install.root)]
 
@@ -259,7 +261,10 @@ async def start_station(
     for install in installs:
         link = EngineLink(state="stopped")
         engine = EngineProcess(
-            engine_command(install, default_engine), link, startup_timeout=startup_timeout
+            engine_command(install, default_engine),
+            link,
+            startup_timeout=startup_timeout,
+            bound_endpoint=True,
         )
         managed[install.name] = ManagedInstall(install, link, engine, asyncio.Lock())
 

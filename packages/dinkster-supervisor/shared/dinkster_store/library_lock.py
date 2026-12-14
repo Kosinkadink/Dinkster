@@ -228,21 +228,47 @@ def prepare_records(library: Path, state: Path) -> tuple[str, str]:
             )
         ):
             raise ValueError("DINKSTER_LIBRARY_COMMAND must be a JSON command array")
-        subprocess.run(
-            [
-                *cast("list[str]", command),
-                "--migrate-records",
-                "--library",
-                str(library),
-                "--engine",
-                engine,
-                "--engine-state",
-                str(state),
-                "--environment",
-                environment,
-            ],
-            check=True,
-        )
+        try:
+            subprocess.run(
+                [
+                    *cast("list[str]", command),
+                    "--migrate-records",
+                    "--library",
+                    str(library),
+                    "--engine",
+                    engine,
+                    "--engine-state",
+                    str(state),
+                    "--environment",
+                    environment,
+                ],
+                check=True,
+                stderr=subprocess.PIPE,
+                text=True,
+                # A total bound below managed engine startup's 600 seconds.
+                # A killed publication stays fenced by its migration journal.
+                timeout=300,
+            )
+        except subprocess.CalledProcessError as error:
+            lines = [line.strip() for line in (error.stderr or "").splitlines() if line.strip()]
+            reason = lines[-1] if lines else f"exit status {error.returncode}"
+            if reason.startswith(
+                (
+                    "Library update ",
+                    "Library move ",
+                    "This library cannot be opened",
+                    "This library moved to ",
+                    "The library is still in use",
+                )
+            ):
+                raise ValueError(reason) from error
+            raise ValueError(
+                f"Library update failed: {reason.rstrip('.')}. Your data and backup are kept."
+            ) from error
+        except subprocess.TimeoutExpired as error:
+            raise ValueError(
+                "Library update failed: migration timed out. Your data and backup are kept."
+            ) from error
     return environment, engine
 
 

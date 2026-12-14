@@ -1,0 +1,113 @@
+"""Formula facts from source bytes, without names, previews or run results."""
+
+from __future__ import annotations
+
+import math
+from fractions import Fraction
+from typing import Any, BinaryIO, cast
+
+from .audio_lazy import probe_audio_handle
+from .video_probe import probe_video
+
+
+def decoded_file_facts(
+    handle: BinaryIO, media_type: str
+) -> tuple[dict[str, int | float], str | None]:
+    """Read applicable facts from a borrowed, verified source descriptor."""
+    handle.seek(0)
+    if media_type.startswith("image/"):
+        from PIL import Image
+
+        with Image.open(handle) as image:
+            width, height = image.size
+            if image.getexif().get(274) in (5, 6, 7, 8):
+                width, height = height, width
+            count = getattr(image, "n_frames", 1)
+            first = 1 if image.info.get("default_image") else 0
+            duration = 0.0
+            timed = True
+            for index in range(first, count):
+                image.seek(index)
+                image.load()
+                delay = image.info.get("duration")
+                if not isinstance(delay, (int, float)) or not math.isfinite(delay) or delay <= 0:
+                    timed = False
+                else:
+                    duration += delay / 1000
+            frames = count - first
+            facts: dict[str, int | float] = {
+                "width": width,
+                "height": height,
+                "frames": frames,
+            }
+            if frames > 1 and timed and duration > 0:
+                facts.update(duration=duration, fps=frames / duration)
+            return facts, None
+    if media_type.startswith("video/"):
+        source = probe_video(handle, exact_frames=True)
+        width, height = cast(int, source["width"]), cast(int, source["height"])
+        rotation = cast(float, source["rotation"])
+        facts = {"frames": cast(int, source["frame_count"])}
+        reason = None
+        if rotation % 90:
+            reason = (
+                f"This video is stored turned {rotation:g} degrees. Only quarter turns are "
+                "supported, so its width and height are unknown."
+            )
+        else:
+            if rotation % 180:
+                width, height = height, width
+            facts.update(width=width, height=height)
+        for name in ("fps", "duration"):
+            value = source[name]
+            if value is not None:
+                facts[name] = float(cast(float | Fraction, value))
+        # A run keeps the frames whose stream ticks fall in a trim's window, so
+        # a picture before a run needs the ticks and where the stream starts,
+        # and how many frames sit off the even spacing that picture assumes.
+        time_base = cast("Fraction | None", source.get("time_base"))
+        if time_base:
+            facts["tickRate"] = float(1 / time_base)
+            facts["startTime"] = float(cast(Fraction, source.get("start_time") or 0))
+            if "fps" in facts:
+                facts["unevenFrames"] = _uneven_frames(handle, facts)
+        return facts, reason
+    if media_type.startswith("audio/"):
+        duration = probe_audio_handle(handle).get("duration")
+        return ({} if duration is None else {"duration": cast(float, duration)}), None
+    return {}, None
+
+
+def picture_rate(fps: float) -> Fraction:
+    """The rate a picture before a run places frames at: the nearest fraction to
+    `fps` with a denominator of at most 1001, which recovers 24000/1001 and
+    30000/1001 from their decimals. The frontend's `pictureRate` in
+    `packages/app/src/media-before-run.ts` (Dinkster-Frontend) follows the same
+    rule; change both together."""
+    return Fraction(str(fps)).limit_denominator(1001)
+
+
+def _uneven_frames(handle: BinaryIO, facts: dict[str, int | float]) -> int:
+    """How many frames' timestamps differ from frame i at round((start + i / rate)
+    ticks), counted from the stream's packets without decoding pictures and from
+    the same numbers and rate rule a picture before a run uses, so they agree."""
+    import av
+
+    rate = picture_rate(cast(float, facts["fps"]))
+    ticks = Fraction(str(facts["tickRate"]))
+    origin = math.floor(Fraction(str(facts["startTime"])) * ticks + Fraction(1, 2))
+    handle.seek(0)
+    with av.open(handle, mode="r") as opened:
+        container = cast("Any", opened)
+        stream = container.streams.video[0]
+        stamps = sorted(
+            packet.pts
+            for packet in container.demux(stream)
+            if packet.size and packet.pts is not None
+        )
+    expected = [
+        origin + math.floor(index / rate * ticks + Fraction(1, 2)) for index in range(len(stamps))
+    ]
+    return abs(int(facts["frames"]) - len(stamps)) + sum(
+        stamp != tick for stamp, tick in zip(stamps, expected, strict=True)
+    )

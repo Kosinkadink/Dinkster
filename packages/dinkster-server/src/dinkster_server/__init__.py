@@ -64,6 +64,7 @@ from .paging import decode_cursor, encode_cursor
 from .peers import PeerClient, PeerError, PeerLease, PeerUngoverned
 from .queue import TERMINAL_STATES, Job, JobKey, JobQueue, JobState
 from .redaction import PathRedactor
+from .secrets import SecretWorker
 from .serve import RunningServer, start_server
 from .settings import (
     SETTINGS_CATEGORIES,
@@ -159,6 +160,7 @@ __all__ = [
     "RunningServer",
     "RuntimeSettings",
     "ServerLibrary",
+    "SecretWorker",
     "ServerState",
     "UnavailableInferenceProvider",
     "WorkerInfo",

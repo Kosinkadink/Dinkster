@@ -97,31 +97,35 @@ def _decoded_frame_count(frames: Iterable[Any], rate: int, channels: int) -> int
 
 
 def probe_audio(source: bytes | AudioSource, stream_index: int = 0) -> dict[str, object]:
+    with BytesIO(source) if isinstance(source, bytes) else source.open() as handle:
+        return probe_audio_handle(handle, stream_index)
+
+
+def probe_audio_handle(handle: BinaryIO, stream_index: int = 0) -> dict[str, object]:
+    """Read source facts from a borrowed, already-verified descriptor."""
     import av
 
     integer(stream_index, "audio stream index")
-    with BytesIO(source) if isinstance(source, bytes) else source.open() as handle:
-        prefix = handle.read(14)
-        if prefix[8:] == b"\x93NUMPY":
-            rate = struct.unpack("<Q", prefix[:8])[0]
-            shape, _, _ = pcm_asset_header(handle)
-            integer(rate, "audio sample_rate", 1)
-            if stream_index:
-                raise ValueError("PCM assets have one audio stream")
-            return {
-                "sample_rate": rate,
-                "channels": shape[1],
-                "layout": channel_layout(shape[1]),
-                "duration": shape[2] / rate,
-                "codec": "pcm_npy",
-                "frames": shape[2],
-                "batch": shape[0],
-                "stream_index": 0,
-            }
-    with (
-        BytesIO(source) if isinstance(source, bytes) else source.open() as handle,
-        closing(av.open(handle, mode="r")) as container,
-    ):
+    handle.seek(0)
+    prefix = handle.read(14)
+    if prefix[8:] == b"\x93NUMPY":
+        rate = struct.unpack("<Q", prefix[:8])[0]
+        shape, _, _ = pcm_asset_header(handle)
+        integer(rate, "audio sample_rate", 1)
+        if stream_index:
+            raise ValueError("PCM assets have one audio stream")
+        return {
+            "sample_rate": rate,
+            "channels": shape[1],
+            "layout": channel_layout(shape[1]),
+            "duration": shape[2] / rate,
+            "codec": "pcm_npy",
+            "frames": shape[2],
+            "batch": shape[0],
+            "stream_index": 0,
+        }
+    handle.seek(0)
+    with closing(av.open(handle, mode="r")) as container:
         if stream_index >= len(container.streams.audio):
             raise ValueError("audio asset contains no selected audio stream")
         stream = cast(Any, container.streams.audio[stream_index])
@@ -133,7 +137,7 @@ def probe_audio(source: bytes | AudioSource, stream_index: int = 0) -> dict[str,
             Fraction(stream.duration) * stream.time_base
             if stream.duration is not None and stream.time_base is not None
             else Fraction(container.duration, av.time_base)
-            if container.duration is not None
+            if container.duration is not None and not container.streams.video
             else None
         )
         # Ogg Opus granule duration includes pre-skip; decoded timestamps exclude it.
@@ -143,11 +147,34 @@ def probe_audio(source: bytes | AudioSource, stream_index: int = 0) -> dict[str,
             and stream.codec_context.name == "opus"
         ):
             duration = max(Fraction(0), duration - Fraction(stream.codec_context.delay, rate))
-        if (
-            duration is None
-            and "webm" in container.format.name.split(",")
-            and stream.codec_context.name in {"opus", "vorbis"}
-            and not container.streams.video
+        if duration is None and stream.codec_context.name == "flac":
+            # STREAMINFO records the exact count even when the container omits stream duration.
+            streaminfo = stream.codec_context.extradata
+            if streaminfo is not None and len(streaminfo) == 34:
+                samples = int.from_bytes(streaminfo[10:18], "big") & ((1 << 36) - 1)
+                if samples:
+                    duration = Fraction(samples, rate)
+        pcm_bytes = {
+            "pcm_s16le": 2,
+            "pcm_s16be": 2,
+            "pcm_s32le": 4,
+            "pcm_s32be": 4,
+        }.get(stream.codec_context.name)
+        if duration is None and pcm_bytes is not None:
+            # Interleaved PCM packets contain only complete sample frames, without codec headers.
+            frame_bytes = pcm_bytes * channels
+            samples = 0
+            for packet in cast("Iterable[Any]", container.demux(stream)):
+                if packet.size % frame_bytes:
+                    raise ValueError("PCM packet does not contain complete sample frames")
+                samples += packet.size // frame_bytes
+            duration = Fraction(samples, rate)
+        if duration is None and (
+            container.streams.video
+            or (
+                "webm" in container.format.name.split(",")
+                and stream.codec_context.name in {"opus", "vorbis"}
+            )
         ):
             duration = Fraction(
                 _decoded_frame_count(

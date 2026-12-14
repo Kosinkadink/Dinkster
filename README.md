@@ -8,14 +8,14 @@ and optional remote workers. Model execution is supplied by the pinned
 optional ComfyUI checkout adds compatibility for node packs that have not been
 ported.
 
-To run Dinkster from a source checkout, use the launcher. It builds the pinned
+To run Dinkster from a source checkout, use the launcher. It installs the pinned
 frontend and creates a contributor development snapshot with a live engine:
 
 ```sh
 ./run.sh
 ```
 
-On Windows, use `.\run.ps1`. For setup and tests without building the frontend:
+On Windows, use `.\run.ps1`. For setup and tests without opening the editor:
 
 ```sh
 uv run --no-project python scripts/develop.py setup --yes

@@ -11,6 +11,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from dinkster_server import (
+    CAPABILITIES,
     CompositeAuthenticator,
     Principal,
     StaticBearerAuthenticator,
@@ -342,5 +343,63 @@ def test_static_principal_management_survives_composition() -> None:
             assert [entry["principalId"] for entry in await response.json()] == ["operator"]
         finally:
             await client.close()
+
+    run_scenario(scenario())
+
+
+def test_identity_accounts_administer_only_the_engine_owner_scope() -> None:
+    # Identity gives every account the project admin set on its own projects.
+    admin = sorted(CAPABILITIES - {"secrets:use"})
+    owner_scope = "project:01900000-0000-7000-8000-00000000000a"
+    other_scope = "project:01900000-0000-7000-8000-00000000000b"
+
+    async def scenario() -> None:
+        key = OKPKey.generate_key("Ed25519")
+        service = _JwksService(key)
+        url = await service.start()
+        app = create_app(
+            make_engine,
+            SCHEMAS,
+            authenticator=TokenAuthenticator(url, ISSUER, AUDIENCE, owner_scope=owner_scope),
+        )
+        owner = {"Authorization": "Bearer " + _sign(key, _claims(grants={owner_scope: admin}))}
+        other = {
+            "Authorization": "Bearer "
+            + _sign(key, _claims(sub=f"u_{UUID(int=9)}", grants={other_scope: admin}))
+        }
+        try:
+            async with TestClient(TestServer(app)) as client:
+                deployment = {"value": "other-value", "scope": "deployment"}
+                response = await client.put("/api/secrets/api-key", json=deployment, headers=other)
+                assert response.status == 403
+                response = await client.put("/api/settings/jobs", json={}, headers=other)
+                assert (await response.json())["error"] == "capability-required"
+
+                response = await client.put(
+                    "/api/secrets/api-key",
+                    json={"value": "owner-value", "scope": "deployment"},
+                    headers=owner,
+                )
+                assert response.status == 200
+                assert (await response.json())["canManageDeployment"] is True
+                response = await client.put("/api/settings/jobs", json={}, headers=owner)
+                assert (await response.json())["error"] != "capability-required"
+
+                response = await client.get("/api/secrets/api-key", headers=other)
+                assert await response.json() == {
+                    "name": "api-key",
+                    "set": False,
+                    "source": None,
+                    "fallback": False,
+                    "canManageDeployment": False,
+                }
+                response = await client.put(
+                    "/api/secrets/api-key", json={"value": "own-value"}, headers=other
+                )
+                assert (await response.json())["source"] == "account"
+                response = await client.post("/api/jobs", json={}, headers=other)
+                assert response.status == 400
+        finally:
+            await service.close()
 
     run_scenario(scenario())

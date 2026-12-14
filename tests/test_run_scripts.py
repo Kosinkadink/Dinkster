@@ -24,24 +24,8 @@ def checkout(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("UV_PYTHON_PREFERENCE", "only-system")
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     (tmp_path / "scripts").mkdir()
-    (tmp_path / "scripts/release_sources.json").write_text(json.dumps({"commit": "1" * 40}))
-    frontend = tmp_path / ".run/frontend"
-    (frontend / "packages/app/dist").mkdir(parents=True)
-    (frontend / "packages/app/dist/index.html").write_text("editor")
-    (tmp_path / ".run/frontend-build").write_text("1" * 40)
     calls = []
     monkeypatch.setattr(launcher, "run", lambda *args, **kwargs: calls.append(args))
-
-    def output(*args, **kwargs):
-        if args == ("node", "--version"):
-            return "v26.12.0"
-        if args == ("git", "status", "--porcelain"):
-            return ""
-        if args == ("git", "rev-parse", "HEAD"):
-            return "1" * 40
-        return "True"
-
-    monkeypatch.setattr(launcher, "output", output)
     return tmp_path, calls
 
 
@@ -112,18 +96,25 @@ def test_launcher_children_use_existing_library_mounts(checkout, monkeypatch, ex
     assert mounts.read_text() == '[mounts.models]\npath="/retained/models"\nmode="read"\n'
 
 
-def test_missing_bundle_rebuilds_even_with_current_stamp(checkout):
+def test_launcher_uses_installed_wheel_without_source_toolchain(checkout, monkeypatch):
     root, calls = checkout
-    (root / ".run/frontend/packages/app/dist/index.html").unlink()
+    (root / "scripts/release_sources.json").write_text(
+        (Path(__file__).parents[1] / "scripts/release_sources.json").read_text()
+    )
+    monkeypatch.setattr(launcher.shutil, "which", lambda name: name if name == "uv" else None)
     assert launcher.main() == 0
-    assert calls[0][-2:] == ("install", "--frozen-lockfile")
-    assert calls[1][-1] == "build"
+    assert [call[2:] for call in calls] == [
+        ("setup", "--port", "4640", "--yes"),
+        ("stop", "--yes"),
+        ("start", "--port", "4640", "--yes"),
+    ]
+    assert not (root / ".run/frontend").exists()
 
 
 def test_missing_prerequisite_stops_before_mutating_checkout(checkout, monkeypatch):
     _, calls = checkout
-    monkeypatch.setattr(launcher.shutil, "which", lambda name: None if name == "node" else name)
-    with pytest.raises(RuntimeError, match="node is required"):
+    monkeypatch.setattr(launcher.shutil, "which", lambda name: None if name == "uv" else name)
+    with pytest.raises(RuntimeError, match="uv is required"):
         launcher.main()
     assert calls == []
 

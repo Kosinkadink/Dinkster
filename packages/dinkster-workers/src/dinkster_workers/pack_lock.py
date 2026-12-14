@@ -645,7 +645,7 @@ def resolve_pack_lock(
                 archive = cast("dict[str, Any]", item["archive"])
                 location = cast("str", archive.get("url", archive.get("path", "")))
                 if ("path" in archive and Path(archive["path"]).suffix == ".whl") or (
-                    urlparse(location).scheme == "file" and urlparse(location).path.endswith(".whl")
+                    urlparse(location).path.endswith(".whl")
                 ):
                     archives.append(archive)
             for wheel in [*item.get("wheels", []), *archives]:

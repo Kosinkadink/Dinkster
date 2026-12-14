@@ -12,10 +12,10 @@ from dinkster_api.v1 import (
     LATENT_TYPE,
     LAYERS_TYPE,
     VOXEL_TYPE,
-    InputSpec,
+    Input,
     Node,
     NodeSchema,
-    OutputSpec,
+    Output,
     TypeExpr,
     materialize_latent,
 )
@@ -26,6 +26,7 @@ from dinkster_values import (
     EncodedMultiStreamLatent,
     decode_latent,
     encode_latent,
+    latent_meta,
     validate_latent_encoded,
 )
 
@@ -38,7 +39,7 @@ class EmptyLatentSource(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="empty-latent-fixture.source",
-            outputs=(OutputSpec("latent", TypeExpr.concrete(LATENT_TYPE)),),
+            body=(Output("latent", TypeExpr.concrete(LATENT_TYPE)),),
         )
 
     @classmethod
@@ -51,8 +52,10 @@ class EmptyLatentInspect(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="empty-latent-fixture.inspect",
-            inputs=(InputSpec("latent", TypeExpr.concrete(LATENT_TYPE)),),
-            outputs=(OutputSpec("summary", TypeExpr.concrete(CORE_STRING)),),
+            body=(
+                Input("latent", TypeExpr.concrete(LATENT_TYPE)),
+                Output("summary", TypeExpr.concrete(CORE_STRING)),
+            ),
         )
 
     @classmethod
@@ -189,8 +192,8 @@ class VoxelSource(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="voxel-fixture.source",
-            outputs=tuple(
-                OutputSpec(name, TypeExpr.concrete(VOXEL_TYPE)) for name in ("dense", "sparse")
+            body=(
+                *tuple(Output(name, TypeExpr.concrete(VOXEL_TYPE)) for name in ("dense", "sparse")),
             ),
         )
 
@@ -216,10 +219,10 @@ class VoxelInspect(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="voxel-fixture.inspect",
-            inputs=tuple(
-                InputSpec(name, TypeExpr.concrete(VOXEL_TYPE)) for name in ("dense", "sparse")
+            body=(
+                *tuple(Input(name, TypeExpr.concrete(VOXEL_TYPE)) for name in ("dense", "sparse")),
+                Output("summary", TypeExpr.concrete(CORE_STRING)),
             ),
-            outputs=(OutputSpec("summary", TypeExpr.concrete(CORE_STRING)),),
         )
 
     @classmethod
@@ -348,6 +351,39 @@ def test_structural_latent_codec_is_deterministic_and_round_trips_streams() -> N
     assert decoded["metadata"] == {"enabled": True, "name": "value"}
 
 
+def test_latent_descriptions_cross_the_value_boundary_without_shape_inference() -> None:
+    import numpy as np
+    from dinkster_api.v1 import TypeRegistry, register_inference_types
+    from dinkster_workers.boundary import ValueCodec
+
+    registry = TypeRegistry()
+    register_inference_types(registry)
+    codec = ValueCodec(registry)
+    samples = np.arange(60, dtype=np.float32).reshape(1, 2, 3, 2, 5)
+    for description in (
+        {"kind": "video", "temporal": {"axis": 2, "sizes": [1, 4, 0]}},
+        {"kind": "picture"},
+        None,
+    ):
+        source = {"samples": samples, **({"description": description} if description else {})}
+        value = registry.wrap(LATENT_TYPE, source)
+        blobs, segments = [], []
+        wire, _ = codec.encode(value, blobs, segments)
+        received, _ = codec.decode(wire, blobs, [])
+        if description is None:
+            assert "description" not in received.meta.entries
+        else:
+            assert received.meta.get("description") == description
+        decoded = materialize_latent(received.resolve())
+        np.testing.assert_array_equal(decoded["samples"], samples)
+        assert decoded.get("description") == description
+
+    assert latent_meta({"samples": _tensor(fill=0, shape=(2, 64, 216))}) == {"shape": [2, 64, 216]}
+    streams = EncodedMultiStreamLatent((("video", _tensor(fill=0, shape=(1, 2, 3))),))
+    assert latent_meta({"samples": streams}) == {}
+    assert latent_meta({}) == {}
+
+
 @pytest.mark.parametrize(
     ("dtype", "maximum", "boundary", "format"),
     (("uint16", 65535, 32768, "H"), ("uint32", 4294967295, 2147483648, "I")),
@@ -444,7 +480,7 @@ class LayerDocumentSource(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="layer-fixture.source",
-            outputs=(OutputSpec("layers", TypeExpr.concrete(LAYERS_TYPE)),),
+            body=(Output("layers", TypeExpr.concrete(LAYERS_TYPE)),),
         )
 
     @classmethod
@@ -465,8 +501,10 @@ class LayerDocumentInspect(Node):
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
             node_type="layer-fixture.inspect",
-            inputs=(InputSpec("layers", TypeExpr.concrete(LAYERS_TYPE)),),
-            outputs=(OutputSpec("summary", TypeExpr.concrete(CORE_STRING)),),
+            body=(
+                Input("layers", TypeExpr.concrete(LAYERS_TYPE)),
+                Output("summary", TypeExpr.concrete(CORE_STRING)),
+            ),
         )
 
     @classmethod

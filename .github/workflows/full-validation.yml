@@ -17,7 +17,8 @@ permissions:
 env:
   # Additive wire changes land backend-first; move this pin in a routine PR.
   # Removed, renamed or retyped fields require a wire-version bump and frontend-first landing.
-  FRONTEND_REF: 5131b95d397b9ca449241b35c4a0a3c72b4395b8
+  FRONTEND_REF: 7f9f0de596d00fdbe2283b2563a781f673454674
+  DEFAULT_PACKS_REF: 33fc0891697f5774108f195c9f29147be20f06fb
   # Jobs already run in parallel; shared catalogs and process-state fixtures require serial shards.
   PYTEST_ADDOPTS: "-n0"
 
@@ -180,9 +181,16 @@ jobs:
         if: matrix.run_checks
       - run: python scripts/develop.py run -- dinkster-isolated
         if: matrix.run_checks
-      - name: Export the checkout's published default pack catalog
+      - uses: actions/checkout@v4
         if: matrix.os == 'linux' && matrix.run_checks
-        run: python scripts/develop.py run -- python scripts/export_default_catalog.py "$RUNNER_TEMP/default-catalog.json"
+        with:
+          repository: Kosinkadink/dinkster-nodes
+          ref: ${{ env.DEFAULT_PACKS_REF }}
+          path: .run/catalog-packs
+          persist-credentials: false
+      - name: Export the checkout's source default pack catalog
+        if: matrix.os == 'linux' && matrix.run_checks
+        run: python scripts/develop.py run -- python scripts/export_default_catalog.py "$RUNNER_TEMP/default-catalog.json" --pack-sources .run/catalog-packs
         env:
           GITHUB_TOKEN: ${{ github.token }}
       - uses: actions/checkout@v4

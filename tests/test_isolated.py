@@ -27,6 +27,7 @@ from dinkster_protocol import (
     AttentionRouteToken,
     DeviceResourceId,
     ExportSnapshot,
+    Invocation,
     LazyStatusInvocation,
     PrepareReplica,
     ReleaseWorkGroup,
@@ -45,11 +46,16 @@ from dinkster_protocol import (
     derive_attention_route_token,
 )
 from dinkster_schema import (
+    Input,
+    NodeSchema,
+    TypeExpr,
     build_node_types,
     build_schemas,
+    elaborate,
     schema_signature,
+    schema_to_wire,
 )
-from dinkster_values import TypeRegistry, register_core_types
+from dinkster_values import CORE_STRING, TypeRegistry, register_core_types
 from dinkster_workers import (
     BoundaryDiagnostic,
     GroupIsolatedWorker,
@@ -64,6 +70,8 @@ from dinkster_workers import host as host_module
 from dinkster_workers.boundary import (
     PROTOCOL_VERSION,
     ValueCodec,
+    read_frame,
+    write_frame,
 )
 from dinkster_workers.doctor import diagnose
 from dinkster_workers.launch import HOST_OWNED_ENVIRONMENT, Launcher, LaunchSpec
@@ -230,21 +238,21 @@ def test_group_worker_selects_distinct_entries_from_one_pack(
     )
     (tmp_path / "group_entries.py").write_text(
         "import os\n"
-        "from dinkster_api.v1 import Node, NodeSchema, OutputSpec, TypeExpr\n"
+        "from dinkster_api.v1 import Node, NodeSchema, Output, TypeExpr\n"
         "class Main(Node):\n"
         "    @classmethod\n"
         "    def define_schema(cls):\n"
-        "        return NodeSchema(node_type='multipart.main', outputs=(\n"
-        "            OutputSpec('value', TypeExpr.concrete('INT')),\n"
-        "            OutputSpec('pid', TypeExpr.concrete('INT'))))\n"
+        "        return NodeSchema(node_type='multipart.main', body=(\n"
+        "            Output('value', TypeExpr.concrete('INT')),\n"
+        "            Output('pid', TypeExpr.concrete('INT'))))\n"
         "    @classmethod\n"
         "    def execute(cls): return cls.outputs(value=17, pid=os.getpid())\n"
         "class Plain(Main):\n"
         "    @classmethod\n"
         "    def define_schema(cls):\n"
-        "        return NodeSchema(node_type='multipart.plain', outputs=(\n"
-        "            OutputSpec('value', TypeExpr.concrete('INT')),\n"
-        "            OutputSpec('pid', TypeExpr.concrete('INT'))))\n"
+        "        return NodeSchema(node_type='multipart.plain', body=(\n"
+        "            Output('value', TypeExpr.concrete('INT')),\n"
+        "            Output('pid', TypeExpr.concrete('INT'))))\n"
         "    @classmethod\n"
         "    def execute(cls): return cls.outputs(value=47, pid=os.getpid())\n"
         "MAIN=(Main,)\nPLAIN=(Plain,)\n",
@@ -420,11 +428,24 @@ def test_group_launched_child_keeps_handler_present_and_absent_members_distinct(
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize("worker_protocol", (PROTOCOL_VERSION, PROTOCOL_VERSION + 1))
+@pytest.mark.parametrize(
+    "worker_protocol", (PROTOCOL_VERSION, 14, None, "15", True, PROTOCOL_VERSION + 1)
+)
+@pytest.mark.parametrize("legacy_storage", (False, True))
 def test_separately_shipped_worker_negotiates_protocol(
-    monkeypatch: pytest.MonkeyPatch, worker_protocol: int
+    monkeypatch: pytest.MonkeyPatch, worker_protocol: object, legacy_storage: bool
 ) -> None:
+    from dinkster_nodes_dev.util import Delay
+    from dinkster_values import CORE_FLOAT, CORE_STRING
+
     monkeypatch.setattr(host_module, "PROTOCOL_VERSION", worker_protocol)
+
+    async def announce(writer, header, blobs=()):
+        if legacy_storage and header.get("type") == "hello":
+            header = {key: value for key, value in header.items() if key != "imageStorageFloat16"}
+        await write_frame(writer, header, blobs)
+
+    monkeypatch.setattr(host_module, "write_frame", announce)
 
     async def scenario() -> None:
         registry = core_registry()
@@ -438,8 +459,8 @@ def test_separately_shipped_worker_negotiates_protocol(
                 reader,
                 writer,
                 pack_name="own-environment",
-                worker=InProcessWorker({}, registry),
-                schemas={},
+                worker=InProcessWorker(build_node_types((Delay,)), registry),
+                schemas=build_schemas((Delay,)),
                 planner=None,
                 consumers={},
                 codec=ValueCodec(registry),
@@ -454,23 +475,197 @@ def test_separately_shipped_worker_negotiates_protocol(
             role="isolated worker",
             pack="own-environment",
             codec=ValueCodec(registry),
+            trusted_secret_channel=True,
         )
         try:
+            assert not session.secret_execution_available
             if worker_protocol == PROTOCOL_VERSION:
                 await session.begin(reader, writer, timeout=2)
                 assert session.alive
+                assert session.secret_execution_available
+                for compact in (True, False):
+                    result = await session.invoke(
+                        Invocation(
+                            f"run-{compact}",
+                            "delay",
+                            "dev.util.delay",
+                            {
+                                "value": registry.wrap(CORE_STRING, "unchanged"),
+                                "seconds": registry.wrap(CORE_FLOAT, 0.0),
+                            },
+                            elaborate(
+                                Delay.define_schema(), {"value": "unchanged", "seconds": 0.0}
+                            ),
+                            image_storage_float16=compact,
+                        )
+                    )
+                    if compact and legacy_storage:
+                        assert result.error is not None
+                        assert "does not support 16-bit image storage" in result.error.message
+                    else:
+                        assert result.error is None, result.error
+                        assert result.outputs is not None
+                        assert result.outputs["value"].resolve() == "unchanged"
                 await session.send({"type": "shutdown"}, [])
             else:
-                with pytest.raises(RuntimeError, match="protocol mismatch"):
+                with pytest.raises(RuntimeError, match="protocol mismatch") as error:
                     await session.begin(reader, writer, timeout=2)
+                if worker_protocol == 14:
+                    assert "cannot receive linked record declarations" in str(error.value)
                 assert not session.alive
+                assert not session.secret_execution_available
         finally:
             await session.close()
+            assert not session.secret_execution_available
             await asyncio.wait_for(host_task, 2)
             server.close()
             await server.wait_closed()
 
     run_scenario(scenario())
+
+
+@pytest.mark.parametrize("trusted", (False, True))
+@pytest.mark.parametrize("secret_set", (False, True))
+@pytest.mark.parametrize("required", (False, True))
+def test_secret_channel_only_serves_declared_inputs_of_live_trusted_invocations(
+    trusted: bool,
+    secret_set: bool,
+    required: bool,
+) -> None:
+    async def scenario() -> None:
+        registry = core_registry()
+        string = TypeExpr.concrete(CORE_STRING)
+        schema = NodeSchema(
+            node_type="test.secret_channel",
+            body=(
+                Input("credential", string, secret=True, pin=False, required=required),
+                Input("label", string),
+            ),
+        )
+        secret = "synthetic-channel-only-value"
+        peer_done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+        async def accept(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                await write_frame(
+                    writer,
+                    {
+                        "type": "hello",
+                        "protocol": PROTOCOL_VERSION,
+                        "pack": "test",
+                        "schemas": {schema.node_type: schema_to_wire(schema)},
+                    },
+                    [],
+                )
+                frame = await read_frame(reader)
+                if not trusted and (required or secret_set):
+                    assert frame is None
+                    peer_done.set_result(None)
+                    return
+                assert frame is not None
+                assert secret not in repr(frame)
+                for index, (invocation_id, input_id, permitted) in enumerate(
+                    (
+                        ("unknown", "credential", False),
+                        ("active", "label", False),
+                        ("active", "missing", False),
+                        ("active", "credential", trusted and secret_set),
+                    )
+                ):
+                    await write_frame(
+                        writer,
+                        {
+                            "type": "resolveSecret",
+                            "invocationId": invocation_id,
+                            "requestId": str(index),
+                            "inputId": input_id,
+                            "name": "not_the_admitted_name",
+                        },
+                        [],
+                    )
+                    reply = await read_frame(reader)
+                    assert reply is not None
+                    header, blobs = reply
+                    assert header["available"] is permitted
+                    assert secret not in repr(header)
+                    assert blobs == ([secret.encode("utf-8")] if permitted else [])
+                await write_frame(
+                    writer,
+                    {
+                        "type": "result",
+                        "invocationId": "active",
+                        "error": {
+                            "nodeId": "active",
+                            "nodeType": schema.node_type,
+                            "message": "finished",
+                        },
+                    },
+                    [],
+                )
+                ack = await read_frame(reader)
+                assert ack is not None and ack[0]["type"] == "resultAck"
+                await write_frame(
+                    writer,
+                    {
+                        "type": "resolveSecret",
+                        "invocationId": "active",
+                        "requestId": "after",
+                        "inputId": "credential",
+                    },
+                    [],
+                )
+                reply = await read_frame(reader)
+                assert reply is not None and reply[0]["available"] is False and not reply[1]
+                peer_done.set_result(None)
+            except BaseException as error:
+                peer_done.set_exception(error)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        server = await asyncio.start_server(accept, "127.0.0.1", 0)
+        address = server.sockets[0].getsockname()
+        reader, writer = await asyncio.open_connection(address[0], address[1])
+        session = BoundarySession(
+            registry,
+            role="test",
+            pack="test",
+            codec=ValueCodec(registry),
+            trusted_secret_channel=trusted,
+        )
+
+        def resolve(name: str) -> str | None:
+            assert name == "service_key"
+            return secret if secret_set else None
+
+        try:
+            await session.begin(reader, writer, timeout=2)
+            result = await session.invoke(
+                Invocation(
+                    invocation_id="active",
+                    node_id="active",
+                    node_type=schema.node_type,
+                    inputs={
+                        "credential": registry.wrap(CORE_STRING, "service_key"),
+                        "label": registry.wrap(CORE_STRING, "unrelated_entry"),
+                    },
+                    effective_schema=schema,
+                    resolve_secret=resolve,
+                )
+            )
+            assert result.error is not None
+            if trusted or (not required and not secret_set):
+                assert result.error.message == "finished"
+            else:
+                assert result.error.message == "This worker does not support secret execution"
+                await session.close()
+            await peer_done
+        finally:
+            await session.close()
+            server.close()
+            await server.wait_closed()
+
+    run_scenario(asyncio.wait_for(scenario(), 10))
 
 
 def image_graph(ratio: float = 0.5) -> Graph:

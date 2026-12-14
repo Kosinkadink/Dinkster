@@ -8,9 +8,10 @@ import os
 import re
 import shutil
 import sqlite3
+import time
 import uuid
 from collections.abc import Generator
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -21,6 +22,7 @@ if TYPE_CHECKING:
 
 from filelock import FileLock, Timeout
 
+from ._helper_locks import WAIT_SECONDS, Coordination, stopped_cutover, update_busy_error
 from .client import LibraryError
 
 _WORKING_STORES = ("execution.sqlite", "sessions.sqlite", "worker-state", "value-store")
@@ -137,20 +139,20 @@ def record_backup(root: Path, account: Path) -> Generator[Path]:
             _regular(lock_path)
     # FileLock uses the same first-byte Windows lock or Unix flock as the tools'
     # direct-engine gate. Keep it until the stop-file and converted stores exist.
-    with (
-        FileLock(root / ".engine.lock", timeout=0, preserve_lock_file=True),
-        FileLock(account / "model-settings.lock", timeout=3, preserve_lock_file=True),
-        FileLock(root / "records-format.lock", timeout=0),
-    ):
-        for path in root.glob("helper-*.lock"):
-            _regular(path)
-            lock = FileLock(path)
-            try:
-                lock.acquire(timeout=0)
-            except Timeout as error:
-                raise LibraryError("attached", "Stop library helpers before migrating") from error
-            else:
-                lock.release()
+    deadline = time.monotonic() + WAIT_SECONDS
+    with ExitStack() as held:
+        try:
+            held.enter_context(FileLock(root / ".engine.lock", timeout=0, preserve_lock_file=True))
+            held.enter_context(
+                FileLock(
+                    account / "model-settings.lock",
+                    timeout=min(3.0, max(0.0, deadline - time.monotonic())),
+                    preserve_lock_file=True,
+                )
+            )
+            held.enter_context(Coordination(root, deadline=deadline).maintenance("migration"))
+        except Timeout as error:
+            raise update_busy_error(root) from error
         account_gate = account / "model-settings-migration.json"
         if os.path.lexists(account_gate):
             _regular(account_gate)
@@ -365,11 +367,16 @@ def _converted_records(
                 closing(sqlite3.connect(stage / "records.sqlite")) as target,
             ):
                 source.backup(target)
-        records = Records(stage)
+        stopped_cutover(stage, environment={})
+        records = Records(stage, environment={}, retire_deleted=False)
         try:
             convert_databases(backup, records.db, engine)
             convert_preferences(backup, records, environment)
             convert_sources(backup, records)
+            from ._project_removal import retire_deleted_projects
+
+            with records.db:
+                retire_deleted_projects(records)
             _stage_working_state(backup, stage / "engine-state")
             yield records
         finally:

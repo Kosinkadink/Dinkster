@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, cast
 
 from ._provenance import provenance_document, replace_layer
 from ._records import object_value
+from ._settings import preference
 from .client import LibraryError
 
 if TYPE_CHECKING:
@@ -138,7 +139,10 @@ def convert_preferences(backup: Path, records: Records, environment: str | None)
                 if path.suffix == ".toml"
                 else object_value(json.loads(path.read_text("utf-8")), filename)
             )
-            records.dispatch(operation, {"revision": 0, "patch": document})
+            # Conversion writes only its unpublished library snapshot. It holds
+            # the account migration lock and must not record live selections.
+            with records.db:
+                preference(records, operation, {"revision": 0, "patch": document})
     settings = library / "settings.json"
     if settings.is_file():
         if not environment:

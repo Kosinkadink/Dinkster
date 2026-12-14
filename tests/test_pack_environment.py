@@ -253,6 +253,11 @@ def _wheel_server(
     requests: list[int] = []
 
     class Handler(BaseHTTPRequestHandler):
+        def do_HEAD(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+
         def do_GET(self) -> None:
             requests.append(1)
             if outcome == "exhausted" or outcome == "disconnect" and len(requests) == 1:
@@ -1483,7 +1488,7 @@ def test_public_inference_admission_records_members_and_node_refusals(tmp_path: 
             + ("[pack.sandbox]\nwritable-mounts=true\n" if name == "writable" else "")
         )
         (root / f"{module}.py").write_text(
-            f'''from dinkster_schema import Node, NodeSchema, InputSpec, OutputSpec, TypeExpr
+            f'''from dinkster_schema import Node, NodeSchema, Input, Output, TypeExpr
 
 def register_types(registry):
     from dinkster_values import register_resident_type
@@ -1493,9 +1498,9 @@ class Touch(Node):
     @classmethod
     def define_schema(cls):
         return NodeSchema(node_type="{module}.touch",
-            inputs=(InputSpec("state", TypeExpr.list_of(TypeExpr.concrete("owner.STATE")),
-                              lazy={name == "plain"}),),
-            outputs=(OutputSpec("value", TypeExpr.concrete("INT")),))
+            body=(Input("state", TypeExpr.list_of(TypeExpr.concrete("owner.STATE")),
+                              lazy={name == "plain"}),
+            Output("value", TypeExpr.concrete("INT")),))
     @classmethod
     def execute(cls, state):
         return cls.outputs(value=state[0]["weight"] * 3)
@@ -1503,8 +1508,8 @@ class Touch(Node):
 class Plain(Node):
     @classmethod
     def define_schema(cls):
-        return NodeSchema(node_type="{module}.plain", inputs=(),
-            outputs=(OutputSpec("value", TypeExpr.concrete("INT")),))
+        return NodeSchema(node_type="{module}.plain",
+            body=(Output("value", TypeExpr.concrete("INT")),))
     @classmethod
     def execute(cls):
         return cls.outputs(value=17)
@@ -1676,7 +1681,7 @@ def test_generation_admits_multipart_pack_atomically_and_runs_selected_parts(
         root.mkdir()
         (root / f"{name}_nodes.py").write_text(
             """import os
-from dinkster_schema import Node, NodeSchema, InputSpec, OutputSpec, TypeExpr
+from dinkster_schema import Node, NodeSchema, Input, Output, TypeExpr
 from dinkster_values import register_resident_type
 STATE = TypeExpr.concrete("owner.STATE")
 INT = TypeExpr.concrete("INT")
@@ -1684,8 +1689,8 @@ def register_types(registry): register_resident_type(registry, "owner.STATE")
 class Source(Node):
     @classmethod
     def define_schema(cls):
-        return NodeSchema(node_type="owner.source", outputs=(
-            OutputSpec("state", STATE), OutputSpec("pid", INT)))
+        return NodeSchema(node_type="owner.source", body=(
+            Output("state", STATE), Output("pid", INT)))
     @classmethod
     def execute(cls): return cls.outputs(state={"weight": 7}, pid=os.getpid())
 class Touch(Node):
@@ -1693,9 +1698,9 @@ class Touch(Node):
     node_type = "helper.touch"
     @classmethod
     def define_schema(cls):
-        return NodeSchema(node_type=cls.node_type, inputs=(
-            InputSpec("state", STATE), InputSpec("plain", INT)), outputs=(
-            OutputSpec("value", INT), OutputSpec("pid", INT)))
+        return NodeSchema(node_type=cls.node_type, body=(
+            Input("state", STATE), Input("plain", INT),
+            Output("value", INT), Output("pid", INT)))
     @classmethod
     def execute(cls, state, plain):
         return cls.outputs(value=state["weight"] * cls.factor + plain, pid=os.getpid())
@@ -1705,8 +1710,8 @@ class Patch(Touch):
 class Plain(Node):
     @classmethod
     def define_schema(cls):
-        return NodeSchema(node_type="helper.plain", outputs=(
-            OutputSpec("value", INT), OutputSpec("pid", INT)))
+        return NodeSchema(node_type="helper.plain", body=(
+            Output("value", INT), Output("pid", INT)))
     @classmethod
     def execute(cls): return cls.outputs(value=11, pid=os.getpid())
 SOURCE = (Source,)
@@ -1984,6 +1989,33 @@ def test_direct_local_wheel_wins_over_same_version_retained_wheel(tmp_path: Path
     assert plan.conflicts
     with pytest.raises(ProvisionError, match="does not satisfy the requirement"):
         plan.require_layering()
+
+
+def test_direct_remote_wheel_is_locked_and_verified(tmp_path: Path) -> None:
+    wheel = _wheel(tmp_path, "fixture-extra", "1.2", "fixture_extra", "VALUE = 29\n")
+    constraints = tmp_path / "constraints.txt"
+    constraints.write_text("")
+    with _wheel_server(wheel, (tmp_path / wheel.filename).read_bytes(), "ok") as (remote, _):
+        requirement = f"fixture-extra @ {remote.url}#sha256={remote.sha256}"
+        lock = resolve_pack_lock(
+            pack="example",
+            variant="linux-cpu",
+            requirements=[requirement],
+            python=Path(sys.executable),
+            constraints=constraints,
+        )
+        assert lock.packages == (LockedDistribution("fixture-extra", "1.2", (remote,)),)
+        artifact = fetch_wheel(lock.packages[0].wheels[0], tmp_path / "store")
+        assert artifact.read_bytes() == (tmp_path / wheel.filename).read_bytes()
+        with pytest.raises(ProvisionError, match="offline resolution requires a local wheel"):
+            resolve_pack_lock(
+                pack="example",
+                variant="linux-cpu",
+                requirements=[requirement],
+                python=Path(sys.executable),
+                constraints=constraints,
+                offline=True,
+            )
 
 
 def test_publisher_resolution_rejects_source_only_packages(tmp_path: Path) -> None:

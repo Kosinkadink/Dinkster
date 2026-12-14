@@ -6,6 +6,7 @@ import json
 import math
 import re
 import sqlite3
+from collections.abc import Sequence
 from contextlib import closing
 from typing import TYPE_CHECKING, cast
 from urllib.parse import urlsplit, urlunsplit
@@ -168,7 +169,9 @@ def query_asset_rows(
     scope: str,
     *,
     project: str = "default",
+    shared_prefixes: Sequence[str] | None = None,
     digest: str = "",
+    digests: Sequence[str] = (),
     text: str = "",
     kind: str = "",
     origin: str = "",
@@ -178,16 +181,22 @@ def query_asset_rows(
     after: tuple[float, str] | None = None,
 ) -> list[list[sqlite3.Row]]:
     """Read one page in the caller's transaction, retaining every selected digest's aliases."""
-    clauses = ["scope = ?", "project = ?"]
-    parameters: list[object] = [scope, project]
+    visibility = "project = ?"
+    visible_parameters: list[object] = [project]
+    if shared_prefixes is not None:
+        locations = ["virtual_path = ''", *("instr(virtual_path, ?) = 1" for _ in shared_prefixes)]
+        visibility = "(" + visibility + " OR (project = '' AND (" + " OR ".join(locations) + ")))"
+        visible_parameters.extend(shared_prefixes)
+    clauses = ["scope = ?", visibility]
+    parameters: list[object] = [scope, *visible_parameters]
     if digest:
         clauses.append("digest = ?")
         parameters.append(digest)
-    matching = [
-        "matched.scope = asset_observations.scope",
-        "matched.project = asset_observations.project",
-        "matched.digest = asset_observations.digest",
-    ]
+    elif digests:
+        unique_digests = tuple(dict.fromkeys(digests))
+        clauses.append("digest IN (" + ",".join("?" for _ in unique_digests) + ")")
+        parameters.extend(unique_digests)
+    matching: list[str] = []
     if text:
         matching.append(
             "(instr(lower(matched.original_name), lower(?)) > 0 OR "
@@ -208,9 +217,16 @@ def query_asset_rows(
     if until is not None:
         matching.append("matched.created <= ?")
         parameters.append(until)
-    clauses.append(
-        "EXISTS (SELECT 1 FROM asset_observations matched WHERE " + " AND ".join(matching) + ")"
-    )
+    if matching:
+        matching = [
+            "matched.scope = asset_observations.scope",
+            "matched.project = asset_observations.project",
+            "matched.digest = asset_observations.digest",
+            *matching,
+        ]
+        clauses.append(
+            "EXISTS (SELECT 1 FROM asset_observations matched WHERE " + " AND ".join(matching) + ")"
+        )
     having = ""
     if after is not None:
         having = " HAVING (MAX(created) < ? OR (MAX(created) = ? AND digest < ?))"
@@ -228,10 +244,12 @@ def query_asset_rows(
         return []
     digests = [row["digest"] for row in selected]
     rows = connection.execute(
-        "SELECT * FROM asset_observations WHERE scope = ? AND project = ? AND digest IN ("
+        "SELECT * FROM asset_observations WHERE scope = ? AND "
+        + visibility
+        + " AND digest IN ("
         + ",".join("?" for _ in digests)
         + ") ORDER BY created, id",
-        [scope, project, *digests],
+        [scope, *visible_parameters, *digests],
     ).fetchall()
     grouped: dict[str, list[sqlite3.Row]] = {digest: [] for digest in digests}
     for row in rows:

@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import tempfile
 import time
 from datetime import UTC, datetime
@@ -292,6 +293,43 @@ def mirror_engine(client, release: Path, work: Path) -> None:
         raise ValueError("public engine index differs after publication")
 
 
+def stage_engine(release: Path) -> None:
+    engine = json.loads((release / "release-manifest.json").read_bytes())
+    commit = engine["commit"]
+    if (
+        os.environ.get("GITHUB_REPOSITORY") != "Kosinkadink/Dinkster"
+        or os.environ.get("GITHUB_EVENT_NAME") != "push"
+        or os.environ.get("GITHUB_REF") != f"refs/tags/engine-node-declaration-artifacts-{commit}"
+        or os.environ.get("GITHUB_SHA") != commit
+        or re.fullmatch(r"[0-9a-f]{40}", commit) is None
+    ):
+        raise ValueError("engine staging requires the exact repository artifact tag and source")
+    subprocess.run(
+        ["git", "merge-base", "--is-ancestor", commit, "origin/feature/node-declaration"],
+        check=True,
+    )
+    identity = content_digest(release / "release-manifest.json")
+    name, tag = engine_publication_names(engine, identity, "nightly")
+    github = "https://github.com/Kosinkadink/Dinkster/releases/download/"
+    with urlopen(github + quote(tag, safe="") + "/release-manifest.json", timeout=120) as response:
+        if response.read() != (release / "release-manifest.json").read_bytes():
+            raise ValueError("GitHub engine manifest differs from staging input")
+    with tempfile.TemporaryDirectory(prefix="engine-staging-") as directory:
+        mirror_engine(object_store(), release, Path(directory))
+    public = os.environ["R2_PUBLIC_BASE_URL"].rstrip("/")
+    rows = json.loads(read_metadata(public, "engine/index.json"))
+    matches = [row for row in rows if row["path"] == f"engine/{name}"]
+    if len(matches) != 1 or any(
+        matches[0][key] != expected
+        for key, expected in (
+            ("sha256", identity[7:]),
+            ("commit", commit),
+            ("version", engine["version"]),
+        )
+    ):
+        raise ValueError("public engine index does not uniquely identify the staged release")
+
+
 def recover_engine_mirrors(report_path: Path) -> None:
     if (
         os.environ.get("GITHUB_REPOSITORY") != "Kosinkadink/Dinkster"
@@ -367,7 +405,7 @@ def recover_engine_mirrors(report_path: Path) -> None:
                     and (
                         "engine" not in pin
                         or SpecifierSet(pin["engine"]).contains(
-                            manifest["version"], prereleases=True
+                            cast("str", manifest["version"]), prereleases=True
                         )
                     )
                 ]
@@ -416,6 +454,11 @@ def publish(
     extra_nightly = (
         channel == "nightly" and os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
     )
+    feature_nightly = channel == "nightly" and os.environ.get("GITHUB_REF") == (
+        f"refs/tags/engine-node-declaration-preview-{engine['commit']}"
+    )
+    if feature_nightly:
+        expected_ref = f"refs/tags/engine-node-declaration-preview-{engine['commit']}"
     source_commit = os.environ.get("DINKSTER_RELEASE_COMMIT" if extra_nightly else "GITHUB_SHA")
     if (
         os.environ.get("GITHUB_REPOSITORY") != "Kosinkadink/Dinkster"
@@ -425,6 +468,17 @@ def publish(
     ):
         raise ValueError(
             "channel publication requires the exact repository push or Nightly request"
+        )
+    if feature_nightly:
+        subprocess.run(
+            [
+                "git",
+                "merge-base",
+                "--is-ancestor",
+                engine["commit"],
+                "origin/feature/node-declaration",
+            ],
+            check=True,
         )
     if not all(
         os.environ.get(name)
@@ -481,25 +535,27 @@ def publish(
         document.pop("signature", None)
         document["channel"] = channel
         write_document(path, document)
-        if channel == "stable":
-            if tools_release is None:
-                raise ValueError("Stable publication requires tools from the same engine source")
+        if channel == "stable" and tools_release is None:
+            raise ValueError("Stable publication requires tools from the same engine source")
+        if feature_nightly and tools_release is None:
+            raise ValueError("Feature Nightly requires tools from the same engine source")
+        if tools_release is not None:
             tools_data = (tools_release / "tools-manifest.json").read_bytes()
             tools_digest = hashlib.sha256(tools_data).hexdigest()
             tools_manifest = validate_tools_manifest(tools_data, tools_digest)
             if tools_manifest["commit"] != engine["commit"]:
-                raise ValueError("Stable tools and engine must come from the same commit")
+                raise ValueError("Channel tools and engine must come from the same commit")
             label = f"{tools_manifest['label']}-{tools_digest[:8]}"
             tools_url = f"{public}/tools/{label}"
             if read_metadata(tools_url, "tools-manifest.json") != tools_data:
-                raise ValueError("public Stable tools manifest differs from publication input")
+                raise ValueError("public channel tools manifest differs from publication input")
             for row in artifact_rows(tools_manifest["artifacts"], "name"):
                 fetch_artifact(
                     (tools_url,),
-                    row["name"],
-                    work / "verified-tools" / row["name"],
-                    row["sha256"],
-                    row["size"],
+                    cast("str", row["name"]),
+                    work / "verified-tools" / cast("str", row["name"]),
+                    cast("str", row["sha256"]),
+                    cast("int", row["size"]),
                 )
             document = parse_metadata(path.read_bytes())
             document["tools"] = tools_reference(
@@ -526,12 +582,12 @@ def publish(
             else:
                 published_document = verify_channel(published_bytes, channel)
                 published = Channel.parse(published_document)
-                if frontend is None and "frontend" in published_document:
+                if frontend is None and not feature_nightly and "frontend" in published_document:
                     document = parse_metadata(path.read_bytes())
                     document["frontend"] = published_document["frontend"]
                     select_frontend(engine, document)
                     write_document(path, document)
-                if "tools" in published_document:
+                if tools_release is None and "tools" in published_document:
                     tools = tools_reference(published_document["tools"])
                     tools_manifest = validate_tools_manifest(
                         read_metadata(tools["release"], "tools-manifest.json"), tools["sha256"]
@@ -561,6 +617,14 @@ def publish(
                 )
                 with urlopen(request, timeout=120) as response:
                     status = json.load(response)["status"]
+                if (
+                    status == "diverged"
+                    and feature_nightly
+                    and manifest.get("schemaApi") == 1
+                    and engine.get("schemaApi") == 2
+                ):
+                    # The signed API 1 channel predates the declaration branch.
+                    status = "ahead"
                 if status == "identical":
                     document = parse_metadata(path.read_bytes())
                     if "nightlyDate" in published_document:
@@ -596,7 +660,7 @@ def publish(
                     ):
                         raise ValueError("published Nightly date must be YYYY-MM-DD")
                     if previous_date > publication_date or (
-                        previous_date == publication_date and not extra_nightly
+                        previous_date == publication_date and not (extra_nightly or feature_nightly)
                     ):
                         client.delete_object(
                             Bucket=os.environ["R2_BUCKET"], Key="channels/main.json"
@@ -639,16 +703,18 @@ if __name__ == "__main__":
         "--recover-engine-mirrors", type=Path, help="fresh retention dry-run report"
     )
     parser.add_argument("--preflight", action="store_true")
+    parser.add_argument("--stage-engine", action="store_true")
     parser.add_argument("--base-manifest", type=Path, action="append")
     parser.add_argument("--channel", choices=("nightly", "stable"))
     parser.add_argument("--minimum-desktop-version")
     parser.add_argument("--frontend", type=Path, help="optional published frontend reference JSON")
-    parser.add_argument("--tools", type=Path, help="same-source published tools release for Stable")
+    parser.add_argument("--tools", type=Path, help="same-source published tools release")
     args = parser.parse_args()
     if args.recover_engine_mirrors is not None:
         if (
             args.release
             or args.preflight
+            or args.stage_engine
             or args.channel
             or args.base_manifest
             or args.tools
@@ -658,6 +724,10 @@ if __name__ == "__main__":
         recover_engine_mirrors(args.recover_engine_mirrors)
     elif args.release is None:
         parser.error("publication requires a release directory")
+    elif args.stage_engine:
+        if args.preflight or args.channel or args.base_manifest or args.tools or args.frontend:
+            parser.error("engine staging cannot select tools, bases or a channel")
+        stage_engine(args.release)
     elif args.preflight:
         check_collision(object_store(), content_digest(args.release / "release-manifest.json"))
     elif not args.base_manifest or not args.channel or not args.minimum_desktop_version:
