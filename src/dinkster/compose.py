@@ -8632,6 +8632,9 @@ class ServingComposer:
             )
 
     async def close(self) -> None:
+        for task in tuple(self._group_activations.values()):
+            if not task.done():
+                task.cancel()
         for record in self._records.values():
             if record.tenant_registrations is not None and record.owns_tenant_registrations:
                 await record.tenant_registrations.close()

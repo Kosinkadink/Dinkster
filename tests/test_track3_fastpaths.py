@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 from fractions import Fraction
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, BinaryIO, cast
 
 import av
@@ -20,6 +22,9 @@ from dinkster_library.previews import ContentMismatch, file_thumbnail, file_vide
 from dinkster_values import coerce_video, edit_video, video_from_source
 from dinkster_video_runtime.runtime import iter_video_pixels, save_video_stream
 from PIL import Image
+
+from dinkster import lazy_worker as lazy_worker_mod
+from dinkster.lazy_worker import LazyWorker
 
 
 class _SimpleWriteAuthority:
@@ -160,3 +165,43 @@ def test_planar_yuv_crop_and_verified_probe_cache_preserve_pixels() -> None:
     saved_frames = [arr for _t, arr in iter_video_pixels(saved)]
     assert len(saved_frames) == 4
     assert saved_frames[0].shape == (24, 32, 3)
+
+
+def test_lazy_worker_close_cancels_inflight_prewarm_immediately(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(lazy_worker_mod, "source_digest", lambda _manifest: "sha256:fixed")
+    started = asyncio.Event()
+    cancelled = False
+    closed_calls = 0
+
+    async def slow_start() -> Any:
+        nonlocal cancelled
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+
+    async def fast_close() -> None:
+        nonlocal closed_calls
+        closed_calls += 1
+
+    worker = LazyWorker(
+        cast(Any, SimpleNamespace(name="demo-pack")),
+        cast(Any, SimpleNamespace(source="sha256:fixed", schemas={})),
+        slow_start,
+        fast_close,
+    )
+
+    async def scenario() -> None:
+        prewarm = asyncio.create_task(worker.ensure_started())
+        await started.wait()
+        await asyncio.wait_for(worker.close(), timeout=0.5)
+        prewarm.cancel()
+        await asyncio.gather(prewarm, return_exceptions=True)
+
+    asyncio.run(scenario())
+    assert cancelled is True
+    assert closed_calls >= 1

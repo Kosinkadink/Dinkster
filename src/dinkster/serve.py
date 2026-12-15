@@ -3487,7 +3487,7 @@ def _serve(
                 except Exception as error:
                     errors.append(error)
             try:
-                await composition.close()
+                await composer.close()
             except Exception as error:
                 errors.append(error)
             if errors:
