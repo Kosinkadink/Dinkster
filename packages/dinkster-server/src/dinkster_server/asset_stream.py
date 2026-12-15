@@ -53,7 +53,13 @@ async def open_verified_sized(
     if the request dies while a multi-GB hash runs, the eventual descriptor
     is closed by a completion callback instead of leaking. Raises whatever
     ``open_verified`` raises (AssetIntegrityError, AssetError, OSError)."""
-    return await open_sized(lambda: open_verified(path, digest, record=record))
+    return await open_sized(
+        lambda: (
+            open_verified(path, digest)
+            if record is None
+            else open_verified(path, digest, record=record)
+        )
+    )
 
 
 async def open_sized(opener: Callable[[], BinaryIO]) -> tuple[BinaryIO, int]:

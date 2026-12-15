@@ -231,7 +231,7 @@ class RemoteWorker:
         self._machine_issuer = machine_issuer
         self._proven_identity: tuple[BoundarySession, str, MachineIdentity] | None = None
         self._approved_run: tuple[BoundarySession, str, str, MachineIdentity] | None = None
-        self._confirmed_held_scope: tuple[BoundarySession, str | None] | None = None
+        self._confirmed_held_scope: tuple[BoundarySession, str | None, object] | None = None
         self._confirmed_held_digests: set[str] = set()
         self._last_execution_usage = ExecutionUsage()
 
@@ -836,21 +836,26 @@ class RemoteWorker:
             entry["detail"] = detail
         return entry
 
-    def _held_cache_set(self) -> set[str]:
-        scope = (self._session, self._session.instance_token)
+    def _held_cache_set(self, run_scope: object = None) -> set[str] | None:
+        if run_scope is None:
+            return None
+        scope = (self._session, self._session.instance_token, run_scope)
         if self._confirmed_held_scope != scope:
             self._confirmed_held_scope = scope
             self._confirmed_held_digests = set()
         return self._confirmed_held_digests
 
-    async def _query_missing(self, digests: Sequence[str]) -> set[str]:
+    async def _query_missing(self, digests: Sequence[str], *, run_scope: object = None) -> set[str]:
         """The subset of ``digests`` the daemon's store does not hold.
 
-        Confirmed held digests are cached for the live daemon process lifetime
-        (session + workerInstance) so repeated invocations and loop iterations
-        never trigger redundant assetQuery disk-stat sweeps."""
-        confirmed = self._held_cache_set()
-        unchecked = sorted(set(digests) - confirmed)
+        Within an active job run (``run_scope``), confirmed held digests are
+        cached so repeated invocations and loop iterations do not repeat
+        ``assetQuery`` disk-stat sweeps, while admission/prepare and the first
+        invocation of each job re-verify against the daemon vault."""
+        confirmed = self._held_cache_set(run_scope)
+        unchecked = (
+            sorted(set(digests) - confirmed) if confirmed is not None else sorted(set(digests))
+        )
         if not unchecked:
             return set()
         query = await self._session.query_assets(unchecked)
@@ -872,10 +877,13 @@ class RemoteWorker:
                 f"remote worker '{self._name}': assetQueryResult did not "
                 f"account for digests: {', '.join(unaccounted)}"
             )
-        confirmed.update(held)
+        if confirmed is not None:
+            confirmed.update(held)
         return missing
 
-    async def _run_stage(self, assets: Sequence[StageAsset], what: str) -> None:
+    async def _run_stage(
+        self, assets: Sequence[StageAsset], what: str, *, run_scope: object = None
+    ) -> None:
         """Pull ``assets`` into the daemon's vault; every failure is a loud
         TransportError naming this worker and the digest."""
         result = await self._session.stage_assets(assets)
@@ -905,7 +913,9 @@ class RemoteWorker:
                 f"remote worker '{self._name}': service did not stage "
                 f"digests: {', '.join(unstaged)}"
             )
-        self._held_cache_set().update(staged)
+        confirmed = self._held_cache_set(run_scope)
+        if confirmed is not None:
+            confirmed.update(staged)
 
     async def prewarm_digests(self, digests: Sequence[str]) -> None:
         """Pre-stage model/input digests during job admission (prepare_lease hook)."""
@@ -1039,7 +1049,9 @@ class RemoteWorker:
                 )
         return plan
 
-    async def _verify_provider_assets(self, invocation: Invocation) -> None:
+    async def _verify_provider_assets(
+        self, invocation: Invocation, *, run_scope: object = None
+    ) -> None:
         if not self._session.asset_staging:
             return
         provider = next(
@@ -1054,7 +1066,7 @@ class RemoteWorker:
             return
         declared_by_id = {asset.id: asset for asset in self._session.declared_assets}
         needed = {declared_by_id[asset_id].need.digest: asset_id for asset_id in provider.artifacts}
-        missing = await self._query_missing(sorted(needed))
+        missing = await self._query_missing(sorted(needed), run_scope=run_scope)
         if missing:
             descriptions = ", ".join(f"{needed[digest]} ({digest})" for digest in sorted(missing))
             raise TransportError(
@@ -1110,7 +1122,7 @@ class RemoteWorker:
             )
         await self._run_stage(assets, "declared assets")
 
-    async def _stage_job_assets(self, invocation: Invocation) -> None:
+    async def _stage_job_assets(self, invocation: Invocation, *, run_scope: object = None) -> None:
         """Materialize every asset the invocation's input values reference.
 
         Job-referenced assets (engine-library/mount assets such as
@@ -1171,7 +1183,7 @@ class RemoteWorker:
                 f"{self._host}:{self._port} predates asset staging - "
                 "upgrade the daemon, or pre-seed its asset store"
             )
-        missing = await self._query_missing(sorted(needed))
+        missing = await self._query_missing(sorted(needed), run_scope=run_scope)
         to_stage = sorted(set(needed) & missing)
         if not to_stage:
             return
@@ -1191,7 +1203,7 @@ class RemoteWorker:
                 )
             name, size = needed[digest]
             assets.append(StageAsset(digest=digest, name=name, size=size, sources=tuple(sources)))
-        await self._run_stage(assets, "job assets")
+        await self._run_stage(assets, "job assets", run_scope=run_scope)
 
     async def invoke(
         self,
@@ -1222,8 +1234,8 @@ class RemoteWorker:
         )
         stage_start = time.perf_counter()
         try:
-            await self._verify_provider_assets(invocation)
-            await self._stage_job_assets(invocation)
+            await self._verify_provider_assets(invocation, run_scope=run_scope)
+            await self._stage_job_assets(invocation, run_scope=run_scope)
         except WorkerDied:
             # Fall through: session.invoke returns the canonical dead result.
             pass

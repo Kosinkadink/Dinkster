@@ -2901,6 +2901,7 @@ class Engine:
 
         tasks: dict[str, asyncio.Task[None]] = {}
         demands: dict[str, set[str]] = {}
+        satisfied_outputs: dict[str, frozenset[str]] = {}
         active: set[str] = set()
         all_deps = dependency_map(graph, initial_targets)
         initial_expanders = (
@@ -3244,6 +3245,7 @@ class Engine:
                 self._emit(
                     EngineEvent("node_skipped", run_id, prefix + node_id, {"inhibited": True})
                 )
+                satisfied_outputs[node_id] = frozenset(produced[node_id].keys())
                 references.expander_finished(node_id)
                 return
             if isinstance(node, RegionNode):
@@ -3311,6 +3313,7 @@ class Engine:
             )
             # Partial producers may run again while a lazy consumer is
             # deciding. Retire their inputs when no consumer can ask more.
+            satisfied_outputs[node_id] = frozenset(produced[node_id].keys())
             references.finished(
                 node_id, retain_inputs=any(key not in produced[node_id] for key in declared)
             )
@@ -3333,7 +3336,12 @@ class Engine:
                     task = asyncio.create_task(run_one(node_id))
                     tasks[node_id] = task
                 await asyncio.shield(task)
-                if demands[node_id] <= produced[node_id].keys():
+                current_keys = (
+                    produced[node_id].keys()
+                    if node_id in produced
+                    else satisfied_outputs.get(node_id, frozenset())
+                )
+                if demands[node_id] <= current_keys:
                     return
                 # Another lazy round or fragment can grow demand while the
                 # first invocation is in flight. Retained inputs let an
