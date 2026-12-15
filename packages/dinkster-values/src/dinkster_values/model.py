@@ -586,6 +586,20 @@ class EncodedPayload:
             return await encoded.read_resident(profile)
         return self.data
 
+    async def readable_here_async(
+        self, profile: TransportProfile = TRANSPORT_LOCAL_SHM
+    ) -> EncodedPayload:
+        """A payload whose bytes are readable in this process.
+
+        A value still resident in a worker is read for the caller alone: the
+        worker keeps it, and the returned payload is the only owner of the
+        bytes read. Raises UnresolvablePayload when the worker no longer
+        holds the value."""
+        if not self.is_deferred_unmaterialized:
+            return self
+        data = await self.read_resident_async(profile)
+        return EncodedPayload(self.type_id, data, self.decoder, storing=self.storing)
+
     def __getattribute__(self, name: str) -> object:
         if name == "data":
             encoded = object.__getattribute__(self, "_encoded")
