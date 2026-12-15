@@ -337,6 +337,7 @@ def test_heterogeneous_lists_cross_ordinary_hosts_and_persistent_cache(
                 if run:
                     assert result.executed == ()
                     assert set(result.cached) == set(graph.nodes)
+                await composition.flush_caches()
         finally:
             await composition.close()
 
