@@ -666,6 +666,40 @@ def test_soft_resident_worker_handles_same_worker_and_cross_worker_materializati
     run_scenario(scenario())
 
 
+def test_a_worker_keeps_every_value_the_cache_still_holds(tmp_path: Path) -> None:
+    """The worker's store has no limit of its own: outputs keep staying in
+    the worker for as long as the cache holds them, and each one is charged
+    to the cache's memory budget."""
+    manifest = write_iso_pack(tmp_path / "testiso_pack", "testiso")
+
+    async def scenario() -> None:
+        diagnostics: list[BoundaryDiagnostic] = []
+        registry = iso_registry()
+        worker = IsolatedWorker(manifest, registry, on_diagnostic=diagnostics.append)
+        await worker.start()
+        try:
+            memory = MemoryLRUCache()
+            engine = Engine(
+                schemas=dict(worker.schemas), registry=registry, worker=worker, cache=memory
+            )
+            runs = 300
+            for index in range(runs):
+                graph = Graph(
+                    nodes={
+                        "make": GraphNode("testiso.make_image", {"fill": index / runs}),
+                        "mean": GraphNode("testiso.mean_image", {"image": Link("make", "image")}),
+                    }
+                )
+                await engine.run(graph, ["mean"])
+            made = [d.outputs[0] for d in diagnostics if d.node_id == "make"]
+            assert {stat.transport for stat in made} == {"handle"}
+            assert memory.footprint("ram") == sum(stat.size_bytes for stat in made)
+        finally:
+            await worker.close()
+
+    run_scenario(scenario())
+
+
 def test_a_finished_job_reads_a_worker_held_final_output_through_the_cache(
     tmp_path: Path,
 ) -> None:
