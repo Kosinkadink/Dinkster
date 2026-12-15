@@ -101,9 +101,9 @@ from uuid import uuid4
 import aiohttp
 from aiohttp import WSMsgType, web
 from aiohttp.web_log import AccessLogger
-from dinkster_store.http import authority_hostname as _authority_hostname
-from dinkster_store.http import install_cors as install_http_cors
-from dinkster_store.http import install_runtime_network_policy as install_runtime_network_policy
+from dinkster_store.http_policy import authority_hostname as _authority_hostname
+from dinkster_store.http_policy import install_cors as install_http_cors
+from dinkster_store.http_policy import install_runtime_network_policy as install_runtime_network_policy
 
 from .environment_process import complete_process, process_lifetime
 from .process_family import ProcessFamily

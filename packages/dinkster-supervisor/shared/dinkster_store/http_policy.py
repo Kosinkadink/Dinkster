@@ -1,4 +1,4 @@
-"""HTTP boundary policy shared by the public host and private engine."""
+"""HTTP response policy shared by the public host and private engine."""
 
 from __future__ import annotations
 

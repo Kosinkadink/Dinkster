@@ -317,10 +317,10 @@ from dinkster_schema import (
 from dinkster_schema.body import numeric_limit_diagnostics
 from dinkster_schema.model import schema_type_atoms
 from dinkster_schema.reporting import EncodedPreviewArtifact, ImageDocumentArtifact
-from dinkster_store.http import authority_hostname as _authority_hostname
-from dinkster_store.http import cors_origin as cors_origin
-from dinkster_store.http import install_cors as install_http_cors
-from dinkster_store.http import (
+from dinkster_store.http_policy import authority_hostname as _authority_hostname
+from dinkster_store.http_policy import cors_origin as cors_origin
+from dinkster_store.http_policy import install_cors as install_http_cors
+from dinkster_store.http_policy import (
     install_response_compression,
     install_runtime_network_policy,
 )

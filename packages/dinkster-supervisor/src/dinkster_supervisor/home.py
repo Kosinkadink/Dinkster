@@ -194,7 +194,7 @@ from dinkster_library.previews import (
     file_thumbnail,
     thumbnail_etag,
 )
-from dinkster_store.http import install_response_compression
+from dinkster_store.http_policy import install_response_compression
 from dinkster_store.primitives import replace_file
 from filelock import FileLock
 from yarl import URL
