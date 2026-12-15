@@ -48,6 +48,7 @@ from dinkster_library.produced_scratch import (
     claim_inactive_produced_scratch,
 )
 from dinkster_memory.resident import ResidentPool
+from dinkster_protocol import Invocation
 from dinkster_schema import (
     Input,
     Node,
@@ -70,15 +71,22 @@ from dinkster_values import (
     encode_image_array,
     encode_image_array_compact,
     encode_latent,
+    image_array_fingerprint,
     image_array_meta,
     latent_storage_meta,
+    prepare_image_array_encoding,
     prepare_latent_encoding,
     register_core_types,
     register_resident_type,
     validate_image_encoded,
     validate_latent_encoded_buffer,
 )
-from dinkster_workers import BoundaryDiagnostic, InProcessWorker, IsolatedWorker
+from dinkster_workers import (
+    BoundaryDiagnostic,
+    GroupIsolatedWorker,
+    InProcessWorker,
+    IsolatedWorker,
+)
 from dinkster_workers.boundary import ValueCodec
 
 TESTS_DIR = Path(__file__).resolve().parent
@@ -429,10 +437,7 @@ def test_loop_invariant_caching_list_edit_survival_and_transient_disk_suppressio
     run_scenario(scenario())
 
 
-def test_soft_resident_worker_handles_same_worker_and_cross_worker_materialization(
-    tmp_path: Path,
-) -> None:
-    pack_code = """
+ISO_PACK_SOURCE = """
 from collections.abc import Mapping
 import numpy as np
 from dinkster_schema import Input, Node, NodeSchema, Output, TypeExpr
@@ -509,31 +514,70 @@ class MeanImage(Node):
 
 NODES = [MakeLargeImage, InvertLargeImage, MeanImage]
 """
-    pack_dir = tmp_path / "testiso_pack"
-    pack_dir.mkdir()
-    (pack_dir / "nodes.py").write_text(pack_code, encoding="utf-8")
-    manifest = pack_dir / "dinkster-pack.toml"
+
+
+ISO_CONSUMER_PACK_SOURCE = """
+from collections.abc import Mapping
+import numpy as np
+from dinkster_schema import Input, Node, NodeSchema, Output, TypeExpr
+
+class MeanImage(Node):
+    @classmethod
+    def define_schema(cls) -> NodeSchema:
+        return NodeSchema(
+            node_type="testuse.mean_image",
+            body=(
+                Input("image", TypeExpr.concrete("testiso.IMAGE")),
+                Output("mean", TypeExpr.concrete("FLOAT")),
+            ),
+        )
+
+    @classmethod
+    def execute(cls, image: object) -> Mapping[str, object]:
+        arr = np.asarray(image, dtype=np.float32)
+        return cls.outputs(mean=float(arr.mean()))
+
+NODES = [MeanImage]
+"""
+
+
+def write_iso_pack(root: Path, name: str, source: str = ISO_PACK_SOURCE) -> Path:
+    # Grouped packs share one interpreter, so each pack needs its own module name.
+    module = f"{name}_nodes"
+    root.mkdir()
+    (root / f"{module}.py").write_text(source, encoding="utf-8")
+    types = f'types = "{module}:register_types"\n' if "def register_types" in source else ""
+    manifest = root / "dinkster-pack.toml"
     manifest.write_text(
-        '[pack]\nname = "testiso"\n\n[pack.entry]\n'
-        'nodes = "nodes:NODES"\ntypes = "nodes:register_types"\n',
+        f'[pack]\nname = "{name}"\n\n[pack.entry]\nnodes = "{module}:NODES"\n{types}',
         encoding="utf-8",
     )
+    return manifest
+
+
+def iso_registry() -> TypeRegistry:
+    registry = TypeRegistry()
+    register_core_types(registry)
+    registry.register(
+        "testiso.IMAGE",
+        encode=encode_image_array,
+        decode=decode_image_array,
+        fingerprint=image_array_fingerprint("testiso.IMAGE"),
+        meta=image_array_meta,
+        prepare_buffer_encoding=prepare_image_array_encoding,
+        validate_encoded=validate_image_encoded,
+    )
+    return registry
+
+
+def test_soft_resident_worker_handles_same_worker_and_cross_worker_materialization(
+    tmp_path: Path,
+) -> None:
+    manifest = write_iso_pack(tmp_path / "testiso_pack", "testiso")
 
     async def scenario() -> None:
         diagnostics: list[BoundaryDiagnostic] = []
-        registry = TypeRegistry()
-        register_core_types(registry)
-        from dinkster_values import image_array_fingerprint, prepare_image_array_encoding
-
-        registry.register(
-            "testiso.IMAGE",
-            encode=encode_image_array,
-            decode=decode_image_array,
-            fingerprint=image_array_fingerprint("testiso.IMAGE"),
-            meta=image_array_meta,
-            prepare_buffer_encoding=prepare_image_array_encoding,
-            validate_encoded=validate_image_encoded,
-        )
+        registry = iso_registry()
 
         worker = IsolatedWorker(
             manifest,
@@ -586,8 +630,6 @@ NODES = [MakeLargeImage, InvertLargeImage, MeanImage]
             cross_val = handle_values[1]
             assert cross_val.payload.is_deferred_unmaterialized  # type: ignore[union-attr]
 
-            from dinkster_protocol import Invocation
-
             cross_res = await worker2.invoke(
                 Invocation(
                     invocation_id="cross-hop",
@@ -609,5 +651,55 @@ NODES = [MakeLargeImage, InvertLargeImage, MeanImage]
         finally:
             await worker.close()
             await worker2.close()
+
+    run_scenario(scenario())
+
+
+def test_grouped_packs_in_one_process_read_each_others_soft_resident_handles(
+    tmp_path: Path,
+) -> None:
+    manifests = [
+        write_iso_pack(tmp_path / "testiso", "testiso"),
+        write_iso_pack(tmp_path / "testuse", "testuse", ISO_CONSUMER_PACK_SOURCE),
+    ]
+
+    async def scenario() -> None:
+        registry = iso_registry()
+        group = GroupIsolatedWorker("handles", manifests, registry)
+        await group.start()
+        try:
+            first, second = group.members["testiso"], group.members["testuse"]
+            made = await first.invoke(
+                Invocation(
+                    invocation_id="make",
+                    node_id="make",
+                    node_type="testiso.make_image",
+                    inputs={"fill": registry.wrap("FLOAT", 0.25)},
+                    effective_schema=first.schemas["testiso.make_image"],
+                    allow_deferred_outputs=True,
+                )
+            )
+            assert made.error is None
+            assert made.outputs is not None
+            image = made.outputs["image"]
+            assert isinstance(image.payload, EncodedPayload)
+            assert image.payload.is_deferred_unmaterialized
+
+            used = await second.invoke(
+                Invocation(
+                    invocation_id="use",
+                    node_id="use",
+                    node_type="testuse.mean_image",
+                    inputs={"image": image},
+                    effective_schema=second.schemas["testuse.mean_image"],
+                )
+            )
+            assert used.error is None
+            assert used.outputs is not None
+            assert used.outputs["mean"].resolve() == pytest.approx(0.25)
+            # The second pack read the value in place: nothing was copied out of the worker.
+            assert image.payload.is_deferred_unmaterialized
+        finally:
+            await group.close()
 
     run_scenario(scenario())

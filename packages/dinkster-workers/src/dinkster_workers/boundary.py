@@ -378,10 +378,16 @@ class WorkerHandleEntry:
     type_id: str
     obj: object
     size_bytes: int
+    owner: object | None = None
 
 
 class WorkerHandleStore:
-    """Bounded soft-resident intermediate value store for one worker conversation."""
+    """Bounded soft-resident intermediate value store for one worker process.
+
+    A handle descriptor names the producing process, so every conversation that
+    process serves must resolve handles from the same store: a value one grouped
+    pack produced is then read in place by another pack in that process.
+    """
 
     def __init__(
         self,
@@ -404,7 +410,9 @@ class WorkerHandleStore:
         with self._lock:
             return len(self._entries)
 
-    def try_put(self, type_id: str, obj: object, size_bytes: int) -> str | None:
+    def try_put(
+        self, type_id: str, obj: object, size_bytes: int, owner: object | None = None
+    ) -> str | None:
         if size_bytes < 0:
             return None
         with self._lock:
@@ -414,7 +422,7 @@ class WorkerHandleStore:
             ):
                 return None
             handle_id = "wh-" + uuid.uuid4().hex[:16]
-            self._entries[handle_id] = WorkerHandleEntry(type_id, obj, size_bytes)
+            self._entries[handle_id] = WorkerHandleEntry(type_id, obj, size_bytes, owner)
             self._bytes += size_bytes
             return handle_id
 
@@ -434,10 +442,15 @@ class WorkerHandleStore:
             self._bytes = max(0, self._bytes - entry.size_bytes)
             return entry.size_bytes
 
-    def clear(self) -> None:
+    def clear(self, owner: object | None = None) -> None:
+        """Drop every entry, or only the entries ``owner`` put."""
         with self._lock:
-            self._entries.clear()
-            self._bytes = 0
+            if owner is None:
+                self._entries.clear()
+                self._bytes = 0
+                return
+            for handle_id in [k for k, e in self._entries.items() if e.owner is owner]:
+                self._bytes = max(0, self._bytes - self._entries.pop(handle_id).size_bytes)
 
 
 class ValueCodec:
@@ -532,14 +545,16 @@ class ValueCodec:
     def set_transport_profile(self, profile: TransportProfile) -> None:
         self._transport_profile = profile
 
-    def ensure_handle_store(self) -> WorkerHandleStore:
+    def ensure_handle_store(self, shared: WorkerHandleStore | None = None) -> WorkerHandleStore:
+        """Use ``shared`` when the process serves several conversations."""
         if self._handle_store is None:
-            self._handle_store = WorkerHandleStore()
+            self._handle_store = shared if shared is not None else WorkerHandleStore()
         return self._handle_store
 
     def clear_handles(self) -> None:
+        """Drop the handles this conversation produced; peers keep theirs."""
         if self._handle_store is not None:
-            self._handle_store.clear()
+            self._handle_store.clear(self)
 
     def configure_peer_handles(
         self,
@@ -764,7 +779,7 @@ class ValueCodec:
                     prepared_encoding = spec.prepare_buffer_encoding(obj)
                     est_bytes = prepared_encoding.size
                 if est_bytes >= self._handle_threshold:
-                    handle_id = self._handle_store.try_put(value.type_id, obj, est_bytes)
+                    handle_id = self._handle_store.try_put(value.type_id, obj, est_bytes, self)
                     if handle_id is not None:
                         codec_ms = (time.perf_counter() - started) * 1000.0
                         wire = {

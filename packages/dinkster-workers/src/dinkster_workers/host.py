@@ -149,6 +149,7 @@ from .boundary import (
     BoundaryError,
     ValueCodec,
     ValueStore,
+    WorkerHandleStore,
     create_segment,
     create_segment_from_encoding,
     decode_invocation,
@@ -1036,6 +1037,8 @@ async def serve_many(
                 registry.inherit_types(peer_registry)
 
     connected = asyncio.Barrier(len(loaded))
+    # Handle descriptors name this process, so every pack conversation shares one store.
+    process_handle_store = WorkerHandleStore()
 
     async def one(endpoint: str, item: tuple[Any, ...]) -> None:
         (
@@ -1086,6 +1089,7 @@ async def serve_many(
                 process_resource_tasks=process_resource_tasks,
                 process_acknowledged_invocations=process_acknowledged_invocations,
                 process_maintenance_operations=process_maintenance_operations,
+                shared_handle_store=process_handle_store,
             )
 
     await asyncio.gather(
@@ -1131,6 +1135,7 @@ async def serve_connection(
     process_maintenance_operations: set[tuple[object, str]] | None = None,
     machine_proof: Callable[[bytes], Awaitable[Mapping[str, str] | None]] | None = None,
     enable_soft_handles: bool | None = None,
+    shared_handle_store: WorkerHandleStore | None = None,
 ) -> None:
     """Serve one boundary conversation on an already-established stream.
 
@@ -1156,7 +1161,7 @@ async def serve_connection(
         if enable_soft_handles is not None
         else (codec.uses_shm and resume is None)
     )
-    handle_store = codec.ensure_handle_store() if use_soft_handles else None
+    handle_store = codec.ensure_handle_store(shared_handle_store) if use_soft_handles else None
     declared_devices: set[str] = set()
     send_lock = asyncio.Lock()
     sent_segments: dict[str, SharedMemory] = {}
