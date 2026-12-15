@@ -7,6 +7,7 @@
 
 ## Core architectural invariants
 
+- **Small units:** a new module stays under 1,800 lines and a new function under 300. `scripts/check_module_size_ceilings.py` records the larger ones that exist; a recorded unit never grows, so put an addition in a focused module or function, and lower its ceiling with `--write` when it shrinks.
 - **Single sampling engine:** `dinkster_inference` is the sole sampling execution engine. Nodes compose it and never introduce a parallel sampler or model-family execution path.
 - **ComfyUI performance floor:** Port upstream ComfyUI optimizations alongside the surface they optimize; being slower than ComfyUI on the same operation is a product defect.
 - **Cached mount listings:** Keep project- and operator-scoped revision caching on `handle_mounts_list` (`src/dinkster/mounts_api.py`), preserving watch/scan/settings invalidation and uncached fallback when safe filesystem watching is unavailable.
