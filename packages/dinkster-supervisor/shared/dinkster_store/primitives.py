@@ -238,7 +238,7 @@ def lock_file(
                 break
             except OSError as error:
                 if error.errno not in (errno.EAGAIN, errno.EACCES) or (
-                    os.name == "nt" and not isinstance(error, BlockingIOError)
+                    getattr(error, "winerror", None) is not None
                 ):
                     raise
                 if deadline is not None and time.monotonic() >= deadline:
