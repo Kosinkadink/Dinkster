@@ -8,10 +8,11 @@
 ## Core architectural invariants
 
 - Publish files, open SQLite, and lock files through `dinkster_store.primitives`; `scripts/check_storage_primitives.py` prevents new direct implementations.
+- Shared code gets one home; extend that home in the same change when it does not fit. `scripts/check_duplicate_code.py` rejects new cross-file copies of 10 logical lines.
 - **Single sampling engine:** `dinkster_inference` is the sole sampling execution engine. Nodes compose it and never introduce a parallel sampler or model-family execution path.
 - **ComfyUI performance floor:** Port upstream ComfyUI optimizations alongside the surface they optimize; being slower than ComfyUI on the same operation is a product defect.
 - **Cached mount listings:** Keep project- and operator-scoped revision caching on `handle_mounts_list` (`src/dinkster/mounts_api.py`), preserving watch/scan/settings invalidation and uncached fallback when safe filesystem watching is unavailable.
-- **Negotiated HTTP compression:** Keep response compression enabled at both `install_response_compression` sites (`packages/dinkster-server/src/dinkster_server/app.py` and `packages/dinkster-supervisor/src/dinkster_supervisor/compression.py`), preserving size, method, media, range, and streaming exclusions.
+- **Negotiated HTTP compression:** Use `dinkster_store.http.install_response_compression` in the server and supervisor, preserving size, method, media, range, and streaming exclusions.
 - **Declared HTTP endpoints:** Add or change an engine route only as a declaration on its area's `Routes` in `packages/dinkster-server/src/dinkster_server/routes/<area>.py` (listed in `routes.ENGINE_ROUTES`, installed with `install_routes`), with its audience, capability, and dataclass models for path, query, and body; handlers raise `EndpointError` and never read `match_info`, the query, or the body by hand. Regenerate the catalog with `python scripts/develop.py run -- python tools/gen_http_routes.py`. Raw `router.add_*` registrations only go down (`scripts/check_route_registrations.py`); when the seam does not fit a route, extend `dinkster_server/http_endpoints.py` in the same pull request instead of registering around it.
 - **Supervisor startup and proxy safety:** Follow [packages/dinkster-supervisor/AGENTS.md](packages/dinkster-supervisor/AGENTS.md).
 
