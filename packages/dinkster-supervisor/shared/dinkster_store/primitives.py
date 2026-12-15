@@ -72,13 +72,15 @@ def _windows_replace(source: str, destination: Path) -> None:
         raise getattr(ctypes, "WinError")(error)  # noqa: B009 - Linux stubs omit it
     try:
         # FileRenameInfoEx publishes the new name without a delete-pending interval.
-        if not kernel.SetFileInformationByHandle(
-            handle, 22, ctypes.byref(info), ctypes.sizeof(info)
-        ):
-            error = getattr(ctypes, "get_last_error")()  # noqa: B009 - Linux stubs omit it
+        if kernel.SetFileInformationByHandle(handle, 22, ctypes.byref(info), ctypes.sizeof(info)):
+            return
+        error = getattr(ctypes, "get_last_error")()  # noqa: B009 - Linux stubs omit it
+        # Some filesystems and redirectors do not implement FileRenameInfoEx.
+        if error not in (1, 50, 87):
             raise getattr(ctypes, "WinError")(error)  # noqa: B009 - Linux stubs omit it
     finally:
         kernel.CloseHandle(handle)
+    os.replace(source, destination)
 
 
 def replace_file(source: Path, target: Path, *, durable: bool = True) -> None:
@@ -86,7 +88,9 @@ def replace_file(source: Path, target: Path, *, durable: bool = True) -> None:
 
     Durability syncs the file and immediate target parent, not newly created
     ancestors or the removal of a source in a different directory.
-    Windows readers must allow delete sharing, as for the native rename API.
+    Windows readers must allow delete sharing. Held readers keep their snapshot
+    only where the filesystem supports FileRenameInfoEx with POSIX semantics;
+    other filesystems use ordinary replacement.
     """
     if durable:
         with source.open("r+b" if os.name == "nt" else "rb") as handle:

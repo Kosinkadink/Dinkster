@@ -5,16 +5,41 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 from dinkster_store.primitives import atomic_write, lock_file, replace_file
 
 
+@pytest.fixture
+def publication_directory(tmp_path: Path) -> Iterator[Path]:
+    root = os.environ.get("DINKSTER_STORAGE_TEST_ROOT")
+    if root is None:
+        yield tmp_path
+    else:
+        with tempfile.TemporaryDirectory(dir=root) as directory:
+            yield Path(directory)
+
+
+@pytest.mark.parametrize("durable", [True, False])
+def test_publication_replaces_old_bytes(publication_directory: Path, durable: bool) -> None:
+    path = publication_directory / "state"
+    path.write_bytes(b"old")
+    atomic_write(path, b"new atomic bytes", durable=durable)
+    assert path.read_bytes() == b"new atomic bytes"
+    staged = publication_directory / "staged"
+    staged.write_bytes(b"new staged bytes")
+    replace_file(staged, path, durable=durable)
+    assert path.read_bytes() == b"new staged bytes"
+    assert list(publication_directory.iterdir()) == [path]
+
+
 def test_failed_write_keeps_old_bytes_and_removes_temporary(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    publication_directory: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    path = tmp_path / "state"
+    path = publication_directory / "state"
     path.write_bytes(b"old")
 
     def fail(fd: int) -> None:
@@ -24,8 +49,8 @@ def test_failed_write_keeps_old_bytes_and_removes_temporary(
     with pytest.raises(OSError, match="storage unavailable"):
         atomic_write(path, b"replacement")
     assert path.read_bytes() == b"old"
-    assert list(tmp_path.iterdir()) == [path]
-    staged = tmp_path / "staged"
+    assert list(publication_directory.iterdir()) == [path]
+    staged = publication_directory / "staged"
     staged.write_bytes(b"caller owned")
     with pytest.raises(OSError, match="storage unavailable"):
         replace_file(staged, path)
@@ -71,15 +96,15 @@ def test_open_reader_keeps_old_snapshot_during_publication(tmp_path: Path, durab
         assert reader.read() == b"old snapshot"
 
 
-def test_published_mode_is_set_before_visibility(tmp_path: Path) -> None:
-    path = tmp_path / "state"
+def test_published_mode_is_set_before_visibility(publication_directory: Path) -> None:
+    path = publication_directory / "state"
     atomic_write(path, b"private")
     if os.name != "nt":
         assert path.stat().st_mode & 0o777 == 0o600
     atomic_write(path, b"shared", mode=0o640)
     if os.name != "nt":
         assert path.stat().st_mode & 0o777 == 0o640
-    staged = tmp_path / "staged"
+    staged = publication_directory / "staged"
     staged.write_bytes(b"staged")
     before = staged.stat().st_mode
     replace_file(staged, path, durable=False)
