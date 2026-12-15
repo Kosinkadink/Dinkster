@@ -1,4 +1,4 @@
-"""Regression tests for Track 4: soft-resident worker handles, cache budgets,
+"""Regression tests for soft-resident worker handles, cache budgets,
 deterministic resident model fingerprints, and loop/region caching."""
 
 from __future__ import annotations
@@ -160,7 +160,7 @@ def test_disk_cas_stat_fastpath_and_produced_scratch_owner_lock_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cas = DiskCAS(tmp_path / "cas")
-    data = b"track4-cas-payload-" * 512
+    data = b"cas-payload-" * 512
     digest1 = cas.put(data)
 
     import dinkster_caches.cas as cas_mod
@@ -202,10 +202,10 @@ def test_deterministic_resident_fingerprint_preserves_downstream_disk_cache(
         @classmethod
         def define_schema(cls) -> NodeSchema:
             return NodeSchema(
-                node_type="t4.load_model",
+                node_type="test.load_model",
                 body=(
                     Input("ckpt", TypeExpr.concrete("STRING")),
-                    Output("model", TypeExpr.concrete("t4.MODEL")),
+                    Output("model", TypeExpr.concrete("test.MODEL")),
                 ),
             )
 
@@ -219,9 +219,9 @@ def test_deterministic_resident_fingerprint_preserves_downstream_disk_cache(
         @classmethod
         def define_schema(cls) -> NodeSchema:
             return NodeSchema(
-                node_type="t4.sample",
+                node_type="test.sample",
                 body=(
-                    Input("model", TypeExpr.concrete("t4.MODEL")),
+                    Input("model", TypeExpr.concrete("test.MODEL")),
                     Input("seed", TypeExpr.concrete("INT")),
                     Output("out", TypeExpr.concrete("STRING")),
                 ),
@@ -237,8 +237,8 @@ def test_deterministic_resident_fingerprint_preserves_downstream_disk_cache(
     disk_root = tmp_path / "disk_cache"
     graph = Graph(
         nodes={
-            "load": GraphNode("t4.load_model", {"ckpt": "flux-dev.safetensors"}),
-            "sample": GraphNode("t4.sample", {"model": Link("load", "model"), "seed": 42}),
+            "load": GraphNode("test.load_model", {"ckpt": "flux-dev.safetensors"}),
+            "sample": GraphNode("test.sample", {"model": Link("load", "model"), "seed": 42}),
         }
     )
 
@@ -246,7 +246,7 @@ def test_deterministic_resident_fingerprint_preserves_downstream_disk_cache(
         pool = ResidentPool()
         registry = TypeRegistry()
         register_core_types(registry)
-        register_resident_type(registry, "t4.MODEL", table=pool)
+        register_resident_type(registry, "test.MODEL", table=pool)
         cache = LayeredCache(
             MemoryLRUCache(max_entries=32),
             DiskCacheStore(disk_root, registry),
@@ -296,7 +296,7 @@ def test_loop_invariant_caching_list_edit_survival_and_transient_disk_suppressio
         @classmethod
         def define_schema(cls) -> NodeSchema:
             return NodeSchema(
-                node_type="t4.prep",
+                node_type="test.prep",
                 body=(
                     Input("prompt", TypeExpr.concrete("STRING")),
                     Output("encoded", TypeExpr.concrete("INT")),
@@ -312,7 +312,7 @@ def test_loop_invariant_caching_list_edit_survival_and_transient_disk_suppressio
         @classmethod
         def define_schema(cls) -> NodeSchema:
             return NodeSchema(
-                node_type="t4.step",
+                node_type="test.step",
                 body=(
                     Input("acc", TypeExpr.concrete("INT")),
                     Input("delta", TypeExpr.concrete("INT")),
@@ -329,7 +329,7 @@ def test_loop_invariant_caching_list_edit_survival_and_transient_disk_suppressio
         @classmethod
         def define_schema(cls) -> NodeSchema:
             return NodeSchema(
-                node_type="t4.map_item",
+                node_type="test.map_item",
                 body=(
                     Input("item", TypeExpr.concrete("STRING")),
                     Output("upper", TypeExpr.concrete("STRING")),
@@ -362,9 +362,9 @@ def test_loop_invariant_caching_list_edit_survival_and_transient_disk_suppressio
             kind="repeat",
             body=Graph(
                 nodes={
-                    "prep": GraphNode("t4.prep", {"prompt": Link(PORTS_NODE_ID, "prompt")}),
+                    "prep": GraphNode("test.prep", {"prompt": Link(PORTS_NODE_ID, "prompt")}),
                     "step": GraphNode(
-                        "t4.step",
+                        "test.step",
                         {
                             "acc": Link(PORTS_NODE_ID, "acc"),
                             "delta": Link("prep", "encoded"),
@@ -399,7 +399,7 @@ def test_loop_invariant_caching_list_edit_survival_and_transient_disk_suppressio
                         body=Graph(
                             nodes={
                                 "work": GraphNode(
-                                    "t4.map_item", {"item": Link(PORTS_NODE_ID, "item")}
+                                    "test.map_item", {"item": Link(PORTS_NODE_ID, "item")}
                                 )
                             }
                         ),
@@ -446,14 +446,14 @@ from dinkster_values import (
     validate_image_encoded,
 )
 
-T4_IMAGE = "t4iso.IMAGE"
+ISO_IMAGE = "testiso.IMAGE"
 
 def register_types(registry: TypeRegistry) -> None:
     registry.register(
-        T4_IMAGE,
+        ISO_IMAGE,
         encode=encode_image_array,
         decode=decode_image_array,
-        fingerprint=image_array_fingerprint(T4_IMAGE),
+        fingerprint=image_array_fingerprint(ISO_IMAGE),
         meta=image_array_meta,
         prepare_buffer_encoding=prepare_image_array_encoding,
         validate_encoded=validate_image_encoded,
@@ -463,10 +463,10 @@ class MakeLargeImage(Node):
     @classmethod
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
-            node_type="t4iso.make_image",
+            node_type="testiso.make_image",
             body=(
                 Input("fill", TypeExpr.concrete("FLOAT")),
-                Output("image", TypeExpr.concrete(T4_IMAGE)),
+                Output("image", TypeExpr.concrete(ISO_IMAGE)),
             ),
         )
 
@@ -479,10 +479,10 @@ class InvertLargeImage(Node):
     @classmethod
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
-            node_type="t4iso.invert_image",
+            node_type="testiso.invert_image",
             body=(
-                Input("image", TypeExpr.concrete(T4_IMAGE)),
-                Output("image", TypeExpr.concrete(T4_IMAGE)),
+                Input("image", TypeExpr.concrete(ISO_IMAGE)),
+                Output("image", TypeExpr.concrete(ISO_IMAGE)),
             ),
         )
 
@@ -495,9 +495,9 @@ class MeanImage(Node):
     @classmethod
     def define_schema(cls) -> NodeSchema:
         return NodeSchema(
-            node_type="t4iso.mean_image",
+            node_type="testiso.mean_image",
             body=(
-                Input("image", TypeExpr.concrete(T4_IMAGE)),
+                Input("image", TypeExpr.concrete(ISO_IMAGE)),
                 Output("mean", TypeExpr.concrete("FLOAT")),
             ),
         )
@@ -509,12 +509,12 @@ class MeanImage(Node):
 
 NODES = [MakeLargeImage, InvertLargeImage, MeanImage]
 """
-    pack_dir = tmp_path / "t4iso_pack"
+    pack_dir = tmp_path / "testiso_pack"
     pack_dir.mkdir()
     (pack_dir / "nodes.py").write_text(pack_code, encoding="utf-8")
     manifest = pack_dir / "dinkster-pack.toml"
     manifest.write_text(
-        '[pack]\nname = "t4iso"\n\n[pack.entry]\n'
+        '[pack]\nname = "testiso"\n\n[pack.entry]\n'
         'nodes = "nodes:NODES"\ntypes = "nodes:register_types"\n',
         encoding="utf-8",
     )
@@ -526,10 +526,10 @@ NODES = [MakeLargeImage, InvertLargeImage, MeanImage]
         from dinkster_values import image_array_fingerprint, prepare_image_array_encoding
 
         registry.register(
-            "t4iso.IMAGE",
+            "testiso.IMAGE",
             encode=encode_image_array,
             decode=decode_image_array,
-            fingerprint=image_array_fingerprint("t4iso.IMAGE"),
+            fingerprint=image_array_fingerprint("testiso.IMAGE"),
             meta=image_array_meta,
             prepare_buffer_encoding=prepare_image_array_encoding,
             validate_encoded=validate_image_encoded,
@@ -556,9 +556,9 @@ NODES = [MakeLargeImage, InvertLargeImage, MeanImage]
             )
             graph = Graph(
                 nodes={
-                    "make": GraphNode("t4iso.make_image", {"fill": 0.25}),
-                    "inv": GraphNode("t4iso.invert_image", {"image": Link("make", "image")}),
-                    "mean": GraphNode("t4iso.mean_image", {"image": Link("inv", "image")}),
+                    "make": GraphNode("testiso.make_image", {"fill": 0.25}),
+                    "inv": GraphNode("testiso.invert_image", {"image": Link("make", "image")}),
+                    "mean": GraphNode("testiso.mean_image", {"image": Link("inv", "image")}),
                 }
             )
             result = await engine.run(graph, ["mean"])
@@ -592,9 +592,9 @@ NODES = [MakeLargeImage, InvertLargeImage, MeanImage]
                 Invocation(
                     invocation_id="cross-hop",
                     node_id="mean2",
-                    node_type="t4iso.mean_image",
+                    node_type="testiso.mean_image",
                     inputs={"image": cross_val},
-                    effective_schema=worker2.schemas["t4iso.mean_image"],
+                    effective_schema=worker2.schemas["testiso.mean_image"],
                 )
             )
             assert cross_res.error is None

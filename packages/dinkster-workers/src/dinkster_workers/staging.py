@@ -20,6 +20,7 @@ preflight that materializes assets host-side."""
 from __future__ import annotations
 
 import contextlib
+import os
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
@@ -284,20 +285,22 @@ def push_asset(
 ) -> int:
     """Stream a digest-verified local file directly to an HTTP(S) AssetSinkTarget."""
     require_digest(digest)
+    # The verified handle is the request body, so the bytes sent are the bytes
+    # proven and a multi-GB file is never held in memory.
     with open_verified(path, digest) as handle:
-        data = handle.read()
-    headers = {
-        "Content-Type": "application/octet-stream",
-        "Content-Length": str(len(data)),
-        "X-Dinkster-Asset-Digest": digest,
-        **dict(sink.headers),
-    }
-    req = urllib.request.Request(sink.url, data=data, headers=headers, method=sink.method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - validated http(s)
-            status = getattr(resp, "status", 200)
-            if not (200 <= int(status) < 300):
-                raise AssetError(f"asset sink returned HTTP {status} for {digest}")
-    except (urllib.error.URLError, OSError) as exc:
-        raise AssetError(f"failed pushing {digest} to asset sink: {exc}") from exc
-    return len(data)
+        size = os.fstat(handle.fileno()).st_size
+        headers = {
+            "Content-Type": "application/octet-stream",
+            "Content-Length": str(size),
+            "X-Dinkster-Asset-Digest": digest,
+            **dict(sink.headers),
+        }
+        req = urllib.request.Request(sink.url, data=handle, headers=headers, method=sink.method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - validated http(s)
+                status = getattr(resp, "status", 200)
+                if not (200 <= int(status) < 300):
+                    raise AssetError(f"asset sink returned HTTP {status} for {digest}")
+        except (urllib.error.URLError, OSError) as exc:
+            raise AssetError(f"failed pushing {digest} to asset sink: {exc}") from exc
+    return size

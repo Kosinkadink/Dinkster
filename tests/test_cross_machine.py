@@ -1,4 +1,4 @@
-"""Track 5 regressions: cross-machine boundaries, model routing, leases, and multi-pack service."""
+"""Regressions for cross-machine boundaries, model routing, leases, and multi-pack service."""
 
 from __future__ import annotations
 
@@ -319,7 +319,7 @@ def test_worker_endpoint_provider_lease_and_direct_asset_sink_push(tmp_path: Pat
         @classmethod
         def define_schema(cls) -> NodeSchema:
             return NodeSchema(
-                node_type="t5.echo",
+                node_type="test.echo",
                 body=(
                     Input("msg", TypeExpr.concrete(CORE_STRING)),
                     Output("out", TypeExpr.concrete(CORE_STRING)),
@@ -348,7 +348,7 @@ def test_worker_endpoint_provider_lease_and_direct_asset_sink_push(tmp_path: Pat
     async def scenario() -> None:
         reg = TypeRegistry()
         register_core_types(reg)
-        worker = InProcessWorker({"t5.echo": EchoNode}, reg)
+        worker = InProcessWorker({"test.echo": EchoNode}, reg)
         provider = StaticEndpointProvider(
             [
                 StaticWorkerEntry(
@@ -377,7 +377,7 @@ def test_worker_endpoint_provider_lease_and_direct_asset_sink_push(tmp_path: Pat
         inv = Invocation(
             invocation_id="inv-1",
             node_id="n1",
-            node_type="t5.echo",
+            node_type="test.echo",
             inputs={"msg": reg.wrap(CORE_STRING, "cloud")},
             effective_schema=EchoNode.schema(),
         )
@@ -408,6 +408,7 @@ def test_worker_endpoint_provider_lease_and_direct_asset_sink_push(tmp_path: Pat
         assert pushed == artifact.stat().st_size
         assert len(received_uploads) == 1
         assert received_uploads[0][0] == "/upload/out.bin"
+        assert received_uploads[0][1] == artifact.read_bytes()
         assert received_uploads[0][2] == digest
     finally:
         server.shutdown()
@@ -485,7 +486,7 @@ def test_multipack_remote_service_group_and_remote_soft_handles(tmp_path: Path) 
     )
 
     async def scenario() -> None:
-        token = "t5-secret-remote-token-0123456789"
+        token = "test-secret-remote-token-0123456789"
         # Find an ephemeral port and run_service in-process on a background task
         import socket
 
@@ -499,7 +500,7 @@ def test_multipack_remote_service_group_and_remote_soft_handles(tmp_path: Path) 
                 port,
                 [str(pack_a / "dinkster-pack.toml"), str(pack_b / "dinkster-pack.toml")],
                 token.encode("utf-8"),
-                group_name="t5-gpu-bundle",
+                group_name="gpu-bundle",
             )
         )
         try:
@@ -531,7 +532,7 @@ def test_multipack_remote_service_group_and_remote_soft_handles(tmp_path: Path) 
             )
             await remote.start()
             try:
-                assert remote.pack == "t5-gpu-bundle"
+                assert remote.pack == "gpu-bundle"
                 assert remote.lease_capabilities.supported_packs == ("t5pack-a", "t5pack-b")
                 assert set(remote.schemas) == {"t5a.produce", "t5b.consume"}
                 engine = Engine(
