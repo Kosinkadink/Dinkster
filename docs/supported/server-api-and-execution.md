@@ -634,7 +634,11 @@
   Pure list construction and element selection retain cross-run cache reuse.
 - Memory governance: budgets, headroom, reservations with renewal,
   governed shedding, admission waiting, and item details with Aimdo model-weight
-  page residency when the active Aimdo build exposes it
+  page residency when the active Aimdo build exposes it. The execution cache
+  is a governed consumer named `execution-cache`: a reservation that does not
+  fit, RAM pressure and `POST /cache/trim` evict its least recently used
+  results before worker consumers release anything, and a configured disk cache
+  receives each evicted result first.
 - Routes listed in the engine route catalog
   (`dinkster_protocol/http_routes.json`, with each route's audience and
   capability) answer every error as `{"error": code, "message": sentence}`;

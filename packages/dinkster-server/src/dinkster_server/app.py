@@ -273,6 +273,7 @@ from dinkster_memory import (
     Lease,
     LeaseBroker,
     MemoryGovernor,
+    Shedder,
 )
 from dinkster_protocol import (
     AssetFolderContext,
@@ -314,6 +315,7 @@ from dinkster_schema import (
 from dinkster_schema.body import numeric_limit_diagnostics
 from dinkster_schema.model import schema_type_atoms
 from dinkster_schema.reporting import EncodedPreviewArtifact, ImageDocumentArtifact
+from dinkster_store.primitives import replace_file
 from dinkster_values import (
     CORE_COMBO,
     CORE_STRING,
@@ -413,6 +415,9 @@ _log = core_logger("server")
 
 SCHEMA_VERSION = 1
 JOB_EVENT_BUFFER = 512
+EXECUTION_CACHE_CONSUMER = "execution-cache"
+"""The execution cache's name among the governor's consumers, as /memory/status
+lists it and /cache/trim targets it."""
 _EVENT_AUTHORITY_RECHECK_SECONDS = 1.0
 
 PlaceExecution = Callable[
@@ -1330,6 +1335,10 @@ class ServerState:
         # mortality to reservations for holders on the other end of a wire.
         self.leases = LeaseBroker(governor) if governor is not None else None
         self.engine = make_engine(self.on_engine_event)
+        # The execution cache is a governed consumer: memory pressure evicts
+        # its oldest results before worker resource pools give anything up.
+        if governor is not None and isinstance(self.engine.cache, Shedder):
+            governor.register_shedder(self.engine.cache, name=EXECUTION_CACHE_CONSUMER)
         self.history = history
         self.queue = JobQueue(
             self.engine,
@@ -2888,10 +2897,10 @@ def write_node_table_record(state: ServerState, path: Path, snapshot: str | None
     replacements_path = path.with_name(f"{path.name.removesuffix('.json')}.replacements.json")
     staged_replacements = replacements_path.with_name(f".{replacements_path.name}.pending")
     staged_replacements.write_text(canonical_replacements, encoding="utf-8")
-    os.replace(staged_replacements, replacements_path)
+    replace_file(staged_replacements, replacements_path, durable=False)
     staged = path.with_name(f".{path.name}.pending")
     staged.write_text(json.dumps(wire, separators=(",", ":")), encoding="utf-8")
-    os.replace(staged, path)
+    replace_file(staged, path, durable=False)
 
 
 async def handle_nodes_replacements(request: web.Request) -> web.Response:
@@ -5791,6 +5800,8 @@ def create_app(
         await asyncio.to_thread(permission_store.close)
         if state.leases is not None:
             await state.leases.close()
+        if governor is not None and isinstance(state.engine.cache, Shedder):
+            governor.unregister_shedder(state.engine.cache)
         state.hub.close()
 
     app.on_startup.append(on_startup)
