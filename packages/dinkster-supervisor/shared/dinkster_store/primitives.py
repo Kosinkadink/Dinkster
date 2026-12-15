@@ -86,6 +86,7 @@ def replace_file(source: Path, target: Path, *, durable: bool = True) -> None:
 
     Durability syncs the file and immediate target parent, not newly created
     ancestors or the removal of a source in a different directory.
+    Windows readers must allow delete sharing, as for the native rename API.
     """
     if durable:
         with source.open("r+b" if os.name == "nt" else "rb") as handle:
@@ -174,7 +175,8 @@ def lock_file(
             str(path), 0xC0000000, 7, None, 3 if existing else 4, 0x00200000, None
         )
         if native == ctypes.c_void_p(-1).value:
-            raise getattr(ctypes, "WinError")()  # noqa: B009
+            error = getattr(ctypes, "get_last_error")()  # noqa: B009
+            raise getattr(ctypes, "WinError")(error)  # noqa: B009
         try:
             fd = msvcrt.open_osfhandle(native, os.O_RDWR | os.O_BINARY)
         except BaseException:
@@ -235,7 +237,9 @@ def lock_file(
                     fcntl.flock(fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
                 break
             except OSError as error:
-                if error.errno not in (errno.EAGAIN, errno.EACCES):
+                if error.errno not in (errno.EAGAIN, errno.EACCES) or (
+                    os.name == "nt" and not isinstance(error, BlockingIOError)
+                ):
                     raise
                 if deadline is not None and time.monotonic() >= deadline:
                     raise TimeoutError(f"timed out locking {path}") from error
@@ -247,6 +251,7 @@ def lock_file(
         finally:
             if os.name == "nt":
                 if not kernel.UnlockFileEx(native, 0, 1, 0, ctypes.byref(overlap)):
-                    raise getattr(ctypes, "WinError")()  # noqa: B009
+                    error = getattr(ctypes, "get_last_error")()  # noqa: B009
+                    raise getattr(ctypes, "WinError")(error)  # noqa: B009
             else:
                 fcntl.flock(fd, fcntl.LOCK_UN)

@@ -37,7 +37,35 @@ def test_failed_write_keeps_old_bytes_and_removes_temporary(
 def test_open_reader_keeps_old_snapshot_during_publication(tmp_path: Path, durable: bool) -> None:
     path = tmp_path / "state"
     path.write_bytes(b"old snapshot")
-    with path.open("rb") as reader:
+    if os.name == "nt":
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        kernel = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)  # noqa: B009
+        kernel.CreateFileW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        ]
+        kernel.CreateFileW.restype = wintypes.HANDLE
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        # Match R1's existing reader contract: allow reads, writes and deletion.
+        native = kernel.CreateFileW(str(path), 0x80000000, 7, None, 3, 0x80, None)
+        assert native != ctypes.c_void_p(-1).value
+        try:
+            fd = msvcrt.open_osfhandle(native, os.O_RDONLY | os.O_BINARY)
+        except BaseException:
+            kernel.CloseHandle(native)
+            raise
+        snapshot = os.fdopen(fd, "rb")
+    else:
+        snapshot = path.open("rb")
+    with snapshot as reader:
         atomic_write(path, "different new snapshot", durable=durable)
         assert path.read_bytes() == b"different new snapshot"
         assert reader.read() == b"old snapshot"
