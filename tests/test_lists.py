@@ -1038,6 +1038,7 @@ def test_tuple_nodes_preserve_position_types_through_production_hosts(
             )
             for run in range(2):
                 if run and cache_mode == "layered":
+                    await composition.flush_caches()
                     engine = composition.make_engine(lambda _event: None)
                 result = await engine.run(graph, ["pair", "selected"])
                 pair = result.outputs["pair"]["tuple"]
