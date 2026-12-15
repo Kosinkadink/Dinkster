@@ -1130,6 +1130,7 @@ async def serve_connection(
     process_acknowledged_invocations: set[asyncio.Task[None]] | None = None,
     process_maintenance_operations: set[tuple[object, str]] | None = None,
     machine_proof: Callable[[bytes], Awaitable[Mapping[str, str] | None]] | None = None,
+    enable_soft_handles: bool | None = None,
 ) -> None:
     """Serve one boundary conversation on an already-established stream.
 
@@ -1150,7 +1151,11 @@ async def serve_connection(
     # honestly on every device the governor cares about.
     if source_staging is not None:
         source_staging.sweep()
-    use_soft_handles = codec.uses_shm and resume is None
+    use_soft_handles = (
+        enable_soft_handles
+        if enable_soft_handles is not None
+        else (codec.uses_shm and resume is None)
+    )
     handle_store = codec.ensure_handle_store() if use_soft_handles else None
     declared_devices: set[str] = set()
     send_lock = asyncio.Lock()

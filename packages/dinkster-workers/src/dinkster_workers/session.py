@@ -119,6 +119,7 @@ from .boundary import (
 )
 from .devices import DeviceMap
 from .diagnostics import BoundaryDiagnostic, DiagnosticListener, EdgeCost
+from .lease import LeaseCapabilities
 from .manifest import (
     GenerationProvider,
     VisionProvider,
@@ -478,9 +479,12 @@ class BoundarySession:
         on_schema_reload: SchemaReloadListener | None = None,
         resumable: bool = False,
         trusted_secret_channel: bool = False,
+        allow_soft_handles: bool = True,
     ) -> None:
         self._registry = registry
         self._trusted_secret_channel = trusted_secret_channel
+        self._allow_soft_handles = allow_soft_handles
+        self._lease_capabilities = LeaseCapabilities()
         self._role = role
         self._pack = pack
         self._codec = codec
@@ -768,6 +772,10 @@ class BoundarySession:
         return self._resident_types
 
     @property
+    def lease_capabilities(self) -> LeaseCapabilities:
+        return self._lease_capabilities
+
+    @property
     def lazy_choice_ids(self) -> tuple[str, ...]:
         """Choice-list ids whose values the pack computes per fetch (see
         ``fetch_choices``), announced by the hello handshake; disjoint from
@@ -963,7 +971,25 @@ class BoundarySession:
             )
         self._pack = str(header.get("pack", self._pack))
         self._image_storage_float16 = header.get("imageStorageFloat16") is True
-        self._soft_handles = header.get("softHandles") is True
+        self._soft_handles = self._allow_soft_handles and (header.get("softHandles") is True)
+        raw_packs = header.get("supportedPacks")
+        supported_packs = (
+            tuple(str(p) for p in cast("list[object]", raw_packs) if isinstance(p, str) and p)
+            if isinstance(raw_packs, list)
+            else (self._pack,)
+        )
+        raw_gpus = header.get("gpuCount", 1)
+        gpu_count = int(raw_gpus) if type(raw_gpus) is int and raw_gpus >= 0 else 1
+        raw_vram = header.get("vramBytes", 0)
+        vram_bytes = int(raw_vram) if type(raw_vram) is int and raw_vram >= 0 else 0
+        raw_gpu_class = header.get("gpuClass", "")
+        gpu_class = raw_gpu_class if isinstance(raw_gpu_class, str) else ""
+        self._lease_capabilities = LeaseCapabilities(
+            gpu_count=gpu_count,
+            vram_bytes=vram_bytes,
+            supported_packs=supported_packs,
+            gpu_class=gpu_class,
+        )
         declarations = PackDeclarations(header, role=self._role, pack=self._pack)
         self._schemas = declarations.schemas
         self._combo_choices = declarations.combo_choices

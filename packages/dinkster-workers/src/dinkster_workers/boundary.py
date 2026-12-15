@@ -584,6 +584,10 @@ class ValueCodec:
             self._conversation[digest] = data
             self._conversation_bytes += len(data)
 
+    @property
+    def peer_supports_handles(self) -> bool:
+        return self._peer_supports_handles
+
     def enable_cas(self) -> None:
         """Turn on the cas transport - called only after both hellos listed
         it, so a descriptor never reaches a peer that cannot resolve it."""
@@ -1269,7 +1273,7 @@ def encode_invocation(
         header["imageStorageFloat16"] = True
     if invocation.saved_file_previews_enabled:
         header["savedFilePreviewsEnabled"] = True
-    if invocation.allow_deferred_outputs:
+    if invocation.allow_deferred_outputs and codec.peer_supports_handles:
         header["allowDeferredOutputs"] = True
     if invocation.preview_mode != "off":
         header["previewMode"] = invocation.preview_mode

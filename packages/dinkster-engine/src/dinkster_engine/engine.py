@@ -526,7 +526,7 @@ class _ProducedReferences:
             for dependency in dependencies:
                 self._uses[dependency] = self._uses.get(dependency, 0) + 1
         self._pending_expanders = set(pending_expanders)
-        self._finished_nodes: set[str] = set()
+        self._completed_inputs: set[str] = set()
 
     def register_dynamic_edges(
         self,
@@ -560,30 +560,40 @@ class _ProducedReferences:
     def _drain_retired(self) -> None:
         if self._pending_expanders:
             return
-        for node_id in list(self._finished_nodes):
+        for node_id in list(self._completed_inputs):
             self._retire_from(node_id)
+        for node_id, count in list(self._uses.items()):
+            if count == 0 and node_id not in self._targets:
+                self._retire_from(node_id)
 
     def _retire_from(self, start: str) -> None:
         retired = [start]
         while retired:
             current = retired.pop()
-            if self._uses.get(current, 0) == 0 and current not in self._targets:
+            dead = self._uses.get(current, 0) == 0 and current not in self._targets
+            if dead:
                 self._produced.pop(current, None)
-            if current in self._finished_nodes:
+            if dead or current in self._completed_inputs:
                 for dependency in self._deps.pop(current, ()):
                     self._uses[dependency] = max(0, self._uses.get(dependency, 0) - 1)
                     if self._uses[dependency] == 0 and dependency not in self._targets:
                         retired.append(dependency)
 
     def finished(self, node_id: str, *, retain_inputs: bool = False) -> None:
-        if retain_inputs and self._uses.get(node_id, 0) > 0:
-            return
-        self._finished_nodes.add(node_id)
-        if node_id in self._pending_expanders:
+        was_expander = node_id in self._pending_expanders
+        if was_expander:
             self._pending_expanders.discard(node_id)
+        if retain_inputs and self._uses.get(node_id, 0) > 0:
+            if was_expander and not self._pending_expanders:
+                self._drain_retired()
+            return
+        self._completed_inputs.add(node_id)
         if self._pending_expanders:
             return
-        self._retire_from(node_id)
+        if was_expander:
+            self._drain_retired()
+        else:
+            self._retire_from(node_id)
 
 
 def _selected_branch(schema: NodeSchema, inputs: Mapping[str, Value], node: GraphNode) -> str:
