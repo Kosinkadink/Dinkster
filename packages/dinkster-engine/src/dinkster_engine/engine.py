@@ -1909,7 +1909,11 @@ class Engine:
         Companion to _pin_outputs at the same admission seam: a reference
         to a dead worker lifetime can never resolve, so cached entries
         carrying one are misses and fresh results carrying one are
-        contract violations."""
+        contract violations.
+
+        A soft-resident handle counts while its bytes still live only in
+        the worker that made it; once materialized it no longer depends on
+        that worker."""
         owner_alive = self._runtime().owner_alive
         if owner_alive is None:
             return None
@@ -1917,6 +1921,15 @@ class Engine:
             for rid, owner in value_resource_refs(value):
                 if owner is not None and not owner_alive(owner):
                     return (rid, owner)
+            for node in iter_value_tree(value):
+                payload = node.payload
+                if not isinstance(payload, EncodedPayload):
+                    continue
+                if not payload.is_deferred_unmaterialized:
+                    continue
+                handle = payload.handle_ref
+                if handle is not None and not owner_alive(handle[0]):
+                    return (handle[1], handle[0])
         return None
 
     async def _run_node(

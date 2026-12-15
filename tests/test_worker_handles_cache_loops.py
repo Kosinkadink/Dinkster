@@ -703,3 +703,70 @@ def test_grouped_packs_in_one_process_read_each_others_soft_resident_handles(
             await group.close()
 
     run_scenario(scenario())
+
+
+def test_cached_soft_resident_handle_is_recomputed_after_its_worker_is_replaced(
+    tmp_path: Path,
+) -> None:
+    manifest = write_iso_pack(tmp_path / "testiso_pack", "testiso")
+    chain = {
+        "make": GraphNode("testiso.make_image", {"fill": 0.25}),
+        "inv": GraphNode("testiso.invert_image", {"image": Link("make", "image")}),
+    }
+
+    async def scenario() -> None:
+        registry = iso_registry()
+        cache = MemoryLRUCache()
+        live: set[str | None] = set()
+
+        async def mean_of(worker: IsolatedWorker, graph: Graph) -> float:
+            engine = Engine(
+                schemas=dict(worker.schemas),
+                registry=registry,
+                worker=worker,
+                cache=cache,
+                owner_alive=live.__contains__,
+            )
+            result = await engine.run(graph, ["mean"])
+            return cast(float, result.outputs["mean"]["mean"].resolve())
+
+        first = IsolatedWorker(manifest, registry)
+        await first.start()
+        live.add(first.instance_token)
+        try:
+            direct = Graph(
+                nodes={
+                    **chain,
+                    "mean": GraphNode("testiso.mean_image", {"image": Link("inv", "image")}),
+                }
+            )
+            assert await mean_of(first, direct) == pytest.approx(0.75)
+            held = [
+                entry["image"]
+                for entry in cache._entries.values()
+                if "image" in entry
+                and isinstance(entry["image"].payload, EncodedPayload)
+                and entry["image"].payload.is_deferred_unmaterialized
+            ]
+            assert len(held) == 2
+        finally:
+            await first.close()
+            live.clear()
+
+        second = IsolatedWorker(manifest, registry)
+        await second.start()
+        live.add(second.instance_token)
+        try:
+            # "inv" is cached, but its bytes lived only in the worker that is gone.
+            extended = Graph(
+                nodes={
+                    **chain,
+                    "again": GraphNode("testiso.invert_image", {"image": Link("inv", "image")}),
+                    "mean": GraphNode("testiso.mean_image", {"image": Link("again", "image")}),
+                }
+            )
+            assert await mean_of(second, extended) == pytest.approx(0.25)
+        finally:
+            await second.close()
+
+    run_scenario(scenario())
