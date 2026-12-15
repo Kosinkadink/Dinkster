@@ -21,6 +21,32 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  storage-primitives:
+    name: Storage primitives (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+      DINKSTER_ACCELERATOR: cpu
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Verify held-reader publication and cross-process native locks
+        shell: bash
+        run: |
+          uv run --no-project --python 3.12 --with-editable ./packages/dinkster-library \
+            --with pytest --with pytest-xdist --with pytest-timeout \
+            python -m pytest --noconftest -q -n0 tests/test_storage_primitives.py
+
   checks:
     name: format, lint, types
     runs-on: ubuntu-latest
