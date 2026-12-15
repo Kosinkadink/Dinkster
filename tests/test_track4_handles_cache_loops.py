@@ -1,0 +1,613 @@
+"""Regression tests for Track 4: soft-resident worker handles, cache budgets,
+deterministic resident model fingerprints, and loop/region caching."""
+
+from __future__ import annotations
+
+import gc
+from collections.abc import Mapping
+from pathlib import Path
+from typing import cast
+
+import numpy as np
+import pytest
+from async_scenarios import run_scenario
+from dinkster_caches import (
+    DiskCacheStore,
+    DiskCAS,
+    LayeredCache,
+    MemoryLRUCache,
+    use_transient_cache_writes,
+)
+from dinkster_engine import Engine
+from dinkster_graph import (
+    PORTS_NODE_ID,
+    Graph,
+    GraphNode,
+    Link,
+    RegionNode,
+    RegionOutput,
+)
+from dinkster_inference_wire import (
+    CONDITIONING_TYPE_ID,
+    register_inference_types,
+)
+from dinkster_inference_wire.conditioning import (
+    ConditioningChannel,
+    ConditioningRecord,
+    ConditioningSet,
+    PayloadDescriptor,
+    PayloadReference,
+)
+from dinkster_inference_wire.conditioning_wire import (
+    PayloadBinding,
+    encode_conditioning_carrier,
+    make_conditioning_carrier,
+)
+from dinkster_library.produced_scratch import (
+    ProducedScratchLease,
+    claim_inactive_produced_scratch,
+)
+from dinkster_memory.resident import ResidentPool
+from dinkster_schema import (
+    Input,
+    Node,
+    NodeSchema,
+    Output,
+    TypeExpr,
+    build_node_types,
+    build_schemas,
+)
+from dinkster_values import (
+    COST_META_KEY,
+    IMAGE_COMPACT_MAGIC,
+    IMAGE_TYPE,
+    TRANSPORT_NETWORK_COMPACT,
+    EncodedLatentTensor,
+    EncodedPayload,
+    TypeRegistry,
+    decode_image_array,
+    decode_latent,
+    encode_image_array,
+    encode_image_array_compact,
+    encode_latent,
+    image_array_meta,
+    latent_storage_meta,
+    prepare_latent_encoding,
+    register_core_types,
+    register_resident_type,
+    validate_image_encoded,
+    validate_latent_encoded_buffer,
+)
+from dinkster_workers import BoundaryDiagnostic, InProcessWorker, IsolatedWorker
+from dinkster_workers.boundary import ValueCodec
+
+TESTS_DIR = Path(__file__).resolve().parent
+
+
+def test_latent_v2_binary_codec_and_storage_cost_meta() -> None:
+    tensor = EncodedLatentTensor("float32", (2, 4, 32, 32), b"\x01\x02\x03\x04" * (2 * 4 * 32 * 32))
+    payload = {"samples": tensor, "batch_index": [0, 1]}
+    encoded = encode_latent(payload)
+    encoding = prepare_latent_encoding(payload)
+    buf = bytearray(encoding.size)
+    with memoryview(buf) as view:
+        assert encoding.write(view) == encoding.size
+        validate_latent_encoded_buffer(view, {})
+    assert bytes(buf) == encoded
+    decoded = cast("dict[str, object]", decode_latent(encoded))
+    assert decoded["samples"] == tensor
+    assert decoded["batch_index"] == [0, 1]
+
+    meta = latent_storage_meta(payload)
+    expected_bytes = 2 * 4 * 32 * 32 * 4
+    assert meta["storage_bytes"] == expected_bytes
+    assert meta[COST_META_KEY] == {"ram": expected_bytes}
+
+
+def test_conditioning_cost_meta_and_compact_image_profile() -> None:
+    registry = TypeRegistry()
+    register_core_types(registry)
+    register_inference_types(registry)
+
+    raw_cond = np.zeros((1, 77, 64), dtype=np.float32)
+    cond_set = ConditioningSet(
+        (
+            ConditioningRecord(
+                (
+                    (
+                        ConditioningChannel.TEXT,
+                        PayloadDescriptor(PayloadReference("p0"), (1, 77, 64), "F32", "clip-l"),
+                    ),
+                )
+            ),
+        )
+    )
+    carrier = make_conditioning_carrier(
+        cond_set,
+        (PayloadBinding("p0", (1, 77, 64), "F32", "clip-l", raw_cond.tobytes()),),
+    )
+    encoded_cond = encode_conditioning_carrier(carrier)
+    wrapped_cond = registry.wrap(CONDITIONING_TYPE_ID, carrier)
+    cost = cast("Mapping[str, int]", wrapped_cond.meta.get(COST_META_KEY))
+    assert cost["ram"] >= raw_cond.nbytes
+    assert len(encoded_cond) >= raw_cond.nbytes
+
+    img = np.ones((1, 128, 128, 3), dtype=np.float32) * 0.25
+    raw_img = encode_image_array(img)
+    compact_img = encode_image_array_compact(img)
+    assert compact_img.startswith(IMAGE_COMPACT_MAGIC)
+    assert len(compact_img) < len(raw_img)
+    meta = image_array_meta(img)
+    validate_image_encoded(compact_img, meta)
+    roundtripped = cast("np.ndarray", decode_image_array(compact_img))
+    assert np.allclose(roundtripped, img)
+
+    sender = ValueCodec(
+        registry,
+        use_shm=False,
+        accept_shm=False,
+        transport_profile=TRANSPORT_NETWORK_COMPACT,
+    )
+    receiver = ValueCodec(registry, use_shm=False, accept_shm=False)
+    blobs: list[bytes] = []
+    wire, stat = sender.encode(registry.wrap(IMAGE_TYPE, img), blobs, [])
+    assert stat.size_bytes == len(compact_img)
+    decoded_val, _ = receiver.decode(wire, blobs, [])
+    assert np.allclose(cast("np.ndarray", decoded_val.resolve()), img)
+
+
+def test_disk_cas_stat_fastpath_and_produced_scratch_owner_lock_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cas = DiskCAS(tmp_path / "cas")
+    data = b"track4-cas-payload-" * 512
+    digest1 = cas.put(data)
+
+    import dinkster_caches.cas as cas_mod
+    from dinkster_assets import digest_file as orig_digest_file
+
+    readback_calls = 0
+
+    def counting_digest_file(path: Path) -> str:
+        nonlocal readback_calls
+        readback_calls += 1
+        return orig_digest_file(path)
+
+    monkeypatch.setattr(cas_mod, "digest_file", counting_digest_file)
+    assert cas.put(data) == digest1
+    assert readback_calls == 0
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    lease = ProducedScratchLease(scratch)
+    lease_dir = tmp_path / ".leases" / "scratch"
+    assert list(lease_dir.glob("owner-*.lock"))
+    lease.close()
+    assert list(lease_dir.glob("owner-*.lock")) == []
+    with claim_inactive_produced_scratch(scratch) as claimed:
+        assert claimed is not None
+
+
+def test_deterministic_resident_fingerprint_preserves_downstream_disk_cache(
+    tmp_path: Path,
+) -> None:
+    class FakeModel:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+
+    load_calls = 0
+    sample_calls = 0
+
+    class LoadModel(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                node_type="t4.load_model",
+                body=(
+                    Input("ckpt", TypeExpr.concrete("STRING")),
+                    Output("model", TypeExpr.concrete("t4.MODEL")),
+                ),
+            )
+
+        @classmethod
+        def execute(cls, ckpt: str) -> Mapping[str, object]:
+            nonlocal load_calls
+            load_calls += 1
+            return cls.outputs(model=FakeModel(ckpt))
+
+    class SampleWithModel(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                node_type="t4.sample",
+                body=(
+                    Input("model", TypeExpr.concrete("t4.MODEL")),
+                    Input("seed", TypeExpr.concrete("INT")),
+                    Output("out", TypeExpr.concrete("STRING")),
+                ),
+            )
+
+        @classmethod
+        def execute(cls, model: FakeModel, seed: int) -> Mapping[str, object]:
+            nonlocal sample_calls
+            sample_calls += 1
+            return cls.outputs(out=f"{model.tag}:{seed}")
+
+    nodes = [LoadModel, SampleWithModel]
+    disk_root = tmp_path / "disk_cache"
+    graph = Graph(
+        nodes={
+            "load": GraphNode("t4.load_model", {"ckpt": "flux-dev.safetensors"}),
+            "sample": GraphNode("t4.sample", {"model": Link("load", "model"), "seed": 42}),
+        }
+    )
+
+    async def run_in_fresh_lifetime() -> tuple[str, tuple[str, ...], tuple[str, ...]]:
+        pool = ResidentPool()
+        registry = TypeRegistry()
+        register_core_types(registry)
+        register_resident_type(registry, "t4.MODEL", table=pool)
+        cache = LayeredCache(
+            MemoryLRUCache(max_entries=32),
+            DiskCacheStore(disk_root, registry),
+        )
+        engine = Engine(
+            schemas=build_schemas(nodes),
+            registry=registry,
+            worker=InProcessWorker(build_node_types(nodes), registry),
+            cache=cache,
+        )
+        res = await engine.run(graph, ["sample"])
+        return (
+            cast("str", res.outputs["sample"]["out"].resolve()),
+            res.executed,
+            res.cached,
+        )
+
+    async def scenario() -> None:
+        out1, exec1, cached1 = await run_in_fresh_lifetime()
+        assert out1 == "flux-dev.safetensors:42"
+        assert set(exec1) == {"load", "sample"}
+        assert cached1 == ()
+        assert load_calls == 1
+        assert sample_calls == 1
+
+        # Second lifetime: resident pool is empty so LoadModel re-runs,
+        # producing the exact same deterministic resident:det-* fingerprint,
+        # which lets SampleWithModel hit DiskCacheStore without re-sampling!
+        out2, exec2, cached2 = await run_in_fresh_lifetime()
+        assert out2 == "flux-dev.safetensors:42"
+        assert exec2 == ("load",)
+        assert cached2 == ("sample",)
+        assert load_calls == 2
+        assert sample_calls == 1
+
+    run_scenario(scenario())
+
+
+def test_loop_invariant_caching_list_edit_survival_and_transient_disk_suppression(
+    tmp_path: Path,
+) -> None:
+    invariant_calls: list[str] = []
+    step_calls: list[tuple[int, int]] = []
+    map_calls: list[str] = []
+
+    class InvariantPrep(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                node_type="t4.prep",
+                body=(
+                    Input("prompt", TypeExpr.concrete("STRING")),
+                    Output("encoded", TypeExpr.concrete("INT")),
+                ),
+            )
+
+        @classmethod
+        def execute(cls, prompt: str) -> Mapping[str, object]:
+            invariant_calls.append(prompt)
+            return cls.outputs(encoded=len(prompt))
+
+    class FoldStep(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                node_type="t4.step",
+                body=(
+                    Input("acc", TypeExpr.concrete("INT")),
+                    Input("delta", TypeExpr.concrete("INT")),
+                    Output("next_acc", TypeExpr.concrete("INT")),
+                ),
+            )
+
+        @classmethod
+        def execute(cls, acc: int, delta: int) -> Mapping[str, object]:
+            step_calls.append((acc, delta))
+            return cls.outputs(next_acc=acc + delta)
+
+    class MapItem(Node):
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                node_type="t4.map_item",
+                body=(
+                    Input("item", TypeExpr.concrete("STRING")),
+                    Output("upper", TypeExpr.concrete("STRING")),
+                ),
+            )
+
+        @classmethod
+        def execute(cls, item: str) -> Mapping[str, object]:
+            map_calls.append(item)
+            return cls.outputs(upper=item.upper())
+
+    nodes = [InvariantPrep, FoldStep, MapItem]
+
+    async def scenario() -> None:
+        registry = TypeRegistry()
+        register_core_types(registry)
+        disk = DiskCacheStore(tmp_path / "loop_disk", registry)
+        mem = MemoryLRUCache(max_entries=128)
+        cache = LayeredCache(mem, disk)
+        engine = Engine(
+            schemas=build_schemas(nodes),
+            registry=registry,
+            worker=InProcessWorker(build_node_types(nodes), registry),
+            cache=cache,
+        )
+
+        # 1. Stateful repeat loop: InvariantPrep executes ONCE across 5 iterations,
+        # and FoldStep's 5 transient carried states stay in RAM without writing 5 disk manifests!
+        loop_region = RegionNode(
+            kind="repeat",
+            body=Graph(
+                nodes={
+                    "prep": GraphNode("t4.prep", {"prompt": Link(PORTS_NODE_ID, "prompt")}),
+                    "step": GraphNode(
+                        "t4.step",
+                        {
+                            "acc": Link(PORTS_NODE_ID, "acc"),
+                            "delta": Link("prep", "encoded"),
+                        },
+                    ),
+                }
+            ),
+            ports={
+                "prompt": TypeExpr.concrete("STRING"),
+                "acc": TypeExpr.concrete("INT"),
+                "count": TypeExpr.concrete("INT"),
+            },
+            inputs={"prompt": "hello", "acc": 0, "count": 5},
+            state_ports=("acc",),
+            count_port="count",
+            outputs={"acc": RegionOutput(Link("step", "next_acc"), mode="state")},
+        )
+        res = await engine.run(Graph(nodes={"loop": loop_region}), ["loop"])
+        assert res.outputs["loop"]["acc"].resolve() == 25
+        assert invariant_calls == ["hello"]
+        assert len(step_calls) == 5
+        # Only loop-invariant "prep" persisted to disk (1 manifest, not 6)!
+        manifests = list((tmp_path / "loop_disk" / "entries").glob("*.json"))
+        assert len(manifests) == 1
+
+        # 2. List-insert survival in map region: [a, b, c] -> [x, a, b, c] runs ONLY "x"!
+        def make_map(items: list[str]) -> Graph:
+            return Graph(
+                nodes={
+                    "m": RegionNode(
+                        kind="map",
+                        body=Graph(
+                            nodes={
+                                "work": GraphNode(
+                                    "t4.map_item", {"item": Link(PORTS_NODE_ID, "item")}
+                                )
+                            }
+                        ),
+                        ports={"item": TypeExpr.concrete("STRING")},
+                        inputs={"item": items},
+                        element_ports=("item",),
+                        outputs={"out": RegionOutput(Link("work", "upper"))},
+                    )
+                }
+            )
+
+        r1 = await engine.run(make_map(["a", "b", "c"]), ["m"])
+        assert r1.outputs["m"]["out"].resolve() == ["A", "B", "C"]
+        assert sorted(map_calls) == ["a", "b", "c"]
+        map_calls.clear()
+
+        r2 = await engine.run(make_map(["x", "a", "b", "c"]), ["m"])
+        assert r2.outputs["m"]["out"].resolve() == ["X", "A", "B", "C"]
+        assert map_calls == ["x"]
+
+        # 3. Direct transient write context suppresses DiskCacheStore writes.
+        with use_transient_cache_writes(True):
+            await cache.put("transient-key", {"v": registry.wrap("INT", 99)})
+        assert await mem.get("transient-key") is not None
+        assert await disk.get("transient-key") is None
+
+    run_scenario(scenario())
+
+
+def test_soft_resident_worker_handles_same_worker_and_cross_worker_materialization(
+    tmp_path: Path,
+) -> None:
+    pack_code = """
+from collections.abc import Mapping
+import numpy as np
+from dinkster_schema import Input, Node, NodeSchema, Output, TypeExpr
+from dinkster_values import (
+    TypeRegistry,
+    decode_image_array,
+    encode_image_array,
+    image_array_fingerprint,
+    image_array_meta,
+    prepare_image_array_encoding,
+    validate_image_encoded,
+)
+
+T4_IMAGE = "t4iso.IMAGE"
+
+def register_types(registry: TypeRegistry) -> None:
+    registry.register(
+        T4_IMAGE,
+        encode=encode_image_array,
+        decode=decode_image_array,
+        fingerprint=image_array_fingerprint(T4_IMAGE),
+        meta=image_array_meta,
+        prepare_buffer_encoding=prepare_image_array_encoding,
+        validate_encoded=validate_image_encoded,
+    )
+
+class MakeLargeImage(Node):
+    @classmethod
+    def define_schema(cls) -> NodeSchema:
+        return NodeSchema(
+            node_type="t4iso.make_image",
+            body=(
+                Input("fill", TypeExpr.concrete("FLOAT")),
+                Output("image", TypeExpr.concrete(T4_IMAGE)),
+            ),
+        )
+
+    @classmethod
+    def execute(cls, fill: float) -> Mapping[str, object]:
+        arr = np.full((1, 96, 96, 3), fill, dtype=np.float32)
+        return cls.outputs(image=arr)
+
+class InvertLargeImage(Node):
+    @classmethod
+    def define_schema(cls) -> NodeSchema:
+        return NodeSchema(
+            node_type="t4iso.invert_image",
+            body=(
+                Input("image", TypeExpr.concrete(T4_IMAGE)),
+                Output("image", TypeExpr.concrete(T4_IMAGE)),
+            ),
+        )
+
+    @classmethod
+    def execute(cls, image: object) -> Mapping[str, object]:
+        arr = np.asarray(image, dtype=np.float32)
+        return cls.outputs(image=1.0 - arr)
+
+class MeanImage(Node):
+    @classmethod
+    def define_schema(cls) -> NodeSchema:
+        return NodeSchema(
+            node_type="t4iso.mean_image",
+            body=(
+                Input("image", TypeExpr.concrete(T4_IMAGE)),
+                Output("mean", TypeExpr.concrete("FLOAT")),
+            ),
+        )
+
+    @classmethod
+    def execute(cls, image: object) -> Mapping[str, object]:
+        arr = np.asarray(image, dtype=np.float32)
+        return cls.outputs(mean=float(arr.mean()))
+
+NODES = [MakeLargeImage, InvertLargeImage, MeanImage]
+"""
+    pack_dir = tmp_path / "t4iso_pack"
+    pack_dir.mkdir()
+    (pack_dir / "nodes.py").write_text(pack_code, encoding="utf-8")
+    manifest = pack_dir / "dinkster-pack.toml"
+    manifest.write_text(
+        '[pack]\nname = "t4iso"\n\n[pack.entry]\n'
+        'nodes = "nodes:NODES"\ntypes = "nodes:register_types"\n',
+        encoding="utf-8",
+    )
+
+    async def scenario() -> None:
+        diagnostics: list[BoundaryDiagnostic] = []
+        registry = TypeRegistry()
+        register_core_types(registry)
+        from dinkster_values import image_array_fingerprint, prepare_image_array_encoding
+
+        registry.register(
+            "t4iso.IMAGE",
+            encode=encode_image_array,
+            decode=decode_image_array,
+            fingerprint=image_array_fingerprint("t4iso.IMAGE"),
+            meta=image_array_meta,
+            prepare_buffer_encoding=prepare_image_array_encoding,
+            validate_encoded=validate_image_encoded,
+        )
+
+        worker = IsolatedWorker(
+            manifest,
+            registry,
+            on_diagnostic=diagnostics.append,
+        )
+        worker2 = IsolatedWorker(
+            manifest,
+            registry,
+        )
+        await worker.start()
+        await worker2.start()
+        try:
+            cache = MemoryLRUCache()
+            engine = Engine(
+                schemas=dict(worker.schemas),
+                registry=registry,
+                worker=worker,
+                cache=cache,
+            )
+            graph = Graph(
+                nodes={
+                    "make": GraphNode("t4iso.make_image", {"fill": 0.25}),
+                    "inv": GraphNode("t4iso.invert_image", {"image": Link("make", "image")}),
+                    "mean": GraphNode("t4iso.mean_image", {"image": Link("inv", "image")}),
+                }
+            )
+            result = await engine.run(graph, ["mean"])
+            assert result.outputs["mean"]["mean"].resolve() == pytest.approx(0.75)
+
+            by_node = {d.node_id: d for d in diagnostics}
+            # Intermediate 110 KiB float32 images (>= 64 KiB handle threshold) stay soft-resident
+            # across make -> inv -> mean with zero /dev/shm serialization!
+            assert by_node["make"].outputs[0].transport == "handle"
+            assert by_node["inv"].inputs[0].transport == "handle"
+            assert by_node["inv"].outputs[0].transport == "handle"
+            assert by_node["mean"].inputs[0].transport == "handle"
+
+            # Cached intermediate entry is still an EncodedPayload soft handle;
+            # sending it to worker2 lazily materializes it via materializeHandle!
+            cached_entries = list(cache._entries.values())
+            handle_values = [
+                entry["image"]
+                for entry in cached_entries
+                if "image" in entry
+                and isinstance(entry["image"].payload, EncodedPayload)
+                and entry["image"].payload.transport == "handle"
+            ]
+            assert len(handle_values) == 2
+            cross_val = handle_values[1]
+            assert cross_val.payload.is_deferred_unmaterialized  # type: ignore[union-attr]
+
+            from dinkster_protocol import Invocation
+
+            cross_res = await worker2.invoke(
+                Invocation(
+                    invocation_id="cross-hop",
+                    node_id="mean2",
+                    node_type="t4iso.mean_image",
+                    inputs={"image": cross_val},
+                    effective_schema=worker2.schemas["t4iso.mean_image"],
+                )
+            )
+            assert cross_res.error is None
+            assert cross_res.outputs is not None
+            assert cross_res.outputs["mean"].resolve() == pytest.approx(0.75)
+            assert not cross_val.payload.is_deferred_unmaterialized  # type: ignore[union-attr]
+
+            # Clearing cache and GC sends releaseHandles so handles do not leak.
+            cache.clear()
+            del handle_values, cached_entries, cross_val
+            gc.collect()
+        finally:
+            await worker.close()
+            await worker2.close()
+
+    run_scenario(scenario())
