@@ -863,6 +863,23 @@
     {
       "listener": "engine",
       "area": "identity",
+      "name": "authority",
+      "method": "GET",
+      "path": "/api/auth/authority",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "identity",
       "name": "cancelAccountSignIn",
       "method": "DELETE",
       "path": "/api/account/sign-in",
@@ -3099,6 +3116,60 @@
         "supervisor"
       ],
       "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "training",
+      "name": "checkpoints",
+      "method": "GET",
+      "path": "/api/training/sessions/{sessionId}/checkpoints",
+      "params": [
+        "sessionId"
+      ],
+      "audience": [
+        "operator"
+      ],
+      "capability": "training:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "training",
+      "name": "events",
+      "method": "GET",
+      "path": "/api/training/sessions/{sessionId}/events",
+      "params": [
+        "sessionId"
+      ],
+      "audience": [
+        "operator"
+      ],
+      "capability": "training:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "training",
+      "name": "session",
+      "method": "GET",
+      "path": "/api/training/sessions/{sessionId}",
+      "params": [
+        "sessionId"
+      ],
+      "audience": [
+        "operator"
+      ],
+      "capability": "training:read",
       "operator": false,
       "socketTicket": false,
       "personOnly": false,
