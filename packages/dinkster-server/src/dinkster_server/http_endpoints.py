@@ -21,6 +21,9 @@ Decoding rules, shared by path, query, and body:
   the model's ``__post_init__``; a ``ValueError`` there answers 400.
 - ``field(metadata={"required": True})`` requires a key to be present even
   when its value may be null, such as a secret's explicit delete value.
+- A query-only ``dict[str, list[str]]`` field marked ``query_extra`` captures
+  undeclared selectors, including repeated values. Registry-defined rendition
+  parameters use this field so their domain decoder can reject ambiguous input.
 
 Every error the seam or a handler produces has one shape::
 
@@ -28,7 +31,10 @@ Every error the seam or a handler produces has one shape::
 
 which is also the shape the auth middleware answers in. Handlers raise
 ``EndpointError``; a handler may still return any response for a successful
-or domain answer.
+or domain answer. Errors can preserve response headers, such as ``no-store``.
+Shared guards that raise HTTP errors cross this same boundary: an existing
+kebab-case code survives, while sentence-valued errors become ``message``.
+Successful streams and WebSocket responses pass through unchanged.
 
 ``endpoint_for(request)`` gives any middleware the declaration behind the
 matched route, so per-principal access, quotas, and metering hook every
@@ -38,14 +44,17 @@ declared route in one place; the auth middleware is the first such hook.
 from __future__ import annotations
 
 import dataclasses
+import json
 import re
 import types
 import typing
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
+from http import HTTPStatus
 from typing import Any, Literal, cast, get_args, get_origin
 
 from aiohttp import web
 from aiohttp.web_urldispatcher import ResourceRoute
+from multidict import MultiMapping
 
 Audience = Literal["frontend", "peer", "operator", "supervisor", "worker", "external"]
 """Who calls a route: the Dinkster frontend client, another engine, a person
@@ -80,10 +89,13 @@ class EndpointError(Exception):
         self.code = code
         self.message = message
         self.fields = fields
+        self.headers: Mapping[str, str] | None = None
 
     def response(self) -> web.Response:
         return web.json_response(
-            {"error": self.code, "message": self.message, **self.fields}, status=self.status
+            {"error": self.code, "message": self.message, **self.fields},
+            status=self.status,
+            headers=self.headers,
         )
 
 
@@ -157,6 +169,10 @@ class Routes:
             for model in (params, query, body):
                 if model is not None:
                     _fields(model)
+                    if model is not query and any(
+                        field.metadata.get("query_extra") for field in _fields(model)
+                    ):
+                        raise TypeError("query_extra fields are only supported in query models")
             if params is JsonBody or query is JsonBody:
                 raise TypeError("JsonBody is only supported for request bodies")
             endpoint = Endpoint(
@@ -254,6 +270,38 @@ def _dispatch(endpoint: Endpoint) -> Callable[[web.Request], Awaitable[web.Strea
             response = error.response()
             response.headers.update(endpoint.error_headers)
             return response
+        except web.HTTPException as error:
+            if error.status < 400:
+                raise
+            # Shared project and asset guards still raise HTTP exceptions.
+            # Their refusal crosses the same envelope boundary as a handler's.
+            try:
+                document: object = json.loads(error.text or "")
+            except ValueError:
+                document = None
+            fields = dict(cast(dict[str, object], document)) if isinstance(document, dict) else {}
+            old_error = fields.pop("error", error.text or error.reason)
+            message = fields.pop("message", old_error)
+            code = (
+                "invalid-request"
+                if error.status == 400
+                else HTTPStatus(error.status).name.lower().replace("_", "-")
+            )
+            if isinstance(old_error, str) and re.fullmatch(
+                r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*", old_error
+            ):
+                code = old_error
+                message = message if message != old_error else error.reason
+            headers = {
+                name: value
+                for name, value in error.headers.items()
+                if name.lower() not in {"content-type", "content-length"}
+            }
+            failure = EndpointError(error.status, code, str(message), **fields)
+            failure.headers = headers
+            response = failure.response()
+            response.headers.update(endpoint.error_headers)
+            return response
 
     return dispatch
 
@@ -276,6 +324,10 @@ def _fields(model: type) -> tuple[dataclasses.Field[Any], ...]:
         return dataclasses.fields(model)
     hints = typing.get_type_hints(model)
     for field in dataclasses.fields(model):
+        if field.metadata.get("query_extra"):
+            if hints[field.name] != dict[str, list[str]]:
+                raise TypeError("query_extra fields must have type dict[str, list[str]]")
+            continue
         _field_kind(hints[field.name], f"{model.__name__}.{field.name}")
     return dataclasses.fields(model)
 
@@ -299,6 +351,16 @@ def _decode(model: type, raw: Mapping[str, object], *, strings: bool = False) ->
     hints = typing.get_type_hints(model)
     values: dict[str, object] = {}
     for field in dataclasses.fields(model):
+        if field.metadata.get("query_extra"):
+            known = {
+                _wire(f.name)
+                for f in dataclasses.fields(model)
+                if not f.metadata.get("query_extra")
+            }
+            values[field.name] = {
+                key: cast(MultiMapping[str], raw).getall(key) for key in raw if key not in known
+            }
+            continue
         wire = _wire(field.name)
         if field.metadata.get("required") and wire not in raw:
             raise invalid_request(f"'{wire}' is required")
