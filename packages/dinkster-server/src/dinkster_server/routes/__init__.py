@@ -3,14 +3,16 @@
 ``ENGINE_ROUTES`` is the route catalog's source: tools/gen_http_routes.py
 writes it to dinkster_protocol/http_routes.json, which the frontend's
 client check reads. A group declared here but installed only under a
-condition (such as cache export) is still listed.
+condition (such as cache export) is still listed. Collaboration sessions
+declare theirs in dinkster_collab.routes, a package folded beside the
+engine; the generator lists them with these.
 """
 
 from __future__ import annotations
 
 from dinkster_store.http_endpoints import Routes
 
-from . import execution, identity, memory, runtime_settings
+from . import execution, identity, memory, models, runtime_settings
 
 ENGINE_ROUTES: tuple[Routes, ...] = (
     execution.routes,
@@ -24,6 +26,11 @@ ENGINE_ROUTES: tuple[Routes, ...] = (
     identity.account_routes,
     memory.routes,
     memory.cache_exchange,
+    models.settings_routes,
+    models.license_routes,
+    models.download_routes,
+    models.provider_routes,
+    models.provider_callback_routes,
     runtime_settings.routes,
     runtime_settings.security_routes,
 )
