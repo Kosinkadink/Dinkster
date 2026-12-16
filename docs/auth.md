@@ -123,8 +123,8 @@ signed in when it was minted:
   no longer configures that principal, agent requests return 403
   `{"error":"delegation-owner-unknown"}`.
 - A native account holds authority while that account is signed in on this
-  machine. Signing out suspends its agents; a restart keeps the account
-  signed in only if its sign-in survives the restart.
+  engine. The browser sign-in lives in memory, so signing out or a restart
+  suspends its agents until the account signs in again.
 - An identity-service JWT holds authority until the expiry of the last JWT the
   owner presented to this engine. That record is kept in memory, so after a
   restart the owner's next request resumes its agents. A fresher JWT also
