@@ -2837,12 +2837,37 @@ def test_queue_endpoints_over_http(monkeypatch: pytest.MonkeyPatch) -> None:
     run_scenario(scenario())
 
 
-def test_queue_state_broadcast() -> None:
+def test_queue_clear_over_http_and_queue_state_broadcast() -> None:
     async def scenario() -> None:
         reset_sleeper()
         client = await make_client()
         try:
             async with client.ws_connect("/api/events?clientId=someone-else") as ws:
+                graph = Graph(nodes={"n": GraphNode("test.sleeper", {"tag": "x"})})
+                assert (
+                    await client.post("/api/jobs", json=submit_body(graph, ["n"]))
+                ).status == 202
+                await Sleeper.entered.wait()
+                for job_id in ("q1", "q2"):
+                    body = submit_body(echo_graph(), ["s"], jobId=job_id)
+                    assert (await client.post("/api/jobs", json=body)).status == 202
+                other = submit_body(echo_graph(), ["s"], clientId="other", jobId="q3")
+                assert (await client.post("/api/jobs", json=other)).status == 202
+
+                response = await client.post("/api/queue/clear", json={"clientId": "c1"})
+                assert response.status == 200
+                assert await response.json() == {
+                    "cleared": [
+                        {"clientId": "c1", "jobId": "q1"},
+                        {"clientId": "c1", "jobId": "q2"},
+                    ]
+                }
+                assert (await (await client.get("/api/jobs/c1/j1")).json())["state"] == "running"
+                assert (await (await client.get("/api/jobs/other/q3")).json())["state"] == "queued"
+                response = await client.post("/api/queue/clear")
+                assert response.status == 200
+                assert await response.json() == {"cleared": [{"clientId": "other", "jobId": "q3"}]}
+
                 # Pause/resume state changes are instance-wide broadcasts:
                 # even a subscriber filtered to an unrelated client sees them.
                 assert (await client.post("/api/queue/pause")).status == 200
@@ -2854,6 +2879,13 @@ def test_queue_state_broadcast() -> None:
                 assert event["paused"] is True
                 assert (await client.post("/api/queue/resume")).status == 200
 
+                for invalid in ({"clientId": 42}, {"clientId": ""}, []):
+                    response = await client.post("/api/queue/clear", json=invalid)
+                    assert response.status == 400
+                    refusal = await response.json()
+                    assert refusal["error"] == "invalid-request"
+                    assert refusal["message"]
+                Sleeper.gate.set()
         finally:
             await client.close()
 

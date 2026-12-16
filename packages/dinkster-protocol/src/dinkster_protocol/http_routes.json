@@ -30,6 +30,17 @@
     },
     {
       "area": "execution",
+      "name": "clear",
+      "method": "POST",
+      "path": "/api/queue/clear",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "queue:control"
+    },
+    {
+      "area": "execution",
       "name": "clearHistory",
       "method": "DELETE",
       "path": "/api/history",

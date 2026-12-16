@@ -206,6 +206,30 @@ async def resume(request: web.Request) -> web.Response:
 
 
 @dataclass(frozen=True)
+class ClearBody:
+    client_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.client_id == "":
+            raise ValueError("'clientId' must be a non-empty string when present")
+
+
+@routes.post(
+    "/api/queue/clear",
+    audience={"operator"},
+    capability="queue:control",
+    body=ClearBody,
+    body_optional=True,
+)
+async def clear(request: web.Request, *, body: ClearBody) -> web.Response:
+    cleared = request.app[STATE_KEY].queue.clear(body.client_id)
+    # Each cleared job already emitted its cancelled job_state transition.
+    return web.json_response(
+        {"cleared": [{"clientId": job.key.client_id, "jobId": job.key.job_id} for job in cleared]}
+    )
+
+
+@dataclass(frozen=True)
 class RunParams:
     run_id: str
 

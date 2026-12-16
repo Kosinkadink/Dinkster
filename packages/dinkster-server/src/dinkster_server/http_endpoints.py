@@ -115,6 +115,7 @@ class Endpoint:
     params: type | None
     query: type | None
     body: type | None
+    body_optional: bool
     handler: Handler
 
     def catalog_entry(self) -> dict[str, object]:
@@ -134,7 +135,8 @@ class Routes:
 
     ``capability=None`` declares authenticated-only access. Handlers may
     further restrict ownership. ``error_headers`` preserves area privacy
-    policy on both decoding and handler errors.
+    policy on both decoding and handler errors. ``body_optional`` decodes an
+    absent body as an empty object; a supplied body must still be valid JSON.
     """
 
     def __init__(self, area: str, *, error_headers: Mapping[str, str] | None = None) -> None:
@@ -155,6 +157,7 @@ class Routes:
         params: type | None = None,
         query: type | None = None,
         body: type | None = None,
+        body_optional: bool = False,
     ) -> Callable[[Handler], Handler]:
         def declare(handler: Handler) -> Handler:
             placeholders = _PLACEHOLDER.findall(path)
@@ -186,6 +189,7 @@ class Routes:
                 params=params,
                 query=query,
                 body=body,
+                body_optional=body_optional,
                 handler=handler,
             )
             if not endpoint.audience:
@@ -258,7 +262,11 @@ def _dispatch(endpoint: Endpoint) -> Callable[[web.Request], Awaitable[web.Strea
             if endpoint.query is not None:
                 arguments["query"] = _decode(endpoint.query, request.query, strings=True)
             if endpoint.body is not None:
-                raw = await _json_value(request)
+                raw = (
+                    dict[str, object]()
+                    if endpoint.body_optional and not request.can_read_body
+                    else await _json_value(request)
+                )
                 if endpoint.body is JsonBody:
                     arguments["body"] = JsonBody(raw)
                 else:
