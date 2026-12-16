@@ -120,7 +120,7 @@ from dinkster_shared_routes.library import (
     LibraryQuery,
 )
 from dinkster_store.http_endpoints import EndpointError, StreamBody
-from dinkster_store.primitives import replace_file
+from dinkster_store.primitives import open_read, read_text, replace_file
 from dinkster_values import (
     LATENT_UPLOAD_HEADROOM_BYTES,
     LATENT_UPLOAD_LIMIT_BYTES,
@@ -623,7 +623,7 @@ def _finish_upload_spool(temporary: BinaryIO) -> None:
 
 
 def _parse_latent_path(path: Path) -> None:
-    with path.open("rb") as source:
+    with open_read(path, "rb") as source:
         parse_latent_asset(source)
 
 
@@ -709,7 +709,7 @@ async def handle_upload(request: web.Request, query: UploadQuery, body: StreamBo
                 if not library.vault.has(digest):
                     with (
                         library.vault.writer(digest) as writer,
-                        temporary_path.open("rb") as source,
+                        open_read(temporary_path, "rb") as source,
                     ):
                         while chunk := source.read(_MEDIA_UPLOAD_CHUNK_SIZE):
                             writer.write(chunk)
@@ -914,7 +914,10 @@ async def _ingest_latent_upload(
         def publish() -> tuple[bool, bool]:
             bytes_created = False
             try:
-                with library.vault.writer(digest) as writer, temporary_path.open("rb") as source:
+                with (
+                    library.vault.writer(digest) as writer,
+                    open_read(temporary_path, "rb") as source,
+                ):
                     while chunk := source.read(_MEDIA_UPLOAD_CHUNK_SIZE):
                         writer.write(chunk)
                     _path, bytes_created = writer.commit_with_result()
@@ -1306,7 +1309,7 @@ async def _ingest_file_upload(
                         else:
                             library.store.grant_asset(scope, digest, temporary_path)
                         return stored, False
-                    with temporary_path.open("rb") as source:
+                    with open_read(temporary_path, "rb") as source:
                         ref = library.upload_writer.save_named_stream(
                             target,
                             source,
@@ -1332,7 +1335,10 @@ async def _ingest_file_upload(
                     return ref, True
                 ref = AssetRef(digest, name, received, media_type, "")
                 prepare(ref)
-                with library.vault.writer(digest) as writer, temporary_path.open("rb") as source:
+                with (
+                    library.vault.writer(digest) as writer,
+                    open_read(temporary_path, "rb") as source,
+                ):
                     while chunk := source.read(64 * 1024):
                         writer.write(chunk)
                     _path, bytes_created = writer.commit_with_result()
@@ -1520,7 +1526,7 @@ def recover_asset_observations(
         if journal.is_symlink():
             continue
         try:
-            loaded: object = json.loads(journal.read_text("utf-8"))
+            loaded: object = json.loads(read_text(journal, "utf-8"))
             if not isinstance(loaded, dict):
                 continue
             payload = cast("dict[str, Any]", loaded)

@@ -85,7 +85,7 @@ from dinkster_memory import (
     GovernorReservationService,
     MemoryGovernor,
     ReportedTelemetry,
-    load_budgets,
+    parse_budgets,
     parse_size,
 )
 from dinkster_protocol import AttentionPolicy, validate_attention_policy
@@ -135,7 +135,13 @@ from dinkster_server.workflow_facts import (
 )
 from dinkster_store.http_endpoints import WORKFLOW_BODY_LIMIT
 from dinkster_store.library_paths import DEFAULT_LIBRARY_DIRECTORY, default_library_root
-from dinkster_store.primitives import LockIdentityError, replace_file
+from dinkster_store.primitives import (
+    LockIdentityError,
+    open_read,
+    read_bytes,
+    read_text,
+    replace_file,
+)
 from dinkster_values import MEBIBYTE
 from dinkster_workers import (
     ManifestError,
@@ -662,7 +668,7 @@ def _load_federated_asset_config(
             "--federated-assets-cursor-key must be provided together"
         )
     assert store_path is not None and policy_path is not None and cursor_key_path is not None
-    with Path(policy_path).open("rb") as handle:
+    with open_read(Path(policy_path), "rb") as handle:
         document = tomllib.load(handle)
     if set(document) != {"version", "scopes"}:
         raise ValueError("federated asset policy must contain exactly version and scopes")
@@ -691,7 +697,7 @@ def _load_federated_asset_config(
         policy[scope] = frozenset(providers)
     if not auth_enabled and "local" not in policy:
         raise ValueError("federated asset policy requires a local scope when auth is absent")
-    cursor_key = Path(cursor_key_path).read_bytes()
+    cursor_key = read_bytes(Path(cursor_key_path))
     if len(cursor_key) < 32:
         raise ValueError("federated asset cursor key must contain at least 32 bytes")
     return Path(store_path), policy, cursor_key
@@ -728,6 +734,17 @@ async def _schedule_legacy_checkpoint_conversion(
                 if outcome is not None:
                     return cast("tuple[str, str | None]", outcome)
         return "transport-failure", None
+
+
+def _load_memory_budgets(path: Path) -> dict[str, int]:
+    """Load memory budgets; a missing file means no persisted defaults."""
+    if not path.exists():
+        return {}
+    try:
+        data = tomllib.loads(read_text(path, "utf-8"))
+    except tomllib.TOMLDecodeError as exc:
+        raise BudgetsError(f"{path}: invalid TOML: {exc}") from exc
+    return parse_budgets(data, str(path))
 
 
 def parse_memory_budget(entry: str) -> tuple[str, int]:
@@ -1601,7 +1618,7 @@ def main(argv: list[str] | None = None) -> None:
                     if owner.is_symlink() or owner.is_junction():
                         raise ValueError("engine state identity must not be linked")
                     if owner.exists():
-                        binding = json.loads(owner.read_text("utf-8"))
+                        binding = json.loads(read_text(owner, "utf-8"))
                         if (
                             not isinstance(binding, dict)
                             or binding.get("format") != "dinkster.engine-state/1"
@@ -1726,12 +1743,12 @@ def _serve(
     if args.generation is not None:
         secret_base_available = False
         try:
-            record = json.loads((args.generation / "build.json").read_bytes())
+            record = json.loads(read_bytes(args.generation / "build.json"))
             if not isinstance(record, dict) or record.get("format") != "dinkster.generation/1":
                 raise ValueError("unsupported snapshot format")
             base_path = args.generation / "base-manifest.json"
             if base_path.exists() or base_path.is_symlink():
-                base_data = base_path.read_bytes()
+                base_data = read_bytes(base_path)
                 files = record.get("files", {})
                 if (
                     base_path.is_symlink()
@@ -1917,7 +1934,7 @@ def _serve(
 
     if args.library_root:
         try:
-            memory_budgets = load_budgets(Path(args.library_root) / "memory.toml")
+            memory_budgets = _load_memory_budgets(Path(args.library_root) / "memory.toml")
         except BudgetsError as exc:
             raise SystemExit(str(exc)) from exc
     else:
@@ -1942,7 +1959,7 @@ def _serve(
     remote_asset_token: str | None = None
     if args.advertise_assets_token_file:
         try:
-            remote_asset_token = Path(args.advertise_assets_token_file).read_text("utf-8").strip()
+            remote_asset_token = read_text(Path(args.advertise_assets_token_file), "utf-8").strip()
         except OSError as exc:
             parser.error(f"--advertise-assets-token-file: {exc}")
         if not remote_asset_token:
@@ -2313,8 +2330,8 @@ def _serve(
         target = Path(args.remote_auth_token_file)
         pending = target.with_suffix(".tmp")
         try:
-            bearer = external_token_source.read_bytes()
-            if target.is_file() and target.read_bytes() == bearer:
+            bearer = read_bytes(external_token_source)
+            if target.is_file() and read_bytes(target) == bearer:
                 return
             pending.write_bytes(bearer)
             pending.chmod(0o600)
