@@ -21,6 +21,7 @@ from threading import Event
 from typing import cast
 
 import pytest
+from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from dinkster_api.v1 import mount_roots_for_kind
 from dinkster_assets import (
@@ -947,6 +948,11 @@ def test_failed_folder_persistence_preserves_live_and_saved_settings(
 async def make_client(service: MountService) -> TestClient:
     app = create_app(make_engine, SCHEMAS)
     add_mount_routes(app, service)
+
+    async def close_service(app: web.Application) -> None:
+        await service.close()
+
+    app.on_cleanup.append(close_service)
     client = TestClient(TestServer(app))
     await client.start_server()
     return client
