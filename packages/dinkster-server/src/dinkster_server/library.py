@@ -125,9 +125,6 @@ from dinkster_shared_routes.library import (
     LIBRARY_LIST_KEY,
     LibraryQuery,
 )
-from dinkster_shared_routes.library import (
-    routes as library_browse_routes,
-)
 from dinkster_store.http_endpoints import EndpointError
 from dinkster_store.primitives import replace_file
 from dinkster_values import (
@@ -2234,35 +2231,12 @@ async def handle_library_create(request: web.Request) -> web.Response:
 
 
 async def list_library(request: web.Request, query: LibraryQuery) -> dict[str, object]:
-    library = request.app[LIBRARY_KEY]
     scope = query.scope.strip()
     if not principal_for(request).allows_in(scope, "assets:read"):
         return {"records": []}
-    text, label = query.q, query.label
-    limit = min(200, max(1, query.limit))
     from .projects import PROJECTS_KEY
 
-    helper = request.app.get(PROJECTS_KEY)
-    if helper is not None:
-        return await helper.call("records.list", **query.arguments())
-    bound = {"s": scope, "q": text, "l": label}
-    after = None
-    cursor = query.cursor
-    if cursor:
-        after = decode_cursor(cursor, bound)
-    records = await asyncio.to_thread(
-        library.store.query,
-        scope,
-        text=text,
-        label=label,
-        limit=limit + 1,
-        after=after,
-    )
-    wire: dict[str, object] = {"records": [record.to_wire() for record in records[:limit]]}
-    if len(records) > limit:
-        last = records[limit - 1]
-        wire["cursor"] = encode_cursor(bound, (last.modified, last.id))
-    return wire
+    return await request.app[PROJECTS_KEY].call("records.list", **query.arguments())
 
 
 async def handle_library_get(request: web.Request) -> web.Response:
@@ -2500,7 +2474,6 @@ def add_library_routes(
         app.router.add_post("/api/assets/{digest}/sources", handle_asset_sources_add)
     app.router.add_post("/api/library", handle_library_create)
     app[LIBRARY_LIST_KEY] = list_library
-    install_routes(app, library_browse_routes)
     install_routes(app, storage_cleanup_routes)
     app.router.add_get("/api/library/result-offers/{token}", handle_result_asset_offer)
     app.router.add_get("/api/library/terminal-results/{job_ref}", handle_terminal_result)

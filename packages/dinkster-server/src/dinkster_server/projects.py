@@ -450,8 +450,13 @@ def add_project_routes(
                     await client.close()
 
     app.cleanup_ctx.append(helper_lifetime)
+    from dinkster_shared_routes.library import routes as library_browse_routes
+
+    from .library import LIBRARY_KEY
     from .routes.projects import environment_routes
 
     app[PROJECT_CALL_KEY] = call_project
     install_routes(app, environment_routes)
     install_routes(app, project_routes)
+    if LIBRARY_KEY in app:
+        install_routes(app, library_browse_routes)

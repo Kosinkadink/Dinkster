@@ -64,11 +64,7 @@ def project_body(body: JsonBody) -> dict[str, object]:
     raw = body.value
     if not isinstance(raw, dict):
         raise invalid_request("request body must be an object")
-    value = cast("dict[str, object]", raw)
-    patch = value.get("patch")
-    if isinstance(patch, dict) and "accountProject" in patch:
-        raise invalid_request("use-account-project-link-route")
-    return value
+    return cast("dict[str, object]", raw)
 
 
 @routes.get("/api/projects", audience={"frontend"}, capability="assets:read", query=ProjectsQuery)
@@ -113,9 +109,15 @@ async def get_project(request: web.Request, *, params: ProjectParams) -> web.Res
     body=JsonBody,
 )
 async def patch(request: web.Request, *, params: ProjectParams, body: JsonBody) -> web.Response:
-    return await call(
-        request, "projects.patch", {**project_body(body), "id": params.project}, mutating=True
-    )
+    value = project_body(body)
+    patch = value.get("patch")
+    if isinstance(patch, dict) and set(cast("dict[str, object]", patch)) - {
+        "name",
+        "packs",
+        "environment",
+    }:
+        raise invalid_request("unknown or immutable project patch field")
+    return await call(request, "projects.patch", {**value, "id": params.project}, mutating=True)
 
 
 @routes.delete(
