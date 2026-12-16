@@ -1847,7 +1847,7 @@
       "capability": "settings:write",
       "operator": true,
       "socketTicket": false,
-      "personOnly": true,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {

@@ -326,7 +326,6 @@ async def licenses(request: web.Request) -> web.Response:
 
 @license_routes.put(
     "/api/models/licenses",
-    person_only=True,
     audience={"frontend"},
     capability="settings:write",
     operator=True,

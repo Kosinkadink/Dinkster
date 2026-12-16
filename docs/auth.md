@@ -190,8 +190,10 @@ own; it lets an agent pass that check while its owner is an operator, and the
 route's capability still has to come through the agent's other switches. Routes
 declared `personOnly` in the route catalog refuse every agent with 403
 `{"error":"person-required"}`, whatever its switches: changing secrets and
-machine trust, answering security questions, accepting model licenses, and
-signing in to or out of an account or Hugging Face. `principals:manage` is the
+machine trust, answering security questions, and signing in to or out of an
+account or Hugging Face. Accepting model licenses is an operator route: an
+agent with `operate` (and `settings`) may do it, and the license rules record
+the acceptance under the agent's id with its owner (`changedBy`). `principals:manage` is the
 one capability no switch covers, so changing switches and minting delegations
 also stay with people.
 
