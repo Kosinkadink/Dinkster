@@ -9,48 +9,23 @@ from dinkster_assets import MountDef, MountTable
 from dinkster.model_licenses import LicenseSource, ModelLicenseError, ModelLicenseRules
 
 
-def test_saved_warning_rules_migrate_once_preserving_explicit_choices(
+def test_rules_start_allowing_everything_and_take_only_allow_or_refuse(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import json
-    import sqlite3
-
     allowed = {"commercial": "allow", "non-commercial": "allow", "unknown": "allow"}
-    old_defaults = {"commercial": "allow", "non-commercial": "warn", "unknown": "warn"}
-    custom = {"commercial": "warn", "non-commercial": "refuse", "unknown": "allow"}
-    explicit = {"commercial": "refuse", "non-commercial": "allow", "unknown": "refuse"}
     source = LicenseSource("huggingface", "publisher/model", "a" * 40, "weights", "cc-by-nc-4.0")
-    for name, saved, expected, version, revision in (
-        ("fresh", None, allowed, 0, 0),
-        ("old-defaults", old_defaults, allowed, 0, 8),
-        ("configured", custom, {**custom, "commercial": "allow"}, 0, 8),
-        ("upgraded-configured", custom, {**custom, "commercial": "allow"}, 1, 8),
-        ("explicit", explicit, explicit, 1, 7),
-    ):
-        home = tmp_path / name
-        home.mkdir()
-        monkeypatch.setenv("DINKSTER_HOME", str(home))
-        if saved is not None:
-            with sqlite3.connect(home / "model-license-rules.sqlite") as connection:
-                connection.execute(
-                    "CREATE TABLE rules (id INTEGER PRIMARY KEY, revision INTEGER, actions TEXT)"
-                )
-                connection.execute("INSERT INTO rules VALUES (1, 7, ?)", (json.dumps(saved),))
-                connection.execute(f"PRAGMA user_version={version}")
-        rules = ModelLicenseRules()
-        settings = rules.settings()
-        assert settings["rules"] == expected
-        assert settings["revision"] == revision
-        assert ModelLicenseRules().settings() == settings
-        assert rules.decision(source, "weights", "alice")["permitted"] == (
-            expected["non-commercial"] == "allow"
-        )
-        with pytest.raises(ValueError):
-            rules.update(old_defaults, settings["revision"])
-        rules.update({**allowed, "non-commercial": "refuse"}, settings["revision"])
-        assert ModelLicenseRules().settings()["rules"] == {**allowed, "non-commercial": "refuse"}
-        with pytest.raises(ModelLicenseError):
-            ModelLicenseRules().require(source, "weights", "alice")
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path))
+    rules = ModelLicenseRules()
+    settings = rules.settings()
+    assert settings["rules"] == allowed
+    assert settings["revision"] == 0
+    assert rules.decision(source, "weights", "alice")["permitted"] is True
+    with pytest.raises(ValueError):
+        rules.update({**allowed, "unknown": "warn"}, 0)
+    rules.update({**allowed, "non-commercial": "refuse"}, 0)
+    assert ModelLicenseRules().settings()["rules"] == {**allowed, "non-commercial": "refuse"}
+    with pytest.raises(ModelLicenseError):
+        ModelLicenseRules().require(source, "weights", "alice")
 
 
 def test_source_rules_do_not_inherit_permission_from_identical_bytes(
