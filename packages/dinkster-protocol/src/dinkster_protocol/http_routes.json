@@ -3,6 +3,74 @@
   "routes": [
     {
       "listener": "engine",
+      "area": "catalog",
+      "name": "choices",
+      "method": "GET",
+      "path": "/api/choices/{choiceId}",
+      "params": [
+        "choiceId"
+      ],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "catalog",
+      "name": "nodes",
+      "method": "GET",
+      "path": "/api/nodes",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "catalog",
+      "name": "replacements",
+      "method": "GET",
+      "path": "/api/nodes/replacements/{hash}",
+      "params": [
+        "hash"
+      ],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "catalog",
+      "name": "templates",
+      "method": "GET",
+      "path": "/api/templates",
+      "params": [],
+      "audience": [
+        "frontend",
+        "operator"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
       "area": "collab",
       "name": "appendOp",
       "method": "POST",
@@ -261,7 +329,7 @@
       "audience": [
         "frontend"
       ],
-      "capability": "history:read",
+      "capability": "jobs:cancel",
       "operator": false,
       "socketTicket": false,
       "bodyLimit": null
@@ -278,7 +346,7 @@
       "audience": [
         "frontend"
       ],
-      "capability": "history:read",
+      "capability": "jobs:cancel",
       "operator": false,
       "socketTicket": false,
       "bodyLimit": null
@@ -2527,6 +2595,51 @@
       ],
       "capability": null,
       "operator": false,
+      "socketTicket": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "storageCleanup",
+      "name": "clear",
+      "method": "POST",
+      "path": "/api/library/storage/clear",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": true,
+      "socketTicket": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "storageCleanup",
+      "name": "policy",
+      "method": "PUT",
+      "path": "/api/library/storage/policy",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": true,
+      "socketTicket": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "storageCleanup",
+      "name": "status",
+      "method": "GET",
+      "path": "/api/library/storage",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": true,
       "socketTicket": false,
       "bodyLimit": null
     },
