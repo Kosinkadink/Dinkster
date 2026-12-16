@@ -1,9 +1,9 @@
 """dinkster-collab: server-ordered collaborative document sessions.
 
 A separate additive surface beside the job queue (platform plan): the
-server orders forward JSON patches, makes them replayable, and holds a
-snapshot checkpoint; a host may have each patch judged before it is
-ordered. See
+server orders forward JSON patches, makes them replayable, and folds
+older patches into its own snapshot; a host may have each patch judged
+before it is ordered. See
 sessions.py for the model and routes.py for the HTTP/WS contract.
 """
 
@@ -18,11 +18,11 @@ from .sessions import (
     InvalidSnapshotError,
     NoSessionOwnerError,
     OpContentMismatchError,
+    PatchConflictError,
     ResyncRequiredError,
     SessionOp,
     SessionRoleError,
     SessionService,
-    SnapshotRequiredError,
     StaleBaseError,
     UnknownSessionError,
     WriteCheck,
@@ -42,12 +42,12 @@ __all__ = [
     "InvalidSnapshotError",
     "NoSessionOwnerError",
     "OpContentMismatchError",
+    "PatchConflictError",
     "ResyncRequiredError",
     "SessionOp",
     "SessionRoleError",
     "SessionService",
     "SessionStore",
-    "SnapshotRequiredError",
     "StaleBaseError",
     "UnknownSessionError",
     "WriteCheck",
