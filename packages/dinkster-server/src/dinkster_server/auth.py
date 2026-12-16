@@ -31,8 +31,6 @@ from dinkster_store.http_endpoints import EndpointError, endpoint_for
 from dinkster_store.primitives import open_sqlite
 from dinkster_token_verifier import TokenVerifier  # pyright: ignore[reportMissingTypeStubs]
 
-from .federated_assets_v1 import ErrorResponseV1, ErrorV1, encode_error_response
-
 _BEARER_TOKEN = re.compile(r"[A-Za-z0-9\-._~+/]+=*")
 _DELEGATION_TOKEN_PREFIX = "dinkster_delegate_"
 _AUTHENTICATED = object()
@@ -104,8 +102,9 @@ def _federated_error(
     *,
     headers: Mapping[str, str] | None = None,
 ) -> web.Response:
-    body = encode_error_response(ErrorResponseV1(ErrorV1(code, reason=reason)), status=status)
-    return web.json_response(body, status=status, headers=headers)
+    error = EndpointError(status, code, reason)
+    error.headers = headers
+    return error.response()
 
 
 class AuthError(ValueError):
@@ -1151,7 +1150,6 @@ def install_auth(
         route = request.match_info.route
         resource = route.resource if isinstance(route, ResourceRoute) else None
         canonical = resource.canonical if resource is not None else None
-        is_media_ingest = request.method == "POST" and canonical == "/api/assets/media"
         endpoint = endpoint_for(request)
         # Only a route declared to take a socket ticket redeems one.
         ticket = (
@@ -1213,17 +1211,6 @@ def install_auth(
                         "authentication-required",
                         "a valid Bearer credential is required",
                         401,
-                        headers={"WWW-Authenticate": "Bearer"},
-                    )
-                if is_media_ingest:
-                    return web.json_response(
-                        {
-                            "error": {
-                                "code": "asset.media.authentication_required",
-                                "message": "a valid Bearer credential is required",
-                            }
-                        },
-                        status=401,
                         headers={"WWW-Authenticate": "Bearer"},
                     )
                 return web.json_response(
@@ -1303,16 +1290,6 @@ def install_auth(
                     "forbidden",
                     f"this route requires {capability}",
                     403,
-                )
-            if is_media_ingest:
-                return web.json_response(
-                    {
-                        "error": {
-                            "code": "asset.media.capability_required",
-                            "message": "this route requires assets:write",
-                        }
-                    },
-                    status=403,
                 )
             return web.json_response(
                 {
