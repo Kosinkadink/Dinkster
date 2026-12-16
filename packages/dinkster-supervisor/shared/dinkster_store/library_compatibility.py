@@ -11,7 +11,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import cast
 
-if __name__ == "__main__":
+if not __package__:
     # Run inside selected engines without importing the tools' package.
     read_text = runpy.run_path(str(Path(__file__).with_name("primitives.py")))["read_text"]
 else:
