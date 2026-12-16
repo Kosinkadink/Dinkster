@@ -10,7 +10,6 @@
     "packages/dinkster-server/src/dinkster_server/training_sessions.py": 3,
     "src/dinkster/activation.py": 2,
     "src/dinkster/frontend.py": 4,
-    "src/dinkster/generation_api.py": 9,
     "src/dinkster/guess_api.py": 1,
     "src/dinkster/pack_install_api.py": 5,
     "src/dinkster/reload_api.py": 2,

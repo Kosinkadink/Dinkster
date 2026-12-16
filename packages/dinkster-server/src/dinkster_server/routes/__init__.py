@@ -17,6 +17,7 @@ from dinkster_store.http_endpoints import Routes
 from . import (
     catalog,
     execution,
+    generation,
     health,
     identity,
     memory,
@@ -37,6 +38,7 @@ ENGINE_ROUTES: tuple[Routes, ...] = (
     execution.history_routes,
     execution.journal_routes,
     execution.plan_routes,
+    generation.routes,
     health.routes,
     identity.auth_routes,
     identity.principal_routes,
