@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from dinkster_store.http_endpoints import Routes
 
-from . import execution, health, identity, memory, models, runtime_settings
+from . import execution, health, identity, memory, models, mounts, runtime_settings
 
 ENGINE_ROUTES: tuple[Routes, ...] = (
     execution.routes,
@@ -32,6 +32,7 @@ ENGINE_ROUTES: tuple[Routes, ...] = (
     models.download_routes,
     models.provider_routes,
     models.provider_callback_routes,
+    mounts.routes,
     runtime_settings.routes,
     runtime_settings.security_routes,
 )
