@@ -22,6 +22,7 @@ from . import (
     memory,
     models,
     mounts,
+    packs,
     runtime_settings,
     storage_cleanup,
 )
@@ -51,6 +52,10 @@ ENGINE_ROUTES: tuple[Routes, ...] = (
     models.provider_routes,
     models.provider_callback_routes,
     mounts.routes,
+    packs.routes,
+    packs.install_routes_group,
+    packs.activation_routes,
+    packs.reload_routes,
     project_environment.environment_routes,
     project_routes,
     library_browse_routes,
