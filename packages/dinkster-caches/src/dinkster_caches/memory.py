@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import AsyncGenerator, Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import asynccontextmanager, contextmanager
 from functools import partial
+from itertools import islice
 from typing import Any, Protocol, cast
 
 from dinkster_assets.value import value_asset_references
@@ -136,8 +137,12 @@ class MemoryLRUCache:
         self._max_bytes = max_bytes
         self._runs: list[set[CacheKey]] = []
         self._last_run: set[CacheKey] = set()
-        # Node -> the keys it used when it last ran, oldest node first.
+        # Node -> the keys it used when it last ran that the cache still
+        # holds, oldest node first. A record goes when its keys are all gone
+        # and no running job claims its node.
         self._node_keys: OrderedDict[str, set[CacheKey]] = OrderedDict()
+        self._key_nodes: dict[CacheKey, set[str]] = {}
+        self._claimed: Counter[str] = Counter()
         self._entries: OrderedDict[CacheKey, CachedResult] = OrderedDict()
         # Evicted entries waiting for their disk write, oldest first.
         self._leaving: OrderedDict[CacheKey, tuple[CachedResult, asyncio.Future[None]]] = (
@@ -174,19 +179,35 @@ class MemoryLRUCache:
         key)`` records a key a node uses now: the first key a node notes in
         a job replaces what it used before, so results for old settings stop
         being in use."""
-        keys = set[CacheKey]().union(*(self._node_keys.get(node, ()) for node in nodes))
+        claimed = set(nodes)
+        keys = set[CacheKey]().union(*(self._node_keys.get(node, ()) for node in claimed))
         noted = set[str]()
+        self._claimed.update(claimed)
+        for node in claimed & self._node_keys.keys():
+            self._node_keys.move_to_end(node)
 
         def note(node: str, key: CacheKey) -> None:
             keys.add(key)
-            if node in noted:
-                self._node_keys[node].add(key)
-            else:
+            record = self._node_keys.setdefault(node, set())
+            if node not in noted:
                 noted.add(node)
-                self._node_keys[node] = {key}
+                if node not in claimed:
+                    claimed.add(node)
+                    self._claimed[node] += 1
+                for old in record:
+                    self._unlink(old, node)
+                record.clear()
+            record.add(key)
+            self._key_nodes.setdefault(key, set()).add(node)
             self._node_keys.move_to_end(node)
-            while len(self._node_keys) > self._max_entries:
-                self._node_keys.popitem(last=False)
+            # Records go with their keys; this backstop only bounds records
+            # for keys many nodes share. Running jobs' nodes are exempt.
+            excess = len(self._node_keys) - self._max_entries
+            if excess > 0:
+                unclaimed = (n for n in self._node_keys if not self._claimed[n])
+                for stale in list(islice(unclaimed, excess)):
+                    for old in self._node_keys.pop(stale):
+                        self._unlink(old, stale)
 
         self._runs.append(keys)
         try:
@@ -194,6 +215,40 @@ class MemoryLRUCache:
         finally:
             self._runs.remove(keys)
             self._last_run = keys
+            self._claimed.subtract(claimed)
+            for node in claimed:
+                if self._claimed[node] <= 0:
+                    del self._claimed[node]
+                record = self._node_keys.get(node, set[CacheKey]())
+                # Keys noted but never stored, such as a failed node's.
+                for key in [key for key in record if not self._holds_key(key)]:
+                    record.discard(key)
+                    self._unlink(key, node)
+                if not record and not self._claimed[node]:
+                    self._node_keys.pop(node, None)
+
+    def _unlink(self, key: CacheKey, node: str) -> None:
+        nodes = self._key_nodes.get(key)
+        if nodes is not None:
+            nodes.discard(node)
+            if not nodes:
+                del self._key_nodes[key]
+
+    def _holds_key(self, key: CacheKey) -> bool:
+        return key in self._entries or key in self._leaving
+
+    def _forget(self, keys: Iterable[CacheKey]) -> None:
+        """Drop keys the cache no longer holds from node records, and the
+        records left empty that no running job claims."""
+        for key in keys:
+            if self._holds_key(key):
+                continue
+            for node in self._key_nodes.pop(key, ()):
+                record = self._node_keys.get(node)
+                if record is not None:
+                    record.discard(key)
+                    if not record and not self._claimed[node]:
+                        del self._node_keys[node]
 
     @asynccontextmanager
     async def hold_asset_references(self, registry: TypeRegistry) -> AsyncGenerator[frozenset[str]]:
@@ -230,8 +285,10 @@ class MemoryLRUCache:
             raise ValueError("memory cache already belongs to a spill policy")
         self._spill = policy
         if policy is None:
+            leaving = list(self._leaving)
             self._leaving.clear()
             self._clean.clear()
+            self._forget(leaving)
 
     def mark_clean(self, key: CacheKey, entry: CachedResult) -> None:
         """Record that ``entry`` is persisted, if it is still the held entry."""
@@ -328,6 +385,7 @@ class MemoryLRUCache:
                 self._clean.discard(key)
                 continue
             writes.append(self._leave(key, entry))
+        self._forget(victims)
         return writes
 
     def _leave(self, key: CacheKey, entry: CachedResult) -> asyncio.Future[None]:
@@ -342,6 +400,7 @@ class MemoryLRUCache:
         held = self._leaving.get(key)
         if held is not None and held[1] is written and not self._failed(written):
             del self._leaving[key]
+            self._forget([key])
 
     @staticmethod
     def _failed(written: asyncio.Future[None]) -> bool:
@@ -371,6 +430,7 @@ class MemoryLRUCache:
         self._entries.clear()
         self._leaving.clear()
         self._clean.clear()
+        self._forget(list(self._key_nodes))
         return count
 
     def drop_referencing(self, resource_id: str) -> int:
@@ -392,6 +452,7 @@ class MemoryLRUCache:
             self._clean.discard(key)
         for key in leaving:
             del self._leaving[key]
+        self._forget(keys + leaving)
         return len(keys) + len(leaving)
 
     # -- governed consumer (dinkster_memory.Shedder, structurally) ---------

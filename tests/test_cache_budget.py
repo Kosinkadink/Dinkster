@@ -183,6 +183,28 @@ def image_engine(nodes: list[type[Node]], cache: MemoryLRUCache) -> Engine:
     )
 
 
+def test_a_job_with_more_nodes_than_entries_keeps_every_record_it_notes() -> None:
+    """A node that notes again after more other nodes than the cache holds
+    entries keeps both keys, and the next job of that node claims them."""
+
+    async def scenario() -> None:
+        cache = MemoryLRUCache(max_entries=4)
+        with cache.run_scope() as note:
+            note("loop", "a")
+            await cache.put("a", entry(10, text="a"))
+            for index in range(5):
+                note(f"other{index}", f"k{index}")
+            note("loop", "b")
+            await cache.put("b", entry(10, text="b"))
+        with cache.run_scope():
+            pass
+        with cache.run_scope(["loop"]):
+            assert await cache.shed(PressureSignal("ram", 1 << 40, running="none")) == 0
+        assert await cache.get("a") is not None and await cache.get("b") is not None
+
+    run_scenario(scenario())
+
+
 def test_budgeted_batch_workflow_matches_unbounded_output_and_peak_stays_bounded() -> None:
     class TrackingCache(MemoryLRUCache):
         def __init__(self, max_bytes: int) -> None:
