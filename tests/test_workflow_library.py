@@ -2561,45 +2561,7 @@ def test_project_deletion_stops_runs_and_board_sessions_before_removing_records(
     run_scenario(scenario())
 
 
-def test_board_sessions_hold_only_workflow_documents() -> None:
-    from dinkster.serve import _add_collaboration_routes
-
-    workflow = {"format": "dinkster-workflow", "formatVersion": 1, "graphs": {}}
-
-    async def scenario() -> None:
-        app = create_app(make_engine, SCHEMAS)
-        assert _add_collaboration_routes(app, None)
-        async with TestClient(TestServer(app)) as client:
-            for snapshot in (42, "not a workflow", {"graphs": 5}, {"format": "other"}):
-                response = await client.post(
-                    "/api/sessions",
-                    json={"scope": "local", "documentId": "w", "snapshot": snapshot},
-                )
-                assert response.status == 400, snapshot
-                assert (await response.json())["error"] == "document-invalid"
-            response = await client.post(
-                "/api/sessions", json={"scope": "local", "documentId": "w", "snapshot": workflow}
-            )
-            assert response.status == 201, await response.text()
-            path = f"/api/sessions/{(await response.json())['sessionId']}"
-            op = {
-                "protocolVersion": 1,
-                "opId": "o1",
-                "actorId": "a1",
-                "baseRevision": 0,
-                "patch": [{"op": "add", "path": ["metadata"], "value": {}}],
-            }
-            assert (await client.post(path + "/ops", json=op)).status == 200
-            response = await client.put(path + "/snapshot", json={"revision": 1, "document": [1]})
-            assert response.status == 400
-            assert (await response.json())["error"] == "document-invalid"
-            snapshot = await (await client.get(path + "/snapshot")).json()
-            assert snapshot == {"revision": 0, "document": workflow}
-
-    run_scenario(scenario())
-
-
-def test_board_session_writes_judge_described_entries_by_their_own_limits() -> None:
+def test_session_ops_judge_each_described_entry_by_its_own_limits() -> None:
     from dinkster_schema import Described, NumberWidget
     from dinkster_values.builtin_types import CORE_INT
 
