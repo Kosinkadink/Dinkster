@@ -3,6 +3,23 @@
   "routes": [
     {
       "listener": "engine",
+      "area": "assets",
+      "name": "uploadImageDocument",
+      "method": "POST",
+      "path": "/api/assets/image-document",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null,
+      "bodyFormat": "stream"
+    },
+    {
+      "listener": "engine",
       "area": "catalog",
       "name": "choices",
       "method": "GET",
@@ -1430,6 +1447,38 @@
       ]
     },
     {
+      "listener": "local-upload",
+      "area": "localUploadProof",
+      "name": "preflight",
+      "method": "OPTIONS",
+      "path": "/prove",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "local-upload",
+      "area": "localUploadProof",
+      "name": "prove",
+      "method": "POST",
+      "path": "/prove",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 4096
+    },
+    {
       "listener": "engine",
       "area": "memory",
       "name": "cacheBlob",
@@ -2298,6 +2347,174 @@
       "socketTicket": false,
       "personOnly": false,
       "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "packs",
+      "name": "activate",
+      "method": "POST",
+      "path": "/api/install/activation",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "settings:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "packs",
+      "name": "activationPlan",
+      "method": "GET",
+      "path": "/api/install/activation",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "settings:read",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "packs",
+      "name": "apply",
+      "method": "POST",
+      "path": "/api/packs/install/apply",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": true,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "packs",
+      "name": "preparationCancel",
+      "method": "POST",
+      "path": "/api/packs/install/preparation/cancel",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": true,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "packs",
+      "name": "preparationStatus",
+      "method": "POST",
+      "path": "/api/packs/install/preparation/status",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": true,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "packs",
+      "name": "prepare",
+      "method": "POST",
+      "path": "/api/packs/install/prepare",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write",
+      "operator": true,
+      "socketTicket": false,
+      "personOnly": true,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "engine",
+      "area": "packs",
+      "name": "reload",
+      "method": "POST",
+      "path": "/api/packs/{packId}/reload",
+      "params": [
+        "packId"
+      ],
+      "audience": [
+        "operator"
+      ],
+      "capability": "settings:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "packs",
+      "name": "remove",
+      "method": "DELETE",
+      "path": "/api/packs/{packId}",
+      "params": [
+        "packId"
+      ],
+      "audience": [
+        "operator"
+      ],
+      "capability": "settings:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "packs",
+      "name": "settings",
+      "method": "GET",
+      "path": "/api/packs/{packId}/settings",
+      "params": [
+        "packId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "packs",
+      "name": "updateSettings",
+      "method": "PUT",
+      "path": "/api/packs/{packId}/settings",
+      "params": [
+        "packId"
+      ],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "settings:write",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
     },
     {
       "listener": "engine",
