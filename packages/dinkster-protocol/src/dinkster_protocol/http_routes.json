@@ -2213,6 +2213,45 @@
       "operator": false
     },
     {
+      "listener": "engine",
+      "area": "storageCleanup",
+      "name": "clear",
+      "method": "POST",
+      "path": "/api/library/storage/clear",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": true
+    },
+    {
+      "listener": "engine",
+      "area": "storageCleanup",
+      "name": "policy",
+      "method": "PUT",
+      "path": "/api/library/storage/policy",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:write",
+      "operator": true
+    },
+    {
+      "listener": "engine",
+      "area": "storageCleanup",
+      "name": "status",
+      "method": "GET",
+      "path": "/api/library/storage",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": "assets:read",
+      "operator": true
+    },
+    {
       "listener": "supervisor",
       "area": "supervisor",
       "name": "restartEngine",
