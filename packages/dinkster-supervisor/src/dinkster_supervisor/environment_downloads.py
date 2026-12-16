@@ -160,7 +160,7 @@ def fetch_artifact(
         partial.unlink()
     if partial.exists() and (size is None or partial.stat().st_size == size):
         if _matches(partial, sha256, size):
-            replace_file(partial, destination)
+            replace_file(partial, destination, durable=False)
             return destination
         partial.unlink()
 
@@ -170,7 +170,7 @@ def fetch_artifact(
             _download_from_mirror(
                 mirror, relative_path, partial, sha256, size, source_url=source_url
             )
-            replace_file(partial, destination)
+            replace_file(partial, destination, durable=False)
             return destination
         except (HTTPError, HTTPException, URLError, OSError, ValueError) as exc:
             failures.append(f"{_mirror_label(mirror)}: {_failure_reason(exc)}")

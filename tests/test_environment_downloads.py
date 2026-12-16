@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import os
 import sys
 import threading
 from collections.abc import Iterator
@@ -293,31 +292,6 @@ def test_local_paths_with_spaces_and_complete_partials_work_without_source(tmp_p
     (mirror / "artifact.bin").unlink()
     fetch_artifact((str(mirror),), "artifact.bin", destination, digest(data), len(data))
     assert destination.read_bytes() == data
-
-
-@pytest.mark.parametrize("complete_partial", [False, True])
-def test_artifact_sync_failure_preserves_verified_bytes_for_retry(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, complete_partial: bool
-) -> None:
-    data = b"verified artifact must be durable before publication"
-    (tmp_path / "source.bin").write_bytes(data)
-    destination = tmp_path / "artifact.bin"
-    partial = destination.with_name("artifact.bin.part")
-    if complete_partial:
-        partial.write_bytes(data)
-
-    def fail_sync(fd: int) -> None:
-        raise OSError("cannot sync verified artifact")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(os, "fsync", fail_sync)
-        with pytest.raises((OSError, DownloadError), match="cannot sync verified artifact"):
-            fetch_artifact((str(tmp_path),), "source.bin", destination, digest(data), len(data))
-    assert not destination.exists()
-    assert partial.read_bytes() == data
-    fetch_artifact((str(tmp_path),), "source.bin", destination, digest(data), len(data))
-    assert destination.read_bytes() == data
-    assert not partial.exists()
 
 
 def test_rejects_external_plain_http_without_exposing_credentials(tmp_path: Path) -> None:

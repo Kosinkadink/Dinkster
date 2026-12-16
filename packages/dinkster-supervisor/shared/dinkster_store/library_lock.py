@@ -17,10 +17,11 @@ from typing import BinaryIO, cast
 from uuid import uuid4
 
 if __name__ == "__main__":
-    # Selected engines may predate this stdlib-only tools package.
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-from dinkster_store.primitives import lock_file, replace_file  # noqa: E402
+    # Tools must not shadow the selected engine's package or install modules for it.
+    _primitives = runpy.run_path(str(Path(__file__).with_name("primitives.py")))
+    lock_file, replace_file = _primitives["lock_file"], _primitives["replace_file"]
+else:
+    from .primitives import lock_file, replace_file
 
 _held: set[tuple[int, Path]] = set()
 
