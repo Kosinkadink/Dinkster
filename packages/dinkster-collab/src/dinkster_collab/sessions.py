@@ -380,6 +380,15 @@ class DocumentSession:
         return self.ops[-1].revision if self.ops else self.snapshot_revision
 
 
+def _copy(session: DocumentSession) -> DocumentSession:
+    """A caller's copy of ``session``. Documents are never changed in place and
+    held values only grow, so the copy shares them: copying a large document
+    on every request would hold the event loop for each one."""
+    return deepcopy(
+        session, {id(session.snapshot): session.snapshot, id(session.held): session.held}
+    )
+
+
 class SessionService:
     """Session ordering, idempotent append, catch-up reads, and snapshot
     folds. Single-threaded by construction (event-loop discipline, like
@@ -431,7 +440,7 @@ class SessionService:
         self._sessions[session.session_id] = session
         if self._store is not None:
             self._store.put_session(session)
-        return deepcopy(session)
+        return _copy(session)
 
     def _document(self, session: DocumentSession, revision: int | None = None) -> object:
         """The document at a retained revision, or the session head by default."""
@@ -510,10 +519,10 @@ class SessionService:
         return session
 
     def get(self, session_id: str) -> DocumentSession:
-        return deepcopy(self._get_authoritative(session_id))
+        return _copy(self._get_authoritative(session_id))
 
     def sessions(self, scope: str | None = None) -> list[DocumentSession]:
-        return [deepcopy(s) for s in self._sessions.values() if scope is None or s.scope == scope]
+        return [_copy(s) for s in self._sessions.values() if scope is None or s.scope == scope]
 
     def rename(
         self, session_id: str, title: str, *, principal_id: str = "local"
@@ -524,7 +533,7 @@ class SessionService:
         if self._store is not None:
             self._store.rename(session_id, title)
         session.title = title
-        return deepcopy(session)
+        return _copy(session)
 
     def role_for(self, session_id: str, principal_id: str) -> str:
         session = self._get_authoritative(session_id)
@@ -564,7 +573,7 @@ class SessionService:
             self._store.replace_acl(session_id, default_role, normalized_entries)
         session.default_role = default_role
         session.acl = normalized_entries
-        return deepcopy(session)
+        return _copy(session)
 
     def close(self, session_id: str, *, principal_id: str = "local") -> DocumentSession:
         session = self._get_authoritative(session_id)
@@ -588,7 +597,7 @@ class SessionService:
         self._documents.pop(session_id, None)
         if self._store is not None:
             self._store.delete_session(session_id)
-        return deepcopy(session)
+        return _copy(session)
 
     def append(
         self,
