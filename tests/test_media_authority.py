@@ -1951,6 +1951,7 @@ def test_shared_documents_admit_only_exact_scope_asset_grants(
                 "main": {
                     "nodes": {
                         "source": {
+                            "id": "source",
                             "type": "example",
                             "metadata": metadata,
                             "values": {"digest": metadata["digest"]},

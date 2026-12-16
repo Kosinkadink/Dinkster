@@ -8,7 +8,9 @@ non-empty scope, single-user mode is the reserved scope "local"):
 
 - POST   /api/sessions                    open a session:
                                           {scope, documentId, documentKind?, snapshot, title?}
-                                          -> 201 session descriptor
+                                          -> 201 session descriptor; 422
+                                          with the host's refusal when its
+                                          write check refuses the document
 - GET    /api/sessions?scope=             list one scope's sessions
 - GET    /api/sessions/{sessionId}        session descriptor; 404 gone
 - PUT    /api/sessions/{sessionId}/title  replace {title}, editor required;
@@ -576,6 +578,8 @@ async def create_session(request: web.Request, *, body: JsonBody) -> web.Respons
             admission_check=_admission_check(request),
             title=fields.get("title"),
         )
+    except WriteRefusedError as exc:
+        raise _write_refused(exc) from exc
     except ValueError as exc:
         raise invalid_request(str(exc)) from exc
     return web.json_response(_session_wire(session, request), status=201)
@@ -1168,16 +1172,13 @@ def install_session_extension(
     database: Path | None,
     principal_for: Callable[[web.Request], ScopePrincipal],
     resolve_scope: Callable[[Any, str, object | None], str],
-    snapshot_validator: Callable[[str, str, object], str | None] | None = None,
     write_check: WriteCheck | None = None,
     document_admission: Callable[[web.Request, str, str, object], None] | None = None,
 ) -> None:
     """Install collaboration state, routes, and persistence cleanup on a host app."""
     store = SessionStore(database) if database is not None else None
     try:
-        service = SessionService(
-            store=store, snapshot_validator=snapshot_validator, write_check=write_check
-        )
+        service = SessionService(store=store, write_check=write_check)
         add_session_routes(
             app,
             service,

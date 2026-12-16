@@ -496,54 +496,46 @@ def test_numeric_correction_provenance_reaches_peers_and_survives_restart(tmp_pa
     run_scenario(scenario())
 
 
-def test_session_kind_and_snapshot_validation_over_http() -> None:
-    def validator(document_kind: str, document_id: str, snapshot: object) -> str | None:
-        if document_kind == "workflow" and snapshot != {"lineage": document_id}:
-            return "invalid workflow snapshot"
-        return None
+def test_the_write_check_judges_the_opening_document_and_each_op_alike() -> None:
+    class NeedsLineage:
+        def remembers(self, document_kind: str, path: Any, value: object) -> bool:
+            return False
+
+        def refusal(
+            self, document_kind: str, before: Any, after: Any, held: Any
+        ) -> dict[str, object] | None:
+            if not isinstance(after, dict) or "lineage" not in after:
+                return {"error": "lineage-required", "message": "a workflow needs a lineage"}
+            return None
 
     async def scenario() -> None:
-        service = SessionService(snapshot_validator=validator)
-        client = await make_client(service)
+        client = await make_client(SessionService(write_check=NeedsLineage()))
         try:
             invalid_kind = await client.post(
                 "/api/sessions",
-                json={
-                    "scope": "local",
-                    "documentId": "workflow-one",
-                    "documentKind": "other",
-                    "snapshot": {},
-                },
+                json={"scope": "local", "documentId": "w", "documentKind": "other", "snapshot": {}},
             )
             assert invalid_kind.status == 400
-            invalid = await client.post(
-                "/api/sessions",
-                json={
-                    "scope": "local",
-                    "documentId": "workflow-one",
-                    "documentKind": "workflow",
-                    "snapshot": {},
-                },
+            refused = await client.post(
+                "/api/sessions", json={"scope": "local", "documentId": "w", "snapshot": {}}
             )
-            assert invalid.status == 400
+            assert refused.status == 422
+            assert await refused.json() == {
+                "error": "lineage-required",
+                "message": "a workflow needs a lineage",
+            }
             created = await client.post(
                 "/api/sessions",
-                json={
-                    "scope": "local",
-                    "documentId": "workflow-one",
-                    "documentKind": "workflow",
-                    "snapshot": {"lineage": "workflow-one"},
-                },
+                json={"scope": "local", "documentId": "w", "snapshot": {"lineage": "w"}},
             )
             assert created.status == 201
-            descriptor = await created.json()
-            assert descriptor["documentKind"] == "workflow"
-            session_id = descriptor["sessionId"]
-            assert (
-                await client.post(f"/api/sessions/{session_id}/ops", json=op_body("a", 0))
-            ).status == 200
+            session_id = (await created.json())["sessionId"]
+            dropped = op_body("drop", 0, patch=[{"op": "remove", "path": ["lineage"]}])
+            refused = await client.post(f"/api/sessions/{session_id}/ops", json=dropped)
+            assert refused.status == 422
+            assert (await refused.json())["error"] == "lineage-required"
             snapshot = await client.get(f"/api/sessions/{session_id}/snapshot")
-            assert await snapshot.json() == {"revision": 0, "document": {"lineage": "workflow-one"}}
+            assert await snapshot.json() == {"revision": 0, "document": {"lineage": "w"}}
         finally:
             await client.close()
 

@@ -141,10 +141,6 @@ class NoSessionOwnerError(Exception):
     """A legacy session without an owner cannot have its ACL replaced."""
 
 
-class InvalidSnapshotError(ValueError):
-    """The document-kind validator refused a session snapshot."""
-
-
 class InvalidNumericCorrectionsError(ValueError):
     """Correction provenance is malformed or does not describe changed numbers."""
 
@@ -226,6 +222,7 @@ class WriteCheck(Protocol):
     ) -> Mapping[str, object] | None:
         """The JSON answer refusing a write, or None to accept it.
 
+        ``before`` is None for the document a session opens with.
         ``held(path, value)`` tells whether a remembered path held ``value``
         earlier in the session."""
         ...
@@ -392,23 +389,13 @@ class SessionService:
         self,
         *,
         store: SessionStore | None = None,
-        snapshot_validator: Callable[[str, str, object], str | None] | None = None,
         write_check: WriteCheck | None = None,
     ) -> None:
         self._store = store
-        self._snapshot_validator = snapshot_validator
         self._write_check = write_check
         self._documents: dict[str, tuple[int, object]] = {}
         loaded = store.load_all() if store is not None else []
         self._sessions = {session.session_id: session for session in loaded}
-
-    def _validated_snapshot(self, document_kind: str, document_id: str, snapshot: object) -> object:
-        normalized = _normalize_json(snapshot, "snapshot")
-        if self._snapshot_validator is not None:
-            problem = self._snapshot_validator(document_kind, document_id, normalized)
-            if problem is not None:
-                raise InvalidSnapshotError(problem)
-        return normalized
 
     def create(
         self,
@@ -427,14 +414,20 @@ class SessionService:
             session_id=new_session_id(),
             scope=scope,
             document_id=document_id,
-            snapshot=self._validated_snapshot(document_kind, document_id, snapshot),
+            snapshot=_normalize_json(snapshot, "snapshot"),
             document_kind=document_kind,
             acl={principal_id: "owner"},
             title=validate_title(title) if title is not None else None,
         )
+        self._remember(session, session.snapshot, [()])
+        if self._write_check is not None:
+            refusal = self._write_check.refusal(
+                document_kind, None, session.snapshot, self._held(session)
+            )
+            if refusal is not None:
+                raise WriteRefusedError(refusal)
         if admission_check is not None:
             admission_check(scope, document_kind, session.snapshot)
-        self._remember(session, session.snapshot, [()])
         self._sessions[session.session_id] = session
         if self._store is not None:
             self._store.put_session(session)
