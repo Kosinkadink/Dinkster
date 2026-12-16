@@ -157,8 +157,9 @@ class Endpoint:
     body_optional: bool
     strict: bool
     body_limit: BodyLimit
-    socket_ticket: bool
     handler: Handler
+    operator: bool = False
+    socket_ticket: bool = False
 
     def path_value(self, request: web.Request, field: str) -> str | None:
         """The matched path value of the params model's ``field``, or None when
@@ -177,8 +178,9 @@ class Endpoint:
             "params": _PLACEHOLDER.findall(self.path),
             "audience": sorted(self.audience),
             "capability": self.capability,
-            "bodyLimit": None if self.body is None else self.body_limit.size,
+            "operator": self.operator,
             "socketTicket": self.socket_ticket,
+            "bodyLimit": None if self.body is None else self.body_limit.size,
         }
 
 
@@ -190,10 +192,12 @@ class Routes:
     policy on both decoding and handler errors. ``body_optional`` decodes an
     absent body as an empty object; a supplied body must still be valid JSON.
     ``strict`` rejects undeclared fields and repeated scalar query fields.
+    ``operator`` requires the engine's nondelegated human settings authority
+    after capability checks and before decoding.
+    ``socket_ticket`` lets a GET WebSocket route authenticate with a ticket.
     ``body_limit`` replaces ``DEFAULT_BODY_LIMIT`` for one route: a larger
     body answers 413 with its code and a sentence naming the limit. The
     handler can still read the bytes the seam read, such as to forward them.
-    ``socket_ticket`` lets a GET WebSocket route authenticate with a ticket.
     """
 
     def __init__(self, area: str, *, error_headers: Mapping[str, str] | None = None) -> None:
@@ -211,13 +215,14 @@ class Routes:
         *,
         audience: Iterable[Audience],
         capability: str | None,
+        operator: bool = False,
+        socket_ticket: bool = False,
         params: type | None = None,
         query: type | None = None,
         body: type | None = None,
         body_optional: bool = False,
         strict: bool = False,
         body_limit: BodyLimit = DEFAULT_BODY_LIMIT,
-        socket_ticket: bool = False,
     ) -> Callable[[Handler], Handler]:
         def declare(handler: Handler) -> Handler:
             placeholders = _PLACEHOLDER.findall(path)
@@ -256,8 +261,9 @@ class Routes:
                 body_optional=body_optional,
                 strict=strict,
                 body_limit=body_limit,
-                socket_ticket=socket_ticket,
                 handler=handler,
+                operator=operator,
+                socket_ticket=socket_ticket,
             )
             if not endpoint.audience:
                 raise TypeError(f"{method} {path}: declare at least one audience")
