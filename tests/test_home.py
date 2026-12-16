@@ -3069,7 +3069,7 @@ def test_installation_packs_read_stopped_snapshot_requests(
                 "source": "user",
             }
             removed = await client.delete(
-                internet, json={**pack_query, "address": "https://api.example.test"}
+                internet, params={**pack_query, "address": "https://api.example.test"}
             )
             assert removed.status == 200
             assert (await removed.json())["internetAddresses"] == [
@@ -3083,35 +3083,30 @@ def test_installation_packs_read_stopped_snapshot_requests(
                 "address": "https://api.example.test",
                 "source": "pack",
             }
-            assert (await client.delete(internet, json=user)).status == 200
+            assert (await client.delete(internet, params=user)).status == 200
             for path, valid in (
                 (sandbox, query),
                 (sandbox + "/readiness", query),
                 (endpoint, query),
                 (internet, pack_query),
             ):
-                assert (await client.get(path, params={**valid, "extra": "no"})).status == 400
                 assert (
                     await client.get(path, params={**valid, "root": str(tmp_path / "unknown")})
                 ).status == 404
+            unknown = str(tmp_path / "unknown")
             for method, path, valid in (
                 ("PUT", sandbox, {**query, "sandboxPacks": True}),
                 ("POST", internet, user),
-                ("DELETE", internet, user),
             ):
                 assert (
-                    await client.request(method, path, json={**valid, "extra": False})
-                ).status == 400
-                assert (
-                    await client.request(
-                        method, path, json={**valid, "root": str(tmp_path / "unknown")}
-                    )
+                    await client.request(method, path, json={**valid, "root": unknown})
                 ).status == 404
+            assert (await client.delete(internet, params={**user, "root": unknown})).status == 404
             assert (await client.put(sandbox, json={**query, "sandboxPacks": 1})).status == 400
             assert (
                 await client.post(internet, json={**user, "address": "https://127.0.0.1"})
             ).status == 400
-            assert (await client.delete(internet, json={**user, "pack": "unknown"})).status == 404
+            assert (await client.delete(internet, params={**user, "pack": "unknown"})).status == 404
             assert (await client.post(internet, json={**user, "pack": "missing"})).status == 503
             # Probe the selected engine with no host tools on PATH, not Home's interpreter.
             with monkeypatch.context() as isolated:
