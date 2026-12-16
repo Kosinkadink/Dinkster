@@ -19,6 +19,7 @@ from pathlib import Path, PurePosixPath
 from typing import BinaryIO, cast
 
 import zstandard
+from dinkster_store import primitives
 
 from .limits import ENVIRONMENT_STREAM_CHUNK_BYTES
 
@@ -210,6 +211,9 @@ def extract_base(
         probe = "import sys, sysconfig"
         if platform == "windows":
             probe = Path(__file__).with_name("sqlite_runtime.py").read_text(encoding="ascii")
+            shared = str(Path(primitives.__file__).resolve().parent.parent)
+            # The isolated private base has no installed tools; load this tools copy.
+            probe = f"import sys; sys.path.insert(0, {shared!r}); exec({probe!r})"
         result = subprocess.run(
             [str(interpreter.resolve()), "-I", "-B", "-c", probe],
             stdin=subprocess.DEVNULL,

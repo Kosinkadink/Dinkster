@@ -9,6 +9,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from dinkster_store.primitives import open_sqlite
+
 
 def check(expected_base: Path | None = None) -> None:
     """Read a WAL database while its old 64 KiB shared-memory mapping survives."""
@@ -22,7 +24,7 @@ def check(expected_base: Path | None = None) -> None:
             )
         with tempfile.TemporaryDirectory(prefix="dinkster-sqlite-") as temporary:
             path = Path(temporary) / "wal.sqlite"
-            db = sqlite3.connect(path)
+            db = open_sqlite(path)
             try:
                 if db.execute("PRAGMA journal_mode=WAL").fetchone() != ("wal",):
                     raise RuntimeError("SQLite did not enable WAL")
@@ -38,7 +40,7 @@ def check(expected_base: Path | None = None) -> None:
                         for state in ("mapped", "released"):
                             if state == "released":
                                 mapping.close()
-                            connection = sqlite3.connect(path)
+                            connection = open_sqlite(path)
                             try:
                                 rows = connection.execute("SELECT * FROM items").fetchall()
                                 integrity = connection.execute("PRAGMA integrity_check").fetchall()

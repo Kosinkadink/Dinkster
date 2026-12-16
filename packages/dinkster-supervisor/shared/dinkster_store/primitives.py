@@ -7,7 +7,7 @@ import os
 import stat
 import tempfile
 import time
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, Literal, cast
@@ -195,12 +195,19 @@ def lock_open_file(handle: BinaryIO) -> Generator[None]:
 
 @contextmanager
 def lock_file(
-    path: Path, *, shared: bool = False, timeout: float | None = None, existing: bool = False
+    path: Path,
+    *,
+    shared: bool = False,
+    timeout: float | None = None,
+    existing: bool = False,
+    on_contention: Callable[[BinaryIO], None] | None = None,
 ) -> Generator[BinaryIO]:
     """Hold a native lock on a regular single-link file; never unlink its inode.
 
     Separate opens do not provide recursion. Timeout zero makes one attempt;
     only contention is retried. Existing-only probes never create a file.
+    A contention callback may inspect the retained inode's holder metadata and
+    raise a caller-specific refusal; returning keeps the normal retry policy.
     """
     if os.name == "nt":
         import ctypes
@@ -279,6 +286,8 @@ def lock_file(
                     getattr(error, "winerror", None) is not None
                 ):
                     raise
+                if on_contention is not None:
+                    on_contention(handle)
                 if deadline is not None and time.monotonic() >= deadline:
                     raise TimeoutError(f"timed out locking {path}") from error
                 time.sleep(
