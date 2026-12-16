@@ -18,9 +18,9 @@ Decoding rules, shared by path, query, and body:
   ``bool``, dataclasses, lists of these, or one of those ``| None``. ``JsonBody``
   fields carry domain-defined JSON values without imposing a schema. Query values are
   strings; a query bool is ``1``/``true`` or ``0``/``false``.
-- Unknown body and query fields are ignored, never rejected: peers and
-  clients on different versions talk to each other, and an added optional
-  field must not break an older server.
+- Unknown body and query fields are ignored by default so peers on different
+  versions can talk. A route with ``strict=True`` rejects undeclared fields
+  and repeated scalar query fields, including queries without a model.
 - Absent or null optional fields take their default. Domain rules belong in
   the model's ``__post_init__``; a ``ValueError`` there answers 400.
 - Query ``list[str]`` fields preserve repeated values, including empty strings,
@@ -469,26 +469,26 @@ def _decode(
                 values[field.name] = None
                 continue
             raise invalid_request(f"'{wire}' is required")
-        values[field.name] = _value(kind, value, wire, strings=strings)
+        values[field.name] = _value(kind, value, wire, strings=strings, strict=strict)
     try:
         return model(**values)
     except ValueError as exc:
         raise invalid_request(str(exc)) from exc
 
 
-def _value(kind: type, value: object, wire: str, *, strings: bool) -> object:
+def _value(kind: type, value: object, wire: str, *, strings: bool, strict: bool) -> object:
     if kind is JsonBody:
         return JsonBody(value)
     if dataclasses.is_dataclass(kind):
         if not isinstance(value, dict):
             raise invalid_request(f"'{wire}' must be an object")
-        return _decode(kind, cast("dict[str, object]", value))
+        return _decode(kind, cast("dict[str, object]", value), strict=strict)
     if get_origin(kind) is list:
         if not isinstance(value, list):
             raise invalid_request(f"'{wire}' must be a list")
         element, _ = _field_kind(get_args(kind)[0], wire)
         return [
-            _value(element, item, f"{wire}[{index}]", strings=strings)
+            _value(element, item, f"{wire}[{index}]", strings=strings, strict=strict)
             for index, item in enumerate(cast("list[object]", value))
         ]
     if strings and isinstance(value, str):
