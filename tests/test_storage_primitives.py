@@ -12,7 +12,7 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
-from dinkster_store.primitives import atomic_write, lock_file, open_sqlite, replace_file
+from dinkster_store.primitives import atomic_write, lock_file, open_read, open_sqlite, replace_file
 
 
 @pytest.fixture
@@ -63,13 +63,28 @@ def test_failed_write_keeps_old_bytes_and_removes_temporary(
 @pytest.mark.parametrize("durable", [True, False])
 def test_open_reader_keeps_old_snapshot_during_publication(tmp_path: Path, durable: bool) -> None:
     path = tmp_path / "state"
-    path.write_bytes(b"old snapshot")
+    path.write_bytes(b"old \xc3\xa9\r\nsnapshot")
     staged = tmp_path / "staged"
     staged.write_bytes(b"different new snapshot")
-    with open(path, "rb") as reader:
+    if os.name == "nt":
+        with open(path, "rb"), pytest.raises(OSError) as refused:
+            replace_file(staged, path, durable=durable)
+        assert refused.value.winerror == 32
+        assert staged.read_bytes() == b"different new snapshot"
+        assert path.read_bytes() == b"old \xc3\xa9\r\nsnapshot"
+    with (
+        open_read(path, "rb") as reader,
+        open_read(path, encoding="utf-8", newline="") as text_reader,
+    ):
+        assert not os.get_inheritable(reader.fileno())
+        assert not os.get_inheritable(text_reader.fileno())
         replace_file(staged, path, durable=durable)
-        assert path.read_bytes() == b"different new snapshot"
-        assert reader.read() == b"old snapshot"
+        with open_read(path, encoding="utf-8") as current:
+            assert current.read() == "different new snapshot"
+        assert reader.read() == b"old \xc3\xa9\r\nsnapshot"
+        assert text_reader.read() == "old \u00e9\r\nsnapshot"
+        atomic_write(path, b"third snapshot", durable=durable)
+        assert path.read_bytes() == b"third snapshot"
 
 
 def test_published_mode_is_set_before_visibility(publication_directory: Path) -> None:
