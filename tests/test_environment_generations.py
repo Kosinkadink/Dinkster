@@ -189,7 +189,7 @@ def test_additive_registry_preparation_retains_sources_and_only_fetches_new_lock
         server.shutdown()
 
 
-@pytest.mark.parametrize("location", ["default", "relative", "absolute", "outside"])
+@pytest.mark.parametrize("location", ["default", "relative", "absolute", "outside", "empty"])
 def test_development_capture_ignores_root_library_state_but_checks_library_source(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -198,6 +198,7 @@ def test_development_capture_ignores_root_library_state_but_checks_library_sourc
     from dinkster_supervisor.environment_development import (
         captured_development_sources,
         development_selection,
+        source_files,
         verify_development_sources,
     )
 
@@ -210,7 +211,14 @@ def test_development_capture_ignores_root_library_state_but_checks_library_sourc
     monkeypatch.chdir(engine)
     monkeypatch.delenv("DINKSTER_LIBRARY_ROOT", raising=False)
     runtime = engine / "dinkster-library"
-    if location != "default":
+    working = engine / "working/source.txt"
+    if location == "empty":
+        monkeypatch.setenv("DINKSTER_LIBRARY_ROOT", "")
+        working.parent.mkdir()
+        working.write_text("working source\n")
+        monkeypatch.chdir(working.parent)
+        assert working.relative_to(engine).as_posix() in source_files(engine)
+    elif location != "default":
         runtime = (
             tmp_path / "external-library" if location == "outside" else engine / "data/library"
         )
@@ -223,15 +231,18 @@ def test_development_capture_ignores_root_library_state_but_checks_library_sourc
         ordinary.write_text("ordinary source\n")
     selection = development_selection(engine, (), ())
 
-    runtime.mkdir(parents=True)
-    (runtime / ("engine-lifetime-" + "a" * 32 + ".lock")).write_bytes(b"runtime")
+    if location != "empty":
+        runtime.mkdir(parents=True)
+        (runtime / ("engine-lifetime-" + "a" * 32 + ".lock")).write_bytes(b"runtime")
     verify_development_sources(selection)
     store = tmp_path / "store"
     store.mkdir()
     with captured_development_sources(selection, store) as (captured, _, _):
-        if runtime.is_relative_to(engine):
+        if location == "empty":
+            assert (captured / working.relative_to(engine)).read_text() == "working source\n"
+        elif runtime.is_relative_to(engine):
             assert not (captured / runtime.relative_to(engine)).exists()
-        if location != "default":
+        if location not in {"default", "empty"}:
             assert (captured / "dinkster-library/source.txt").read_text() == "ordinary source\n"
         assert (captured / package.relative_to(engine)).read_text() == "VALUE = 17\n"
 

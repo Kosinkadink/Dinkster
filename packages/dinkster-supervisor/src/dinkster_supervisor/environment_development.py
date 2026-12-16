@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlsplit
 
-from dinkster_store.library_paths import default_library_root
+from dinkster_store.library_paths import resolved_library_root
 
 from .environment_state import EnvironmentError, content_digest
 
@@ -86,7 +86,7 @@ def frontend_development_url(value: str, *, allow_remote: bool = False) -> str:
     return value.rstrip("/")
 
 
-def _ignored(path: Path, library: Path) -> bool:
+def _ignored(path: Path, library: Path | None) -> bool:
     return (
         path == library
         or path.name in _EXCLUDED
@@ -104,7 +104,7 @@ def source_files(root: Path) -> dict[str, str]:
     if not root.is_dir():
         raise EnvironmentError(f"development source folder is missing: {root}")
     root = root.resolve()
-    library = Path(default_library_root(root)).resolve()
+    library = resolved_library_root(root)
     files: dict[str, str] = {}
     for directory, folders, names in os.walk(root, followlinks=False):
         parent = Path(directory)
@@ -360,7 +360,7 @@ def captured_development_sources(
                 target /= source.name
                 shutil.copyfile(source, target)
             else:
-                library = Path(default_library_root(source)).resolve()
+                library = resolved_library_root(source)
                 shutil.copytree(
                     source,
                     target,
