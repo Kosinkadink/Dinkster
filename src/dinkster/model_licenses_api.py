@@ -8,7 +8,6 @@ import sqlite3
 from aiohttp import web
 from dinkster_assets import AssetError
 from dinkster_server.auth import principal_for, resolve_scope
-from dinkster_server.http_endpoints import EndpointError, install_routes
 from dinkster_server.routes.models import (
     MODEL_LICENSE_KEY,
     ModelLicenseBody,
@@ -16,6 +15,7 @@ from dinkster_server.routes.models import (
     ModelReviewBody,
     license_routes,
 )
+from dinkster_store.http_endpoints import EndpointError, install_routes
 from dinkster_values.asset_folders import use_asset_folders
 
 from .model_downloads import ModelDownloads

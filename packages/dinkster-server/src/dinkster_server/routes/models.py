@@ -6,8 +6,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
 from aiohttp import web
-
-from ..http_endpoints import JsonBody, Routes
+from dinkster_store.http_endpoints import JsonBody, Routes
 
 settings_routes = Routes("models", error_headers={"Cache-Control": "no-store"})
 license_routes = Routes("models", error_headers={"Cache-Control": "no-store"})

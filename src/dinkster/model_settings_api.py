@@ -45,7 +45,6 @@ from dinkster_assets import AssetError, AssetRef, LocalAssetRef, MountsError
 from dinkster_assets.model import model_visibility_ids
 from dinkster_library import LibraryError
 from dinkster_server.auth import principal_for
-from dinkster_server.http_endpoints import EndpointError, install_routes
 from dinkster_server.library import run_owned_thread
 from dinkster_server.projects import validate_project
 from dinkster_server.routes.models import (
@@ -63,6 +62,7 @@ from dinkster_server.routes.models import (
     ModelUnhideQuery,
     settings_routes,
 )
+from dinkster_store.http_endpoints import EndpointError, install_routes
 from dinkster_values.asset_folders import use_asset_folders
 
 from .model_settings import (

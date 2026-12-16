@@ -23,7 +23,6 @@ from dinkster_assets.model import hidden_model_identities, hidden_model_ref_iden
 from dinkster_assets.mounts import MountsError
 from dinkster_server import STATE_KEY
 from dinkster_server.auth import principal_for, resolve_scope
-from dinkster_server.http_endpoints import EndpointError, install_routes
 from dinkster_server.lookups import announce_asset_kinds
 from dinkster_server.routes.models import (
     MODEL_DOWNLOAD_KEY,
@@ -36,6 +35,7 @@ from dinkster_server.routes.models import (
     ModelScopeQuery,
     download_routes,
 )
+from dinkster_store.http_endpoints import EndpointError, install_routes
 from dinkster_values.asset_folders import use_asset_folders
 
 from .model_downloads import ModelDownloads, ModelDownloadSpaceError

@@ -16,7 +16,6 @@ from aiohttp import web
 from dinkster_assets import AssetError
 from dinkster_assets.fetch import post_huggingface_form
 from dinkster_server.auth import principal_for, resolve_scope
-from dinkster_server.http_endpoints import EndpointError, install_routes
 from dinkster_server.routes.models import (
     PROVIDER_SIGN_IN_KEY,
     ModelScopeQuery,
@@ -27,6 +26,7 @@ from dinkster_server.routes.models import (
     provider_callback_routes,
     provider_routes,
 )
+from dinkster_store.http_endpoints import EndpointError, install_routes
 
 from .provider_credentials import (
     HUGGINGFACE_CLIENT_ID,
