@@ -3259,6 +3259,14 @@ def test_project_http_routes_enforce_read_and_write_permissions(tmp_path: Path) 
             project = (await registered.json())["project"]
             listed = await (await client.get("/api/projects", headers=reader)).json()
             assert project in listed["items"]
+            for path in ("/api/projects", "/api/projects/film", "/api/environment"):
+                head = await client.head(path, headers=reader)
+                assert head.status == 200
+                assert await head.read() == b""
+                assert head.content_type == "application/json"
+            assert await (await client.get("/api/projects/film", headers=reader)).json() == {
+                "project": project
+            }
             assert (await client.get("/api/projects/film/needs", headers=reader)).status == 200
             denied = await client.delete(
                 "/api/projects/film", headers=writer, json={"revision": 1, "deleteFolders": True}

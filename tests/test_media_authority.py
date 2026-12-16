@@ -1642,7 +1642,10 @@ def test_digest_reads_require_a_grant_in_the_authorized_scope(tmp_path: Path) ->
 def test_project_facts_require_scopes_and_skip_unreadable_workflows(tmp_path: Path) -> None:
     from dinkster_library import AsyncLibraryClient
     from dinkster_library._records import Records
-    from dinkster_server.projects import PROJECTS_KEY, project_request
+    from dinkster_server.projects import PROJECTS_KEY, call_project
+    from dinkster_shared_routes.projects import PROJECT_CALL_KEY
+    from dinkster_shared_routes.projects import routes as project_routes
+    from dinkster_store.http_endpoints import install_routes
 
     async def scenario() -> None:
         capabilities = frozenset({"assets:read", "assets:write"})
@@ -1686,7 +1689,8 @@ def test_project_facts_require_scopes_and_skip_unreadable_workflows(tmp_path: Pa
             ),
         )
         app[PROJECTS_KEY] = cast("AsyncLibraryClient", InProcessProjects())
-        app.router.add_get("/api/projects/{project}/needs", project_request)
+        app[PROJECT_CALL_KEY] = call_project
+        install_routes(app, project_routes)
         b = {"Authorization": "Bearer b"}
         both = {"Authorization": "Bearer both"}
         try:
