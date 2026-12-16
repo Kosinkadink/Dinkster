@@ -92,7 +92,7 @@ from dinkster_workers import (
     InProcessWorker,
     IsolatedWorker,
 )
-from dinkster_workers.boundary import ValueCodec
+from dinkster_workers.boundary import ValueCodec, WorkerHandleStore
 
 TESTS_DIR = Path(__file__).resolve().parent
 
@@ -851,6 +851,20 @@ def test_a_value_passed_through_unchanged_is_held_and_charged_once(tmp_path: Pat
             await worker.close()
 
     run_scenario(scenario())
+
+
+def test_worker_handles_never_alias_distinct_values_that_share_a_fingerprint() -> None:
+    """A type may fingerprint a value's recipe rather than its bytes: two
+    different arrays under one fingerprint keep their own handles, and only
+    a view of a stored array shares its handle."""
+    store = WorkerHandleStore()
+    zeros, ones = np.zeros(4), np.ones(4)
+    first = store.put("t", "recipe", zeros, 32)
+    second = store.put("t", "recipe", ones, 32)
+    assert first != second
+    assert store.put("t", "recipe", ones[:], 32) == second
+    assert store.get(first).obj is zeros and store.get(second).obj is ones
+    assert store.retained_bytes == 64
 
 
 def test_a_finished_job_reads_a_worker_held_final_output_through_the_cache(

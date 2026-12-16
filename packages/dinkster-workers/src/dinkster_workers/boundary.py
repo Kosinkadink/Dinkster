@@ -380,6 +380,34 @@ class WorkerHandleEntry:
     """Descriptors handed out per conversation and not yet released."""
 
 
+def _storage(obj: object) -> tuple[object, ...] | None:
+    """The memory an array or tensor reads, with the layout it reads it in."""
+    array = getattr(obj, "__array_interface__", None)
+    if isinstance(array, dict):
+        interface = cast("dict[str, Any]", array)
+        return (
+            interface["data"][0],
+            interface["shape"],
+            interface.get("strides"),
+            interface["typestr"],
+        )
+    data_ptr = getattr(obj, "data_ptr", None)
+    if callable(data_ptr):
+        tensor = cast("Any", obj)
+        return (
+            str(tensor.device),
+            data_ptr(),
+            tuple(tensor.shape),
+            tuple(tensor.stride()),
+            str(tensor.dtype),
+        )
+    return None
+
+
+def _same_storage(stored: object, obj: object) -> bool:
+    return stored is obj or ((storage := _storage(obj)) is not None and storage == _storage(stored))
+
+
 class WorkerHandleStore:
     """Soft-resident intermediate value store for one worker process.
 
@@ -393,10 +421,13 @@ class WorkerHandleStore:
     value would not save memory: the value would cross as a copy and be held
     by the engine under that same budget.
 
-    Each value is stored once, under one handle per type and fingerprint. A
-    node that returns a value it received, even through a new view of the
-    same array, gets the stored value's handle back, so the engine charges
-    it once; the entry stays until every descriptor for it is released.
+    Each value is stored once. A node that returns a value it received,
+    even through a new view of the same array, gets the stored value's
+    handle back, so the engine charges it once; the entry stays until every
+    descriptor for it is released. A fingerprint alone never aliases two
+    objects, because a type may fingerprint a value's recipe rather than
+    its bytes: the stored object must be the same object or the same
+    memory region with the same layout.
     """
 
     def __init__(self) -> None:
@@ -424,7 +455,7 @@ class WorkerHandleStore:
     ) -> str:
         with self._lock:
             handle_id = self._by_value.get((type_id, fingerprint))
-            if handle_id is None:
+            if handle_id is None or not _same_storage(self._entries[handle_id].obj, obj):
                 handle_id = "wh-" + uuid.uuid4().hex[:16]
                 self._entries[handle_id] = WorkerHandleEntry(type_id, fingerprint, obj, size_bytes)
                 self._by_value[(type_id, fingerprint)] = handle_id
@@ -466,7 +497,8 @@ class WorkerHandleStore:
 
     def _drop(self, handle_id: str) -> int:
         entry = self._entries.pop(handle_id)
-        del self._by_value[(entry.type_id, entry.fingerprint)]
+        if self._by_value.get(value := (entry.type_id, entry.fingerprint)) == handle_id:
+            del self._by_value[value]
         self._bytes = max(0, self._bytes - entry.size_bytes)
         return entry.size_bytes
 
