@@ -4829,6 +4829,7 @@ def _execution_cache_payload(state: ServerState) -> dict[str, object]:
         "disk": {
             "enabled": isinstance(cache, LayeredCache) and cache.disk_enabled and bool(disks),
             "budgetBytes": disks[0].max_bytes if disks else None,
+            "usedBytes": disks[0].used_bytes() if disks else None,
         },
     }
 

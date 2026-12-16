@@ -149,6 +149,9 @@ class DiskCacheStore:
         self._lock_path = root / ".lock"
         self._pending_writes: dict[CacheKey, object] = {}
         self._invalidate_asset_references: Callable[[], None] | None = None
+        # Bytes on disk as of the last write or removal; every write trims
+        # and every removal collects blobs, and both measure the directory.
+        self._used = 0
         self.hits = 0
         self.misses = 0
         self._with_lock(self._recover)
@@ -176,8 +179,9 @@ class DiskCacheStore:
         self._with_lock(self._trim)
 
     def used_bytes(self) -> int:
-        """Bytes the store's entries and payloads occupy now."""
-        return self._with_lock(lambda: self._disk_usage(self._manifests()))
+        """Bytes the store's entries and payloads occupied after its last
+        write or removal."""
+        return self._used
 
     def _entry_path(self, key: CacheKey) -> Path:
         return self._entries_dir / (stable_hash([key.encode("utf-8")]) + ".json")
@@ -389,7 +393,7 @@ class DiskCacheStore:
     def _trim(self) -> None:
         """Evict LRU manifests until under budget, then GC orphaned blobs in O(M + B)."""
         manifests = self._manifests()
-        total = self._disk_usage(manifests)
+        total = self._used = self._disk_usage(manifests)
         if total <= self._max_bytes:
             return
         manifest_info: list[tuple[float, int, Path, tuple[str, ...]]] = []
@@ -430,9 +434,7 @@ class DiskCacheStore:
             blob_sizes[digest] = size
             cas_bytes += size
 
-        total = manifest_bytes + cas_bytes
-        if total <= self._max_bytes:
-            return
+        total = self._used = manifest_bytes + cas_bytes
         manifest_info.sort(key=lambda item: item[0])
         for _mtime, entry_size, path, digests in manifest_info:
             if total <= self._max_bytes:
@@ -447,6 +449,7 @@ class DiskCacheStore:
                     total -= blob_sizes.pop(digest, 0)
                 else:
                     refcounts[digest] = remaining
+        self._used = total
 
     def _recover(self) -> None:
         """Remove interrupted publications and enforce the current budget."""
@@ -483,3 +486,4 @@ class DiskCacheStore:
         for digest in self._cas.digests():
             if digest not in referenced:
                 self._cas.delete(digest)
+        self._used = self._disk_usage(self._manifests())

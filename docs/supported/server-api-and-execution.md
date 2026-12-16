@@ -642,7 +642,7 @@
   active and inactive available-RAM thresholds, checked after each node and
   before RAM reservations; see `execution-cache-ram` in
   [settings](../settings-api.md). `GET /memory/status` reports the cache's RAM,
-  cap and disk state under `executionCache`, and the thresholds with the
+  cap, and disk state and usage under `executionCache`, and the thresholds with the
   current reading under `ramHeadroom`, on every governed host.
 - Routes listed in the engine route catalog
   (`dinkster_protocol/http_routes.json`, with each route's audience and

@@ -3282,7 +3282,7 @@ def test_server_sheds_idle_results_after_a_node_and_reports_cache_ram() -> None:
             assert status["executionCache"] == {
                 "ramBytes": 40,
                 "capBytes": None,
-                "disk": {"enabled": False, "budgetBytes": None},
+                "disk": {"enabled": False, "budgetBytes": None, "usedBytes": None},
             }
             assert status["ramHeadroom"] == {
                 "activeBytes": GIB,

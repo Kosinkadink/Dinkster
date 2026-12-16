@@ -543,7 +543,14 @@ def test_execution_cache_settings_apply_live_without_a_restart(tmp_path: Path) -
             await cache.put("old", entry(40, text="old"))
             await cache.put("new", entry(30, text="new"))
             await cache.flush()
-            assert memory.footprint("ram") == 70 and disk.used_bytes() > 0
+            on_disk = sum(
+                f.stat().st_size
+                for f in (tmp_path / "cache").rglob("*")
+                if f.is_file() and f.name != ".lock"
+            )
+            assert memory.footprint("ram") == 70 and on_disk > 0
+            status = await (await client.get("/memory/status")).json()
+            assert status["executionCache"]["disk"]["usedBytes"] == on_disk
 
             # A lower cap evicts down to it at once.
             response = await client.put(
@@ -568,7 +575,11 @@ def test_execution_cache_settings_apply_live_without_a_restart(tmp_path: Path) -
             await cache.flush()
             assert disk.used_bytes() == 0
             status = await (await client.get("/memory/status")).json()
-            assert status["executionCache"]["disk"] == {"enabled": False, "budgetBytes": 1024**3}
+            assert status["executionCache"]["disk"] == {
+                "enabled": False,
+                "budgetBytes": 1024**3,
+                "usedBytes": 0,
+            }
         finally:
             await client.close()
 
