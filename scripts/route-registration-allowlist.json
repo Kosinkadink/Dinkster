@@ -1,12 +1,8 @@
 {
   "files": {
-    "packages/dinkster-server/src/dinkster_server/app.py": 1,
     "packages/dinkster-server/src/dinkster_server/lookups.py": 1,
     "packages/dinkster-server/src/dinkster_server/pack_functions.py": 1,
     "packages/dinkster-server/src/dinkster_server/pack_surfaces.py": 3,
-    "src/dinkster/activation.py": 2,
-    "src/dinkster/generation_api.py": 9,
-    "src/dinkster/pack_install_api.py": 5,
-    "src/dinkster/reload_api.py": 2
+    "src/dinkster/generation_api.py": 9
   }
 }

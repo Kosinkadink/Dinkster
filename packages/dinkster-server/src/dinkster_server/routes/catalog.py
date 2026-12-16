@@ -291,15 +291,6 @@ async def pack_static(request: web.Request, *, params: PackStaticParams) -> web.
 
 
 @routes.get(
-    "/api/packs/{packId}/settings", audience={"frontend"}, capability=None, params=PackParams
-)
-async def pack_settings(request: web.Request, *, params: PackParams) -> web.Response:
-    from ..app import handle_pack_settings_get
-
-    return await handle_pack_settings_get(request, params)
-
-
-@routes.get(
     "/api/packs/{packId}/blueprints/{blueprintId}",
     audience={"frontend"},
     capability=None,
