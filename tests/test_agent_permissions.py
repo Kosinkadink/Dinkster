@@ -17,7 +17,6 @@ from dinkster_server import (
 from dinkster_server.auth import (
     AGENT_PERMISSION_DEFAULTS,
     add_principal_routes,
-    handle_ws_ticket,
     install_auth,
 )
 
@@ -156,7 +155,12 @@ def test_permission_management_and_runtime_toggle_flow() -> None:
         authenticator = _authenticator()
         store = PrincipalPermissionStore()
         app = web.Application()
-        install_auth(app, authenticator, permission_store=store)
+        install_auth(
+            app,
+            authenticator,
+            permission_store=store,
+            route_capabilities={("PUT", "/api/settings/probe"): "settings:write"},
+        )
         add_principal_routes(app, authenticator, store)
 
         async def write_setting(_: web.Request) -> web.Response:
@@ -258,7 +262,12 @@ def test_helper_permissions_observe_peer_changes_and_refuse_stale_http_edits(
             store = PrincipalPermissionStore(helper)
             app = web.Application()
             authenticator = _authenticator()
-            install_auth(app, authenticator, permission_store=store)
+            install_auth(
+                app,
+                authenticator,
+                permission_store=store,
+                route_capabilities={("PUT", "/api/settings/probe"): "settings:write"},
+            )
             add_principal_routes(app, authenticator, store)
 
             async def probe(request: web.Request) -> web.Response:
@@ -364,7 +373,6 @@ def test_websocket_ticket_applies_current_mask_to_original_token_grants() -> Non
             await response.close()
             return response
 
-        app.router.add_post("/api/auth/ws-ticket", handle_ws_ticket)
         app.router.add_get("/api/events", websocket)
         client = TestClient(TestServer(app))
         await client.start_server()
