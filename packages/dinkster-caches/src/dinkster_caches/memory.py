@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from collections.abc import AsyncGenerator, Callable, Iterable, Iterator, Mapping
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Callable, Generator, Iterable, Iterator, Mapping
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from functools import partial
 from typing import Any, Protocol, cast
 
 from dinkster_assets.value import value_asset_references
-from dinkster_memory import PressureSignal, system_memory_snapshot
+from dinkster_memory import LARGE_RESULT_BYTES, PressureSignal
 from dinkster_protocol import CachedResult, CacheKey
 from dinkster_values import (
     COST_META_KEY,
@@ -101,16 +102,21 @@ class SpillPolicy(Protocol):
 
 
 class MemoryLRUCache:
-    """RAM-budgeted LRU of execution results.
+    """LRU of execution results, shed by the memory governor's RAM rule.
 
-    The budget limits the entries the cache keeps. An evicted entry that is
-    not on disk yet leaves through its spill policy's writer and stays
-    readable until it is written, so admission never waits for a disk write.
-    Entries waiting for that write are limited to one budget: an admission
-    that would queue more than that is declined, and its result is used by
-    its run but not cached. A single entry larger than the budget may still
-    queue when nothing else waits. RAM held by the cache therefore stays
-    under its budget plus the larger of the budget and one result.
+    ``max_bytes`` optionally caps the RAM the kept entries cost. An evicted
+    entry that is not on disk yet leaves through its spill policy's writer
+    and stays readable until it is written, so admission never waits for a
+    disk write. Under a cap, entries waiting for that write are limited to
+    one cap: an admission that would queue more than that is declined, and
+    its result is used by its run but not cached. A single entry larger than
+    the cap may still queue when nothing else waits. RAM held by the cache
+    therefore stays under its cap plus the larger of the cap and one result.
+
+    Entries a running job, or the job that ended last, looked up or stored
+    are in use (``run_scope``); shedding takes the others first. Keys hash
+    input values, so a run cannot name its later entries up front; the last
+    run's keys stand in for them when a workflow runs again.
     """
 
     cache_layer = "memory"
@@ -118,12 +124,15 @@ class MemoryLRUCache:
     def __init__(self, max_entries: int = 1024, *, max_bytes: int | None = None) -> None:
         if max_entries < 1:
             raise ValueError("max_entries must be >= 1")
-        if max_bytes is None:
-            max_bytes = system_memory_snapshot().effective_total_bytes // 8
-        if max_bytes < 0:
+        if max_bytes is not None and max_bytes < 0:
             raise ValueError("max_bytes must be >= 0")
         self._max_entries = max_entries
         self._max_bytes = max_bytes
+        self._runs: list[set[CacheKey]] = []
+        self._last_run: set[CacheKey] = set()
+        self._run_keys: ContextVar[set[CacheKey] | None] = ContextVar(
+            "dinkster_memory_cache_run_keys", default=None
+        )
         self._entries: OrderedDict[CacheKey, CachedResult] = OrderedDict()
         # Evicted entries waiting for their disk write, oldest first.
         self._leaving: OrderedDict[CacheKey, tuple[CachedResult, asyncio.Future[None]]] = (
@@ -138,8 +147,37 @@ class MemoryLRUCache:
         self.misses = 0
 
     @property
-    def max_bytes(self) -> int:
+    def max_bytes(self) -> int | None:
         return self._max_bytes
+
+    async def set_max_bytes(self, max_bytes: int | None) -> None:
+        """Change the RAM cap; a lower cap evicts down to it at once."""
+        if max_bytes is not None and max_bytes < 0:
+            raise ValueError("max_bytes must be >= 0")
+        async with self._mutation_lock:
+            self._max_bytes = max_bytes
+            kept = OrderedDict(self._entries)
+            victims = self._over_limits(kept)
+            self._entries = kept
+            self._evict(victims)
+
+    @contextmanager
+    def run_scope(self) -> Generator[None]:
+        """Mark the entries this context looks up or stores as in use until it exits."""
+        keys = set[CacheKey]()
+        self._runs.append(keys)
+        token = self._run_keys.set(keys)
+        try:
+            yield
+        finally:
+            self._run_keys.reset(token)
+            self._runs.remove(keys)
+            self._last_run = keys
+
+    def _use(self, key: CacheKey) -> None:
+        keys = self._run_keys.get()
+        if keys is not None:
+            keys.add(key)
 
     @asynccontextmanager
     async def hold_asset_references(self, registry: TypeRegistry) -> AsyncGenerator[frozenset[str]]:
@@ -163,15 +201,21 @@ class MemoryLRUCache:
             raise ValueError("memory cache already has an asset reference publisher")
         self._invalidate_asset_references = invalidate
 
-    def set_spill_policy(self, policy: SpillPolicy) -> None:
-        """Bind the one policy that persists this layer's entries.
+    def set_spill_policy(self, policy: SpillPolicy | None) -> None:
+        """Bind the one policy that persists this layer's entries, or None
+        to stop persisting them.
 
         Admission and eviction tell the policy and return. An evicted entry
         the policy has not written yet stays readable until its write
-        succeeds; the next admission or shed retries a failed write."""
-        if self._spill is not None:
+        succeeds; the next admission or shed retries a failed write. Without
+        a policy, evicted entries are dropped, including those still waiting
+        for a write."""
+        if self._spill is not None and policy is not None:
             raise ValueError("memory cache already belongs to a spill policy")
         self._spill = policy
+        if policy is None:
+            self._leaving.clear()
+            self._clean.clear()
 
     def mark_clean(self, key: CacheKey, entry: CachedResult) -> None:
         """Record that ``entry`` is persisted, if it is still the held entry."""
@@ -179,6 +223,7 @@ class MemoryLRUCache:
             self._clean.add(key)
 
     async def get(self, key: CacheKey) -> CachedResult | None:
+        self._use(key)
         entry = self._entries.get(key)
         if entry is not None:
             self._entries.move_to_end(key)
@@ -199,6 +244,7 @@ class MemoryLRUCache:
 
     async def _put(self, key: CacheKey, outputs: Mapping[str, Value], *, persisted: bool) -> None:
         entry = CachedResult(outputs)
+        self._use(key)
         generation = self._generation
         async with self._mutation_lock:
             if generation != self._generation:
@@ -228,19 +274,10 @@ class MemoryLRUCache:
     def _eviction_victims(
         self, kept: OrderedDict[CacheKey, CachedResult], clean: set[CacheKey]
     ) -> dict[CacheKey, CachedResult] | None:
-        """Remove LRU victims from ``kept`` until it fits the budget and the
-        entry cap. None when their writes would overfill the write backlog."""
-        victims: dict[CacheKey, CachedResult] = {}
-        while (
-            _values_cost((value for entry in kept.values() for value in entry.values()), "ram")
-            > self._max_bytes
-        ):
-            victim = next(k for k, v in kept.items() if entry_cost(v, "ram") > 0)
-            victims[victim] = kept.pop(victim)
-        while len(kept) > self._max_entries:
-            victim = next(iter(kept))
-            victims[victim] = kept.pop(victim)
-        if self._spill is not None and self._leaving:
+        """Remove LRU victims from ``kept`` until it fits the cap and the
+        entry limit. None when their writes would overfill the write backlog."""
+        victims = self._over_limits(kept)
+        if self._max_bytes is not None and self._spill is not None and self._leaving:
             queued = (
                 value
                 for entry in (
@@ -251,6 +288,22 @@ class MemoryLRUCache:
             )
             if _values_cost(queued, "ram") > self._max_bytes:
                 return None
+        return victims
+
+    def _over_limits(
+        self, kept: OrderedDict[CacheKey, CachedResult]
+    ) -> dict[CacheKey, CachedResult]:
+        victims: dict[CacheKey, CachedResult] = {}
+        if self._max_bytes is not None:
+            while (
+                _values_cost((value for entry in kept.values() for value in entry.values()), "ram")
+                > self._max_bytes
+            ):
+                victim = next(k for k, v in kept.items() if entry_cost(v, "ram") > 0)
+                victims[victim] = kept.pop(victim)
+        while len(kept) > self._max_entries:
+            victim = next(iter(kept))
+            victims[victim] = kept.pop(victim)
         return victims
 
     def _evict(self, victims: Mapping[CacheKey, CachedResult]) -> list[asyncio.Future[None]]:
@@ -333,10 +386,12 @@ class MemoryLRUCache:
         return _values_cost((value for entry in self._held() for value in entry.values()), device)
 
     async def shed(self, pressure: PressureSignal) -> int:
-        """Evict LRU-first until the pressure is met or nothing costed
-        remains, and return once the victims are out of memory. Entries
-        already waiting for their disk write go first. Only the governor
-        calls this (hazard H13)."""
+        """Evict until the pressure is met or nothing it allows remains, and
+        return once the victims are out of memory. Entries already waiting
+        for their disk write go first, then entries no running job uses,
+        then, as ``pressure.running`` allows, entries in use: the large ones
+        first. Each group goes oldest first. Only the governor calls this
+        (hazard H13)."""
         device = pressure.device
         async with self._mutation_lock:
             self._retry_failed_writes()
@@ -350,13 +405,23 @@ class MemoryLRUCache:
                     planned += cost
                     victims[key] = entry
                     writes.append(written)
-            # Oldest first; zero-cost entries cannot relieve this device.
-            for key, entry in self._entries.items():
+            # Zero-cost entries cannot relieve this device.
+            costed = [
+                (key, entry, cost)
+                for key, entry in self._entries.items()
+                if (cost := entry_cost(entry, device)) > 0
+            ]
+            in_use = self._last_run.union(*self._runs)
+            order = [item for item in costed if item[0] not in in_use]
+            if pressure.running != "none":
+                order += [i for i in costed if i[0] in in_use and i[2] >= LARGE_RESULT_BYTES]
+            if pressure.running == "any":
+                order += [i for i in costed if i[0] in in_use and i[2] < LARGE_RESULT_BYTES]
+            for key, entry, cost in order:
                 if planned >= pressure.bytes_needed:
                     break
-                if (cost := entry_cost(entry, device)) > 0:
-                    planned += cost
-                    victims[key] = entry
+                planned += cost
+                victims[key] = entry
             for key in victims:
                 self._entries.pop(key, None)
             writes += self._evict({k: v for k, v in victims.items() if k not in self._leaving})

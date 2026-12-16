@@ -4315,6 +4315,12 @@ class Engine:
         try:
             if runtime.run_context is not None:
                 run_context.enter_context(runtime.run_context(run_id))
+            # Results this run looks up or stores are shed after idle ones.
+            run_scope = getattr(self._cache, "run_scope", None)
+            if callable(run_scope):
+                run_context.enter_context(
+                    cast("contextlib.AbstractContextManager[None]", run_scope())
+                )
             # One elaboration pass per run (hazard H10): the SAME effective map
             # feeds validation, cache keys, and invocations, so what validation
             # approved is exactly what executes - no re-elaboration anywhere.

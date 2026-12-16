@@ -34,6 +34,7 @@ import asyncio
 import contextlib
 import errno
 import json
+import logging
 import os
 import threading
 import time
@@ -73,6 +74,7 @@ from .wire import (
 )
 
 DEFAULT_DISK_CACHE_BYTES = 10 * GIBIBYTE
+_log = logging.getLogger("dinkster.caches.disk")
 DEFAULT_MAX_BYTES = DEFAULT_DISK_CACHE_BYTES
 
 _ROOT_LOCKS_GUARD = threading.Lock()
@@ -119,6 +121,13 @@ def _exclusive_file_lock(path: Path) -> Generator[None, None, None]:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+def clear_disk_cache(store: DiskCacheStore) -> None:
+    """Remove everything ``store`` holds and log how much that was."""
+    removed = store.used_bytes()
+    store.clear()
+    _log.info("removed %d bytes of execution cache from %s", removed, store.root)
+
+
 class DiskCacheStore:
     cache_layer = "disk"
 
@@ -158,6 +167,17 @@ class DiskCacheStore:
     @property
     def max_bytes(self) -> int:
         return self._max_bytes
+
+    def set_max_bytes(self, max_bytes: int) -> None:
+        """Change the budget; a lower budget evicts down to it at once."""
+        if max_bytes < 1:
+            raise ValueError("max_bytes must be >= 1")
+        self._max_bytes = max_bytes
+        self._with_lock(self._trim)
+
+    def used_bytes(self) -> int:
+        """Bytes the store's entries and payloads occupy now."""
+        return self._with_lock(lambda: self._disk_usage(self._manifests()))
 
     def _entry_path(self, key: CacheKey) -> Path:
         return self._entries_dir / (stable_hash([key.encode("utf-8")]) + ".json")

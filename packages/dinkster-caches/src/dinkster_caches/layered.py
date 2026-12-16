@@ -19,7 +19,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Generator, Mapping
 from contextvars import ContextVar
 from dataclasses import replace
 from itertools import pairwise
@@ -53,7 +53,9 @@ class _DiskWriter:
     must return memory before it reports it freed.
     """
 
-    def __init__(self, memory: MemoryLRUCache, disk: DiskCacheStore, defer_min_bytes: int) -> None:
+    def __init__(
+        self, memory: MemoryLRUCache, disk: DiskCacheStore, defer_min_bytes: int | None
+    ) -> None:
         self._memory = memory
         self._disk = disk
         self._defer_min_bytes = defer_min_bytes
@@ -69,9 +71,14 @@ class _DiskWriter:
 
     def admitted(self, key: CacheKey, entry: CachedResult) -> None:
         cost = entry_cost(entry, "ram")
+        defer_min_bytes = (
+            self._disk.max_bytes // EAGER_WRITE_BUDGET_SHARE
+            if self._defer_min_bytes is None
+            else self._defer_min_bytes
+        )
         self._pending.pop(key, None)
         # Entries that declare no cost are small bookkeeping values.
-        self._pending[key] = (entry, cost == 0 or cost < self._defer_min_bytes)
+        self._pending[key] = (entry, cost == 0 or cost < defer_min_bytes)
         self._start()
 
     def withdrawn(self, key: CacheKey, entry: CachedResult) -> None:
@@ -148,29 +155,30 @@ class _DiskWriter:
 
 
 class LayeredCache:
-    def __init__(self, *layers: CacheStore, disk_spill_min_bytes: int | None = None) -> None:
+    def __init__(
+        self,
+        *layers: CacheStore,
+        disk_spill_min_bytes: int | None = None,
+        disk_enabled: bool = True,
+    ) -> None:
         """``disk_spill_min_bytes`` is the RAM cost from which an entry waits
         for eviction before it is written; by default a fixed share of the
-        disk layer's budget."""
+        disk layer's budget. ``disk_enabled`` False starts with the disk
+        layers turned off (``set_disk_enabled``)."""
         if not layers:
             raise ValueError("LayeredCache requires at least one layer")
         if disk_spill_min_bytes is not None and disk_spill_min_bytes < 0:
             raise ValueError("disk_spill_min_bytes must be >= 0")
         self._layers = layers
+        self._disk_spill_min_bytes = disk_spill_min_bytes
+        self._disk_enabled = disk_enabled
         self._spill_disks: dict[MemoryLRUCache, DiskCacheStore] = {}
-        self._writers: list[_DiskWriter] = []
+        self._writers: dict[MemoryLRUCache, _DiskWriter] = {}
         for faster, slower in pairwise(layers):
             if isinstance(faster, MemoryLRUCache) and isinstance(slower, DiskCacheStore):
                 self._spill_disks[faster] = slower
-                writer = _DiskWriter(
-                    faster,
-                    slower,
-                    slower.max_bytes // EAGER_WRITE_BUDGET_SHARE
-                    if disk_spill_min_bytes is None
-                    else disk_spill_min_bytes,
-                )
-                self._writers.append(writer)
-                faster.set_spill_policy(writer)
+                if disk_enabled:
+                    self._attach_disk(faster, slower)
         self._key_locks: WeakValueDictionary[CacheKey, asyncio.Lock] = WeakValueDictionary()
         self._generation = 0
         self.hits = 0
@@ -184,9 +192,50 @@ class LayeredCache:
     def layers(self) -> tuple[CacheStore, ...]:
         return self._layers
 
+    def _attach_disk(self, memory: MemoryLRUCache, disk: DiskCacheStore) -> None:
+        writer = _DiskWriter(memory, disk, self._disk_spill_min_bytes)
+        self._writers[memory] = writer
+        memory.set_spill_policy(writer)
+
+    @property
+    def disk_enabled(self) -> bool:
+        return self._disk_enabled
+
+    def set_disk_enabled(self, enabled: bool) -> None:
+        """Turn the disk layers on or off. Off, lookups and stores pass them
+        by, results RAM evicts are dropped, and writes not made yet are
+        dropped with them; what the disk holds stays until its owner clears
+        it."""
+        if enabled == self._disk_enabled:
+            return
+        self._disk_enabled = enabled
+        for memory, disk in self._spill_disks.items():
+            if enabled:
+                self._attach_disk(memory, disk)
+            else:
+                self._writers.pop(memory).cancel()
+                memory.set_spill_policy(None)
+        # Lookups and stores already walking the layers stop.
+        self._generation += 1
+
+    @contextlib.contextmanager
+    def run_scope(self) -> Generator[None]:
+        """Mark the results a run looks up or stores as in use until it ends."""
+        with contextlib.ExitStack() as stack:
+            for layer in self._layers:
+                if isinstance(layer, MemoryLRUCache):
+                    stack.enter_context(layer.run_scope())
+            yield
+
+    async def set_max_bytes(self, max_bytes: int | None) -> None:
+        """Change every memory layer's RAM cap."""
+        for layer in self._layers:
+            if isinstance(layer, MemoryLRUCache):
+                await layer.set_max_bytes(max_bytes)
+
     async def flush(self) -> None:
         """Wait for the disk writes admitted so far, for shutdown and tests."""
-        for writer in self._writers:
+        for writer in list(self._writers.values()):
             await writer.flush()
 
     async def get(self, key: CacheKey) -> CachedResult | None:
@@ -195,6 +244,8 @@ class LayeredCache:
             for index, layer in enumerate(self._layers):
                 if generation != self._generation:
                     break
+                if not self._disk_enabled and isinstance(layer, DiskCacheStore):
+                    continue
                 hit = await layer.get(key)
                 if generation != self._generation:
                     break
@@ -228,6 +279,8 @@ class LayeredCache:
             for layer in self._layers:
                 if generation != self._generation:
                     return
+                if isinstance(layer, DiskCacheStore) and not self._disk_enabled:
+                    continue
                 if transient:
                     if isinstance(layer, MemoryLRUCache):
                         await layer.promote(key, entry)
@@ -249,7 +302,7 @@ class LayeredCache:
 
     def clear(self) -> int:
         self._generation += 1
-        for writer in self._writers:
+        for writer in self._writers.values():
             writer.cancel()
         dropped = 0
         for layer in self._layers:

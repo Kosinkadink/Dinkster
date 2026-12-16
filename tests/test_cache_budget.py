@@ -11,7 +11,12 @@ import pytest
 from dinkster_caches import DiskCacheStore, LayeredCache, MemoryLRUCache
 from dinkster_engine import Engine
 from dinkster_graph import Graph, GraphNode, Link
-from dinkster_memory import PressureSignal
+from dinkster_memory import (
+    MemoryGovernor,
+    PressureSignal,
+    RamHeadroom,
+    SystemMemorySnapshot,
+)
 from dinkster_protocol import CachedResult
 from dinkster_schema import (
     Input,
@@ -72,6 +77,58 @@ def test_ram_budget_evicts_lru_without_dropping_other_devices() -> None:
         assert await cache.shed(PressureSignal("vram:cuda:0", 50)) == 500
         assert cache.footprint("ram") == 90
         assert cache.footprint("vram:cuda:0") == 0
+
+    run_scenario(scenario())
+
+
+def test_ram_headroom_sheds_idle_results_then_running_ones_large_first() -> None:
+    """ComfyUI's RAM rule: an uncapped cache grows while RAM is free; under
+    the inactive threshold only results no run uses go, and under the
+    active threshold a run's large results go before its small ones, which
+    go before idle models."""
+    gib, mib = 1024**3, 1024**2
+
+    class Models:
+        held = gib
+
+        def footprint(self, device: str) -> int:
+            return self.held if device == "ram" else 0
+
+        async def shed(self, pressure: PressureSignal) -> int:
+            freed, self.held = self.held, 0
+            return freed
+
+    async def scenario() -> None:
+        available = 8 * gib
+
+        def reading() -> SystemMemorySnapshot:
+            return SystemMemorySnapshot(8 * gib, available, 8 * gib, available, ("test",))
+
+        governor = MemoryGovernor(system_memory=reading, ram_headroom=RamHeadroom(2 * gib, 4 * gib))
+        cache, models = MemoryLRUCache(), Models()
+        governor.register_shedder(cache, results=True)
+        governor.register_shedder(models, priority=10)
+        await cache.put("idle", entry(gib, text="idle"))
+        with cache.run_scope():
+            await cache.put("large", entry(600 * mib, text="large"))
+            await cache.put("small", entry(100 * mib, text="small"))
+            # Far past an eighth of RAM, but RAM is free.
+            assert await governor.relieve_ram() == 0
+            assert cache.footprint("ram") == gib + 700 * mib
+
+            # 1.5 GiB short of the inactive threshold: only the idle result goes.
+            available = int(2.5 * gib)
+            assert await governor.relieve_ram() == gib
+            assert (cache.footprint("ram"), models.held) == (700 * mib, gib)
+
+            # 0.5 GiB short of the active threshold: the large result covers it.
+            available = int(1.5 * gib)
+            assert await governor.relieve_ram() == 600 * mib
+            assert (cache.footprint("ram"), models.held) == (100 * mib, gib)
+
+            # Still short: the small result goes, then the idle models.
+            assert await governor.relieve_ram() == 100 * mib + gib
+            assert (cache.footprint("ram"), models.held) == (0, 0)
 
     run_scenario(scenario())
 
@@ -149,7 +206,6 @@ def test_budgeted_batch_workflow_matches_unbounded_output_and_peak_stays_bounded
         expected, _ = await run(batch_bytes * 4)
         actual, constrained = await run(batch_bytes)
         assert actual == expected
-        assert constrained.peak_ram <= constrained.max_bytes
         assert constrained.peak_ram == batch_bytes
 
     run_scenario(scenario())
