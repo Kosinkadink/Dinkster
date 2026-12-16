@@ -82,9 +82,34 @@ class ModelLicenseRules:
         connection = open_sqlite(self.path, timeout=10)
         connection.executescript(
             "CREATE TABLE IF NOT EXISTS rules (id INTEGER PRIMARY KEY CHECK(id=1), "
-            "revision INTEGER NOT NULL, actions TEXT NOT NULL, changed_by TEXT);"
+            "revision INTEGER NOT NULL, actions TEXT NOT NULL);"
             "CREATE TABLE IF NOT EXISTS bindings (identity TEXT PRIMARY KEY, source TEXT NOT NULL);"
         )
+        if connection.execute("PRAGMA user_version").fetchone()[0] < 2:
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                if connection.execute("PRAGMA user_version").fetchone()[0] < 2:
+                    row = connection.execute("SELECT actions FROM rules WHERE id=1").fetchone()
+                    if row:
+                        saved = json.loads(row[0])
+                        migrated = {
+                            category: "allow" if action == "warn" else action
+                            for category, action in saved.items()
+                        }
+                        if migrated != saved:
+                            connection.execute(
+                                "UPDATE rules SET revision=revision+1, actions=? WHERE id=1",
+                                (json.dumps(migrated, sort_keys=True),),
+                            )
+                    connection.execute("DROP TABLE IF EXISTS acknowledgements")
+                    connection.execute("PRAGMA user_version=2")
+        if connection.execute("PRAGMA user_version").fetchone()[0] < 3:
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                if connection.execute("PRAGMA user_version").fetchone()[0] < 3:
+                    # Who last changed the rules; rules saved before this was kept say nobody.
+                    connection.execute("ALTER TABLE rules ADD COLUMN changed_by TEXT")
+                    connection.execute("PRAGMA user_version=3")
         return connection
 
     def settings(self) -> dict[str, object]:
