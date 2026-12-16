@@ -127,6 +127,35 @@ def test_memory_databases_are_private_and_never_persist(
     assert list(tmp_path.iterdir()) == []
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows native filenames")
+@pytest.mark.parametrize("kind", ["unc", "extended", "extended-unc"])
+def test_sqlite_windows_paths_preserve_open_modes(tmp_path: Path, kind: str) -> None:
+    local = tmp_path / "database # percent %.sqlite"
+    unc = "\\\\localhost\\" + local.drive[0] + "$\\" + str(local.relative_to(local.anchor))
+    filename = {
+        "unc": unc,
+        "extended": "\\\\?\\" + str(local),
+        "extended-unc": "\\\\?\\UNC\\" + unc[2:],
+    }[kind]
+    with closing(open_sqlite(filename)) as connection:
+        connection.execute("CREATE TABLE items (value TEXT)")
+        connection.execute("INSERT INTO items VALUES ('network bytes')")
+        connection.commit()
+    assert local.is_file()
+    for immutable in (False, True):
+        with closing(
+            open_sqlite(Path(filename).resolve(), mode="ro", immutable=immutable)
+        ) as reader:
+            assert reader.execute("SELECT value FROM items").fetchall() == [("network bytes",)]
+            with pytest.raises(sqlite3.OperationalError, match="readonly"):
+                reader.execute("INSERT INTO items VALUES ('refused')")
+    with closing(open_sqlite(filename, mode="rw")) as writer:
+        writer.execute("INSERT INTO items VALUES ('second')")
+        writer.commit()
+    with closing(open_sqlite(local)) as reader:
+        assert reader.execute("SELECT count(*) FROM items").fetchone() == (2,)
+
+
 def test_native_lock_excludes_another_process_and_supports_shared_readers(tmp_path: Path) -> None:
     path = tmp_path / "gate"
     command = [

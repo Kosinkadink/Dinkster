@@ -293,7 +293,7 @@ class ProvenanceStore:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         try:
             tmp.write_text(serialized, "utf-8")
-            replace_file(tmp, self._path)
+            replace_file(tmp, self._path, durable=False)
         except OSError:
             with contextlib.suppress(OSError):
                 tmp.unlink()

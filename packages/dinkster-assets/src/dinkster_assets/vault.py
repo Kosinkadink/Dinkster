@@ -169,7 +169,7 @@ class VaultWriter:
                 raise AssetPublicationError("asset publication metadata is unavailable") from exc
         self._target.parent.mkdir(parents=True, exist_ok=True)
         try:
-            replace_file(self._tmp, self._target)
+            replace_file(self._tmp, self._target, durable=False)
         except OSError as exc:
             self._discard()
             # A racing ingest of the same content already landed identical

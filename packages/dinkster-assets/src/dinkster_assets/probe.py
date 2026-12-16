@@ -139,7 +139,7 @@ def probe_cached(
                 pending.flush()
                 os.fsync(pending.fileno())
                 pending.close()
-                replace_file(temporary, target)
+                replace_file(temporary, target, durable=False)
             finally:
                 temporary.unlink(missing_ok=True)
         return metadata

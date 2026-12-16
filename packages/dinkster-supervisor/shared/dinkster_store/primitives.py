@@ -11,6 +11,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, Literal, cast
+from urllib.parse import quote
 
 if TYPE_CHECKING:
     import sqlite3
@@ -144,7 +145,17 @@ def open_sqlite(
             raise ValueError("in-memory databases require mode='rwc'")
         uri = ":memory:"
     else:
-        uri = Path(path).absolute().as_uri() + f"?mode={mode}"
+        filename = str(Path(path).absolute())
+        if os.name == "nt":
+            if filename.startswith("\\\\?\\UNC\\"):
+                filename = "\\\\" + filename[8:]
+            elif filename.startswith("\\\\?\\"):
+                filename = filename[4:]
+            filename = filename.replace("\\", "/")
+            if not filename.startswith("/"):
+                filename = "/" + filename
+        # Keep UNC hosts in the path, not SQLite's restricted URI authority.
+        uri = "file://" + quote(filename, safe="/:") + f"?mode={mode}"
     if immutable:
         uri += "&immutable=1"
     connection = sqlite3.connect(

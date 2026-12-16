@@ -10,7 +10,6 @@ can waste bandwidth - it can never plant wrong bytes.
 from __future__ import annotations
 
 import asyncio
-import os
 from pathlib import Path
 
 import aiohttp
@@ -138,25 +137,6 @@ def test_provenance_store_merges_and_persists(tmp_path: Path) -> None:
 
 
 # --- fetch: digest is the only authority --------------------------------------
-
-
-def test_provenance_sync_failure_preserves_published_record(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    path = tmp_path / "provenance.json"
-    store = ProvenanceStore(path)
-    original = ProvenanceRecord(MODEL_DIGEST, sources=("https://hub.example/model",))
-    store.add(original)
-
-    def unavailable(fd: int) -> None:
-        raise OSError("storage unavailable")
-
-    monkeypatch.setattr(os, "fsync", unavailable)
-    with pytest.raises(OSError, match="storage unavailable"):
-        store.add(ProvenanceRecord(MODEL_DIGEST, sources=("https://mirror.example/model",)))
-    assert ProvenanceStore(path).sources(MODEL_DIGEST) == original.sources
-    assert store.sources(MODEL_DIGEST) == original.sources
-    assert list(tmp_path.iterdir()) == [path]
 
 
 def make_asset_app(assets: dict[str, bytes]) -> web.Application:

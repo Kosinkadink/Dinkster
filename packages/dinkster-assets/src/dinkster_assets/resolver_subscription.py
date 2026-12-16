@@ -881,7 +881,7 @@ class ResolverSubscriptionStore:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         try:
             tmp.write_bytes(encoded)
-            replace_file(tmp, self._path)
+            replace_file(tmp, self._path, durable=False)
         except OSError:
             with contextlib.suppress(OSError):
                 tmp.unlink()

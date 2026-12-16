@@ -410,7 +410,7 @@ class PublicAcquisitionReceiptStore:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         try:
             temporary.write_text(serialized, "utf-8")
-            replace_file(temporary, self._path)
+            replace_file(temporary, self._path, durable=False)
         except OSError:
             with contextlib.suppress(OSError):
                 temporary.unlink()
