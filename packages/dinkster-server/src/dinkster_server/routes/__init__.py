@@ -15,10 +15,12 @@ from dinkster_shared_routes.projects import routes as project_routes
 from dinkster_store.http_endpoints import Routes
 
 from . import (
+    assets,
     catalog,
     execution,
     health,
     identity,
+    local_uploads,
     memory,
     models,
     mounts,
@@ -30,6 +32,7 @@ from . import (
 )
 
 ENGINE_ROUTES: tuple[Routes, ...] = (
+    assets.routes,
     catalog.routes,
     catalog.choice_routes,
     catalog.template_routes,
@@ -58,3 +61,6 @@ ENGINE_ROUTES: tuple[Routes, ...] = (
     runtime_settings.security_routes,
     storage_cleanup.routes,
 )
+
+# This listener is direct loopback only, separate from the engine's HTTP address.
+LOCAL_UPLOAD_ROUTES: tuple[Routes, ...] = (local_uploads.proof_routes,)
