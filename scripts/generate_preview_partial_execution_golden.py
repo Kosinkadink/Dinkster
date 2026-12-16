@@ -279,7 +279,7 @@ async def _region_case() -> dict[str, object]:
     events: list[EngineEvent] = []
     engine = _engine(events)
     region = RegionNode(
-        kind="map",
+        kind="repeat",
         body=Graph(
             {
                 "add": GraphNode(
