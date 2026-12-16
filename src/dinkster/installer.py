@@ -66,7 +66,7 @@ from dinkster_security.documents import Release as SecurityRelease
 from dinkster_security.host import SecurityHost
 from dinkster_security.policy import Artifact as SecurityArtifact
 from dinkster_store import object_entries, object_path, pack_archive_path, pack_label
-from dinkster_store.primitives import replace_file
+from dinkster_store.primitives import LockIdentityError, replace_file
 from dinkster_workers import (
     PackManifest,
     detect_accelerator,
@@ -693,6 +693,12 @@ class Installer:
                 yield
         except StoreLockTimeout as exc:
             raise InstallError(str(exc)) from None
+        except LockIdentityError as exc:
+            raise InstallError(
+                f"Cannot lock the install store: {exc.path} is not an ordinary file, "
+                "is a link, or has a second name. "
+                "Close Dinkster, delete that file, and try again."
+            ) from None
 
     @property
     def artifacts_dir(self) -> Path:

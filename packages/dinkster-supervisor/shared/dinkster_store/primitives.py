@@ -17,6 +17,14 @@ if TYPE_CHECKING:
     import sqlite3
 
 
+class LockIdentityError(OSError):
+    """A lock path does not identify an ordinary file with exactly one name."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        super().__init__(f"{path}: lock identity must be a regular single-link file")
+
+
 def _windows_file_api() -> Any:
     import ctypes
     from ctypes import wintypes
@@ -274,7 +282,12 @@ def lock_file(
     else:
         import fcntl
 
-        fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | (0 if existing else os.O_CREAT), 0o600)
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | (0 if existing else os.O_CREAT), 0o600)
+        except OSError as error:
+            if error.errno == errno.ELOOP:
+                raise LockIdentityError(path) from None
+            raise
     with os.fdopen(fd, "r+b", buffering=0) as handle:
         info = os.fstat(handle.fileno())
         if (
@@ -282,7 +295,7 @@ def lock_file(
             or info.st_nlink != 1
             or getattr(info, "st_file_attributes", 0) & 0x400
         ):
-            raise OSError(f"{path}: lock identity must be a regular single-link file")
+            raise LockIdentityError(path)
         deadline = None if timeout is None else time.monotonic() + timeout
         nonblocking = deadline is not None or on_contention is not None
         while True:
