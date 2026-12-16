@@ -9,7 +9,11 @@ import sys
 import tempfile
 from pathlib import Path
 
-from dinkster_store.primitives import open_sqlite
+if __name__ == "__main__" and not __package__:
+    # The private interpreter has no tools installed; use this tools copy.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "shared"))
+
+from dinkster_store.primitives import open_sqlite  # noqa: E402
 
 
 def check(expected_base: Path | None = None) -> None:
