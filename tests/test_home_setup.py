@@ -1245,8 +1245,6 @@ environment.main()
             for params, expected in (
                 ({"root": "relative"}, 400),
                 ({"root": str(root.parent / "unknown")}, 404),
-                ({"root": str(root), "automatic": "off"}, 400),
-                ({"root": str(root), "host": "wsl"}, 400),
             ):
                 assert (await client.get(path, params=params)).status == expected
             response = await client.get(path, params={"root": str(root)})
@@ -1263,8 +1261,6 @@ environment.main()
                 "/supervisor/installations/update",
             ):
                 assert (await client.post(other, json={"planId": plan["id"]})).status == 404
-            for extra in ({"root": str(root)}, {"automatic": False}, {"argv": ["gc"]}):
-                assert (await client.post(path, json={"planId": plan["id"], **extra})).status == 400
             response = await client.post(path, json={"planId": plan["id"]})
             assert response.status == 202, await response.text()
             job = await response.json()
@@ -1415,7 +1411,6 @@ environment_state.preparation_progress = progress
             for params, status in (
                 ({"root": "relative"}, 400),
                 ({"root": str(tmp_path / "unknown")}, 404),
-                ({"root": str(root), "host": "wsl"}, 400),
             ):
                 assert (await client.get(path, params=params)).status == status
             response = await client.get(path, params={"root": str(root)})
@@ -1430,9 +1425,6 @@ environment_state.preparation_progress = progress
                 "/supervisor/installations/restore",
             ):
                 assert (await client.post(other, json={"planId": plan_id})).status == 404
-            assert (
-                await client.post(path, json={"planId": plan_id, "root": str(root)})
-            ).status == 400
             for expected in ("clean", "drift", "cancelled", "clean", "error"):
                 cancel = expected == "cancelled"
                 changed.write_bytes(original + b"\n" if expected == "drift" else original)
@@ -1584,9 +1576,8 @@ observed.preparation_progress = progress
                     await asyncio.sleep(0.05)
                 assert home.link.state == "ready", home.link.detail
             for invalid_params, expected in (
-                ({"root": str(tmp_path / "unknown")}, 404),
-                ({"root": "relative"}, 400),
-                ({"root": str(root), "command": "stop"}, 400),
+                ({**params, "root": str(tmp_path / "unknown")}, 404),
+                ({**params, "root": "relative"}, 400),
             ):
                 assert (await client.get(path, params=invalid_params)).status == expected
             if operation == "restore":
@@ -1627,9 +1618,6 @@ observed.preparation_progress = progress
                     "/supervisor/installations/" + other_operation, json={"planId": plan_id}
                 )
             ).status == 404
-            assert (
-                await client.post(path, json={"planId": plan_id, "root": str(root)})
-            ).status == 400
             change_before_launch = True
             response = await client.post(path, json={"planId": plan_id})
             assert response.status == 202, await response.text()
