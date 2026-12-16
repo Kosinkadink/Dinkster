@@ -85,17 +85,12 @@ class ImportFileBody:
 
 @dataclass(frozen=True)
 class ImportFileQuery:
-    # Keep cardinality validation in the import operation: NDJSON consumers
-    # receive a failed result event after the response stream starts.
-    scope: list[str] = field(default_factory=list[str])
-    name: list[str] = field(default_factory=list[str])
-    kind: list[str] | None = None
-    project: list[str] | None = None
-    mount: list[str] | None = None
-    folder: list[str] | None = None
-    extra: dict[str, list[str]] = field(
-        default_factory=dict[str, list[str]], metadata={"query_extra": True}
-    )
+    scope: str
+    name: str
+    kind: str | None = None
+    project: str | None = None
+    mount: str | None = None
+    folder: str | None = None
 
 
 @dataclass(frozen=True)

@@ -2421,7 +2421,7 @@ def test_mount_access_updates_refuse_stale_and_selected_then_persist(
                 "/api/mounts/first/access", json={"mode": "read", "revision": revision}
             )
             assert refused.status == 409
-            assert "replacement" in (await refused.json())["message"]
+            assert (await refused.json())["error"] == "replacement-output-required"
             response = await client.put(
                 "/api/mounts/second/access", json={"mode": "read", "revision": revision}
             )
@@ -2436,6 +2436,7 @@ def test_mount_access_updates_refuse_stale_and_selected_then_persist(
                 "/api/mounts/second/access", json={"mode": "readwrite", "revision": revision}
             )
             assert stale.status == 409
+            assert (await stale.json())["error"] == "stale-mount-revision"
             persisted = (
                 MountConfiguration.load(helper).mounts
                 if helper is not None
@@ -2478,6 +2479,9 @@ def test_mount_access_updates_refuse_stale_and_selected_then_persist(
                 "/api/mounts/second/access", json={"mode": "read", "revision": revision}
             )
             assert refused.status == 409
+            assert (await refused.json())["error"] == (
+                "stale-mount-revision" if shared else "mount-settings-restart-required"
+            )
             persisted = (
                 MountConfiguration.load(helper).mounts
                 if helper is not None
@@ -3392,8 +3396,12 @@ def test_native_file_import_copies_with_upload_policy_and_operator_authority(
                         events = [json.loads(line) for line in (await response.text()).splitlines()]
                         assert events[-1]["type"] == "result"
                         assert events[-1]["status"] == 413
+                        refusal = events[-1]["body"]
                     else:
                         assert response.status == 413, await response.text()
+                        refusal = await response.json()
+                    assert refusal["error"] == "too-large"
+                    assert isinstance(refusal["message"], str)
                     assert not (imports / native.name).exists()
                     assert library.vault.resolve(digest_bytes(body)) is None
                     assert native.read_bytes() == body
@@ -3429,17 +3437,22 @@ def test_native_file_import_copies_with_upload_policy_and_operator_authority(
                 if kind is not None:
                     assert store.media_grant("local", digest_bytes(body), kind) is not None
                 assert native.read_bytes() == body
-            if streaming:
+            for invalid_query in (
+                [("scope", "local"), ("name", "invalid.bin"), ("unknown", "value")],
+                [("scope", "local"), ("scope", "local"), ("name", "invalid.bin")],
+                [("scope", "local")],
+            ):
                 response = await client.post(
                     "/api/mounts/import-file",
-                    params={"scope": "local", "name": "invalid.bin", "unknown": "value"},
+                    params=invalid_query,
                     json={"path": str(small_source), "mediaType": "application/octet-stream"},
-                    headers={"Authorization": "Bearer operator", "Accept": "application/x-ndjson"},
+                    headers={
+                        "Authorization": "Bearer operator",
+                        **({"Accept": "application/x-ndjson"} if streaming else {}),
+                    },
                 )
-                events = [json.loads(line) for line in (await response.text()).splitlines()]
-                assert response.status == 200
-                assert len(events) == 1 and events[0]["type"] == "result"
-                assert events[0]["status"] == 400
+                assert response.status == 400
+                assert (await response.json())["error"] == "invalid-request"
                 assert not (imports / "invalid.bin").exists()
             response = await client.post(
                 "/api/mounts/import-file",
