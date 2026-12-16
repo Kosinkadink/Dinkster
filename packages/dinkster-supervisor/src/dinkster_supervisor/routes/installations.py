@@ -135,7 +135,11 @@ async def list_installations(request: web.Request) -> web.Response:
 
 
 @routes.put(
-    "/supervisor/installations/name", audience={"frontend"}, capability=None, body=InstallationName
+    "/supervisor/installations/name",
+    audience={"frontend"},
+    capability=None,
+    body=InstallationName,
+    strict=True,
 )
 async def rename(request: web.Request, *, body: InstallationName) -> web.Response:
     return await request.app[INSTALLATION_CONTROLS_KEY].rename(request, body)
@@ -146,13 +150,18 @@ async def rename(request: web.Request, *, body: InstallationName) -> web.Respons
     audience={"frontend"},
     capability=None,
     query=InstallationRoot,
+    strict=True,
 )
 async def facts(request: web.Request, *, query: InstallationRoot) -> web.Response:
     return await request.app[INSTALLATION_CONTROLS_KEY].facts(request, query.root)
 
 
 @routes.get(
-    "/supervisor/installations/space", audience={"frontend"}, capability=None, query=SpaceQuery
+    "/supervisor/installations/space",
+    audience={"frontend"},
+    capability=None,
+    query=SpaceQuery,
+    strict=True,
 )
 async def space(request: web.Request, *, query: SpaceQuery) -> web.Response:
     return await request.app[INSTALLATION_CONTROLS_KEY].space(request, query)
@@ -163,6 +172,7 @@ async def space(request: web.Request, *, query: SpaceQuery) -> web.Response:
     audience={"frontend"},
     capability=None,
     query=InstallationRoot,
+    strict=True,
 )
 async def usage(request: web.Request, *, query: InstallationRoot) -> web.Response:
     return await request.app[INSTALLATION_CONTROLS_KEY].usage(request, query.root)
@@ -173,6 +183,7 @@ async def usage(request: web.Request, *, query: InstallationRoot) -> web.Respons
     audience={"frontend"},
     capability=None,
     query=InstallationRoot,
+    strict=True,
 )
 async def history(request: web.Request, *, query: InstallationRoot) -> web.Response:
     return await request.app[INSTALLATION_CONTROLS_KEY].history(request, query.root)
@@ -183,13 +194,18 @@ async def history(request: web.Request, *, query: InstallationRoot) -> web.Respo
     audience={"frontend"},
     capability=None,
     body=InstallationRoot,
+    strict=True,
 )
 async def open_folder(request: web.Request, *, body: InstallationRoot) -> web.Response:
     return await request.app[INSTALLATION_CONTROLS_KEY].open_folder(request, body.root)
 
 
 @routes.get(
-    "/supervisor/installations/packs", audience={"frontend"}, capability=None, query=EngineQuery
+    "/supervisor/installations/packs",
+    audience={"frontend"},
+    capability=None,
+    query=EngineQuery,
+    strict=True,
 )
 async def packs(request: web.Request, *, query: EngineQuery) -> web.Response:
     return await request.app[INSTALLATION_CONTROLS_KEY].packs(request, query)
@@ -200,6 +216,7 @@ async def packs(request: web.Request, *, query: EngineQuery) -> web.Response:
     audience={"frontend"},
     capability=None,
     query=InstallationRoot,
+    strict=True,
 )
 async def sandbox(request: web.Request, *, query: InstallationRoot) -> web.Response:
     return await request.app[INSTALLATION_CONTROLS_KEY].sandbox(request, query.root, False)
@@ -210,13 +227,18 @@ async def sandbox(request: web.Request, *, query: InstallationRoot) -> web.Respo
     audience={"frontend"},
     capability=None,
     query=InstallationRoot,
+    strict=True,
 )
 async def sandbox_readiness(request: web.Request, *, query: InstallationRoot) -> web.Response:
     return await request.app[INSTALLATION_CONTROLS_KEY].sandbox(request, query.root, True)
 
 
 @routes.put(
-    "/supervisor/installations/sandbox", audience={"frontend"}, capability=None, body=SandboxChoice
+    "/supervisor/installations/sandbox",
+    audience={"frontend"},
+    capability=None,
+    body=SandboxChoice,
+    strict=True,
 )
 async def set_sandbox(request: web.Request, *, body: SandboxChoice) -> web.Response:
     return await request.app[INSTALLATION_CONTROLS_KEY].set_sandbox(request, body)
@@ -227,6 +249,7 @@ async def set_sandbox(request: web.Request, *, body: SandboxChoice) -> web.Respo
     audience={"frontend"},
     capability=None,
     query=PackQuery,
+    strict=True,
 )
 async def pack_internet(request: web.Request, *, query: PackQuery) -> web.Response:
     return await request.app[INSTALLATION_CONTROLS_KEY].pack_internet(request, query, None, False)
@@ -237,6 +260,7 @@ async def pack_internet(request: web.Request, *, query: PackQuery) -> web.Respon
     audience={"frontend"},
     capability=None,
     body=PackAddress,
+    strict=True,
 )
 async def allow_pack_internet(request: web.Request, *, body: PackAddress) -> web.Response:
     pack = PackQuery(body.root, body.pack, body.engine)
@@ -248,6 +272,7 @@ async def allow_pack_internet(request: web.Request, *, body: PackAddress) -> web
     audience={"frontend"},
     capability=None,
     query=PackAddress,
+    strict=True,
 )
 async def remove_pack_internet(request: web.Request, *, query: PackAddress) -> web.Response:
     pack = PackQuery(query.root, query.pack, query.engine)
@@ -255,7 +280,11 @@ async def remove_pack_internet(request: web.Request, *, query: PackAddress) -> w
 
 
 @routes.get(
-    "/supervisor/installations/git-refs", audience={"frontend"}, capability=None, query=GitAddress
+    "/supervisor/installations/git-refs",
+    audience={"frontend"},
+    capability=None,
+    query=GitAddress,
+    strict=True,
 )
 async def git_refs(request: web.Request, *, query: GitAddress) -> web.Response:
     return await request.app[INSTALLATION_CONTROLS_KEY].git_refs(query.address)
