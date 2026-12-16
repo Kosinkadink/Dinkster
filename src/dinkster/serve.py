@@ -3014,11 +3014,7 @@ def _serve(
             close_resolution_store()
             principal_permissions.close()
             if isinstance(exc, LockIdentityError):
-                raise SystemExit(
-                    f"Cannot lock the execution cache: {exc.path} is not an ordinary file, "
-                    "is a link, or has a second name. "
-                    "Close Dinkster, delete that file, and try again."
-                ) from None
+                raise SystemExit(str(exc)) from None
             raise
 
         if args.library_root:

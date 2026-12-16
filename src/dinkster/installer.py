@@ -691,14 +691,8 @@ class Installer:
         try:
             with hold_lock(self._content_root / ".lock", self._lock_timeout):
                 yield
-        except StoreLockTimeout as exc:
+        except (StoreLockTimeout, LockIdentityError) as exc:
             raise InstallError(str(exc)) from None
-        except LockIdentityError as exc:
-            raise InstallError(
-                f"Cannot lock the install store: {exc.path} is not an ordinary file, "
-                "is a link, or has a second name. "
-                "Close Dinkster, delete that file, and try again."
-            ) from None
 
     @property
     def artifacts_dir(self) -> Path:

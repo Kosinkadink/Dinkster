@@ -22,7 +22,10 @@ class LockIdentityError(OSError):
 
     def __init__(self, path: Path) -> None:
         self.path = path
-        super().__init__(f"{path}: lock identity must be a regular single-link file")
+        super().__init__(
+            f"Cannot lock {path}: it is not an ordinary file, is a link, or has a second name. "
+            "Close Dinkster, delete that file, and try again."
+        )
 
 
 def _windows_file_api() -> Any:

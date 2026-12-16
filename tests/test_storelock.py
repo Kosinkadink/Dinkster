@@ -92,7 +92,9 @@ def test_store_lock_rejects_a_shared_inode(tmp_path: Path) -> None:
     outside.write_bytes(b"unrelated")
     lock = tmp_path / ".lock"
     lock.hardlink_to(outside)
-    with pytest.raises(OSError, match="regular single-link") as refusal:
+    with pytest.raises(
+        OSError, match="it is not an ordinary file, is a link, or has a second name"
+    ) as refusal:
         with hold_lock(lock, timeout=0):
             pytest.fail("a store lock must not borrow another file's inode")
     assert isinstance(refusal.value, LockIdentityError)
@@ -110,7 +112,7 @@ def test_installer_explains_a_linked_store_lock_without_a_traceback(tmp_path: Pa
     lock = root / ".lock"
     lock.hardlink_to(outside)
     expected = (
-        f"Cannot lock the install store: {lock} is not an ordinary file, is a link, "
+        f"Cannot lock {lock}: it is not an ordinary file, is a link, "
         "or has a second name. Close Dinkster, delete that file, and try again."
     )
     with pytest.raises(InstallError) as refusal:

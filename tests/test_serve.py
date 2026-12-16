@@ -617,7 +617,7 @@ def test_startup_explains_a_linked_cache_lock_without_a_traceback(tmp_path: Path
     lock = cache / ".lock"
     lock.hardlink_to(outside)
     expected = (
-        f"Cannot lock the execution cache: {lock} is not an ordinary file, is a link, "
+        f"Cannot lock {lock}: it is not an ordinary file, is a link, "
         "or has a second name. Close Dinkster, delete that file, and try again."
     )
     result = subprocess.run(
