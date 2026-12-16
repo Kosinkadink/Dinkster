@@ -121,6 +121,7 @@ from dinkster_assets.probe import probe_cached
 from dinkster_image_document import decode_document
 from dinkster_protocol import AssetFolderContext, SavedArtifact
 from dinkster_schema.reporting import ImageDocumentArtifact
+from dinkster_store.http_endpoints import EndpointError
 from dinkster_values import (
     LATENT_UPLOAD_HEADROOM_BYTES,
     LATENT_UPLOAD_LIMIT_BYTES,
@@ -140,6 +141,7 @@ from .paging import decode_cursor, encode_cursor
 if TYPE_CHECKING:
     from .cleanup import CleanupPolicy, EngineReferences
     from .queue import Job
+    from .routes.mounts import ImportFileQuery
 
 __all__ = [
     "LIBRARY_KEY",
@@ -968,11 +970,11 @@ async def handle_transfer_upload(request: web.Request) -> web.Response:
 
 
 async def import_file(
-    request: web.Request, source: BinaryIO, media_type: str
+    request: web.Request, source: BinaryIO, media_type: str, query: ImportFileQuery
 ) -> web.StreamResponse:
     """Ingest a host-authorized open file using the upload publication contract."""
     if request.headers.get("Accept") != "application/x-ndjson":
-        return await _import_file(request, source, media_type)
+        return await _import_file(request, source, media_type, query)
     response = web.StreamResponse(
         headers={"Content-Type": "application/x-ndjson", "Cache-Control": "no-store"}
     )
@@ -992,9 +994,11 @@ async def import_file(
 
     try:
         try:
-            result = await _import_file(request, source, media_type, progress=progress)
+            result = await _import_file(request, source, media_type, query, progress=progress)
+        except EndpointError as exc:
+            result = exc.response()
         except web.HTTPException as exc:
-            result = web.json_response({"error": exc.reason}, status=exc.status)
+            result = EndpointError(exc.status, "file-import-failed", exc.reason).response()
         assert result.text is not None
         await response.write(
             (
@@ -1015,35 +1019,68 @@ async def _import_file(
     request: web.Request,
     source: BinaryIO,
     media_type: str,
+    query: ImportFileQuery,
     *,
     progress: Callable[[str, int, int | None], Awaitable[None]] | None = None,
 ) -> web.Response:
-    query = _file_upload_query(
-        request, classified="kind" in request.query, kinds=_MEDIA_KINDS | {LATENT_ASSET_KIND}
-    )
-    if isinstance(query, web.Response):
-        return query
-    scope, claimed_kind, name = query
+    if (
+        query.extra
+        or len(query.scope) != 1
+        or len(query.name) != 1
+        or any(
+            value is not None and len(value) != 1
+            for value in (query.kind, query.project, query.mount, query.folder)
+        )
+    ):
+        raise EndpointError(
+            400, "invalid-request", "Unknown, missing or repeated import query field."
+        )
+    scope, claimed_kind, name = query.scope[0], query.kind[0] if query.kind else None, query.name[0]
+    project = query.project[0] if query.project is not None else "default"
+    if (
+        not scope
+        or any(character.isspace() for character in scope)
+        or not _safe_asset_name(name)
+        or re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", project) is None
+        or claimed_kind is not None
+        and claimed_kind not in _MEDIA_KINDS | {LATENT_ASSET_KIND}
+    ):
+        raise EndpointError(
+            400, "invalid-request", "Invalid file import scope, name, project or kind."
+        )
     if claimed_kind == LATENT_ASSET_KIND:
-        if {"mount", "folder"}.intersection(request.query):
-            return _media_error(
-                400, "invalid_destination", "latent imports do not accept a folder destination"
+        if query.mount is not None or query.folder is not None:
+            raise EndpointError(
+                400, "invalid-destination", "latent imports do not accept a folder destination"
             )
         from .projects import validate_project
 
-        await validate_project(request, request.query.get("project", "default"))
-        return await _ingest_latent_upload(
+        await validate_project(request, project)
+        result = await _ingest_latent_upload(
             request, scope, name, source=source, source_media_type=media_type, progress=progress
         )
-    return await _ingest_file_upload(
-        request,
-        scope,
-        claimed_kind,
-        name,
-        source=source,
-        source_media_type=media_type,
-        progress=progress,
-    )
+    else:
+        result = await _ingest_file_upload(
+            request,
+            scope,
+            claimed_kind,
+            name,
+            source=source,
+            source_media_type=media_type,
+            progress=progress,
+            native_query=query,
+        )
+    if result.status >= 400:
+        # Upload routes retain their envelope until their own area migrates.
+        # Native import exposes their domain refusal through its declared route.
+        document = json.loads(result.text or "{}")
+        refusal: object = document["error"]
+        fields = cast(dict[str, object], refusal) if isinstance(refusal, dict) else None
+        message = str(fields["message"]) if fields is not None else cast(str, refusal)
+        code = str(fields["code"]) if fields is not None else "file-import-failed"
+        code = code.removeprefix("asset.media.").replace("_", "-")
+        raise EndpointError(result.status, code, message)
+    return result
 
 
 async def _ingest_file_upload(
@@ -1056,6 +1093,7 @@ async def _ingest_file_upload(
     source: BinaryIO | None = None,
     source_media_type: str | None = None,
     progress: Callable[[str, int, int | None], Awaitable[None]] | None = None,
+    native_query: ImportFileQuery | None = None,
 ) -> web.Response:
     error: Callable[[int, str, str], web.Response] = (
         _media_error
@@ -1090,7 +1128,11 @@ async def _ingest_file_upload(
         return error(400, "invalid_digest", "X-Dinkster-Digest must be a canonical asset digest")
 
     library = request.app[LIBRARY_KEY]
-    project = request.query.get("project", "default")
+    project = (
+        (native_query.project[0] if native_query.project is not None else "default")
+        if native_query is not None
+        else request.query.get("project", "default")
+    )
     from .projects import validate_project
 
     await validate_project(request, project)
@@ -1098,14 +1140,29 @@ async def _ingest_file_upload(
     if transfer_from is None and (
         claimed_kind is None
         or library.upload_writer is not None
-        or {"mount", "folder", "project"}.intersection(request.query)
+        or (
+            native_query.mount is not None
+            or native_query.folder is not None
+            or native_query.project is not None
+            if native_query is not None
+            else bool({"mount", "folder", "project"}.intersection(request.query))
+        )
     ):
         if library.upload_writer is None or library.project_folders_for is None:
             return error(503, "destination_unavailable", "upload folders are not configured")
-        folder = request.query.get("folder", "")
+        folder = (
+            (native_query.folder[0] if native_query.folder is not None else "")
+            if native_query is not None
+            else request.query.get("folder", "")
+        )
         try:
+            mount = (
+                (native_query.mount[0] if native_query.mount is not None else None)
+                if native_query is not None
+                else request.query.get("mount")
+            )
             target = SaveTarget(
-                request.query.get("mount", library.import_mount_for(project)),
+                mount if mount is not None else library.import_mount_for(project),
                 f"{folder}/{name}" if folder else name,
             )
             context = library.project_folders_for(project)

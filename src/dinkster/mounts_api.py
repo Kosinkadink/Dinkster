@@ -64,7 +64,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import replace
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from threading import RLock
-from typing import cast
+from typing import NoReturn, cast
 
 from aiohttp import web
 from dinkster_assets import (
@@ -89,10 +89,32 @@ from dinkster_library import LibraryClient, LibraryError
 from dinkster_protocol import AssetFolderContext
 from dinkster_schema import core_logger
 from dinkster_server import STATE_KEY, decode_cursor, encode_cursor
-from dinkster_server.auth import principal_for, resolve_scope
+from dinkster_server.auth import principal_for, require_operator, resolve_scope
 from dinkster_server.library import ASSET_GRANTS_KEY, LIBRARY_KEY, import_file, run_owned_thread
 from dinkster_server.lookups import announce_asset_kinds
 from dinkster_server.projects import PROJECTS_KEY, validate_project
+from dinkster_server.routes.mounts import (
+    MOUNT_CONTROLS_KEY,
+    AccessBody,
+    AddMountBody,
+    EntriesQuery,
+    FolderQuery,
+    ForgetFolderBody,
+    ImportFileBody,
+    ImportFileQuery,
+    LocationsBody,
+    LocationsQuery,
+    MountControls,
+    MountParams,
+    OutputBody,
+    ProjectBody,
+    ProjectParams,
+    ProjectQuery,
+    RemoveFolderQuery,
+    ResolvePathBody,
+    routes,
+)
+from dinkster_store.http_endpoints import EndpointError, install_routes
 from dinkster_values.asset_folders import use_asset_folders
 
 from .model_settings import (
@@ -111,8 +133,6 @@ MOUNTS_KEY: web.AppKey[MountService] = web.AppKey("dinkster_mounts")
 
 _log = core_logger("mounts")
 
-_PAGE_LIMIT_DEFAULT = 100
-_PAGE_LIMIT_MAX = 500
 _SCAN_PROGRESS_INTERVAL = 1.0
 
 
@@ -127,11 +147,22 @@ def _mount_revision(
     return hashlib.sha256(f"{revision}:{configuration}".encode()).hexdigest()
 
 
-def _json_error(status: int, message: str) -> web.Response:
-    return web.json_response({"error": message}, status=status)
+def _json_error(status: int, message: str) -> NoReturn:
+    code = (
+        message
+        if re.fullmatch(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*", message)
+        else {
+            400: "invalid-request",
+            403: "mount-access-denied",
+            404: "unknown-mount",
+            409: "mount-conflict",
+            503: "mounts-unavailable",
+        }[status]
+    )
+    raise EndpointError(status, code, message)
 
 
-def _folder_error(error: MountsError, *, invalid_status: int = 400) -> web.Response:
+def _folder_error(error: MountsError, *, invalid_status: int = 400) -> NoReturn:
     cause = error.__cause__
     status = (
         (409 if cause.code == "stale" else 503)
@@ -813,9 +844,9 @@ class MountService:
             announce_asset_kinds(app, changed)
 
 
-async def handle_mounts_list(request: web.Request) -> web.Response:
+async def handle_mounts_list(request: web.Request, query: ProjectQuery) -> web.Response:
     service = request.app[MOUNTS_KEY]
-    project = request.query.get("project", "default")
+    project = query.project
     await validate_project(request, project)
     is_operator = _is_operator(request)
     library = request.app.get(LIBRARY_KEY)
@@ -925,9 +956,6 @@ async def handle_mounts_list(request: web.Request) -> web.Response:
     return web.Response(body=payload, content_type="application/json")
 
 
-_BATCH_LOCATIONS_MAX = 500
-
-
 async def _resolve_digest_locations(
     service: MountService,
     library: object,
@@ -1031,15 +1059,10 @@ async def _resolve_digest_locations(
     return resolved
 
 
-async def handle_mount_locations(request: web.Request) -> web.Response:
-    _require_operator(request)
+async def handle_mount_locations(request: web.Request, query: LocationsQuery) -> web.Response:
+    require_operator(request)
     service = request.app[MOUNTS_KEY]
-    allowed = {"scope", "project", "digest"}
-    if set(request.query) - allowed or any(
-        len(request.query.getall(field, [])) != 1 for field in request.query
-    ):
-        return _json_error(400, "unknown or repeated location query field")
-    project = request.query.get("project", "default")
+    project = query.project
     await validate_project(request, project)
     body: dict[str, object] = {
         "importMount": None,
@@ -1054,10 +1077,10 @@ async def handle_mount_locations(request: web.Request) -> web.Response:
             body["importMount"] = library.import_mount_for(project)
             body["importFile"] = service.allow_changes
             body["importProgress"] = service.allow_changes
-    if "digest" in request.query:
-        scope = resolve_scope(principal_for(request), "assets:read", request.query.get("scope"))
+    if query.digest is not None:
+        scope = resolve_scope(principal_for(request), "assets:read", query.scope)
         try:
-            digest = require_digest(request.query["digest"])
+            digest = require_digest(query.digest)
             resolved = await _resolve_digest_locations(service, library, scope, project, (digest,))
         except (AssetError, MountsError):
             return _json_error(400, "invalid project or asset digest")
@@ -1090,68 +1113,43 @@ async def handle_mount_locations(request: web.Request) -> web.Response:
     return web.json_response(body, headers={"Cache-Control": "no-store"})
 
 
-async def handle_mount_locations_batch(request: web.Request) -> web.Response:
+async def handle_mount_locations_batch(request: web.Request, body: LocationsBody) -> web.Response:
     """Resolve file locations for a batch of digests without repeating the mount table."""
-    _require_operator(request)
+    require_operator(request)
     service = request.app[MOUNTS_KEY]
-    if request.query:
-        return _json_error(400, "unknown location query field")
+    scope = resolve_scope(principal_for(request), "assets:read", body.scope)
+    await validate_project(request, body.project)
     try:
-        raw = await request.json()
-    except json.JSONDecodeError as exc:
-        return _json_error(400, f"invalid JSON: {exc}")
-    if not isinstance(raw, dict) or set(raw) - {"digests", "scope", "project"}:
-        return _json_error(400, "expected digests with optional scope and project")
-    digests_raw = raw.get("digests")
-    if (
-        not isinstance(digests_raw, list)
-        or len(digests_raw) > _BATCH_LOCATIONS_MAX
-        or any(not isinstance(item, str) for item in cast("list[object]", digests_raw))
-    ):
-        return _json_error(400, f"digests must be a list of at most {_BATCH_LOCATIONS_MAX} strings")
-    scope_raw = raw.get("scope")
-    project_raw = raw.get("project", "default")
-    if (scope_raw is not None and not isinstance(scope_raw, str)) or not isinstance(
-        project_raw, str
-    ):
-        return _json_error(400, "scope and project must be strings")
-    scope = resolve_scope(principal_for(request), "assets:read", scope_raw)
-    await validate_project(request, project_raw)
-    try:
-        digests = tuple(
-            dict.fromkeys(require_digest(item) for item in cast("list[str]", digests_raw))
-        )
+        digests = tuple(dict.fromkeys(require_digest(item) for item in body.digests))
         resolved = await _resolve_digest_locations(
-            service, request.app.get(LIBRARY_KEY), scope, project_raw, digests
+            service, request.app.get(LIBRARY_KEY), scope, body.project, digests
         )
     except (AssetError, MountsError):
         return _json_error(400, "invalid project or asset digest")
     return web.json_response({"locationsByDigest": resolved}, headers={"Cache-Control": "no-store"})
 
 
-async def handle_mount_import_file(request: web.Request) -> web.StreamResponse:
-    _require_operator(request)
+async def handle_mount_import_file(
+    request: web.Request, query: ImportFileQuery, body: ImportFileBody
+) -> web.StreamResponse:
+    require_operator(request)
     service = request.app[MOUNTS_KEY]
     if not service.allow_changes:
         return _json_error(403, "mount-changes-disabled")
     if LIBRARY_KEY not in request.app:
         return _json_error(503, "file-import-unavailable")
-    resolve_scope(principal_for(request), "assets:write", request.query.get("scope"))
+    resolve_scope(
+        principal_for(request), "assets:write", query.scope[0] if len(query.scope) == 1 else None
+    )
     try:
-        body = await request.json()
         if (
-            not isinstance(body, dict)
-            or set(body) != {"path", "mediaType"}
-            or not isinstance(body["path"], str)
-            or "\0" in body["path"]
-            or not Path(body["path"]).is_absolute()
-            or not isinstance(body["mediaType"], str)
-            or re.fullmatch(r"[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+", body["mediaType"])
-            is None
+            "\0" in body.path
+            or not Path(body.path).is_absolute()
+            or re.fullmatch(r"[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+", body.media_type) is None
         ):
             return _json_error(400, "invalid-file-import")
         descriptor = os.open(
-            body["path"],
+            body.path,
             os.O_RDONLY
             | getattr(os, "O_BINARY", 0)
             | getattr(os, "O_NONBLOCK", 0)
@@ -1160,38 +1158,36 @@ async def handle_mount_import_file(request: web.Request) -> web.StreamResponse:
         with os.fdopen(descriptor, "rb") as source:
             if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
                 return _json_error(400, "invalid-file-import")
-            return await import_file(request, source, body["mediaType"])
+            return await import_file(request, source, body.media_type, query)
     except (ValueError, OSError):
         return _json_error(400, "file-import-failed")
 
 
-async def handle_mount_resolve_path(request: web.Request) -> web.Response:
-    _require_operator(request)
+async def handle_mount_resolve_path(request: web.Request, body: ResolvePathBody) -> web.Response:
+    require_operator(request)
 
-    def respond(body: dict[str, object], status: int = 200) -> web.Response:
-        return web.json_response(body, status=status, headers={"Cache-Control": "no-store"})
+    def respond(body: dict[str, object]) -> web.Response:
+        return web.json_response(body, headers={"Cache-Control": "no-store"})
 
     try:
-        body = await request.json()
         if (
-            request.query
-            or not isinstance(body, dict)
-            or set(body) != {"path", "project", "scope"}
-            or any(not isinstance(body[key], str) or not body[key] for key in body)
-            or "\0" in body["path"]
-            or any(char.isspace() for char in body["scope"])
+            not body.path
+            or not body.project
+            or not body.scope
+            or "\0" in body.path
+            or any(char.isspace() for char in body.scope)
         ):
-            return respond({"error": "invalid-path-request"}, 400)
-        project, native_path = body["project"], body["path"]
+            raise EndpointError(400, "invalid-path-request", "Invalid native path request.")
+        project, native_path = body.project, body.path
         ProjectFolders.validate_project(project)
         path = Path(native_path)
         if not path.is_absolute() and not (
             PureWindowsPath(native_path).is_absolute() or PurePosixPath(native_path).is_absolute()
         ):
-            return respond({"error": "invalid-path-request"}, 400)
+            raise EndpointError(400, "invalid-path-request", "Invalid native path request.")
     except (ValueError, MountsError):
-        return respond({"error": "invalid-path-request"}, 400)
-    resolve_scope(principal_for(request), "assets:read", body["scope"])
+        raise EndpointError(400, "invalid-path-request", "Invalid native path request.") from None
+    resolve_scope(principal_for(request), "assets:read", body.scope)
     await validate_project(request, project)
     refused: dict[str, object] = {"status": "refused", "reason": "not-resolvable"}
     if not path.is_absolute():
@@ -1221,19 +1217,21 @@ async def handle_mount_resolve_path(request: web.Request) -> web.Response:
             ) is not grants.get(mount_id):
                 return respond(refused)
             store = request.app.get(ASSET_GRANTS_KEY)
-            if store is not None and body["scope"] == "local":
+            if store is not None and body.scope == "local":
                 await run_owned_thread(lambda: store.grant_asset("local", ref.digest, ref))
             service.refresh_resolution_store()
             service.publish(request.app, mount_ids=(mount_id,))
             return respond({"status": "resolved", "asset": ref.to_wire()})
     except Exception:
-        return respond({"error": "mount-resolution-failed"}, 500)
+        raise EndpointError(500, "mount-resolution-failed", "Mount resolution failed.") from None
 
 
-async def handle_mount_folder(request: web.Request) -> web.Response:
+async def handle_mount_folder(
+    request: web.Request, params: MountParams, query: FolderQuery
+) -> web.Response:
     service = request.app[MOUNTS_KEY]
-    mount_id = request.match_info["mountId"]
-    project = request.query.get("project", "default")
+    mount_id = params.mount_id
+    project = query.project
     await validate_project(request, project)
     try:
         context = service.project_context(project)
@@ -1243,7 +1241,7 @@ async def handle_mount_folder(request: web.Request) -> web.Response:
         return _json_error(404, f"unknown mount: {mount_id}")
     if mount_id not in context.mounts:
         return _json_error(403, "folder-not-enabled")
-    path = request.query.get("path", "")
+    path = query.path
     try:
         listing = service.table.list_folder(mount_id, path)
     except (AssetError, MountsError) as exc:
@@ -1336,7 +1334,9 @@ def _entry_wire(entry: AssetEntry, mount_kind: str = "") -> dict[str, object]:
     return wire
 
 
-async def handle_mount_entries(request: web.Request) -> web.Response:
+async def handle_mount_entries(
+    request: web.Request, filters: EntriesQuery, mount_id: str | None
+) -> web.Response:
     """Browse enabled mount catalogs by path, name or newest modification time.
 
     Cursors bind scope and ordering, with the virtual path breaking ties.
@@ -1350,8 +1350,7 @@ async def handle_mount_entries(request: web.Request) -> web.Response:
     at any depth when recursive.
     """
     service = request.app[MOUNTS_KEY]
-    mount_id = request.match_info.get("mountId")
-    project = request.query.get("project", "default")
+    project = filters.project
     await validate_project(request, project)
     try:
         context = service.project_context(project)
@@ -1362,7 +1361,7 @@ async def handle_mount_entries(request: web.Request) -> web.Response:
     if mount_id is not None and mount_id not in context.mounts:
         return _json_error(403, "folder-not-enabled")
     mount_ids = (mount_id,) if mount_id is not None else context.mounts
-    requested_mounts = request.query.getall("mount", [])
+    requested_mounts = filters.mount
     if requested_mounts:
         if mount_id is not None:
             return _json_error(400, "mount selection requires the all-mount route")
@@ -1374,8 +1373,8 @@ async def handle_mount_entries(request: web.Request) -> web.Response:
             if item not in context.mounts:
                 return _json_error(403, "folder-not-enabled")
         mount_ids = tuple(item for item in context.mounts if item in requested_mounts)
-    query = request.query.get("q", "").strip()
-    kind_raw = request.query.get("kind", "").strip()
+    query = filters.q.strip()
+    kind_raw = filters.kind.strip()
     kind_prefix = ""
     if kind_raw.endswith("/*") and re.fullmatch(
         r"[a-z0-9][a-z0-9-]*(/[a-z0-9][a-z0-9-]*)*", kind_raw[:-2]
@@ -1386,30 +1385,18 @@ async def handle_mount_entries(request: web.Request) -> web.Response:
         kind = canonical_asset_kind(kind_raw)
         if kind and not is_asset_kind(kind):
             return _json_error(400, "kind must be a namespaced asset kind")
-    sort = request.query.get("sort", "path")
-    if sort not in ("path", "name", "newest"):
-        return _json_error(400, "sort must be path, name or newest")
-    path = request.query.get("path", "")
+    sort = filters.sort
+    path = filters.path
     if mount_id is None and path:
         return _json_error(400, "path requires a single mount")
-    recursive_raw = request.query.get("recursive", "true")
-    if recursive_raw not in ("true", "false"):
-        return _json_error(400, "recursive must be true or false")
-    recursive = recursive_raw == "true"
-    limit_raw = request.query.get("limit", str(_PAGE_LIMIT_DEFAULT))
-    try:
-        limit = int(limit_raw)
-    except ValueError:
-        return _json_error(400, "limit must be an integer")
-    if not 1 <= limit <= _PAGE_LIMIT_MAX:
-        return _json_error(400, f"limit must be in 1..{_PAGE_LIMIT_MAX}")
-    first_page = "cursor" not in request.query
+    recursive = filters.recursive
+    limit = filters.limit
+    first_page = filters.cursor is None
     shallow = mount_id is not None and not recursive
     needle = query.lower()
-    matched_folders = request.query.get("folders") == "true" and bool(needle)
+    matched_folders = filters.folders and bool(needle)
     include_folders = first_page and (
-        shallow
-        or (request.query.get("folders") == "true" and (mount_id is not None or matched_folders))
+        shallow or (filters.folders and (mount_id is not None or matched_folders))
     )
     need_listings = (
         bool(path)
@@ -1438,7 +1425,7 @@ async def handle_mount_entries(request: web.Request) -> web.Response:
             json.dumps(context.hidden_models).encode("utf-8")
         ).hexdigest(),
     }
-    cursor = request.query.get("cursor")
+    cursor = filters.cursor
     after = decode_cursor(cursor, bound) if cursor else None
 
     def order_key(entry: AssetEntry) -> tuple[float, str]:
@@ -1532,37 +1519,22 @@ async def handle_mount_entries(request: web.Request) -> web.Response:
     return web.json_response(body)
 
 
-async def handle_mount_add(request: web.Request) -> web.Response:
-    _require_operator(request)
+async def handle_mount_add(request: web.Request, body: AddMountBody) -> web.Response:
+    require_operator(request)
     service = request.app[MOUNTS_KEY]
     if not service.allow_changes:
         return _json_error(403, "mount-changes-disabled")
-    try:
-        raw = await request.json()
-    except json.JSONDecodeError as exc:
-        return _json_error(400, f"invalid JSON: {exc}")
-    if not isinstance(raw, dict):
-        return _json_error(400, "request body must be an object")
-    body: dict[str, object] = {str(k): v for k, v in raw.items()}
     mount_id, path, mode, priority, kind = (
-        body.get("id"),
-        body.get("path"),
-        body.get("mode", "read"),
-        body.get("priority", 0),
-        body.get("kind", ""),
+        body.id,
+        body.path,
+        body.mode,
+        body.priority,
+        body.kind,
     )
-    if not isinstance(mount_id, str) or not isinstance(path, str) or not path:
+    if not path:
         return _json_error(400, "id and path must be non-empty strings")
-    if not isinstance(mode, str):
-        return _json_error(400, "mode must be a string")
-    if isinstance(priority, bool) or not isinstance(priority, int):
-        return _json_error(400, "priority must be an integer")
-    if not isinstance(kind, str):
-        return _json_error(400, "kind must be a string")
-    project = body.get("project", "default")
-    shared = body.get("shared", False)
-    if not isinstance(project, str) or not isinstance(shared, bool):
-        return _json_error(400, "project must be a project id and shared must be a boolean")
+    project = body.project
+    shared = body.shared
     await validate_project(request, project)
     try:
         service.projects.validate_project(project)
@@ -1616,50 +1588,41 @@ async def handle_mount_add(request: web.Request) -> web.Response:
     return web.json_response(descriptor, status=201)
 
 
-async def handle_mount_access(request: web.Request) -> web.Response:
-    _require_operator(request)
+async def handle_mount_access(
+    request: web.Request, params: MountParams, query: ProjectQuery, body: AccessBody
+) -> web.Response:
+    require_operator(request)
     service = request.app[MOUNTS_KEY]
     if not service.allow_changes:
         return _json_error(403, "mount-changes-disabled")
-    try:
-        body = await request.json()
-    except json.JSONDecodeError as exc:
-        return _json_error(400, f"invalid JSON: {exc}")
-    if (
-        not isinstance(body, dict)
-        or set(body) != {"mode", "revision"}
-        or body["mode"] not in ("read", "readwrite")
-        or not isinstance(body["revision"], str)
-    ):
-        return _json_error(400, "expected mode and revision")
-    project = request.query.get("project", "default")
+    project = query.project
     await validate_project(request, project)
-    mount_id = request.match_info["mountId"]
+    mount_id = params.mount_id
     try:
         service.refresh_grants()
-        if service.mount_revision() != body["revision"]:
+        if service.mount_revision() != body.revision:
             return _json_error(409, "mount settings changed; refresh before saving")
         current = service.settings_table.get(mount_id)
         if current is None:
             return _json_error(404, f"unknown mount: {mount_id}")
         if service.settings_table.source(mount_id) != "config":
             return _json_error(409, "only configured mounts can change save access")
-        if body["mode"] == "read" and (
+        if body.mode == "read" and (
             mount_id == service.settings_table.output_mount
             or service.projects.output_projects(mount_id)
         ):
             return _json_error(409, "select replacement output folders before stopping saving")
-        if current.mode == body["mode"]:
+        if current.mode == body.mode:
             return web.json_response(service.project_response(project))
         candidate = service.copy_settings(refresh=False)
         mounts = tuple(
-            replace(mount, mode=body["mode"]) if mount.id == mount_id else mount
+            replace(mount, mode=body.mode) if mount.id == mount_id else mount
             for mount in candidate.config_defs()
         )
-        if body["mode"] == "readwrite":
+        if body.mode == "readwrite":
             current.require_writable()
         candidate.apply_configuration(mounts, output_mount=candidate.output_mount)
-        service.persist(candidate, expected_revision=body["revision"])
+        service.persist(candidate, expected_revision=body.revision)
         if service.restart_for_changes:
             service.settings_table = candidate
         else:
@@ -1674,12 +1637,12 @@ async def handle_mount_access(request: web.Request) -> web.Response:
         return _folder_error(exc)
 
 
-async def handle_mount_remove(request: web.Request) -> web.Response:
-    _require_operator(request)
+async def handle_mount_remove(request: web.Request, params: MountParams) -> web.Response:
+    require_operator(request)
     service = request.app[MOUNTS_KEY]
     if not service.allow_changes:
         return _json_error(403, "mount-changes-disabled")
-    mount_id = request.match_info["mountId"]
+    mount_id = params.mount_id
     try:
         service.refresh_grants()
     except MountsError as exc:
@@ -1714,17 +1677,20 @@ async def handle_mount_remove(request: web.Request) -> web.Response:
     return web.json_response({"removed": mount_id, **service.pending_changes()})
 
 
-async def handle_folder_removal(request: web.Request) -> web.Response:
+async def handle_folder_removal(
+    request: web.Request,
+    mount_id: str | None,
+    action: RemoveFolderQuery | ForgetFolderBody | None,
+) -> web.Response:
     """Inspect or remove a known folder through the shared helper's safety checks."""
-    _require_operator(request)
+    require_operator(request)
     service = request.app[MOUNTS_KEY]
     if not service.allow_changes:
         return _json_error(403, "mount-changes-disabled")
     if service.library is None:
         return _json_error(503, "folder removal requires updated library tools")
-    mount_id = request.match_info.get("mountId")
-    deleting = request.method == "DELETE"
-    forgetting = request.method == "POST"
+    deleting = isinstance(action, RemoveFolderQuery)
+    forgetting = isinstance(action, ForgetFolderBody)
     try:
         service.refresh_grants()
         if (
@@ -1736,15 +1702,12 @@ async def handle_folder_removal(request: web.Request) -> web.Response:
         arguments: dict[str, object] = {} if mount_id is None else {"id": mount_id}
         if not deleting and not forgetting:
             arguments["includeModels"] = True
-        if deleting or forgetting:
-            from dinkster_server.library import json_body
-
-            body = await json_body(request)
-            if set(body) - (
-                {"revision", "location"} if forgetting else {"revision", "confirmation"}
-            ):
-                return _json_error(400, "expected revision and optional confirmation")
-            arguments.update(body)
+        if action is not None:
+            arguments["revision"] = action.revision
+            if isinstance(action, RemoveFolderQuery) and action.confirmation is not None:
+                arguments["confirmation"] = action.confirmation
+            if isinstance(action, ForgetFolderBody) and action.location is not None:
+                arguments["location"] = action.location
         result = await asyncio.to_thread(
             service.library.call,
             "folders.removal.forget"
@@ -1770,18 +1733,12 @@ async def handle_folder_removal(request: web.Request) -> web.Response:
         return _folder_error(error)
 
 
-async def handle_output_mount_update(request: web.Request) -> web.Response:
-    _require_operator(request)
+async def handle_output_mount_update(request: web.Request, body: OutputBody) -> web.Response:
+    require_operator(request)
     service = request.app[MOUNTS_KEY]
     if not service.allow_changes:
         return _json_error(403, "mount-changes-disabled")
-    try:
-        body = await request.json()
-    except json.JSONDecodeError as exc:
-        return _json_error(400, f"invalid JSON: {exc}")
-    mount_id = body.get("id") if isinstance(body, dict) else None
-    if not isinstance(mount_id, str):
-        return _json_error(400, "id must be a mount id")
+    mount_id = body.id
     try:
         candidate = service.copy_settings()
         mount = candidate.get(mount_id)
@@ -1803,42 +1760,25 @@ def _is_operator(request: web.Request) -> bool:
     return principal_for(request).is_operator
 
 
-def _require_operator(request: web.Request) -> None:
-    if not _is_operator(request):
-        raise web.HTTPForbidden(
-            text='{"error":"operator-required"}', content_type="application/json"
-        )
-
-
-async def handle_project_update(request: web.Request) -> web.Response:
-    _require_operator(request)
+async def handle_project_update(
+    request: web.Request, params: ProjectParams, body: ProjectBody
+) -> web.Response:
+    require_operator(request)
     service = request.app[MOUNTS_KEY]
     if not service.allow_changes:
         return _json_error(403, "mount-changes-disabled")
-    try:
-        body = await request.json()
-    except json.JSONDecodeError as exc:
-        return _json_error(400, f"invalid JSON: {exc}")
-    if (
-        not isinstance(body, dict)
-        or not {"mounts", "outputMount"} <= set(body)
-        or set(body) - {"mounts", "outputMount", "inputMount"}
-        or "inputMount" in body
-        and not isinstance(body["inputMount"], str)
-    ):
-        return _json_error(400, "expected mounts, outputMount and optional inputMount")
-    project = request.match_info["project"]
+    project = params.project
     await validate_project(request, project)
-    output = body["outputMount"]
+    output = body.output_mount
     try:
         service.refresh_grants()
         if output is not None:
-            mount = service.settings_table.get(output) if isinstance(output, str) else None
+            mount = service.settings_table.get(output)
             if mount is None or mount.mode != "readwrite":
                 return _json_error(400, "outputMount must name a writable grant or be null")
         if output is None and service.project_response(project)["outputMount"] is not None:
             return _json_error(409, "select a replacement output folder for the project")
-        service.update_project(project, body["mounts"], output, input_mount=body.get("inputMount"))
+        service.update_project(project, body.mounts, output, input_mount=body.input_mount)
     except ModelSettingsConflict as exc:
         return _json_error(409, str(exc))
     except MountsError as exc:
@@ -1847,12 +1787,12 @@ async def handle_project_update(request: web.Request) -> web.Response:
     return web.json_response(service.project_response(project))
 
 
-async def handle_mount_retry(request: web.Request) -> web.Response:
-    _require_operator(request)
+async def handle_mount_retry(request: web.Request, params: MountParams) -> web.Response:
+    require_operator(request)
     service = request.app[MOUNTS_KEY]
     if not service.allow_changes:
         return _json_error(403, "mount-changes-disabled")
-    mount_id = request.match_info["mountId"]
+    mount_id = params.mount_id
     if service.table.get(mount_id) is None:
         return _json_error(404, f"unknown mount: {mount_id}")
     service.scan_soon(request.app, mount_id)
@@ -1862,21 +1802,20 @@ async def handle_mount_retry(request: web.Request) -> web.Response:
 def add_mount_routes(app: web.Application, service: MountService) -> None:
     app[MOUNTS_KEY] = service
     add_model_settings_routes(app, service)
-    app.router.add_get("/api/mounts", handle_mounts_list)
-    app.router.add_get("/api/mounts/removal", handle_folder_removal)
-    app.router.add_get("/api/mounts/locations", handle_mount_locations)
-    app.router.add_post("/api/mounts/locations", handle_mount_locations_batch)
-    app.router.add_get("/api/mounts/entries", handle_mount_entries)
-    app.router.add_post("/api/mounts/resolve-path", handle_mount_resolve_path)
-    app.router.add_post("/api/mounts/import-file", handle_mount_import_file)
-    app.router.add_get("/api/mounts/{mountId}/list", handle_mount_folder)
-    app.router.add_get("/api/mounts/{mountId}/entries", handle_mount_entries)
-    app.router.add_put("/api/mounts/output", handle_output_mount_update)
-    app.router.add_put("/api/mounts/projects/{project}", handle_project_update)
-    app.router.add_put("/api/mounts/{mountId}/access", handle_mount_access)
-    app.router.add_get("/api/mounts/{mountId}/removal", handle_folder_removal)
-    app.router.add_delete("/api/mounts/{mountId}/removal", handle_folder_removal)
-    app.router.add_post("/api/mounts/{mountId}/removal", handle_folder_removal)
-    app.router.add_post("/api/mounts/{mountId}/retry", handle_mount_retry)
-    app.router.add_post("/api/mounts", handle_mount_add)
-    app.router.add_delete("/api/mounts/{mountId}", handle_mount_remove)
+    app[MOUNT_CONTROLS_KEY] = MountControls(
+        list=handle_mounts_list,
+        locations=handle_mount_locations,
+        batch_locations=handle_mount_locations_batch,
+        entries=handle_mount_entries,
+        resolve_path=handle_mount_resolve_path,
+        import_file=handle_mount_import_file,
+        folder=handle_mount_folder,
+        output=handle_output_mount_update,
+        project=handle_project_update,
+        access=handle_mount_access,
+        removal=handle_folder_removal,
+        retry=handle_mount_retry,
+        add=handle_mount_add,
+        remove=handle_mount_remove,
+    )
+    install_routes(app, routes)
