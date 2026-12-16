@@ -139,7 +139,12 @@ def open_sqlite(
         raise ValueError("immutable requires mode='ro'")
     if wal and mode == "ro":
         raise ValueError("read-only connections cannot establish WAL")
-    uri = Path(path).absolute().as_uri() + f"?mode={mode}"
+    if str(path) == ":memory:":
+        if mode != "rwc":
+            raise ValueError("in-memory databases require mode='rwc'")
+        uri = ":memory:"
+    else:
+        uri = Path(path).absolute().as_uri() + f"?mode={mode}"
     if immutable:
         uri += "&immutable=1"
     connection = sqlite3.connect(
