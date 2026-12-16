@@ -16,9 +16,11 @@ from pathlib import Path, PurePosixPath
 from typing import BinaryIO, cast
 
 from dinkster_store import StorePathError, relative_path
-from dinkster_store.primitives import _windows_file_api  # pyright: ignore[reportPrivateUsage]
+from dinkster_store.primitives import (
+    _windows_file_api,  # pyright: ignore[reportPrivateUsage]
+    lock_file,
+)
 from dinkster_store.primitives import atomic_write as atomic_write
-from dinkster_store.primitives import lock_file
 
 from .environment_progress import preparation_progress
 
