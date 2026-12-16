@@ -78,7 +78,9 @@ def open_read(
     if mode not in {"r", "rt", "rb"}:
         raise ValueError("open_read requires a read-only mode")
     if os.name != "nt":
-        return cast("BinaryIO | TextIO", open(path, mode, buffering, encoding, errors, newline))
+        return cast(
+            "BinaryIO | TextIO", Path(path).open(mode, buffering, encoding, errors, newline)
+        )
     import ctypes
     import msvcrt
 
