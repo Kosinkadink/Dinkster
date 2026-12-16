@@ -28,6 +28,7 @@ from dinkster_server.auth import (
 )
 from dinkster_store.http_endpoints import Routes, install_routes
 from joserfc.jwk import OKPKey
+from test_generation_api import MODEL, PROVIDER_ID, _Provider
 from test_token_authenticator import (
     AUDIENCE,
     ISSUER,
@@ -38,6 +39,7 @@ from test_token_authenticator import (
     _sign,
 )
 
+from dinkster.generation_api import GenerationModel, GenerationService, add_generation_routes
 from tests.async_scenarios import run_scenario
 
 
@@ -255,21 +257,25 @@ def test_delegate_ceiling_ownership_kind_revocation_and_durable_attribution(
 
 
 class _SignedInAccount:
-    """A native account sign-in: one principal, current until it signs out."""
+    """Native account sign-ins: the X-Account header names which principal
+    (the first by default), each current until the accounts sign out."""
 
-    def __init__(self, principal: Principal) -> None:
-        self.principal = replace(principal, browser_session_id="revision-1")
+    def __init__(self, *principals: Principal) -> None:
+        signed = [replace(principal, browser_session_id="revision-1") for principal in principals]
+        self.principal = signed[0]
+        self.accounts = {principal.principal_id: principal for principal in signed}
         self.live = True
 
     def authenticate(self, request: web.Request) -> Principal | None:
-        return self.principal if "X-Account" in request.headers else None
+        if "X-Account" not in request.headers:
+            return None
+        return self.accounts.get(request.headers["X-Account"], self.principal)
 
     def current(self, principal: Principal) -> bool:
         return self.live and principal.browser_session_id == "revision-1"
 
     def signed_in(self, principal_id: str) -> Principal | None:
-        live = self.live and principal_id == self.principal.principal_id
-        return self.principal if live else None
+        return self.accounts.get(principal_id) if self.live else None
 
 
 def test_owner_authority_follows_how_the_owner_signed_in(tmp_path: Path) -> None:
@@ -481,6 +487,14 @@ def test_each_agent_acts_as_itself_with_its_own_switches(
                 )
             ).status == 200
             assert (await write("second", "second-pen")).status == 200
+
+            # Revoking a delegation drops its agent's switches with it.
+            assert permissions.categories(ids["first"])["edit"] is False
+            revoked = await client.delete(
+                "/api/auth/delegations/" + ids["first"].removeprefix("agent:"), headers=human
+            )
+            assert revoked.status < 300
+            assert permissions.categories(ids["first"])["edit"] is True
         finally:
             await client.close()
             permissions.close()
@@ -544,6 +558,85 @@ def test_an_owner_handles_its_agents_runs_and_an_agent_reads_only_with_read(
         finally:
             await client.close()
             history.close()
+
+    run_scenario(scenario())
+
+
+def test_each_accounts_built_in_agent_is_its_own(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        accounts = _SignedInAccount(
+            Principal("alice", {"local": CAPABILITIES}), Principal("bob", {"local": CAPABILITIES})
+        )
+        permissions = PrincipalPermissionStore(tmp_path / "permissions.sqlite")
+        app = web.Application()
+        install_auth(app, None, permission_store=permissions)
+        add_principal_routes(app, None, permissions)
+        app[BROWSER_AUTH_KEY] = accounts
+        service = SessionService()
+        add_session_routes(app, service, principal_for=principal_for, resolve_scope=resolve_scope)
+        add_generation_routes(
+            app, GenerationService((GenerationModel(MODEL, PROVIDER_ID, _Provider),))
+        )
+        client = TestClient(TestServer(app))
+        await client.start_server()
+
+        def agent(account: str) -> dict[str, str]:
+            return {"X-Account": account, "X-Dinkster-Actor-Kind": "agent"}
+
+        try:
+            # Bob's built-in agent cannot continue a generation session Alice's opened.
+            opened = await client.post(
+                "/api/generation",
+                headers=agent("alice"),
+                json={"model": MODEL, "prompt": "Hi", "maxNewTokens": 2, "openSession": True},
+            )
+            session = {
+                "model": MODEL,
+                "prompt": "More",
+                "sessionId": (await opened.json())["sessionId"],
+            }
+            assert (
+                await client.post("/api/generation", headers=agent("bob"), json=session)
+            ).status == 404
+            assert (
+                await client.post("/api/generation", headers=agent("alice"), json=session)
+            ).status == 200
+
+            # In a session both may edit, Bob's agent cannot write through the actor Alice's bound.
+            created = await client.post(
+                "/api/sessions",
+                headers={"X-Account": "alice"},
+                json={"scope": "local", "documentId": "d", "snapshot": {}},
+            )
+            path = "/api/sessions/" + (await created.json())["sessionId"]
+
+            async def write(account: str, revision: int) -> ClientResponse:
+                body = {
+                    "protocolVersion": 1,
+                    "actorId": "alice-agent-pen",
+                    "opId": f"op-{account}",
+                    "baseRevision": revision,
+                    "patch": [{"op": "add", "path": [account], "value": 1}],
+                }
+                return await client.post(path + "/ops", headers=agent(account), json=body)
+
+            assert (await write("alice", 0)).status == 200
+            refused = await write("bob", 1)
+            assert refused.status == 409
+            assert (await refused.json())["error"] == "actor-principal-mismatch"
+
+            # Each account lists its own built-in agent, distinct from the local one.
+            listed: dict[str, str] = {}
+            for account in ("alice", "bob"):
+                rows = await (
+                    await client.get("/api/principals", headers={"X-Account": account})
+                ).json()
+                (row,) = [row for row in rows if row.get("ownerId") == account]
+                listed[account] = row["principalId"]
+            assert len({*listed.values(), "agent:local"}) == 3
+        finally:
+            await client.close()
+            permissions.close()
 
     run_scenario(scenario())
 

@@ -17,6 +17,7 @@ from dinkster_store.http_endpoints import EndpointError, JsonBody, Routes
 
 from ..app import STATE_KEY, WorkerInfo
 from ..auth import (
+    AGENT_ID_PREFIX,
     DELEGATIONS_KEY,
     KNOWN_PRINCIPALS_KEY,
     LOCAL_AGENT_ID,
@@ -28,6 +29,7 @@ from ..auth import (
     WS_TICKET_TTL_SECONDS,
     WS_TICKETS_KEY,
     Principal,
+    built_in_agent,
     principal_for,
 )
 from ..machines import INSTALL_ACCOUNT_KEY, MACHINES_KEY, InstallAccount, MachineTrustStore
@@ -56,10 +58,20 @@ def _human(request: web.Request) -> Principal:
 def _own_agents(request: web.Request, caller: Principal) -> dict[str, dict[str, object]]:
     """The agents whose switches ``caller`` holds, as principal rows.
 
-    Each delegation is its own agent. Without sign-in the built-in agent acts
-    for whoever runs the engine, so an operator holds its switches.
+    Each delegation is its own agent, and so is a signed-in account's built-in
+    agent. Without sign-in the local built-in agent acts for whoever runs the
+    engine, so an operator holds its switches.
     """
     agents: dict[str, dict[str, object]] = {}
+    if caller.browser_session_id is not None:
+        own = built_in_agent(caller)
+        agents[own.principal_id] = {
+            "principalId": own.principal_id,
+            "kind": "agent",
+            "local": True,
+            "ownerId": caller.principal_id,
+            "scopes": sorted(caller.grants),
+        }
     if caller is not LOCAL_PRINCIPAL:
         for delegation in request.app[DELEGATIONS_KEY].list(caller.principal_id):
             agent_id = cast(str, delegation["agentPrincipalId"])
@@ -187,7 +199,8 @@ class DelegationParams:
 )
 async def revoke_delegation(request: web.Request, *, params: DelegationParams) -> web.Response:
     principal = _delegation_owner(request)
-    request.app[DELEGATIONS_KEY].revoke(principal.principal_id, params.delegation_id)
+    if request.app[DELEGATIONS_KEY].revoke(principal.principal_id, params.delegation_id):
+        request.app[PRINCIPAL_PERMISSIONS_KEY].forget(AGENT_ID_PREFIX + params.delegation_id)
     return web.json_response({"revoked": True})
 
 

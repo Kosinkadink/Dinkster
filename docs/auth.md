@@ -147,8 +147,15 @@ the built-in agent `agent:local`, owned by `local`.
 
 ### Who an agent is, and whose authority it uses
 
-Each delegation is its own principal, `agent:<delegationId>` (the built-in
-agent is `agent:local`), and its owner is the human who minted it. What the
+Each delegation is its own principal, `agent:<delegationId>`, and its owner is
+the human who minted it. Each owner also has one built-in agent, for an agent
+that says so on the owner's own requests (`X-Dinkster-Actor-Kind: agent`, or a
+socket ticket minted that way): `agent:local` for the local operator and
+`agent:built-in:<ownerId>` for a signed-in account. No two owners share an
+agent id, and principal ids starting with `agent:` are reserved for these: a
+static `--auth` principal named that way is refused at startup, and an
+identity-service JWT or native account whose subject starts with it is not
+signed in. What the
 agent does is recorded and owned under the agent's id: collaboration ops and
 actor bindings, job and history attribution (`submittedBy.principalId`),
 generation sessions it may continue, uploads and asset cursors. An agent
@@ -165,12 +172,16 @@ owner) never raises an owner's total. An owner may close a generation session
 its agent opened.
 
 Each agent has its own permission switches (`edit`, `execute`, `read`,
-`assets`, `settings`, `queue`). An agent starts from its owner's own row, which
+`assets`, `settings`, `queue`). A new agent starts with `settings` and `queue`
+off and the rest on, and its owner may turn any of them on or off for that one
+agent. An agent starts from its owner's own row, which
 holds the switches for all of that owner's agents, and its own row overrides
-them. `GET /api/principals` lists the caller's agents (and, without sign-in,
-the built-in agent for an operator) with `ownerId` and `displayName`; the caller
-changes them through `PUT /api/principals/{principalId}/permissions`. An agent
-never changes switches.
+them. `GET /api/principals` lists the caller's agents, including its built-in
+agent (and, without sign-in, the local built-in agent for an operator), with
+`ownerId` and `displayName`; the caller changes them through
+`PUT /api/principals/{principalId}/permissions`. An agent never changes
+switches. Revoking a delegation removes its agent's row; an expired delegation
+keeps its row until its owner revokes it.
 
 See [collaboration integration](collaboration-integration.md#delegated-agents)
 for client credentials, actor attribution and refusal recovery.
