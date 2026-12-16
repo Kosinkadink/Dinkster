@@ -219,9 +219,7 @@ async def project_needs(request: web.Request, identifier: str) -> dict[str, obje
         for record in workflows:
             resolve_scope(principal_for(request), "assets:read", record["scope"])
     except web.HTTPForbidden as error:
-        raise web.HTTPForbidden(
-            text='{"error": "project needs are unavailable"}', content_type="application/json"
-        ) from error
+        raise EndpointError(403, "forbidden", "project needs are unavailable") from error
     unreadable: set[tuple[str, str]] = set()
     for record in workflows:
         try:
