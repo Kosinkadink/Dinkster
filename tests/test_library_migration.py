@@ -18,19 +18,29 @@ from dinkster_library._migration import stage_records
 from filelock import FileLock
 
 
-def test_direct_engine_library_is_refused_and_left_untouched(tmp_path: Path) -> None:
+@pytest.mark.parametrize("linked", [False, True], ids=["stores", "linked"])
+def test_direct_engine_library_is_refused_and_left_untouched(tmp_path: Path, linked: bool) -> None:
     root, account, state = [tmp_path / name for name in ("library", "account", "engine")]
-    store = LibraryStore(root / "library.sqlite")
-    store.create("private", "Original", digest_bytes(b"workflow"), "application/json")
-    store.close()
-    (root / "settings.json").write_text('{"jobs":{"maxRunningJobs":3}}')
+    if linked:
+        root.mkdir()
+        try:
+            (root / "history.sqlite").symlink_to(tmp_path / "missing-store")
+        except OSError:
+            pytest.skip("symlink creation is unavailable")
+    else:
+        store = LibraryStore(root / "library.sqlite")
+        store.create("private", "Original", digest_bytes(b"workflow"), "application/json")
+        store.close()
+        (root / "settings.json").write_text('{"jobs":{"maxRunningJobs":3}}')
     account.mkdir()
 
-    def snapshot() -> dict[str, bytes]:
+    def snapshot() -> dict[str, str | bytes]:
         return {
-            path.relative_to(tmp_path).as_posix(): path.read_bytes()
+            path.relative_to(tmp_path).as_posix(): (
+                os.readlink(path) if path.is_symlink() else path.read_bytes()
+            )
             for path in tmp_path.rglob("*")
-            if path.is_file()
+            if path.is_symlink() or path.is_file()
         }
 
     before = snapshot()
