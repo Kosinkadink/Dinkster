@@ -61,10 +61,13 @@ from aiohttp.web_urldispatcher import ResourceRoute
 from multidict import MultiMapping
 
 Audience = Literal["frontend", "peer", "operator", "supervisor", "worker", "external"]
-"""Who calls a route: the Dinkster frontend client, another engine, a person
-or script operating this engine, the supervisor process, a remote worker, or
-a third-party API client. Only ``frontend`` routes need a frontend client
-method; the cross-repository check enforces that."""
+"""Who calls a route: ``frontend`` is the Dinkster frontend client; ``peer``
+is another engine; ``operator`` is a person, script, or Desktop native host
+operating this engine; ``supervisor`` is the supervisor process; ``worker``
+is a remote worker; ``external`` is a third-party API client or browser
+redirect. A route can serve several audiences. Only routes containing
+``frontend`` need a frontend client method; the cross-repository check
+enforces that."""
 
 Method = Literal["GET", "POST", "PUT", "PATCH", "DELETE"]
 Handler = Callable[..., Awaitable[web.StreamResponse]]
