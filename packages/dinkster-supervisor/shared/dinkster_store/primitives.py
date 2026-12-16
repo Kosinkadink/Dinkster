@@ -284,18 +284,28 @@ def lock_file(
         ):
             raise OSError("lock identity must be a regular single-link file")
         deadline = None if timeout is None else time.monotonic() + timeout
+        nonblocking = deadline is not None or on_contention is not None
         while True:
             try:
                 if os.name == "nt":
                     if not kernel.LockFileEx(
-                        native, 1 | (0 if shared else 2), 0, 1, 0, ctypes.byref(overlap)
+                        native,
+                        (1 if nonblocking else 0) | (0 if shared else 2),
+                        0,
+                        1,
+                        0,
+                        ctypes.byref(overlap),
                     ):
                         error = getattr(ctypes, "get_last_error")()  # noqa: B009
                         if error != 33:  # ERROR_LOCK_VIOLATION
                             raise getattr(ctypes, "WinError")(error)  # noqa: B009
                         raise BlockingIOError(errno.EAGAIN, "lock is held")
                 else:
-                    fcntl.flock(fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+                    fcntl.flock(
+                        fd,
+                        (fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+                        | (fcntl.LOCK_NB if nonblocking else 0),
+                    )
                 break
             except OSError as error:
                 if error.errno not in (errno.EAGAIN, errno.EACCES) or (
