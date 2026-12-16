@@ -274,7 +274,8 @@ def test_asset_endpoint_serves_verified_bytes_and_refuses_stale(
                 assert stale.status == 409
                 assert stale.headers["Cache-Control"] == "no-store"
                 body = await stale.json()
-                assert digest in body["error"]
+                assert body["error"] == "asset-integrity-error"
+                assert digest in body["message"]
         finally:
             await server.close()
 
@@ -351,7 +352,9 @@ def test_api_asset_get_and_metadata_refuse_stale_vault_content(tmp_path: Path) -
             stale = await client.get(f"/api/assets/{digest}")
             assert stale.status == 409
             assert stale.headers["Cache-Control"] == "no-store"
-            assert digest in (await stale.json())["error"]
+            body = await stale.json()
+            assert body["error"] == "conflict"
+            assert digest in body["message"]
 
             stale_meta = await client.get(f"/api/assets/{digest}/metadata")
             assert stale_meta.status == 409
