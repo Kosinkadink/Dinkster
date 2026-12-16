@@ -19,7 +19,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections import OrderedDict
-from collections.abc import Generator, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping
 from contextvars import ContextVar
 from dataclasses import replace
 from itertools import pairwise
@@ -219,13 +219,21 @@ class LayeredCache:
         self._generation += 1
 
     @contextlib.contextmanager
-    def run_scope(self) -> Generator[None]:
-        """Mark the results a run looks up or stores as in use until it ends."""
+    def run_scope(self, nodes: Iterable[str] = ()) -> Generator[Callable[[str, CacheKey], None]]:
+        """``MemoryLRUCache.run_scope`` on every memory layer."""
+        nodes = tuple(nodes)
         with contextlib.ExitStack() as stack:
-            for layer in self._layers:
-                if isinstance(layer, MemoryLRUCache):
-                    stack.enter_context(layer.run_scope())
-            yield
+            notes = [
+                stack.enter_context(layer.run_scope(nodes))
+                for layer in self._layers
+                if isinstance(layer, MemoryLRUCache)
+            ]
+
+            def note(node: str, key: CacheKey) -> None:
+                for each in notes:
+                    each(node, key)
+
+            yield note
 
     async def set_max_bytes(self, max_bytes: int | None) -> None:
         """Change every memory layer's RAM cap."""

@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from dinkster_caches import DiskCacheStore, LayeredCache, MemoryLRUCache
-from dinkster_engine import Engine
+from dinkster_engine import Engine, ExecutionError
 from dinkster_graph import Graph, GraphNode, Link
 from dinkster_memory import (
     MemoryGovernor,
@@ -109,9 +109,10 @@ def test_ram_headroom_sheds_idle_results_then_running_ones_large_first() -> None
         governor.register_shedder(cache, results=True)
         governor.register_shedder(models, priority=10)
         await cache.put("idle", entry(gib, text="idle"))
-        with cache.run_scope():
-            await cache.put("large", entry(600 * mib, text="large"))
-            await cache.put("small", entry(100 * mib, text="small"))
+        with cache.run_scope() as note:
+            for key, nbytes in (("large", 600 * mib), ("small", 100 * mib)):
+                note(key, key)
+                await cache.put(key, entry(nbytes, text=key))
             # Far past an eighth of RAM, but RAM is free.
             assert await governor.relieve_ram() == 0
             assert cache.footprint("ram") == gib + 700 * mib
@@ -133,36 +134,56 @@ def test_ram_headroom_sheds_idle_results_then_running_ones_large_first() -> None
     run_scenario(scenario())
 
 
+IMAGE = TypeExpr.concrete("test.image")
+SHAPE = (4, 8, 8, 3)
+BATCH_BYTES = int(np.prod(SHAPE))
+
+
+class Source(Node):
+    @classmethod
+    def define_schema(cls) -> NodeSchema:
+        return NodeSchema(node_type="test.source", body=(Output("image", IMAGE),))
+
+    @classmethod
+    def execute(cls) -> Mapping[str, object]:
+        return cls.outputs(image=np.arange(BATCH_BYTES, dtype=np.uint8).reshape(SHAPE))
+
+
+class Xor(Node):
+    @classmethod
+    def define_schema(cls) -> NodeSchema:
+        return NodeSchema(
+            node_type="test.xor",
+            body=(
+                Input("image", IMAGE, accepts_storage=True),
+                Input("mask", TypeExpr.concrete("INT")),
+                Output("image", IMAGE),
+            ),
+        )
+
+    @classmethod
+    def execute(cls, image: object, mask: int) -> Mapping[str, object]:
+        return cls.outputs(image=np.bitwise_xor(np.asarray(image), np.uint8(mask)))
+
+
+def image_engine(nodes: list[type[Node]], cache: MemoryLRUCache) -> Engine:
+    registry = TypeRegistry()
+    register_core_types(registry)
+    registry.register(
+        "test.image",
+        fingerprint=image_array_fingerprint("test.image"),
+        meta=image_array_meta,
+        input_convert=image_input,
+    )
+    return Engine(
+        schemas=build_schemas(nodes),
+        registry=registry,
+        worker=InProcessWorker(build_node_types(nodes), registry),
+        cache=cache,
+    )
+
+
 def test_budgeted_batch_workflow_matches_unbounded_output_and_peak_stays_bounded() -> None:
-    image_type = TypeExpr.concrete("test.image")
-    shape = (4, 8, 8, 3)
-    batch_bytes = int(np.prod(shape))
-
-    class Source(Node):
-        @classmethod
-        def define_schema(cls) -> NodeSchema:
-            return NodeSchema(node_type="test.source", body=(Output("image", image_type),))
-
-        @classmethod
-        def execute(cls) -> Mapping[str, object]:
-            return cls.outputs(image=np.arange(batch_bytes, dtype=np.uint8).reshape(shape))
-
-    class Xor(Node):
-        @classmethod
-        def define_schema(cls) -> NodeSchema:
-            return NodeSchema(
-                node_type="test.xor",
-                body=(
-                    Input("image", image_type, accepts_storage=True),
-                    Input("mask", TypeExpr.concrete("INT")),
-                    Output("image", image_type),
-                ),
-            )
-
-        @classmethod
-        def execute(cls, image: object, mask: int) -> Mapping[str, object]:
-            return cls.outputs(image=np.bitwise_xor(np.asarray(image), np.uint8(mask)))
-
     class TrackingCache(MemoryLRUCache):
         def __init__(self, max_bytes: int) -> None:
             super().__init__(max_bytes=max_bytes)
@@ -172,8 +193,6 @@ def test_budgeted_batch_workflow_matches_unbounded_output_and_peak_stays_bounded
             await super().put(key, outputs)
             self.peak_ram = max(self.peak_ram, self.footprint("ram"))
 
-    nodes = [Source, Xor]
-    schemas = build_schemas(nodes)
     graph = Graph(
         nodes={
             "source": GraphNode("test.source", {}),
@@ -183,30 +202,78 @@ def test_budgeted_batch_workflow_matches_unbounded_output_and_peak_stays_bounded
     )
 
     async def run(max_bytes: int) -> tuple[bytes, TrackingCache]:
-        registry = TypeRegistry()
-        register_core_types(registry)
-        registry.register(
-            "test.image",
-            fingerprint=image_array_fingerprint("test.image"),
-            meta=image_array_meta,
-            input_convert=image_input,
-        )
         cache = TrackingCache(max_bytes)
-        engine = Engine(
-            schemas=schemas,
-            registry=registry,
-            worker=InProcessWorker(build_node_types(nodes), registry),
-            cache=cache,
-        )
-        result = await engine.run(graph, ["second"])
+        result = await image_engine([Source, Xor], cache).run(graph, ["second"])
         output = np.asarray(result.outputs["second"]["image"].resolve())
         return output.tobytes(), cache
 
     async def scenario() -> None:
-        expected, _ = await run(batch_bytes * 4)
-        actual, constrained = await run(batch_bytes)
+        expected, _ = await run(BATCH_BYTES * 4)
+        actual, constrained = await run(BATCH_BYTES)
         assert actual == expected
-        assert constrained.peak_ram == batch_bytes
+        assert constrained.peak_ram == BATCH_BYTES
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("interruption", ["cancelled", "failed", "partial"])
+def test_interrupted_run_keeps_its_workflows_results_in_use(interruption: str) -> None:
+    """A run claims the results of every node in its graph when it starts,
+    so one that stops early still keeps what the next full run reuses."""
+
+    class Gate(Node):
+        mode = "pass"
+        entered = asyncio.Event()
+
+        @classmethod
+        def define_schema(cls) -> NodeSchema:
+            return NodeSchema(
+                node_type="test.gate",
+                body=(Input("image", IMAGE, accepts_storage=True), Output("image", IMAGE)),
+                idempotent=False,
+            )
+
+        @classmethod
+        async def execute(cls, image: object) -> Mapping[str, object]:
+            if cls.mode == "fail":
+                raise RuntimeError("gate failed")
+            if cls.mode == "block":
+                cls.entered.set()
+                await asyncio.Event().wait()
+            return cls.outputs(image=np.asarray(image))
+
+    graph = Graph(
+        nodes={
+            "source": GraphNode("test.source", {}),
+            "first": GraphNode("test.xor", {"image": Link("source", "image"), "mask": 0xA5}),
+            "gate": GraphNode("test.gate", {"image": Link("first", "image")}),
+            "second": GraphNode("test.xor", {"image": Link("gate", "image"), "mask": 0x3C}),
+        }
+    )
+
+    async def scenario() -> None:
+        cache = MemoryLRUCache()
+        engine = image_engine([Source, Xor, Gate], cache)
+        await engine.run(graph, ["second"])
+        await cache.put("other workflow", entry(7))
+        if interruption == "partial":
+            await engine.run(graph, ["first"])
+        elif interruption == "failed":
+            Gate.mode = "fail"
+            with pytest.raises(ExecutionError, match="gate failed"):
+                await engine.run(graph, ["second"])
+        else:
+            Gate.mode, Gate.entered = "block", asyncio.Event()
+            task = asyncio.create_task(engine.run(graph, ["second"]))
+            await Gate.entered.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        Gate.mode = "pass"
+        # Only the other workflow's result is idle.
+        assert await cache.shed(PressureSignal("ram", 1 << 40, running="none")) == 7
+        rerun = await engine.run(graph, ["second"])
+        assert set(rerun.executed) == {"gate"}
 
     run_scenario(scenario())
 

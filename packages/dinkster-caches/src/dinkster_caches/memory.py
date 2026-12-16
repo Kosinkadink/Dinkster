@@ -6,7 +6,6 @@ import asyncio
 from collections import OrderedDict
 from collections.abc import AsyncGenerator, Callable, Generator, Iterable, Iterator, Mapping
 from contextlib import asynccontextmanager, contextmanager
-from contextvars import ContextVar
 from functools import partial
 from typing import Any, Protocol, cast
 
@@ -26,6 +25,11 @@ from dinkster_values.model import PyObjPayload
 
 
 def _values_cost(values: Iterable[Value], device: str) -> int:
+    """Declared bytes retained on a device; see ``_object_costs``."""
+    return sum(_object_costs(values, device).values())
+
+
+def _object_costs(values: Iterable[Value], device: str) -> dict[object, int]:
     """Declared bytes retained per stored object on a device.
 
     Costs ride the envelope (COST_META_KEY: residency class -> bytes);
@@ -62,7 +66,7 @@ def _values_cost(values: Iterable[Value], device: str) -> int:
                 if type(declared) is int and declared > 0:
                     identity = _stored_object(value.payload)
                     costs[identity] = max(costs.get(identity, 0), declared)
-    return sum(costs.values())
+    return costs
 
 
 def _stored_object(payload: object) -> object:
@@ -113,10 +117,12 @@ class MemoryLRUCache:
     the cap may still queue when nothing else waits. RAM held by the cache
     therefore stays under its cap plus the larger of the cap and one result.
 
-    Entries a running job, or the job that ended last, looked up or stored
-    are in use (``run_scope``); shedding takes the others first. Keys hash
-    input values, so a run cannot name its later entries up front; the last
-    run's keys stand in for them when a workflow runs again.
+    The results of every node of a running job, or of the job that ended
+    last, are in use (``run_scope``); shedding takes the others first. Keys
+    hash input values, so a job cannot name its nodes' keys up front: the
+    cache remembers the keys each node used when it last ran, and a job
+    claims them for its nodes when it starts, whether or not it reaches
+    them.
     """
 
     cache_layer = "memory"
@@ -130,9 +136,8 @@ class MemoryLRUCache:
         self._max_bytes = max_bytes
         self._runs: list[set[CacheKey]] = []
         self._last_run: set[CacheKey] = set()
-        self._run_keys: ContextVar[set[CacheKey] | None] = ContextVar(
-            "dinkster_memory_cache_run_keys", default=None
-        )
+        # Node -> the keys it used when it last ran, oldest node first.
+        self._node_keys: OrderedDict[str, set[CacheKey]] = OrderedDict()
         self._entries: OrderedDict[CacheKey, CachedResult] = OrderedDict()
         # Evicted entries waiting for their disk write, oldest first.
         self._leaving: OrderedDict[CacheKey, tuple[CachedResult, asyncio.Future[None]]] = (
@@ -162,22 +167,33 @@ class MemoryLRUCache:
             self._evict(victims)
 
     @contextmanager
-    def run_scope(self) -> Generator[None]:
-        """Mark the entries this context looks up or stores as in use until it exits."""
-        keys = set[CacheKey]()
+    def run_scope(self, nodes: Iterable[str] = ()) -> Generator[Callable[[str, CacheKey], None]]:
+        """Mark a job's results as in use until it ends, and the next job's
+        after that. ``nodes`` names the job's nodes; the keys each used when
+        it last ran are in use from the start. The yielded ``note(node,
+        key)`` records a key a node uses now: the first key a node notes in
+        a job replaces what it used before, so results for old settings stop
+        being in use."""
+        keys = set[CacheKey]().union(*(self._node_keys.get(node, ()) for node in nodes))
+        noted = set[str]()
+
+        def note(node: str, key: CacheKey) -> None:
+            keys.add(key)
+            if node in noted:
+                self._node_keys[node].add(key)
+            else:
+                noted.add(node)
+                self._node_keys[node] = {key}
+            self._node_keys.move_to_end(node)
+            while len(self._node_keys) > self._max_entries:
+                self._node_keys.popitem(last=False)
+
         self._runs.append(keys)
-        token = self._run_keys.set(keys)
         try:
-            yield
+            yield note
         finally:
-            self._run_keys.reset(token)
             self._runs.remove(keys)
             self._last_run = keys
-
-    def _use(self, key: CacheKey) -> None:
-        keys = self._run_keys.get()
-        if keys is not None:
-            keys.add(key)
 
     @asynccontextmanager
     async def hold_asset_references(self, registry: TypeRegistry) -> AsyncGenerator[frozenset[str]]:
@@ -223,7 +239,6 @@ class MemoryLRUCache:
             self._clean.add(key)
 
     async def get(self, key: CacheKey) -> CachedResult | None:
-        self._use(key)
         entry = self._entries.get(key)
         if entry is not None:
             self._entries.move_to_end(key)
@@ -244,7 +259,6 @@ class MemoryLRUCache:
 
     async def _put(self, key: CacheKey, outputs: Mapping[str, Value], *, persisted: bool) -> None:
         entry = CachedResult(outputs)
-        self._use(key)
         generation = self._generation
         async with self._mutation_lock:
             if generation != self._generation:
@@ -405,26 +419,19 @@ class MemoryLRUCache:
                     planned += cost
                     victims[key] = entry
                     writes.append(written)
-            # Zero-cost entries cannot relieve this device.
-            costed = [
-                (key, entry, cost)
-                for key, entry in self._entries.items()
-                if (cost := entry_cost(entry, device)) > 0
-            ]
             in_use = self._last_run.union(*self._runs)
-            order = [item for item in costed if item[0] not in in_use]
-            if pressure.running != "none":
-                order += [i for i in costed if i[0] in in_use and i[2] >= LARGE_RESULT_BYTES]
-            if pressure.running == "any":
-                order += [i for i in costed if i[0] in in_use and i[2] < LARGE_RESULT_BYTES]
-            for key, entry, cost in order:
+            for key, entry, cost in self._shed_order(in_use, pressure):
                 if planned >= pressure.bytes_needed:
                     break
-                planned += cost
-                victims[key] = entry
+                # Zero-cost entries cannot relieve this device.
+                if cost > 0:
+                    planned += cost
+                    victims[key] = entry
             for key in victims:
                 self._entries.pop(key, None)
             writes += self._evict({k: v for k, v in victims.items() if k not in self._leaving})
+        if not victims:
+            return 0
         # Waiting happens outside the lock, so admissions never wait for it.
         failures = [
             outcome
@@ -434,12 +441,38 @@ class MemoryLRUCache:
             if isinstance(outcome, Exception)
         ]
         gone = [entry for key, entry in victims.items() if not self._holds(key, entry)]
-        freed = _values_cost(
-            (value for entry in (*self._held(), *gone) for value in entry.values()), device
-        ) - self.footprint(device)
+        freed = 0
+        if gone:
+            # An object a held entry still shares stays in memory.
+            kept = _object_costs(
+                (value for entry in self._held() for value in entry.values()), device
+            )
+            lost = _object_costs((value for entry in gone for value in entry.values()), device)
+            freed = sum(max(0, cost - kept.get(identity, 0)) for identity, cost in lost.items())
         if failures:
             raise failures[0]
         return freed
+
+    def _shed_order(
+        self, in_use: set[CacheKey], pressure: PressureSignal
+    ) -> Iterator[tuple[CacheKey, CachedResult, int]]:
+        """Shedding candidates in eviction order. Costs are computed only as
+        candidates are reached, so a cache whose entries are all in use
+        costs nothing to check."""
+        device = pressure.device
+        for key, entry in self._entries.items():
+            if key not in in_use:
+                yield key, entry, entry_cost(entry, device)
+        if pressure.running == "none":
+            return
+        used = [
+            (key, entry, entry_cost(entry, device))
+            for key, entry in self._entries.items()
+            if key in in_use
+        ]
+        yield from (item for item in used if item[2] >= LARGE_RESULT_BYTES)
+        if pressure.running == "any":
+            yield from (item for item in used if item[2] < LARGE_RESULT_BYTES)
 
     def _holds(self, key: CacheKey, entry: CachedResult) -> bool:
         held = self._entries.get(key)

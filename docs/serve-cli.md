@@ -810,8 +810,11 @@ granted, the memory governor compares the host's effective available RAM
 `128G`), cached results no running job uses are shed, oldest first. Below
 `--execution-cache-ram-headroom` (default: a tenth of RAM, from `2G` to
 `10G`), results running jobs use are shed too, those of 512 MiB or more first,
-then other consumers such as idle models. Results the last finished job used
-count as in use, because a job only learns its later cache keys as it runs.
+then other consumers such as idle models. A job uses the results of every
+node in its workflow from the moment it starts: each node claims the results
+it produced when it last ran, so a job that is cancelled, fails, or runs part
+of the workflow keeps what the next full run reuses. The last finished job's
+results stay in use until another job finishes.
 `--execution-cache-ram-cap BYTES` optionally limits the RAM cached results may
 cost (default: no cap). All three are the live `execution-cache-ram` setting.
 
