@@ -319,7 +319,10 @@ def test_api_asset_get_and_metadata_refuse_stale_vault_content(tmp_path: Path) -
                 refused = await client.get(f"/api/assets/{digest}", headers={"Range": range_header})
                 assert refused.status == 416
                 assert refused.headers["Content-Range"] == f"bytes */{len(data)}"
-                assert await refused.read() == b""
+                assert await refused.json() == {
+                    "error": "range-not-satisfiable",
+                    "message": "requested byte range is not satisfiable",
+                }
 
             for validator, expected_status, expected_body in (
                 (f'"{digest}"', 206, data[19:32]),
