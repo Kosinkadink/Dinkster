@@ -69,6 +69,17 @@ from tests.platform_support import symlink_or_skip
 STRING = TypeExpr.concrete("STRING")
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux native watcher descriptors")
+def test_unused_mount_tables_do_not_hold_native_watchers() -> None:
+    before = len(list(Path("/proc/self/fd").iterdir()))
+    tables = [MountTable() for _ in range(8)]
+    try:
+        assert len(list(Path("/proc/self/fd").iterdir())) == before
+    finally:
+        for table in tables:
+            table.close()
+
+
 def test_engine_relative_selection_keeps_exact_root_and_project_authority(tmp_path: Path) -> None:
     from dinkster_values.asset_folders import use_asset_folders
 
