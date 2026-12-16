@@ -1080,12 +1080,8 @@ def required_capability(method: str, path: str) -> str | object | None:
         path in _CATALOG_PATHS or any(path.startswith(prefix) for prefix in _CATALOG_PREFIXES)
     ):
         return _AUTHENTICATED
-    if path.startswith("/api/training"):
-        return "training:read"
     if path == "/api/environment":
         return "assets:read"
-    if path.startswith("/api/install/activation"):
-        return "settings:read" if read else "settings:write"
     if path.startswith("/api/packs/"):
         return "settings:write"
     if path == "/api/assets/guess":

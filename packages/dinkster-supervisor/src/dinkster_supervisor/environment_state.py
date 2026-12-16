@@ -21,28 +21,18 @@ from dinkster_store.primitives import atomic_write as atomic_write
 from dinkster_store.primitives import (
     lock_file,
     open_read,
+    read_bytes,
+    read_text,
 )
 
 from .environment_progress import preparation_progress
 
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _CONTROL_CHARACTER = re.compile(r"[\x00-\x1f]")
-LEGACY_TOOLS_REFUSAL = "update-dinkster-supervisor-to-0.0.13.json"
-LEGACY_TOOLS_REFUSAL_BYTES = b'"Update dinkster-supervisor to 0.0.13 or newer."\n'
 
 
 def journal_paths(root: Path) -> Iterator[Path]:
-    """Ignore only the exact sentinel that released tools reject before dispatch."""
-    for path in (root / "journal").glob("*.json"):
-        if path.name == LEGACY_TOOLS_REFUSAL:
-            if (
-                path.is_symlink()
-                or path.is_junction()
-                or path.read_bytes() != LEGACY_TOOLS_REFUSAL_BYTES
-            ):
-                raise EnvironmentError("environment tools refusal sentinel changed")
-            continue
-        yield path
+    yield from (root / "journal").glob("*.json")
 
 
 class EnvironmentError(ValueError):
@@ -124,7 +114,7 @@ def writer_lock(root: Path, *, wait: bool = False, operation: str | None = None)
 
 
 def content_digest(path: Path) -> str:
-    with path.open("rb") as handle:
+    with open_read(path, "rb") as handle:
         return "sha256:" + hashlib.file_digest(handle, "sha256").hexdigest()
 
 
@@ -181,7 +171,7 @@ def library_engine(library: Path) -> str | None:
     """
     path = library / ".engine.lock"
     try:
-        with path.open("rb") as handle:
+        with open_read(path, "rb") as handle:
             handle.seek(1)
             record: object = json.loads(handle.read(8192) or b"null")
     except (OSError, ValueError):
@@ -225,7 +215,7 @@ def read_environment_identity(root: Path) -> str | None:
         return None
     if path.stat().st_nlink != 1:
         raise EnvironmentError("environment identity must not be linked")
-    identity = path.read_text("ascii").strip()
+    identity = read_text(path, "ascii").strip()
     if re.fullmatch(r"[0-9a-f]{32}", identity) is None:
         raise EnvironmentError("invalid environment identity; restore the original environment-id")
     return identity
@@ -533,7 +523,7 @@ class Generation:
         expected = dict(self.files)
         changes: list[str] = []
         metadata, legacy = root / "build.json", root / "generation.json"
-        if metadata.is_file() and legacy.is_file() and metadata.read_bytes() != legacy.read_bytes():
+        if metadata.is_file() and legacy.is_file() and read_bytes(metadata) != read_bytes(legacy):
             changes.append("modified: generation.json compatibility copy")
         for index, (name, sha) in enumerate(expected.items()):
             if index % 128 == 0:
@@ -577,7 +567,7 @@ def read_current(root: Path) -> int | None:
     path = root / "current"
     if not path.exists():
         return None
-    text = path.read_text(encoding="ascii")
+    text = read_text(path, encoding="ascii")
     if re.fullmatch(r"[1-9][0-9]*\n", text) is None:
         raise EnvironmentError("current must contain an ASCII snapshot number and newline")
     return int(text)
