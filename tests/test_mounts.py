@@ -72,10 +72,20 @@ STRING = TypeExpr.concrete("STRING")
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux native watcher descriptors")
 def test_unused_mount_tables_do_not_hold_native_watchers() -> None:
-    before = len(list(Path("/proc/self/fd").iterdir()))
+    def watchers() -> set[Path]:
+        result: set[Path] = set()
+        for descriptor in Path("/proc/self/fd").iterdir():
+            try:
+                if descriptor.readlink() == Path("anon_inode:inotify"):
+                    result.add(descriptor)
+            except FileNotFoundError:
+                pass
+        return result
+
+    before = watchers()
     tables = [MountTable() for _ in range(8)]
     try:
-        assert len(list(Path("/proc/self/fd").iterdir())) == before
+        assert not watchers() - before
     finally:
         for table in tables:
             table.close()
@@ -3944,6 +3954,7 @@ def test_resolve_path_catalogs_exact_current_bytes_without_copy(
                 assert response.status == 500
                 assert await response.json() == {"error": "mount-resolution-failed"}
         finally:
+            await service.close()
             await client.close()
 
     run_scenario(scenario())
