@@ -185,7 +185,7 @@ MODEL_SETTINGS_KEY: web.AppKey[ModelSettingsControls] = web.AppKey("model_settin
 
 @settings_routes.get(
     "/api/models/settings",
-    audience={"frontend"},
+    audience={"frontend", "operator"},
     capability="settings:read",
     query=ModelProjectQuery,
 )

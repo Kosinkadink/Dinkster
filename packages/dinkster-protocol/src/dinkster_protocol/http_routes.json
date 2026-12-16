@@ -812,7 +812,8 @@
       "path": "/api/models/settings",
       "params": [],
       "audience": [
-        "frontend"
+        "frontend",
+        "operator"
       ],
       "capability": "settings:read"
     },
