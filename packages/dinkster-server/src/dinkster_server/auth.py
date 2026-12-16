@@ -27,7 +27,7 @@ from typing import Protocol, cast
 from aiohttp import web
 from aiohttp.web_urldispatcher import ResourceRoute, SystemRoute
 from dinkster_library import LibraryClient, LibraryError
-from dinkster_store.http_endpoints import endpoint_for
+from dinkster_store.http_endpoints import EndpointError, endpoint_for
 from dinkster_store.primitives import open_sqlite
 from dinkster_token_verifier import TokenVerifier  # pyright: ignore[reportMissingTypeStubs]
 
@@ -471,7 +471,7 @@ def _owner_authority(
     """The authority a delegation's owner holds now, or why it holds none.
 
     A static-token owner holds its configured grants at any time; an account
-    owner while that account is signed in on this machine; a JWT owner until
+    owner while that account is signed in on this engine; a JWT owner until
     the expiry of the last JWT it presented here (kept in memory, so a restart
     waits for its next request). Records minted before the owner's sign-in
     kind was stored try each kind in turn.
@@ -504,6 +504,14 @@ def sign_in_kind(principal: Principal) -> str:
     if principal.browser_session_id is not None:
         return "account"
     return "jwt" if principal.verified_jwt else "token"
+
+
+def require_operator(request: web.Request) -> Principal:
+    """Require the request's current operator authority and return its principal."""
+    principal = principal_for(request)
+    if not principal.is_operator:
+        raise EndpointError(403, "operator-required", "A local operator is required.")
+    return principal
 
 
 def authorization_reason(principal: Principal) -> str:
@@ -1000,15 +1008,11 @@ def required_capability(method: str, path: str) -> str | object | None:
         return "settings:read" if read else "settings:write"
     if path.startswith("/api/packs/"):
         return "settings:write"
-    if path in {
-        "/api/assets/guess",
-        "/api/mounts/locations",
-        "/api/mounts/resolve-path",
-    }:
+    if path == "/api/assets/guess":
         return "assets:read"
     if read and path == "/api/output-profiles/model":
         return "assets:read"
-    if path.startswith(("/api/assets", "/api/library", "/api/projects", "/api/mounts", "/assets")):
+    if path.startswith(("/api/assets", "/api/library", "/api/projects", "/assets")):
         return "assets:read" if read else "assets:write"
     return None
 
