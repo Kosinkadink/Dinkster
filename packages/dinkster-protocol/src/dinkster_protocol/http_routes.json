@@ -141,7 +141,8 @@
       "operator": false,
       "socketTicket": false,
       "personOnly": false,
-      "bodyLimit": 1048576
+      "bodyLimit": 104857600,
+      "bodyLimitPolicy": "workflow"
     },
     {
       "listener": "engine",
@@ -511,7 +512,8 @@
       "operator": false,
       "socketTicket": false,
       "personOnly": false,
-      "bodyLimit": 1048576
+      "bodyLimit": 104857600,
+      "bodyLimitPolicy": "workflow"
     },
     {
       "listener": "engine",
@@ -576,7 +578,8 @@
       "operator": false,
       "socketTicket": false,
       "personOnly": false,
-      "bodyLimit": 1048576
+      "bodyLimit": 104857600,
+      "bodyLimitPolicy": "workflow"
     },
     {
       "listener": "engine",
