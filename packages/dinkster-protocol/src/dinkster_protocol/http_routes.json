@@ -231,7 +231,7 @@
       "audience": [
         "frontend"
       ],
-      "capability": "history:read",
+      "capability": "jobs:cancel",
       "bodyLimit": null
     },
     {
@@ -246,7 +246,7 @@
       "audience": [
         "frontend"
       ],
-      "capability": "history:read",
+      "capability": "jobs:cancel",
       "bodyLimit": null
     },
     {
