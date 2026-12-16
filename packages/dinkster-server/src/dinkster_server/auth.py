@@ -1079,18 +1079,6 @@ def required_capability(method: str, path: str) -> str | object | None:
         path in _CATALOG_PATHS or any(path.startswith(prefix) for prefix in _CATALOG_PREFIXES)
     ):
         return _AUTHENTICATED
-    if path in {"/api/generation/models", "/v1/models"}:
-        return _AUTHENTICATED
-    if path in {"/api/generation/models/load", "/api/generation/models/unload"}:
-        return "settings:write"
-    if path.startswith("/api/generation/sessions/"):
-        return "sessions:write"
-    if path == "/api/generation" or path in {
-        "/v1/completions",
-        "/v1/chat/completions",
-        "/v1/responses",
-    }:
-        return "jobs:submit"
     if path == "/api/environment":
         return "assets:read"
     if path.startswith("/api/packs/"):
@@ -1149,6 +1137,27 @@ def install_auth(
         resource = route.resource if isinstance(route, ResourceRoute) else None
         canonical = resource.canonical if resource is not None else None
         endpoint = endpoint_for(request)
+
+        def refusal(
+            status: int,
+            code: str,
+            message: str = "",
+            *,
+            headers: Mapping[str, str] | None = None,
+            fields: Mapping[str, object] | None = None,
+        ) -> web.Response:
+            if endpoint is None:
+                return web.json_response(
+                    {"error": code, **({"message": message} if message else {}), **(fields or {})},
+                    status=status,
+                    headers=headers,
+                )
+            error = EndpointError(
+                status, code, message or f"Authorization refused: {code}.", **(fields or {})
+            )
+            error.headers = {**endpoint.error_headers, **(headers or {})}
+            return error.response(endpoint.error_envelope)
+
         # Only a route declared to take a socket ticket redeems one.
         ticket = (
             request.query.get("ticket")
@@ -1170,7 +1179,7 @@ def install_auth(
                     ticket_principal.authority_id != browser_principal.principal_id
                     or ticket_principal.browser_session_id != browser_principal.browser_session_id
                 ):
-                    return web.json_response({"error": "account-session-ended"}, status=401)
+                    return refusal(401, "account-session-ended")
                 # The ticket carries what the browser's request said it was, such
                 # as an agent running in the page, which a socket cannot say itself.
                 if ticket_principal.kind == "agent":
@@ -1211,12 +1220,10 @@ def install_auth(
                         401,
                         headers={"WWW-Authenticate": "Bearer"},
                     )
-                return web.json_response(
-                    {
-                        "error": "authentication-required",
-                        "message": "a valid Bearer credential is required",
-                    },
-                    status=401,
+                return refusal(
+                    401,
+                    "authentication-required",
+                    "a valid Bearer credential is required",
                     headers={"WWW-Authenticate": "Bearer"},
                 )
             request[RAW_PRINCIPAL_KEY] = principal
@@ -1224,13 +1231,13 @@ def install_auth(
 
         raw = request[RAW_PRINCIPAL_KEY]
         if raw.browser_session_id is not None and browser_principal is None:
-            return web.json_response({"error": "account-session-ended"}, status=401)
+            return refusal(401, "account-session-ended")
         if (
             authenticator is not None
             and raw.kind != "agent"
             and request.headers.get("X-Dinkster-Actor-Kind") == "agent"
         ):
-            return web.json_response({"error": "agent-delegation-required"}, status=403)
+            return refusal(403, "agent-delegation-required")
         if raw.kind == "human" and not raw.local and raw.delegation_id is None:
             request.app[OWNER_PRESENCE_KEY].seen(raw)
         if raw.kind == "human" or (
@@ -1246,7 +1253,7 @@ def install_auth(
             request.path != "/api/auth/ws-ticket"
             and (endpoint is None or endpoint.path_value(request, "session_id") != raw.session_id)
         ):
-            return web.json_response({"error": "delegation-session-required"}, status=403)
+            return refusal(403, "delegation-session-required")
 
         capability = (
             (endpoint.capability if endpoint.capability is not None else _AUTHENTICATED)
@@ -1258,29 +1265,26 @@ def install_auth(
         )
         principal = principal_for(request)
         if principal.authorization_error is not None:
-            error: dict[str, object] = {"error": principal.authorization_error}
+            fields: dict[str, object] = {}
             if (
                 principal.authorization_error == "delegation-revoked"
                 and principal.delegation_id is not None
             ):
-                error["delegationId"] = principal.delegation_id
-            return web.json_response(
-                error,
-                status=503
-                if principal.authorization_error == "authorization-store-unavailable"
-                else 403,
+                fields["delegationId"] = principal.delegation_id
+            return refusal(
+                503 if principal.authorization_error == "authorization-store-unavailable" else 403,
+                principal.authorization_error,
+                fields=fields,
             )
         if (
             capability is None
             and authenticator is not None
             and not isinstance(request.match_info.route, SystemRoute)
         ):
-            return web.json_response(
-                {
-                    "error": "authorization-policy-missing",
-                    "message": "this route is not classified by the capability policy",
-                },
-                status=403,
+            return refusal(
+                403,
+                "authorization-policy-missing",
+                "this route is not classified by the capability policy",
             )
         if isinstance(capability, str) and not principal.allows(capability):
             if canonical in federated_asset_paths:
@@ -1289,24 +1293,16 @@ def install_auth(
                     f"this route requires {capability}",
                     403,
                 )
-            return web.json_response(
-                {
-                    "error": "capability-required",
-                    "capability": capability,
-                    "message": f"this route requires {capability}",
-                },
-                status=403,
+            return refusal(
+                403,
+                "capability-required",
+                f"this route requires {capability}",
+                fields={"capability": capability},
             )
         if endpoint is not None and endpoint.person_only and not principal.is_person:
-            person_error = EndpointError(403, "person-required", "Only a person can do this.")
-            person_error.headers = endpoint.error_headers
-            return person_error.response()
+            return refusal(403, "person-required", "Only a person can do this.")
         if endpoint is not None and endpoint.operator and not principal.may_operate:
-            operator_error = EndpointError(
-                403, "operator-required", "A local operator is required."
-            )
-            operator_error.headers = endpoint.error_headers
-            return operator_error.response()
+            return refusal(403, "operator-required", "A local operator is required.")
         return await handler(request)
 
     @web.middleware
