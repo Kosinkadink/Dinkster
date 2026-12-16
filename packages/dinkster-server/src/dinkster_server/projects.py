@@ -304,7 +304,7 @@ async def call_project(
         raise EndpointError(409, "project-deleting", "project deletion is in progress")
     if operation != "projects.delete":
         return await client.call(operation, **arguments)
-    if arguments.get("deleteFolders") is True and not principal_for(request).is_operator:
+    if arguments.get("deleteFolders") is True and not principal_for(request).may_operate:
         raise EndpointError(
             403, "operator-required", "An operator is required to delete project folders."
         )

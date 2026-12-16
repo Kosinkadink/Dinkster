@@ -17,6 +17,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -33,6 +34,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -51,6 +53,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -67,6 +70,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -84,6 +88,7 @@
       "capability": "sessions:write",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -101,6 +106,7 @@
       "capability": "sessions:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -118,6 +124,7 @@
       "capability": "sessions:write",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -133,6 +140,7 @@
       "capability": "sessions:write",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 104857600,
       "bodyLimitPolicy": "workflow"
     },
@@ -151,6 +159,7 @@
       "capability": "sessions:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -168,6 +177,7 @@
       "capability": "sessions:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -185,6 +195,7 @@
       "capability": "sessions:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -200,6 +211,7 @@
       "capability": "sessions:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -217,6 +229,7 @@
       "capability": "sessions:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -234,6 +247,7 @@
       "capability": "sessions:write",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -251,6 +265,7 @@
       "capability": "sessions:write",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -268,6 +283,7 @@
       "capability": "sessions:read",
       "operator": false,
       "socketTicket": true,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -286,6 +302,7 @@
       "capability": "jobs:cancel",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -303,6 +320,7 @@
       "capability": "jobs:cancel",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -318,6 +336,7 @@
       "capability": "queue:control",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -333,6 +352,7 @@
       "capability": "jobs:cancel",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -350,6 +370,7 @@
       "capability": "jobs:cancel",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -367,6 +388,7 @@
       "capability": "jobs:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -382,6 +404,7 @@
       "capability": "history:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -399,6 +422,7 @@
       "capability": "history:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -418,6 +442,7 @@
       "capability": "jobs:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -436,6 +461,7 @@
       "capability": "jobs:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -453,6 +479,7 @@
       "capability": "jobs:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -468,6 +495,7 @@
       "capability": "queue:control",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -483,6 +511,7 @@
       "capability": "assets:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 104857600,
       "bodyLimitPolicy": "workflow"
     },
@@ -499,6 +528,7 @@
       "capability": "queue:control",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -514,6 +544,7 @@
       "capability": "queue:control",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -529,6 +560,7 @@
       "capability": "jobs:read",
       "operator": false,
       "socketTicket": true,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -545,6 +577,7 @@
       "capability": "jobs:submit",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 104857600,
       "bodyLimitPolicy": "workflow"
     },
@@ -561,6 +594,7 @@
       "capability": "jobs:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -576,6 +610,7 @@
       "capability": "loopback",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -591,6 +626,7 @@
       "capability": "loopback",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -606,6 +642,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -622,6 +659,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -637,6 +675,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -652,6 +691,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -669,6 +709,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -686,6 +727,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -701,6 +743,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -718,6 +761,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -733,6 +777,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -748,6 +793,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -763,6 +809,7 @@
       "capability": "loopback",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -778,6 +825,7 @@
       "capability": "settings:read",
       "operator": true,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -793,6 +841,7 @@
       "capability": "settings:read",
       "operator": true,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -808,6 +857,7 @@
       "capability": "settings:write",
       "operator": true,
       "socketTicket": false,
+      "personOnly": true,
       "bodyLimit": null
     },
     {
@@ -823,6 +873,7 @@
       "capability": "settings:write",
       "operator": true,
       "socketTicket": false,
+      "personOnly": true,
       "bodyLimit": null
     },
     {
@@ -839,6 +890,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -855,6 +907,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -872,6 +925,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": true,
       "bodyLimit": null
     },
     {
@@ -889,6 +943,7 @@
       "capability": "settings:write",
       "operator": true,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -904,6 +959,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -922,6 +978,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -938,6 +995,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -956,6 +1014,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -973,6 +1032,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -988,6 +1048,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -1003,6 +1064,7 @@
       "capability": "settings:write",
       "operator": true,
       "socketTicket": false,
+      "personOnly": true,
       "bodyLimit": 1048576
     },
     {
@@ -1018,6 +1080,7 @@
       "capability": "settings:write",
       "operator": true,
       "socketTicket": false,
+      "personOnly": true,
       "bodyLimit": 1048576
     },
     {
@@ -1035,6 +1098,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": true,
       "bodyLimit": 1048576
     },
     {
@@ -1052,6 +1116,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": true,
       "bodyLimit": 1048576
     },
     {
@@ -1069,6 +1134,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": true,
       "bodyLimit": 1048576
     },
     {
@@ -1084,6 +1150,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -1099,6 +1166,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -1114,6 +1182,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -1129,6 +1198,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -1144,6 +1214,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -1159,6 +1230,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -1174,6 +1246,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -1189,6 +1262,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -1204,6 +1278,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -1219,6 +1294,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -1234,6 +1310,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -1249,6 +1326,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -1264,6 +1342,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -1279,6 +1358,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -1294,6 +1374,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -1309,6 +1390,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -1324,6 +1406,7 @@
       "capability": "assets:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -1341,6 +1424,7 @@
       "capability": "cache:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -1358,6 +1442,7 @@
       "capability": "cache:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -1373,6 +1458,7 @@
       "capability": "memory:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -1390,6 +1476,7 @@
       "capability": "memory:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -1407,6 +1494,7 @@
       "capability": "memory:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -1422,6 +1510,7 @@
       "capability": "memory:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -1437,6 +1526,7 @@
       "capability": "memory:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -1452,6 +1542,7 @@
       "capability": "memory:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -1468,6 +1559,7 @@
       "capability": "memory:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -1484,6 +1576,7 @@
       "capability": "cache:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -1501,6 +1594,7 @@
       "capability": "assets:write",
       "operator": true,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -1518,6 +1612,7 @@
       "capability": "settings:write",
       "operator": true,
       "socketTicket": false,
+      "personOnly": true,
       "bodyLimit": null
     },
     {
@@ -1533,6 +1628,7 @@
       "capability": "settings:write",
       "operator": true,
       "socketTicket": false,
+      "personOnly": true,
       "bodyLimit": null
     },
     {
@@ -1550,6 +1646,7 @@
       "capability": "assets:read",
       "operator": true,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -1565,6 +1662,7 @@
       "capability": "assets:read",
       "operator": true,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -1582,6 +1680,7 @@
       "capability": "settings:write",
       "operator": true,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -1597,6 +1696,7 @@
       "capability": "settings:write",
       "operator": true,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -1612,6 +1712,7 @@
       "capability": "settings:read",
       "operator": true,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -1629,6 +1730,7 @@
       "capability": "settings:read",
       "operator": true,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -1644,6 +1746,7 @@
       "capability": "assets:read",
       "operator": true,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -1659,6 +1762,7 @@
       "capability": "assets:read",
       "operator": true,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -1676,6 +1780,7 @@
       "capability": "settings:write",
       "operator": true,
       "socketTicket": false,
+      "personOnly": true,
       "bodyLimit": null
     },
     {
@@ -1694,6 +1799,7 @@
       "capability": "settings:write",
       "operator": true,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -1709,6 +1815,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -1724,6 +1831,7 @@
       "capability": "assets:read",
       "operator": true,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -1739,6 +1847,7 @@
       "capability": "assets:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -1754,6 +1863,7 @@
       "capability": "settings:write",
       "operator": true,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -1769,6 +1879,7 @@
       "capability": "settings:write",
       "operator": true,
       "socketTicket": false,
+      "personOnly": true,
       "bodyLimit": 1048576
     },
     {
@@ -1784,6 +1895,7 @@
       "capability": "settings:write",
       "operator": true,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -1800,6 +1912,7 @@
       "capability": "settings:read",
       "operator": true,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -1815,6 +1928,7 @@
       "capability": "assets:write",
       "operator": true,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -1830,6 +1944,7 @@
       "capability": "settings:write",
       "operator": true,
       "socketTicket": false,
+      "personOnly": true,
       "bodyLimit": 1048576
     },
     {
@@ -1848,6 +1963,7 @@
       "capability": "settings:write",
       "operator": true,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -1865,6 +1981,7 @@
       "capability": "assets:write",
       "operator": true,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -1881,6 +1998,7 @@
       "capability": "assets:write",
       "operator": true,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -1896,6 +2014,7 @@
       "capability": "assets:read",
       "operator": true,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -1913,6 +2032,7 @@
       "capability": "assets:write",
       "operator": true,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -1928,6 +2048,7 @@
       "capability": "assets:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -1945,6 +2066,7 @@
       "capability": "assets:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -1962,6 +2084,7 @@
       "capability": "assets:write",
       "operator": true,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -1977,6 +2100,7 @@
       "capability": "assets:write",
       "operator": true,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -1993,6 +2117,7 @@
       "capability": "assets:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -2009,6 +2134,7 @@
       "capability": "assets:read",
       "operator": true,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -2027,6 +2153,7 @@
       "capability": "assets:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -2042,6 +2169,7 @@
       "capability": "assets:write",
       "operator": true,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -2060,6 +2188,7 @@
       "capability": "assets:write",
       "operator": true,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -2077,6 +2206,7 @@
       "capability": "assets:read",
       "operator": true,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -2092,6 +2222,7 @@
       "capability": "assets:read",
       "operator": true,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -2110,6 +2241,7 @@
       "capability": "assets:write",
       "operator": true,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -2126,6 +2258,7 @@
       "capability": "assets:read",
       "operator": true,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -2143,6 +2276,7 @@
       "capability": "assets:write",
       "operator": true,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -2158,6 +2292,7 @@
       "capability": "assets:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -2175,6 +2310,7 @@
       "capability": "assets:write",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -2192,6 +2328,7 @@
       "capability": "assets:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -2207,6 +2344,7 @@
       "capability": "assets:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -2224,6 +2362,7 @@
       "capability": "assets:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -2241,6 +2380,7 @@
       "capability": "assets:write",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -2258,6 +2398,7 @@
       "capability": "assets:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -2275,6 +2416,7 @@
       "capability": "assets:write",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -2290,6 +2432,7 @@
       "capability": "assets:write",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 16777216
     },
     {
@@ -2307,6 +2450,7 @@
       "capability": "assets:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -2324,6 +2468,7 @@
       "capability": "assets:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -2339,6 +2484,7 @@
       "capability": "settings:write",
       "operator": true,
       "socketTicket": false,
+      "personOnly": true,
       "bodyLimit": 1048576
     },
     {
@@ -2357,6 +2503,7 @@
       "capability": "settings:write",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -2372,6 +2519,7 @@
       "capability": "settings:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -2388,6 +2536,7 @@
       "capability": "settings:read",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -2406,6 +2555,7 @@
       "capability": "settings:write",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -2421,6 +2571,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -2438,6 +2589,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -2455,6 +2607,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -2472,6 +2625,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -2487,6 +2641,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -2502,6 +2657,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -2517,6 +2673,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -2532,6 +2689,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -2547,6 +2705,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -2562,6 +2721,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -2577,6 +2737,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -2592,6 +2753,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -2609,6 +2771,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -2624,6 +2787,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -2639,6 +2803,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -2654,6 +2819,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -2669,6 +2835,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -2684,6 +2851,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -2699,6 +2867,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -2714,6 +2883,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -2729,6 +2899,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -2744,6 +2915,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -2761,6 +2933,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -2778,6 +2951,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -2795,6 +2969,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -2810,6 +2985,7 @@
       "capability": "assets:write",
       "operator": true,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -2825,6 +3001,7 @@
       "capability": "assets:write",
       "operator": true,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": 1048576
     },
     {
@@ -2840,6 +3017,7 @@
       "capability": "assets:read",
       "operator": true,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -2856,6 +3034,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -2871,6 +3050,7 @@
       "capability": "shutdown-token",
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     },
     {
@@ -2888,6 +3068,7 @@
       "capability": null,
       "operator": false,
       "socketTicket": false,
+      "personOnly": false,
       "bodyLimit": null
     }
   ]
