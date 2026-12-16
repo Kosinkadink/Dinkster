@@ -562,6 +562,8 @@ async def handle_create_session(request: web.Request) -> web.Response:
             admission_check=_admission_check(request),
             title=body.get("title"),
         )
+    except InvalidSnapshotError as exc:
+        return _error(400, {"error": "document-invalid", "message": str(exc)})
     except ValueError as exc:
         raise _bad_request(str(exc)) from exc
     return web.json_response(_session_wire(session, request), status=201)

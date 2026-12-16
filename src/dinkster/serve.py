@@ -54,6 +54,7 @@ from typing import Any, cast
 
 from aiohttp import web
 from dinkster_assets import (
+    AssetError,
     AssetVault,
     AssetWriter,
     LibraryStore,
@@ -190,6 +191,7 @@ from .setup import ensure_default_mounts
 from .storelock import hold_lock
 from .template_model_sources import TemplateModelSources
 from .watch import PackWatcher
+from .workflow_requirements import RequirementError, derive_workflow_requirements
 from .workflow_requirements_api import add_workflow_requirement_routes
 
 _PERMISSIVE_COMPUTE_DTYPES = frozenset({"float16", "bfloat16", "float32"})
@@ -220,6 +222,15 @@ def _add_collaboration_routes(app: web.Application, database: Path | None) -> bo
             if document_kind != "workflow":
                 return None
             return number_write_refusal(before, after, app[STATE_KEY].schemas, held)
+
+    def validate_snapshot(kind: str, document_id: str, snapshot: object) -> str | None:
+        if kind != "workflow":
+            return None
+        try:
+            derive_workflow_requirements(snapshot)
+        except (RequirementError, AssetError) as error:
+            return str(error)
+        return None
 
     def admit_document(request: web.Request, scope: str, kind: str, document: object) -> None:
         if not isinstance(document, dict) or kind != "workflow":
@@ -274,6 +285,7 @@ def _add_collaboration_routes(app: web.Application, database: Path | None) -> bo
         database=database,
         principal_for=principal_for,
         resolve_scope=resolve_scope,
+        snapshot_validator=validate_snapshot,
         write_check=NumberLimits(),
         document_admission=admit_document,
     )
