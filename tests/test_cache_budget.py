@@ -268,8 +268,43 @@ def test_failed_background_write_is_retried_and_reported_at_eviction(
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize("operation", ["shed", "admit", "replace"])
-def test_failed_spill_retains_dirty_victim_and_accounting(
+def test_eviction_does_not_wait_for_the_victims_disk_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario() -> None:
+        memory = MemoryLRUCache(max_bytes=100)
+        disk = disk_store(tmp_path)
+        cache = LayeredCache(memory, disk, disk_spill_min_bytes=1)
+        writing = asyncio.Event()
+        resume = asyncio.Event()
+        original = disk.put
+
+        async def slow_put(key: str, outputs: Mapping[str, Value]) -> None:
+            writing.set()
+            await resume.wait()
+            await original(key, outputs)
+
+        monkeypatch.setattr(disk, "put", slow_put)
+        await cache.put("a", entry(60, text="a"))
+        # Admitting "b" evicts "a" and returns while "a" is being written.
+        await cache.put("b", entry(60, text="b"))
+        await writing.wait()
+        assert await memory.get("a") == entry(60, text="a")
+        # A full budget already waits for the disk, so the next result is not
+        # cached: the cache never holds more than twice its budget.
+        await cache.put("c", entry(60, text="c"))
+        assert await memory.get("c") is None
+        assert memory.footprint("ram") == 120
+        resume.set()
+        await cache.flush()
+        assert memory.footprint("ram") == 60
+        assert await disk_store(tmp_path).get("a") is not None
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("operation", ["shed", "admit"])
+def test_failed_spill_keeps_the_victim_readable_until_a_write_succeeds(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
     async def scenario() -> None:
@@ -283,18 +318,18 @@ def test_failed_spill_retains_dirty_victim_and_accounting(
             raise OSError("disk full")
 
         monkeypatch.setattr(disk, "_write_entry", fail)
-        with pytest.raises(OSError, match="disk full"):
-            if operation == "shed":
+        if operation == "shed":
+            with pytest.raises(OSError, match="disk full"):
                 await memory.shed(PressureSignal("ram", 50))
-            elif operation == "replace":
-                await cache.put("dirty", entry(100, text="replacement"))
-            else:
-                await cache.put("new", entry(50, text="new"))
-        assert memory.footprint("ram") == 50
+        else:
+            await cache.put("new", entry(50, text="new"))
+            await cache.flush()
+            assert await memory.get("new") == entry(50, text="new")
         assert await memory.get("dirty") == entry(50)
-        assert await memory.get("new") is None
         monkeypatch.setattr(disk, "_write_entry", original)
-        assert await memory.shed(PressureSignal("ram", 50)) == 50
+        held = memory.footprint("ram")
+        assert await memory.shed(PressureSignal("ram", held)) == held
+        assert await memory.get("dirty") is None
         assert await disk_store(tmp_path).get("dirty") is not None
 
     run_scenario(scenario())

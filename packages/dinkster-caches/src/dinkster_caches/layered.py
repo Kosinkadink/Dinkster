@@ -4,7 +4,8 @@ memory -> disk -> peer, or any subset: get() promotes slower hits. A memory
 layer immediately followed by disk admits to RAM and returns; the disk copy
 is written beside the run by one background writer, so a node never waits
 for the disk and a value resident in a worker is read without leaving it.
-Entries too large to write eagerly reach disk only when RAM evicts them.
+Entries too large to write eagerly reach disk when RAM evicts them, through
+the same writer, ahead of the eager writes.
 Other layers retain write-through behavior. Disk refuses unpersistable entries.
 
 Invalidation fans out: drop_referencing reaches every layer that supports
@@ -44,21 +45,26 @@ cache; larger entries are written when RAM evicts them."""
 
 
 class _DiskWriter:
-    """Writes one memory layer's admitted entries to its disk layer.
+    """Writes one memory layer's admitted and evicted entries to its disk layer.
 
-    One task writes pending entries in admission order, newest value per key.
-    Eviction of an entry that is not on disk yet writes it in the evictor's
-    path and reports failure there, which keeps the victim in RAM.
+    One task writes in order: entries RAM evicted before they were written
+    come first, since only their writes free memory; then admitted entries,
+    newest value per key. Nobody waits for a write except shedding, which
+    must return memory before it reports it freed.
     """
 
     def __init__(self, memory: MemoryLRUCache, disk: DiskCacheStore, defer_min_bytes: int) -> None:
         self._memory = memory
         self._disk = disk
         self._defer_min_bytes = defer_min_bytes
+        self._evicted: OrderedDict[CacheKey, tuple[CachedResult, asyncio.Future[None]]] = (
+            OrderedDict()
+        )
         # key -> (entry, write it now); a deferred entry only retires the
         # copy it replaced.
         self._pending: OrderedDict[CacheKey, tuple[CachedResult, bool]] = OrderedDict()
-        self._active: tuple[CacheKey, CachedResult, asyncio.Future[bool]] | None = None
+        # (key, entry, being written, settles when done)
+        self._active: tuple[CacheKey, CachedResult, bool, asyncio.Future[None]] | None = None
         self._task: asyncio.Task[None] | None = None
 
     def admitted(self, key: CacheKey, entry: CachedResult) -> None:
@@ -66,52 +72,70 @@ class _DiskWriter:
         self._pending.pop(key, None)
         # Entries that declare no cost are small bookkeeping values.
         self._pending[key] = (entry, cost == 0 or cost < self._defer_min_bytes)
-        loop = asyncio.get_running_loop()
-        task = self._task
-        if task is None or task.done() or task.get_loop() is not loop:
-            self._task = loop.create_task(self._write_pending())
+        self._start()
 
     def withdrawn(self, key: CacheKey, entry: CachedResult) -> None:
         pending = self._pending.get(key)
         if pending is not None and pending[0] is entry:
             del self._pending[key]
+        evicted = self._evicted.get(key)
+        if evicted is not None and evicted[0] is entry:
+            del self._evicted[key]
+            evicted[1].cancel()
 
-    async def evicting(self, key: CacheKey, entry: CachedResult) -> None:
-        self.withdrawn(key, entry)
+    def leaving(self, key: CacheKey, entry: CachedResult) -> asyncio.Future[None]:
         active = self._active
-        if active is not None and active[0] == key:
-            # Never overlap a write or a retirement of the same key.
-            written = await asyncio.shield(active[2])
-            if written and active[1] is entry:
-                return
-        await self._disk.put(key, entry)
+        if active is not None and active[0] == key and active[1] is entry and active[2]:
+            return active[3]
+        pending = self._pending.get(key)
+        if pending is not None and pending[0] is entry:
+            del self._pending[key]
+        written = asyncio.get_running_loop().create_future()
+        self._evicted[key] = (entry, written)
+        self._start()
+        return written
+
+    def _start(self) -> None:
+        loop = asyncio.get_running_loop()
+        task = self._task
+        if task is None or task.done() or task.get_loop() is not loop:
+            self._task = loop.create_task(self._write_pending())
 
     async def _write_pending(self) -> None:
-        while self._pending:
-            key, (entry, write) = self._pending.popitem(last=False)
-            done: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
-            active = (key, entry, done)
+        loop = asyncio.get_running_loop()
+        while self._evicted or self._pending:
+            if self._evicted:
+                key, (entry, done) = self._evicted.popitem(last=False)
+                write = True
+            else:
+                key, (entry, write) = self._pending.popitem(last=False)
+                done = loop.create_future()
+            active = (key, entry, write, done)
             self._active = active
-            written = False
             try:
                 await asyncio.to_thread(self._disk.discard, key)
                 if write:
                     await self._disk.put(key, entry)
-                    written = True
-            except Exception:
-                # The entry stays unwritten in RAM; eviction retries the write
-                # and reports a failure to the evictor.
-                pass
+            except Exception as exc:
+                # The entry stays unwritten in RAM; its next eviction retries.
+                if not done.done():
+                    done.set_exception(exc)
+                    done.exception()  # retrieved: only a shed awaiting it reports it
+            else:
+                if write:
+                    self._memory.mark_clean(key, entry)
+                if not done.done():
+                    done.set_result(None)
             finally:
                 if self._active is active:
                     self._active = None
-                done.set_result(written)
-            if written:
-                self._memory.mark_clean(key, entry)
 
     def cancel(self) -> None:
         """Forget every pending write; invalidation already owns the disk copy."""
         self._pending.clear()
+        for _, written in self._evicted.values():
+            written.cancel()
+        self._evicted.clear()
         if self._task is not None and not self._task.done():
             self._task.cancel()
         self._task = None

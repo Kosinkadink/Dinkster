@@ -63,9 +63,8 @@ from dinkster_values import (
     value_resource_ids,
 )
 
-from .cas import DiskCAS
+from .cas import DiskCAS, StagedBlob
 from .wire import (
-    EncodedEntry,
     encode_entry,
     entry_from_wire_sync,
     entry_to_wire,
@@ -210,14 +209,29 @@ class DiskCacheStore:
         encoded = encode_entry(outputs, self._registry, resident)
         if encoded is None:
             return  # structurally unpersistable (stubs / no bytes); not an error
-        self._with_lock(self._put_pending, key, encoded, token)
+        # Payload bytes are written before taking the store lock, so lookups
+        # and other publications wait only for the renames and the manifest.
+        staged: list[StagedBlob] = []
 
-    def _put_pending(self, key: CacheKey, encoded: EncodedEntry, token: object) -> None:
+        def stage(data: bytes) -> str:
+            staged.append(blob := self._cas.stage(data))
+            return blob.digest
+
+        try:
+            manifest = entry_to_wire(key, encoded, stage)
+            self._with_lock(self._put_pending, key, manifest, staged, token)
+        finally:
+            for blob in staged:
+                blob.discard()
+
+    def _put_pending(
+        self, key: CacheKey, manifest: dict[str, Any], staged: list[StagedBlob], token: object
+    ) -> None:
         # This store's invalidation can precede a queued writer taking the lock.
         if self._pending_writes.get(key) is token:
             if self._invalidate_asset_references is not None:
                 self._invalidate_asset_references()
-            self._put(key, encoded)
+            self._put(key, manifest, staged)
 
     # -- invalidation (ReleaseGuard contract) -----------------------------
 
@@ -305,9 +319,11 @@ class DiskCacheStore:
             os.utime(path)  # LRU clock
         return entry
 
-    def _put(self, key: CacheKey, encoded: EncodedEntry) -> None:
+    def _put(self, key: CacheKey, manifest: dict[str, Any], staged: list[StagedBlob]) -> None:
         try:
-            self._write_entry(key, encoded)
+            for blob in staged:
+                self._cas.publish(blob)
+            self._write_entry(key, manifest)
         except BaseException:
             self._gc_blobs()
             raise
@@ -337,8 +353,7 @@ class DiskCacheStore:
         with contextlib.suppress(FileNotFoundError):
             path.unlink()
 
-    def _write_entry(self, key: CacheKey, encoded: EncodedEntry) -> None:
-        manifest = entry_to_wire(key, encoded, self._cas.put)
+    def _write_entry(self, key: CacheKey, manifest: dict[str, Any]) -> None:
         path = self._entry_path(key)
         tmp = self._entries_dir / f".{path.name}.{uuid.uuid4().hex}.tmp"
         try:

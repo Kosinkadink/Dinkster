@@ -39,7 +39,7 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Collection, Generator, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
 from typing import Any, Protocol, cast
@@ -370,12 +370,14 @@ def open_segment(name: str, size: int) -> tuple[SharedMemory, memoryview]:
 _open_segment = open_segment
 
 
-@dataclass(frozen=True)
+@dataclass
 class WorkerHandleEntry:
     type_id: str
+    fingerprint: str
     obj: object
     size_bytes: int
-    owner: object | None = None
+    references: dict[object, int] = field(default_factory=dict[object, int])
+    """Descriptors handed out per conversation and not yet released."""
 
 
 class WorkerHandleStore:
@@ -390,10 +392,16 @@ class WorkerHandleStore:
     value, so the cache's memory budget bounds what stays here. Declining a
     value would not save memory: the value would cross as a copy and be held
     by the engine under that same budget.
+
+    Each value is stored once, under one handle per type and fingerprint. A
+    node that returns a value it received, even through a new view of the
+    same array, gets the stored value's handle back, so the engine charges
+    it once; the entry stays until every descriptor for it is released.
     """
 
     def __init__(self) -> None:
         self._entries: OrderedDict[str, WorkerHandleEntry] = OrderedDict()
+        self._by_value: dict[tuple[str, str], str] = {}
         self._bytes = 0
         self._lock = threading.Lock()
 
@@ -406,11 +414,23 @@ class WorkerHandleStore:
         with self._lock:
             return len(self._entries)
 
-    def put(self, type_id: str, obj: object, size_bytes: int, owner: object | None = None) -> str:
+    def put(
+        self,
+        type_id: str,
+        fingerprint: str,
+        obj: object,
+        size_bytes: int,
+        owner: object | None = None,
+    ) -> str:
         with self._lock:
-            handle_id = "wh-" + uuid.uuid4().hex[:16]
-            self._entries[handle_id] = WorkerHandleEntry(type_id, obj, size_bytes, owner)
-            self._bytes += size_bytes
+            handle_id = self._by_value.get((type_id, fingerprint))
+            if handle_id is None:
+                handle_id = "wh-" + uuid.uuid4().hex[:16]
+                self._entries[handle_id] = WorkerHandleEntry(type_id, fingerprint, obj, size_bytes)
+                self._by_value[(type_id, fingerprint)] = handle_id
+                self._bytes += size_bytes
+            references = self._entries[handle_id].references
+            references[owner] = references.get(owner, 0) + 1
             return handle_id
 
     def get(self, handle_id: str) -> WorkerHandleEntry:
@@ -421,23 +441,34 @@ class WorkerHandleStore:
             self._entries.move_to_end(handle_id)
             return entry
 
-    def release(self, handle_id: str) -> int:
+    def release(self, handle_id: str, owner: object | None = None) -> int:
+        """Release one descriptor; returns the bytes freed when it was the last."""
         with self._lock:
-            entry = self._entries.pop(handle_id, None)
-            if entry is None:
+            entry = self._entries.get(handle_id)
+            if entry is None or owner not in entry.references:
                 return 0
-            self._bytes = max(0, self._bytes - entry.size_bytes)
-            return entry.size_bytes
+            entry.references[owner] -= 1
+            if entry.references[owner] == 0:
+                del entry.references[owner]
+            return 0 if entry.references else self._drop(handle_id)
 
     def clear(self, owner: object | None = None) -> None:
-        """Drop every entry, or only the entries ``owner`` put."""
+        """Drop every entry, or release every descriptor ``owner`` handed out."""
         with self._lock:
             if owner is None:
                 self._entries.clear()
+                self._by_value.clear()
                 self._bytes = 0
                 return
-            for handle_id in [k for k, e in self._entries.items() if e.owner is owner]:
-                self._bytes = max(0, self._bytes - self._entries.pop(handle_id).size_bytes)
+            for handle_id, entry in list(self._entries.items()):
+                if entry.references.pop(owner, None) is not None and not entry.references:
+                    self._drop(handle_id)
+
+    def _drop(self, handle_id: str) -> int:
+        entry = self._entries.pop(handle_id)
+        del self._by_value[(entry.type_id, entry.fingerprint)]
+        self._bytes = max(0, self._bytes - entry.size_bytes)
+        return entry.size_bytes
 
 
 class ValueCodec:
@@ -766,7 +797,9 @@ class ValueCodec:
                     prepared_encoding = spec.prepare_buffer_encoding(obj)
                     est_bytes = prepared_encoding.size
                 if est_bytes >= self._handle_threshold:
-                    handle_id = self._handle_store.put(value.type_id, obj, est_bytes, self)
+                    handle_id = self._handle_store.put(
+                        value.type_id, value.fingerprint, obj, est_bytes, self
+                    )
                     codec_ms = (time.perf_counter() - started) * 1000.0
                     wire = {
                         "typeId": value.type_id,
