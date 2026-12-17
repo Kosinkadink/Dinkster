@@ -68,7 +68,8 @@ def local_wheel_path(url: str) -> Path | None:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme != "file" or parsed.netloc not in {"", "localhost"}:
         return None
-    return Path(urllib.request.url2pathname(parsed.path))
+    path = urllib.parse.unquote(parsed.path)
+    return Path(path.removeprefix("/") if os.name == "nt" else path)
 
 
 def measure_wheel(url: str, *, max_size: int | None = None) -> tuple[int, str]:

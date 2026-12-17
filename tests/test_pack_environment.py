@@ -2048,8 +2048,11 @@ def test_direct_remote_wheel_is_locked_and_verified(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("host", ["", "localhost", "example.invalid"])
 def test_local_wheel_measurement_reads_only_this_host(tmp_path: Path, host: str) -> None:
-    wheel = _wheel(tmp_path, "fixture-extra", "1.2", "fixture_extra", "VALUE = 31\n")
+    root = tmp_path / "local wheels"
+    root.mkdir()
+    wheel = _wheel(root, "fixture-extra", "1.2", "fixture_extra", "VALUE = 31\n")
     url = wheel.url.replace("file://", f"file://{host}", 1)
+    assert "%20" in url
     if host == "example.invalid":
         with pytest.raises(urllib.error.URLError):
             measure_wheel(url)
