@@ -21,10 +21,15 @@ can trim idle private pools, but only the engine holding the references can
 authorize dropping model values. Disconnecting an engine leaves the warm
 service charged. Losing the host stops its children.
 
+CUDA budget keys such as `"vram:cuda:1"` use the launcher's visible order.
+The host matches NVIDIA devices by UUID. A service that sees only the
+launcher's second card calls it `cuda:0`; its reservations, reports and
+reclaim requests still use the second card's budget. A CUDA budget requires
+a visible device, and services cannot charge unidentified CUDA ordinals.
+
 This covers cooperating packs under one launcher. It is not an OS memory
 limit. Separately started daemons, other hosts and allocations a pack does
-not declare are outside the budget. Use the same device visibility for all
-services in the group.
+not declare are outside the budget.
 
 ## Daemon side
 

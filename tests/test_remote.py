@@ -444,14 +444,21 @@ def test_daemon_outlives_clients_and_refuses_concurrent_ones(tmp_path: Path) -> 
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Unix host admission socket")
-def test_host_cancel_and_resident_handoff(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("local", "host"), [("ram", "ram"), ("vram:cuda:0", "vram:cuda:1")])
+def test_host_cancel_and_resident_handoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, local: str, host: str
+) -> None:
+    inventory = iter([("GPU-a", "GPU-b"), ("GPU-b",)])
+    monkeypatch.setattr("dinkster_workers.host_memory.cuda_device_uuids", lambda: next(inventory))
+
     class Scratch:
         held = 0
 
         def footprint(self, device: str) -> int:
-            return self.held if device == "ram" else 0
+            return self.held if device == local else 0
 
         async def shed(self, pressure: PressureSignal) -> int:
+            assert pressure.device == local
             trimming.set()
             await resume.wait()
             self.held -= 50
@@ -461,7 +468,7 @@ def test_host_cancel_and_resident_handoff(tmp_path: Path) -> None:
     resume = asyncio.Event()
 
     async def scenario() -> None:
-        governor = MemoryGovernor({"ram": 750})
+        governor = MemoryGovernor({"vram:cuda:0": 1, host: 750})
         socket = tmp_path / "host.sock"
         available: list[int | None] = []
         governor.subscribe_reserved(
@@ -478,8 +485,10 @@ def test_host_cancel_and_resident_handoff(tmp_path: Path) -> None:
             try:
                 scratch = Scratch()
                 await client.bind({"model": scratch, "alias": scratch})
-                batch = [ReservationRequest("ram", 500)]
+                batch = [ReservationRequest(local, 500)]
                 first = await client.reserve(batch, wait=True)
+                assert governor.reserved(host) == 500
+                assert governor.reserved("vram:cuda:0") == 0
                 waiting = asyncio.create_task(client.reserve(batch, wait=True))
                 await asyncio.sleep(0)
                 with pytest.raises(RuntimeError, match="could not reserve"):
@@ -488,22 +497,22 @@ def test_host_cancel_and_resident_handoff(tmp_path: Path) -> None:
                 with pytest.raises(asyncio.CancelledError):
                     await waiting
                 scratch.held = 300
-                await client.report({"model": {"footprints": {"ram": 300}}}, release=first)
-                exact = await client.reserve([ReservationRequest("ram", 450)], wait=False)
+                await client.report({"model": {"footprints": {local: 300}}}, release=first)
+                exact = await client.reserve([ReservationRequest(local, 450)], wait=False)
                 assert available == [250, 450, 0]
                 await client.release(exact)
-                trim = asyncio.create_task(governor.shed("ram", 100))
+                trim = asyncio.create_task(governor.shed(host, 100))
                 await asyncio.wait_for(trimming.wait(), 5)
                 grant = await asyncio.wait_for(
-                    client.reserve([ReservationRequest("ram", 1)], wait=False), 5
+                    client.reserve([ReservationRequest(local, 1)], wait=False), 5
                 )
                 await client.release(grant)
                 resume.set()
                 assert await trim == 50
-                assert governor.footprint("ram") == 250
+                assert governor.footprint(host) == 250
             finally:
                 await client.close()
-            assert await eventually(lambda: governor.available("ram") == 750)
+            assert await eventually(lambda: governor.available(host) == 750)
             assert proc.returncode is not None
 
     run_scenario(scenario())
@@ -606,7 +615,7 @@ def test_services_share_execution_host_budget(tmp_path: Path, kill: bool) -> Non
                 first = asyncio.create_task(engines[0].run(graph, ["hold"]))
                 assert await eventually(entered.exists)
                 assert governor.reserved("ram") == 500
-                second = asyncio.create_task(engines[1].run(load_graph(), ["load"]))
+                second = asyncio.create_task(engines[1].run(load_graph(vram=0), ["load"]))
                 assert await eventually(lambda: controllers[1].reserved("ram@box1") == 500)
                 assert not await eventually(second.done, timeout=0.2)
                 if kill:

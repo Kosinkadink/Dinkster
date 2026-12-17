@@ -443,7 +443,6 @@ async def run_service(
 
     gpu_count, vram_bytes, gpu_class = _detect_gpu_capabilities()
     if host_memory is not None:
-        host_memory.devices.update(f"vram:cuda:{i}" for i in range(gpu_count))
         await host_memory.bind(consumers)
     # One engine owns the loaded pack. Its logical conversation can outlive
     # a physical socket only while admitted invocations remain resumable.

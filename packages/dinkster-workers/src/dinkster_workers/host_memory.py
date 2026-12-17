@@ -21,6 +21,8 @@ from dinkster_memory import (
 )
 
 from .boundary import read_frame, write_frame
+from .device_memory import cuda_device_uuids
+from .devices import DeviceMap
 from .relay import MemoryRelay, RelayPools, consumer_snapshot, trim_private_pool
 from .transport import connect_endpoint
 
@@ -29,6 +31,10 @@ class HostAdmission:
     def __init__(self, governor: MemoryGovernor) -> None:
         self.governor = governor
         self._reservations = GovernorReservationService(governor)
+        self._cuda = {uuid: f"cuda:{i}" for i, uuid in enumerate(cuda_device_uuids())}
+        for key in governor.status():
+            if key.startswith("vram:cuda:") and key[5:] not in self._cuda.values():
+                raise ValueError(f"no visible CUDA device for host budget {key}")
 
     async def serve(
         self,
@@ -36,9 +42,7 @@ class HostAdmission:
         writer: asyncio.StreamWriter,
         process: asyncio.subprocess.Process,
     ) -> None:
-        relay = MemoryRelay(
-            lambda frame: write_frame(writer, frame, []), None, pools=RelayPools(self.governor, 10)
-        )
+        relay: MemoryRelay | None = None
         holds: dict[int, asyncio.Task[None]] = {}
 
         async def hold(key: int, requests: list[ReservationRequest], wait: bool) -> None:
@@ -54,6 +58,28 @@ class HostAdmission:
                 await write_frame(writer, {"id": key, "error": str(exc)}, [])
 
         try:
+            first = await read_frame(reader)
+            if first is None:
+                return
+            identities: list[str] = first[0]["cudaUuids"]
+            if len(set(identities)) != len(identities) or not set(identities) <= self._cuda.keys():
+                raise ValueError("duplicate or unknown worker CUDA identity")
+            devices = DeviceMap(
+                {f"cuda:{i}": self._cuda[uuid] for i, uuid in enumerate(identities)}
+            )
+            relay = MemoryRelay(
+                lambda frame: write_frame(writer, frame, []),
+                devices,
+                pools=RelayPools(self.governor, 10),
+            )
+
+            def check_device(key: str) -> None:
+                if (
+                    key.startswith("vram:cuda:")
+                    and key.removeprefix("vram:") not in devices.mapping
+                ):
+                    raise ValueError(f"worker did not identify {key}")
+
             while (frame := await read_frame(reader)) is not None:
                 header, _ = frame
                 if "pools" in header:
@@ -67,19 +93,19 @@ class HostAdmission:
                         )
                 if "consumers" in header:
                     for body in header["consumers"].values():
-                        if any(
-                            type(size) is not int or size < 0
-                            for size in body["footprints"].values()
-                        ):
-                            raise ValueError("invalid worker footprint")
+                        for device, size in body["footprints"].items():
+                            check_device(device)
+                            if type(size) is not int or size < 0:
+                                raise ValueError("invalid worker footprint")
                     relay.on_release_reply(header)
                 if "reserve" in header:
                     key = header["id"]
                     if key in holds:
                         raise ValueError("duplicate host reservation")
-                    requests = [
-                        ReservationRequest(device, size) for device, size in header["reserve"]
-                    ]
+                    requests: list[ReservationRequest] = []
+                    for device, size in header["reserve"]:
+                        check_device(device)
+                        requests.append(ReservationRequest(devices.residency(device), size))
                     holds[key] = asyncio.create_task(hold(key, requests, header["wait"]))
                 elif "release" in header:
                     # Publish the new footprint before waking blocked admissions.
@@ -90,7 +116,8 @@ class HostAdmission:
             writer.close()
             # EOF alone is not proof that a synchronous call or a warm pool is gone.
             await reap_service(process)
-            relay.process_died()
+            if relay is not None:
+                relay.process_died()
             for task in holds.values():
                 task.cancel()
             await asyncio.gather(*holds.values(), return_exceptions=True)
@@ -129,6 +156,9 @@ class HostMemoryClient:
 
     async def bind(self, consumers: Mapping[str, Shedder]) -> None:
         self._consumers = consumers
+        identities = cuda_device_uuids()
+        self.devices.update(f"vram:cuda:{i}" for i in range(len(identities)))
+        await write_frame(self._writer, {"cudaUuids": identities}, [])
         pools: dict[int, int] = {}
         declarations = [
             (
