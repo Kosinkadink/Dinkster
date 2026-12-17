@@ -37,7 +37,7 @@ from dinkster_engine import (
     GraphValidationError,
 )
 from dinkster_graph import Graph, GraphNode, Link
-from dinkster_memory import MemoryGovernor
+from dinkster_memory import GovernorReservationService, MemoryGovernor, ReservationRequest
 from dinkster_protocol import AccountSecretResolver
 from dinkster_server import Principal
 from dinkster_server.machines import MachineTrustStore
@@ -47,9 +47,10 @@ from dinkster_workers import (
     RemoteWorker,
 )
 from dinkster_workers.boundary import read_frame, write_frame
+from dinkster_workers.host_memory import HostAdmission, HostMemoryClient
 from dinkster_workers.service import READY_LINE_PREFIX
 from test_isolated import DEV_MANIFEST, core_registry, image_graph
-from test_relay import eventually
+from test_relay import eventually, load_graph, write_manifest
 
 from dinkster.account import AccountSession
 from dinkster.machine_identity import IdentityMachineIssuer
@@ -432,6 +433,109 @@ def test_daemon_outlives_clients_and_refuses_concurrent_ones(tmp_path: Path) -> 
                 await third.close()
         finally:
             await stop_service(proc)
+
+    run_scenario(scenario())
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix host admission socket")
+def test_host_cancel_and_resident_handoff(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        governor = MemoryGovernor({"ram": 750})
+        socket = tmp_path / "host.sock"
+        available: list[int | None] = []
+        governor.subscribe_reserved(
+            lambda device, total: available.append(governor.available(device))
+        )
+        async with await asyncio.start_unix_server(HostAdmission(governor).serve, socket):
+            client = await HostMemoryClient.connect(socket)
+            try:
+                batch = [ReservationRequest("ram", 500)]
+                first = await client.reserve(batch, wait=True)
+                waiting = asyncio.create_task(client.reserve(batch, wait=True))
+                await asyncio.sleep(0)
+                with pytest.raises(RuntimeError, match="could not reserve"):
+                    await client.reserve(batch, wait=False)
+                waiting.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await waiting
+                await client.report({"model": {"footprints": {"ram": 300}}}, release=first)
+                exact = await client.reserve([ReservationRequest("ram", 450)], wait=False)
+                assert available == [250, 450, 0]
+                await client.release(exact)
+            finally:
+                await client.close()
+            assert await eventually(lambda: governor.available("ram") == 750)
+
+    run_scenario(scenario())
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix host admission socket")
+@pytest.mark.parametrize("kill", [False, True])
+def test_services_share_execution_host_budget(tmp_path: Path, kill: bool) -> None:
+    async def scenario() -> None:
+        manifest = write_manifest(tmp_path)
+        with manifest.open("a") as stream:
+            stream.write('reservations = "memorypack_nodes:reserve_load"\n')
+        governor = MemoryGovernor({"ram": 750})
+        socket = tmp_path / "host.sock"
+        authority = HostAdmission(governor)
+        services: list[asyncio.subprocess.Process] = []
+        workers: list[RemoteWorker] = []
+        engines: list[Engine] = []
+        controllers = [MemoryGovernor({"ram@box1": 750}) for _ in range(2)]
+        entered = tmp_path / "entered"
+        finish = tmp_path / "finish"
+        async with await asyncio.start_unix_server(authority.serve, socket):
+            try:
+                for controller in controllers:
+                    proc, host, port = await start_service(
+                        manifest, tmp_path, "--memory-socket", str(socket)
+                    )
+                    services.append(proc)
+                    registry = core_registry()
+                    worker = remote_worker(
+                        host,
+                        port,
+                        registry,
+                        governor=controller,
+                        reservations=GovernorReservationService(controller),
+                    )
+                    workers.append(worker)
+                    await worker.start()
+                    engines.append(make_engine(registry, worker))
+                graph = Graph(
+                    {
+                        "hold": GraphNode(
+                            "mem.thread_hold", {"entered": str(entered), "finish": str(finish)}
+                        )
+                    }
+                )
+                first = asyncio.create_task(engines[0].run(graph, ["hold"]))
+                assert await eventually(entered.exists)
+                assert governor.reserved("ram") == 500
+                second = asyncio.create_task(engines[1].run(load_graph(), ["load"]))
+                assert await eventually(lambda: controllers[1].reserved("ram@box1") == 500)
+                assert not await eventually(second.done, timeout=0.2)
+                if kill:
+                    services[0].kill()
+                    await services[0].wait()
+                else:
+                    finish.touch()
+                    await first
+                assert (await asyncio.wait_for(second, 8)).outputs["load"]
+                assert await eventually(lambda: governor.available("ram") == 450)
+                await workers[1].close()
+                assert governor.footprint("ram") == 300
+                if kill:
+                    first.cancel()
+                    await asyncio.gather(first, return_exceptions=True)
+            finally:
+                finish.touch()
+                for worker in workers:
+                    await worker.close()
+                for proc in services:
+                    await stop_service(proc)
+            assert await eventually(lambda: governor.available("ram") == 750)
 
     run_scenario(scenario())
 
