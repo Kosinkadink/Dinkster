@@ -443,7 +443,6 @@ def test_daemon_outlives_clients_and_refuses_concurrent_ones(tmp_path: Path) -> 
     run_scenario(scenario())
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="Unix host admission socket")
 @pytest.mark.parametrize(("local", "host"), [("ram", "ram"), ("vram:cuda:0", "vram:cuda:1")])
 def test_host_cancel_and_resident_handoff(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, local: str, host: str
@@ -469,7 +468,6 @@ def test_host_cancel_and_resident_handoff(
 
     async def scenario() -> None:
         governor = MemoryGovernor({"vram:cuda:0": 1, host: 750})
-        socket = tmp_path / "host.sock"
         available: list[int | None] = []
         governor.subscribe_reserved(
             lambda device, total: available.append(governor.available(device))
@@ -478,10 +476,15 @@ def test_host_cancel_and_resident_handoff(
             sys.executable, "-c", "import time; time.sleep(60)"
         )
         authority = HostAdmission(governor)
-        async with await asyncio.start_unix_server(partial(authority.serve, process=proc), socket):
+        listener = await BoundaryListener.create(tmp_path, transport="tcp")
+        try:
+            for name, value in listener.child_env.items():
+                monkeypatch.setenv(name, value)
             client = await HostMemoryClient.connect(
-                f"unix:{socket}", lambda: pytest.fail("unexpected host loss")
+                listener.endpoint, lambda: pytest.fail("unexpected host loss")
             )
+            reader, writer = await listener.connected
+            serving = asyncio.create_task(authority.serve(reader, writer, proc))
             try:
                 scratch = Scratch()
                 await client.bind({"model": scratch, "alias": scratch})
@@ -512,8 +515,13 @@ def test_host_cancel_and_resident_handoff(
                 assert governor.footprint(host) == 250
             finally:
                 await client.close()
-            assert await eventually(lambda: governor.available(host) == 750)
+                await serving
+            assert governor.available(host) == 750
             assert proc.returncode is not None
+        finally:
+            await listener.close()
+            if proc.returncode is None:
+                await stop_service(proc)
 
     run_scenario(scenario())
 
