@@ -4,6 +4,28 @@ A `dinkster_workers.service` daemon serves a pack or a group of packs over
 authenticated TCP. The engine connects to named daemons at startup. Their
 nodes execute on the daemon machine, in the daemon process.
 
+## Sharing a memory budget across services
+
+Start the services together on the execution machine. Separate each daemon's
+normal arguments with `--`. Each still serves its own engine connection:
+
+```
+python -m dinkster_workers.execution_host memory.toml \
+    -- --listen 127.0.0.1:5151 --manifest a/dinkster-pack.toml --token-file a.token \
+    -- --listen 127.0.0.1:5152 --manifest b/dinkster-pack.toml --token-file b.token
+```
+
+The host reads the usual `[budgets]` table, for example `ram = "16G"`.
+It admits declared reservations across its children before execution. It
+can trim idle private pools, but only the engine holding the references can
+authorize dropping model values. Disconnecting an engine leaves the warm
+service charged. Losing the host stops its children.
+
+This covers cooperating packs under one launcher. It is not an OS memory
+limit. Separately started daemons, other hosts and allocations a pack does
+not declare are outside the budget. Use the same device visibility for all
+services in the group.
+
 ## Daemon side
 
 On the machine that should execute the nodes:

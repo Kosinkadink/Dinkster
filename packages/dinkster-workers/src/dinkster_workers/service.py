@@ -300,7 +300,7 @@ async def run_service(
     lease_ttl: float = DEFAULT_LEASE_TTL_S,
     resume_grace: float = DEFAULT_RESUME_GRACE_S,
     machine_prover: MachineProver | None = None,
-    memory_socket: Path | None = None,
+    host_memory: HostMemoryClient | None = None,
 ) -> None:
     if lease_ttl != 0 and not (math.isfinite(lease_ttl) and lease_ttl >= _MIN_LEASE_TTL_S):
         # The engine heartbeats at clamp(ttl/3, 1s, 15s): a positive TTL
@@ -442,7 +442,9 @@ async def run_service(
         declared_assets = tuple(assets_list)
 
     gpu_count, vram_bytes, gpu_class = _detect_gpu_capabilities()
-    host_memory = await HostMemoryClient.connect(memory_socket) if memory_socket else None
+    if host_memory is not None:
+        host_memory.devices.update(f"vram:cuda:{i}" for i in range(gpu_count))
+        await host_memory.bind(consumers)
     # One engine owns the loaded pack. Its logical conversation can outlive
     # a physical socket only while admitted invocations remain resumable.
     admission_lock = asyncio.Lock()
@@ -733,13 +735,10 @@ async def run_service(
             await active.close()
         if conversation_tasks:
             await asyncio.gather(*conversation_tasks, return_exceptions=True)
-        if host_memory is not None:
-            await host_memory.close()
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Dinkster remote worker service")
-    parser.add_argument("--memory-socket", type=Path, help="Local execution host admission socket")
     parser.add_argument(
         "--listen",
         required=True,
@@ -882,22 +881,33 @@ def main() -> None:
     # to the empty tuple, so no service argument can leak into ComfyUI's
     # import-time parser.
     sys.argv[:] = [sys.argv[0], *args.comfy_args_json]
-    asyncio.run(
-        run_service(
-            host,
-            int(port_text),
-            args.manifest[0] if len(args.manifest) == 1 and not args.group else args.manifest,
-            token,
-            group_name=args.group,
-            tls=tls,
-            value_store_root=Path(args.value_store) if args.value_store else None,
-            value_store_bytes=args.value_store_budget,
-            lease_ttl=args.lease_ttl,
-            resume_grace=args.resume_grace,
-            machine_prover=machine_prover,
-            memory_socket=args.memory_socket,
+
+    async def serve() -> None:
+        endpoint = os.environ.pop("DINKSTER_HOST_MEMORY_ENDPOINT", None)
+        # Losing the supervisor invalidates grants even for in-flight native calls.
+        memory = (
+            await HostMemoryClient.connect(endpoint, partial(os._exit, 1)) if endpoint else None
         )
-    )
+        try:
+            await run_service(
+                host,
+                int(port_text),
+                args.manifest[0] if len(args.manifest) == 1 and not args.group else args.manifest,
+                token,
+                group_name=args.group,
+                tls=tls,
+                value_store_root=Path(args.value_store) if args.value_store else None,
+                value_store_bytes=args.value_store_budget,
+                lease_ttl=args.lease_ttl,
+                resume_grace=args.resume_grace,
+                machine_prover=machine_prover,
+                host_memory=memory,
+            )
+        finally:
+            if memory is not None:
+                await memory.close()
+
+    asyncio.run(serve())
 
 
 if __name__ == "__main__":

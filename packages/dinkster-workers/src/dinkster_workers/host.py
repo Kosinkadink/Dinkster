@@ -59,7 +59,6 @@ from dinkster_memory import (
     DEFAULT_ACCELERATOR_HEADROOM_BYTES,
     AcceleratorMemoryPolicy,
     DetailedConsumer,
-    FootprintDevices,
     FullReleasableConsumer,
     FullReleaseConsumer,
     MeasuredMemory,
@@ -195,7 +194,7 @@ from .produced_assets import (
     rendition_values,
     source_asset_files,
 )
-from .relay import consumer_item_to_wire
+from .relay import consumer_snapshot, trim_private_pool
 from .reservations import ConversionRelease, ReservationPlanError, use_conversion_reservations
 from .resume import InvocationKey, ResumableConversation
 from .run_control import BoundaryRunContext
@@ -1312,21 +1311,11 @@ async def serve_connection(
         in this process's namespace; the parent translates at receipt."""
         report: dict[str, object] = {}
         for name, consumer in consumers.items():
-            devices = set(declared_devices)
-            if isinstance(consumer, FootprintDevices):
-                devices.update(consumer.footprint_devices())
-            body: dict[str, object] = {}
-            if isinstance(consumer, DetailedConsumer):
-                items = tuple(consumer.details())
-                for item in items:
-                    devices.update(item.bytes_by_residency)
-                body["items"] = [consumer_item_to_wire(item) for item in items]
-            footprints: dict[str, int] = {}
-            for device in devices:
-                nbytes = consumer.footprint(device)
-                if nbytes:
-                    footprints[device] = nbytes
-            body["footprints"] = footprints
+            body = consumer_snapshot(
+                consumer,
+                declared_devices | host_memory.devices if host_memory else declared_devices,
+                details=True,
+            )
             if process_memory is not None:
                 body["revision"] = next(process_memory.revisions)
             report[name] = body
@@ -2534,17 +2523,7 @@ async def serve_connection(
             and not isinstance(consumer, (ReleasableConsumer, DetailedConsumer))
             and items_raw is None
         ):
-            # Plain shedders own only private allocations. Pages parked as
-            # reusable spares are still held, even if the backend unmapped them.
-            freed = 0
-            try:
-                needed = int(header.get("bytesNeeded", 0))
-                before = consumer.footprint(device)
-                if before > 0 and needed > 0:
-                    reported = await consumer.shed(PressureSignal(device, needed))
-                    freed = max(0, min(reported, before - consumer.footprint(device)))
-            except Exception:  # noqa: BLE001 - a failed trim proves no release
-                log.warning("worker pool %s could not shed memory", name, exc_info=True)
+            freed = await trim_private_pool(consumer, device, int(header.get("bytesNeeded", 0)))
             await send_release_result(request_id, freed, [])
             return
         if isinstance(consumer, ReleasableConsumer) and (
