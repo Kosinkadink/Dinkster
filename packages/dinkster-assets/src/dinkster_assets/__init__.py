@@ -124,7 +124,7 @@ from .need import (
     source_from_wire,
 )
 from .pack_assets import DeclaredAsset, PackAssetCatalog
-from .places import image_place_files, place_files
+from .places import place_files
 from .probe import probe_file, probe_handle
 from .provenance import ProvenanceRecord, ProvenanceStore
 from .public_acquisition import (
@@ -275,7 +275,6 @@ __all__ = [
     "asset_selection_names",
     "asset_selection_options",
     "resolve_asset_selection",
-    "image_place_files",
     "place_files",
     "KnownTransports",
     "PackAssetCatalog",

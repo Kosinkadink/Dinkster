@@ -52,11 +52,6 @@ def _suffixes(accept: Iterable[str]) -> frozenset[str]:
     return frozenset(suffix.lower() for suffix in found)
 
 
-IMAGE_MEDIA_TYPES: Final = tuple(
-    media_type for media_type in _SUFFIXES if media_type.startswith("image/")
-)
-
-
 def place_mount_fits(mount_kind: str, accept: Iterable[str]) -> bool:
     """Whether a mount of ``mount_kind`` may hold files of the accepted media types."""
     return not mount_kind or any(
@@ -179,10 +174,10 @@ def place_files(
 def image_place_files(
     place: str, *, recursive: bool = False, sort: str = "name", start: int = 0, limit: int = 0
 ) -> list[tuple[str, AssetRef | LocalAssetRef]]:
-    """The place's files of every image type the engine reads."""
+    """Not API: the first-party packs at the pinned ref still call it."""
     return place_files(
         place,
-        accept=IMAGE_MEDIA_TYPES,
+        accept=tuple(media_type for media_type in _SUFFIXES if media_type.startswith("image/")),
         recursive=recursive,
         sort=sort,
         start=start,

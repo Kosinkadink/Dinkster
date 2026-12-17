@@ -80,7 +80,6 @@ from dinkster_assets import (
     declared_asset,
     digest_bytes,
     digest_file,
-    image_place_files,
     is_digest,
     load_file3d,
     mount_roots_for_kind,
@@ -97,6 +96,11 @@ from dinkster_assets import (
     register_video_value_type,
     resolve_asset_selection,
     resolver_from_env,
+)
+
+# Not API: the first-party packs at the pinned ref still call it.
+from dinkster_assets.places import (
+    image_place_files,  # noqa: F401  # pyright: ignore[reportUnusedImport]
 )
 from dinkster_memory import (
     ConsumerItem,
@@ -1264,7 +1268,6 @@ __all__ = [
     "digest_bytes",
     "digest_file",
     "is_digest",
-    "image_place_files",
     "place_files",
     "mount_roots_for_kind",
     "produced_output_scratch",
