@@ -11,7 +11,7 @@ if TYPE_CHECKING:
 __all__ = [
     "ERROR_STATUS",
     "LIST_ERROR_STATUS",
-    "library_error_body",
+    "library_error_message",
 ]
 
 ERROR_STATUS: Mapping[str, int] = {"stale": 409, "missing": 404, "invalid": 400}
@@ -20,11 +20,11 @@ LIST_ERROR_STATUS: Mapping[str, int] = {"invalid": 400, "missing": 400}
 """The same for ``GET /api/library``."""
 
 
-def library_error_body(error: LibraryError, *, mutating: bool = False) -> dict[str, object]:
-    detail = (
-        "Lost the library connection. Your last change may have saved; "
-        "check it before trying again."
-        if mutating and error.code in {"disconnected", "timeout"}
-        else str(error)
-    )
-    return {"error": detail, "code": error.code, "message": detail}
+def library_error_message(error: LibraryError, *, mutating: bool = False) -> str:
+    """The message for a helper error; a lost connection may have saved a write."""
+    if mutating and error.code in {"disconnected", "timeout"}:
+        return (
+            "Lost the library connection. Your last change may have saved; "
+            "check it before trying again."
+        )
+    return str(error)
