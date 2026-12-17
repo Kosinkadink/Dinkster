@@ -66,6 +66,7 @@ from dinkster_workers.host import load_pack
 from dinkster.mounts_api import MountService, add_mount_routes
 from tests.async_scenarios import run_scenario
 from tests.platform_support import symlink_or_skip
+from tests.project_routes import add_library_project_routes
 
 STRING = TypeExpr.concrete("STRING")
 
@@ -228,7 +229,6 @@ def test_scan_catalogs_under_mount_namespace(tmp_path: Path) -> None:
 def test_engine_mount_scans_share_helper_hashes_across_aliases_and_libraries(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from dinkster_server.projects import add_project_routes
 
     models = tmp_path / "models"
     seed(
@@ -298,7 +298,7 @@ runpy.run_module("dinkster_library", run_name="__main__")
                 resolver=table,
             )
             app = create_app(make_engine, SCHEMAS, library=server_library)
-            add_project_routes(app, library, engine_version="test")
+            add_library_project_routes(app, library, engine_version="test")
             add_mount_routes(app, service)
             async with TestClient(TestServer(app)) as client:
                 for identifier in ("models-upscale", "models-upscaler"):
@@ -1685,6 +1685,74 @@ def _folder_paging_table(tmp_path: Path) -> MountTable:
     return table
 
 
+def test_place_count_route_and_node_listing_count_the_same_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A place's warning and the node that reads it agree on which files count,
+    the route stops counting at the bound it is given, and a catalog that is
+    not complete yet answers unknown."""
+    from dinkster_assets import place_files
+
+    root = tmp_path / "granted"
+    seed(
+        root,
+        {
+            "shots/a.png": b"a",
+            "shots/b.JPG": b"b",
+            "shots/c.exr": b"c",
+            "shots/notes.txt": b"n",
+            "shots/.hidden.png": b"h",
+            "shots/.cache/d.png": b"d",
+            "shots/day2/e.webp": b"e",
+            "shots/day2/f.svg": b"f",
+        },
+    )
+    snapshot = tmp_path / "snap.json"
+    monkeypatch.setenv("DINKSTER_MOUNTS_SNAPSHOT", str(snapshot))
+    table = MountTable(snapshot)
+    table.add(MountDef(id="photos", path=root))
+    table.scan("photos")
+    table.write_snapshot()
+    accept = ("image/png", "image/jpeg", "image/x-exr", "image/webp")
+    listed = {
+        recursive: [
+            name
+            for name, _ in place_files("mounts/photos/shots", accept=accept, recursive=recursive)
+        ]
+        for recursive in (False, True)
+    }
+    assert listed == {
+        False: ["a.png", "b.JPG", "c.exr"],
+        True: ["a.png", "b.JPG", "c.exr", "e.webp"],
+    }
+
+    table.add(MountDef(id="unscanned", path=root))
+
+    async def scenario() -> None:
+        client = await make_client(MountService(table))
+
+        async def count(recursive: bool, at_most: int, mount: str = "photos") -> int | None:
+            resp = await client.get(
+                f"/api/mounts/{mount}/place-count",
+                params=[
+                    *(("accept", media_type) for media_type in accept),
+                    ("path", "shots"),
+                    ("recursive", str(recursive).lower()),
+                    ("atMost", str(at_most)),
+                ],
+            )
+            assert resp.status == 200, await resp.text()
+            return cast("int | None", (await resp.json())["count"])
+
+        assert await count(False, 100) == len(listed[False])
+        assert await count(True, 100) == len(listed[True])
+        assert await count(True, 2) == 2
+        assert await count(True, 100, "unscanned") is None
+        await client.close()
+
+    run_scenario(scenario())
+
+
 @pytest.mark.parametrize(
     ("sort", "expected"),
     [
@@ -2930,7 +2998,6 @@ def test_project_name_order_never_substitutes_for_digest_identity(tmp_path: Path
 def test_project_asset_routes_require_live_library_projects(
     tmp_path: Path, shared_model_folders: dict[str, Path]
 ) -> None:
-    from dinkster_server.projects import add_project_routes
 
     from dinkster.guess_api import add_guess_routes
     from dinkster.workflow_requirements_api import add_workflow_requirement_routes
@@ -2953,7 +3020,7 @@ def test_project_asset_routes_require_live_library_projects(
             AssetVault(tmp_path / "vault"), LibraryStore(tmp_path / "library.sqlite")
         )
         app = create_app(make_engine, SCHEMAS, library=library)
-        add_project_routes(app, tmp_path / "library", engine_version="test")
+        add_library_project_routes(app, tmp_path / "library", engine_version="test")
         add_mount_routes(app, service)
         add_guess_routes(app)
         add_workflow_requirement_routes(app, manifests=lambda: {}, engine_variant="linux-cpu")
@@ -3934,8 +4001,6 @@ def test_resolve_path_catalogs_exact_current_bytes_without_copy(
 ) -> None:
     import os
 
-    from dinkster_server.projects import add_project_routes
-
     monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "account"))
 
     root = tmp_path / "read-only-input"
@@ -3953,7 +4018,7 @@ def test_resolve_path_catalogs_exact_current_bytes_without_copy(
     async def scenario() -> None:
         app = create_app(make_engine, SCHEMAS)
         if helper:
-            add_project_routes(app, tmp_path / "library", engine_version="test")
+            add_library_project_routes(app, tmp_path / "library", engine_version="test")
         add_mount_routes(app, service)
         client = TestClient(TestServer(app))
         await client.start_server()
