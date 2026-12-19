@@ -484,6 +484,17 @@ def load_type_providers(
             registry.replace_from(staged)
 
 
+def worker_registry(manifest: PackManifest) -> TypeRegistry:
+    registry = TypeRegistry()
+    register_core_types(registry)
+    # External packs can consume portable media but cannot claim bare type ids.
+    if manifest.publisher != "dinkster":
+        from dinkster_inference_wire.media_wire import register_media_types
+
+        register_media_types(registry, resolver=resolver_from_env())
+    return registry
+
+
 def load_pack(
     manifest: PackManifest,
     *,
@@ -563,8 +574,7 @@ def load_pack(
 
     with use_declared_asset_pack(manifest.name), context():
         if registry is None:
-            registry = TypeRegistry()
-            register_core_types(registry)
+            registry = worker_registry(manifest)
         if type_providers:
             load_type_providers(registry, type_providers, manifest)
         if registry.used_type_ids(manifest.execution_id) or any(
