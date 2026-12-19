@@ -299,10 +299,7 @@ def deferred_frame_scales(value: Mapping[str, object]) -> list[Mapping[str, obje
         if "scale" not in edit:
             return None
         scale = mapping(edit["scale"], "scale")
-        if (
-            scale.get("fit", "stretch") != "stretch"
-            or scale.get("interpolation", "bilinear") != "bilinear"
-        ):
+        if scale.get("interpolation", "bilinear") != "bilinear":
             return None
         scales.append(edit)
     return scales
@@ -732,21 +729,28 @@ def temporal_video_frames(value: Mapping[str, object]) -> Generator[tuple[Fracti
             yield t, pixels
 
 
+def preview_frame(frame: Any, scales: Sequence[Mapping[str, object]]) -> Any:
+    """Keep simple browser scales in decoder space; exact stills use the full RGB path."""
+    for index, edit in enumerate(scales):
+        scale = mapping(edit["scale"], "scale")
+        if scale.get("fit", "stretch") != "stretch":
+            pixels = frame.to_ndarray(format="rgb24")
+            for remaining in scales[index:]:
+                pixels = _apply_single_spatial(pixels, remaining, 8)
+            return pixels
+        frame = frame.reformat(
+            width=scale["width"], height=scale["height"], interpolation="BILINEAR"
+        )
+    return frame
+
+
 def temporal_encode_frames(
     value: Mapping[str, object],
-    *,
-    preview: bool,
+    scales: Sequence[Mapping[str, object]] | None,
 ) -> Generator[tuple[Fraction, tuple[Fraction | None, Any]]]:
-    scales = deferred_frame_scales(value) if preview else None
     with closing(_timed_frames(value, raw=scales is not None)) as stream:
         for t, duration, frame in stream:
-            if scales:
-                for edit in scales:
-                    scale = mapping(edit["scale"], "scale")
-                    frame = frame.reformat(
-                        width=scale["width"], height=scale["height"], interpolation="BILINEAR"
-                    )
-            yield t, (duration, frame)
+            yield t, (duration, preview_frame(frame, scales) if scales else frame)
 
 
 def deferred_frame_pixels(value: Mapping[str, object]) -> Generator[tuple[Fraction, Any]]:

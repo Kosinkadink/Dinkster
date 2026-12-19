@@ -61,6 +61,7 @@ from ._temporal import (
     deferred_frame_pixels,
     deferred_frame_scales,
     has_temporal_edits,
+    preview_frame,
     temporal_audio_count,
     temporal_audio_frames,
     temporal_encode_frames,
@@ -763,26 +764,13 @@ def _video_frames(
                     sample_rate=None,
                 )
                 cursor = 0
-                # Encoded frames carry their timestamps without converting or scaling pixels.
-                deferred = (
-                    transform_pixels
-                    and (segment.spatial or probe["rotation"])
-                    and "components" not in value
-                    and "timeline_value" not in value
-                )
-                transform = _FrameTransform(source, depth) if deferred else None
-                raw = _video_frames([source], transform_pixels=transform_pixels and not deferred)
-                with closing(raw) as frames:
+                with closing(_video_frames([source], transform_pixels=transform_pixels)) as frames:
                     for timestamp, frame in frames:
                         time = frame_selection_time(
                             first + timestamp,
                             source_rate,
                             cast(Fraction | None, probe.get("time_base")),
                         )
-                        if segment.samples[cursor] > time:
-                            continue
-                        if transform is not None:
-                            frame = transform.apply(frame)
                         while cursor < len(segment.samples) and segment.samples[cursor] <= time:
                             yield (
                                 offset + Fraction(cursor) / cast(Fraction, segment.sample_rate),
@@ -2211,11 +2199,9 @@ def save_video_stream(
         rate = Fraction(round(rate * 1000), 1000)
     audio_plan = [] if (timeline_stream is not None or temporal_mode) else _plan(value, audio=True)
     audio_duration = cast("Fraction | None", facts["duration"])
-    if (
-        temporal_mode
-        and audio_count
-        and not (browser_preview and deferred_frame_scales(value) is not None)
-    ):
+    # Frame windows have an exact presentation grid, including the clipped last interval.
+    scales = deferred_frame_scales(value) if browser_preview else None
+    if temporal_mode and audio_count and scales is None:
         _, audio_duration = _measure_clip_span(value)
     if source_components:
         audio_duration = Fraction(cast(int, facts["frame_count"]), rate)
@@ -2307,8 +2293,13 @@ def save_video_stream(
                 closing(
                     timeline_stream[1]
                     if timeline_stream
-                    else temporal_encode_frames(value, preview=browser_preview)
+                    else temporal_encode_frames(value, scales)
                     if temporal_mode
+                    else (
+                        (t, preview_frame(frame, scales))
+                        for t, frame in _video_frames(plan, transform_pixels=False)
+                    )
+                    if scales is not None
                     else _video_frames(plan)
                 )
             )
