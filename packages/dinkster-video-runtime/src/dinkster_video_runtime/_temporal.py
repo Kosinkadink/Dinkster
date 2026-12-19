@@ -212,8 +212,10 @@ def _apply_single_spatial(array: np.ndarray, edit: Mapping[str, object], depth: 
 
 def _base_timed_frames(
     value: Mapping[str, object],
-) -> Generator[tuple[Fraction, Fraction | None, np.ndarray]]:
-    """Yield (timestamp, packet_duration_or_none, pixels_ndarray) for a non-temporal value."""
+    *,
+    raw: bool,
+) -> Generator[tuple[Fraction, Fraction | None, Any]]:
+    """Yield timestamps and durations with decoded frames or transformed pixels."""
     import av
     import numpy as np
 
@@ -247,7 +249,7 @@ def _base_timed_frames(
                     )
                     if end is not None and pkt_dur is not None:
                         pkt_dur = min(pkt_dur, end - t)
-                    pixels = transform.apply(frame)
+                    pixels = frame if raw else transform.apply(frame)
                     yield offset + t - segment.start, pkt_dur, pixels
             if segment.duration is not None:
                 offset += segment.duration
@@ -276,13 +278,48 @@ def _base_timed_frames(
 def temporal_timed_frames(
     value: Mapping[str, object],
 ) -> Generator[tuple[Fraction, Fraction | None, np.ndarray]]:
+    yield from _timed_frames(value, raw=False)
+
+
+def deferred_frame_scales(value: Mapping[str, object]) -> list[Mapping[str, object]] | None:
+    """Only frame windows and trims can pass decoder frames through without reading pixels."""
+    if "source" not in value:
+        return None
+    probe = mapping(value["probe"], "probe")
+    if probe["rotation"] or probe["alpha"] or probe["bit_depth"] != 8:
+        return None
+    edits = _edits_list(value)
+    idx = _last_temporal_index(edits)
+    if idx < 0 or any("frames" not in edit for edit in edits[: idx + 1]):
+        return None
+    scales: list[Mapping[str, object]] = []
+    for edit in edits[idx + 1 :]:
+        if "trim" in edit:
+            continue
+        if "scale" not in edit:
+            return None
+        scale = mapping(edit["scale"], "scale")
+        if (
+            scale.get("fit", "stretch") != "stretch"
+            or scale.get("interpolation", "bilinear") != "bilinear"
+        ):
+            return None
+        scales.append(edit)
+    return scales
+
+
+def _timed_frames(
+    value: Mapping[str, object],
+    *,
+    raw: bool,
+) -> Generator[tuple[Fraction, Fraction | None, Any]]:
     import numpy as np
 
     value = coerce_video(value)
     edits = _edits_list(value)
     idx = _last_temporal_index(edits)
     if idx < 0:
-        yield from _base_timed_frames(value)
+        yield from _base_timed_frames(value, raw=raw)
         return
 
     prefix = _prefix_value(value, idx)
@@ -327,7 +364,8 @@ def temporal_timed_frames(
                 trim_windows.append((start, end))
                 cur_duration = length
             elif any(k in tr for k in ("crop", "scale", "resize", "flip", "rotate_90")):
-                spatial_ops.append(tr)
+                if not raw:
+                    spatial_ops.append(tr)
             else:
                 raise ValueError(f"unsupported trailing edit after temporal op: {list(tr)}")
         with closing(stream) as items:
@@ -362,7 +400,7 @@ def temporal_timed_frames(
 
         def _run_frames() -> Generator[tuple[Fraction, Fraction | None, np.ndarray]]:
             cursor = 0
-            with closing(temporal_timed_frames(prefix)) as src:
+            with closing(_timed_frames(prefix, raw=raw)) as src:
                 for index, (t, _, pixels) in enumerate(src):
                     position = Fraction(index)
                     if resampling:
@@ -692,6 +730,29 @@ def temporal_video_frames(value: Mapping[str, object]) -> Generator[tuple[Fracti
     with closing(temporal_timed_frames(value)) as stream:
         for t, _, pixels in stream:
             yield t, pixels
+
+
+def temporal_encode_frames(
+    value: Mapping[str, object],
+    *,
+    preview: bool,
+) -> Generator[tuple[Fraction, tuple[Fraction | None, Any]]]:
+    scales = deferred_frame_scales(value) if preview else None
+    with closing(_timed_frames(value, raw=scales is not None)) as stream:
+        for t, duration, frame in stream:
+            if scales:
+                for edit in scales:
+                    scale = mapping(edit["scale"], "scale")
+                    frame = frame.reformat(
+                        width=scale["width"], height=scale["height"], interpolation="BILINEAR"
+                    )
+            yield t, (duration, frame)
+
+
+def deferred_frame_pixels(value: Mapping[str, object]) -> Generator[tuple[Fraction, Any]]:
+    with closing(_timed_frames(value, raw=True)) as stream:
+        for t, _, frame in stream:
+            yield t, frame
 
 
 def _measure_clip_span(value: Mapping[str, object]) -> tuple[Fraction, Fraction]:
