@@ -30,7 +30,6 @@
 - Fleet ingress exposes native job submission, not compatibility prompt routes,
   even when an engine member offers a legacy endpoint.
 - MultiGPUWorkUnits can split guidance inside one worker with multiple visible
-  GPUs. First-party sampling packs do not implement the separate multi-process
-  workgroup protocol or provide H3 sequence sharding through the serve flags.
+  GPUs. The server does not launch a separate pack process per sampling rank.
 - Unmodified legacy custom packs still require a ComfyUI installation and
   run in the compatibility quarantine.
