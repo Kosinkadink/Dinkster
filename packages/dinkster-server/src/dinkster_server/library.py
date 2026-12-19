@@ -295,6 +295,9 @@ class ServerLibrary:
     video_rendition_slots: asyncio.Semaphore = field(
         default_factory=lambda: asyncio.Semaphore(2), init=False, repr=False, compare=False
     )
+    video_delivery_slots: asyncio.Semaphore = field(
+        default_factory=lambda: asyncio.Semaphore(2), init=False, repr=False, compare=False
+    )
     video_streams: dict[tuple[str, str], VideoStream] = field(
         default_factory=dict[tuple[str, str], VideoStream], init=False, repr=False, compare=False
     )

@@ -2232,6 +2232,28 @@ def test_temporal_video_refuses_invalid_bounds_limits_and_audio_modes(
         edit_video(base, edit)
 
 
+def test_fragmented_preview_can_restart_after_aac_priming_without_shifting_frames() -> None:
+    from dinkster_video_runtime.renditions import render_preview
+
+    ticks = (0, 40, 140, 190, 350)
+    encoded, _ = _vfr_audio_clip(ticks)
+    source = video_from_source(encoded)
+    chunks: list[bytes] = []
+    render_preview(source, emit=chunks.append)
+    fragmented = b"".join(chunks)
+    with av.open(io.BytesIO(fragmented), mode="r") as preview:
+        frames = list(preview.decode(video=0))
+        assert frames[1].key_frame
+        assert [frame.time for frame in frames] == pytest.approx([t / 1000 for t in ticks])
+
+    def audio(data: bytes) -> list[tuple[int | None, bytes]]:
+        with av.open(io.BytesIO(data), mode="r") as preview:
+            return [(packet.pts, bytes(packet)) for packet in preview.demux(audio=0) if packet.size]
+
+    packets = audio(fragmented)
+    assert packets and packets == audio(render_preview(source))
+
+
 @pytest.mark.parametrize("attached", [False, True])
 @pytest.mark.parametrize("audio_duration_ms", [390, 500])
 def test_temporal_video_edits_preserve_irregular_timing_and_trimmed_audio(

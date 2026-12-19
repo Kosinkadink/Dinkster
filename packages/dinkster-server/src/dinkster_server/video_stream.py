@@ -19,6 +19,7 @@ FRAGMENTED = "video/mp4;profile=fragmented"
 class VideoStream:
     def __init__(self) -> None:
         self.readers = 0
+        self.reserved = False
         self.stopped = threading.Event()
         self.changed = asyncio.Event()
         self.chunks: list[bytes] = []
@@ -42,6 +43,10 @@ class VideoStream:
                 raise ConnectionAbortedError("no video readers remain")
             loop.call_soon_threadsafe(self.append, chunk)
 
+        # A slow reader retains the replay buffer after encoding releases its worker.
+        # Bound those buffers separately so blocked writes cannot starve stills.
+        await library.video_delivery_slots.acquire()
+        self.reserved = True
         async with library.video_rendition_slots:
             if self.stopped.is_set():
                 return
@@ -83,7 +88,9 @@ async def stream_video(
             if index < len(stream.chunks):
                 if not response.prepared:
                     await response.prepare(request)
-                await response.write(stream.chunks[index])
+                chunk = memoryview(stream.chunks[index])
+                for start in range(0, len(chunk), 64 * 1024):
+                    await response.write(chunk[start : start + 64 * 1024])
                 index += 1
             elif job.done():
                 job.result()
@@ -107,4 +114,9 @@ async def stream_video(
         if not stream.readers:
             del streams[key]
             stream.stopped.set()
-            await asyncio.gather(job, return_exceptions=True)
+            job.cancel()
+            try:
+                await asyncio.gather(job, return_exceptions=True)
+            finally:
+                if stream.reserved:
+                    library.video_delivery_slots.release()
