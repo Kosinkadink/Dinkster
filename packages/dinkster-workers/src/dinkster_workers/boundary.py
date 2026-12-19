@@ -61,6 +61,8 @@ from dinkster_protocol import (
     validate_preview_mode,
 )
 from dinkster_schema import (
+    Formula,
+    NodeSchema,
     schema_from_wire,
     schema_to_wire,
     type_expr_from_wire,
@@ -1283,6 +1285,16 @@ def stat_from_wire(wire: Mapping[str, Any]) -> TransferStat:
     )
 
 
+def effective_schema_to_wire(schema: NodeSchema) -> dict[str, object]:
+    """Keep ordinary invocations readable by workers that sent wire 2 declarations."""
+    if any(
+        output.represents is not None and isinstance(output.represents.rendition, Formula)
+        for output in schema.outputs
+    ):
+        return schema_to_wire(schema)
+    return schema_to_wire(schema, wire_version=2)
+
+
 def encode_invocation(
     codec: ValueCodec, invocation: Invocation
 ) -> tuple[dict[str, object], list[bytes], list[SharedMemory], dict[str, TransferStat]]:
@@ -1300,7 +1312,7 @@ def encode_invocation(
         "attemptId": invocation.attempt_id,
         "nodeId": invocation.node_id,
         "nodeType": invocation.node_type,
-        "effectiveSchema": schema_to_wire(invocation.effective_schema),
+        "effectiveSchema": effective_schema_to_wire(invocation.effective_schema),
         "outputMembers": [
             [family_id, list(suffixes)] for family_id, suffixes in invocation.output_members
         ],

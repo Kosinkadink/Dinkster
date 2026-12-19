@@ -1,5 +1,5 @@
 """The flattening cases the editor checks too (Dinkster-Frontend
-``packages/core/test/fixtures/flatten_v2.json``), so the engine and the editor
+``packages/core/test/fixtures/flatten_v3.json``), so the engine and the editor
 give one node the same flattened ids."""
 
 from __future__ import annotations
