@@ -449,6 +449,14 @@ returned by the gateway still require explicit grants.
 
 ## Memory and aimdo
 
+### --device-hints
+
+Start with `--device-hints off` to ignore workflow device selectors, CFG split
+hints and the native MiniMax loader's device count without editing the graph.
+`--device-hints on` honors supported preferences. The flag overrides
+`DINKSTER_DEVICE_HINTS` (default `on`). Restart the server to change it.
+This does not select a backend, expose hidden GPUs or change replica pools.
+
 ### --multi-gpu-devices
 
 Syntax: `--multi-gpu-devices INDEX,INDEX[,INDEX...]`.

@@ -1155,6 +1155,11 @@ def main(argv: list[str] | None = None) -> None:
         "--comfy-arg=--flag when ARG begins with '--'; a bare flag clears "
         "persisted arguments",
     )
+    parser.add_argument(
+        "--device-hints",
+        choices=("on", "off"),
+        help="honor or ignore workflow device preferences and CFG split hints (default: on)",
+    )
     gpu_group = parser.add_mutually_exclusive_group()
     gpu_group.add_argument(
         "--multi-gpu-devices",
@@ -2106,6 +2111,8 @@ def _serve(
     # Worker subprocesses inherit the environment; exporting the resolved
     # config here is how --log-level/--log reach pack processes.
     os.environ[LOG_LEVEL_ENV] = log_level
+    if args.device_hints is not None:
+        os.environ["DINKSTER_DEVICE_HINTS"] = args.device_hints
     if effective_overrides:
         os.environ[LOG_OVERRIDES_ENV] = ",".join(
             f"{name}={level}" for name, level in effective_overrides.items()
@@ -2603,6 +2610,7 @@ def _serve(
                 if mount.mode == "readwrite":
                     sandbox_writable_mounts.append(str(mount.path))
             sandbox_policy = SandboxPolicy(
+                env_passthrough=("DINKSTER_DEVICE_HINTS",),
                 ro_binds=tuple(dict.fromkeys(sandbox_ro_binds)),
                 protected_roots=tuple(dict.fromkeys(protected_roots)),
                 protected_ro_exceptions=tuple(dict.fromkeys(protected_ro_exceptions)),
