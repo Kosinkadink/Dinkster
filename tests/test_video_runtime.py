@@ -2235,16 +2235,20 @@ def test_temporal_video_refuses_invalid_bounds_limits_and_audio_modes(
 def test_fragmented_preview_can_restart_after_aac_priming_without_shifting_frames() -> None:
     from dinkster_video_runtime.renditions import render_preview
 
-    ticks = (0, 40, 140, 190, 350)
-    encoded, _ = _vfr_audio_clip(ticks)
-    source = video_from_source(encoded)
+    # A scene cut would insert a keyframe even without the startup fix.
+    waveform = np.sin(np.arange(48000, dtype=np.float32) * 0.1)[None, None]
+    source = assemble_video(
+        np.zeros((8, 64, 96, 3), dtype=np.float32),
+        fps=8,
+        audio={"waveform": waveform, "sample_rate": 48000},
+    )
     chunks: list[bytes] = []
     render_preview(source, emit=chunks.append)
     fragmented = b"".join(chunks)
     with av.open(io.BytesIO(fragmented), mode="r") as preview:
         frames = list(preview.decode(video=0))
         assert frames[1].key_frame
-        assert [frame.time for frame in frames] == pytest.approx([t / 1000 for t in ticks])
+        assert [frame.time for frame in frames] == [index / 8 for index in range(8)]
 
     def audio(data: bytes) -> list[tuple[int | None, bytes]]:
         with av.open(io.BytesIO(data), mode="r") as preview:
