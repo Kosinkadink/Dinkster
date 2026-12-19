@@ -60,7 +60,8 @@ class ZeroCostConsumer:
         self.released = False
 
     def unmeasured_process_devices(self) -> tuple[str, ...]:
-        return () if self.released else ("vram:cuda:0",)
+        device = "vram:cuda:0"
+        return (device,) if not self.released and POOL.footprint(device) else ()
 
     def footprint(self, device: str) -> int:
         del device
