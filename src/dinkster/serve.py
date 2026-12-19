@@ -413,11 +413,15 @@ def _prepare_stale_catalogs(
     runtime_offline: bool = False,
 ) -> None:
     stale_by_spec: list[tuple[PackSpec, tuple[Path, ...]]] = []
+    seen: set[Path] = set()
     for entry in specs:
         if not isinstance(entry, PackSpec) or not entry.require_catalog:
             continue
         stale_paths: list[Path] = []
         for path in (resolve_manifest_path(entry.manifest), *entry.group_manifests):
+            if path in seen:
+                continue
+            seen.add(path)
             manifest = load_manifest(path)
             if read_catalog(manifest) is not None:
                 continue
