@@ -1,6 +1,6 @@
 # Single-job multi-GPU architecture
 
-Single-job multi-GPU execution uses one isolated worker process per selected
+The optional pack workgroup protocol uses one isolated worker process per selected
 CUDA device. It is separate from whole-job replicas: replicas improve queue
 throughput, while a single-job workgroup coordinates one graph execution across
 all of its ranks.
@@ -21,14 +21,11 @@ ranks  -> unit result/failure   -> engine
 engine -> cancel/release        -> all ranks
 ```
 
-The committed attempt activates distributed attention for one invocation on
-each rank. A communicator derived from the attempt identity prevents stale or
-foreign ranks from joining it. Release destroys the process group and clears
-all attempt-local state.
-
-NCCL is the tensor data plane. A control collective checks that every rank has
-reached the same attention call index and tensor shape before output exchange.
-A rank failure fails the workgroup rather than allowing partial output.
+Each pack must declare a workgroup handler and negotiate the v2 data plane
+on every rank. Otherwise the engine refuses the invocation before sampling.
+The handler owns tensor exchange and the implementation of the selected mode.
+First-party sampling packs do not supply this handler. Their MultiGPUWorkUnits
+hint operates inside a worker that can see multiple devices.
 
 ## Attention attachment
 
@@ -38,20 +35,8 @@ the resident `ModelPatcher` and attaches the invocation's optimized-attention
 callable to the clone. The resident model is never mutated.
 
 This attachment applies to direct KSampler execution and to imported
-`BasicGuider` graphs that feed `SamplerCustomAdvanced`. Both paths therefore
-use the same worker-owned route and workgroup lifecycle.
-
-## Distributed execution modes
-
-Guidance mode assigns model-evaluated conditioning lanes to ranks in canonical
-lane order. Synthetic zero lanes remain local. The rank outputs are summed so
-every rank observes the canonical conditioning result.
-
-Sequence mode supports explicit two- and four-rank H3 Ulysses layouts. Each DiT
-block retains one contiguous sequence shard. Ulysses all-to-all exchanges
-transform local-sequence/full-head QKV into full-sequence/local-head attention
-and invert the exchange for the residual and MLP. The final block gathers
-sequence rows before the H3 output heads.
+`BasicGuider` graphs that feed `SamplerCustomAdvanced`. Choosing an attention
+function does not distribute the model.
 
 ## Mode and admission
 
@@ -62,9 +47,7 @@ Serve exposes:
 --single-job-multi-gpu-mode auto|guidance|sequence
 ```
 
-`auto` selects the two-rank sequence path. Guidance and sequence execution can
-be selected explicitly. Auto and guidance require exactly two ranks. Explicit
-sequence supports two or four ranks.
+These options configure ranks. They do not install a sampling implementation.
 
 The startup list is an allowlist and capacity boundary. Native and
 Comfy-compatible job submission may include a run-scoped selection:
@@ -79,10 +62,7 @@ never serialized to a rank; rank invocations carry only their local rank,
 world size, and resolved mode. Mode and ordered indices partition execution
 cache identity and rank-local resident-resource mappings.
 
-The selected rank count must be at least two, device indices must be unique and
-nonnegative, and the Ulysses attention head count must divide evenly across its
-ranks. Sequence rows use balanced contiguous shards; uneven final rows stay on
-the lower ranks and the final gather restores canonical order.
+Select at least two unique, nonnegative device indices.
 Single-job devices and whole-job replica devices are mutually exclusive so one
 serve process cannot create hidden overlapping residency.
 

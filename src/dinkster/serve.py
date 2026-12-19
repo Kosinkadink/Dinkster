@@ -1168,7 +1168,8 @@ def main(argv: list[str] | None = None) -> None:
         type=parse_cuda_devices,
         default=(),
         metavar="INDEX,INDEX",
-        help="fixed ordered logical CUDA ranks for single-job execution",
+        help="ordered CUDA ranks for packs with a workgroup v2 handler; "
+        "leave unset for first-party sampling",
     )
     parser.add_argument(
         "--single-job-multi-gpu-mode",

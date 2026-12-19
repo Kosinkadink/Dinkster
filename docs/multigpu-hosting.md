@@ -12,9 +12,9 @@ Dinkster exposes two independent multi-GPU configurations:
 - `--multi-gpu-devices` starts independent whole-job replicas. Use this for
   concurrent-job throughput.
 - `--single-job-multi-gpu-devices` starts one isolated rank per device for a
-  single graph execution. The ranks coordinate through the worker-owned
-  attention route. Job submission can choose an ordered subset of this startup
-  pool and an eligible guidance or sequence mode.
+  single graph execution. This requires a pack with a workgroup v2 handler.
+  First-party sampling packs do not provide one. For MultiGPUWorkUnits, leave
+  both flags unset and expose the GPUs to the same worker instead.
 
 Do not compare the latency of one distributed job with the throughput of
 several replicas. Record wall seconds per job and completed jobs per hour as
@@ -59,7 +59,7 @@ for source in range(torch.cuda.device_count()):
 Peer access is not required for correctness. When it is unavailable, NCCL may
 use host-backed shared memory and distributed calls may be slower.
 
-## Verify NCCL transport
+## Verify transport for packs that use NCCL
 
 Start one representative fresh process with NCCL logging enabled:
 
@@ -107,14 +107,12 @@ recorded upstream commit. Keep these inputs identical:
 
 Require the accepted byte hashes on every rank and repeat. If output differs,
 instrument the first divergent seam rather than changing a tolerance. A clean
-run that never reaches the distributed attention hook is not distributed
+run that never reaches the pack's distributed operation is not distributed
 acceptance.
 
 ## Performance measurements
 
-Correctness does not imply speedup. Guidance divides model-evaluated
-conditioning lanes and H3 Ulysses divides sequence rows and attention heads.
-Verify that the selected decomposition
+Correctness does not imply speedup. Verify that the selected decomposition
 ran; process count alone is not evidence that work was sharded.
 
 When evaluating later performance work, record cold complete-workflow wall

@@ -472,16 +472,13 @@ ordered logical CUDA ranks as the server's allowed single-job pool. Indices are
 relative to `CUDA_VISIBLE_DEVICES`; Dinkster does not discover or add devices.
 It is mutually exclusive with `--multi-gpu-devices`.
 
-The startup mode is `auto`, `guidance`, or `sequence` (default
-`auto`). Guidance splits model-evaluated conditioning lanes, sequence selects
-H3 Ulysses. Auto and guidance
-require exactly two participating ranks. Explicit sequence supports two or four
-ranks.
+The startup mode is `auto`, `guidance`, or `sequence` (default `auto`).
+The pack must implement the mode and negotiate the workgroup v2 data plane
+on every rank. First-party sampling packs do not implement this protocol.
+Leave these options unset for MultiGPUWorkUnits inside one worker.
 
 Every rank is a separate process with one selected GPU and its own model
-residency. Rank 0 owns progress and the final result. A rank failure or
-cancellation terminates the workgroup because a timed-out NCCL communicator
-cannot be reused.
+residency. A rank failure or cancellation aborts the workgroup.
 
 The native and Comfy-compatible job APIs may select a permitted subset and mode
 for one run with `singleJobMultiGpu`, for example
