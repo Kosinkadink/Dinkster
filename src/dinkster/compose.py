@@ -213,7 +213,6 @@ from dinkster_workers import (
     BoundaryDiagnostic,
     BubblewrapCapability,
     BubblewrapLauncher,
-    DeviceMap,
     DiagnosticListener,
     DispatchWorker,
     EdgeCost,
@@ -343,189 +342,6 @@ def _trusted_reserved_claims_can_overlap(first: str, second: str) -> bool:
 
 class UnknownPackError(CompositionError):
     """A reload named a pack this composer never composed."""
-
-
-@dataclass(frozen=True)
-class _ReplicaLane:
-    cuda_index: int
-    worker: IsolatedWorker | LazyWorker
-
-
-class _ReplicaWorkerPool:
-    """One homogeneous pack worker process per parent-visible CUDA device."""
-
-    def __init__(self, lanes: Sequence[_ReplicaLane]) -> None:
-        self.lanes = tuple(lanes)
-        if len(self.lanes) < 2:
-            raise ValueError("a replica worker pool requires at least two lanes")
-
-    @property
-    def _first(self) -> IsolatedWorker | LazyWorker:
-        return self.lanes[0].worker
-
-    @property
-    def catalog(self) -> PackCatalog | None:
-        return self._first.catalog if isinstance(self._first, LazyWorker) else None
-
-    @property
-    def cold(self) -> bool:
-        return all(isinstance(lane.worker, LazyWorker) and lane.worker.cold for lane in self.lanes)
-
-    def validate_schema(self, node_type: str) -> None:
-        for lane in self.lanes:
-            if isinstance(lane.worker, LazyWorker):
-                lane.worker.validate_schema(node_type)
-
-    async def ensure_started(self) -> None:
-        await asyncio.gather(
-            *(
-                lane.worker.ensure_started()
-                for lane in self.lanes
-                if isinstance(lane.worker, LazyWorker)
-            )
-        )
-
-    @property
-    def secret_execution_available(self) -> bool | None:
-        capabilities = [
-            getattr(lane.worker, "secret_execution_available", None) for lane in self.lanes
-        ]
-        if any(capability is True for capability in capabilities):
-            return True
-        if all(capability is False for capability in capabilities):
-            return False
-        return None
-
-    @property
-    def alive(self) -> bool:
-        return all(lane.worker.alive for lane in self.lanes)
-
-    @property
-    def instance_token(self) -> str | None:
-        return self._first.instance_token
-
-    @property
-    def attention_route_token(self) -> AttentionRouteToken | None:
-        return cast("AttentionRouteToken | None", self._first.attention_route_token)
-
-    @property
-    def attention_capabilities(self) -> AttentionCapabilityEvidence | None:
-        return cast("AttentionCapabilityEvidence | None", self._first.attention_capabilities)
-
-    @property
-    def schemas(self) -> Mapping[str, NodeSchema]:
-        return self._first.schemas
-
-    @property
-    def combo_choices(self) -> Mapping[str, tuple[str, ...]]:
-        return self._first.combo_choices
-
-    @property
-    def lazy_choice_ids(self) -> tuple[str, ...]:
-        return self._first.lazy_choice_ids
-
-    async def fetch_choices(self, choice_id: str) -> tuple[str, ...]:
-        return await self._first.fetch_choices(choice_id)
-
-    async def call_pack_route(
-        self, route: PackRoute, data: Mapping[str, object]
-    ) -> dict[str, object]:
-        return await self._first.call_pack_route(route, data)
-
-    async def call_pack_function(
-        self, request: PackFunctionRequest, on_progress: Callable[[float, str], None]
-    ) -> PackFunctionAnswer:
-        return await self._first.call_pack_function(request, on_progress)
-
-    async def call_lookup(self, function: str, args: Sequence[object]) -> object:
-        return await self._first.call_lookup(function, args)
-
-    @property
-    def lookup_marks(self) -> Mapping[str, LookupMark]:
-        return self._first.lookup_marks
-
-    @property
-    def compat_skips(self) -> Mapping[str, CompatGateDiagnostic]:
-        return self._first.compat_skips
-
-    @property
-    def body_arms(self) -> Mapping[str, tuple[str, ...]] | None:
-        return self._first.body_arms
-
-    @property
-    def extension_contributions(self) -> object:
-        return self._first.extension_contributions
-
-    @property
-    def renditions(self) -> object:
-        return getattr(self._first, "renditions", ())
-
-    @property
-    def resident_types(self) -> tuple[str, ...]:
-        return tuple(getattr(self._first, "resident_types", ()))
-
-    @property
-    def registered_types(self) -> tuple[str, ...]:
-        return tuple(getattr(self._first, "registered_types", ()))
-
-    async def resolve_rendition(
-        self,
-        type_id: str,
-        kind: str,
-        metadata: Mapping[str, object],
-        parameters: Mapping[str, str],
-    ) -> tuple[str, Mapping[str, str]]:
-        return await self._first.resolve_rendition(type_id, kind, metadata, parameters)
-
-    async def resolve_rendition_mime(
-        self, type_id: str, kind: str, metadata: Mapping[str, object]
-    ) -> str:
-        return await self._first.resolve_rendition_mime(type_id, kind, metadata)
-
-    async def render_rendition(
-        self, value: Value, kind: str, parameters: Mapping[str, str]
-    ) -> Rendition:
-        return await self._first.render_rendition(value, kind, parameters)
-
-    @property
-    def can_convert_legacy_checkpoint(self) -> bool:
-        return self._first.can_convert_legacy_checkpoint
-
-    async def start(self) -> None:
-        results = await asyncio.gather(
-            *(lane.worker.start() for lane in self.lanes), return_exceptions=True
-        )
-        failures = [result for result in results if isinstance(result, BaseException)]
-        if failures:
-            await self._close_lanes()
-            raise failures[0]
-        first = self._first
-        for lane in self.lanes[1:]:
-            worker = lane.worker
-            if (
-                dict(worker.schemas) != dict(first.schemas)
-                or dict(worker.combo_choices) != dict(first.combo_choices)
-                or worker.lazy_choice_ids != first.lazy_choice_ids
-                or dict(worker.compat_skips) != dict(first.compat_skips)
-                or worker.body_arms != first.body_arms
-                or worker.extension_contributions != first.extension_contributions
-                or getattr(worker, "renditions", ()) != getattr(first, "renditions", ())
-                or worker.attention_capabilities != first.attention_capabilities
-                or worker.attention_route_token != first.attention_route_token
-            ):
-                await self._close_lanes()
-                raise RuntimeError("replica workers announced different pack surfaces")
-
-    async def _close_lanes(self) -> None:
-        await asyncio.gather(*(lane.worker.close() for lane in self.lanes), return_exceptions=True)
-
-    async def close(self) -> None:
-        await self._close_lanes()
-
-    async def convert_legacy_checkpoint(
-        self, path: Path, logical_name: str
-    ) -> tuple[str, str | None] | None:
-        return await self._first.convert_legacy_checkpoint(path, logical_name)
 
 
 def _format_edge_costs(label: str, costs: Sequence[EdgeCost]) -> str:
@@ -2367,10 +2183,7 @@ class ServingComposer:
             "CUDA_VISIBLE_DEVICES", os.environ.get("CUDA_VISIBLE_DEVICES", "")
         )
         return self._sandbox_policy.gpu or bool(
-            spec.replica_cuda_indices
-            or spec.vram_budgets
-            or spec.aimdo != "off"
-            or visible_devices not in ("", "-1")
+            spec.vram_budgets or spec.aimdo != "off" or visible_devices not in ("", "-1")
         )
 
     def _policy_group_spec(self, spec: PackSpec) -> PackSpec:
@@ -2855,60 +2668,24 @@ class ServingComposer:
             "headroom_mirror": self._headroom_mirror,
             "on_schema_reload": self._schema_reload_requested,
         }
-        selected_cuda_indices = () if offline_partner else spec.replica_cuda_indices
-        if not selected_cuda_indices:
-            worker_env = self._worker_environment(spec, (manifest,))
-            make_worker = partial(
-                IsolatedWorker,
-                manifest.path,
-                registry,
-                extra_env=worker_env,
-                launcher=self._sandbox_launcher(spec, (manifest,), worker_env),
-                **worker_kwargs,
-            )
-            worker = self._catalog_worker(make_worker, manifest, catalog, spec)
-            self._track_security_worker(spec, worker)
-            return worker
-
-        visible = os.environ.get("CUDA_VISIBLE_DEVICES")
-        visible_devices = None if visible is None else tuple(visible.split(","))
         worker_env = self._worker_environment(spec, (manifest,))
-        lanes: list[_ReplicaLane] = []
-        for cuda_index in selected_cuda_indices:
-            if visible_devices is not None and cuda_index >= len(visible_devices):
-                raise CompositionError(
-                    f"replica CUDA index {cuda_index} is outside CUDA_VISIBLE_DEVICES"
-                )
-            child_device = (
-                str(cuda_index) if visible_devices is None else visible_devices[cuda_index]
-            )
-            lane_env = {**worker_env, "CUDA_VISIBLE_DEVICES": child_device}
-            make_lane = partial(
-                IsolatedWorker,
-                manifest.path,
-                registry,
-                extra_env=lane_env,
-                device_map=DeviceMap({"cuda:0": f"cuda:{cuda_index}"}),
-                launcher=self._sandbox_launcher(spec, (manifest,), lane_env),
-                **worker_kwargs,
-            )
-            lanes.append(
-                _ReplicaLane(cuda_index, self._catalog_worker(make_lane, manifest, catalog, spec))
-            )
-        pool = _ReplicaWorkerPool(lanes)
-        self._track_security_worker(spec, pool)
-        return pool
+        make_worker = partial(
+            IsolatedWorker,
+            manifest.path,
+            registry,
+            extra_env=worker_env,
+            launcher=self._sandbox_launcher(spec, (manifest,), worker_env),
+            **worker_kwargs,
+        )
+        worker = self._catalog_worker(make_worker, manifest, catalog, spec)
+        self._track_security_worker(spec, worker)
+        return worker
 
     def _schema_reload_requested(self, pack: str, instance_token: str) -> None:
         record = self._records.get(pack)
         if record is None or self._on_schema_reload is None:
             return
-        worker = record.worker
-        if isinstance(worker, _ReplicaWorkerPool):
-            active = any(lane.worker.instance_token == instance_token for lane in worker.lanes)
-        else:
-            active = worker.instance_token == instance_token
-        if active:
+        if record.worker.instance_token == instance_token:
             self._on_schema_reload(pack)
 
     def validate_specs(self, entries: Sequence[PackSpec | Path | str]) -> None:
@@ -2978,9 +2755,6 @@ class ServingComposer:
         previous = self._security_workers.get(worker)
         owner = None if previous is None else previous[1]
         self._security_workers[worker] = (spec, owner if group is None else weakref.ref(group))
-        if isinstance(worker, _ReplicaWorkerPool):
-            for lane in worker.lanes:
-                self._security_workers[lane.worker] = (spec, weakref.ref(worker))
 
     async def enforce_security(self) -> bool:
         """Stop blocked sessions, including pinned ones; report a required host exit."""
@@ -3811,7 +3585,7 @@ class ServingComposer:
                 generation_provider_nodes=generation_provider_nodes,
                 started=True,
             )
-        if isinstance(arm.execution_worker, (LazyWorker, _ReplicaWorkerPool)):
+        if isinstance(arm.execution_worker, LazyWorker):
             arm.execution_worker.validate_schema(node_type)
         if not live:
             raise RuntimeError(f"dispatch arm {arm.name!r} for {node_type!r} is not live")
@@ -4368,18 +4142,6 @@ class ServingComposer:
                     result["status"] = "complete"
                 results.append(result)
                 continue
-            if isinstance(worker, _ReplicaWorkerPool):
-                for lane in worker.lanes:
-                    lane_worker = lane.worker
-                    if isinstance(lane_worker, LazyWorker) and lane_worker.cold:
-                        continue
-                    lane_name = f"{name}@cuda:{lane.cuda_index}"
-                    token = lane_worker.instance_token
-                    if lane_worker.alive and token is not None:
-                        targets.append((lane_name, lane_worker, token))
-                    else:
-                        record_missing_worker(lane_name, lane_worker)
-                continue
             token = worker.instance_token
             if worker.alive and token is not None:
                 targets.append((name, worker, token))
@@ -4883,13 +4645,6 @@ class ServingComposer:
         arms_by_type: dict[str, list[ArmRecord]] = {}
         records_by_owned_type: dict[str, _PackRecord] = {}
         body_records_by_pack: dict[str, list[tuple[tuple[str, ...], ArmRecord]]] = {}
-        replica_domains: dict[int, _ResidencyDomain] = {}
-
-        def worker_domain(worker: Any, label: str) -> _ResidencyDomain:
-            if not isinstance(worker, (IsolatedWorker, LazyWorker)):
-                return _ResidencyDomain(worker, label)
-            return replica_domains.setdefault(id(worker), _ResidencyDomain(worker, label))
-
         schemas = dict(self._core_schemas)
         for record in records.values():
             schemas.update(record.delta.schemas)
@@ -4947,17 +4702,9 @@ class ServingComposer:
                 return replace(arm, generation_provider=_BUILTIN_GENERATION_PROVIDER)
             return arm
 
-        def primary_worker(record: _PackRecord) -> tuple[Any, _ResidencyDomain]:
-            assert record.domain is not None
-            if not isinstance(record.worker, _ReplicaWorkerPool):
-                return record.worker, record.domain
-            lane = record.worker.lanes[0]
-            return lane.worker, worker_domain(
-                lane.worker, f"{record.delta.pack}:cuda:{lane.cuda_index}"
-            )
-
         for record in records.values():
-            owner_worker, owner_domain = primary_worker(record)
+            assert record.domain is not None
+            owner_worker, owner_domain = record.worker, record.domain
             arm = ArmRecord(
                 name=record.delta.pack,
                 worker=ArmWorker(owner_worker, None),
@@ -5006,51 +4753,35 @@ class ServingComposer:
                     ]
             body_records: list[tuple[tuple[str, ...], ArmRecord]] = []
             for local_arm, node_types in record.body_arms:
-                if isinstance(record.worker, _ReplicaWorkerPool):
-                    lanes = record.worker.lanes
-                else:
-                    lanes = (_ReplicaLane(-1, record.worker),)
-                for lane in lanes:
-                    lane_worker = lane.worker
-                    name = f"{record.delta.pack}@{local_arm}"
-                    if lane.cuda_index >= 0:
-                        name += f":cuda:{lane.cuda_index}"
-                    selected = ArmRecord(
-                        name=name,
-                        worker=ArmWorker(lane_worker, local_arm, name),
-                        domain=(
-                            worker_domain(lane_worker, name)
-                            if lane.cuda_index >= 0
-                            else owner_domain
-                        ),
-                        instance_token=lambda worker=lane_worker: worker.instance_token,
-                        default_cache_tag=record.default_cache_tag,
-                        default_arm=(
-                            name if lane.cuda_index >= 0 else record.manifest.execution_id
-                        ),
-                        owner_worker=record.worker,
-                        execution_arm="native" if local_arm == "native" else "comfyui",
-                        attention_route_token=cast(
-                            "AttentionRouteToken | None", lane_worker.attention_route_token
-                        ),
-                        attention_capabilities=cast(
-                            "AttentionCapabilityEvidence | None", lane_worker.attention_capabilities
-                        ),
-                    )
-                    body_records.append((node_types, selected))
-                    for node_type in node_types:
-                        if node_type in record.delta.schemas:
-                            arms_by_type[node_type].append(
-                                annotate_local(selected, record, node_type)
-                            )
-                        elif node_type not in record.executes:
-                            raise RuntimeError(
-                                f"same-session arm {local_arm!r} lost node type {node_type!r}"
-                            )
+                name = f"{record.delta.pack}@{local_arm}"
+                selected = ArmRecord(
+                    name=name,
+                    worker=ArmWorker(owner_worker, local_arm, name),
+                    domain=owner_domain,
+                    instance_token=lambda worker=owner_worker: worker.instance_token,
+                    default_cache_tag=record.default_cache_tag,
+                    default_arm=record.manifest.execution_id,
+                    owner_worker=record.worker,
+                    execution_arm="native" if local_arm == "native" else "comfyui",
+                    attention_route_token=cast(
+                        "AttentionRouteToken | None", owner_worker.attention_route_token
+                    ),
+                    attention_capabilities=cast(
+                        "AttentionCapabilityEvidence | None", owner_worker.attention_capabilities
+                    ),
+                )
+                body_records.append((node_types, selected))
+                for node_type in node_types:
+                    if node_type in record.delta.schemas:
+                        arms_by_type[node_type].append(annotate_local(selected, record, node_type))
+                    elif node_type not in record.executes:
+                        raise RuntimeError(
+                            f"same-session arm {local_arm!r} lost node type {node_type!r}"
+                        )
             body_records_by_pack[record.manifest.execution_id] = body_records
         for record in records.values():
             assert record.domain is not None
-            owner_worker, owner_domain = primary_worker(record)
+            owner_worker, owner_domain = record.worker, record.domain
             arm = ArmRecord(
                 name=record.delta.pack,
                 worker=ArmWorker(owner_worker, None),

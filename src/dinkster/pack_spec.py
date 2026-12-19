@@ -107,22 +107,12 @@ class PackSpec:
     """Exact torch/comfy-aimdo baseline recorded by the install generation."""
     asset_vault_write: bool = False
     """Allow this trusted isolated pack to ingest verified assets into the host vault."""
-    replica_cuda_indices: tuple[int, ...] = ()
-    """Parent-visible CUDA indices for homogeneous process replicas."""
     part: str | None = None
     """Execution selector within one published pack; absent selects its main entry."""
 
     def __post_init__(self) -> None:
         if self.aimdo not in ("off", "auto", "on"):
             raise ValueError(f"PackSpec aimdo must be 'off', 'auto', or 'on', got {self.aimdo!r}")
-        if self.replica_cuda_indices and (
-            len(self.replica_cuda_indices) < 2
-            or any(type(index) is not int or index < 0 for index in self.replica_cuda_indices)
-            or len(set(self.replica_cuda_indices)) != len(self.replica_cuda_indices)
-        ):
-            raise ValueError(
-                "PackSpec replica_cuda_indices must contain at least two unique non-negative ints"
-            )
         if self.in_process and self.asset_vault_write:
             raise ValueError("an in-process PackSpec cannot request asset vault write access")
         budgets: dict[str, int] = {}
