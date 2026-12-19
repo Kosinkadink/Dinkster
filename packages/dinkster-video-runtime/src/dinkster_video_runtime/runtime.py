@@ -1968,6 +1968,13 @@ def save_video_stream(
         format_diagnostic(requested, effective, on_diagnostic)
     mime = video_rendition_mime({"container": kind})
     mux_options = {"movflags": "use_metadata_tags"} if kind in ("mp4", "mov") else {}
+    fragmented = browser_preview and not destination.seekable()
+    if fragmented:
+        mux_options.update(
+            movflags="delay_moov+default_base_moof+skip_trailer",
+            frag_duration="125000",
+            flush_packets="1",
+        )
     plan = [] if (timeline_stream is not None or temporal_mode) else _plan(value)
     _validate_concat(plan, video_only=complete_audio is not None)
     facts = temporal_video_facts(value) if temporal_mode else effective_video_facts(value)
@@ -2257,6 +2264,9 @@ def save_video_stream(
             video.options = (
                 {"crf": str(crf if crf is not None else default_crf)} if name in _ENCODERS else {}
             )
+            if fragmented:
+                video.options.update(tune="zerolatency", preset="veryfast")
+                video.gop_size = 8
             if source_components:
                 if name == "h264" and preset is not None:
                     video.options["preset"] = preset
