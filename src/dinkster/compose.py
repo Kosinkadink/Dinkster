@@ -158,6 +158,7 @@ from dinkster_protocol import (
     attention_policy_config_to_wire,
     derive_attention_route_token,
     extension_behavior_hash,
+    resolve_role_policy,
 )
 from dinkster_protocol.frontend_modules import FrontendModule
 from dinkster_protocol.lookups import LOOKUP_TIME_LIMIT, LookupCallError
@@ -4082,6 +4083,14 @@ class ServingComposer:
                             arm.attention_capabilities, default_attention_config
                         )
                     fallback_reason = f"requested route unavailable ({exc})"
+                else:
+                    for route in token.routes:
+                        requested_role = resolve_role_policy(
+                            token.requested_policy, token.requested_role_policies, route.role
+                        )
+                        if requested_role not in ("auto", route.primary):
+                            fallback_reason = "requested route unavailable"
+                            break
             else:
                 token = arm.attention_route_token
                 if effective_attention_config != default_attention_config:
