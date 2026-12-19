@@ -40,7 +40,6 @@ import os
 import platform
 import re
 import socket
-import subprocess
 import sys
 import tempfile
 import threading
@@ -78,7 +77,6 @@ from dinkster_inference_wire import (
     OpenAICompatibility,
     OpenAIGenerationProvider,
 )
-from dinkster_inference_wire.devices import nvidia_compute_dtypes
 from dinkster_library import EngineLifetime, LibraryClient, LibraryError
 from dinkster_memory import (
     BudgetsError,
@@ -204,7 +202,6 @@ from .template_model_sources import TemplateModelSources
 from .watch import PackWatcher
 from .workflow_requirements_api import add_workflow_requirement_routes
 
-_PERMISSIVE_COMPUTE_DTYPES = frozenset({"float16", "bfloat16", "float32"})
 _SERVING_PYTHON_ENV = "DINKSTER_SERVING_PYTHON"
 _PACK_VENV_LOCK_TIMEOUT = 600.0
 
@@ -465,103 +462,6 @@ def _prepare_stale_catalogs(
             )
     elapsed = time.perf_counter() - started
     print(f"Prepared {total} pack catalogs in {elapsed:.1f}s", flush=True)
-
-
-def detect_native_compute_dtypes(executing_cuda_indices: Sequence[int] = ()) -> frozenset[str]:
-    """Compute dtypes supported by every NVIDIA device that executes native jobs.
-
-    Each device's capability comes from driver-reported facts through the
-    pinned-reference gates (should_use_fp16 / should_use_bf16 @ b78cec87);
-    the answer is the intersection across the executing devices, because
-    replica lanes are interchangeable - a selected dtype must run on
-    whichever lane takes the job. ``executing_cuda_indices`` index into the
-    CUDA_VISIBLE_DEVICES pool exactly as replica lane launch does; empty
-    means the default single worker on the pool's first device. Without an
-    explicit CUDA_VISIBLE_DEVICES list the CUDA runtime's device order is
-    unknowable here (CUDA_DEVICE_ORDER defaults to fastest-first while
-    nvidia-smi reports PCI bus order), so a multi-GPU host answers with the
-    intersection across all devices. Probe failure or an unclassifiable
-    device selector keeps the permissive answer: absence of nvidia-smi does
-    not identify the accelerator, and refusing dtypes on a guess would
-    wrongly slow non-NVIDIA hosts.
-    """
-    try:
-        result = subprocess.run(
-            [
-                "nvidia-smi",
-                "--query-gpu=index,uuid,compute_cap,name",
-                "--format=csv,noheader,nounits",
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=2,
-        )
-        windows = any(platform.win32_ver())
-        indexed: list[tuple[str, str, frozenset[str]]] = []
-        for line in result.stdout.splitlines():
-            if not line.strip():
-                continue
-            index, uuid, capability, name = (part.strip() for part in line.split(",", 3))
-            major = int(capability.split(".", 1)[0])
-            indexed.append((index, uuid, nvidia_compute_dtypes(major, name, windows=windows)))
-        if not indexed:
-            return _PERMISSIVE_COMPUTE_DTYPES
-    except (FileNotFoundError, IndexError, OSError, subprocess.SubprocessError, ValueError):
-        return _PERMISSIVE_COMPUTE_DTYPES
-    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
-    if visible is None:
-        if len(indexed) > 1:
-            return frozenset.intersection(*(capabilities for _, _, capabilities in indexed))
-        pool = [index for index, _, _ in indexed]
-    else:
-        pool = [part.strip() for part in visible.split(",")]
-    by_selector: dict[str, frozenset[str]] = {}
-    for index, uuid, capabilities in indexed:
-        by_selector[index] = capabilities
-        by_selector[uuid] = capabilities
-    executing: list[frozenset[str]] = []
-    for position in executing_cuda_indices or (0,):
-        if position < 0 or position >= len(pool):
-            return _PERMISSIVE_COMPUTE_DTYPES
-        capabilities = by_selector.get(pool[position])
-        if capabilities is None:
-            return _PERMISSIVE_COMPUTE_DTYPES
-        executing.append(capabilities)
-    return frozenset.intersection(*executing)
-
-
-def detect_native_runtime_versions(interpreter: str) -> Mapping[str, str]:
-    """Read behavior-bearing package versions from the native worker interpreter."""
-
-    script = """
-import json
-from importlib.metadata import PackageNotFoundError, version
-result = {}
-for name in ("torch", "comfy-kitchen"):
-    try:
-        result[name] = version(name)
-    except PackageNotFoundError:
-        pass
-print(json.dumps(result, sort_keys=True))
-"""
-    try:
-        completed = subprocess.run(
-            [interpreter, "-I", "-c", script],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        raw = json.loads(completed.stdout)
-    except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as error:
-        raise RuntimeError("could not inspect native runtime package versions") from error
-    if not isinstance(raw, dict) or any(
-        not isinstance(name, str) or not isinstance(value, str) or not value
-        for name, value in raw.items()
-    ):
-        raise RuntimeError("native runtime package versions are malformed")
-    return raw
 
 
 _OPENAI_API_KEY_ENV = "DINKSTER_OPENAI_API_KEY"
