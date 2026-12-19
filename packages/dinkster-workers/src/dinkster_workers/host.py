@@ -219,7 +219,6 @@ from .workgroup_session import (
 log = logging.getLogger("dinkster.workers.host")
 _ACCELERATOR_BUDGETS_ENV = "DINKSTER_ACCELERATOR_BUDGETS"
 _ACCELERATOR_HEADROOM_ENV = "DINKSTER_ACCELERATOR_HEADROOM_BYTES"
-_AIMDO_HEADROOM_TARGET_ENV = "COMFY_AIMDO_HEADROOM_TARGET"
 
 
 def _legacy_checkpoint_conversion_capable() -> bool:
@@ -250,8 +249,7 @@ def _convert_legacy_checkpoint(path: Path, logical_name: str) -> tuple[str, str 
 
 
 _accelerator_headroom_base: int | None = None
-_aimdo_bootstrap_headroom_base: int | None = None
-_aimdo_headroom_extra_bytes = 0
+_aimdo_headroom_enabled = False
 
 PackLoad: TypeAlias = tuple[
     InProcessWorker, TypeRegistry, list[type[Node]], dict[str, InProcessWorker]
@@ -292,12 +290,12 @@ def _discover_attention_runtime(
 
 def _bootstrap_aimdo(enabled: bool, *, simple_vram_headroom: int | None = None) -> bool:
     """Bootstrap Aimdo and retain the headroom state used by worker controls."""
-    global _aimdo_bootstrap_headroom_base, _aimdo_headroom_extra_bytes
-    _aimdo_headroom_extra_bytes = 0
-    succeeded, _aimdo_bootstrap_headroom_base = bootstrap_aimdo(
+    global _aimdo_headroom_enabled
+    succeeded, applied = bootstrap_aimdo(
         enabled,
         simple_vram_headroom=simple_vram_headroom,
     )
+    _aimdo_headroom_enabled = succeeded and applied is not None
     return succeeded
 
 
@@ -309,8 +307,7 @@ def _handle_aimdo_headroom(extra_bytes: object, base_bytes: object) -> None:
     protects the granted-but-not-yet-allocated window. ``base_bytes`` replaces
     the process-global bootstrap base.
     """
-    global _accelerator_headroom_base, _aimdo_bootstrap_headroom_base
-    global _aimdo_headroom_extra_bytes
+    global _accelerator_headroom_base
     if _accelerator_headroom_base is None:
         return
     if isinstance(extra_bytes, bool) or not isinstance(extra_bytes, int):
@@ -325,17 +322,12 @@ def _handle_aimdo_headroom(extra_bytes: object, base_bytes: object) -> None:
     if base_bytes < 0:
         log.warning("ignored negative aimdoHeadroom baseBytes %d", base_bytes)
         return
-    base = base_bytes
-    _accelerator_headroom_base = base
-    _aimdo_headroom_extra_bytes = extra_bytes
-    os.environ[_ACCELERATOR_HEADROOM_ENV] = str(base)
-    if _aimdo_bootstrap_headroom_base is None:
-        return
-    _aimdo_bootstrap_headroom_base = AcceleratorMemoryPolicy(
-        physical_headroom_bytes=base
-    ).minimum_free_bytes
-    target = _aimdo_bootstrap_headroom_base + _aimdo_headroom_extra_bytes
-    os.environ[_AIMDO_HEADROOM_TARGET_ENV] = str(target)
+    _accelerator_headroom_base = base_bytes
+    os.environ[_ACCELERATOR_HEADROOM_ENV] = str(base_bytes)
+    if _aimdo_headroom_enabled:
+        policy = AcceleratorMemoryPolicy(physical_headroom_bytes=base_bytes)
+        control = importlib.import_module("comfy_aimdo.control")
+        control.set_simple_vram_headroom(policy.minimum_free_bytes + extra_bytes)
 
 
 def _parse_vram_budget(entry: str) -> tuple[int, int]:
@@ -3819,14 +3811,13 @@ def main() -> None:
     os.environ.pop(_ACCELERATOR_HEADROOM_ENV, None)
     if _accelerator_headroom_base is not None:
         os.environ[_ACCELERATOR_HEADROOM_ENV] = str(_accelerator_headroom_base)
-    os.environ.pop(_AIMDO_HEADROOM_TARGET_ENV, None)
     simple_vram_headroom = None
     if aimdo_armed:
         assert _accelerator_headroom_base is not None
         simple_vram_headroom = AcceleratorMemoryPolicy(
             physical_headroom_bytes=_accelerator_headroom_base
         ).minimum_free_bytes
-    _bootstrap_aimdo(
+    initialized = _bootstrap_aimdo(
         args.aimdo_init or aimdo_armed,
         simple_vram_headroom=simple_vram_headroom,
     )
@@ -3836,7 +3827,7 @@ def main() -> None:
             f"{index}={nbytes}" for index, nbytes in sorted(vram_budgets.items())
         )
     # Only validated argv, including its default, selects the worker policy.
-    os.environ["COMFY_AIMDO_ARM"] = args.aimdo_arm
+    os.environ["COMFY_AIMDO_ARM"] = args.aimdo_arm if initialized else "off"
     # Pin the pack bootstrap's argv to the explicit parent-supplied ComfyUI
     # arguments. This happens after this host parsed its own CLI and applies
     # even to the empty tuple, so no ambient worker argument can leak into
