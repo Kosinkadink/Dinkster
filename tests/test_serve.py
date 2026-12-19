@@ -10,7 +10,6 @@ a silently degraded surface: absence always has a queryable reason.
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import json
 import os
@@ -256,16 +255,6 @@ def test_parse_memory_budget() -> None:
             parse_memory_budget(bad)
 
 
-def test_parse_cuda_devices_requires_canonical_unique_indices() -> None:
-    from dinkster.serve import parse_cuda_devices
-
-    assert parse_cuda_devices("1,0") == (1, 0)
-    assert parse_cuda_devices("2,1,0") == (2, 1, 0)
-    for bad in ("", "0", "0,0", "0,-1", "0, 1", "00,1", "gpu0,1", "0,1,"):
-        with pytest.raises(argparse.ArgumentTypeError):
-            parse_cuda_devices(bad)
-
-
 _ADA = "0, GPU-aaaaaaaa-1111-2222-3333-444444444444, 8.9, NVIDIA GeForce RTX 4090"
 _PASCAL = "1, GPU-bbbbbbbb-5555-6666-7777-888888888888, 6.1, NVIDIA GeForce GTX 1080"
 _ALL_DTYPES = frozenset({"float16", "bfloat16", "float32"})
@@ -499,27 +488,6 @@ def test_explicit_wheels_never_fall_back_to_other_pack_sources(
     with pytest.raises(SystemExit, match="2"):
         serve.main(["--library-root", "", "--trusted-installed-pack", "absent-wheel", *extra])
     assert error in capsys.readouterr().err
-
-
-def test_serve_single_job_and_replica_multi_gpu_are_mutually_exclusive(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from dinkster import serve
-
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "dinkster-serve",
-            "--multi-gpu-devices",
-            "0,1",
-            "--single-job-multi-gpu-devices",
-            "0,1",
-        ],
-    )
-    with pytest.raises(SystemExit) as exc:
-        serve.main()
-    assert exc.value.code == 2
 
 
 def test_serve_is_governed_with_declared_budgets(tmp_path: Path) -> None:

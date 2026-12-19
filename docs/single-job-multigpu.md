@@ -1,4 +1,4 @@
-# Single-job multi-GPU architecture
+# Embedded pack workgroups
 
 The optional pack workgroup protocol uses one isolated worker process per selected
 CUDA device. It is separate from whole-job replicas: replicas improve queue
@@ -40,21 +40,10 @@ function does not distribute the model.
 
 ## Mode and admission
 
-Serve exposes:
-
-```text
---single-job-multi-gpu-devices 0,1[,2...]
---single-job-multi-gpu-mode auto|guidance|sequence
-```
-
-These options configure ranks. They do not install a sampling implementation.
-
-The startup list is an allowlist and capacity boundary. Native and
-Comfy-compatible job submission may include a run-scoped selection:
-
-```json
-{"singleJobMultiGpu":{"cudaIndices":[1,3],"mode":"sequence"}}
-```
+An embedding host can assign `PackSpec.single_job_cuda_indices` and
+`single_job_mode` to a pack that implements this protocol. The standalone
+server does not create these pools. Engine callers can request a subset of
+the assigned indices with `SingleJobMultiGpuConfig`.
 
 The pool maps the ordered host indices to local ranks 0 through N-1 before the
 worker boundary. Only those workers join the workgroup. The host selection is

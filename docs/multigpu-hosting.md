@@ -7,22 +7,17 @@ faster.
 
 ## Choose the execution model
 
-Dinkster exposes two independent multi-GPU configurations:
-
-- `--multi-gpu-devices` starts independent whole-job replicas. Use this for
-  concurrent-job throughput.
-- `--single-job-multi-gpu-devices` starts one isolated rank per device for a
-  single graph execution. This requires a pack with a workgroup v2 handler.
-  First-party sampling packs do not provide one. For MultiGPUWorkUnits, leave
-  both flags unset and expose the GPUs to the same worker instead.
+Assign GPUs once to the runner. Keep the loader, conditioning and sampling
+packs together so they can use the same live model. MultiGPUWorkUnits can
+request a split inside that worker. Set `--max-running-jobs` independently
+to admit multiple jobs. They may still serialize on a shared resource.
 
 Do not compare the latency of one distributed job with the throughput of
 several replicas. Record wall seconds per job and completed jobs per hour as
 separate results.
 
-The supported single-job graphs and environments are listed in
-`docs/supported/standalone-native-generation.md`. The implementation and its
-failure boundaries are described in `docs/single-job-multigpu.md`.
+See `docs/supported/standalone-native-generation.md` for first-party support.
+`docs/single-job-multigpu.md` describes the separate embedded pack protocol.
 
 ## Isolate the device list
 
@@ -30,9 +25,7 @@ Use `CUDA_VISIBLE_DEVICES` to hide reserved GPUs before choosing logical device
 indices. This exposes physical GPUs 1 and 2 as logical GPUs 0 and 1:
 
 ```sh
-CUDA_VISIBLE_DEVICES=1,2 dinkster-serve \
-  --single-job-multi-gpu-devices 0,1 \
-  --single-job-multi-gpu-mode auto
+CUDA_VISIBLE_DEVICES=1,2 dinkster-serve
 ```
 
 Dinkster does not discover or add devices outside the visible list. Confirm the

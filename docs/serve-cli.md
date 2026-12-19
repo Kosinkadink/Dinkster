@@ -468,44 +468,13 @@ Start with `--device-hints off` to ignore workflow device selectors, CFG split
 hints and the native MiniMax loader's device count without editing the graph.
 `--device-hints on` honors supported preferences. The flag overrides
 `DINKSTER_DEVICE_HINTS` (default `on`). Restart the server to change it.
-This does not select a backend, expose hidden GPUs or change replica pools.
+This does not select a backend or expose hidden GPUs.
 
-### --multi-gpu-devices
-
-Syntax: `--multi-gpu-devices INDEX,INDEX[,INDEX...]`.
-
-Default: disabled.
-
-Runs concurrent native model jobs across one isolated compat worker per
-listed CUDA device. The ordered indices are relative to the server's visible
-CUDA devices, so `CUDA_VISIBLE_DEVICES` can exclude reserved physical GPUs.
-At least two unique non-negative indices are required; three or more devices
-are supported. Unless `--max-running-jobs` is explicit, the queue concurrency
-is raised to at least the replica count. Each job remains on one replica for
-its full execution. This improves aggregate throughput for concurrent jobs;
-one job still runs at single-GPU speed. It does not split CFG/conditioning,
-pool VRAM, or shard one model across GPUs.
-
-### --single-job-multi-gpu-devices / --single-job-multi-gpu-mode
-
-`--single-job-multi-gpu-devices INDEX,INDEX[,INDEX...]` starts two or more
-ordered logical CUDA ranks as the server's allowed single-job pool. Indices are
-relative to `CUDA_VISIBLE_DEVICES`; Dinkster does not discover or add devices.
-It is mutually exclusive with `--multi-gpu-devices`.
-
-The startup mode is `auto`, `guidance`, or `sequence` (default `auto`).
-The pack must implement the mode and negotiate the workgroup v2 data plane
-on every rank. First-party sampling packs do not implement this protocol.
-Leave these options unset for MultiGPUWorkUnits inside one worker.
-
-Every rank is a separate process with one selected GPU and its own model
-residency. A rank failure or cancellation aborts the workgroup.
-
-The native and Comfy-compatible job APIs may select a permitted subset and mode
-for one run with `singleJobMultiGpu`, for example
-`{"cudaIndices":[1,3],"mode":"sequence"}`. The indices must belong to the
-startup pool. Mode and ordered device selection are part of execution and cache
-identity; rank-local resources do not cross between different subsets.
+Assign GPUs in the runner, or set `CUDA_VISIBLE_DEVICES` before starting a
+standalone server. First-party sampling can use multiple visible GPUs inside
+one worker. `--max-running-jobs` controls queue concurrency independently;
+it does not pin each job to a different card. The job API rejects
+`singleJobMultiGpu` because the server does not start per-pack rank processes.
 
 ### --memory-budget
 

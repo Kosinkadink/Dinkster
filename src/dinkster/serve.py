@@ -148,7 +148,6 @@ from dinkster_workers import (
     PackManifest,
     RemoteWorker,
     SandboxPolicy,
-    SingleJobMultiGpuConfig,
     ensure_pack_venv,
     load_manifest,
     normalize_egress_origin,
@@ -785,24 +784,6 @@ def merge_remote_budgets(budgets: dict[str, int], remotes: Sequence[RemoteSpec])
             budgets[f"{device}@{spec.name}"] = nbytes
 
 
-def parse_cuda_devices(value: str) -> tuple[int, ...]:
-    """Parse an explicit ordered CUDA device set for native jobs."""
-    parts = value.split(",")
-    try:
-        indices = tuple(int(part) for part in parts)
-    except ValueError:
-        indices = ()
-    if (
-        len(indices) < 2
-        or any(str(index) != part or index < 0 for index, part in zip(indices, parts, strict=True))
-        or len(set(indices)) != len(indices)
-    ):
-        raise argparse.ArgumentTypeError(
-            "CUDA devices must be at least two unique comma-separated non-negative indices"
-        )
-    return indices
-
-
 def parse_positive_float(value: str) -> float:
     """Parse one finite positive float for an argparse option."""
     try:
@@ -1171,28 +1152,6 @@ def main(argv: list[str] | None = None) -> None:
         "--device-hints",
         choices=("on", "off"),
         help="honor or ignore workflow device preferences and CFG split hints (default: on)",
-    )
-    gpu_group = parser.add_mutually_exclusive_group()
-    gpu_group.add_argument(
-        "--multi-gpu-devices",
-        type=parse_cuda_devices,
-        default=(),
-        metavar="INDEX,INDEX",
-        help="run native model jobs across an ordered set of at least two CUDA devices",
-    )
-    gpu_group.add_argument(
-        "--single-job-multi-gpu-devices",
-        type=parse_cuda_devices,
-        default=(),
-        metavar="INDEX,INDEX",
-        help="ordered CUDA ranks for packs with a workgroup v2 handler; "
-        "leave unset for first-party sampling",
-    )
-    parser.add_argument(
-        "--single-job-multi-gpu-mode",
-        choices=("auto", "guidance", "sequence"),
-        default="auto",
-        help="single-job rank recipe selection (default: auto)",
     )
     parser.add_argument(
         "--aimdo",
@@ -2088,11 +2047,6 @@ def _serve(
             parser.error(f"--comfy-arg: {exc}")
         comfy_args_source = "cli"
     effective_comfy_args = comfy_args + comfy_dtype_args(dtype_policy)
-    single_job_multi_gpu = (
-        SingleJobMultiGpuConfig(args.single_job_multi_gpu_devices, args.single_job_multi_gpu_mode)
-        if args.single_job_multi_gpu_devices
-        else None
-    )
 
     persisted_jobs = persisted_settings.get("jobs", {"maxRunningJobs": 1})
     max_running_jobs = int(dict(persisted_jobs)["maxRunningJobs"])  # type: ignore[arg-type]
@@ -2101,9 +2055,6 @@ def _serve(
         if args.max_running_jobs < 1:
             parser.error("--max-running-jobs must be >= 1")
         max_running_jobs = args.max_running_jobs
-        jobs_source = "cli"
-    elif args.multi_gpu_devices:
-        max_running_jobs = max(max_running_jobs, len(args.multi_gpu_devices))
         jobs_source = "cli"
 
     persisted_logging = persisted_settings.get("logging", {"level": "info", "overrides": {}})
@@ -2404,13 +2355,6 @@ def _serve(
                     reserve_vram=reserve_vram,
                     comfy_args=effective_comfy_args,
                     runtime_settings=True,
-                    replica_cuda_indices=args.multi_gpu_devices,
-                    single_job_cuda_indices=(
-                        () if single_job_multi_gpu is None else single_job_multi_gpu.cuda_indices
-                    ),
-                    single_job_mode=(
-                        "auto" if single_job_multi_gpu is None else single_job_multi_gpu.mode
-                    ),
                 )
             specs.append(spec)
         except Exception as exc:
@@ -2699,12 +2643,7 @@ def _serve(
             if pack_selection is not None
             else _order_default_pack_specs(composer, specs, resolved_default_pack_count)
         )
-        if (
-            args.generation is None
-            and not args.sandbox_packs
-            and not args.multi_gpu_devices
-            and single_job_multi_gpu is None
-        ):
+        if args.generation is None and not args.sandbox_packs:
             group_candidates: list[int] = []
             for idx in range(resolved_default_pack_count):
                 candidate = specs[idx]
