@@ -17,7 +17,6 @@ several replicas. Record wall seconds per job and completed jobs per hour as
 separate results.
 
 See `docs/supported/standalone-native-generation.md` for first-party support.
-`docs/single-job-multigpu.md` describes the separate embedded pack protocol.
 
 ## Isolate the device list
 

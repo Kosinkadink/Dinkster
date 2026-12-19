@@ -229,9 +229,8 @@ collision-safe `comfy-model-<category>-<index>` ids and semantic
 Without this option, the provider uses native implementations.
 The executable catalog is served at `/api/nodes`; compiled native graphs
 are submitted through `/api/jobs`. ComfyUI workflows are imported by the
-frontend, not translated by a separate HTTP submission endpoint. The single-job
-multi-GPU options also work without a ComfyUI install. Legacy quarantine
-still requires this option.
+frontend, not translated by a separate HTTP submission endpoint. Legacy
+quarantine still requires this option.
 
 ### --execution-python
 

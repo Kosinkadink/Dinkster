@@ -2654,7 +2654,6 @@ def _serve(
                     or candidate.part is not None
                     or _is_standard_vision_pack(candidate)
                     or candidate.replica_cuda_indices
-                    or candidate.single_job_cuda_indices
                 ):
                     continue
                 manifest = load_manifest(resolve_manifest_path(candidate.manifest))

@@ -85,10 +85,6 @@ from .sandbox import (
     detect_probe_jail,
 )
 from .seatbelt import SeatbeltCapability, SeatbeltLauncher, detect_seatbelt
-from .single_job_multi_gpu import (
-    SingleJobMultiGpuConfig,
-    SingleJobMultiGpuMode,
-)
 from .staging import AssetSinkTarget, StageAsset, StagingSource, push_asset
 from .transport import (
     BoundaryListener,
@@ -175,8 +171,6 @@ __all__ = [
     "SandboxUnavailable",
     "SeatbeltCapability",
     "SeatbeltLauncher",
-    "SingleJobMultiGpuConfig",
-    "SingleJobMultiGpuMode",
     "StageAsset",
     "StagingSource",
     "StaticDoctorReport",
