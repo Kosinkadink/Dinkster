@@ -3065,7 +3065,7 @@ def test_unavailable_default_pack_is_reported_after_diagnostic_host_binds(
 
     monkeypatch.setattr(serve, "default_pack_spec", fail_one_default)
     monkeypatch.setattr(serve.web, "run_app", fake_run_app)
-    monkeypatch.setattr(sys, "argv", ["dinkster-serve", "--library-root", ""])
+    monkeypatch.setattr(sys, "argv", ["dinkster-serve", "--port", "0", "--library-root", ""])
 
     catalog_base = os.environ.get("DINKSTER_REMOTE_CATALOG_BASE")
     gateway_base = os.environ.get("DINKSTER_REMOTE_GATEWAY_BASE")
@@ -4046,6 +4046,7 @@ def test_sandboxed_serve_rotates_remote_bearer_without_exposing_private_credenti
         tmp_path,
         env={
             **os.environ,
+            "HOME": str(tmp_path),
             "DINKSTER_HOME": str(credentials),
             "DINKSTER_REMOTE_PARTNER_MODE": "fake",
             "DINKSTER_REMOTE_FAKE_OUTCOME": "slow",
