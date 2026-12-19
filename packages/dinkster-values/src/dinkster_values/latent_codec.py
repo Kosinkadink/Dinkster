@@ -643,6 +643,11 @@ def _accumulate_latent_costs(value: object, costs: dict[str, int], seen: set[int
 def latent_storage_meta(value: object) -> Mapping[str, object]:
     """Registered LATENT metadata including device/host byte accounting without D2H copies."""
     meta = dict(latent_meta(value))
+    costs: dict[str, int] = {}
+    total = _accumulate_latent_costs(value, costs, set())
+    if total > 0:
+        meta["storage_bytes"] = total
+        meta[COST_META_KEY] = costs
     if isinstance(value, Mapping):
         streams = _multi_stream_pairs(cast("Mapping[str, object]", value).get("samples"))
         if streams:
@@ -651,11 +656,6 @@ def latent_storage_meta(value: object) -> Mapping[str, object]:
                 for role, payload in streams
                 if (dims := getattr(payload, "shape", None)) is not None
             }
-    costs: dict[str, int] = {}
-    total = _accumulate_latent_costs(value, costs, set())
-    if total > 0:
-        meta["storage_bytes"] = total
-        meta[COST_META_KEY] = costs
     return meta
 
 

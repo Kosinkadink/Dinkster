@@ -279,9 +279,7 @@ class HostMemoryClient:
     async def report(self, consumers: Mapping[str, Any], *, release: int | None = None) -> None:
         footprints = {
             name: {
-                key: body[key]
-                for key in ("footprints", "unmeasuredProcessDevices")
-                if key in body
+                key: body[key] for key in ("footprints", "unmeasuredProcessDevices") if key in body
             }
             for name, body in consumers.items()
         }
