@@ -144,6 +144,19 @@ Default: off. Serve only the managed install root and explicitly configured pack
 instead of adding the installed default suite. This also permits an empty
 diagnostic installation and isolates installed-pack-count boot measurements.
 
+### --trusted-installed-pack
+
+Repeat `--trusted-installed-pack NAME` for each first-party wheel to use in
+place of the default suite. Include dependencies that provide nodes. Serve
+prepares missing catalogs and groups compatible packs in one worker so
+resident models can pass between nodes. Use `--strict-packs` to stop on a
+composition failure.
+
+Use only in a dedicated environment with wheels you trust. This grants
+first-party namespaces and does not verify registry signatures. The installed
+distribution and pack must have the same name. Run the server and worker with
+the same interpreter. Managed generations cannot use this option.
+
 ### --pack
 
 Syntax: `--pack PATH` (repeatable).

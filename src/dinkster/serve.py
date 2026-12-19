@@ -999,10 +999,18 @@ def main(argv: list[str] | None = None) -> None:
         metavar="HOST",
         help="accept this HTTP Host in addition to the bind address and loopback IPs (repeatable)",
     )
-    parser.add_argument(
+    suite = parser.add_mutually_exclusive_group()
+    suite.add_argument(
         "--no-default-packs",
         action="store_true",
         help="serve only the managed install root and explicitly configured packs",
+    )
+    suite.add_argument(
+        "--trusted-installed-pack",
+        action="append",
+        metavar="NAME",
+        help="trust a locally installed first-party wheel instead of the default suite "
+        "(repeat for each pack)",
     )
     parser.add_argument(
         "--pack",
@@ -1730,11 +1738,13 @@ def _serve(
     if args.generation is not None:
         if not args.generation.is_absolute():
             parser.error("--generation requires an absolute path")
-        if args.install_root or args.pack or args.watch_packs:
+        if args.install_root or args.pack or args.watch_packs or args.trusted_installed_pack:
             parser.error("--generation cannot be combined with other pack sources or --watch-packs")
         args.no_default_packs = True
     if args.selected_packs and args.generation is None:
         parser.error("--selected-packs requires --generation")
+    if args.trusted_installed_pack and args.execution_python not in ("", sys.executable):
+        parser.error("--trusted-installed-pack requires the serving interpreter for execution")
     if args.no_upload_size_limit and args.generation is not None:
         parser.error("managed upload limits are configured with dinkster-env uploads")
     pack_selection: Mapping[str, object] | None = None
@@ -2362,9 +2372,14 @@ def _serve(
     default_pack_failures: dict[str, Exception] = {}
     specs: list[PackSpec | str] = []
     live_pack_names: set[str] = set()
-    for pack_id in () if args.no_default_packs else default_pack_ids():
+    suite_ids = args.trusted_installed_pack or (() if args.no_default_packs else default_pack_ids())
+    for pack_id in dict.fromkeys(suite_ids):
         try:
             spec = replace(default_pack_spec(pack_id), require_catalog=True)
+            if args.trusted_installed_pack and (
+                not spec.packs or not spec.packs[pack_id].source.startswith(f"python:{pack_id}==")
+            ):
+                parser.error(f"expected an installed wheel named {pack_id!r}")
             if pack_id == "dinkster-nodes-remote":
                 spec = _with_remote_config(
                     spec,
@@ -2395,6 +2410,8 @@ def _serve(
                 )
             specs.append(spec)
         except Exception as exc:
+            if args.trusted_installed_pack:
+                parser.error(f"cannot load requested pack {pack_id!r}: {exc}")
             # Distribution corruption is a pack failure, not a host-kernel
             # failure. Resolve defaults independently so one broken pack
             # cannot hide another pack's nodes.
@@ -2739,9 +2756,16 @@ def _serve(
                     )
         composer.validate_specs(specs)
         composer.plan_pack_entries(specs)
-        if args.prepare_stale_catalogs or (
-            args.generation is None
-            and Path(__file__).with_name("official_packs").joinpath("official-packs.lock").is_file()
+        if (
+            args.prepare_stale_catalogs
+            or args.trusted_installed_pack
+            or (
+                args.generation is None
+                and Path(__file__)
+                .with_name("official_packs")
+                .joinpath("official-packs.lock")
+                .is_file()
+            )
         ):
             _prepare_stale_catalogs(
                 specs if args.prepare_stale_catalogs else specs[:resolved_default_pack_count],

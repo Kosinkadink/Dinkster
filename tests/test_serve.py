@@ -483,6 +483,24 @@ def test_partial_identity_auth_configuration_refuses_startup(
     assert "requires --identity-jwks-url" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize(
+    ("extra", "error"),
+    [
+        ([], "cannot load requested pack 'absent-wheel'"),
+        (["--execution-python", "another-python"], "requires the serving interpreter"),
+        (["--generation", str(TESTS_DIR)], "cannot be combined with other pack sources"),
+    ],
+)
+def test_explicit_wheels_never_fall_back_to_other_pack_sources(
+    extra: list[str], error: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from dinkster import serve
+
+    with pytest.raises(SystemExit, match="2"):
+        serve.main(["--library-root", "", "--trusted-installed-pack", "absent-wheel", *extra])
+    assert error in capsys.readouterr().err
+
+
 def test_serve_single_job_and_replica_multi_gpu_are_mutually_exclusive(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
