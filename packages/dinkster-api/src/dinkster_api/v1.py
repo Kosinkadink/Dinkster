@@ -43,13 +43,12 @@ Grouped by concern:
   declaration to a readable ref - acquired-or-loud-error, never a
   download during execution.
 - *Golden-file testing*: ``schema_to_wire`` encodes a ``NodeSchema`` to
-  its wire form (the exact shape ``/api/nodes`` serves, self-describing
-  via ``schemaVersion``) so pack tests can pin schemas against committed
-  JSON without importing host machinery.
+  the v1 pack exchange format. Pass ``wire_version=3`` for formula renditions.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from importlib import import_module
 from typing import TYPE_CHECKING
 
@@ -145,7 +144,6 @@ from dinkster_schema import (
     LOG_EVENT,
     PREVIEW_EVENT,
     PROGRESS_EVENT,
-    SCHEMA_WIRE_VERSION,
     AbsentOutput,
     AbsentPolicy,
     AddMember,
@@ -284,8 +282,8 @@ from dinkster_schema import (
     report_value_diagnostic,
     schema_from_wire,
     schema_signature,
-    schema_to_wire,
 )
+from dinkster_schema import schema_to_wire as _schema_to_wire
 from dinkster_schema.identity import with_identity_replacement
 from dinkster_values import (
     ARRAY_TYPE,
@@ -551,6 +549,22 @@ from dinkster_video_runtime import (
     save_video_frames,
     save_video_stream,
 )
+
+# Existing v1 clients negotiate external catalogs with this value, independently
+# of the host's frontend requirement.
+SCHEMA_WIRE_VERSION = 2
+
+
+def schema_to_wire(
+    schema: NodeSchema,
+    *,
+    wire_version: int = SCHEMA_WIRE_VERSION,
+    replacement_schemas: Mapping[str, NodeSchema] | None = None,
+) -> dict[str, object]:
+    return _schema_to_wire(
+        schema, wire_version=wire_version, replacement_schemas=replacement_schemas
+    )
+
 
 _VIDEO_MODULE_EXPORTS = frozenset(
     {"image_math", "timeline_document", "timeline_render", "timeline_runtime"}

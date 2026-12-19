@@ -16,6 +16,13 @@ from dinkster_workers import InProcessWorker
 from tests.async_scenarios import run_scenario
 
 
+def test_v1_pack_catalog_negotiation_stays_on_wire_two() -> None:
+    schema = ReadThermometer.define_schema()
+    assert api.SCHEMA_WIRE_VERSION == 2
+    assert api.schema_to_wire(schema)["schemaVersion"] == api.SCHEMA_WIRE_VERSION
+    assert api.schema_from_wire(api.schema_to_wire(schema, wire_version=3)) == schema
+
+
 def test_color_parser_through_v1() -> None:
     import numpy as np
 
