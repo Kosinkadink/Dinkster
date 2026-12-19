@@ -1214,10 +1214,7 @@ and not in runtime node modules.
 node bodies. For golden-file testing of schema
 wire output, encode with `schema_to_wire` (exported through
 `dinkster_api.v1`) and compare committed JSON - the wire is self-describing
-via its `schemaVersion` field. The v1 pack API keeps `SCHEMA_WIRE_VERSION`
-and the encoder default at 2 for existing catalog peers. Pass `wire_version=3`
-for formula renditions when the peer supports them. The host negotiates
-frontend compatibility separately.
+via its `schemaVersion` field.
 
 ## Legacy ComfyUI packs
 

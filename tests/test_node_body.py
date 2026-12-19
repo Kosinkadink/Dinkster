@@ -1901,8 +1901,8 @@ def test_an_output_represents_a_drawn_state_row_while_its_condition_holds() -> N
     assert restored.outputs[0].represents == conditional.outputs[0].represents
     with pytest.raises(ValueError, match="formula renditions require schema wire 3"):
         schema_to_wire(conditional, wire_version=2)
-    # Existing development workers can send formula declarations in a wire 2 hello.
-    assert schema_from_wire({**schema_to_wire(conditional), "schemaVersion": 2}) == conditional
+    with pytest.raises(ValueError, match="formula renditions require schema wire 3"):
+        schema_from_wire({**schema_to_wire(conditional), "schemaVersion": 2})
     # A plain input is neither a chosen asset nor a drawn value.
     with pytest.raises(ValueError, match="asset widget or be a state row"):
         boxes("keep", None)

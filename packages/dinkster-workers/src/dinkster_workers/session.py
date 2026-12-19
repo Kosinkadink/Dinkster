@@ -78,6 +78,7 @@ from dinkster_schema import (
     TypeExpr,
     combo_choices_json_bytes,
     schema_from_wire,
+    schema_to_wire,
     validate_claim,
     validate_name,
 )
@@ -108,7 +109,6 @@ from .boundary import (
     ValueStore,
     decode_result,
     decode_result_artifact_candidates,
-    effective_schema_to_wire,
     encode_invocation,
     error_from_wire,
     open_segment,
@@ -2295,7 +2295,7 @@ class BoundarySession:
                     "nodeType": invocation.node_type,
                     "literalInputs": dict(invocation.literal_inputs),
                     "linkedInputTypes": dict(invocation.linked_input_types),
-                    "effectiveSchema": effective_schema_to_wire(invocation.effective_schema),
+                    "effectiveSchema": schema_to_wire(invocation.effective_schema),
                 },
                 [],
             )

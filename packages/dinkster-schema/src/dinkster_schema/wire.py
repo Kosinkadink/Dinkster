@@ -1894,11 +1894,12 @@ def _output_entry_from_wire(entry: dict[str, Any], wire_version: int) -> Output:
             when = _formula_from_wire(data.get("when"), "output.represents.when")
             if not isinstance(when, body.Formula):
                 raise ValueError("output.represents.when must be a formula")
+        rendition = _text_or_formula_from_wire(data.get("rendition"), "output.represents.rendition")
+        if wire_version == 2 and isinstance(rendition, body.Formula):
+            raise ValueError("formula renditions require schema wire 3")
         represents = OutputRepresents(
             input=_expect_str(data.get("input"), "output.represents.input"),
-            rendition=_text_or_formula_from_wire(
-                data.get("rendition"), "output.represents.rendition"
-            ),
+            rendition=rendition,
             applies=applies,
             when=when,
         )
