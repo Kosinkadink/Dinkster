@@ -2224,6 +2224,16 @@ def _serve(
         assert session is not None
         await run_owned_thread(lambda: session.finish_run(job_ref))
 
+    def with_inference_settings(spec: PackSpec) -> PackSpec:
+        return replace(
+            spec,
+            aimdo=aimdo,
+            vram_budgets=cuda_vram_budgets(memory_budgets),
+            reserve_vram=reserve_vram,
+            comfy_args=effective_comfy_args,
+            runtime_settings=True,
+        )
+
     default_pack_failures: dict[str, Exception] = {}
     specs: list[PackSpec | str] = []
     live_pack_names: set[str] = set()
@@ -2247,14 +2257,8 @@ def _serve(
                     fake_outcome=remote_fake_outcome,
                 )
             else:
-                spec = replace(
-                    spec,
-                    python=args.execution_python or sys.executable,
-                    aimdo=aimdo,
-                    vram_budgets=cuda_vram_budgets(memory_budgets),
-                    reserve_vram=reserve_vram,
-                    comfy_args=effective_comfy_args,
-                    runtime_settings=True,
+                spec = with_inference_settings(
+                    replace(spec, python=args.execution_python or sys.executable)
                 )
             specs.append(spec)
         except Exception as exc:
@@ -2294,6 +2298,8 @@ def _serve(
                         partner_mode=remote_partner_mode,
                         fake_outcome=remote_fake_outcome,
                     )
+                elif spec.worker_group is not None:
+                    spec = with_inference_settings(spec)
                 specs.append(spec)
         except (
             OSError,
