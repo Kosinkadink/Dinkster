@@ -54,7 +54,11 @@ class VideoStream:
             with media_work(self.stopped):
                 result = await run_owned_thread(
                     lambda: file_video_rendition(
-                        path, digest, library.vault.root / "video-renditions", edits=edits, emit=emit
+                        path,
+                        digest,
+                        library.vault.root / "video-renditions",
+                        edits=edits,
+                        emit=emit,
                     )
                 )
             if not self.chunks:  # Atomic cache hit.
