@@ -151,6 +151,7 @@ from .boundary import (
     release_segment,
     write_frame,
 )
+from .device_memory import cuda_telemetry_snapshot
 from .error_hints import private_node_error
 from .execution import (
     ExecutionContext,
@@ -945,6 +946,8 @@ async def serve(
         planner = load_planner(manifest)
         consumers = worker.memory_consumers
         telemetry = load_telemetry(manifest)
+        if telemetry is None and manifest.sandbox.gpu:
+            telemetry = cuda_telemetry_snapshot
         schema_reload = load_schema_reload(manifest)
         source_staging = load_source_staging(manifest)
         choices = LoadedChoices(dict(worker.combo_choices), dict(worker.lazy_choices))
@@ -1039,6 +1042,8 @@ async def serve_many(
     # the models pack's snapshot even when the loader never runs again.
     probes = [item[4] for item in loaded if item[4] is not None]
     process_probe = probes[0] if len(probes) == 1 else None
+    if not probes and any(item[0].sandbox.gpu for item in loaded):
+        process_probe = cuda_telemetry_snapshot
 
     async def one(endpoint: str, item: tuple[Any, ...]) -> None:
         (
@@ -1457,8 +1462,8 @@ async def serve_connection(
     if telemetry is not None:
         # Measured device memory rides the handshake so the parent sees
         # ground truth before the first invocation; refreshed by every
-        # memoryReport/memoryReleaseResult. Present (possibly empty) exactly
-        # when the pack declares a telemetry entry.
+        # memoryReport/memoryReleaseResult. GPU workers without a pack
+        # probe report physical capacity without creating a CUDA context.
         hello["measured"] = measure()
     if schema_reload is not None:
         hello["schemaReload"] = True
