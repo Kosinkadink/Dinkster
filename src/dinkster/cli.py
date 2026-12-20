@@ -20,6 +20,11 @@ class _Command:
 
 
 _COMMANDS: dict[str, _Command] = {
+    "remote-access": _Command(
+        "dinkster_supervisor.home_remote_access",
+        True,
+        "enable, inspect or revoke this Home's remote-access consent",
+    ),
     "account": _Command(
         "dinkster.account",
         True,
