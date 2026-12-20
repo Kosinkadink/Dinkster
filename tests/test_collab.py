@@ -15,6 +15,7 @@ import sqlite3
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
+from unittest.mock import ANY
 
 import pytest
 from aiohttp import WSMsgType, WSServerHandshakeError, web
@@ -27,10 +28,12 @@ from dinkster_collab import (
     UnknownSessionError,
     add_session_routes,
 )
+from dinkster_collab.sessions import FOLD_AT, RETAINED_TAIL
 
 from tests.async_scenarios import run_scenario
 
-REPLACE = [{"op": "replace", "path": ["meta", "title"], "value": "new"}]
+# A root replace applies to any document a test opens with.
+REPLACE = [{"op": "replace", "path": [], "value": {"meta": {"title": "new"}}}]
 
 
 # -- patch shape validation ----------------------------------------------------
@@ -51,8 +54,11 @@ async def make_client(service: SessionService | None = None, **route_options: An
 
 
 class StubPrincipal:
-    def __init__(self, principal_id: str) -> None:
+    def __init__(self, principal_id: str, owner_id: str | None = None) -> None:
         self.principal_id = principal_id
+        self.authority_id = owner_id or principal_id
+        if owner_id is not None:
+            self.kind = "agent"
 
     def allows_in(self, scope: str, capability: str) -> bool:
         return True
@@ -68,7 +74,9 @@ async def make_authenticated_client(
     add_session_routes(
         app,
         service if service is not None else SessionService(),
-        principal_for=lambda request: StubPrincipal(request.headers["X-Principal"]),
+        principal_for=lambda request: StubPrincipal(
+            request.headers["X-Principal"], request.headers.get("X-Owner")
+        ),
         resolve_scope=lambda _principal, _capability, explicit: str(explicit or "team"),
         **route_options,
     )
@@ -133,7 +141,7 @@ def test_session_lifecycle_over_http() -> None:
             resp = await client.post(f"/api/sessions/{sid}/ops", json=op_body("b", 0))
             assert resp.status == 409
             refusal = await resp.json()
-            assert refusal == {"error": "stale-base", "revision": 1}
+            assert refusal == {"error": "stale-base", "message": ANY, "revision": 1}
             resp = await client.post(f"/api/sessions/{sid}/ops", json=op_body("b", 1))
             assert (await resp.json())["revision"] == 2
 
@@ -142,23 +150,49 @@ def test_session_lifecycle_over_http() -> None:
             assert [op["opId"] for op in page["ops"]] == ["a", "b"]
             assert page["revision"] == 2
 
-            # Checkpoint prunes; stale cursors are told to resync.
-            resp = await client.put(
-                f"/api/sessions/{sid}/snapshot", json={"revision": 2, "document": {"v": 2}}
+            # A patch that does not apply to the session's document is refused.
+            resp = await client.post(
+                f"/api/sessions/{sid}/ops",
+                json=op_body("c", 2, patch=[{"op": "remove", "path": ["missing"]}]),
             )
-            assert (await resp.json())["snapshotRevision"] == 2
-            resp = await client.get(f"/api/sessions/{sid}/ops?after=0")
-            assert resp.status == 410
-            assert (await resp.json()) == {
-                "error": "resync-required",
-                "snapshotRevision": 2,
-            }
-            snap = await (await client.get(f"/api/sessions/{sid}/snapshot")).json()
-            assert snap == {"revision": 2, "document": {"v": 2}}
+            assert resp.status == 409
+            assert await resp.json() == {"error": "patch-conflict", "message": ANY}
 
             # Close: descriptor 404s afterwards.
             assert (await client.delete(f"/api/sessions/{sid}")).status == 200
             assert (await client.get(f"/api/sessions/{sid}")).status == 404
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
+def test_a_cursor_behind_the_fold_is_told_to_resync_from_the_server_snapshot() -> None:
+    async def scenario() -> None:
+        service = SessionService()
+        sid = service.create(scope="local", document_id="d", snapshot={"n": 0}).session_id
+        for revision in range(FOLD_AT + 1):
+            service.append(
+                sid,
+                op_id=f"o{revision}",
+                actor_id="u1",
+                base_revision=revision,
+                patch=[{"op": "replace", "path": ["n"], "value": revision + 1}],
+            )
+        folded = FOLD_AT + 1 - RETAINED_TAIL
+        client = await make_client(service)
+        try:
+            resp = await client.get(f"/api/sessions/{sid}/ops?after={folded - 1}")
+            assert resp.status == 410
+            assert await resp.json() == {
+                "error": "resync-required",
+                "message": ANY,
+                "snapshotRevision": folded,
+            }
+            snap = await (await client.get(f"/api/sessions/{sid}/snapshot")).json()
+            assert snap == {"revision": folded, "document": {"n": folded}}
+            page = await (await client.get(f"/api/sessions/{sid}/ops?after={folded}")).json()
+            assert len(page["ops"]) == RETAINED_TAIL
         finally:
             await client.close()
 
@@ -175,15 +209,15 @@ def test_session_titles_reach_peers_and_reconnect_without_changing_content(
         owner = {"X-Principal": "alice"}
         editor = {"X-Principal": "bob"}
         viewer = {"X-Principal": "carol"}
-        document = board_snapshot()
+        document = {"lineage": "workflow-one"}
         try:
             response = await client.post(
                 "/api/sessions",
                 headers=owner,
                 json={
                     "scope": "team",
-                    "documentId": "board-one",
-                    "documentKind": "board",
+                    "documentId": "workflow-one",
+                    "documentKind": "workflow",
                     "snapshot": document,
                     "title": "Film A",
                 },
@@ -288,9 +322,9 @@ def test_session_edit_permission_tracks_role_and_scope_without_exposing_acl() ->
                 headers=owner,
                 json={
                     "scope": "team",
-                    "documentId": "board-one",
-                    "documentKind": "board",
-                    "snapshot": board_snapshot(),
+                    "documentId": "workflow-one",
+                    "documentKind": "workflow",
+                    "snapshot": {"lineage": "workflow-one"},
                 },
             )
             original = await response.json()
@@ -327,7 +361,7 @@ def test_session_edit_permission_tracks_role_and_scope_without_exposing_acl() ->
                     ).json()
                     assert listed["sessions"] == [descriptor]
                 renamed = await client.put(
-                    f"/api/sessions/{sid}/title", headers=editor, json={"title": "Bob's Board"}
+                    f"/api/sessions/{sid}/title", headers=editor, json={"title": "Bob's Workflow"}
                 )
                 assert renamed.status == (200 if allowed else 403)
                 if allowed:
@@ -335,7 +369,7 @@ def test_session_edit_permission_tracks_role_and_scope_without_exposing_acl() ->
                     for socket in sockets:
                         assert await socket.receive_json() == {
                             "type": "session_title",
-                            "title": "Bob's Board",
+                            "title": "Bob's Workflow",
                         }
                 refused = await client.put(
                     f"/api/sessions/{sid}/title", headers=reader, json={"title": "Forbidden"}
@@ -467,550 +501,48 @@ def test_numeric_correction_provenance_reaches_peers_and_survives_restart(tmp_pa
     run_scenario(scenario())
 
 
-def test_image_session_kind_and_snapshot_validation_over_http() -> None:
-    def validator(document_kind: str, document_id: str, snapshot: object) -> str | None:
-        if document_kind == "image" and snapshot != {"lineage": document_id}:
-            return "invalid image snapshot"
-        return None
+def test_the_write_check_judges_the_opening_document_and_each_op_alike() -> None:
+    class NeedsLineage:
+        def remembers(self, document_kind: str, path: Any, value: object) -> bool:
+            return False
+
+        def refusal(
+            self, document_kind: str, before: Any, after: Any, held: Any
+        ) -> dict[str, object] | None:
+            if not isinstance(after, dict) or "lineage" not in after:
+                return {"error": "lineage-required", "message": "a workflow needs a lineage"}
+            return None
 
     async def scenario() -> None:
-        service = SessionService(snapshot_validator=validator)
-        client = await make_client(service)
+        client = await make_client(SessionService(write_check=NeedsLineage()))
         try:
             invalid_kind = await client.post(
                 "/api/sessions",
-                json={
-                    "scope": "local",
-                    "documentId": "image",
-                    "documentKind": "other",
-                    "snapshot": {},
-                },
+                json={"scope": "local", "documentId": "w", "documentKind": "other", "snapshot": {}},
             )
             assert invalid_kind.status == 400
-            invalid = await client.post(
-                "/api/sessions",
-                json={
-                    "scope": "local",
-                    "documentId": "image",
-                    "documentKind": "image",
-                    "snapshot": {},
-                },
+            refused = await client.post(
+                "/api/sessions", json={"scope": "local", "documentId": "w", "snapshot": {}}
             )
-            assert invalid.status == 400
+            assert refused.status == 422
+            assert await refused.json() == {
+                "error": "lineage-required",
+                "message": "a workflow needs a lineage",
+            }
             created = await client.post(
                 "/api/sessions",
-                json={
-                    "scope": "local",
-                    "documentId": "image",
-                    "documentKind": "image",
-                    "snapshot": {"lineage": "image"},
-                },
+                json={"scope": "local", "documentId": "w", "snapshot": {"lineage": "w"}},
             )
             assert created.status == 201
-            descriptor = await created.json()
-            assert descriptor["documentKind"] == "image"
-            session_id = descriptor["sessionId"]
-            assert (
-                await client.post(f"/api/sessions/{session_id}/ops", json=op_body("a", 0))
-            ).status == 200
-            rejected = await client.put(
-                f"/api/sessions/{session_id}/snapshot",
-                json={"revision": 1, "document": {}},
-            )
-            assert rejected.status == 400
-            assert (await rejected.json())["error"] == "document-invalid"
+            session_id = (await created.json())["sessionId"]
+            dropped = op_body("drop", 0, patch=[{"op": "remove", "path": ["lineage"]}])
+            refused = await client.post(f"/api/sessions/{session_id}/ops", json=dropped)
+            assert refused.status == 422
+            assert (await refused.json())["error"] == "lineage-required"
             snapshot = await client.get(f"/api/sessions/{session_id}/snapshot")
-            assert await snapshot.json() == {"revision": 0, "document": {"lineage": "image"}}
+            assert await snapshot.json() == {"revision": 0, "document": {"lineage": "w"}}
         finally:
             await client.close()
-
-    run_scenario(scenario())
-
-
-def board_snapshot() -> dict[str, Any]:
-    items: dict[str, Any] = {
-        "section": {"id": "section", "kind": "section", "name": "References"},
-        "note": {"id": "note", "kind": "note", "text": "Keep this", "sectionId": "section"},
-    }
-    for kind, media_type in (
-        ("picture", "image/png"),
-        ("video", "video/mp4"),
-        ("sound", "audio/wav"),
-    ):
-        items[kind] = {
-            "id": kind,
-            "kind": kind,
-            "asset": {"digest": "blake3:" + "a" * 64, "name": kind, "mediaType": media_type},
-        }
-    for item in items.values():
-        item["rect"] = {"x": -31, "y": 73, "width": 211, "height": 127}
-    return {
-        "format": "dinkster-board",
-        "formatVersion": 1,
-        "lineage": "board-one",
-        "items": items,
-        "order": list(items),
-    }
-
-
-def test_board_cards_keep_separate_inputs_across_session_restart(tmp_path: Path) -> None:
-    async def scenario() -> None:
-        path = tmp_path / "cards.sqlite"
-        store = SessionStore(path)
-        client = await make_client(SessionService(store=store))
-        document = board_snapshot()
-        input_key = '["g0","node","prompt"]'
-        for key, kind, source in (
-            ("first", "workflow", {"kind": "library", "recordId": "saved-workflow"}),
-            ("second", "workflow", {"kind": "library", "recordId": "saved-workflow"}),
-            ("saved", "blueprint", {"kind": "library", "recordId": "saved-blueprint"}),
-            (
-                "pack",
-                "blueprint",
-                {
-                    "kind": "pack",
-                    "packId": "example.pack",
-                    "blueprintId": "rain",
-                    "digest": "sha256:" + "a" * 64,
-                },
-            ),
-        ):
-            document["items"][key] = {
-                "id": key,
-                "kind": kind,
-                "name": "Rain",
-                "source": source,
-                "values": {input_key: "Original"},
-                "rect": {"x": 20, "y": 40, "width": 340, "height": 240},
-            }
-            document["order"].append(key)
-        document["items"]["first"]["controllers"] = {input_key: "increment"}
-        document["items"]["saved"]["controllers"] = {input_key: "decrement"}
-        document["items"]["pack"]["controllers"] = {input_key: "randomize"}
-        document["items"]["first"]["autoSize"] = True
-        document["items"]["saved"]["autoSize"] = True
-        document["items"]["first"]["continuedFrom"] = {
-            "itemId": "picture",
-            "inputKey": input_key,
-        }
-        document["items"]["saved"]["continuedFrom"] = {
-            "itemId": "video",
-            "inputKey": input_key,
-        }
-        document["runs"] = {"native-run-one": {"card": "first", "items": ["picture", "video"]}}
-        try:
-            created = await client.post(
-                "/api/sessions",
-                json={
-                    "scope": "local",
-                    "documentKind": "board",
-                    "documentId": "board-one",
-                    "snapshot": document,
-                },
-            )
-            assert created.status == 201
-            sid = (await created.json())["sessionId"]
-            changed = await client.post(
-                f"/api/sessions/{sid}/ops",
-                json=op_body(
-                    "input-change",
-                    0,
-                    patch=[
-                        {
-                            "op": "replace",
-                            "path": ["items", "first", "values", input_key],
-                            "value": {"text": "Rain at night", "variants": [2, 5]},
-                        },
-                        {
-                            "op": "replace",
-                            "path": ["items", "first", "controllers", input_key],
-                            "value": "fixed",
-                        },
-                        {
-                            "op": "replace",
-                            "path": ["items", "first", "autoSize"],
-                            "value": False,
-                        },
-                        {"op": "remove", "path": ["items", "picture"]},
-                        {
-                            "op": "replace",
-                            "path": ["order"],
-                            "value": [key for key in document["order"] if key != "picture"],
-                        },
-                        {
-                            "op": "add",
-                            "path": ["runs", "native-run-two"],
-                            "value": {"card": "removed-card", "items": []},
-                        },
-                    ],
-                ),
-            )
-            assert changed.status == 200
-            document["items"]["first"]["values"][input_key] = {
-                "text": "Rain at night",
-                "variants": [2, 5],
-            }
-            document["items"]["first"]["controllers"][input_key] = "fixed"
-            document["items"]["first"]["autoSize"] = False
-            del document["items"]["picture"]
-            document["order"].remove("picture")
-            document["runs"]["native-run-two"] = {"card": "removed-card", "items": []}
-            assert (
-                await client.put(
-                    f"/api/sessions/{sid}/snapshot", json={"revision": 1, "document": document}
-                )
-            ).status == 200
-        finally:
-            await client.close()
-            store.close()
-        store = SessionStore(path)
-        client = await make_client(SessionService(store=store))
-        try:
-            reopened = await (await client.get(f"/api/sessions/{sid}/snapshot")).json()
-            assert reopened == {"revision": 1, "document": document}
-            assert reopened["document"]["items"]["second"]["values"][input_key] == "Original"
-            assert "controllers" not in reopened["document"]["items"]["second"]
-            assert reopened["document"]["runs"] == {
-                "native-run-one": {"card": "first", "items": ["picture", "video"]},
-                "native-run-two": {"card": "removed-card", "items": []},
-            }
-            for changes in (
-                {"source": {"kind": "library", "recordId": ""}},
-                {
-                    "source": {
-                        "kind": "pack",
-                        "packId": "p",
-                        "blueprintId": "b",
-                        "digest": "sha256:" + "b" * 64,
-                    }
-                },
-                {"values": []},
-                {"controllers": []},
-                {"controllers": None},
-                {"controllers": {input_key: "after_run"}},
-                {"controllers": {input_key: {"mode": "fixed"}}},
-                {"autoSize": None},
-                {"autoSize": 0},
-                {"autoSize": 1},
-                {"autoSize": "true"},
-                {"autoSize": {}},
-                {"continuedFrom": None},
-                {"continuedFrom": []},
-                {"continuedFrom": {"itemId": "picture"}},
-                {"continuedFrom": {"itemId": "", "inputKey": input_key}},
-                {"continuedFrom": {"itemId": "Picture", "inputKey": input_key}},
-                {"continuedFrom": {"itemId": "picture", "inputKey": ""}},
-                {"continuedFrom": {"itemId": "picture", "inputKey": 3}},
-                {"continuedFrom": {"itemId": "picture", "inputKey": input_key, "extra": True}},
-            ):
-                refused = await client.post(
-                    f"/api/sessions/{sid}/ops",
-                    json=op_body(
-                        "invalid-card",
-                        1,
-                        patch=[
-                            {
-                                "op": "replace",
-                                "path": ["items", "first"],
-                                "value": {**document["items"]["first"], **changes},
-                            }
-                        ],
-                    ),
-                )
-                assert refused.status == 400
-            for runs in (
-                None,
-                [],
-                {"": {"card": "first", "items": []}},
-                {"native-run-one": None},
-                {"native-run-one": {"card": "First", "items": []}},
-                {"native-run-one": {"card": "first", "items": None}},
-                {"native-run-one": {"card": "first", "items": ["picture", "picture"]}},
-                {"native-run-one": {"card": "first", "items": [False]}},
-                {"native-run-one": {"card": "first", "items": ["bad/id"]}},
-                {"native-run-one": {"card": "first", "items": [], "extra": True}},
-            ):
-                refused = await client.post(
-                    f"/api/sessions/{sid}/ops",
-                    json=op_body(
-                        "invalid-runs",
-                        1,
-                        patch=[{"op": "replace", "path": ["runs"], "value": runs}],
-                    ),
-                )
-                assert refused.status == 400
-            assert (await (await client.get(f"/api/sessions/{sid}")).json())["revision"] == 1
-            assert (await (await client.get(f"/api/sessions/{sid}/snapshot")).json()) == reopened
-        finally:
-            await client.close()
-            store.close()
-
-    run_scenario(scenario())
-
-
-def test_board_session_refuses_invalid_edits_and_reconnects(tmp_path: Path) -> None:
-    async def scenario() -> None:
-        path = tmp_path / "board-sessions.sqlite"
-        store = SessionStore(path)
-        client = await make_client(SessionService(store=store))
-        document = board_snapshot()
-        moved = deepcopy(document)
-        moved["items"]["note"]["rect"]["x"] = 157
-        try:
-            created = await client.post(
-                "/api/sessions",
-                json={
-                    "scope": "local",
-                    "documentKind": "board",
-                    "documentId": "board-one",
-                    "snapshot": document,
-                },
-            )
-            assert created.status == 201
-            descriptor = await created.json()
-            assert descriptor["documentKind"] == "board"
-            sid = descriptor["sessionId"]
-            valid = op_body(
-                "move",
-                0,
-                patch=[{"op": "replace", "path": ["items", "note", "rect", "x"], "value": 157}],
-            )
-            assert (await client.post(f"/api/sessions/{sid}/ops", json=valid)).status == 200
-            for patch in (
-                [{"op": "replace", "path": ["lineage"], "value": "another-board"}],
-                [{"op": "add", "path": ["items", "section", "sectionId"], "value": "section"}],
-                [{"op": "replace", "path": ["items", "note", "sectionId"], "value": "sound"}],
-                [{"op": "remove", "path": ["items", "section"]}],
-                [{"op": "replace", "path": ["items", "note", "rect", "width"], "value": True}],
-                [{"op": "replace", "path": ["order"], "value": ["section", "note"]}],
-                [{"op": "replace", "path": ["items", "missing", "text"], "value": "bad"}],
-                [{"op": "add", "path": ["camera"], "value": {"x": 0}}],
-                [{"op": "add", "path": ["items", "sound", "playing"], "value": True}],
-                [
-                    {
-                        "op": "replace",
-                        "path": ["items", "picture", "asset", "digest"],
-                        "value": "bad",
-                    }
-                ],
-                [{"op": "add", "path": ["items", "video", "asset", "duration"], "value": -1}],
-                [
-                    {
-                        "op": "add",
-                        "path": ["items", "picture", "asset", "origin"],
-                        "value": {"__proto__": "upload"},
-                    }
-                ],
-                [
-                    {
-                        "op": "add",
-                        "path": ["items", "picture", "asset", "origin"],
-                        "value": {"__proto__": "upload"},
-                    },
-                    {"op": "remove", "path": ["items", "picture", "asset", "origin"]},
-                ],
-            ):
-                refused = await client.post(
-                    f"/api/sessions/{sid}/ops", json=op_body("refused", 1, patch=patch)
-                )
-                assert refused.status == 400
-                assert (await refused.json())["error"] == "document-invalid"
-                assert (await (await client.get(f"/api/sessions/{sid}")).json())["revision"] == 1
-            forged = await client.put(
-                f"/api/sessions/{sid}/snapshot", json={"revision": 1, "document": document}
-            )
-            assert forged.status == 400
-            checkpoint = await client.put(
-                f"/api/sessions/{sid}/snapshot", json={"revision": 1, "document": moved}
-            )
-            assert checkpoint.status == 200
-            retained = await client.post(
-                f"/api/sessions/{sid}/ops",
-                json=op_body(
-                    "retained",
-                    1,
-                    patch=[
-                        {"op": "replace", "path": ["items", "note", "text"], "value": "Retained"},
-                    ],
-                ),
-            )
-            assert retained.status == 200
-        finally:
-            await client.close()
-            store.close()
-        store = SessionStore(path)
-        client = await make_client(SessionService(store=store))
-        try:
-            snapshot = await (await client.get(f"/api/sessions/{sid}/snapshot")).json()
-            assert snapshot == {"revision": 1, "document": moved}
-            assert (await client.get(f"/api/sessions/{sid}/ops?after=0")).status == 410
-            clear = [
-                {"op": "remove", "path": ["items", "note", "sectionId"]},
-                {"op": "remove", "path": ["items", "section"]},
-                {
-                    "op": "replace",
-                    "path": ["order"],
-                    "value": ["note", "picture", "video", "sound"],
-                },
-            ]
-            appended = await client.post(
-                f"/api/sessions/{sid}/ops", json=op_body("refused", 2, patch=clear)
-            )
-            assert appended.status == 200
-            assert (await appended.json())["revision"] == 3
-            replay = await client.post(
-                f"/api/sessions/{sid}/ops", json=op_body("refused", 2, patch=clear)
-            )
-            assert (await replay.json())["replayed"] is True
-            ops = await (await client.get(f"/api/sessions/{sid}/ops?after=1")).json()
-            assert [op["opId"] for op in ops["ops"]] == ["retained", "refused"]
-            assert ops["ops"][1]["patch"] == clear
-            final = deepcopy(moved)
-            del final["items"]["section"]
-            del final["items"]["note"]["sectionId"]
-            final["items"]["note"]["text"] = "Retained"
-            final["order"] = ["note", "picture", "video", "sound"]
-            assert (
-                await client.put(
-                    f"/api/sessions/{sid}/snapshot",
-                    json={"revision": 3, "document": final},
-                )
-            ).status == 200
-        finally:
-            await client.close()
-            store.close()
-
-    run_scenario(scenario())
-
-
-@pytest.mark.parametrize(
-    "mutation",
-    [
-        {"formatVersion": True},
-        {"formatVersion": 2},
-        {"lineage": "other"},
-        {"order": ["note"]},
-        {"items": []},
-        {
-            "items": {
-                **board_snapshot()["items"],
-                "picture": {
-                    **board_snapshot()["items"]["picture"],
-                    "asset": {
-                        **board_snapshot()["items"]["picture"]["asset"],
-                        "origin": {"__proto__": "upload"},
-                    },
-                },
-            },
-        },
-    ],
-)
-def test_board_session_admission_refuses_bad_document(mutation: dict[str, Any]) -> None:
-    async def scenario() -> None:
-        client = await make_client()
-        try:
-            response = await client.post(
-                "/api/sessions",
-                json={
-                    "scope": "local",
-                    "documentKind": "board",
-                    "documentId": "board-one",
-                    "snapshot": {**board_snapshot(), **mutation},
-                },
-            )
-            assert response.status == 400
-            assert (await (await client.get("/api/sessions?scope=local")).json())["sessions"] == []
-        finally:
-            await client.close()
-
-    run_scenario(scenario())
-
-
-@pytest.mark.parametrize("budget", ["characters", "nodes"])
-def test_board_session_refuses_cumulative_json_growth(
-    budget: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    # Scale only the production limits; requests still pass through the public HTTP boundary.
-    if budget == "characters":
-        monkeypatch.setattr("dinkster_collab.board._MAX_JSON_CHARS", 2000)
-        keys = [str(i) + "x" * 300 + "\U0001f600" * 100 for i in range(3)]
-    else:
-        monkeypatch.setattr("dinkster_collab.board._MAX_JSON_NODES", 69)
-        keys = [str(i) for i in range(3)]
-
-    async def scenario() -> None:
-        store = SessionStore(tmp_path / "budget.sqlite")
-        service = SessionService(store=store)
-        client = await make_client(service)
-        document = board_snapshot()
-        origin: dict[str, str] = {}
-        document["items"]["picture"]["asset"]["origin"] = origin
-        try:
-            oversized = deepcopy(document)
-            oversized["items"]["picture"]["asset"]["origin"] = dict.fromkeys(keys, "")
-            body = {
-                "scope": "local",
-                "documentKind": "board",
-                "documentId": "board-one",
-                "snapshot": oversized,
-            }
-            assert (await client.post("/api/sessions", json=body)).status == 400
-            assert (await (await client.get("/api/sessions?scope=local")).json())["sessions"] == []
-            body["snapshot"] = document
-            created = await client.post("/api/sessions", json=body)
-            assert created.status == 201
-            sid = (await created.json())["sessionId"]
-            for revision, key in enumerate(keys):
-                patch = [
-                    {"op": "add", "path": ["items", "picture", "asset", "origin", key], "value": ""}
-                ]
-                before = service.get(sid)
-                response = await client.post(
-                    f"/api/sessions/{sid}/ops",
-                    json=op_body(
-                        f"grow-{revision}", revision, patch=patch, actorId=f"actor-{revision}"
-                    ),
-                )
-                if revision < 2:
-                    assert response.status == 200
-                    origin[key] = ""
-                else:
-                    assert response.status == 400
-                    assert (await response.json())["error"] == "document-invalid"
-                    assert service.get(sid) == before
-            assert (await (await client.get(f"/api/sessions/{sid}")).json())["revision"] == 2
-            checkpoint = await client.put(
-                f"/api/sessions/{sid}/snapshot", json={"revision": 2, "document": document}
-            )
-            assert checkpoint.status == 200
-            repaired = await client.post(
-                f"/api/sessions/{sid}/ops",
-                json=op_body(
-                    "grow-2",
-                    2,
-                    actorId="actor-2",
-                    patch=[
-                        {"op": "remove", "path": ["items", "picture", "asset", "origin", keys[0]]}
-                    ],
-                ),
-            )
-            assert repaired.status == 200
-            assert (await repaired.json())["revision"] == 3
-        finally:
-            await client.close()
-            store.close()
-        store = SessionStore(tmp_path / "budget.sqlite")
-        client = await make_client(SessionService(store=store))
-        try:
-            assert (await (await client.get(f"/api/sessions/{sid}/snapshot")).json()) == {
-                "revision": 2,
-                "document": document,
-            }
-            ops = await (await client.get(f"/api/sessions/{sid}/ops?after=2")).json()
-            assert [op["opId"] for op in ops["ops"]] == ["grow-2"]
-        finally:
-            await client.close()
-            store.close()
 
     run_scenario(scenario())
 
@@ -1031,6 +563,7 @@ def test_protocol_version_and_validation_refusals() -> None:
             assert resp.status == 406
             assert (await resp.json()) == {
                 "error": "protocol-version-unsupported",
+                "message": ANY,
                 "requested": 2,
                 "supported": [PROTOCOL_VERSION],
             }
@@ -1089,7 +622,7 @@ def test_http_ops_refuse_actor_reuse_by_another_principal() -> None:
                 f"/api/sessions/{sid}/ops", json=op_body("spoofed", 1), headers=bob
             )
             assert refused.status == 409
-            assert await refused.json() == {"error": "actor-principal-mismatch"}
+            assert await refused.json() == {"error": "actor-principal-mismatch", "message": ANY}
             assert service.get(sid).revision == 1
             continued = await client.post(
                 f"/api/sessions/{sid}/ops", json=op_body("continued", 1), headers=alice
@@ -1137,18 +670,13 @@ def test_acl_routes_enforce_roles_and_guard_the_last_owner() -> None:
 
             refusals = (
                 await client.post(f"/api/sessions/{sid}/ops", json=op_body("no", 0), headers=bob),
-                await client.put(
-                    f"/api/sessions/{sid}/snapshot",
-                    json={"revision": 0, "document": None},
-                    headers=bob,
-                ),
                 await client.delete(f"/api/sessions/{sid}", headers=bob),
                 await client.get(f"/api/sessions/{sid}/acl", headers=bob),
                 await client.put(f"/api/sessions/{sid}/acl", json=policy, headers=bob),
             )
             for refusal in refusals:
                 assert refusal.status == 403
-                assert await refusal.json() == {"error": "session-role"}
+                assert await refusal.json() == {"error": "session-role", "message": ANY}
             assert (await client.get(f"/api/sessions/{sid}/snapshot", headers=bob)).status == 200
 
             for path in (
@@ -1158,7 +686,7 @@ def test_acl_routes_enforce_roles_and_guard_the_last_owner() -> None:
             ):
                 refusal = await client.get(path, headers=banned)
                 assert refusal.status == 403
-                assert await refusal.json() == {"error": "session-role"}
+                assert await refusal.json() == {"error": "session-role", "message": ANY}
             with pytest.raises(WSServerHandshakeError) as exc:
                 await client.ws_connect(f"/api/sessions/{sid}/events", headers=banned)
             assert exc.value.status == 403
@@ -1271,7 +799,11 @@ def test_op_rate_limit_refills_and_rotating_actors_share_principal_budget(tmp_pa
                 headers=alice,
             )
             assert limited.status == 429
-            assert await limited.json() == {"error": "rate-limited", "retryAfterMs": 1000}
+            assert await limited.json() == {
+                "error": "rate-limited",
+                "message": ANY,
+                "retryAfterMs": 1000,
+            }
             assert service.get(sid).revision == 4
             with sqlite3.connect(path) as conn:
                 assert conn.execute("SELECT count(*) FROM ops").fetchone()[0] == 4
@@ -1293,6 +825,39 @@ def test_op_rate_limit_refills_and_rotating_actors_share_principal_budget(tmp_pa
         finally:
             await client.close()
             store.close()
+
+    run_scenario(scenario())
+
+
+def test_agents_spend_their_owners_op_budget() -> None:
+    async def scenario() -> None:
+        clock = FakeClock()
+        service = SessionService()
+        client = await make_authenticated_client(
+            service, op_rate=1.0, op_burst=2, monotonic_clock=clock
+        )
+        alice = {"X-Principal": "alice"}
+        try:
+            created = await client.post(
+                "/api/sessions",
+                json={"scope": "team", "documentId": "d", "snapshot": None},
+                headers=alice,
+            )
+            sid = (await created.json())["sessionId"]
+            for revision, agent in enumerate(("agent:one", "agent:two")):
+                response = await client.post(
+                    f"/api/sessions/{sid}/ops",
+                    json=op_body(f"op-{revision}", revision, actorId=agent.replace(":", "-")),
+                    headers={"X-Principal": agent, "X-Owner": "alice"},
+                )
+                assert response.status == 200
+            # Each agent had budget left, but together they spent alice's.
+            limited = await client.post(
+                f"/api/sessions/{sid}/ops", json=op_body("mine", 2, actorId="pen"), headers=alice
+            )
+            assert limited.status == 429
+        finally:
+            await client.close()
 
     run_scenario(scenario())
 

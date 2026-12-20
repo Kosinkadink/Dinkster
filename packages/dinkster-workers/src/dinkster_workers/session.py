@@ -38,7 +38,6 @@ from dinkster_memory import (
     ReservationRequest,
     ReservationService,
     ReservationTimeout,
-    Shedder,
 )
 from dinkster_protocol import (
     AdmissionInvocation,
@@ -57,10 +56,8 @@ from dinkster_protocol import (
     LazyStatusResult,
     NodeError,
     OnInvocationEvent,
-    ReplicaId,
     SavedArtifact,
     SavedArtifactCandidate,
-    WorkGroupDefinition,
     attention_capability_evidence_from_wire,
     attention_route_token_from_wire,
     canonical_attention_route_token_bytes,
@@ -86,13 +83,18 @@ from dinkster_schema import (
 from dinkster_schema.body import LookupMark
 from dinkster_values import (
     IMAGE_DOCUMENT_TYPE,
+    TRANSPORT_LOCAL_SHM,
+    TRANSPORT_NETWORK_COMPACT,
     EncodedPayload,
     InvalidRenditionRequest,
     Rendition,
     RenditionUnavailable,
+    TransportProfile,
     TypeRegistry,
+    UnresolvablePayload,
     Value,
     default_encode,
+    iter_value_tree,
     value_resource_ids,
 )
 
@@ -107,18 +109,21 @@ from .boundary import (
     decode_result_artifact_candidates,
     encode_invocation,
     error_from_wire,
+    open_segment,
     read_frame,
     release_segment,
     write_frame,
 )
 from .devices import DeviceMap
 from .diagnostics import BoundaryDiagnostic, DiagnosticListener, EdgeCost
+from .lease import LeaseCapabilities
 from .manifest import (
     GenerationProvider,
     VisionProvider,
     generation_providers_from_wire,
     vision_providers_from_wire,
 )
+from .pressure import PeerPressure
 from .produced_assets import (
     DOCUMENT_RENDITION_MIME,
     ProducedAssetAuthority,
@@ -126,12 +131,11 @@ from .produced_assets import (
     result_asset_digests,
     source_asset_files,
 )
-from .relay import MemoryRelay, ReleaseGuard, WorkerFullReleaseResult
+from .relay import MemoryRelay, RelayPools, ReleaseGuard, WorkerFullReleaseResult
+from .reservations import ReservationPlanError, admit_requests, grant_for_worker, worker_requests
 from .resume import InvocationKey
 from .run_control import dispatch_run_control
 from .staging import StageAsset, declared_assets_from_wire
-from .workgroup import ReplicaEndpoint
-from .workgroup_session import WORKGROUP_FRAME_TYPE, WorkGroupSession
 
 ArtifactAuthority = Callable[
     [Sequence[SavedArtifactCandidate], str, int], tuple[SavedArtifact, ...]
@@ -448,6 +452,70 @@ class PackDeclarations:
         self.resident_types = tuple(cast("list[str]", resident_types))
 
 
+class SessionWorker:
+    """Transport-independent worker surfaces backed by a boundary session."""
+
+    _session: BoundarySession
+
+    @property
+    def pack(self) -> str:
+        return self._session.pack
+
+    @property
+    def alive(self) -> bool:
+        return self._session.alive
+
+    @property
+    def secret_execution_available(self) -> bool | None:
+        return self._session.secret_execution_available
+
+    async def resolve_rendition(
+        self,
+        type_id: str,
+        kind: str,
+        metadata: Mapping[str, object],
+        parameters: Mapping[str, str],
+    ) -> tuple[str, Mapping[str, str]]:
+        return await self._session.resolve_rendition(type_id, kind, metadata, parameters)
+
+    async def resolve_rendition_mime(
+        self, type_id: str, kind: str, metadata: Mapping[str, object]
+    ) -> str:
+        return await self._session.resolve_rendition_mime(type_id, kind, metadata)
+
+    async def render_rendition(
+        self, value: Value, kind: str, parameters: Mapping[str, str]
+    ) -> Rendition:
+        return await self._session.render_rendition(value, kind, parameters)
+
+    @property
+    def lazy_choice_ids(self) -> tuple[str, ...]:
+        return self._session.lazy_choice_ids
+
+    async def fetch_choices(self, choice_id: str) -> tuple[str, ...]:
+        return await self._session.fetch_choices(choice_id)
+
+    async def call_pack_route(
+        self, route: PackRoute, data: Mapping[str, object]
+    ) -> dict[str, object]:
+        return await self._session.call_pack_route(route, data)
+
+    async def call_lookup(self, function: str, args: Sequence[object]) -> object:
+        return await self._session.call_lookup(function, args)
+
+    @property
+    def lookup_marks(self) -> Mapping[str, LookupMark]:
+        return self._session.lookup_marks
+
+    @property
+    def compat_skips(self) -> Mapping[str, CompatGateDiagnostic]:
+        return self._session.compat_skips
+
+    @property
+    def body_arms(self) -> Mapping[str, tuple[str, ...]] | None:
+        return self._session.body_arms
+
+
 class BoundarySession:
     """One protocol conversation with a worker peer, engine side."""
 
@@ -463,6 +531,7 @@ class BoundarySession:
         device_map: DeviceMap | None = None,
         governor: MemoryGovernor | None = None,
         consumer_priority: int = 10,
+        group_pools: RelayPools | None = None,
         release_guard: ReleaseGuard | None = None,
         telemetry: ReportedTelemetry | None = None,
         death_detail: Callable[[], str] | None = None,
@@ -472,10 +541,15 @@ class BoundarySession:
         on_schema_reload: SchemaReloadListener | None = None,
         resumable: bool = False,
         trusted_secret_channel: bool = False,
+        allow_soft_handles: bool = True,
     ) -> None:
         self._registry = registry
         self._trusted_secret_channel = trusted_secret_channel
+        self._allow_soft_handles = allow_soft_handles
+        self._lease_capabilities = LeaseCapabilities()
         self._role = role
+        # The handshake replaces _pack with the advertised pack, not the configured endpoint.
+        self._worker_label = f"{role} '{pack}'"
         self._pack = pack
         self._codec = codec
         self._on_diagnostic = on_diagnostic
@@ -509,7 +583,7 @@ class BoundarySession:
         self._result_acknowledgements: dict[str, asyncio.Future[None]] = {}
         self._result_ack_tasks: dict[str, asyncio.Task[None]] = {}
         self._resume_outbox: list[tuple[dict[str, object], list[bytes]]] = []
-        self._lease_decisions: dict[str, dict[str, object]] = {}
+        self._lease_decisions: dict[tuple[str, str], dict[str, object]] = {}
         self._pending: dict[str, asyncio.Future[tuple[dict[str, Any], list[bytes]]]] = {}
         self._lazy_pending: dict[str, asyncio.Future[tuple[dict[str, Any], list[bytes]]]] = {}
         self._admission_pending: dict[str, asyncio.Future[tuple[dict[str, Any], list[bytes]]]] = {}
@@ -537,6 +611,13 @@ class BoundarySession:
         self._machine_proof = False
         self._proof_pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._proof_request_index = 0
+        self._soft_handles = False
+        self._handle_pending: dict[str, asyncio.Future[tuple[dict[str, Any], list[bytes]]]] = {}
+        self._handle_request_index = 0
+        # One entry per released descriptor: descriptors can share a handle.
+        self._pending_handle_releases: list[str] = []
+        self._handle_release_scheduled = False
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._stage_event_sinks: dict[str, Callable[[dict[str, Any]], None]] = {}
         self._asset_staging = False
         self._declared_assets: tuple[DeclaredAsset, ...] = ()
@@ -560,7 +641,10 @@ class BoundarySession:
         # the peer releases it. None means grant-without-accounting - the
         # unbudgeted posture, never a block.
         self._reservations = reservations
-        self._leases: dict[str, tuple[asyncio.Task[None], asyncio.Event]] = {}
+        self._leases: dict[
+            tuple[str, str], tuple[asyncio.Task[None], asyncio.Future[Mapping[str, Any]]]
+        ] = {}
+        self._pressure: dict[str, PeerPressure] = {}
         # Device namespacing (see devices.py): the peer's "cuda:0" is
         # translated into the parent's namespace as facts cross the boundary
         # - output meta (lanes, budgets) and lease residency classes.
@@ -572,7 +656,8 @@ class BoundarySession:
         # later shed priority than caches (register_shedder's convention:
         # caches shed before resource pools).
         self._governor = governor
-        self._consumer_priority = consumer_priority
+        self._group_pools = group_pools
+        self._pools = group_pools or (RelayPools(governor, consumer_priority) if governor else None)
         # The cross-process ram-release gate (relay.py): without it, ram
         # pressure on this worker's consumers is refused at the proxy. The
         # guard's pins must be the same registry the Engine pins run-held
@@ -587,7 +672,6 @@ class BoundarySession:
         self._telemetry = telemetry
         self._relay: MemoryRelay | None = None
         self._closed_relays: list[MemoryRelay] = []
-        self._relay_proxies: list[Shedder] = []
         self._memory_consumers: dict[str, bool] | None = None
         self._sent_segments: dict[str, SharedMemory] = {}
         self._send_lock = asyncio.Lock()
@@ -606,6 +690,7 @@ class BoundarySession:
         self._vision_providers: tuple[VisionProvider, ...] | None = None
         self._generation_providers: tuple[GenerationProvider, ...] | None = None
         self._lazy_status = False
+        self._image_storage_float16 = False
         self._convert_legacy_checkpoint = False
         self._schema_reload = False
         self._extension_contributions: tuple[
@@ -621,7 +706,6 @@ class BoundarySession:
         self._instance_token: str | None = None
         self._attention_capabilities: AttentionCapabilityEvidence | None = None
         self._attention_route_token: AttentionRouteToken | None = None
-        self._workgroup = WorkGroupSession(self.send)
 
     @property
     def pack(self) -> str:
@@ -755,6 +839,10 @@ class BoundarySession:
         return self._resident_types
 
     @property
+    def lease_capabilities(self) -> LeaseCapabilities:
+        return self._lease_capabilities
+
+    @property
     def lazy_choice_ids(self) -> tuple[str, ...]:
         """Choice-list ids whose values the pack computes per fetch (see
         ``fetch_choices``), announced by the hello handshake; disjoint from
@@ -833,23 +921,6 @@ class BoundarySession:
             raise RuntimeError("BoundarySession.begin() has not completed")
         return self._extension_contributions
 
-    @property
-    def workgroup_capabilities(self) -> frozenset[str]:
-        """Workgroup capabilities negotiated by the authenticated hello."""
-        return self._workgroup.capabilities
-
-    def bind_workgroup_endpoint(
-        self, definition: WorkGroupDefinition, replica: ReplicaId
-    ) -> ReplicaEndpoint:
-        """Bind one parent endpoint to this authenticated worker lifetime."""
-        if not self._alive:
-            raise RuntimeError(f"{self._role} '{self._pack}' is not running")
-        return self._workgroup.bind(
-            definition,
-            replica,
-            worker_instance=self._instance_token,
-        )
-
     def enable_blob_transfer(self, store: ValueStore) -> None:
         """Attach the persistentCas blob transport - called only after both
         hellos advertised it, alongside the codec's enable_persistent_cas."""
@@ -870,12 +941,6 @@ class BoundarySession:
             closed_exc=WorkerDied,
             pin_owner=self,
         )
-
-    def unbind_workgroup_endpoint(
-        self, definition: WorkGroupDefinition, replica: ReplicaId
-    ) -> None:
-        """Remove only a pristine registration, including after transport loss."""
-        self._workgroup.unbind(definition, replica)
 
     async def begin(
         self,
@@ -949,6 +1014,26 @@ class BoundarySession:
                 protocol,
             )
         self._pack = str(header.get("pack", self._pack))
+        self._image_storage_float16 = header.get("imageStorageFloat16") is True
+        self._soft_handles = self._allow_soft_handles and (header.get("softHandles") is True)
+        raw_packs = header.get("supportedPacks")
+        supported_packs = (
+            tuple(str(p) for p in cast("list[object]", raw_packs) if isinstance(p, str) and p)
+            if isinstance(raw_packs, list)
+            else (self._pack,)
+        )
+        raw_gpus = header.get("gpuCount", 1)
+        gpu_count = int(raw_gpus) if type(raw_gpus) is int and raw_gpus >= 0 else 1
+        raw_vram = header.get("vramBytes", 0)
+        vram_bytes = int(raw_vram) if type(raw_vram) is int and raw_vram >= 0 else 0
+        raw_gpu_class = header.get("gpuClass", "")
+        gpu_class = raw_gpu_class if isinstance(raw_gpu_class, str) else ""
+        self._lease_capabilities = LeaseCapabilities(
+            gpu_count=gpu_count,
+            vram_bytes=vram_bytes,
+            supported_packs=supported_packs,
+            gpu_class=gpu_class,
+        )
         declarations = PackDeclarations(header, role=self._role, pack=self._pack)
         self._schemas = declarations.schemas
         self._combo_choices = declarations.combo_choices
@@ -1051,11 +1136,18 @@ class BoundarySession:
         # dispatch enrollment requires a real token and refuses without one.
         instance = header.get("workerInstance")
         self._instance_token = instance if isinstance(instance, str) and instance else None
+        self._loop = asyncio.get_running_loop()
+        self._codec.set_transport_profile(
+            TRANSPORT_LOCAL_SHM if self._codec.uses_shm else TRANSPORT_NETWORK_COMPACT
+        )
+        self._codec.configure_peer_handles(
+            self._instance_token,
+            supported=self._soft_handles,
+            materializer=self._materialize_owned_handle,
+            releaser=self._queue_handle_release,
+        )
         if resuming and self._instance_token != previous_instance:
             raise RuntimeError(f"{self._role} '{self._pack}' daemon identity changed during resume")
-        if resuming:
-            self._workgroup = WorkGroupSession(self.send)
-        self._workgroup.negotiate(header)
         self._wire_relay(header)
         self._apply_measured(header)
         self._alive = True
@@ -1133,10 +1225,7 @@ class BoundarySession:
                         pending_future.cancel()
                     else:
                         pending_future.set_exception(WorkerDied())
-                lease = self._leases.get(key.invocation_id)
-                if lease is not None:
-                    lease[1].set()
-                self._lease_decisions.pop(key.invocation_id, None)
+                self._release_invocation_leases(key.invocation_id)
                 self._forget_invocation(key.invocation_id)
         if seen != expected_keys:
             raise BoundaryError("rebind result omitted invocation state")
@@ -1197,6 +1286,12 @@ class BoundarySession:
         self._result_ack_tasks[key.invocation_id] = task
         task.add_done_callback(_retrieve_future_exception)
 
+    def _apply_report(self, header: Mapping[str, Any]) -> None:
+        consumers = header.get("consumers")
+        if self._relay is not None and isinstance(consumers, dict):
+            self._relay.apply_report(cast("dict[str, Any]", consumers))
+        self._apply_measured(header)
+
     def _apply_measured(self, header: Mapping[str, Any]) -> None:
         """Land a frame's optional ``measured`` mapping in the telemetry
         store, translated into the parent's device namespace. Tolerant by
@@ -1232,19 +1327,12 @@ class BoundarySession:
             lambda header: self.send(header, []),
             self._device_map,
             release_guard=self._release_guard,
+            pools=self._pools,
         )
-        for name, info in cast("Mapping[str, Any]", consumers_wire).items():
-            detailed = isinstance(info, Mapping) and bool(
-                cast("Mapping[str, Any]", info).get("details")
-            )
-            proxy = self._relay.proxy(str(name), detailed=detailed)
-            self._relay_proxies.append(proxy)
-            if self._governor is not None:
-                self._governor.register_shedder(
-                    proxy,
-                    priority=self._consumer_priority,
-                    name=f"{self._pack}:{name}",
-                )
+        for name, info in cast("Mapping[str, Mapping[str, Any]]", consumers_wire).items():
+            detailed = bool(info.get("details"))
+            pool = info.get("pool") if self._group_pools is not None else None
+            self._relay.register(self._pack, name, detailed=detailed, pool=pool)
 
     async def prepare(self, node_types: Sequence[str]) -> None:
         schemas = self.schemas
@@ -1438,9 +1526,123 @@ class BoundarySession:
             raise BoundaryError("worker returned malformed rendition MIME")
         return mime
 
+    def _queue_handle_release(self, owner: str, handle_id: str) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+
+        def schedule() -> None:
+            if not self._alive or self._instance_token != owner:
+                return
+            self._pending_handle_releases.append(handle_id)
+            if not self._handle_release_scheduled:
+                self._handle_release_scheduled = True
+                task = asyncio.create_task(self._flush_handle_releases())
+                task.add_done_callback(_retrieve_future_exception)
+
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            schedule()
+        else:
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(schedule)
+
+    async def _flush_handle_releases(self) -> None:
+        await asyncio.sleep(0)
+        self._handle_release_scheduled = False
+        if not self._pending_handle_releases or not self._alive:
+            self._pending_handle_releases.clear()
+            return
+        batch = list(self._pending_handle_releases)
+        self._pending_handle_releases.clear()
+        with contextlib.suppress(Exception):
+            await self.send({"type": "releaseHandles", "handleIds": batch}, [])
+
+    async def _materialize_owned_handle(
+        self,
+        owner: str,
+        handle_id: str,
+        profile: TransportProfile,
+    ) -> bytes:
+        if not self._alive or self._instance_token != owner:
+            raise UnresolvablePayload(
+                f"worker owning soft-resident handle {handle_id!r} is no longer running"
+            )
+        request_id = f"handle-{self._handle_request_index}"
+        self._handle_request_index += 1
+        future: asyncio.Future[tuple[dict[str, Any], list[bytes]]] = (
+            asyncio.get_running_loop().create_future()
+        )
+        self._handle_pending[request_id] = future
+        effective_profile: TransportProfile = (
+            TRANSPORT_NETWORK_COMPACT
+            if not self._codec.uses_shm or profile == TRANSPORT_NETWORK_COMPACT
+            else TRANSPORT_LOCAL_SHM
+        )
+        try:
+            await self.send(
+                {
+                    "type": "materializeHandle",
+                    "requestId": request_id,
+                    "handleId": handle_id,
+                    "profile": effective_profile,
+                },
+                [],
+            )
+            reply, blobs = await future
+        except WorkerDied as exc:
+            raise UnresolvablePayload(
+                f"worker died while materializing handle {handle_id!r}"
+            ) from exc
+        finally:
+            self._handle_pending.pop(request_id, None)
+        if (err := reply.get("error")) is not None:
+            raise UnresolvablePayload(f"failed to materialize handle {handle_id!r}: {err}")
+        transport = reply.get("transport")
+        if transport == "shm":
+            if not self._codec.uses_shm:
+                raise BoundaryError("shared memory is not available on this connection")
+            seg_name = str(reply.get("segment", ""))
+            raw_size = reply.get("size")
+            if not seg_name or type(raw_size) is not int or raw_size <= 0:
+                raise BoundaryError("malformed shm handleMaterialized reply")
+            segment, view = open_segment(seg_name, raw_size)
+            try:
+                materialized = bytes(view[:raw_size])
+            finally:
+                view.release()
+                segment.close()
+                with contextlib.suppress(WorkerDied):
+                    await self.send({"type": "shmAck", "segments": [seg_name]}, [])
+            return materialized
+        if transport == "inline":
+            blob_idx = reply.get("blob")
+            if type(blob_idx) is not int or not 0 <= blob_idx < len(blobs):
+                raise BoundaryError("malformed inline handleMaterialized reply")
+            return blobs[blob_idx]
+        raise BoundaryError(f"unknown handleMaterialized transport: {transport!r}")
+
+    async def _ensure_foreign_handles_materialized(self, values: Mapping[str, Value]) -> None:
+        profile: TransportProfile = (
+            TRANSPORT_LOCAL_SHM if self._codec.uses_shm else TRANSPORT_NETWORK_COMPACT
+        )
+        for top in values.values():
+            for child in iter_value_tree(top):
+                if (
+                    isinstance(child.payload, EncodedPayload)
+                    and child.payload.is_deferred_unmaterialized
+                ):
+                    href = child.payload.handle_ref
+                    if href is None or not self._soft_handles or href[0] != self._instance_token:
+                        await child.payload.materialize_async(profile)
+
     async def render_rendition(
         self, value: Value, kind: str, parameters: Mapping[str, str]
     ) -> Rendition:
+        await self._ensure_foreign_handles_materialized({"source": value})
         blobs: list[bytes] = []
         segments: list[SharedMemory] = []
         with self._codec.suspend_persistent_cas():
@@ -1779,6 +1981,14 @@ class BoundarySession:
                     invocation.node_id, invocation.node_type, "duplicate active invocation identity"
                 )
             )
+        if invocation.image_storage_float16 and not self._image_storage_float16:
+            return InvocationResult(
+                error=NodeError(
+                    invocation.node_id,
+                    invocation.node_type,
+                    "worker does not support 16-bit image storage; update it or use full precision",
+                )
+            )
         key = InvocationKey(
             invocation.job_ref or invocation.invocation_id,
             invocation.attempt_id,
@@ -1813,6 +2023,7 @@ class BoundarySession:
         started_at_ns = time.time_ns()
         started = time.perf_counter()
         try:
+            await self._ensure_foreign_handles_materialized(invocation.inputs)
             try:
                 input_stats = await self._send_invocation(invocation)
             except WorkerDied:
@@ -1820,8 +2031,9 @@ class BoundarySession:
                     raise
                 input_stats = {}
             reply_header, reply_blobs = await asyncio.shield(future)
-            lease = self._leases.get(invocation.invocation_id)
-            if lease is not None:
+            for lease_key, lease in list(self._leases.items()):
+                if lease_key[0] != invocation.invocation_id:
+                    continue
                 # The result frame precedes memoryRelease on the wire. Invocation
                 # completion includes unwinding its parent-held reservation.
                 lease_task = lease[0]
@@ -1836,7 +2048,7 @@ class BoundarySession:
                         or not lease_task.cancelled()
                     ):
                         raise
-        except BoundaryError as exc:
+        except (BoundaryError, UnresolvablePayload) as exc:
             self._pending.pop(invocation.invocation_id, None)
             self._forget_invocation(invocation.invocation_id)
             return InvocationResult(
@@ -2038,7 +2250,7 @@ class BoundarySession:
     ) -> AdmissionResult:
         del on_event
         if not self._alive:
-            return AdmissionResult(explanation=f"{self._role} '{self._pack}' is not running")
+            return AdmissionResult(explanation=f"{self._worker_label} is not running")
         if invocation.request_id in self._admission_pending:
             return AdmissionResult(explanation="admission-protocol-skew: duplicate request id")
         future: asyncio.Future[tuple[dict[str, Any], list[bytes]]] = (
@@ -2070,7 +2282,7 @@ class BoundarySession:
                 )
             return AdmissionResult(explanation=explanation)
         except WorkerDied:
-            return AdmissionResult(explanation=f"{self._role} '{self._pack}' is not running")
+            return AdmissionResult(explanation=f"{self._worker_label} is not running")
         except BoundaryError as exc:
             return AdmissionResult(explanation=f"admission-protocol-malformed: {exc}")
         except asyncio.CancelledError:
@@ -2109,7 +2321,7 @@ class BoundarySession:
                 error=NodeError(
                     invocation.node_id,
                     invocation.node_type,
-                    f"{self._role} '{self._pack}' is not running",
+                    f"{self._worker_label} is not running",
                 )
             )
         ordinary = Invocation(
@@ -2147,6 +2359,7 @@ class BoundarySession:
         self._lazy_pending[invocation.request_id] = future
         self._lazy_secret_invocations[invocation.request_id] = invocation
         try:
+            await self._ensure_foreign_handles_materialized(ordinary.inputs)
             await self._send_invocation(
                 ordinary,
                 {
@@ -2174,10 +2387,10 @@ class BoundarySession:
                 error=NodeError(
                     invocation.node_id,
                     invocation.node_type,
-                    f"{self._role} '{self._pack}' is not running",
+                    f"{self._worker_label} is not running",
                 )
             )
-        except BoundaryError as exc:
+        except (BoundaryError, UnresolvablePayload) as exc:
             return LazyStatusResult(
                 error=NodeError(
                     invocation.node_id,
@@ -2202,7 +2415,6 @@ class BoundarySession:
         segments, and the stream itself."""
         self._closing = True
         self._alive = False
-        self._workgroup.fail()
         # The lifetime token dies with the session (its contract): a
         # resolver that forgot to pair it with `alive` must still never
         # match a dead lifetime.
@@ -2220,10 +2432,6 @@ class BoundarySession:
         if self._relay is not None:
             self._relay.close()
             self._closed_relays.append(self._relay)
-        for proxy in self._relay_proxies:
-            if self._governor is not None:
-                self._governor.unregister_shedder(proxy)
-        self._relay_proxies.clear()
         self._relay = None
         self._memory_consumers = None
         if self._resume_timeout_task is not None:
@@ -2289,6 +2497,12 @@ class BoundarySession:
             if not future.done():
                 future.set_exception(WorkerDied())
         self._proof_pending.clear()
+        for future in self._handle_pending.values():
+            if not future.done():
+                future.set_exception(WorkerDied())
+        self._handle_pending.clear()
+        self._pending_handle_releases.clear()
+        self._codec.configure_peer_handles(None, supported=False)
         self._stage_event_sinks.clear()
         self._event_sinks.clear()
         self._run_controls.clear()
@@ -2356,7 +2570,7 @@ class BoundarySession:
             error=NodeError(
                 node_id=invocation.node_id,
                 node_type=invocation.node_type,
-                message=f"{self._role} '{self._pack}' is not running{detail}",
+                message=f"{self._worker_label} is not running{detail}",
             )
         )
 
@@ -2802,12 +3016,21 @@ class BoundarySession:
                     future = self._proof_pending.pop(str(header.get("requestId")), None)
                     if future is not None and not future.done():
                         future.set_result(header)
+                elif kind == "handleMaterialized":
+                    handle_fut = self._handle_pending.pop(str(header.get("requestId")), None)
+                    if handle_fut is not None and not handle_fut.done():
+                        handle_fut.set_result((header, blobs))
                 elif kind == "stageEvent":
                     stage_sink = self._stage_event_sinks.get(str(header.get("requestId")))
                     if stage_sink is not None:
                         # A misbehaving listener must not kill the read loop.
                         with contextlib.suppress(Exception):
                             stage_sink(header)
+                elif kind == "memoryPressure":
+                    pressure = self._pressure.get(str(header.get("requestId")))
+                    if pressure is None:
+                        raise BoundaryError("memory pressure requires a streaming lease")
+                    pressure.start(header)
                 elif kind == "memoryReserve":
                     if self._resumable:
                         key = InvocationKey.from_header(header)
@@ -2825,18 +3048,12 @@ class BoundarySession:
                             or self._invocation_keys.get(key.invocation_id) != key
                         ):
                             raise BoundaryError("memory release names no invocation")
-                    lease = self._leases.get(str(header.get("requestId")))
-                    if lease is not None:
-                        lease[1].set()
-                        decision = self._lease_decisions.get(str(header.get("requestId")))
-                        if decision is not None and decision.get("type") == "memoryGrant":
-                            await lease[0]
-                    self._lease_decisions.pop(str(header.get("requestId")), None)
+                    lease_key = self._lease_key(header)
+                    granted = self._release_lease(lease_key, header)
+                    if granted is not None:
+                        await granted
                 elif kind == "memoryReport":
-                    consumers = header.get("consumers")
-                    if self._relay is not None and isinstance(consumers, dict):
-                        self._relay.apply_report(cast("dict[str, Any]", consumers))
-                    self._apply_measured(header)
+                    self._apply_report(header)
                 elif kind in (
                     "memoryReleaseCandidates",
                     "memoryReleaseResult",
@@ -2861,8 +3078,6 @@ class BoundarySession:
                         segment = self._sent_segments.pop(str(name), None)
                         if segment is not None:
                             release_segment(segment)
-                elif kind == WORKGROUP_FRAME_TYPE:
-                    self._workgroup.accept(header, blobs)
                 elif kind == "heartbeatAck":
                     pass  # receipt itself already renewed the keepalive clock
                 elif kind == "rebindResult":
@@ -2880,10 +3095,7 @@ class BoundarySession:
                     pending = self._pending.pop(key.invocation_id, None)
                     if pending is not None and not pending.done():
                         pending.cancel()
-                    lease = self._leases.get(key.invocation_id)
-                    if lease is not None:
-                        lease[1].set()
-                    self._lease_decisions.pop(key.invocation_id, None)
+                    self._release_invocation_leases(key.invocation_id)
                     self._forget_invocation(key.invocation_id)
                 elif kind == "resultAcked":
                     if not self._resumable:
@@ -2919,7 +3131,6 @@ class BoundarySession:
                 await self.close()
 
     async def _detach_for_resume(self) -> None:
-        self._workgroup.fail()
         if self._rebind_future is not None and not self._rebind_future.done():
             self._rebind_future.set_exception(WorkerDied())
         if self._telemetry is not None:
@@ -2927,10 +3138,6 @@ class BoundarySession:
         if self._relay is not None:
             self._relay.close()
             self._closed_relays.append(self._relay)
-        for proxy in self._relay_proxies:
-            if self._governor is not None:
-                self._governor.unregister_shedder(proxy)
-        self._relay_proxies.clear()
         self._relay = None
         self._memory_consumers = None
         if self._keepalive_task is not None:
@@ -2946,6 +3153,7 @@ class BoundarySession:
             self._staging_pending,
             self._choices_pending,
             self._proof_pending,
+            self._handle_pending,
         ):
             for future in pending.values():
                 if not future.done():
@@ -2978,86 +3186,126 @@ class BoundarySession:
             await asyncio.gather(*lease_tasks, return_exceptions=True)
         self._leases.clear()
 
+    @staticmethod
+    def _lease_key(header: Mapping[str, object]) -> tuple[str, str]:
+        reservation_id = header.get("reservationId", "")
+        if type(reservation_id) is not str:
+            raise BoundaryError("memory reservation identity must be a string")
+        return str(header.get("requestId")), reservation_id
+
+    def _release_lease(
+        self, key: tuple[str, str], report: Mapping[str, Any]
+    ) -> asyncio.Task[None] | None:
+        decision = self._lease_decisions.pop(key, None)
+        lease = self._leases.get(key)
+        if lease is None or lease[1].done():
+            return None
+        task, released = lease
+        released.set_result(report)
+        if decision is None:
+            # Admission is still waiting on the governor, not the release future.
+            task.cancel()
+        elif decision["type"] == "memoryGrant":
+            return task
+        return None
+
+    def _release_invocation_leases(self, invocation_id: str) -> None:
+        for key in self._leases.keys() | self._lease_decisions.keys():
+            if key[0] == invocation_id:
+                self._release_lease(key, {})
+
     def _start_lease(self, header: dict[str, Any]) -> None:
         """Service one memoryReserve frame. The lease runs as its own task so
         the read loop keeps processing results and releases while a grant
         waits on the governor - a blocked reserve must never stall the frames
         that would unblock it."""
-        request_id = str(header.get("requestId"))
-        decision = self._lease_decisions.get(request_id)
+        lease_key = self._lease_key(header)
+        request_id, reservation_id = lease_key
+        identity = {
+            "requestId": request_id,
+            **({"reservationId": reservation_id} if reservation_id else {}),
+        }
+        decision = self._lease_decisions.get(lease_key)
         if decision is not None:
             task = asyncio.create_task(self.send(decision, []))
             task.add_done_callback(_retrieve_future_exception)
             return
-        if request_id in self._leases:
+        if lease_key in self._leases:
             return
+        released: asyncio.Future[Mapping[str, Any]] = asyncio.get_running_loop().create_future()
         try:
-            requests = tuple(
-                ReservationRequest(
-                    # The peer asks in its own device namespace; the governor
-                    # accounts in the parent's.
-                    residency=(
-                        self._device_map.residency(str(wire["residency"]))
-                        if self._device_map is not None
-                        else str(wire["residency"])
-                    ),
-                    nbytes=int(wire["nbytes"]),
-                )
-                for wire in cast("list[dict[str, Any]]", header.get("requests", []))
-            )
+            requests = worker_requests(header.get("requests", []), self._device_map, self._relay)
         except (KeyError, TypeError, ValueError) as exc:
             malformed_decision: dict[str, object] = {
                 "type": "memoryDeny",
-                "requestId": request_id,
+                **identity,
                 "message": f"malformed reservation request: {exc}",
             }
-            self._lease_decisions[request_id] = malformed_decision
+            self._lease_decisions[lease_key] = malformed_decision
             task = asyncio.create_task(self.send(malformed_decision, []))
-            self._leases[request_id] = (task, asyncio.Event())
-            task.add_done_callback(lambda _: self._leases.pop(request_id, None))
-            return
-        released = asyncio.Event()
-        task = asyncio.create_task(self._hold_lease(request_id, requests, released))
-        self._leases[request_id] = (task, released)
+        else:
+            task = asyncio.create_task(self._hold_lease(lease_key, identity, requests, released))
+        self._leases[lease_key] = (task, released)
+        # Cancellation before the first coroutine step also needs to retire the key.
+        task.add_done_callback(lambda _: self._leases.pop(lease_key, None))
 
     async def _hold_lease(
         self,
-        request_id: str,
+        lease_key: tuple[str, str],
+        identity: dict[str, str],
         requests: tuple[ReservationRequest, ...],
-        released: asyncio.Event,
+        released: asyncio.Future[Mapping[str, Any]],
     ) -> None:
         try:
-            if released.is_set():
-                # The peer already gave up (cancellation raced ahead of this
-                # task): acquiring would grab budget only to drop it.
-                return
-            if self._reservations is None:
+            if self._reservations is None and lease_key[1]:
                 decision: dict[str, object] = {
-                    "type": "memoryGrant",
-                    "requestId": request_id,
+                    "type": "memoryDeny",
+                    **identity,
+                    "message": "image storage conversion requires memory admission",
                 }
-                self._lease_decisions[request_id] = decision
+                self._lease_decisions[lease_key] = decision
                 await self.send(decision, [])
-                await released.wait()
                 return
             try:
-                async with self._reservations.reserve(requests):
-                    decision = {"type": "memoryGrant", "requestId": request_id}
-                    self._lease_decisions[request_id] = decision
-                    await self.send(decision, [])
-                    await released.wait()
-            except (BudgetExceeded, ReservationTimeout) as exc:
+                async with admit_requests(
+                    self._reservations, requests, wait=not lease_key[1]
+                ) as granted:
+                    decision = {
+                        "type": "memoryGrant",
+                        **identity,
+                        "granted": grant_for_worker(granted, self._device_map),
+                    }
+                    pressure = None
+                    if not lease_key[1] and not self._resumable and self._governor and self._relay:
+                        pressure = PeerPressure(
+                            self._governor,
+                            self._relay,
+                            self._device_map,
+                            requests,
+                            granted,
+                            lambda h: self.send(h, []),
+                        )
+                        if pressure.limits:
+                            self._pressure[lease_key[0]] = pressure
+                            decision["pressureDevices"] = list(pressure.limits)
+                    self._lease_decisions[lease_key] = decision
+                    try:
+                        await self.send(decision, [])
+                        # Replace the grant with the resident footprint before waking waiters.
+                        self._apply_report(await released)
+                    finally:
+                        if pressure and pressure.limits:
+                            self._pressure.pop(lease_key[0]).close()
+            except (BudgetExceeded, ReservationTimeout, ReservationPlanError) as exc:
                 decision = {
                     "type": "memoryDeny",
-                    "requestId": request_id,
+                    **identity,
                     "message": str(exc),
                 }
-                self._lease_decisions[request_id] = decision
+                self._lease_decisions[lease_key] = decision
                 await self.send(decision, [])
         except WorkerDied:
             pass  # reservation already unwound; nobody left to notify
-        finally:
-            self._leases.pop(request_id, None)
 
     def _emit(
         self,

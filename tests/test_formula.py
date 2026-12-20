@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import struct
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import cast
 
@@ -25,7 +25,7 @@ from dinkster_schema.formula import (
 )
 
 VECTORS = Path(__file__).parent / "fixtures" / "formula_v1.json"
-VECTORS_SHA256 = "4c6b0f465a8befc2b00798121b76aabf12488ed9bc30a54143b1a6a3461e8687"
+VECTORS_SHA256 = "daa41745f0880c7f57ff5709a3b7495376dac579b3e04c118c260ed1307b68a2"
 
 
 def _decode(data: object) -> object:
@@ -66,6 +66,17 @@ def _same(actual: object, expected: object) -> bool:
     return actual == expected
 
 
+def file_counts(rows: list[list[object]]) -> Callable[[str, bool, int], int | None] | None:
+    """A host's place counts, from rows of input name, subfolders and count."""
+    if not rows:
+        return None
+    counts = {
+        (cast(str, name), cast(bool, recursive)): cast(int, count)
+        for name, recursive, count in rows
+    }
+    return lambda name, recursive, _at_most: counts.get((name, recursive))
+
+
 def _values(values_data: Mapping[str, object]) -> FormulaValues:
     previous = values_data.get("previous")
     return FormulaValues(
@@ -83,6 +94,7 @@ def _values(values_data: Mapping[str, object]) -> FormulaValues:
             for fact, name, value in cast(list[list[object]], values_data.get("facts", []))
         },
         previous=None if previous is None else _values(cast(Mapping[str, object], previous)),
+        file_count=file_counts(cast(list[list[object]], values_data.get("file_counts", []))),
     )
 
 
@@ -149,6 +161,38 @@ def test_sizes_rejects_malformed_host_facts_without_claiming_known_sizes() -> No
         assert sizes.evaluate(values) == ("512 x 512", "768 x 512")
         assert known.evaluate(values) is True
         assert second.evaluate(values) == "768 x 512"
+
+
+def test_clip_counts_distinguish_empty_outputs_without_accepting_invalid_counts() -> None:
+    scope = FormulaScope(names={"latent": "opaque"}, inputs=frozenset({"latent"}))
+    second = parse_formula("max(0, clip_count(latent) - 2)", scope)
+    known = parse_formula("known(clip_count(latent))", scope)
+    for count, remaining in ((0, 0), (1, 0), (5, 3)):
+        values = FormulaValues(facts={("clip_count", "latent"): count})
+        assert second.evaluate(values) == remaining
+        assert known.evaluate(values) is True
+    for count in (UNKNOWN, None, True, -1, 2.5, "5", [5]):
+        values = FormulaValues(facts={("clip_count", "latent"): count})
+        assert second.evaluate(values) is UNKNOWN
+        assert known.evaluate(values) is False
+
+
+def test_frame_sizes_keep_guide_cells_out_of_frame_ranges() -> None:
+    scope = FormulaScope(names={"latent": "opaque"}, inputs=frozenset({"latent"}))
+    count = parse_formula("sum(frame_sizes(latent))", scope)
+    cut = parse_formula("sum([frame_sizes(latent)[i] for i in range(2)])", scope)
+    known = parse_formula("known(frame_sizes(latent))", scope)
+    for sizes in ([1, 4, 0, 3, 0], (1, 4, 0, 3, 0)):
+        values = FormulaValues(facts={("frame_sizes", "latent"): sizes})
+        assert count.evaluate(values) == 8
+        assert cut.evaluate(values) == 5
+        assert known.evaluate(values) is True
+    assert count.evaluate(FormulaValues(facts={("frame_sizes", "latent"): []})) == 0
+    for sizes in (None, "1,4", [True], [1.5], [-1], [[1]], ["4"]):
+        values = FormulaValues(facts={("frame_sizes", "latent"): sizes})
+        assert count.evaluate(values) is UNKNOWN
+        assert known.evaluate(values) is False
+    assert count.evaluate(FormulaValues()) is UNKNOWN
 
 
 def test_group_keys_preserve_member_identity_order_and_unknown_state() -> None:

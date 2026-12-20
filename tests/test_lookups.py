@@ -234,7 +234,10 @@ def test_lookup_route_keeps_actual_numeric_kind_separate_from_display() -> None:
                     "/api/lookups", json={"nodeType": NOTE, "function": QUICK, "args": []}
                 )
                 assert response.status == 502
-                assert await response.json() == {"error": "lookup-wrong-shape"}
+                assert await response.json() == {
+                    "error": "lookup-wrong-shape",
+                    "message": "The lookup answer does not match its declaration or size limit.",
+                }
         finally:
             await composer.close()
 
@@ -282,13 +285,12 @@ def test_dev_pack_lookups_through_the_route(
                     return response.status, body
 
                 assert await ask(SUMMARY, "sdxl", 0, False) == (200, {"answer": "2 LoRAs in sdxl"})
+                picker = {
+                    "nodeType": "dev.lookups.lora_picker",
+                    "function": "dinkster_nodes_dev.lookups.loras_in",
+                }
                 picked = await client.post(
-                    "/api/lookups",
-                    json={
-                        "nodeType": "dev.lookups.lora_picker",
-                        "function": "dinkster_nodes_dev.lookups.loras_in",
-                        "args": ["sdxl", 0, False],
-                    },
+                    "/api/lookups", json={**picker, "args": ["sdxl", 0, False]}
                 )
                 picked_body = await picked.json()
                 assert picked_body["typedAnswer"] == picked_body["answer"]
@@ -300,13 +302,38 @@ def test_dev_pack_lookups_through_the_route(
                         "folder": "sdxl",
                     },
                 ]
-                assert await ask(SUMMARY, "sd", 0, True) == (502, {"error": "lookup-failed"})
+                unfiltered = await client.post(
+                    "/api/lookups", json={**picker, "args": ["All", 0, False]}
+                )
+                assert unfiltered.status == 200
+                assert {"value": "a.safetensors", "label": "a.safetensors"} in (
+                    await unfiltered.json()
+                )["answer"]
+                assert await ask(SUMMARY, "sd", 0, True) == (
+                    502,
+                    {
+                        "error": "lookup-failed",
+                        "message": "The pack could not complete this lookup.",
+                    },
+                )
                 assert await ask(SUMMARY, "sd", "soon", False) == (
                     400,
-                    {"error": "lookup-invalid-arguments"},
+                    {
+                        "error": "lookup-invalid-arguments",
+                        "message": "The lookup arguments do not match its declaration.",
+                    },
                 )
-                assert await ask("os.system", "true") == (404, {"error": "lookup-unknown"})
-                assert await ask(SUMMARY, "sd", 4, False) == (504, {"error": "lookup-timeout"})
+                assert await ask("os.system", "true") == (
+                    404,
+                    {
+                        "error": "lookup-unknown",
+                        "message": "The node does not declare this lookup.",
+                    },
+                )
+                assert await ask(SUMMARY, "sd", 4, False) == (
+                    504,
+                    {"error": "lookup-timeout", "message": "The lookup exceeded its time limit."},
+                )
                 stale = await client.post(
                     "/api/lookups",
                     json={"nodeType": NOTE, "function": QUICK, "args": []},

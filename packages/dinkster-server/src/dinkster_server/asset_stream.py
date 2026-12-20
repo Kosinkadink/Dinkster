@@ -21,6 +21,8 @@ from typing import BinaryIO
 
 from aiohttp import web
 from dinkster_assets import open_verified
+from dinkster_assets.integrity import AssetVerificationRecord
+from dinkster_store.http_endpoints import EndpointError
 from dinkster_values import MEBIBYTE
 
 CHUNK = MEBIBYTE  # streamed read size: bounded memory for any asset size
@@ -42,12 +44,23 @@ def _close_open_result(task: asyncio.Task[tuple[BinaryIO, int]]) -> None:
     handle.close()
 
 
-async def open_verified_sized(path: Path, digest: str) -> tuple[BinaryIO, int]:
+async def open_verified_sized(
+    path: Path,
+    digest: str,
+    *,
+    record: AssetVerificationRecord | None = None,
+) -> tuple[BinaryIO, int]:
     """``open_verified`` plus size, off the event loop, cancellation-safe:
     if the request dies while a multi-GB hash runs, the eventual descriptor
     is closed by a completion callback instead of leaking. Raises whatever
     ``open_verified`` raises (AssetIntegrityError, AssetError, OSError)."""
-    return await open_sized(lambda: open_verified(path, digest))
+    return await open_sized(
+        lambda: (
+            open_verified(path, digest)
+            if record is None
+            else open_verified(path, digest, record=record)
+        )
+    )
 
 
 async def open_sized(opener: Callable[[], BinaryIO]) -> tuple[BinaryIO, int]:
@@ -100,10 +113,11 @@ async def stream_verified(
                 if start >= stop:
                     raise ValueError("unsatisfiable range")
             except ValueError:
-                return web.Response(
-                    status=416,
-                    headers={**response_headers, "Content-Range": f"bytes */{size}"},
+                error = EndpointError(
+                    416, "range-not-satisfiable", "requested byte range is not satisfiable"
                 )
+                error.headers = {**response_headers, "Content-Range": f"bytes */{size}"}
+                raise error from None
             status = 206
             response_headers["Content-Range"] = f"bytes {start}-{stop - 1}/{size}"
         response = web.StreamResponse(status=status, headers=response_headers)

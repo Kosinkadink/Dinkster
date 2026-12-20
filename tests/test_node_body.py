@@ -2,6 +2,7 @@ from typing import Any, cast
 
 import pytest
 from dinkster_assets.model import AssetRef
+from dinkster_schema import TextCompletionSource
 from dinkster_schema.body import ASSET_REF_CLASS, CallContext, lookup, pack_function
 
 
@@ -477,7 +478,7 @@ def test_text_formula_fallbacks_round_trip_without_changing_execution_identity()
     for widget in (
         NumberWidget(min=Formula("1", fallback="one")),
         NumberWidget(step=2, offset=Formula("1", fallback="one")),
-        StringWidget(completions=Formula("['cat']", fallback="cat")),
+        StringWidget(completions=(TextCompletionSource(Formula("['cat']", fallback="cat")),)),
     ):
         socket = string if isinstance(widget, StringWidget) else TypeExpr.concrete("INT")
         with pytest.raises(ValueError, match="fallback.*text presentation"):
@@ -766,6 +767,37 @@ def test_group_key_formulas_use_current_member_order_and_inactive_scope() -> Non
     assert (empty["order"].value, empty["order"].worked_out) == ("", True)
 
 
+def test_number_precision_formula_round_trips_and_checks_its_field_reads() -> None:
+    from dinkster_schema import Formula, Input, NodeSchema, NumberWidget, TypeExpr
+    from dinkster_schema.wire import schema_from_wire, schema_to_wire
+
+    def schema(precision: object) -> NodeSchema:
+        return NodeSchema(
+            "test.precision",
+            body=(
+                Input("unit", TypeExpr.concrete("STRING"), default="pixels"),
+                Input(
+                    "size",
+                    TypeExpr.concrete("FLOAT"),
+                    default=640.0,
+                    widget=NumberWidget(precision=cast("Any", precision)),
+                ),
+            ),
+        )
+
+    for precision in (0, 1, Formula("0 if unit == 'pixels' else 1")):
+        original = schema(precision)
+        restored = schema_from_wire(schema_to_wire(original))
+        assert restored.inputs[1].widget == original.inputs[1].widget
+    for precision in (-1, 101, 0.5, True):
+        with pytest.raises(ValueError, match="precision"):
+            schema(precision)
+    with pytest.raises(ValueError, match="missing"):
+        schema(Formula("missing"))
+    with pytest.raises(ValueError, match="fallback"):
+        schema(Formula("unit", fallback="0"))
+
+
 def test_options_completions_and_limits_take_a_formula_or_a_lookup() -> None:
     from dinkster_schema.body import Formula, Lookup, State
     from dinkster_schema.model import (
@@ -803,7 +835,7 @@ def test_options_completions_and_limits_take_a_formula_or_a_lookup() -> None:
             step=2,
             offset=Lookup(widest, args=("seen",)),
         ),
-        StringWidget(completions=Formula('split(seen, ",")')),
+        StringWidget(completions=(TextCompletionSource(Formula('split(seen, ",")')),)),
     )
     wire = schema_to_wire(loaded)
     widgets = [row.get("widget") for row in cast("list[dict[str, Any]]", wire["body"])]
@@ -816,7 +848,11 @@ def test_options_completions_and_limits_take_a_formula_or_a_lookup() -> None:
             "step": 2,
             "offset": {"lookup": f"{__name__}.widest", "args": ["seen"]},
         },
-        {"type": "STRING", "multiline": True, "completions": {"formula": 'split(seen, ",")'}},
+        {
+            "type": "STRING",
+            "multiline": True,
+            "completions": [{"items": {"formula": 'split(seen, ",")'}}],
+        },
     ]
     assert schema_to_wire(schema_from_wire(wire)) == wire
 
@@ -841,7 +877,11 @@ def test_options_completions_and_limits_take_a_formula_or_a_lookup() -> None:
     with pytest.raises(ValueError, match="a number, a Formula or a Lookup"):
         NumberWidget(min=cast("Any", "low"))
     with pytest.raises(ValueError, match="where a list of completions is used"):
-        node(prompt=StringWidget(completions=Lookup(widest, args=("folder",))))
+        node(
+            prompt=StringWidget(
+                completions=(TextCompletionSource(Lookup(widest, args=("folder",))),)
+            )
+        )
     with pytest.raises(ValueError, match="height"):
         node(width=NumberWidget(max=Formula("height")))
     with pytest.raises(ValueError, match="no other option source"):
@@ -1059,6 +1099,8 @@ def test_rule_messages_report_the_values_that_failed_and_keep_unknown_checks_qui
 
 
 def test_rule_fixes_keep_their_declared_button_label_and_refuse_unlabeled_fixes() -> None:
+    from dataclasses import replace
+
     from dinkster_schema.body import Formula, Lookup, Queue, Randomize, Rule, Set
     from dinkster_schema.model import Input, NodeSchema, TypeExpr
     from dinkster_schema.wire import schema_from_wire, schema_to_wire
@@ -1076,6 +1118,14 @@ def test_rule_fixes_keep_their_declared_button_label_and_refuse_unlabeled_fixes(
     wire = schema_to_wire(labeled)
     wire_rule = cast("list[dict[str, Any]]", wire["validate"])[0]
     assert wire_rule["fixLabel"] == "Use three"
+    assert wire_rule == {
+        "check": {"formula": "count > 0"},
+        "message": "Needs a count",
+        "fix": [{"step": "set", "field": "count", "value": {"value": 3}}],
+        "fixLabel": "Use three",
+    }
+    assert "fixDescription" not in wire_rule
+    assert rule.fix_description is None
     assert "automaticFix" not in wire_rule
     assert schema_from_wire(wire) == labeled
 
@@ -1093,6 +1143,33 @@ def test_rule_fixes_keep_their_declared_button_label_and_refuse_unlabeled_fixes(
         "itemOutsideList"
     )
     assert schema_from_wire(automatic_wire) == automatic
+    for description in ("Set the count to three so the node can run.", ""):
+        for original in (labeled, automatic):
+            described = schema(replace(original.validate[0], fix_description=description))
+            described_wire = schema_to_wire(described)
+            described_rule = cast("list[dict[str, Any]]", described_wire["validate"])[0]
+            assert described_rule["fixDescription"] == description
+            assert described_rule["fixLabel"] == "Use three"
+            assert schema_from_wire(described_wire) == described
+            if original is automatic:
+                assert described_rule["automaticFix"] == "itemOutsideList"
+            described_rule["unknownFixField"] = "still unknown"
+            with pytest.raises(ValueError, match="unknown fields.*unknownFixField"):
+                schema_from_wire(described_wire)
+    for invalid_description in (False, 7, [], {}):
+        with pytest.raises(ValueError, match="fix_description"):
+            Rule(
+                Formula("count > 0"),
+                "Needs a count",
+                fix=fix,
+                fix_label="Use three",
+                fix_description=cast("Any", invalid_description),
+            )
+    for invalid_description in (None, False, 7, [], {}):
+        wire_rule["fixDescription"] = invalid_description
+        with pytest.raises(ValueError, match="fixDescription"):
+            schema_from_wire(wire)
+    del wire_rule["fixDescription"]
     for invalid in ("", "numberOutsideLimits", False, 1, []):
         with pytest.raises(ValueError, match="automatic"):
             Rule(
@@ -1787,7 +1864,9 @@ def test_an_output_represents_a_drawn_state_row_while_its_condition_holds() -> N
     )
     from dinkster_schema.wire import schema_from_wire, schema_to_wire
 
-    def boxes(input_id: str, when: Formula | None) -> NodeSchema:
+    def boxes(
+        input_id: str, when: Formula | None, rendition: str | Formula = "regions"
+    ) -> NodeSchema:
         return NodeSchema(
             "test.boxes",
             body=(
@@ -1798,7 +1877,7 @@ def test_an_output_represents_a_drawn_state_row_while_its_condition_holds() -> N
                 Output(
                     "regions",
                     TypeExpr.concrete("REGION"),
-                    represents=OutputRepresents(input_id, "regions", when=when),
+                    represents=OutputRepresents(input_id, rendition, when=when),
                 ),
             ),
         )
@@ -1816,6 +1895,14 @@ def test_an_output_represents_a_drawn_state_row_while_its_condition_holds() -> N
         "when": {"formula": "not linked(incoming) or keep"},
     }
     assert schema_from_wire(wire).outputs[0].represents == schema.outputs[0].represents
+    assert schema_from_wire(schema_to_wire(schema, wire_version=2)) == schema
+    conditional = boxes("drawn", None, Formula("'regions' if keep else 'outline'"))
+    restored = schema_from_wire(schema_to_wire(conditional))
+    assert restored.outputs[0].represents == conditional.outputs[0].represents
+    with pytest.raises(ValueError, match="formula renditions require schema wire 3"):
+        schema_to_wire(conditional, wire_version=2)
+    with pytest.raises(ValueError, match="formula renditions require schema wire 3"):
+        schema_from_wire({**schema_to_wire(conditional), "schemaVersion": 2})
     # A plain input is neither a chosen asset nor a drawn value.
     with pytest.raises(ValueError, match="asset widget or be a state row"):
         boxes("keep", None)

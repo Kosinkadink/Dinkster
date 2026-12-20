@@ -41,6 +41,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO, Protocol, cast
 
+from dinkster_store.primitives import lock_open_file, open_read
 from dinkster_values import MEBIBYTE
 from dinkster_values.asset_folders import current_asset_folders
 
@@ -70,11 +71,37 @@ def _mount(target: SaveTarget) -> str:
     return target.mount
 
 
-class _Fcntl(Protocol):
-    LOCK_EX: int
-    LOCK_UN: int
+class _BoundedWriteStream:
+    def __init__(self, inner: BinaryIO, limit: int) -> None:
+        self._inner = inner
+        self._limit = limit
 
-    def flock(self, fd: int, operation: int, /) -> None: ...
+    def write(self, data: bytes | bytearray | memoryview) -> int:
+        pos = self._inner.tell()
+        if pos + len(data) > self._limit:
+            raise AssetError("save source exceeds limit")
+        return self._inner.write(data)
+
+    def read(self, size: int = -1) -> bytes:
+        return self._inner.read(size)
+
+    def readable(self) -> bool:
+        return self._inner.readable()
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        return self._inner.seek(offset, whence)
+
+    def tell(self) -> int:
+        return self._inner.tell()
+
+    def flush(self) -> None:
+        self._inner.flush()
+
+    def writable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
 
 
 class _Msvcrt(Protocol):
@@ -121,7 +148,8 @@ class MountSnapshotWriter:
         if not isinstance(index, str):
             raise AssetError("mount index must be a path")
         try:
-            loaded: object = json.loads(Path(index).read_text("utf-8"))
+            with open_read(index, encoding="utf-8") as handle:
+                loaded: object = json.load(handle)
         except (OSError, ValueError):
             return None
         row = cast("dict[str, object]", loaded).get(relative) if isinstance(loaded, dict) else None
@@ -133,7 +161,8 @@ class MountSnapshotWriter:
 
     def _rows(self) -> list[dict[str, object]]:
         try:
-            loaded: object = json.loads(self._path.read_text("utf-8"))
+            with open_read(self._path, encoding="utf-8") as handle:
+                loaded: object = json.load(handle)
         except (OSError, ValueError):
             raise AssetError(
                 f"no readable mounts snapshot at {self._path}; this process "
@@ -181,7 +210,8 @@ class MountSnapshotWriter:
                 raise AssetError("no default output mount is configured for this project")
             return context.output_mount
         try:
-            loaded: object = json.loads(self._path.read_text("utf-8"))
+            with open_read(self._path, encoding="utf-8") as handle:
+                loaded: object = json.load(handle)
         except (OSError, ValueError):
             raise AssetError(f"no readable mounts snapshot at {self._path}") from None
         selected = (
@@ -593,17 +623,135 @@ class AssetWriter:
         self._require_contained(root, path, target)
         if not path.is_file():
             return None
-        from .integrity import open_verified
+        from .integrity import AssetVerificationRecord, open_verified, verification_record
 
-        with open_verified(path, ref.digest) as handle:
+        existing_row = (
+            self._authority.publication_record(mount, relative)
+            if isinstance(self._authority, MountSnapshotWriter)
+            else load_write_records(root).get(relative)
+        )
+        existing_record = (
+            AssetVerificationRecord.from_json(ref.digest, existing_row.get("verification"))
+            if isinstance(existing_row, Mapping)
+            else None
+        )
+        if existing_record is not None and not existing_record.matches(path):
+            existing_record = None
+        with open_verified(path, ref.digest, existing_record) as handle:
             observed = os.fstat(handle.fileno())
             if observed.st_size != ref.size:
                 raise AssetError("journaled asset size changed")
         if self._authority.writable_root(mount).resolve() != root.resolve():
             raise AssetError("journaled mount changed its root")
         self._require_contained(root, path, target)
-        append_write_record(root, relative, ref.digest, ref.size, observed.st_mtime_ns)
+        record = (
+            existing_record
+            if existing_record is not None and existing_record.matches(observed)
+            else verification_record(ref.digest, observed)
+        )
+        published_at_ns = (
+            cast("int", existing_row["publishedAtNs"])
+            if isinstance(existing_row, Mapping)
+            and isinstance(existing_row.get("publishedAtNs"), int)
+            else None
+        )
+        append_write_record(
+            root,
+            relative,
+            ref.digest,
+            ref.size,
+            observed.st_mtime_ns,
+            record,
+            published_at_ns=published_at_ns,
+        )
         return path
+
+    def save_direct(
+        self,
+        target: object,
+        encoder: Callable[[BinaryIO], tuple[str, str]],
+        *,
+        limit: int,
+    ) -> AssetRef:
+        """Encode directly into a temp file on the target mount without intermediate spooling."""
+        if type(limit) is not int or limit < 0:
+            raise AssetError("limit must be a non-negative integer")
+        parsed = self._destination(coerce_save_target(target))
+        check_secret_text(parsed.prefix)
+        check_secret_text(parsed.mount or "")
+        check_secret_text(parsed.stem)
+        root, folder = self._writable_folder(parsed)
+        tmp = folder / f".dinkster-save-{uuid.uuid4().hex}"
+        final: Path | None = None
+        try:
+            with tmp.open("w+b") as raw_handle:
+                bounded = _BoundedWriteStream(raw_handle, limit)
+                suffix, media_type = encoder(cast("BinaryIO", bounded))
+                if not _SUFFIX_RE.match(suffix):
+                    raise AssetError(
+                        f"save suffix must be a bare extension like '.png' or '_.png': {suffix!r}"
+                    )
+                check_secret_text(suffix)
+                check_secret_text(media_type)
+                raw_handle.flush()
+                os.fsync(raw_handle.fileno())
+                verified_stat = os.fstat(raw_handle.fileno())
+                size = verified_stat.st_size
+                if size > limit:
+                    raise AssetError("save source exceeds limit")
+                raw_handle.seek(0)
+                guard = SecretOutputStream()
+                hasher = new_hasher()
+                while chunk := raw_handle.read(8 * MEBIBYTE):
+                    guard.write(chunk)
+                    hasher.update(chunk)
+                guard.finish()
+                after_stat = os.fstat(raw_handle.fileno())
+                if (
+                    after_stat.st_dev,
+                    after_stat.st_ino,
+                    after_stat.st_size,
+                    after_stat.st_mtime_ns,
+                ) != (
+                    verified_stat.st_dev,
+                    verified_stat.st_ino,
+                    verified_stat.st_size,
+                    verified_stat.st_mtime_ns,
+                ):
+                    raise AssetError("save source changed while it was verified")
+                digest = DIGEST_PREFIX + hasher.hexdigest()
+            final, _ = self._claim_and_land(
+                folder,
+                parsed.stem,
+                suffix,
+                tmp,
+                None,
+            )
+        finally:
+            tmp.unlink(missing_ok=True)
+        assert final is not None
+        record = verification_record_for_publication(digest, verified_stat, final)
+        final_stat = final.stat()
+        relative = final.relative_to(root).as_posix()
+        try:
+            append_write_record(
+                root,
+                relative,
+                digest,
+                size,
+                final_stat.st_mtime_ns,
+                record,
+                published_at_ns=time.time_ns(),
+            )
+        except OSError:
+            pass
+        return AssetRef(
+            digest=digest,
+            name=final.name,
+            size=size,
+            media_type=media_type,
+            virtual_path=f"{MOUNT_NAMESPACE}/{parsed.mount}/{relative}",
+        )
 
     def save_encoded(
         self,
@@ -893,33 +1041,8 @@ class AssetWriter:
     def _directory_claim(self, folder: Path) -> Generator[None]:
         lock_path = folder / ".dinkster-asset-writer.lock"
         with self._path_lock(lock_path), self._open_lock_file(lock_path) as handle:
-            handle.seek(0)
-            if os.name == "nt":  # pragma: no cover - exercised on Windows CI
-                msvcrt = cast("_Msvcrt", importlib.import_module("msvcrt"))
-                while True:
-                    try:
-                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                    except OSError as exc:
-                        if (
-                            exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}
-                            and getattr(exc, "winerror", None) != 33
-                        ):
-                            raise
-                        time.sleep(0.05)
-                    else:
-                        break
-                try:
-                    yield
-                finally:
-                    handle.seek(0)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl = cast("_Fcntl", importlib.import_module("fcntl"))
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            with lock_open_file(handle):
+                yield
 
     @staticmethod
     def _open_lock_file(lock_path: Path) -> BinaryIO:

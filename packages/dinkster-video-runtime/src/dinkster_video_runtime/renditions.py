@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import io
 import math
-from collections.abc import Buffer, Mapping
+from collections.abc import Buffer, Callable, Mapping
 from contextlib import closing
 from fractions import Fraction
 from typing import cast
@@ -19,28 +19,48 @@ from dinkster_values import (
     open_media_window,
 )
 from dinkster_values.image_codec import render_image_png
+from dinkster_values.media_work import check_media_work
 from dinkster_values.registry import InvalidRenditionRequest, Rendition, RenditionUnavailable
 from dinkster_values.video_edits import mapping
 
 from ._temporal import has_temporal_edits, temporal_timed_frames
-from .runtime import iter_video_pixels, save_video_stream
+from .runtime import save_video_stream, select_video_pixels
 
 FRAME_EDGE = 1024
 PREVIEW_SECONDS = 120
 PREVIEW_BYTES = 32 * 1024 * 1024
+# An empty MP4 box distinguishes a completed stream from a truncated last fragment.
+PREVIEW_END = b"\x00\x00\x00\x08free"
 
 
 class _PreviewOutput(io.BytesIO):
     limit_exceeded = False
+    delivery_error: OSError | None = None
+
+    def __init__(self, emit: Callable[[bytes], None] | None):
+        super().__init__()
+        self.emit = emit
+
+    def seekable(self) -> bool:
+        return self.emit is None
 
     def write(self, data: Buffer, /) -> int:
-        if self.tell() + memoryview(data).nbytes > PREVIEW_BYTES:
+        check_media_work()
+        reserved = len(PREVIEW_END) if self.emit is not None else 0
+        if self.tell() + memoryview(data).nbytes + reserved > PREVIEW_BYTES:
             self.limit_exceeded = True
             raise RenditionUnavailable("video preview exceeds 32 MiB")
-        return super().write(data)
+        size = super().write(data)
+        if self.emit is not None:
+            try:
+                self.emit(bytes(data))
+            except OSError as error:
+                self.delivery_error = error
+                raise
+        return size
 
 
-def render_preview(obj: object) -> bytes:
+def render_preview(obj: object, *, emit: Callable[[bytes], None] | None = None) -> bytes:
     value = coerce_video(obj)
     facts = effective_video_facts(value)
     duration = cast(Fraction | None, facts["duration"])
@@ -59,11 +79,11 @@ def render_preview(obj: object) -> bytes:
     ratio = min(1, Fraction(FRAME_EDGE, max(width, height)))
     width, height = max(2, int(width * ratio) // 2 * 2), max(2, int(height * ratio) // 2 * 2)
     value = edit_video(value, {"scale": {"width": width, "height": height}})
-    output = _PreviewOutput()
+    output = _PreviewOutput(emit)
     try:
         with output:
             _, mime = save_video_stream(
-                value, output, container="mp4", codec="h264", crf=18, hold_first_frame=True
+                value, output, container="mp4", codec="h264", crf=18, browser_preview=True
             )
             if mime != "video/mp4":
                 raise RenditionUnavailable(
@@ -72,6 +92,8 @@ def render_preview(obj: object) -> bytes:
             return output.getvalue()
     except Exception as error:
         # PyAV trailer cleanup can replace the exception raised by its write callback.
+        if output.delivery_error is not None:
+            raise output.delivery_error from error
         if output.limit_exceeded:
             raise RenditionUnavailable("video preview exceeds 32 MiB") from error
         if isinstance(error, (ImportError, OSError, ValueError)):
@@ -104,6 +126,7 @@ def normalize_frame(
 def render_frame(obj: object, parameters: Mapping[str, str]) -> Rendition:
     from PIL import Image
 
+    check_media_work()
     selector = parameters["frame"]
     time = Fraction(selector[:-1]) if selector.endswith("s") else None
     target = int(selector) if time is None else None
@@ -130,23 +153,18 @@ def render_frame(obj: object, parameters: Mapping[str, str]) -> Rendition:
                     frame_batch = reader.read(idx, 1, normalize=True)
                 selected = (idx, Fraction(idx) / rate, frame_batch[0])
         else:
-            with closing(iter_video_pixels(value)) as frames:
-                for index, (timestamp, pixels) in enumerate(frames):
-                    # A picture stays on screen until the next presentation timestamp.
-                    if time is not None and float(timestamp) > float(time) and selected is not None:
-                        break
-                    selected = (index, timestamp, pixels.copy())
-                    if target is not None and index >= target:
-                        break
+            selected = select_video_pixels(value, target, time)
     except (ImportError, OSError, ValueError) as error:
         raise RenditionUnavailable(f"video frame could not be decoded: {error}") from error
     if selected is None:
         raise RenditionUnavailable("video has no frames")
+    check_media_work()
     index, timestamp, pixels = selected
     with Image.open(io.BytesIO(render_image_png(pixels))) as image:
         image.thumbnail((FRAME_EDGE, FRAME_EDGE), Image.Resampling.LANCZOS)
         output = io.BytesIO()
         image.save(output, "PNG")
+    check_media_work()
     return Rendition(
         kind="frame",
         mime="image/png",

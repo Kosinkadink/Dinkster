@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import errno
 import hashlib
 import json
 import os
 import re
-import tempfile
 import time
 from collections.abc import Generator, Iterator
 from contextlib import contextmanager
@@ -15,30 +13,26 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
-from typing import Any, cast
+from typing import BinaryIO, cast
 
 from dinkster_store import StorePathError, relative_path
+from dinkster_store.library_paths import default_library_root
+from dinkster_store.primitives import atomic_write as atomic_write
+from dinkster_store.primitives import (
+    lock_file,
+    open_read,
+    read_bytes,
+    read_text,
+)
 
 from .environment_progress import preparation_progress
 
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _CONTROL_CHARACTER = re.compile(r"[\x00-\x1f]")
-LEGACY_TOOLS_REFUSAL = "update-dinkster-supervisor-to-0.0.13.json"
-LEGACY_TOOLS_REFUSAL_BYTES = b'"Update dinkster-supervisor to 0.0.13 or newer."\n'
 
 
 def journal_paths(root: Path) -> Iterator[Path]:
-    """Ignore only the exact sentinel that released tools reject before dispatch."""
-    for path in (root / "journal").glob("*.json"):
-        if path.name == LEGACY_TOOLS_REFUSAL:
-            if (
-                path.is_symlink()
-                or path.is_junction()
-                or path.read_bytes() != LEGACY_TOOLS_REFUSAL_BYTES
-            ):
-                raise EnvironmentError("environment tools refusal sentinel changed")
-            continue
-        yield path
+    yield from (root / "journal").glob("*.json")
 
 
 class EnvironmentError(ValueError):
@@ -70,55 +64,32 @@ def writer_lock(root: Path, *, wait: bool = False, operation: str | None = None)
     operation = operation or writer_operation.get()
     started = time.monotonic()
     deadline = started + _MAINTENANCE_WAIT_SECONDS
-    with (root / ".lock").open("a+b", buffering=0) as handle:
-        if os.name == "nt":
-            import msvcrt
 
-            if handle.tell() == 0:
-                handle.write(b"\0")
-                handle.flush()
+    def contended(handle: BinaryIO) -> None:
+        # Windows locks byte zero; metadata starts after it and remains readable.
+        handle.seek(1)
+        holder: dict[str, object] = {}
+        try:
+            value: object = json.loads(handle.read(4096))
+            if isinstance(value, dict) and value:
+                holder = cast("dict[str, object]", value)
+        except (OSError, ValueError):
+            pass
+        if not holder and time.monotonic() < started + 0.1:
+            # A new holder publishes its record immediately after taking the OS lock.
+            return
+        maintenance = operation != "maintenance" and holder.get("operation") == "maintenance"
+        if wait or (maintenance and time.monotonic() < deadline):
+            return
+        detail = (
+            f"operation={holder.get('operation', 'unknown')}, "
+            f"pid={holder.get('pid', 'unknown')}, "
+            f"acquiredAt={holder.get('acquiredAt', 'unknown')}"
+        )
+        reason = "timed out waiting for maintenance; " if maintenance else ""
+        raise EnvironmentError(f"{reason}another environment writer holds {root} ({detail})")
 
-        while True:
-            try:
-                handle.seek(0)
-                if os.name == "nt":
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except OSError as exc:
-                if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
-                    raise
-                # Windows locks byte zero; metadata starts after it and remains readable.
-                handle.seek(1)
-                holder: dict[str, object] = {}
-                try:
-                    value: object = json.loads(handle.read(4096))
-                    if isinstance(value, dict) and value:
-                        holder = cast("dict[str, object]", value)
-                except (OSError, ValueError):
-                    pass
-                if not holder and time.monotonic() < started + 0.1:
-                    # A new holder publishes its record immediately after taking the OS lock.
-                    time.sleep(0.01)
-                    continue
-                maintenance = (
-                    operation != "maintenance" and holder.get("operation") == "maintenance"
-                )
-                if wait or (maintenance and time.monotonic() < deadline):
-                    time.sleep(0.05)
-                    continue
-                detail = (
-                    f"operation={holder.get('operation', 'unknown')}, "
-                    f"pid={holder.get('pid', 'unknown')}, "
-                    f"acquiredAt={holder.get('acquiredAt', 'unknown')}"
-                )
-                reason = "timed out waiting for maintenance; " if maintenance else ""
-                raise EnvironmentError(
-                    f"{reason}another environment writer holds {root} ({detail})"
-                ) from exc
+    with lock_file(root / ".lock", on_contention=contended) as handle:
         try:
             handle.seek(1)
             handle.truncate(1)
@@ -140,15 +111,10 @@ def writer_lock(root: Path, *, wait: bool = False, operation: str | None = None)
         finally:
             handle.truncate(1)
             handle.flush()
-            handle.seek(0)
-            if os.name == "nt":
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def content_digest(path: Path) -> str:
-    with path.open("rb") as handle:
+    with open_read(path, "rb") as handle:
         return "sha256:" + hashlib.file_digest(handle, "sha256").hexdigest()
 
 
@@ -171,48 +137,10 @@ def relative_file(value: object) -> str:
     return value
 
 
-def _windows_file_api() -> Any:
-    import ctypes
-    from ctypes import wintypes
-
-    win_dll = getattr(ctypes, "WinDLL")  # noqa: B009 - Linux stubs omit it
-    kernel: Any = win_dll("kernel32", use_last_error=True)
-    kernel.CreateFileW.argtypes = [
-        wintypes.LPCWSTR,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.LPVOID,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.HANDLE,
-    ]
-    kernel.CreateFileW.restype = wintypes.HANDLE
-    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel.CloseHandle.restype = wintypes.BOOL
-    return kernel
-
-
 def read_document(path: Path) -> dict[str, object]:
     try:
-        if os.name == "nt":
-            import ctypes
-            import msvcrt
-
-            kernel = _windows_file_api()
-            # A rename needs DELETE access, including while its new name is readable.
-            handle = kernel.CreateFileW(str(path), 0x80000000, 7, None, 3, 0x80, None)
-            if handle == ctypes.c_void_p(-1).value:
-                error = getattr(ctypes, "get_last_error")()  # noqa: B009 - Linux stubs omit it
-                raise getattr(ctypes, "WinError")(error)  # noqa: B009 - Linux stubs omit it
-            try:
-                fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
-            except BaseException:
-                kernel.CloseHandle(handle)
-                raise
-            with os.fdopen(fd, "r", encoding="utf-8") as stream:
-                text = stream.read()
-        else:
-            text = path.read_text(encoding="utf-8")
+        with open_read(path, encoding="utf-8") as stream:
+            text = stream.read()
         value: object = json.loads(text)
     except (OSError, ValueError) as exc:
         raise EnvironmentError(f"cannot read {path.name}: {exc}") from exc
@@ -243,7 +171,7 @@ def library_engine(library: Path) -> str | None:
     """
     path = library / ".engine.lock"
     try:
-        with path.open("rb") as handle:
+        with open_read(path, "rb") as handle:
             handle.seek(1)
             record: object = json.loads(handle.read(8192) or b"null")
     except (OSError, ValueError):
@@ -253,22 +181,11 @@ def library_engine(library: Path) -> str | None:
     name = cast("dict[str, object]", record).get("name")
     if not isinstance(name, str):
         return None
-    with path.open("r+b", buffering=0) as handle:
-        try:
-            if os.name == "nt":
-                import msvcrt
-
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        except OSError as error:
-            if error.errno in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
-                return name
-            raise
+    try:
+        with lock_file(path, existing=True, timeout=0):
+            pass
+    except TimeoutError:
+        return name
     return None  # left by an engine that ended without releasing
 
 
@@ -277,7 +194,7 @@ def library_root(root: Path) -> str:
     settings = root / "environment.json"
     document = read_document(settings) if settings.is_file() else {}
     if "libraryRoot" not in document:
-        return os.environ.get("DINKSTER_LIBRARY_ROOT", str(root / "dinkster-library"))
+        return default_library_root(root)
     selected = document["libraryRoot"]
     if not isinstance(selected, str) or not selected or not Path(selected).is_absolute():
         raise EnvironmentError("environment libraryRoot must be an absolute directory")
@@ -298,77 +215,10 @@ def read_environment_identity(root: Path) -> str | None:
         return None
     if path.stat().st_nlink != 1:
         raise EnvironmentError("environment identity must not be linked")
-    identity = path.read_text("ascii").strip()
+    identity = read_text(path, "ascii").strip()
     if re.fullmatch(r"[0-9a-f]{32}", identity) is None:
         raise EnvironmentError("invalid environment identity; restore the original environment-id")
     return identity
-
-
-def _windows_replace(source: str, destination: Path) -> None:
-    import ctypes
-    from ctypes import wintypes
-
-    kernel = _windows_file_api()
-    kernel.SetFileInformationByHandle.argtypes = [
-        wintypes.HANDLE,
-        ctypes.c_int,
-        wintypes.LPVOID,
-        wintypes.DWORD,
-    ]
-    kernel.SetFileInformationByHandle.restype = wintypes.BOOL
-    name = str(destination.absolute()).encode("utf-16-le", errors="surrogatepass")
-
-    class RenameInfo(ctypes.Structure):
-        _fields_ = [
-            ("Flags", wintypes.DWORD),
-            ("RootDirectory", wintypes.HANDLE),
-            ("FileNameLength", wintypes.DWORD),
-            ("FileName", ctypes.c_ubyte * (len(name) + 2)),
-        ]
-
-    info = RenameInfo()
-    # REPLACE_IF_EXISTS | POSIX_SEMANTICS keeps open readers on the old snapshot.
-    info.Flags = 3
-    info.FileNameLength = len(name)
-    # Win32 scans for NUL even though FileNameLength excludes the terminator.
-    info.FileName[:] = name + b"\0\0"
-    # DELETE access is required for rename; the flushed temporary file is closed.
-    handle = kernel.CreateFileW(source, 0x10000, 7, None, 3, 0x80, None)
-    if handle == ctypes.c_void_p(-1).value:
-        error = getattr(ctypes, "get_last_error")()  # noqa: B009 - Linux stubs omit it
-        raise getattr(ctypes, "WinError")(error)  # noqa: B009 - Linux stubs omit it
-    try:
-        # FileRenameInfoEx publishes the new name without a delete-pending interval.
-        if not kernel.SetFileInformationByHandle(
-            handle, 22, ctypes.byref(info), ctypes.sizeof(info)
-        ):
-            error = getattr(ctypes, "get_last_error")()  # noqa: B009 - Linux stubs omit it
-            raise getattr(ctypes, "WinError")(error)  # noqa: B009 - Linux stubs omit it
-    finally:
-        kernel.CloseHandle(handle)
-
-
-def atomic_write(path: Path, text: str | bytes) -> None:
-    """Flush the new contents before publishing a pointer or journal stage."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(text.encode("utf-8") if isinstance(text, str) else text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        if os.name == "nt":
-            _windows_replace(temporary, path)
-        else:
-            os.replace(temporary, path)
-        if os.name != "nt":
-            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
 
 
 def write_document(path: Path, value: dict[str, object]) -> None:
@@ -673,7 +523,7 @@ class Generation:
         expected = dict(self.files)
         changes: list[str] = []
         metadata, legacy = root / "build.json", root / "generation.json"
-        if metadata.is_file() and legacy.is_file() and metadata.read_bytes() != legacy.read_bytes():
+        if metadata.is_file() and legacy.is_file() and read_bytes(metadata) != read_bytes(legacy):
             changes.append("modified: generation.json compatibility copy")
         for index, (name, sha) in enumerate(expected.items()):
             if index % 128 == 0:
@@ -717,7 +567,7 @@ def read_current(root: Path) -> int | None:
     path = root / "current"
     if not path.exists():
         return None
-    text = path.read_text(encoding="ascii")
+    text = read_text(path, encoding="ascii")
     if re.fullmatch(r"[1-9][0-9]*\n", text) is None:
         raise EnvironmentError("current must contain an ASCII snapshot number and newline")
     return int(text)

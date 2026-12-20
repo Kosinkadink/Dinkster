@@ -50,7 +50,6 @@ from .image import (
     register_image_value_type,
     register_mask_value_type,
 )
-from .image_places import image_place_files
 from .integrity import (
     AssetIntegrityError,
     clear_verified_cache,
@@ -125,6 +124,7 @@ from .need import (
     source_from_wire,
 )
 from .pack_assets import DeclaredAsset, PackAssetCatalog
+from .places import place_files
 from .probe import probe_file, probe_handle
 from .provenance import ProvenanceRecord, ProvenanceStore
 from .public_acquisition import (
@@ -152,7 +152,6 @@ from .resolver_subscription import (
     RESOLVER_FETCH_TIMEOUT,
     RESOLVER_REVALIDATE_SECONDS,
     RESOLVER_SUBSCRIPTIONS_MAX,
-    RESOLVER_SUBSCRIPTIONS_MAX_BYTES,
     ResolverSubscription,
     ResolverSubscriptionError,
     ResolverSubscriptionStore,
@@ -231,7 +230,6 @@ __all__ = [
     "RESOLVER_INDEX_VERSION",
     "RESOLVER_REVALIDATE_SECONDS",
     "RESOLVER_SUBSCRIPTIONS_MAX",
-    "RESOLVER_SUBSCRIPTIONS_MAX_BYTES",
     "SAVE_TARGET_TYPE",
     "WRITES_SIDECAR_NAME",
     "AcquisitionResult",
@@ -277,7 +275,7 @@ __all__ = [
     "asset_selection_names",
     "asset_selection_options",
     "resolve_asset_selection",
-    "image_place_files",
+    "place_files",
     "KnownTransports",
     "PackAssetCatalog",
     "PackagedSource",

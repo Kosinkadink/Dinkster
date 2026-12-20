@@ -45,6 +45,7 @@ from dinkster_workers.pack_lock import (
     resolve_pack_lock,
 )
 from dinkster_workers.provision import ProvisionError
+from dinkster_workers.wheel_download import measure_wheel
 from packaging.tags import Tag
 
 
@@ -1468,24 +1469,35 @@ def test_public_inference_admission_records_members_and_node_refusals(tmp_path: 
     if os.name != "nt":
         (parent.parent / "python3").symlink_to(parent.name)
     store = tmp_path / "wheels"
-    for wheel in protected:
+    extra = _wheel(tmp_path, "mounted-extra", "1.0", "mounted_extra", "VALUE = 1\n")
+    for wheel in (*protected, extra):
         fetch_wheel(wheel, store)
     entries = []
     artifacts = {}
-    for name in ("owner", "compatible", "conflicting", "network", "writable", "optout", "plain"):
+    first_party = ("owner", "mounted")
+    for name in (
+        "owner",
+        "compatible",
+        "conflicting",
+        "network",
+        "writable",
+        "mounted",
+        "optout",
+        "plain",
+    ):
         root = tmp_path / name
         root.mkdir()
         manifest = root / "dinkster-pack.toml"
         module = name.replace("-", "_")
         manifest.write_text(
             f'[pack]\nname="{name}"\npublisher="'
-            + ("dinkster" if name == "owner" else "example")
+            + ("dinkster" if name in first_party else "example")
             + f'"\nnamespaces=["{module}"]\n'
             + ('type-namespaces=["owner.STATE"]\n' if name == "owner" else "")
             + f'[pack.entry]\nnodes="{module}:NODES"\n'
             + (f'types="{module}:register_types"\n' if name == "owner" else "")
             + ("[pack.sandbox]\nnetwork=true\n" if name == "network" else "")
-            + ("[pack.sandbox]\nwritable-mounts=true\n" if name == "writable" else "")
+            + ("[pack.sandbox]\nwritable-mounts=true\n" if name in ("writable", "mounted") else "")
         )
         (root / f"{module}.py").write_text(
             f'''from dinkster_schema import Node, NodeSchema, Input, Output, TypeExpr
@@ -1499,7 +1511,7 @@ class Touch(Node):
     def define_schema(cls):
         return NodeSchema(node_type="{module}.touch",
             body=(Input("state", TypeExpr.list_of(TypeExpr.concrete("owner.STATE")),
-                              lazy={name == "plain"}),
+                              lazy={name in ("plain", "mounted")}),
             Output("value", TypeExpr.concrete("INT")),))
     @classmethod
     def execute(cls, state):
@@ -1524,7 +1536,7 @@ NODES = [Touch, Plain]
                 name,
                 "1.0",
                 identity,
-                "dinkster" if name == "owner" else "example",
+                "dinkster" if name in first_party else "example",
                 (module,),
                 "registry",
             )
@@ -1540,9 +1552,11 @@ NODES = [Touch, Plain]
             name,
             "linux-cpu",
             ">=3.12",
-            ("comfy-aimdo>=0.7",) if name == "conflicting" else (),
+            {"conflicting": ("comfy-aimdo>=0.7",), "mounted": ("mounted-extra==1.0",)}.get(
+                name, ()
+            ),
             (),
-            (),
+            (LockedDistribution("mounted-extra", "1.0", (extra,)),) if name == "mounted" else (),
         ).write(environment / "pack-lock.json")
     stage_generation_packs(generation, Lockfile.of(entries), artifacts)
     for entry in entries:
@@ -1575,6 +1589,12 @@ NODES = [Touch, Plain]
     record = json.loads((generation / "inference-process.json").read_text())
     assert set(record["members"]) == {"owner", "compatible"}
     assert "Shared inference members: owner, compatible" in result.stdout
+    # A writable-mounts request is a sandbox grant, so those packs share the
+    # process only without pack sandboxing, on an environment that carries them.
+    assert record["unsandboxedMembers"] == ["mounted", "writable"]
+    assert "Shared inference members without pack sandboxing: mounted, writable" in result.stdout
+    shared_lock = PackLock.read(generation / "inference/shared-inference/pack-lock.json")
+    assert "mounted-extra" in {package.name for package in shared_lock.packages}
     for name, expected in (
         ("conflicting", "comfy-aimdo"),
         ("network", "pack.sandbox.network"),
@@ -1605,9 +1625,17 @@ NODES = [Touch, Plain]
             }
         elif name == "compatible":
             assert spec.worker_group is not None
-        elif name == "plain":
+        elif name in ("plain", "mounted"):
             assert spec.worker_group is None
             assert not spec.node_unavailability
+    _, unsandboxed = load_generation_packs(generation, sandbox_packs=False)
+    for spec in unsandboxed:
+        name = Path(spec.manifest).parent.name
+        if name in ("owner", "compatible", "writable", "mounted"):
+            assert spec.worker_group is not None
+            assert not spec.node_unavailability
+        else:
+            assert spec.worker_group is None
 
     async def scenario() -> None:
         from aiohttp.test_utils import TestClient, TestServer
@@ -2016,6 +2044,22 @@ def test_direct_remote_wheel_is_locked_and_verified(tmp_path: Path) -> None:
                 constraints=constraints,
                 offline=True,
             )
+
+
+@pytest.mark.parametrize("host", ["", "localhost", "example.invalid"])
+def test_local_wheel_measurement_reads_only_this_host(tmp_path: Path, host: str) -> None:
+    root = tmp_path / "local wheels"
+    root.mkdir()
+    wheel = _wheel(root, "fixture-extra", "1.2", "fixture_extra", "VALUE = 31\n")
+    url = wheel.url.replace("file://", f"file://{host}", 1)
+    assert "%20" in url
+    if host == "example.invalid":
+        with pytest.raises(urllib.error.URLError):
+            measure_wheel(url)
+        return
+    assert measure_wheel(url) == (wheel.size, wheel.sha256)
+    with pytest.raises(ProvisionError, match="exceeds locked size"):
+        measure_wheel(url, max_size=wheel.size - 1)
 
 
 def test_publisher_resolution_rejects_source_only_packages(tmp_path: Path) -> None:

@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
@@ -31,10 +31,14 @@ from dinkster_memory import (
     MemoryGovernor,
     PageMap,
     PressureSignal,
+    RamHeadroom,
     Shedder,
+    SystemMemorySnapshot,
 )
 from dinkster_protocol import (
     GRAPH_COMPILERS_SURFACE,
+    CachedResult,
+    CacheKey,
     GraphCompilerRegistrySnapshot,
     KeyedContribution,
     MachineIdentity,
@@ -72,12 +76,20 @@ from dinkster_server import (
     principal_for,
     resolve_scope,
 )
+from dinkster_server.history import HistoryStore
 from dinkster_server.machines import INSTALL_ACCOUNT_KEY
+from dinkster_server.routes.generation import CONTROLS_KEY, GenerationControls
+from dinkster_server.routes.generation import routes as generation_routes
+from dinkster_store.http_endpoints import install_routes
 from dinkster_values import (
+    COST_META_KEY,
     CURVE_TYPE,
     PNG_CONTAINER_VERSION,
     Curve,
+    EncodedPayload,
     TypeRegistry,
+    UnresolvablePayload,
+    Value,
     register_core_types,
     register_curve_type,
 )
@@ -514,13 +526,17 @@ def test_account_holder_stops_trusting_a_machine_signed_in_to_their_account() ->
                 assert (await stop(who)).status == 403
             changed = await stop("alice", "tls-sha256:replacement")
             assert changed.status == 409
-            assert (await changed.json())["error"] == (
-                "The machine changed. Refresh before changing trust"
-            )
+            assert await changed.json() == {
+                "error": "machine-changed",
+                "message": "The machine changed. Refresh before changing trust",
+            }
             account.reachable = False
             unreachable = await stop("alice")
             assert unreachable.status == 503
-            assert await unreachable.json() == {"error": "Cannot reach your account. Try again"}
+            assert await unreachable.json() == {
+                "error": "account-unreachable",
+                "message": "Cannot reach your account. Try again",
+            }
             assert account.revoked == []
             assert (await row("alice"))["trustSource"] == "account"
 
@@ -537,7 +553,8 @@ def test_account_holder_stops_trusting_a_machine_signed_in_to_their_account() ->
             again = await stop("alice")
             assert again.status == 409
             assert await again.json() == {
-                "error": "This machine is no longer signed in to your account"
+                "error": "machine-account-ended",
+                "message": "This machine is no longer signed in to your account",
             }
             assert account.revoked == [enrollment]
 
@@ -608,10 +625,12 @@ def test_authentication_failures_are_structured_and_never_echo_tokens() -> None:
     run_scenario(scenario())
 
 
-def test_missing_capability_is_403_for_every_route_family() -> None:
+def test_missing_capability_is_403_for_every_route_family(tmp_path: Path) -> None:
+    from dinkster_library import LibraryClient
+
     routes = (
         ("POST", "/api/jobs", "jobs:submit"),
-        ("GET", "/api/jobs", "jobs:read"),
+        ("GET", "/api/jobs/client/job", "jobs:read"),
         ("DELETE", "/api/jobs/client/job", "jobs:cancel"),
         ("GET", "/api/history", "history:read"),
         ("GET", "/api/assets/digest", "assets:read"),
@@ -621,15 +640,22 @@ def test_missing_capability_is_403_for_every_route_family() -> None:
         ("PUT", "/api/packs/missing/settings", "settings:write"),
         ("GET", "/api/sessions", "sessions:read"),
         ("POST", "/api/sessions", "sessions:write"),
-        ("GET", "/api/queue", "queue:control"),
         ("GET", "/api/queue/idle", "queue:control"),
         ("GET", "/memory/status", "memory:read"),
-        ("GET", "/cache/entry/key", "cache:read"),
+        ("POST", "/cache/trim", "cache:read"),
     )
 
     async def scenario() -> None:
         authenticator = StubAuthenticator(Principal("reader", {"scope": frozenset()}))
-        app = create_app(make_engine, SCHEMAS, authenticator=authenticator)
+        app = create_app(
+            make_engine,
+            SCHEMAS,
+            authenticator=authenticator,
+            history=HistoryStore(helper, accepted_path=tmp_path / "engine" / "accepted.sqlite"),
+        )
+        add_session_routes(
+            app, SessionService(), principal_for=principal_for, resolve_scope=resolve_scope
+        )
         client = TestClient(TestServer(app))
         await client.start_server()
         try:
@@ -646,7 +672,8 @@ def test_missing_capability_is_403_for_every_route_family() -> None:
         finally:
             await client.close()
 
-    run_scenario(scenario())
+    with LibraryClient(tmp_path / "library") as helper:
+        run_scenario(scenario())
 
 
 def test_generation_routes_require_their_declared_capabilities() -> None:
@@ -654,11 +681,20 @@ def test_generation_routes_require_their_declared_capabilities() -> None:
         authenticator = StubAuthenticator(Principal("reader", {"scope": frozenset()}))
         app = create_app(make_engine, SCHEMAS, authenticator=authenticator)
 
-        async def ok(_: web.Request) -> web.Response:
+        async def ok(*_: object) -> web.Response:
             return web.Response(status=204)
 
-        app.router.add_get("/api/generation/models", ok)
-        app.router.add_get("/v1/models", ok)
+        app[CONTROLS_KEY] = GenerationControls(
+            native=ok,
+            models=ok,
+            load=ok,
+            unload=ok,
+            close_session=ok,
+            completions=ok,
+            chat_completions=ok,
+            responses=ok,
+        )
+        install_routes(app, generation_routes)
         protected = (
             ("POST", "/api/generation", "jobs:submit"),
             ("POST", "/api/generation/models/load", "settings:write"),
@@ -668,8 +704,6 @@ def test_generation_routes_require_their_declared_capabilities() -> None:
             ("POST", "/v1/chat/completions", "jobs:submit"),
             ("POST", "/v1/responses", "jobs:submit"),
         )
-        for method, path, _ in protected:
-            app.router.add_route(method, path, ok)
         client = TestClient(TestServer(app))
         await client.start_server()
         try:
@@ -680,7 +714,12 @@ def test_generation_routes_require_their_declared_capabilities() -> None:
             for method, path, capability in protected:
                 response = await client.request(method, path, headers=headers)
                 assert response.status == 403
-                assert (await response.json())["capability"] == capability
+                body = await response.json()
+                if path.startswith("/v1/"):
+                    assert body["error"]["capability"] == capability
+                    assert body["error"]["type"] == "permission_error"
+                else:
+                    assert body["capability"] == capability
         finally:
             await client.close()
 
@@ -846,14 +885,6 @@ def test_submit_scope_resolution_stamps_jobs_and_lists_readable_scope_union() ->
             )
             assert unique_response.status == 202
             assert (await unique_response.json())["scope"] == "a"
-            state.queue.submit("c2", "hidden", echo_graph("hidden"), ["s"], scope="b")
-            state.queue.submit("c3", "visible", echo_graph("visible"), ["s"], scope="c")
-            listed = await (await client.get("/api/jobs", headers=headers)).json()
-            assert {(job["clientId"], job["scope"]) for job in listed["jobs"]} == {
-                ("c1", "a"),
-                ("c3", "c"),
-                ("unique", "a"),
-            }
         finally:
             await client.close()
 
@@ -1344,7 +1375,11 @@ def test_secret_node_queues_only_to_a_machine_its_account_trusts(tmp_path: Path)
             }
             refused = await submit("alice")
             assert refused.status == 409
-            assert await refused.json() == {"error": "secrets-not-ready", "problems": [refusal]}
+            assert await refused.json() == {
+                "error": "secrets-not-ready",
+                "message": "Required secrets are unavailable.",
+                "problems": [refusal],
+            }
             assert app[STATE_KEY].queue.get("c1", str(sequence)) is None
             await trust(True)
             accepted = await submit("alice")
@@ -1580,6 +1615,7 @@ def test_queue_requires_the_submitters_secret_but_allows_optional_and_inactive_r
             absent = await missing.json()
             assert absent == {
                 "error": "secrets-not-ready",
+                "message": "Required secrets are unavailable.",
                 "problems": [
                     {
                         "code": "secret-not-set",
@@ -1637,7 +1673,7 @@ def test_queue_requires_the_submitters_secret_but_allows_optional_and_inactive_r
             nested = Graph(
                 nodes={
                     "group": RegionNode(
-                        kind="map",
+                        kind="repeat",
                         body=graph,
                         ports={"index": TypeExpr.concrete("INT")},
                         inputs={"index": [1]},
@@ -1926,6 +1962,8 @@ def test_secret_results_are_reused_only_within_the_paying_account() -> None:
 
 
 def test_pack_static_assets_and_settings_end_to_end(tmp_path: Path) -> None:
+    from dinkster_library import LibraryClient
+
     schema = PackSettingsSchema.from_wire(
         {
             "type": "object",
@@ -1963,7 +2001,6 @@ def test_pack_static_assets_and_settings_end_to_end(tmp_path: Path) -> None:
         ),
         "other-pack": PackInfo("Other Pack", settings_schema=other_schema),
     }
-    settings_root = tmp_path / "pack-settings"
 
     async def scenario() -> None:
         app = create_app(
@@ -2037,11 +2074,12 @@ def test_pack_static_assets_and_settings_end_to_end(tmp_path: Path) -> None:
                 "values"
             ] == {"label": "other"}
 
-    run_scenario(scenario())
+    with LibraryClient(tmp_path / "library") as settings_root:
+        run_scenario(scenario())
 
 
 def test_helper_pack_settings_preserve_extensions_and_refuse_stale_edits(tmp_path: Path) -> None:
-    from dinkster_library import LibraryClient, LibraryError
+    from dinkster_library import LibraryClient
     from dinkster_protocol import PackSettingField
     from dinkster_server.pack_settings import PackSettingsStore
 
@@ -2096,6 +2134,10 @@ def test_helper_pack_settings_preserve_extensions_and_refuse_stale_edits(tmp_pat
                     "/api/packs/example/settings", json={"enabled": False, "count": 4}
                 )
                 assert response.status == 409
+                refusal = await response.json()
+                assert refusal["error"] == "stale"
+                assert set(refusal) == {"error", "message"}
+                assert refusal["message"]
                 assert peer.call("settings.get", pack="example") == unchanged
                 assert peer.call("changes") == before
                 response = await client.get("/api/packs/example/settings")
@@ -2138,14 +2180,6 @@ def test_helper_pack_settings_preserve_extensions_and_refuse_stale_edits(tmp_pat
         store = PackSettingsStore(reopened)
         assert store.read("example", schema) == {"enabled": False, "count": 4}
         assert store.read("other", schema) == {"enabled": False, "count": 9}
-        legacy = root / "pack-settings"
-        legacy.mkdir()
-        marker = legacy / "example.json"
-        marker.write_text("legacy settings")
-        with pytest.raises(LibraryError) as refusal:
-            store.read("example", schema)
-        assert refusal.value.code == "migration"
-        assert marker.read_text() == "legacy settings"
 
 
 @pytest.mark.parametrize("view", ["cold", "failed-read", "cached-failed-read"])
@@ -2247,7 +2281,51 @@ def test_invalid_retired_node_value_is_an_admission_error_not_a_server_error() -
             body = await response.json()
             assert body["error"] == "node-replacement"
             assert "value" in body["message"] and "numeric" in body["message"]
-            assert (await (await client.get("/api/jobs")).json())["jobs"] == []
+            assert (await client.get("/api/jobs/c1/j1")).status == 404
+
+    run_scenario(scenario())
+
+
+def test_removed_node_notes_ride_the_replacement_table_unless_another_side_claims_the_name(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from dinkster_server.app import nodes_wire
+
+    def removed(*names: str) -> tuple[ReplacementRule, ...]:
+        return tuple(ReplacementRule(name, note=f"{name} is gone") for name in names)
+
+    schemas = {
+        **SCHEMAS,
+        "new": NodeSchema(
+            "new",
+            body=(Input("value", FLOAT),),
+            replacements=(ReplacementRule("old", (ReplacementCase.build("new"),)),),
+        ),
+    }
+    packs = {
+        "alpha": PackInfo("Alpha", removed=removed("Gone", "test.echo", "old")),
+        "beta": PackInfo("Beta", removed=removed("Gone", "Lost")),
+    }
+
+    async def scenario() -> None:
+        app = create_app(make_engine, schemas, packs=packs)
+        async with TestClient(TestServer(app)) as client:
+            body = await (await client.get("/api/nodes")).json()
+            sources = body["dinkster"]["replacements"]["sources"]
+            assert sources == ["Gone", "Lost", "old"]
+            table = await client.get(
+                f"/api/nodes/replacements/{body['dinkster']['replacements']['hash']}"
+            )
+            rules = await table.json()
+            assert rules["pack:alpha"] == [{"from": "Gone", "note": "Gone is gone", "cases": []}]
+            assert rules["pack:beta"] == [{"from": "Lost", "note": "Lost is gone", "cases": []}]
+            assert [rule["from"] for rule in rules["new"]] == ["old"]
+            only_beta = cast("Any", nodes_wire(app[STATE_KEY], {"beta", "core"}))
+            assert only_beta["dinkster"]["replacements"]["sources"] == ["Lost", "old"]
+        warnings = [record.getMessage() for record in caplog.records]
+        assert any("'alpha'" in m and "'test.echo'" in m and "'core'" in m for m in warnings)
+        assert any("'alpha'" in m and "'old'" in m and "'new'" in m for m in warnings)
+        assert any("'beta'" in m and "'Gone'" in m and "'alpha'" in m for m in warnings)
 
     run_scenario(scenario())
 
@@ -2338,6 +2416,12 @@ def test_job_lifecycle_over_http() -> None:
     async def scenario() -> None:
         client = await make_client()
         try:
+            request = submit_body(
+                echo_graph(), ["s"], singleJobMultiGpu={"cudaIndices": [0, 1], "mode": "sequence"}
+            )
+            rejected = await client.post("/api/jobs", json=request)
+            assert rejected.status == 400
+            assert "singleJobMultiGpu" in (await rejected.json())["message"]
             resp = await client.post("/api/jobs", json=submit_body(echo_graph(), ["s"]))
             assert resp.status == 202
             accepted = await resp.json()
@@ -2538,6 +2622,71 @@ def test_no_cache_submission_reexecutes_with_warm_runtime_and_process(
     run_scenario(scenario())
 
 
+def test_image_storage_submission_keeps_default_results_and_separates_cached_pixels() -> None:
+    import numpy as np
+    from dinkster_memory import GovernorReservationService
+
+    from tests.test_media_contract import SemanticSource, register_semantic_types
+
+    schemas = build_schemas((SemanticSource,))
+
+    def storage_engine(on_event=None):
+        registry = TypeRegistry()
+        register_core_types(registry)
+        register_semantic_types(registry)
+        return Engine(
+            schemas=schemas,
+            registry=registry,
+            worker=InProcessWorker(
+                build_node_types((SemanticSource,)),
+                registry,
+                reservations=GovernorReservationService(MemoryGovernor({"ram": 4096})),
+            ),
+            cache=MemoryLRUCache(),
+            on_event=on_event,
+        )
+
+    async def scenario():
+        app = create_app(storage_engine, schemas)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        graph = Graph(nodes={"source": GraphNode("test.semantic-source")})
+        try:
+            for index, policy in enumerate((None, True, False, True)):
+                body = submit_body(graph, ["source"], jobId=f"storage-{index}")
+                if policy is not None:
+                    body["imageStorageFloat16"] = policy
+                response = await client.post("/api/jobs", json=body)
+                assert response.status == 202, await response.text()
+                assert (await response.json())["imageStorageFloat16"] is bool(policy)
+                job = app[STATE_KEY].queue.get("c1", f"storage-{index}")
+                assert job is not None
+                await wait_for_state(job, "completed")
+                assert job.result is not None
+                assert job.result.cached == (("source",) if index >= 2 else ())
+                value = job.result.outputs["source"]["ordinary"]
+                assert value.meta.get("storage_dtype") == ("fp16" if policy else "fp32")
+                expected = np.full(
+                    (1, 2, 3, 3), 0.50146484375 if policy else 0.5012345, dtype=np.float32
+                )
+                expected[:, :, 0, 0] = 0.125
+                expected[:, :, 2, 2] = 0.75
+                np.testing.assert_array_equal(value.resolve(), expected)
+            invalid = await client.post(
+                "/api/jobs",
+                json=submit_body(
+                    graph,
+                    ["source"],
+                    imageStorageFloat16="false",
+                ),
+            )
+            assert invalid.status == 400
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
 def test_active_submit_idempotency_over_http() -> None:
     async def scenario() -> None:
         reset_sleeper()
@@ -2559,6 +2708,7 @@ def test_active_submit_idempotency_over_http() -> None:
 
             different_submissions = (
                 submit_body(graph, ["n"], priority=1),
+                submit_body(graph, ["n"], imageStorageFloat16=True),
                 submit_body(graph, ["other"]),
                 submit_body(
                     Graph(nodes={"n": GraphNode("test.sleeper", {"tag": "y"})}),
@@ -2674,6 +2824,93 @@ def test_cancel_by_ref_matches_keyed_cancel() -> None:
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize("buffer,byte_limit", [(4, 1024 * 1024), (1000, 4096)])
+def test_completed_results_survive_chatter_and_overflow_requires_recovery(
+    tmp_path: Path, buffer: int, byte_limit: int
+) -> None:
+    from dinkster_assets import AssetVault, LibraryStore
+    from dinkster_server import ServerLibrary
+    from dinkster_server.events import EventHub
+
+    async def scenario() -> None:
+        library = ServerLibrary(
+            AssetVault(tmp_path / "vault"), LibraryStore(tmp_path / "library.sqlite")
+        )
+        client = TestClient(TestServer(create_app(make_engine, SCHEMAS, library=library)))
+        await client.start_server()
+        state = client.app[STATE_KEY]
+        try:
+            accepted = await (
+                await client.post("/api/jobs", json=submit_body(echo_graph(), ["s"]))
+            ).json()
+            job = state.queue.get("c1", "j1")
+            assert job is not None
+            await wait_for_state(job, "completed")
+            state.hub = EventHub(buffer=buffer, byte_limit=byte_limit)
+            sub = state.hub.subscribe("c1")
+            run_ref = accepted["jobRef"]
+            for kind in ("node_finished", "node_cached"):
+                state.on_engine_event(EngineEvent(kind, run_ref, "s"))
+            for index in range(64):
+                state.on_engine_event(
+                    EngineEvent(
+                        "node_event",
+                        run_ref,
+                        "s",
+                        {"name": "test.chatter", "data": {"text": "x" * 1024, "index": index}},
+                    )
+                )
+            assert not sub.closed
+            state.hub.unsubscribe(sub)
+            received = []
+            while (event := await sub.get()) is not None:
+                received.append(event)
+            results = [
+                event for event in received if event["type"] in {"node_finished", "node_cached"}
+            ]
+            assert [event["type"] for event in results] == ["node_finished", "node_cached"]
+            assert all(event["resultOffers"] == job.result_offers["s"] for event in results)
+
+            state.hub = (
+                EventHub(buffer=2)
+                if buffer == 4
+                else EventHub(
+                    buffer=1000,
+                    byte_limit=2 * max(len(json.dumps(event).encode()) for event in results) + 32,
+                )
+            )
+            ws = await client.ws_connect("/api/events?clientId=c1")
+            for _ in range(3):
+                state.on_engine_event(EngineEvent("node_finished", run_ref, "s"))
+            for _ in range(2):
+                message = await ws.receive(timeout=5)
+                assert message.type == aiohttp.WSMsgType.TEXT
+                assert json.loads(message.data)["resultOffers"] == job.result_offers["s"]
+            assert (await ws.receive(timeout=5)).type == aiohttp.WSMsgType.CLOSE
+            assert ws.close_code == 1013
+
+            # Protected-only floods cannot grow replay forever; old cursors
+            # must demand a state refresh while recent results still replay.
+            for _ in range(600):
+                state.on_engine_event(EngineEvent("node_finished", run_ref, "s"))
+            response = await client.get(f"/api/jobs/by-ref/{run_ref}/events?after=0")
+            assert response.status == 410
+            response = await client.get(
+                f"/api/jobs/by-ref/{run_ref}/events?after={job.latest_seq - 2}"
+            )
+            assert response.status == 200
+            replay = (await response.json())["events"]
+            assert len(replay) == 2
+            assert all(event["resultOffers"] == job.result_offers["s"] for event in replay)
+            status = await (await client.get(f"/api/jobs/by-ref/{run_ref}")).json()
+            assert status["state"] == "completed"
+            assert status["resultOffers"] == job.result_offers
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
 def test_progress_events_throttled_at_ingestion_final_survives_in_replay() -> None:
     # Feeds synthetic progress node_events straight into the engine-event
     # listener: the throttle must collapse the flood before the replay
@@ -2693,7 +2930,7 @@ def test_progress_events_throttled_at_ingestion_final_survives_in_replay() -> No
                 while (await (await client.get("/api/jobs/c1/j1")).json())["state"] != "completed":
                     await asyncio.sleep(0.01)
             for step in range(1, 2001):
-                state._on_engine_event(
+                state.on_engine_event(
                     EngineEvent(
                         "node_event",
                         run_ref,
@@ -2731,33 +2968,20 @@ def test_queue_endpoints_over_http(monkeypatch: pytest.MonkeyPatch) -> None:
 
         monkeypatch.setattr(queue._wakeup, "clear", clear_wakeup)
         try:
-            # Baseline shape: nothing queued, nothing running, not paused.
-            status = await (await client.get("/api/queue")).json()
-            assert status == {
-                "queued": [],
-                "running": [],
-                "maxRunningJobs": 1,
-                "paused": False,
-            }
-
             assert await (await client.get("/api/queue/idle")).json() == {"idle": True}
             assert (await client.post("/api/queue/pause")).status == 200
             dispatch_checked.clear()
             graph = Graph(nodes={"n": GraphNode("test.sleeper", {"tag": "x"})})
             assert (await client.post("/api/jobs", json=submit_body(graph, ["n"]))).status == 202
             await asyncio.wait_for(dispatch_checked.wait(), 5)
-            status = await (await client.get("/api/queue")).json()
-            assert status["paused"] is True
-            assert [j["jobId"] for j in status["queued"]] == ["j1"]
-            assert status["running"] == []
+            status = await (await client.get("/api/jobs/c1/j1")).json()
+            assert status["state"] == "queued"
             assert await (await client.get("/api/queue/idle")).json() == {"idle": False}
 
             assert (await client.post("/api/queue/resume")).status == 200
             await Sleeper.entered.wait()
-            status = await (await client.get("/api/queue")).json()
-            assert status["paused"] is False
-            assert status["queued"] == []
-            assert [j["jobId"] for j in status["running"]] == ["j1"]
+            status = await (await client.get("/api/jobs/c1/j1")).json()
+            assert status["state"] == "running"
             assert await (await client.get("/api/queue/idle")).json() == {"idle": False}
 
             Sleeper.gate.set()
@@ -2765,13 +2989,6 @@ def test_queue_endpoints_over_http(monkeypatch: pytest.MonkeyPatch) -> None:
                 while (await (await client.get("/api/jobs/c1/j1")).json())["state"] != "completed":
                     await asyncio.sleep(0.01)
 
-            # Job listing: every client's, then filtered to one.
-            body = submit_body(echo_graph(), ["s"], clientId="c2", jobId="other")
-            assert (await client.post("/api/jobs", json=body)).status == 202
-            jobs = (await (await client.get("/api/jobs")).json())["jobs"]
-            assert {(j["clientId"], j["jobId"]) for j in jobs} == {("c1", "j1"), ("c2", "other")}
-            jobs = (await (await client.get("/api/jobs?clientId=c2")).json())["jobs"]
-            assert [(j["clientId"], j["jobId"]) for j in jobs] == [("c2", "other")]
         finally:
             await client.close()
 
@@ -2784,7 +3001,6 @@ def test_queue_clear_over_http_and_queue_state_broadcast() -> None:
         client = await make_client()
         try:
             async with client.ws_connect("/api/events?clientId=someone-else") as ws:
-                # Occupy the single slot, then queue two more jobs.
                 graph = Graph(nodes={"n": GraphNode("test.sleeper", {"tag": "x"})})
                 assert (
                     await client.post("/api/jobs", json=submit_body(graph, ["n"]))
@@ -2793,14 +3009,22 @@ def test_queue_clear_over_http_and_queue_state_broadcast() -> None:
                 for job_id in ("q1", "q2"):
                     body = submit_body(echo_graph(), ["s"], jobId=job_id)
                     assert (await client.post("/api/jobs", json=body)).status == 202
+                other = submit_body(echo_graph(), ["s"], clientId="other", jobId="q3")
+                assert (await client.post("/api/jobs", json=other)).status == 202
 
-                resp = await client.post("/api/queue/clear", json={"clientId": "c1"})
-                assert resp.status == 200
-                cleared = (await resp.json())["cleared"]
-                assert {c["jobId"] for c in cleared} == {"q1", "q2"}
-                # The running job survived the clear.
-                status = await (await client.get("/api/queue")).json()
-                assert [j["jobId"] for j in status["running"]] == ["j1"]
+                response = await client.post("/api/queue/clear", json={"clientId": "c1"})
+                assert response.status == 200
+                assert await response.json() == {
+                    "cleared": [
+                        {"clientId": "c1", "jobId": "q1"},
+                        {"clientId": "c1", "jobId": "q2"},
+                    ]
+                }
+                assert (await (await client.get("/api/jobs/c1/j1")).json())["state"] == "running"
+                assert (await (await client.get("/api/jobs/other/q3")).json())["state"] == "queued"
+                response = await client.post("/api/queue/clear")
+                assert response.status == 200
+                assert await response.json() == {"cleared": [{"clientId": "other", "jobId": "q3"}]}
 
                 # Pause/resume state changes are instance-wide broadcasts:
                 # even a subscriber filtered to an unrelated client sees them.
@@ -2813,10 +3037,12 @@ def test_queue_clear_over_http_and_queue_state_broadcast() -> None:
                 assert event["paused"] is True
                 assert (await client.post("/api/queue/resume")).status == 200
 
-                # Validation: clientId must be a non-empty string when given.
-                resp = await client.post("/api/queue/clear", json={"clientId": 42})
-                assert resp.status == 400
-
+                for invalid in ({"clientId": 42}, {"clientId": ""}, []):
+                    response = await client.post("/api/queue/clear", json=invalid)
+                    assert response.status == 400
+                    refusal = await response.json()
+                    assert refusal["error"] == "invalid-request"
+                    assert refusal["message"]
                 Sleeper.gate.set()
         finally:
             await client.close()
@@ -3009,6 +3235,62 @@ def test_reserve_maps_governor_verdicts_to_507_and_503() -> None:
     run_scenario(scenario())
 
 
+def test_declared_routes_decode_requests_and_answer_one_error_shape() -> None:
+    async def scenario() -> None:
+        client = await make_governed_client(MemoryGovernor({"ram": 100}))
+        ungoverned = TestClient(TestServer(create_app(make_engine, SCHEMAS)))
+        await ungoverned.start_server()
+        try:
+            # Unknown fields from a newer peer are ignored, not rejected.
+            resp = await client.post(
+                "/memory/reserve", json={"device": "ram", "bytes": 10, "laterField": [1]}
+            )
+            assert resp.status == 201
+            lease_id = (await resp.json())["reservationId"]
+            resp = await client.get("/memory/status?details=1&laterField=x")
+            assert resp.status == 200
+            assert "consumerDetails" in await resp.json()
+
+            invalid = "invalid-request"
+            answers = (
+                (client.post("/memory/reserve", data="{"), 400, invalid),
+                (client.post("/memory/reserve", json=[]), 400, invalid),
+                (
+                    client.post("/memory/reserve", json={"device": "ram", "bytes": True}),
+                    400,
+                    invalid,
+                ),
+                (client.post("/memory/reserve", json={"device": "ram"}), 400, invalid),
+                (client.post("/memory/reserve", json={"device": "", "bytes": 1}), 400, invalid),
+                (client.get("/memory/status?details=yes"), 400, invalid),
+                (
+                    client.post("/memory/reset-peak", json={"device": "vram:cuda:9"}),
+                    404,
+                    "unknown-device",
+                ),
+                (client.post("/memory/reserve/missing/renew", json={}), 404, "unknown-reservation"),
+                (
+                    ungoverned.post("/memory/shed", json={"device": "ram", "bytes": 1}),
+                    409,
+                    "ungoverned",
+                ),
+            )
+            for request, status, code in answers:
+                resp = await request
+                assert resp.status == status, await resp.text()
+                body = await resp.json()
+                assert body["error"] == code and set(body) == {"error", "message"}, body
+                assert isinstance(body["message"], str) and body["message"]
+
+            # The path parameter reaches the handler decoded from the declared template.
+            assert (await client.delete(f"/memory/reserve/{lease_id}")).status == 204
+        finally:
+            await client.close()
+            await ungoverned.close()
+
+    run_scenario(scenario())
+
+
 def test_lease_ttl_expiry_frees_reservation_over_http() -> None:
     async def scenario() -> None:
         governor = MemoryGovernor({"ram": 100})
@@ -3043,6 +3325,7 @@ def test_memory_shed_and_cache_trim() -> None:
             # Consumer names are discoverable through status.
             data = await (await client.get("/memory/status")).json()
             assert data["memoryGovernor"]["ram"]["consumers"] == {
+                "execution-cache": 0,
                 "cache": 40,
                 "pool": 30,
             }
@@ -3070,6 +3353,104 @@ def test_memory_shed_and_cache_trim() -> None:
             body = await resp.json()
             assert body["freedBytes"] == 30
             assert (cache.holding, pool.holding) == (0, 0)
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
+def test_governed_server_sheds_its_execution_cache_under_memory_pressure() -> None:
+    async def scenario() -> None:
+        registry = TypeRegistry()
+        register_core_types(registry)
+        registry.register("test.blob", meta=lambda obj: {COST_META_KEY: {"ram": obj}})
+        cache = MemoryLRUCache()
+
+        def governed_engine(on_event: EventListener | None = None) -> Engine:
+            return Engine(
+                schemas=SCHEMAS,
+                registry=registry,
+                worker=InProcessWorker(build_node_types(NODES), registry),
+                cache=cache,
+                on_event=on_event,
+            )
+
+        # No RAM thresholds, so only the budget asks for memory.
+        governor = MemoryGovernor({"ram": 100}, ram_headroom=RamHeadroom(0, 0))
+        client = TestClient(TestServer(create_app(governed_engine, SCHEMAS, governor=governor)))
+        await client.start_server()
+        try:
+            await cache.put("old", {"out": registry.wrap("test.blob", 40)})
+            await cache.put("new", {"out": registry.wrap("test.blob", 30)})
+            data = await (await client.get("/memory/status")).json()
+            assert data["memoryGovernor"]["ram"]["consumers"] == {"execution-cache": 70}
+            # A reservation that does not fit evicts the oldest result first.
+            async with governor.reserve("ram", 50):
+                assert await cache.get("old") is None
+                assert await cache.get("new") is not None
+        finally:
+            await client.close()
+        assert governor.status()["ram"]["consumers"] == {}
+
+    run_scenario(scenario())
+
+
+GIB = 1024**3
+
+
+def ram_reading(total: int, available: int) -> SystemMemorySnapshot:
+    return SystemMemorySnapshot(total, available, total, available, ("test",))
+
+
+def test_server_sheds_idle_results_after_a_node_and_reports_cache_ram() -> None:
+    async def scenario() -> None:
+        registry = TypeRegistry()
+        register_core_types(registry)
+        registry.register("test.blob", meta=lambda obj: {COST_META_KEY: {"ram": obj}})
+        cache = MemoryLRUCache()
+
+        def governed_engine(on_event: EventListener | None = None) -> Engine:
+            return Engine(
+                schemas=SCHEMAS,
+                registry=registry,
+                worker=InProcessWorker(build_node_types(NODES), registry),
+                cache=cache,
+                on_event=on_event,
+            )
+
+        available = 8 * GIB
+        # No budgets and no worker telemetry: nothing else reports RAM.
+        governor = MemoryGovernor(
+            system_memory=lambda: ram_reading(16 * GIB, available),
+            ram_headroom=RamHeadroom(GIB, 4 * GIB),
+        )
+        app = create_app(governed_engine, SCHEMAS, governor=governor)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            await cache.put("idle", {"out": registry.wrap("test.blob", 40)})
+            status = await (await client.get("/memory/status")).json()
+            assert status["memoryGovernor"]["ram"]["consumers"] == {"execution-cache": 40}
+            assert status["executionCache"] == {
+                "ramBytes": 40,
+                "capBytes": None,
+                "disk": {"enabled": False, "budgetBytes": None, "usedBytes": None},
+            }
+            assert status["ramHeadroom"] == {
+                "activeBytes": GIB,
+                "inactiveBytes": 4 * GIB,
+                "availableBytes": 8 * GIB,
+                "totalBytes": 16 * GIB,
+            }
+
+            # Under the inactive threshold, a finished node is enough: no
+            # reservation asks for memory.
+            available = 3 * GIB
+            await finish_job(client, echo_graph(), ["s"])
+            relief = app[STATE_KEY].ram_relief
+            assert relief is not None
+            await relief
+            assert cache.footprint("ram") == 0
         finally:
             await client.close()
 
@@ -3298,7 +3679,49 @@ VALUES_NODES: list[type[Node]] = NODES + SCAFFOLD_NODES + [CurveOutput]
 VALUES_SCHEMAS = build_schemas(VALUES_NODES)
 
 
-async def make_values_client(cache_entries: int = 1024) -> TestClient:
+class WorkerResidentCache(MemoryLRUCache):
+    """Retains STRING outputs the way a served engine does: held by a worker
+    and reachable only through a handle."""
+
+    def __init__(self, registry: TypeRegistry) -> None:
+        super().__init__()
+        self._registry = registry
+        self.worker_alive = True
+        self.reads = 0
+
+    async def get(self, key: CacheKey) -> CachedResult | None:
+        hit = await super().get(key)
+        if hit is None:
+            return None
+        spec = self._registry.spec("STRING")
+
+        def resident(value: Value) -> Value:
+            data = spec.encode(value.resolve())
+
+            async def read(_profile: object) -> bytes:
+                if not self.worker_alive:
+                    raise UnresolvablePayload("worker is no longer running")
+                self.reads += 1
+                return data
+
+            payload = EncodedPayload.from_deferred(
+                "STRING", "wh-1", "worker-1", len(data), spec.decode, read, lambda: None
+            )
+            return replace(value, payload=payload)
+
+        return replace(
+            hit,
+            outputs={
+                name: resident(value) if value.type_id == "STRING" else value
+                for name, value in hit.items()
+            },
+        )
+
+
+async def make_values_client(
+    cache_entries: int = 1024,
+    cache: Callable[[TypeRegistry], MemoryLRUCache] | None = None,
+) -> TestClient:
     def factory(on_event: EventListener) -> Engine:
         registry = TypeRegistry()
         register_core_types(registry)
@@ -3308,7 +3731,7 @@ async def make_values_client(cache_entries: int = 1024) -> TestClient:
             schemas=VALUES_SCHEMAS,
             registry=registry,
             worker=InProcessWorker(build_node_types(VALUES_NODES), registry),
-            cache=MemoryLRUCache(max_entries=cache_entries),
+            cache=(MemoryLRUCache(max_entries=cache_entries) if cache is None else cache(registry)),
             on_event=on_event,
         )
 
@@ -3385,6 +3808,35 @@ def test_values_endpoint_serves_target_and_intermediate() -> None:
     run_scenario(scenario())
 
 
+def test_values_endpoint_reads_an_intermediate_still_held_by_a_worker() -> None:
+    """A retained value that lives in a worker renders for the viewer and
+    stays there; once the worker is gone it is an eviction, not a type error."""
+
+    async def scenario() -> None:
+        caches: list[WorkerResidentCache] = []
+
+        def resident_cache(registry: TypeRegistry) -> WorkerResidentCache:
+            caches.append(WorkerResidentCache(registry))
+            return caches[-1]
+
+        client = await make_values_client(cache=resident_cache)
+        try:
+            await finish_job(client, echo_graph(), ["s"])
+            text = await client.get(values_url("e", rendition="text"))
+            assert text.status == 200
+            assert await text.text() == "hello"
+            assert caches[-1].reads == 1
+
+            caches[-1].worker_alive = False
+            gone = await client.get(values_url("e", rendition="text"))
+            data = await gone.json()
+            assert (gone.status, data["available"], data["reason"]) == (410, False, "evicted")
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
 def test_values_endpoint_reports_eviction_never_substitutes() -> None:
     """An evicted intermediate is a structured refusal (410), never a
     silently different value - peek's whole safety story."""
@@ -3440,23 +3892,29 @@ def test_values_endpoint_identity_refusals() -> None:
     run_scenario(scenario())
 
 
-def test_values_endpoint_refuses_running_job() -> None:
-    """Frozen-view contract: values are served once the job is terminal;
-    live values ride the event stream."""
-
+def test_values_endpoint_serves_only_finished_nodes_during_a_run() -> None:
     async def scenario() -> None:
         reset_sleeper()
         client = await make_values_client()
         try:
-            graph = Graph(nodes={"n": GraphNode("test.sleeper", {"tag": "x"})})
+            graph = Graph(
+                nodes={
+                    "e": GraphNode("test.echo", {"text": "early"}),
+                    "n": GraphNode("test.sleeper", {"tag": Link("e", "out")}),
+                }
+            )
             resp = await client.post("/api/jobs", json=submit_body(graph, ["n"]))
             assert resp.status == 202
             await Sleeper.entered.wait()
             resp = await client.get(values_url("n"))
             data = await resp.json()
             assert (resp.status, data["reason"]) == (409, "not-complete")
-            Sleeper.gate.set()
+            early = await client.get(values_url("e"))
+            assert (await early.json())["descriptor"]["value"] == "early"
+            text = await client.get(values_url("e", rendition="default"))
+            assert await text.text() == "early"
         finally:
+            Sleeper.gate.set()
             await client.close()
 
     run_scenario(scenario())
@@ -3477,7 +3935,8 @@ def test_values_endpoint_element_traversal() -> None:
             resp = await client.get(values_url("sp", output_id="words", element="5"))
             data = await resp.json()
             assert (resp.status, data["reason"]) == (404, "bad-element")
-            assert "length 3" in data["error"]
+            assert data["error"] == "bad-element"
+            assert "length 3" in data["message"]
         finally:
             await client.close()
 
@@ -3624,7 +4083,8 @@ def test_values_endpoint_curve_points_rendition_is_authoritative_and_bounded() -
                 False,
                 "rendition_unavailable",
             )
-            assert "preview exceeds 4096" in refusal["error"]
+            assert refusal["error"] == "rendition-unavailable"
+            assert "preview exceeds 4096" in refusal["message"]
         finally:
             await client.close()
 
@@ -3809,6 +4269,7 @@ def test_values_endpoint_image_batch_selects_exact_pixels_without_changing_sourc
 
 def test_values_endpoint_av_renditions_share_discovery_and_response_mime(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """AV discovery and bytes resolve MIME from the same value metadata."""
     import struct
@@ -3877,10 +4338,24 @@ def test_values_endpoint_av_renditions_share_discovery_and_response_mime(
         )
 
     async def scenario() -> None:
-        client = TestClient(TestServer(create_app(factory, schemas)))
+        import dinkster_video_runtime.renditions as video_renditions
+        from dinkster_server.execution_journal import ExecutionJournal
+        from dinkster_server.journal import JournalStore
+        from dinkster_values import RenditionUnavailable
+
+        reason = "video cannot be represented by the browser preview codec"
+
+        def refuse_preview(_value: object) -> bytes:
+            raise RenditionUnavailable(reason)
+
+        monkeypatch.setattr(video_renditions, "render_preview", refuse_preview)
+        journal = ExecutionJournal(JournalStore(tmp_path / "execution.sqlite"), flush_interval=0.01)
+        client = TestClient(TestServer(create_app(factory, schemas, execution_journal=journal)))
         await client.start_server()
         try:
-            await finish_job(client, Graph(nodes={"av": GraphNode("test.av_outputs", {})}), ["av"])
+            job = await finish_job(
+                client, Graph(nodes={"av": GraphNode("test.av_outputs", {})}), ["av"]
+            )
             cases = (
                 ("audio", "wav", "audio/wav", None),
                 ("mp4", "original", "video/mp4", mp4),
@@ -3995,7 +4470,8 @@ def test_values_endpoint_av_renditions_share_discovery_and_response_mime(
                 response = await client.get(audio_url + query)
                 data = await response.json()
                 assert response.status == 400
-                assert response.headers["Content-Type"].startswith("application/problem+json")
+                assert response.headers["Content-Type"].startswith("application/json")
+                assert data["error"] == "invalid-rendition-request"
                 assert data["reason"] == "invalid_rendition_request"
 
             import dinkster_values.audio_codec as codec
@@ -4015,8 +4491,30 @@ def test_values_endpoint_av_renditions_share_discovery_and_response_mime(
             response = await client.get(audio_url + "&rendition=waveform&waveform=3x5")
             data = await response.json()
             assert response.status == 404
-            assert response.headers["Content-Type"].startswith("application/problem+json")
+            assert response.headers["Content-Type"].startswith("application/json")
+            assert data["error"] == "rendition-unavailable"
             assert data["reason"] == "rendition_unavailable"
+
+            response = await client.get(values_url("av", output_id="mp4") + "&rendition=preview")
+            assert response.status == 404
+            assert (await response.json())["message"] == reason
+            async with asyncio.timeout(5):
+                while True:
+                    response = await client.get(f"/api/runs/{job['jobRef']}/journal?scope=local")
+                    records = (await response.json())["records"]
+                    logs = [record["payload"] for record in records if record["name"] == "log"]
+                    if any(reason in log["data"]["message"] for log in logs):
+                        break
+                    await asyncio.sleep(0.01)
+            refusal = next(log for log in logs if reason in log["data"]["message"])
+            assert refusal["nodeId"] == "av"
+            assert "mp4" in refusal["data"]["message"]
+            assert refusal["data"]["level"] == "info"
+            assert refusal["data"]["logOnly"] is True
+            assert (
+                next(record for record in records if record["payload"] == refusal)["durable"]
+                is True
+            )
         finally:
             await client.close()
 

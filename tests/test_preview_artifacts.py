@@ -38,6 +38,7 @@ from dinkster_assets.vault import VaultWriter
 from dinkster_caches import MemoryLRUCache
 from dinkster_engine import Engine, EventListener, ExecutionError, RunResult
 from dinkster_graph import Graph, GraphNode, graph_to_wire
+from dinkster_library import LibraryClient
 from dinkster_protocol import AssetFolderContext, SavedArtifact
 from dinkster_schema.reporting import EncodedPreviewArtifact, capture_preview_artifacts
 from dinkster_server import STATE_KEY, ServerLibrary, create_app
@@ -235,7 +236,7 @@ def test_saved_files_survive_downstream_failure_and_cancellation(
     mounts.add(MountDef("renders", output, "readwrite"))
     mounts.scan("renders")
     database = tmp_path / "library.sqlite"
-    history_path = tmp_path / "history.sqlite"
+    accepted_path = tmp_path / "engine" / "accepted.sqlite"
     library = ServerLibrary(
         vault=AssetVault(tmp_path / "vault"),
         store=LibraryStore(database),
@@ -247,7 +248,7 @@ def test_saved_files_survive_downstream_failure_and_cancellation(
 
     async def scenario() -> None:
         composer = ServingComposer(worker_env=env)
-        history = HistoryStore(history_path)
+        history = HistoryStore(helper, accepted_path=accepted_path)
         publication_entered = asyncio.Event()
         release_publication = threading.Event()
         if state == "publication-cancelled":
@@ -344,7 +345,7 @@ def test_saved_files_survive_downstream_failure_and_cancellation(
             finally:
                 await client.close()
             reopened = LibraryStore(database)
-            reopened_history = HistoryStore(history_path)
+            reopened_history = HistoryStore(helper, accepted_path=accepted_path)
             try:
                 assert reopened.terminal_result("local", job["jobRef"]) == terminal
                 record = reopened_history.get("local", job["jobRef"])
@@ -364,7 +365,9 @@ def test_saved_files_survive_downstream_failure_and_cancellation(
             release_publication.set()
             await composer.close()
 
-    run_scenario(scenario())
+    with LibraryClient(tmp_path / "library") as helper:
+        helper.call("projects.register", id="film")
+        run_scenario(scenario())
 
 
 @pytest.mark.parametrize("in_process", (True, False))
@@ -447,7 +450,6 @@ def test_composed_hosts_publish_encoded_preview_to_result_and_asset_route(
                         writer.commit_with_result()
                     ungranted = await client.get(f"/assets/{digest_bytes(mp4)}")
                     assert ungranted.status == 404
-                    assert await (await client.get("/assets")).json() == {"digests": []}
                 graph = Graph(
                     nodes={
                         "preview": GraphNode(
@@ -564,9 +566,6 @@ def test_composed_hosts_publish_encoded_preview_to_result_and_asset_route(
                         f"/assets/{artifact['digest']}?scope=other", headers=other_headers
                     )
                     assert denied.status == 404
-                    assert await (
-                        await client.get("/assets?scope=other", headers=other_headers)
-                    ).json() == {"digests": []}
                     for job_id, cache_enabled, granted in (
                         ("cached-before-publication", True, False),
                         ("fresh-publication", False, True),
@@ -609,9 +608,6 @@ def test_composed_hosts_publish_encoded_preview_to_result_and_asset_route(
                         assert asset.status == (200 if granted else 404)
                         if granted:
                             assert await asset.read() == mp4
-                        assert await (
-                            await client.get("/assets?scope=other", headers=other_headers)
-                        ).json() == {"digests": [artifact["digest"]] if granted else []}
 
                 engine = composer.composition.make_engine(lambda _event: None)
                 with pytest.raises(ExecutionError, match="fixture failure"):

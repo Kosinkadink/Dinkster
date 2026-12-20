@@ -341,13 +341,12 @@ declared settings returns 404. Unauthenticated requests return 401; PUT also
 requires `settings:write` and returns 403 without it. Unreadable stored data or
 a persistence failure returns 500.
 
-With `python -m dinkster.serve --library-root <root>`, accepted values are atomically
-stored by the host in `<root>/pack-settings/<packId>.json`, one complete JSON
-object per pack. Packs do not read or write these files themselves. Without a
-library root, values live in memory and reset when the server restarts. A pack
-schema change does not silently coerce stored values: incompatible stored data
-causes GET to fail until a valid complete object is PUT or the operator removes
-the host-owned file.
+With `python -m dinkster.serve --library-root <root>`, the host stores accepted
+values in the library through its helper, one record per pack. Packs do not read
+or write these records themselves. Without a library root, values live in memory
+and reset when the server restarts. A pack schema change does not silently
+coerce stored values: incompatible stored data causes GET to fail until a valid
+complete object is PUT.
 
 `dinkster doctor` treats invalid asset or settings declarations as
 `manifest.invalid` publish blockers. It rejects missing, absolute, escaping,
@@ -730,13 +729,16 @@ manifest. Locale filenames are canonical lowercase tags such as `en`,
   },
   "blueprints": { "starter": { "name": "Starter", "description": "Start here." } },
   "guides": { "getting-started": { "title": "Getting started" } },
-  "searchTerms": { "my-pack.shout": ["uppercase"] }
+  "searchTerms": { "my-pack.shout": ["uppercase"] },
+  "removed": { "PerpNeg": "Perp-Neg is gone. Use the CFG guider." }
 }
 ```
 
 Every section is optional. Node and search-term keys must belong to the
 pack's namespace and resolve to a node the pack publishes. Blueprint and
-guide keys must resolve within the same pack. A node's `messages` table uses
+guide keys must resolve within the same pack. `removed` keys must be a
+`from` name of one of the pack's `[[pack.removed]]` entries, and the value
+translates that entry's note. A node's `messages` table uses
 its declared validation `message` and `fixLabel` strings as keys, with the
 translated strings as values. Both use the same per-string locale lookup;
 no rule numbering or declaration changes are needed. Equal source strings
@@ -825,6 +827,14 @@ Facts that matter:
   elaborated once before execution. Most packs never need them - a
   data-dependent number of results is a `list<T>` value on one static
   output, not variable ports.
+- **host_role** marks the one node the frontend inserts for a job, and the
+  rows it wires: `host_role=HostRoleSpec("get-item", {"list": "list",
+  "item": "item", "index": "index"})` for taking one item from a list, and
+  `HostRoleSpec("make-list", {"items": "inputs", "list": "list"})` for
+  making a list, where a part names a top-level input, output or input
+  group. Composition refuses two served nodes with one role, as it refuses
+  two packs declaring one node type. It is not `editor_role`, which picks
+  the editor that draws a node and may repeat; neither joins the signature.
 
 ### Deprecation and replacement
 
@@ -850,6 +860,18 @@ from signatures:
   installed schema declares, such as retired flat input IDs or the inputs of a
   foreign node it replaces. Doctor and the server validate all source and
   target references.
+- A node type with no successor, one you removed or a ComfyUI node you do not
+  port, gets a `[[pack.removed]]` entry with only `from` and `note`. The note
+  tells the user what to use instead, and clients show it where the saved node
+  cannot load. Declare one entry per name, so a ComfyUI name and your own
+  removed id are two entries. The server ignores an entry, with a warning, when
+  a pack serves that name or another rule already claims it.
+
+  ```toml
+  [[pack.removed]]
+  from = "PerpNeg"
+  note = "Perp-Neg was removed. Use the CFG guider with a negative prompt."
+  ```
 
 ## Value types and codecs
 

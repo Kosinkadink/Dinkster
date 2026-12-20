@@ -49,7 +49,8 @@
   Grants persist across controlled restarts. New grants default to read-only;
   writable access remains explicit. Remote connections and separately configured
   server launches do not gain mount-edit authority.
-- Schema wire version 2, which carries each node's body tree, with described
+- Schema wire version 3, which carries each node's body tree, with literal
+  or formula-selected output preview renditions, described
   rows, compact-storage and stream input declarations, alpha and mask
   policies, range-aware inputs, and chunk-safe declarations scoped to
   supported choice options. Stream
@@ -81,6 +82,35 @@
   lift through wrappers. Hosts without enumerable validation facts omit this
   metadata, rather than advertising compatibility from a different registry.
   There is no separate ComfyUI schema catalog or prompt submission endpoint.
+- With a workflow-enabled Dinkster release, use
+  `dinkster workflow check FILE --engine URL --project ID` or replace `check`
+  with `run`. Use an existing project and an HTTPS engine origin (HTTP only
+  on loopback). Set `DINKSTER_ENGINE_TOKEN` for a bearer-protected engine.
+  Repeat `--target n0.n1` for occurrence keys (outer instance first, `.`
+  inside an ID encoded as `%2E`); omit it for the workflow outputs.
+  The compiler detects a native document, ComfyUI workflow JSON (`nodes` and
+  `links`) or ComfyUI API export (a map of node IDs to `class_type` and
+  `inputs`). Pass the export itself, not a server request wrapping `prompt`.
+  A numeric ComfyUI node ID such as `3` becomes `n3`. For nonnumeric IDs or
+  conversion helpers, inspect the imported document before selecting targets.
+  The compiler applies installed conversion rules and safe replacements in
+  memory. Review ambiguous conversions, missing inputs and import warnings
+  in the editor and save a native file. The CLI does not rewrite or upload
+  the file, acquire missing assets or grant permissions. Checking
+  sends the prepared graph to `POST /api/workflows/check` with the same
+  `jobs:submit` authorization and admission checks as a run. It never queues
+  a job and cannot guarantee runtime success. A run submits once, then reads
+  job status. JSON results include diagnostics and, for finished jobs, the
+  job reference, state and output descriptors. Interrupting the command does
+  not cancel a job. Check history before retrying an unknown outcome.
+- Whole-workflow bodies on `POST /api/jobs`, `POST /api/workflows/check`, `POST /api/workflows/plan` and
+  `POST /api/sessions` share the `workflow` request policy, defaulting to
+  104857600 bytes. Operators set `--workflow-body-limit BYTES` on
+  `dinkster-serve` or `dinkster-station` (for ingress submission); the ingress
+  and its destination engine can have different limits. Declared control
+  bodies retain their 1048576-byte default. A 413 names the effective byte
+  limit; the catalog records the policy name and default, not a host override.
+  JSON bodies above 1048576 bytes decode and parse off the event loop.
 - A development snapshot's node catalog carries `dinkster.development` with
   `mode: development`, `reproducible: false` and an explanation. Captured runtime
   artifacts remain restorable; resolving source ranges again is not reproducible.
@@ -326,7 +356,7 @@
   With fixed pack sandboxes, folder grant edits persist as restart-required
   changes without altering live worker authority or restarting the server.
 - Shared model locations accept `always-on`, `default-on` and `opt-in`
-  visibility in `model-settings.json`. Omitted visibility is `default-on`.
+  visibility in the account model settings. Omitted visibility is `default-on`.
   Project folder lists and filename selection honor those defaults and saved
   project choices. An always-on model location cannot be disabled through
   project folder updates. Changing the shared mode updates project selection
@@ -371,8 +401,9 @@
   source suggestions, even before hashing.
   Operators can PUT `{asset, kind}` to `/api/models/hidden/{project}` to hide
   an admitted individual model without deleting its bytes or changing folder grants.
-  Model settings return the hidden names and opaque identities; DELETE `{identity}`
-  on the same route unhides an existing preference, including an unavailable file.
+  Model settings return the hidden names and opaque identities; DELETE with an
+  `identity` query parameter and no body on the same route unhides an existing
+  preference, including an unavailable file.
   Verified content identities hide matching copies; unhashed files use their current
   file revision, surviving restart and hash enrichment but not replacement bytes.
   Hiding applies only to the selected project, suppresses browse/picker entries and
@@ -495,11 +526,17 @@
 - Inbound authentication with operator-managed static Bearer credentials,
   identity-service Ed25519 JWTs verified against cached JWKS, or both with
   static credentials tried first
+- GET `/api/auth/authority` returns only the current caller's `principalId`,
+  effective scoped `grants`, `local` scope semantics and nullable `sessionId`.
+  The no-store response reflects permission switches and current delegation
+  authority on each request. It is a snapshot for control visibility, not an
+  authorization lease; mutation routes still enforce current authority.
 - User-delegated agents retain credentials across restarts with optional
-  expiry and explicit revocation. Authenticated servers require a recently
-  verified user JWT; signing in resumes the same delegation under the user's
-  current grants and permission toggles. Auth-off agents do not require JWT
-  freshness. Explicitly helper-backed hosts share permission overrides and
+  expiry and explicit revocation. A delegation acts while its owner holds
+  authority: a static credential always, a native account while signed in, an
+  identity JWT until its expiry; signing in again resumes the same delegation
+  under the user's current grants and permission toggles. Minting needs
+  sign-in. Explicitly helper-backed hosts share permission overrides and
   delegation revocations across engines and restarts. Stale permission edits
   return 409; unavailable authorization storage returns 503 without using cached
   grants. Human-kind credentials, whether JWT or static, remain usable during an
@@ -634,7 +671,22 @@
   Pure list construction and element selection retain cross-run cache reuse.
 - Memory governance: budgets, headroom, reservations with renewal,
   governed shedding, admission waiting, and item details with Aimdo model-weight
-  page residency when the active Aimdo build exposes it
+  page residency when the active Aimdo build exposes it. The execution cache
+  is a governed consumer named `execution-cache`: a reservation that does not
+  fit and `POST /cache/trim` evict its least recently used results before
+  worker consumers release anything, and an enabled disk layer receives each
+  evicted result first without holding up the run. RAM follows ComfyUI's
+  active and inactive available-RAM thresholds, checked after each node and
+  before RAM reservations; see `execution-cache-ram` in
+  [settings](../settings-api.md). `GET /memory/status` reports the cache's RAM,
+  cap, and disk state and usage under `executionCache`, and the thresholds with the
+  current reading under `ramHeadroom`, on every governed host.
+- Routes listed in the route catalog
+  (`dinkster_protocol/http_routes.json`, with each route's listener -
+  `engine` or `supervisor` - audience and capability) answer every error as `{"error": code, "message": sentence}`;
+  a malformed path parameter, query value, or JSON body answers 400
+  `invalid-request`, and unknown query and body fields are ignored so
+  clients and peers on other versions keep working.
 - Memory status HTTP and live events include worker torch allocated/reserved,
   process RSS and registered pinned-host bytes when available, plus GPU name
   and optional UUID-matched NVML utilization, temperature and power. Device
@@ -656,7 +708,8 @@
   execution caches and live workers' declared memory consumers without
   starting dormant workers. Results report each worker and consumer;
   persistent caches and assets remain intact, and the queue stays paused.
-- Remote workers: `dinkster-serve --remote-workers remotes.toml` composes
+- Remote workers: `<library-root>/remotes.toml` (or the direct server's
+  `python -m dinkster.serve --remote-workers PATH`) configures
   `dinkster_workers.service` daemons on other machines; their node types
   execute remotely with per-remote `@name` device budgets
 - Remote worker TLS: daemon `--tls-cert`/`--tls-key` plus `tls_ca_file`
@@ -675,8 +728,9 @@
   idle, a silent holder is evicted so a crashed engine never wedges the
   daemon, a competing engine is refused with the holder's name, and the
   engine declares a silent daemon dead on the same clock
-- Per-job placement hints select `local` or a configured remote for top-level
-  nodes and complete region bodies; worker discovery and per-node execution
+- Per-job placement hints select `local` or a configured remote by document
+  path. A region choice covers its body except where a deeper path overrides
+  it. Iterations share the same choice. Worker discovery and per-node execution
   attribution are exposed through the server API
 - Remote worker asset staging: declared pack assets and job-referenced
   input assets a dispatched node needs are pulled onto the daemon

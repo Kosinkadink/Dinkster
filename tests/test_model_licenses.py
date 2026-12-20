@@ -262,6 +262,7 @@ def test_http_license_authority_follows_current_policy(
 ) -> None:
     from aiohttp.test_utils import TestClient, TestServer
     from dinkster_assets.provenance import ProvenanceStore
+    from dinkster_library import LibraryClient
     from dinkster_server import create_app
     from dinkster_server.auth import Principal, StaticBearerAuthenticator
 
@@ -277,9 +278,9 @@ def test_http_license_authority_follows_current_policy(
     (folder / "weights.safetensors").write_bytes(b"local weights")
     table = MountTable(tmp_path / "mounts.json", index_root=tmp_path / "indexes")
     table.add(MountDef("models", folder, kind="model/checkpoint"))
+    helper = LibraryClient(tmp_path / "library")
     downloads = ModelDownloads(
-        MountService(table, tmp_path / "mounts.toml"),
-        ProvenanceStore(tmp_path / "provenance.json"),
+        MountService(table, tmp_path / "mounts.toml"), ProvenanceStore(helper)
     )
     reader = frozenset({"assets:read", "settings:read", "jobs:submit"})
     operator = reader | {"settings:write"}
@@ -328,6 +329,32 @@ def test_http_license_authority_follows_current_policy(
 
             initial = await review("alice")
             assert initial["permitted"] is True
+            settings = await client.get(
+                "/api/models/licenses", headers={"Authorization": "Bearer agent"}
+            )
+            assert settings.status == 403
+            assert await settings.json() == {
+                "error": "operator-required",
+                "message": "A local operator is required.",
+            }
+            for payload in ("{", "{}", '{"rules": {}, "revision": true}'):
+                invalid = await client.put(
+                    "/api/models/licenses",
+                    data=payload,
+                    headers={
+                        "Authorization": "Bearer operator",
+                        "Content-Type": "application/json",
+                    },
+                )
+                assert invalid.status == 400
+                assert (await invalid.json())["error"] == "invalid-request"
+            refused_rules = await client.put(
+                "/api/models/licenses",
+                json={"rules": None, "revision": 0},
+                headers={"Authorization": "Bearer operator"},
+            )
+            assert refused_rules.status == 409
+            assert (await refused_rules.json())["error"] == "model-license-rules-refused"
             assert await save("operator", 0, "warn") == 409
             assert await save("operator", 0, "refuse") == 200
             assert (await review("alice"))["permitted"] is False
@@ -342,8 +369,36 @@ def test_http_license_authority_follows_current_policy(
             assert await save("operator", 2, "allow") == 200
             current = await review("alice")
             assert current["permitted"] is True
+            operator_headers = {"Authorization": "Bearer operator"}
+            settings = await client.get("/api/models/licenses", headers=operator_headers)
+            assert (await settings.json())["changedBy"] == {"principalId": "owner", "kind": "human"}
 
-    run_scenario(scenario())
+            # An operator's agent may accept licenses once its owner lets it operate,
+            # and the acceptance is recorded as the agent's, with its owner.
+            minted = await client.post(
+                "/api/auth/delegations",
+                json={"scope": "local", "displayName": "License agent"},
+                headers=operator_headers,
+            )
+            delegation = await minted.json()
+            agent_id = "agent:" + delegation["id"]
+            assert await save(delegation["token"], 3, "refuse") == 403
+            switched = await client.put(
+                f"/api/principals/{agent_id}/permissions",
+                json={"operate": True, "settings": True},
+                headers=operator_headers,
+            )
+            assert switched.status == 200
+            assert await save(delegation["token"], 3, "refuse") == 200
+            settings = await client.get("/api/models/licenses", headers=operator_headers)
+            assert (await settings.json())["changedBy"] == {
+                "principalId": agent_id,
+                "kind": "agent",
+                "ownerId": "owner",
+            }
+
+    with helper:
+        run_scenario(scenario())
 
 
 @pytest.mark.parametrize("change_during_run", [False, True])

@@ -173,6 +173,39 @@ def test_healthy_pack_is_healthy(tmp_path: Path) -> None:
     assert codes(report) <= {"import.slow"}, render_text(report)
 
 
+def test_external_pack_can_use_engine_latents_without_claiming_them(tmp_path: Path) -> None:
+    from dinkster_values import LATENT_TYPE
+    from dinkster_workers.host import load_pack
+
+    manifest = write_pack(
+        tmp_path,
+        '[pack]\nname = "edit"\npublisher = "example"\n[pack.entry]\nnodes = "edit_nodes:NODES"\n',
+        "edit_nodes",
+        """
+from dinkster_api.v1 import Input, LATENT_TYPE, Node, NodeSchema, Output, TypeExpr
+
+class Edit(Node):
+    @classmethod
+    def define_schema(cls):
+        latent = TypeExpr.concrete(LATENT_TYPE)
+        body = (Input("source", latent), Output("copy", latent))
+        return NodeSchema(node_type="edit.copy", body=body)
+
+    @classmethod
+    def execute(cls, *, source):
+        return cls.outputs(copy=source)
+
+NODES = [Edit]
+""",
+    )
+    report = diagnose(manifest)
+    assert report.node_types == ("edit.copy",), render_text(report)
+    assert "types.unregistered" not in codes(report), render_text(report)
+    _, registry, _, _ = load_pack(load_manifest(manifest), import_from_pack_root=True)
+    assert LATENT_TYPE in registry
+    assert registry.owner_of(LATENT_TYPE) == "core"
+
+
 def test_pack_nested_in_distribution_does_not_add_undeclared_source_root(tmp_path: Path) -> None:
     distribution = tmp_path / "distribution"
     manifest = distribution / "healthy_pack" / "dinkster-pack.toml"
@@ -249,6 +282,42 @@ def test_invalid_asset_is_a_publish_gate_error(tmp_path: Path) -> None:
     report = diagnose_static(manifest_path.parent, load_manifest(manifest_path))
     assert any(f.severity == "error" for f in report.findings)
     assert "assets.duplicate-id" in codes(report)
+
+
+def test_malformed_removed_node_entries_drop_at_load_and_fail_doctor(tmp_path: Path) -> None:
+    from dinkster.packs import pack_info_from_manifest
+
+    manifest = HEALTHY_MANIFEST + (
+        '\n[[pack.removed]]\nfrom = "PerpNeg"\nnote = "Use the CFG guider."\n'
+        '\n[[pack.removed]]\nfrom = "healthy.old"\nnote = "Use healthy.doubler."\n'
+        '\n[[pack.removed]]\nfrom = "NoNote"\n'
+        '\n[[pack.removed]]\nfrom = "WithCases"\nnote = "n"\ncases = []\n'
+        '\n[[pack.removed]]\nfrom = "PerpNeg"\nnote = "Again."\n'
+    )
+    manifest_path = write_pack(tmp_path / "removedpack", manifest, "healthy_nodes", HEALTHY_NODES)
+    locales = manifest_path.parent / "locales"
+    locales.mkdir()
+    (locales / "de.json").write_text('{"removed": {"PerpNeg": "Perp-Neg ist entfernt."}}')
+    (locales / "fr.json").write_text('{"removed": {"NoNote": "Retire."}}')
+    loaded = load_manifest(manifest_path)
+    assert [catalog.locale for catalog in loaded.locale_catalogs] == ["de"]
+    assert any("'NoNote'" in problem for problem in loaded.locale_catalog_problems)
+    assert [(rule.from_type, rule.note, rule.cases) for rule in loaded.removed] == [
+        ("PerpNeg", "Use the CFG guider.", ()),
+        ("healthy.old", "Use healthy.doubler.", ()),
+    ]
+    assert pack_info_from_manifest(loaded).removed == loaded.removed
+    findings = [
+        f
+        for f in diagnose_static(manifest_path.parent, loaded).findings
+        if f.code == "removed.invalid"
+    ]
+    assert all(f.severity == "error" for f in findings)
+    messages = [f.message for f in findings]
+    assert len(messages) == 3
+    assert "'NoNote'" in messages[0] and "note" in messages[0]
+    assert "cases" in messages[1] and "successor" in messages[1]
+    assert "repeats 'PerpNeg'" in messages[2]
 
 
 def test_uncovered_node_type_is_an_error(tmp_path: Path) -> None:

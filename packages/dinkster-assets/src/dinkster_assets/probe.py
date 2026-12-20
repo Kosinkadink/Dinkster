@@ -33,10 +33,11 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import BinaryIO, cast
 
+from dinkster_store.primitives import open_read, replace_file
 from filelock import FileLock
 
 from .identity import AssetError, require_digest
-from .integrity import open_verified
+from .integrity import AssetVerificationRecord, open_verified
 from .latent_format import parse_latent_asset, valid_vae_hint
 from .media import classify_media_handle
 
@@ -50,7 +51,7 @@ def probe_file(path: Path) -> dict[str, object]:
     ``path`` from is the cache key. Never raises on content: unrecognized
     or malformed bytes report ``{"format": "unknown"}``."""
     try:
-        with path.open("rb") as handle:
+        with open_read(path, "rb") as handle:
             return probe_handle(handle)
     except OSError:
         return {"format": "unknown"}
@@ -97,14 +98,19 @@ def probe_handle(handle: BinaryIO) -> dict[str, object]:
         facts, reason = decoded_file_facts(handle, media_type)
         result["facts"] = facts
         if reason is not None:
-            result["factsError"] = reason
+            result.update(reason)
     except Exception as error:  # noqa: BLE001 - codec failures are author diagnostics, not metadata failures
         result["facts"] = {}
         result["factsError"] = f"Cannot read file facts: {error}"
     return result
 
 
-def probe_cached(path: Path, digest: str, cache_root: Path) -> dict[str, object]:
+def probe_cached(
+    path: Path,
+    digest: str,
+    cache_root: Path,
+    record: AssetVerificationRecord | None = None,
+) -> dict[str, object]:
     """Retain verified source facts across concurrent reads and engine restarts.
 
     This is not an authorization boundary. Callers must authorize the exact
@@ -115,15 +121,25 @@ def probe_cached(path: Path, digest: str, cache_root: Path) -> dict[str, object]
     root.mkdir(parents=True, exist_ok=True)
     target = root / f"{hex_digest}.json"
     with FileLock(root / f"{hex_digest}.lock"):
-        with open_verified(path, digest) as handle:
+        effective_record = record if record is not None and record.matches(path) else None
+        with open_verified(path, digest, effective_record) as handle:
             try:
-                stored: object = json.loads(target.read_text("utf-8"))
-            except FileNotFoundError:
+                with open_read(target, encoding="utf-8") as cached:
+                    stored: object = json.load(cached)
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                 pass
             else:
-                if not isinstance(stored, dict):
-                    raise AssetError("invalid cached asset metadata")
-                return cast(dict[str, object], stored)
+                if isinstance(stored, dict):
+                    stored = cast(dict[str, object], stored)
+                    # Only unsupported rotation retains partial facts with an
+                    # error. Refresh old diagnostics without decoding successes
+                    # or ordinary codec failures, whose facts are empty.
+                    if not (
+                        stored.get("factsError")
+                        and stored.get("facts")
+                        and "factsErrorCode" not in stored
+                    ):
+                        return stored
             metadata = probe_handle(handle)
         with NamedTemporaryFile(mode="w", encoding="utf-8", dir=root, delete=False) as pending:
             temporary = Path(pending.name)
@@ -132,7 +148,7 @@ def probe_cached(path: Path, digest: str, cache_root: Path) -> dict[str, object]
                 pending.flush()
                 os.fsync(pending.fileno())
                 pending.close()
-                os.replace(temporary, target)
+                replace_file(temporary, target, durable=False)
             finally:
                 temporary.unlink(missing_ok=True)
         return metadata

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import tempfile
-from collections.abc import Generator, Mapping
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import closing
 from fractions import Fraction
 from typing import TYPE_CHECKING, Any, cast
@@ -47,16 +47,81 @@ def _edits_list(value: Mapping[str, object]) -> list[Mapping[str, object]]:
     return [mapping(e, "edit") for e in cast("list[object]", value.get("edits", []))]
 
 
-def has_temporal_edits(value: Mapping[str, object]) -> bool:
+def has_temporal_edits(value: Mapping[str, object], *, include_frames: bool = True) -> bool:
     """Return True if value or any nested concat clip contains a temporal edit."""
     for edit in _edits_list(value):
-        if any(op in edit for op in VIDEO_TEMPORAL_OPS):
+        if (
+            include_frames
+            and "frames" in edit
+            and seconds(mapping(edit["frames"], "frames").get("fps", 0), "fps") == 0
+        ) or any(op in edit for op in VIDEO_TEMPORAL_OPS):
             return True
         if "concat" in edit:
             for child in cast("list[object]", edit["concat"]):
-                if has_temporal_edits(mapping(child, "concat clip")):
+                if has_temporal_edits(mapping(child, "concat clip"), include_frames=include_frames):
                     return True
     return False
+
+
+def _decoded_frame_window(
+    prefix: Mapping[str, object], params: Mapping[str, object]
+) -> tuple[Sequence[int], Fraction, Fraction, Fraction]:
+    facts = temporal_video_facts(prefix)
+    rate = cast("Fraction | None", facts["fps"])
+    if rate is None:
+        raise ValueError("frame selection requires a recorded frame rate")
+    edits = _edits_list(prefix)
+    idx = _last_temporal_index(edits)
+    # An explicit FPS retains the timestamp grid, rather than selecting decode ordinals.
+    if (
+        seconds(params.get("fps", 0), "fps") > 0
+        or facts["frame_count_kind"] == "header"
+        or (idx >= 0 and "frames" in edits[idx] and has_temporal_edits(prefix))
+    ):
+        return frame_window(cast(int, facts["frame_count"]), rate, params)
+    # Trims and variable timing make duration * average rate an inexact frame count.
+    if not has_temporal_edits(prefix):
+        from .runtime import (
+            _plan,  # pyright: ignore[reportPrivateUsage]
+            _video_frames,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        with closing(_video_frames(_plan(prefix), transform_pixels=False)) as frames:
+            count = sum(1 for _ in frames)
+    else:
+        with closing(temporal_timed_frames(prefix)) as frames:
+            count = sum(1 for _ in frames)
+    return frame_window(count, rate, params)
+
+
+def temporal_video_facts(value: Mapping[str, object]) -> dict[str, object]:
+    """Resolve frame-window cadence and duration from its decoded input count."""
+    facts = dict(effective_video_facts(value))
+    edits = _edits_list(value)
+    idx = _last_temporal_index(edits)
+    if idx < 0 or "frames" not in edits[idx] or not has_temporal_edits(value):
+        return facts
+    indices, rate, _, _ = _decoded_frame_window(
+        _prefix_value(value, idx), mapping(edits[idx]["frames"], "frames")
+    )
+    count = len(indices)
+    duration: Fraction | None = Fraction(count) / rate
+    first = Fraction(0)
+    for edit in edits[idx + 1 :]:
+        if "trim" in edit:
+            params = mapping(edit["trim"], "trim")
+            start, duration = trim_window(
+                duration,
+                params.get("start_time", 0),
+                params.get("duration", 0),
+                edit.get("strict_duration", False),
+            )
+            assert duration is not None
+            stop = min(count, math.ceil((start + duration - first) * rate))
+            begin = min(count, max(0, math.ceil((start - first) * rate)))
+            count = max(0, stop - begin)
+            first += Fraction(begin) / rate - start
+    return {**facts, "fps": rate, "duration": duration, "frame_count": count}
 
 
 def temporal_audio_count(value: Mapping[str, object], count: int) -> int:
@@ -147,17 +212,19 @@ def _apply_single_spatial(array: np.ndarray, edit: Mapping[str, object], depth: 
 
 def _base_timed_frames(
     value: Mapping[str, object],
-) -> Generator[tuple[Fraction, Fraction | None, np.ndarray]]:
-    """Yield (timestamp, packet_duration_or_none, pixels_ndarray) for a non-temporal value."""
+    *,
+    raw: bool,
+) -> Generator[tuple[Fraction, Fraction | None, Any]]:
+    """Yield timestamps and durations with decoded frames or transformed pixels."""
     import av
     import numpy as np
 
     from .runtime import (
-        _decoded_video,  # pyright: ignore[reportPrivateUsage]
         _FrameTransform,  # pyright: ignore[reportPrivateUsage]
         _pixels,  # pyright: ignore[reportPrivateUsage]
         _plan,  # pyright: ignore[reportPrivateUsage]
         _video_frames,  # pyright: ignore[reportPrivateUsage]
+        decoded_segment_frames,
     )
 
     plan = _plan(value)
@@ -174,29 +241,7 @@ def _base_timed_frames(
             transform = _FrameTransform(segment, depth)
             end = segment.start + segment.duration if segment.duration is not None else None
             with open_video_source(video_source(seg_val)) as handle, av.open(handle) as opened:
-                container = cast(Any, opened)
-                stream = container.streams.video[0]
-                origin = cast(Fraction, probe["start_time"])
-                start_pts = int((origin + segment.start) / stream.time_base)
-                end_pts = int((origin + end) / stream.time_base) if end is not None else None
-                if segment.start:
-                    container.seek(start_pts, stream=stream)
-                for frame in _decoded_video(container, stream):
-                    if stream.codec_context.codec.canonical_name == "vp8" and probe[
-                        "matrix"
-                    ] not in (None, 2):
-                        frame.colorspace = probe["matrix"]
-                    elif frame.colorspace in (0, 2) and probe["matrix"] not in (None, 2):
-                        frame.colorspace = probe["matrix"]
-                    if frame.color_range == 0 and probe["range"]:
-                        frame.color_range = probe["range"]
-                    if frame.pts is None:
-                        raise ValueError("video frame has no timestamp")
-                    if frame.pts < start_pts:
-                        continue
-                    if end_pts is not None and frame.pts >= end_pts:
-                        break
-                    t = Fraction(frame.pts) * frame.time_base - origin
+                for t, frame in decoded_segment_frames(opened, probe, segment.start, end):
                     pkt_dur = (
                         Fraction(frame.duration) * frame.time_base
                         if frame.duration and frame.time_base
@@ -204,7 +249,7 @@ def _base_timed_frames(
                     )
                     if end is not None and pkt_dur is not None:
                         pkt_dur = min(pkt_dur, end - t)
-                    pixels = transform.apply(frame)
+                    pixels = frame if raw else transform.apply(frame)
                     yield offset + t - segment.start, pkt_dur, pixels
             if segment.duration is not None:
                 offset += segment.duration
@@ -233,13 +278,46 @@ def _base_timed_frames(
 def temporal_timed_frames(
     value: Mapping[str, object],
 ) -> Generator[tuple[Fraction, Fraction | None, np.ndarray]]:
+    yield from _timed_frames(value, raw=False)
+
+
+def deferred_frame_scales(value: Mapping[str, object]) -> list[Mapping[str, object]] | None:
+    """Only frame windows and trims can pass decoder frames through without reading pixels."""
+    if "source" not in value:
+        return None
+    probe = mapping(value["probe"], "probe")
+    if probe["rotation"] or probe["alpha"] or probe["bit_depth"] != 8:
+        return None
+    edits = _edits_list(value)
+    idx = _last_temporal_index(edits)
+    if idx < 0 or "frames" not in edits[0]:
+        return None
+    # A fit can resize between sampling and limiting. Neither window reads pixels.
+    scales: list[Mapping[str, object]] = []
+    for index, edit in enumerate(edits):
+        if "frames" in edit or (index > idx and "trim" in edit):
+            continue
+        if "scale" not in edit:
+            return None
+        scale = mapping(edit["scale"], "scale")
+        if scale.get("interpolation", "bilinear") != "bilinear":
+            return None
+        scales.append(edit)
+    return scales
+
+
+def _timed_frames(
+    value: Mapping[str, object],
+    *,
+    raw: bool,
+) -> Generator[tuple[Fraction, Fraction | None, Any]]:
     import numpy as np
 
     value = coerce_video(value)
     edits = _edits_list(value)
     idx = _last_temporal_index(edits)
     if idx < 0:
-        yield from _base_timed_frames(value)
+        yield from _base_timed_frames(value, raw=raw)
         return
 
     prefix = _prefix_value(value, idx)
@@ -253,7 +331,7 @@ def temporal_timed_frames(
         ):
             prefix = edit_video(prefix, trailing[0])
             trailing = trailing[1:]
-    prefix_facts = effective_video_facts(prefix)
+    prefix_facts = temporal_video_facts(prefix)
     prefix_rate = cast("Fraction | None", prefix_facts["fps"])
     prefix_duration = cast("Fraction | None", prefix_facts["duration"])
     probe = mapping(
@@ -267,7 +345,7 @@ def temporal_timed_frames(
         if not trailing:
             yield from stream
             return
-        cur_duration = effective_video_facts(_prefix_value(value, idx + 1))["duration"]
+        cur_duration = temporal_video_facts(_prefix_value(value, idx + 1))["duration"]
         trim_windows: list[tuple[Fraction, Fraction | None]] = []
         spatial_ops: list[Mapping[str, object]] = []
         for tr in trailing:
@@ -284,7 +362,8 @@ def temporal_timed_frames(
                 trim_windows.append((start, end))
                 cur_duration = length
             elif any(k in tr for k in ("crop", "scale", "resize", "flip", "rotate_90")):
-                spatial_ops.append(tr)
+                if not raw:
+                    spatial_ops.append(tr)
             else:
                 raise ValueError(f"unsupported trailing edit after temporal op: {list(tr)}")
         with closing(stream) as items:
@@ -311,21 +390,26 @@ def temporal_timed_frames(
     if "frames" in op_edit:
         from .runtime import frame_selection_time
 
-        count = cast(int, prefix_facts["frame_count"])
-        if prefix_rate is None:
-            raise ValueError("frame selection requires recorded frame count and rate")
-        indices, rate, _, _ = frame_window(count, prefix_rate, mapping(op_edit["frames"], "frames"))
+        params = mapping(op_edit["frames"], "frames")
+        indices, rate, _, _ = _decoded_frame_window(prefix, params)
+        resampling = seconds(params.get("fps", 0), "fps") > 0
         if len(indices) > MEDIA_MAX_BATCH:
             raise ValueError(f"frames output exceeds allowed maximum {MEDIA_MAX_BATCH}")
 
         def _run_frames() -> Generator[tuple[Fraction, Fraction | None, np.ndarray]]:
             cursor = 0
-            with closing(temporal_timed_frames(prefix)) as src:
-                for t, _, pixels in src:
-                    time = frame_selection_time(
-                        t, prefix_rate, cast(Fraction | None, probe.get("time_base"))
-                    )
-                    while cursor < len(indices) and Fraction(indices[cursor]) / prefix_rate <= time:
+            with closing(_timed_frames(prefix, raw=raw)) as src:
+                for index, (t, _, pixels) in enumerate(src):
+                    position = Fraction(index)
+                    if resampling:
+                        assert prefix_rate is not None
+                        position = (
+                            frame_selection_time(
+                                t, prefix_rate, cast(Fraction | None, probe.get("time_base"))
+                            )
+                            * prefix_rate
+                        )
+                    while cursor < len(indices) and indices[cursor] <= position:
                         yield Fraction(cursor) / rate, Fraction(1) / rate, pixels
                         cursor += 1
                     if cursor == len(indices):
@@ -646,6 +730,51 @@ def temporal_video_frames(value: Mapping[str, object]) -> Generator[tuple[Fracti
             yield t, pixels
 
 
+def preview_scaler(value: Mapping[str, object]) -> Callable[[Any], Any] | None:
+    """Reuse each scale's conversion context within a single browser rendition."""
+    from av.video.reformatter import VideoReformatter
+
+    scales = deferred_frame_scales(value)
+    if scales is None:
+        return None
+    stages: list[tuple[VideoReformatter, int, int]] = []
+    for edit in scales:
+        scale = mapping(edit["scale"], "scale")
+        if scale.get("fit", "stretch") != "stretch":
+            break
+        stages.append((VideoReformatter(), cast(int, scale["width"]), cast(int, scale["height"])))
+    remaining = scales[len(stages) :]
+
+    def convert(frame: Any) -> Any:
+        for converter, width, height in stages:
+            frame = converter.reformat(
+                frame, width=width, height=height, interpolation="BILINEAR", threads=4
+            )
+        if not remaining:
+            return frame
+        pixels = frame.to_ndarray(format="rgb24")
+        for edit in remaining:
+            pixels = _apply_single_spatial(pixels, edit, 8)
+        return pixels
+
+    return convert
+
+
+def temporal_encode_frames(
+    value: Mapping[str, object],
+    convert: Callable[[Any], Any] | None,
+) -> Generator[tuple[Fraction, tuple[Fraction | None, Any]]]:
+    with closing(_timed_frames(value, raw=convert is not None)) as stream:
+        for t, duration, frame in stream:
+            yield t, (duration, convert(frame) if convert is not None else frame)
+
+
+def deferred_frame_pixels(value: Mapping[str, object]) -> Generator[tuple[Fraction, Any]]:
+    with closing(_timed_frames(value, raw=True)) as stream:
+        for t, _, frame in stream:
+            yield t, frame
+
+
 def _measure_clip_span(value: Mapping[str, object]) -> tuple[Fraction, Fraction]:
     """Return (first_pts, end_time) for a clip without retaining pixels in memory."""
     facts = effective_video_facts(value)
@@ -786,7 +915,7 @@ def temporal_audio_frames(
         cur = stream
         cur_dur = cast(
             "Fraction | None",
-            effective_video_facts(_prefix_value(value, idx + 1))["duration"],
+            temporal_video_facts(_prefix_value(value, idx + 1))["duration"],
         )
         if cur_dur is None and any("trim" in tr for tr in trailing):
             _, cur_dur = _measure_clip_span(_prefix_value(value, idx + 1))
@@ -816,11 +945,8 @@ def temporal_audio_frames(
         return
 
     if "frames" in op_edit:
-        facts = effective_video_facts(prefix)
-        indices, rate, start, length = frame_window(
-            cast(int, facts["frame_count"]),
-            cast(Fraction, facts["fps"]),
-            mapping(op_edit["frames"], "frames"),
+        indices, rate, start, length = _decoded_frame_window(
+            prefix, mapping(op_edit["frames"], "frames")
         )
         duration = Fraction(len(indices)) / rate
         yield from _apply_trailing_audio(
@@ -829,7 +955,7 @@ def temporal_audio_frames(
                     temporal_audio_frames(prefix, index), start, start + min(length, duration)
                 ),
                 duration,
-                pad=True,
+                pad=has_temporal_edits(prefix, include_frames=False),
             )
         )
         return
@@ -946,7 +1072,9 @@ def temporal_extract_audio(value: Mapping[str, object], measured_end: Fraction) 
     chunks: list[np.ndarray] = []
     sample_rate: int | None = None
     total_bytes = 0
-    with closing(_fit_audio(temporal_audio_frames(value, 0), measured_end, pad=True)) as src:
+    # Frame windows retain the selected audio span; encoding can pad its presentation tail.
+    pad = "complete_audio" in value or has_temporal_edits(value, include_frames=False)
+    with closing(_fit_audio(temporal_audio_frames(value, 0), measured_end, pad=pad)) as src:
         for _, frame in src:
             arr = np.asarray(frame.to_ndarray(), dtype=np.float32)
             total_bytes += arr.nbytes
@@ -967,5 +1095,6 @@ __all__ = [
     "temporal_audio_frames",
     "temporal_extract_audio",
     "temporal_timed_frames",
+    "temporal_video_facts",
     "temporal_video_frames",
 ]

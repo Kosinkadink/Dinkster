@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
-import json
 import os
 from collections.abc import Callable, Mapping
 from copy import deepcopy
-from pathlib import Path
 from typing import Literal, cast
 
 from aiohttp import web
-from dinkster_library import LibraryClient, LibraryError
-from dinkster_memory import MemoryGovernor, parse_size
+from dinkster_caches import DEFAULT_DISK_CACHE_BYTES
+from dinkster_library import LibraryClient
+from dinkster_memory import MemoryGovernor, RamHeadroom, parse_size
 from dinkster_schema import (
     LOG_LEVEL_ENV,
     LOG_OVERRIDES_ENV,
@@ -31,12 +30,17 @@ SETTINGS_CATEGORIES = (
     "worker-comfy-args",
     "jobs",
     "logging",
+    "execution-cache-ram",
+    "execution-cache-disk",
+    "agent-presence-seconds",
 )
 _CATEGORY_SET = frozenset(SETTINGS_CATEGORIES)
 _SETTING_FIELDS = {
     "dtype-policy": {"diffusion", "textEncoder", "vae"},
     "jobs": {"maxRunningJobs"},
     "logging": {"level", "overrides"},
+    "execution-cache-ram": {"activeHeadroomBytes", "inactiveHeadroomBytes", "capBytes"},
+    "execution-cache-disk": {"enabled", "budgetBytes"},
 }
 SETTING_DEFAULTS: dict[str, object] = {
     "memory-budgets": {},
@@ -47,6 +51,15 @@ SETTING_DEFAULTS: dict[str, object] = {
     "worker-comfy-args": (),
     "jobs": {"maxRunningJobs": 1},
     "logging": {"level": "info", "overrides": {}},
+    # None: the host default (RamHeadroom) for headroom, no cap for the cache.
+    "execution-cache-ram": {
+        "activeHeadroomBytes": None,
+        "inactiveHeadroomBytes": None,
+        "capBytes": None,
+    },
+    "execution-cache-disk": {"enabled": False, "budgetBytes": DEFAULT_DISK_CACHE_BYTES},
+    # None: a delegated agent acts whether or not its owner was seen recently.
+    "agent-presence-seconds": None,
 }
 _MUTABILITY = {
     "memory-budgets": "live",
@@ -57,6 +70,9 @@ _MUTABILITY = {
     "worker-comfy-args": "on-worker-restart",
     "jobs": "live",
     "logging": "live",
+    "execution-cache-ram": "live",
+    "execution-cache-disk": "live",
+    "agent-presence-seconds": "live",
 }
 _LOG_LEVELS = frozenset({"debug", "info", "warning", "error", "critical"})
 _DTYPE_MODES = frozenset({"auto", "float16", "bfloat16", "float32"})
@@ -251,6 +267,43 @@ def _logging(value: object) -> dict[str, object]:
     return {"level": level.strip().lower(), "overrides": overrides}
 
 
+def _execution_cache_ram(value: object) -> dict[str, int | None]:
+    body = _object(value, "execution-cache-ram")
+    _exact_keys(body, _SETTING_FIELDS["execution-cache-ram"], "execution-cache-ram")
+    return {
+        name: None if raw is None else _size(raw, f"execution-cache-ram.{name}")
+        for name, raw in body.items()
+    }
+
+
+def _execution_cache_disk(value: object) -> dict[str, object]:
+    body = _object(value, "execution-cache-disk")
+    _exact_keys(body, _SETTING_FIELDS["execution-cache-disk"], "execution-cache-disk")
+    budget = _size(body["budgetBytes"], "execution-cache-disk.budgetBytes")
+    if budget < 1:
+        raise SettingsError("execution-cache-disk.budgetBytes must be >= 1")
+    return {
+        "enabled": _boolean(body["enabled"], "execution-cache-disk.enabled"),
+        "budgetBytes": budget,
+    }
+
+
+def _agent_presence_seconds(value: object) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise SettingsError("agent-presence-seconds must be null or an integer >= 1")
+    return value
+
+
+def ram_headroom(value: Mapping[str, object]) -> RamHeadroom:
+    """The governor's RAM thresholds for an execution-cache-ram setting."""
+    return RamHeadroom(
+        active_bytes=cast("int | None", value["activeHeadroomBytes"]),
+        inactive_bytes=cast("int | None", value["inactiveHeadroomBytes"]),
+    )
+
+
 def normalize_setting(category: str, value: object) -> object:
     if category == "memory-budgets":
         return _memory_budgets(value)
@@ -268,6 +321,12 @@ def normalize_setting(category: str, value: object) -> object:
         return _jobs(value)
     if category == "logging":
         return _logging(value)
+    if category == "execution-cache-ram":
+        return _execution_cache_ram(value)
+    if category == "execution-cache-disk":
+        return _execution_cache_disk(value)
+    if category == "agent-presence-seconds":
+        return _agent_presence_seconds(value)
     raise SettingsError(f"unknown settings category: {category!r}")
 
 
@@ -300,44 +359,14 @@ def _normalize_override(category: str, value: object) -> object:
     return normalize_setting(category, value)
 
 
-def load_settings(
-    path: Path | LibraryClient, *, environment: str | None = None
-) -> dict[str, object]:
-    """Load validated runtime overrides from a file or an environment's helper records."""
-    if isinstance(path, LibraryClient):
-        if not environment:
-            raise ValueError("helper settings require an environment ID")
-        record = cast(
-            "dict[str, object]", path.call("settings.get", environment=environment)["settings"]
-        )
-        return _shared_settings(cast("dict[str, object]", record["values"]))
-    if not path.exists():
-        return {}
-    try:
-        raw = json.loads(path.read_text("utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise SettingsError(f"{path}: invalid settings JSON: {exc}") from exc
-    body = _object(raw, str(path))
-    unknown = set(body) - (_CATEGORY_SET | {"features"})
-    if unknown:
-        raise SettingsError(f"{path}: unknown settings categories {sorted(unknown)}")
-    try:
-        return {
-            category: normalize_features(value)
-            if category == "features"
-            else normalize_setting(
-                category,
-                {
-                    **cast("dict[str, object]", SETTING_DEFAULTS[category]),
-                    **_object(value, category),
-                }
-                if category in _SETTING_FIELDS
-                else value,
-            )
-            for category, value in body.items()
-        }
-    except SettingsError as exc:
-        raise SettingsError(f"{path}: {exc}") from exc
+def load_settings(helper: LibraryClient, *, environment: str | None = None) -> dict[str, object]:
+    """Load validated runtime overrides from an environment's helper records."""
+    if not environment:
+        raise ValueError("helper settings require an environment ID")
+    record = cast(
+        "dict[str, object]", helper.call("settings.get", environment=environment)["settings"]
+    )
+    return _shared_settings(cast("dict[str, object]", record["values"]))
 
 
 def _shared_settings(document: Mapping[str, object]) -> dict[str, object]:
@@ -384,8 +413,7 @@ class RuntimeSettings:
         sources: Mapping[str, SettingsSource],
         *,
         granted: frozenset[str] = frozenset(),
-        path: Path | LibraryClient | None = None,
-        persisted_values: Mapping[str, object] | None = None,
+        helper: LibraryClient | None = None,
         features: object = None,
         environment: str | None = None,
         defaults: Mapping[str, object] | None = None,
@@ -404,8 +432,7 @@ class RuntimeSettings:
         self._granted = frozenset(granted)
         if not self._granted <= _CATEGORY_SET:
             raise ValueError("granted contains an unknown settings category")
-        self._helper = path if isinstance(path, LibraryClient) else None
-        self._path = path if isinstance(path, Path) else None
+        self._helper = helper
         self._environment = environment
         self._shared_revision = 0
         self._shared_values: dict[str, object] = {}
@@ -414,8 +441,6 @@ class RuntimeSettings:
                 raise ValueError("helper settings require an environment ID")
             if "settings" not in cast("list[str]", self._helper.hello["capabilities"]):
                 raise ValueError("library helper does not support settings")
-            if persisted_values is not None:
-                raise ValueError("helper settings load their own persisted values")
             persisted_values = self._load_shared()
             features = persisted_values.get("features", features)
             for category in _CATEGORY_SET & persisted_values.keys():
@@ -429,18 +454,21 @@ class RuntimeSettings:
                     }
                 self._values[category] = value
                 self._sources[category] = "persisted"
-        elif environment is not None:
-            raise ValueError("environment ID requires helper settings")
+        else:
+            if environment is not None:
+                raise ValueError("environment ID requires helper settings")
+            persisted_values = {}
         self.features = normalize_features({} if features is None else features)
         self._runtime_values = {
             category: normalize_features(value)
             if category == "features"
             else _normalize_override(category, value)
-            for category, value in (persisted_values or {}).items()
+            for category, value in persisted_values.items()
         }
         self._governor: MemoryGovernor | None = None
         self._queue: JobQueue | None = None
         self._memory_headroom_changed: Callable[[int], None] | None = None
+        self._execution_cache_changed: Callable[[str, dict[str, object]], None] | None = None
 
     def _read_shared(self) -> None:
         assert self._helper is not None
@@ -503,6 +531,18 @@ class RuntimeSettings:
         return cast("dict[str, int]", deepcopy(self._values["memory-budgets"]))
 
     @property
+    def execution_cache_ram(self) -> dict[str, int | None]:
+        return cast("dict[str, int | None]", deepcopy(self._values["execution-cache-ram"]))
+
+    @property
+    def execution_cache_disk(self) -> dict[str, object]:
+        return cast("dict[str, object]", deepcopy(self._values["execution-cache-disk"]))
+
+    @property
+    def agent_presence_seconds(self) -> int | None:
+        return cast("int | None", self._values["agent-presence-seconds"])
+
+    @property
     def worker_comfy_args(self) -> tuple[str, ...]:
         return cast("tuple[str, ...]", self._values["worker-comfy-args"]) + comfy_dtype_args(
             self.dtype_policy
@@ -518,16 +558,20 @@ class RuntimeSettings:
         queue: JobQueue,
         *,
         memory_headroom_changed: Callable[[int], None] | None = None,
+        execution_cache_changed: Callable[[str, dict[str, object]], None] | None = None,
     ) -> None:
+        """``execution_cache_changed`` applies an execution-cache-ram or
+        execution-cache-disk value to the engine's cache and relieves memory."""
         self._governor = governor
         self._queue = queue
         self._memory_headroom_changed = memory_headroom_changed
+        self._execution_cache_changed = execution_cache_changed
 
     def section(self, category: str) -> dict[str, object]:
         if category not in _CATEGORY_SET:
             raise SettingsError(f"unknown settings category: {category!r}")
         source = self._sources[category]
-        persistent = self._path is not None or self._helper is not None
+        persistent = self._helper is not None
         return {
             "value": deepcopy(self._values[category]),
             "default": deepcopy(self._defaults[category]),
@@ -564,8 +608,6 @@ class RuntimeSettings:
         staged = {**self._runtime_values, category: value}
         if self._helper is not None:
             self._write_shared(category, patch_value)
-        elif self._path is not None:
-            self._write(staged)
 
         self._apply(category, value)
         self._sources[category] = "runtime"
@@ -620,8 +662,6 @@ class RuntimeSettings:
             )
             self._shared_values = cast("dict[str, object]", record["values"])
             self._shared_revision = cast(int, record["revision"])
-        elif self._path is not None:
-            self._write(staged)
         self._apply(category, value)
         self._sources[category] = (
             "runtime"
@@ -659,92 +699,26 @@ class RuntimeSettings:
             else:
                 os.environ.pop(LOG_OVERRIDES_ENV, None)
 
+        elif category == "execution-cache-ram" and self._governor is not None:
+            self._governor.set_ram_headroom(ram_headroom(cast("dict[str, object]", value)))
+
         self._values[category] = value
         if category == "memory-headroom" and self._memory_headroom_changed is not None:
             self._memory_headroom_changed(cast("int", value))
-
-    def _write(self, values: Mapping[str, object]) -> None:
-        assert self._path is not None
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self._path.with_name(self._path.name + ".tmp")
-        data = json.dumps(values, indent=2, sort_keys=True) + "\n"
-        try:
-            with temporary.open("w", encoding="utf-8") as handle:
-                handle.write(data)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, self._path)
-        finally:
-            try:
-                temporary.unlink()
-            except FileNotFoundError:
-                pass
-
-
-async def handle_settings(request: web.Request) -> web.Response:
-    settings = request.app[SETTINGS_KEY]
-    try:
-        return web.json_response(settings.payload())
-    except LibraryError as exc:
-        from dinkster_library.http_routes import library_error_body
-
-        return web.json_response(library_error_body(exc), status=503)
-
-
-async def handle_settings_update(request: web.Request) -> web.Response:
-    settings = request.app[SETTINGS_KEY]
-    category = request.match_info["category"]
-    if category not in _CATEGORY_SET:
-        return web.json_response(
-            {
-                "error": "invalid-settings",
-                "category": category,
-                "message": f"unknown settings category: {category!r}",
-            },
-            status=400,
-        )
-    granted_list = settings.granted
-    if category not in granted_list:
-        return web.json_response(
-            {
-                "error": "settings-changes-disabled",
-                "category": category,
-                "granted": granted_list,
-            },
-            status=403,
-        )
-    try:
-        if request.method == "DELETE":
-            section = settings.clear(category, request.query.get("field"))
-        else:
-            try:
-                body = await request.json()
-            except json.JSONDecodeError as exc:
-                raise SettingsError(f"invalid JSON: {exc}") from exc
-            section = settings.update(category, body)
-    except LibraryError as exc:
-        from dinkster_library.http_routes import library_error_body
-
-        return web.json_response(
-            library_error_body(exc, mutating=True), status=409 if exc.code == "stale" else 503
-        )
-    except SettingsError as exc:
-        error: dict[str, object] = {
-            "error": "invalid-settings",
-            "category": category,
-            "message": str(exc),
-        }
-        if isinstance(exc, ComfyArgumentError):
-            error.update({"offendingFlag": exc.flag, "owner": exc.owner})
-        return web.json_response(error, status=400)
-    return web.json_response(section)
+        if (
+            category in ("execution-cache-ram", "execution-cache-disk")
+            and self._execution_cache_changed is not None
+        ):
+            self._execution_cache_changed(category, cast("dict[str, object]", value))
 
 
 SETTINGS_KEY: web.AppKey[RuntimeSettings] = web.AppKey("dinkster_settings")
 
 
 def add_settings_routes(app: web.Application, settings: RuntimeSettings) -> None:
+    from dinkster_store.http_endpoints import install_routes
+
+    from .routes.runtime_settings import routes
+
     app[SETTINGS_KEY] = settings
-    app.router.add_get("/api/settings", handle_settings)
-    app.router.add_put("/api/settings/{category}", handle_settings_update)
-    app.router.add_delete("/api/settings/{category}", handle_settings_update)
+    install_routes(app, routes)

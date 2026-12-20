@@ -80,10 +80,10 @@ from dinkster_assets import (
     declared_asset,
     digest_bytes,
     digest_file,
-    image_place_files,
     is_digest,
     load_file3d,
     mount_roots_for_kind,
+    place_files,
     produced_output_scratch,
     publish_array_source,
     register_asset_type,
@@ -108,6 +108,7 @@ from dinkster_memory import (
     ReservationRequest,
     Shedder,
 )
+from dinkster_memory.reservations import device_reclaimer, granted_bytes, hold_for_invocation
 from dinkster_memory.resident import default_pool, obtain_resident
 from dinkster_protocol import (
     EXTENSION_CAPABILITIES,
@@ -169,6 +170,7 @@ from dinkster_schema import (
     CurveWidget,
     Deprecation,
     Described,
+    DiscardInputRange,
     Disconnect,
     Download,
     Editor,
@@ -180,6 +182,7 @@ from dinkster_schema import (
     FollowList,
     Formula,
     Group,
+    HostRoleSpec,
     IndexedInputChain,
     Input,
     InputFamilyMapping,
@@ -230,6 +233,7 @@ from dinkster_schema import (
     ReplacementLink,
     ReplacementMigration,
     ReplacementNode,
+    ReplacementNotice,
     ReplacementPredicate,
     ReplacementRule,
     Reset,
@@ -253,6 +257,7 @@ from dinkster_schema import (
     TextCompletionItem,
     TextCompletionKind,
     TextCompletions,
+    TextCompletionSource,
     Toggle,
     TypeChoice,
     TypeExpr,
@@ -558,6 +563,7 @@ _PACK_CODEC_EXPORTS = {
     "register_voxel_type": "dinkster_inference_wire.voxel_wire",
 }
 _PACK_MEDIA_EXPORTS = {
+    "IndependentImageOperation": "dinkster_inference_wire.batching",
     "parse_color": "dinkster_video_runtime.image_math",
     "MAX_COMPOSITOR_DIMENSION": "dinkster_image_document.compositor",
     "MAX_COMPOSITOR_LAYERS": "dinkster_image_document.compositor",
@@ -699,6 +705,7 @@ if TYPE_CHECKING:
         ordered_layer_ids,
     )
     from dinkster_image_document.interchange import export_ora, export_psd, load_document
+    from dinkster_inference_wire.batching import IndependentImageOperation
     from dinkster_inference_wire.camera_wire import (
         register_load3d_camera_type,
         register_load3d_model_info_type,
@@ -839,6 +846,7 @@ __all__ = [
     "inference_nodes",
     "initialize_inference_process",
     "prepare_sampling_model",
+    "IndependentImageOperation",
     "materialize_audio",
     "materialize_clip_vision_output",
     "materialize_image",
@@ -916,6 +924,7 @@ __all__ = [
     "AfterRunMode",
     "CustomWidgetDescriptor",
     "Deprecation",
+    "DiscardInputRange",
     "IndexedInputChain",
     "InputFamilyMapping",
     "InputFamilyMember",
@@ -945,11 +954,13 @@ __all__ = [
     "ReplacementLink",
     "ReplacementMigration",
     "ReplacementNode",
+    "ReplacementNotice",
     "ReplacementPredicate",
     "ReplacementRule",
     "JoinReplacementRule",
     "RepeatReplacementRule",
     "SearchVisibility",
+    "HostRoleSpec",
     "SelectorSpec",
     "SlotValue",
     "SourceFilenameSpec",
@@ -957,6 +968,7 @@ __all__ = [
     "StringWidget",
     "TextCompletionItem",
     "TextCompletionKind",
+    "TextCompletionSource",
     "TextCompletions",
     "TypeExpr",
     "ValueTransform",
@@ -1231,6 +1243,9 @@ __all__ = [
     "ReleaseCandidate",
     "ReservationPlanner",
     "ReservationRequest",
+    "device_reclaimer",
+    "granted_bytes",
+    "hold_for_invocation",
     "Shedder",
     # -- assets (dinkster-assets)
     "AssetEntry",
@@ -1254,7 +1269,7 @@ __all__ = [
     "digest_bytes",
     "digest_file",
     "is_digest",
-    "image_place_files",
+    "place_files",
     "mount_roots_for_kind",
     "produced_output_scratch",
     "asset_selection_names",

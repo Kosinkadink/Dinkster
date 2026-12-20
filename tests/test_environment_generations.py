@@ -29,6 +29,7 @@ from dinkster_supervisor.environment_state import (
     set_current,
 )
 
+from tests.account_model_settings import save_model_settings
 from tests.fixtures.environments.build import channel_json, read_channel
 
 pytestmark = pytest.mark.usefixtures("signed_channels")
@@ -187,6 +188,70 @@ def test_additive_registry_preparation_retains_sources_and_only_fetches_new_lock
         assert not list(store.glob(".registry-*"))
     finally:
         server.shutdown()
+
+
+@pytest.mark.parametrize("location", ["default", "relative", "absolute", "outside", "empty"])
+def test_development_capture_ignores_root_library_state_but_checks_library_source(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    location: str,
+) -> None:
+    from dinkster_supervisor.environment_development import (
+        captured_development_sources,
+        development_selection,
+        source_files,
+        verify_development_sources,
+    )
+
+    engine = tmp_path / "engine"
+    engine.mkdir()
+    (engine / "pyproject.toml").write_text('[project]\nname="fixture-engine"\n')
+    package = engine / "packages/dinkster-library/src/library.py"
+    package.parent.mkdir(parents=True)
+    package.write_text("VALUE = 17\n")
+    monkeypatch.chdir(engine)
+    monkeypatch.delenv("DINKSTER_LIBRARY_ROOT", raising=False)
+    runtime = engine / "dinkster-library"
+    working = engine / "working/source.txt"
+    if location == "empty":
+        monkeypatch.setenv("DINKSTER_LIBRARY_ROOT", "")
+        working.parent.mkdir()
+        working.write_text("working source\n")
+        monkeypatch.chdir(working.parent)
+        assert working.relative_to(engine).as_posix() in source_files(engine)
+    elif location != "default":
+        runtime = (
+            tmp_path / "external-library" if location == "outside" else engine / "data/library"
+        )
+        monkeypatch.setenv(
+            "DINKSTER_LIBRARY_ROOT",
+            "data/library" if location == "relative" else str(runtime),
+        )
+        ordinary = engine / "dinkster-library/source.txt"
+        ordinary.parent.mkdir()
+        ordinary.write_text("ordinary source\n")
+    selection = development_selection(engine, (), ())
+    if location == "default":
+        selection["sources"][0]["path"] = "."
+
+    if location != "empty":
+        runtime.mkdir(parents=True)
+        (runtime / ("engine-lifetime-" + "a" * 32 + ".lock")).write_bytes(b"runtime")
+    verify_development_sources(selection)
+    store = tmp_path / "store"
+    store.mkdir()
+    with captured_development_sources(selection, store) as (captured, _, _):
+        if location == "empty":
+            assert (captured / working.relative_to(engine)).read_text() == "working source\n"
+        elif runtime.is_relative_to(engine):
+            assert not (captured / runtime.relative_to(engine)).exists()
+        if location not in {"default", "empty"}:
+            assert (captured / "dinkster-library/source.txt").read_text() == "ordinary source\n"
+        assert (captured / package.relative_to(engine)).read_text() == "VALUE = 17\n"
+
+    package.write_text("VALUE = 29\n")
+    with pytest.raises(EnvironmentError, match="development source changed after planning"):
+        verify_development_sources(selection)
 
 
 @pytest.mark.parametrize("mode", ["captured", "live", "contributor", "git"])
@@ -1276,12 +1341,8 @@ def test_generation_requires_dependency_locks_for_the_complete_admitted_catalog(
 
             monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "user-data"))
             monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "user-data"))
-            model_home = tmp_path / "model-settings"
-            model_home.mkdir()
-            (model_home / "model-settings.json").write_text(
-                json.dumps({"version": 1, "downloadLocation": None, "locations": []})
-            )
-            monkeypatch.setenv("DINKSTER_HOME", str(model_home))
+            monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "model-settings"))
+            save_model_settings({"downloadLocation": None, "locations": []})
             set_current(root, 1)
             (root / "store").write_text(str(store) + "\n")
             write_document(
@@ -1342,13 +1403,13 @@ def test_generation_requires_dependency_locks_for_the_complete_admitted_catalog(
 
                     with LibraryClient(target / "dinkster-library") as helper:
                         grants = MountConfiguration.load(helper)
-                    assert grants.mounts == (
+                    assert sorted(grants.mounts, key=lambda mount: mount.id) == [
                         MountDef("external", external, "readwrite", priority=11),
                         MountDef("external-relative", relative_external, priority=13),
                         MountDef("imports", target / "dinkster-library/imports", "readwrite"),
                         MountDef("internal", target / "library", priority=7),
                         MountDef("output", target / "dinkster-library/output", "readwrite"),
-                    )
+                    ]
                     assert grants.output_mount == "output"
                     assert (external / "retained.txt").read_bytes() == b"external grant stays put"
                     assert (target / "library/asset").read_bytes() == b"preserve this project asset"
@@ -1432,33 +1493,45 @@ def test_generation_requires_dependency_locks_for_the_complete_admitted_catalog(
                     return
             assignments = None
             if problem in {"move-running-interrupted", "move-cross-volume-plain"}:
-                from dinkster_assets import MountDef, dump_mounts, load_mounts
-
-                from dinkster.setup import ensure_default_mounts
+                from dinkster_assets import MountDef
+                from dinkster_assets.mounts import MountConfiguration
+                from dinkster_library import LibraryClient
 
                 library = root / "dinkster-library"
-                ensure_default_mounts(library)
                 external = root.with_name(root.name + "-external")
                 external.mkdir()
                 (external / "retained.txt").write_bytes(b"external grant stays put")
                 relative_external = tmp_path / "relative-shared"
                 relative_external.mkdir()
-                caller = tmp_path / "caller" / "nested"
-                caller.mkdir(parents=True)
-                monkeypatch.chdir(caller)
-                config = library / "mounts.toml"
-                config.write_text(
-                    dump_mounts(
+                if problem == "move-cross-volume-plain":
+                    # No engine starts before this move; publish as an earlier start would.
+                    subprocess.run(
+                        [
+                            sys.executable,
+                            "-m",
+                            "dinkster_library",
+                            "--library",
+                            str(library),
+                            "--migrate-records",
+                            "--engine",
+                            "12" * 16,
+                            "--engine-state",
+                            str(tmp_path / "seed-engine-state"),
+                        ],
+                        check=True,
+                        timeout=60,
+                    )
+                # Seeding must not create account preferences before an engine publishes them.
+                seeding = dict(os.environ, DINKSTER_HOME=str(tmp_path / "seed-account"))
+                # Engines add the default output and imports grants when they start.
+                with LibraryClient(library, environment=seeding) as helper:
+                    MountConfiguration.load(helper).save(
                         (
-                            *load_mounts(config),
                             MountDef("external", external, "readwrite", priority=11),
-                            MountDef("external-relative", Path("../relative-shared"), priority=13),
-                            MountDef("internal", Path("library"), priority=7),
-                        ),
-                        output_mount="output",
-                    ),
-                    encoding="utf-8",
-                )
+                            MountDef("external-relative", relative_external, priority=13),
+                            MountDef("internal", root / "library", priority=7),
+                        )
+                    )
             if problem == "move-running-interrupted":
                 import time
 

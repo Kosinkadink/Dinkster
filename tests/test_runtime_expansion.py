@@ -588,6 +588,8 @@ def test_expansion_cache_policy_survives_replay_and_controls_nested_children(
                 cache=store,
             )
             result = await engine.run(graph, ["parent"])
+            if isinstance(store, LayeredCache):
+                await store.flush()
             assert result.outputs["parent"]["result"].resolve() == 53
             if run:
                 assert "parent" in result.cached
@@ -838,7 +840,7 @@ def test_expansion_can_reference_an_existing_region_output() -> None:
             cache=MemoryLRUCache(),
         )
         region = RegionNode(
-            kind="map",
+            kind="repeat",
             body=Graph({"body": GraphNode("expansion.child", {"value": Link("$region", "value")})}),
             ports={"value": TypeExpr.concrete("INT")},
             inputs={"value": [5, 11]},
@@ -999,7 +1001,7 @@ def test_expansion_preserves_enclosing_region_ports() -> None:
         graph = Graph(
             {
                 "region": RegionNode(
-                    kind="map",
+                    kind="repeat",
                     body=body,
                     ports={"value": TypeExpr.concrete("INT")},
                     inputs={"value": [4, 9]},

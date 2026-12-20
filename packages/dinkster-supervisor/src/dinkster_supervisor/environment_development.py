@@ -17,6 +17,9 @@ from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlsplit
 
+from dinkster_store.library_paths import resolved_library_root
+from dinkster_store.primitives import read_text
+
 from .environment_state import EnvironmentError, content_digest
 
 DEVELOPMENT_DESCRIPTION = (
@@ -84,8 +87,12 @@ def frontend_development_url(value: str, *, allow_remote: bool = False) -> str:
     return value.rstrip("/")
 
 
-def _ignored(name: str) -> bool:
-    return name in _EXCLUDED or name.endswith((".egg-info", ".pyc", ".pyo"))
+def _ignored(path: Path, library: Path | None) -> bool:
+    return (
+        path == library
+        or path.name in _EXCLUDED
+        or path.name.endswith((".egg-info", ".pyc", ".pyo"))
+    )
 
 
 def source_files(root: Path) -> dict[str, str]:
@@ -97,12 +104,14 @@ def source_files(root: Path) -> dict[str, str]:
         return {root.name: content_digest(root)}
     if not root.is_dir():
         raise EnvironmentError(f"development source folder is missing: {root}")
+    root = root.resolve()
+    library = resolved_library_root(root)
     files: dict[str, str] = {}
     for directory, folders, names in os.walk(root, followlinks=False):
         parent = Path(directory)
-        folders[:] = sorted(name for name in folders if not _ignored(name))
+        folders[:] = sorted(name for name in folders if not _ignored(parent / name, library))
         for name in (*folders, *sorted(names)):
-            if _ignored(name):
+            if _ignored(parent / name, library):
                 continue
             path = parent / name
             if path.is_symlink():
@@ -170,7 +179,7 @@ def acquired_development_sources(args: Any) -> Generator[Any]:
                 raise EnvironmentError("--frontend-source requires a public HTTPS Git source")
         if args.inference and "://" in args.inference:
             inference = acquire(args.inference)
-            project = tomllib.loads((inference / "pyproject.toml").read_text())["project"]
+            project = tomllib.loads(read_text(inference / "pyproject.toml"))["project"]
             if project.get("name", "").replace("_", "-").lower() != "dinkster-inference":
                 raise EnvironmentError("--inference git source must build dinkster-inference")
             selected.library_source.append(inference)
@@ -293,10 +302,10 @@ def development_selection(
         from .environment_frontend_sources import frontend_ci_artifact
 
         try:
-            api = json.loads((frontend / "frontend-release.json").read_text())["engineApi"]
+            api = json.loads(read_text(frontend / "frontend-release.json"))["engineApi"]
         except (KeyError, TypeError, ValueError) as exc:
             raise EnvironmentError(f"invalid Git frontend metadata: {exc}") from exc
-        wire = (source / "packages/dinkster-schema/src/dinkster_schema/wire.py").read_text()
+        wire = read_text(source / "packages/dinkster-schema/src/dinkster_schema/wire.py")
         schema = re.search(r"(?m)^SCHEMA_WIRE_VERSION = ([0-9]+)$", wire)
         if (
             not isinstance(api, dict)
@@ -345,18 +354,21 @@ def captured_development_sources(
         work = Path(directory)
         roots: dict[str, list[Path]] = {"engine": [], "pack": [], "library": [], "frontend": []}
         for number, row in enumerate(selection["sources"]):
-            source = Path(row["path"])
+            source = Path(row["path"]).resolve()
             target = work / str(number)
             if source.is_file():
                 target.mkdir()
                 target /= source.name
                 shutil.copyfile(source, target)
             else:
+                library = resolved_library_root(source)
                 shutil.copytree(
                     source,
                     target,
                     symlinks=True,
-                    ignore=lambda _directory, names: [name for name in names if _ignored(name)],
+                    ignore=lambda directory, names, library=library: [
+                        name for name in names if _ignored(Path(directory) / name, library)
+                    ],
                 )
             if source_identity(source_files(target)) != row["contentDigest"]:
                 raise EnvironmentError(f"development source changed during capture: {source}")
@@ -406,7 +418,7 @@ def live_source_status(selection: dict[str, Any]) -> list[dict[str, Any]]:
         root = Path(row["path"])
         observed = {"kind": row["kind"], "path": str(root), **_git_state(root)}
         if row["kind"] != "pack":
-            project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+            project = tomllib.loads(read_text(root / "pyproject.toml", encoding="utf-8"))
             observed.update(
                 name=project["project"]["name"], version=project["project"].get("version")
             )
@@ -471,7 +483,7 @@ def prepare_development_packs(
     for row in selection["development"]["sources"]:
         if row["kind"] == "pack" and row.get("live"):
             manifest = tomllib.loads(
-                (Path(row["path"]) / "dinkster-pack.toml").read_text(encoding="utf-8")
+                read_text(Path(row["path"]) / "dinkster-pack.toml", encoding="utf-8")
             )
             if manifest["pack"]["name"] in in_process:
                 raise EnvironmentError(

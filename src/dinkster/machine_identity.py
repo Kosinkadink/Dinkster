@@ -28,6 +28,7 @@ from cryptography import x509
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import Encoding
+from dinkster_store.primitives import read_bytes
 from dinkster_workers.remote import machine_hello_message
 
 from .account import AccountSession
@@ -59,7 +60,7 @@ def _b64encode(raw: bytes) -> str:
 
 def certificate_sha256(path: Path) -> str:
     """SHA-256 hex of the leaf DER certificate a TLS service presents from ``path``."""
-    leaf = x509.load_pem_x509_certificates(path.read_bytes())[0]
+    leaf = x509.load_pem_x509_certificates(read_bytes(path))[0]
     return hashlib.sha256(leaf.public_bytes(Encoding.DER)).hexdigest()
 
 
@@ -147,6 +148,26 @@ class IdentityMachineIssuer:
         self._keys_expire = 0.0
         self._fetched = 0.0
         self._lock = asyncio.Lock()
+        self._client: aiohttp.ClientSession | None = None
+        self._client_loop: asyncio.AbstractEventLoop | None = None
+
+    def _http_client(self) -> aiohttp.ClientSession:
+        loop = asyncio.get_running_loop()
+        if (
+            self._client is None
+            or self._client.closed
+            or self._client_loop is not loop
+            or loop.is_closed()
+        ):
+            self._client = aiohttp.ClientSession(timeout=self._timeout)
+            self._client_loop = loop
+        return self._client
+
+    async def close(self) -> None:
+        if self._client is not None and not self._client.closed:
+            await self._client.close()
+        self._client = None
+        self._client_loop = None
 
     async def _key(self, kid: str) -> Ed25519PublicKey | None:
         now = time.monotonic()
@@ -159,10 +180,8 @@ class IdentityMachineIssuer:
             if now < self._keys_expire and now - self._fetched < _UNKNOWN_KID_REFRESH_SECONDS:
                 return None
             self._fetched = now
-            async with (
-                aiohttp.ClientSession(timeout=self._timeout) as client,
-                client.get(self._issuer + "/.well-known/jwks.json") as response,
-            ):
+            client = self._http_client()
+            async with client.get(self._issuer + "/.well-known/jwks.json") as response:
                 response.raise_for_status()
                 document = await response.json()
             keys: dict[str, Ed25519PublicKey] = {}
@@ -253,12 +272,10 @@ class IdentityMachineIssuer:
 
     async def active(self, assertion: str) -> bool:
         try:
-            async with (
-                aiohttp.ClientSession(timeout=self._timeout) as client,
-                client.post(
-                    self._issuer + "/machines/status", json={"assertion": assertion}
-                ) as response,
-            ):
+            client = self._http_client()
+            async with client.post(
+                self._issuer + "/machines/status", json={"assertion": assertion}
+            ) as response:
                 if response.status != 200:
                     return False
                 document = await response.json()

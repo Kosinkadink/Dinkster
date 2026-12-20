@@ -109,7 +109,31 @@ def top_level_node_id(runtime_node_id: str) -> str:
     return runtime_node_id.partition("/")[0].partition("[")[0]
 
 
-RegionKind = Literal["map", "fold", "while", "repeat"]
+def canonical_document_path(runtime_node_id: str) -> str:
+    """Strip runtime region iteration suffixes from every segment of a node path."""
+    if "[" not in runtime_node_id:
+        return runtime_node_id
+    return "/".join(segment.partition("[")[0] for segment in runtime_node_id.split("/"))
+
+
+def normalize_execution_target(target: str | None) -> str | None:
+    """Normalize an authored execution target ('auto' | 'local' | '@machine' | 'machine').
+
+    Returns None for unpinned ('auto' or None), 'local' for local execution,
+    or the bare worker/pool identifier with any leading '@' stripped.
+    """
+    if target is None:
+        return None
+    stripped = target.strip()
+    if not stripped or stripped == "auto":
+        return None
+    if stripped.startswith("@"):
+        name = stripped[1:]
+        return name if name and name != "auto" else None
+    return stripped
+
+
+RegionKind = Literal["repeat"]
 
 BindingMode = Literal["zip", "cross", "broadcast"]
 
@@ -137,20 +161,12 @@ class RegionOutput:
 class RegionNode:
     """A repetition boundary in the document (DESIGN 3.13).
 
-    One engine primitive under all kinds: expand ``body`` once per binding
-    set, with an optional sequential state chain. The kinds are validation
-    profiles over that primitive:
-
-    - ``map``: >=1 element ports, no state ports. Iterations are independent
-      and may run in parallel.
-    - ``fold``: >=1 element ports. Iterations run sequentially and may chain
-      through state ports.
-    - ``while``: no element ports, >=1 state ports, a ``continue_source``
-      (boolean body output checked after each iteration) and a mandatory
-      ``max_iterations`` cap.
-    - ``repeat``: element ports or a ``count_port``, with optional state and
-      post-round ``until_source``. Reaching the count with Until still false
-      is a successful limit stop, not a failure.
+    Expand ``body`` once per binding set or once per counted round, with an
+    optional sequential state chain. A ``repeat`` region has element ports or
+    a ``count_port``, optional state ports, and an optional post-round
+    ``until_source``. Rounds without state or Until are independent and may
+    run in parallel; otherwise they run in order. Reaching the count with
+    Until still false is a successful limit stop, not a failure.
 
     Ports are the region's declared interface: every key of ``inputs`` must
     be declared in ``ports`` with the type the BODY sees. An element port
@@ -175,15 +191,12 @@ class RegionNode:
     cache_policy: Literal["reuse", "rerun"] = "reuse"
     """Body occurrence cache behavior. ``reuse`` preserves ordinary cache and
     single-flight behavior; ``rerun`` invokes every occurrence independently."""
-    max_iterations: int | None = None
-    """Mandatory cap for ``while``; still-true continuation at the cap fails.
-    Optional map/fold binding bound. Repeat uses count_port or list length."""
-    continue_source: Link | None = None
-    """while only: the body's boolean output deciding whether to iterate."""
     count_port: str | None = None
     """Repeat's INT input giving its number of rounds instead of element lists."""
     until_source: Link | None = None
     """Repeat's boolean body output; true stops after the completed round."""
+    execution_target: str | None = None
+    """Optional subgraph/region execution target ('auto', 'local', '@machine', '@pool')."""
 
 
 AnyNode = GraphNode | RegionNode
@@ -264,10 +277,9 @@ def snapshot_graph(graph: Graph) -> Graph:
                 outputs=MappingProxyType(dict(node.outputs)),
                 binding=node.binding,
                 cache_policy=node.cache_policy,
-                max_iterations=node.max_iterations,
-                continue_source=node.continue_source,
                 count_port=node.count_port,
                 until_source=node.until_source,
+                execution_target=node.execution_target,
             )
         return GraphNode(
             node_type=node.node_type,
@@ -300,3 +312,59 @@ def snapshot_graph(graph: Graph) -> Graph:
             }
         ),
     )
+
+
+def placement_nodes(graph: Graph, prefix: str = "") -> dict[str, GraphNode | RegionNode]:
+    result: dict[str, GraphNode | RegionNode] = {}
+    for key, node in graph.nodes.items():
+        path = prefix + key
+        result[path] = node
+        if isinstance(node, RegionNode):
+            result.update(placement_nodes(node.body, path + "/"))
+    return result
+
+
+def _region_at_path(graph: Graph, path_segments: tuple[str, ...]) -> RegionNode | None:
+    current = graph
+    found: RegionNode | None = None
+    for idx, seg in enumerate(path_segments):
+        node = current.nodes.get(seg)
+        if not isinstance(node, RegionNode):
+            return None
+        found = node
+        if idx + 1 < len(path_segments):
+            current = node.body
+    return found
+
+
+def resolve_hierarchical_placement(
+    hints: Mapping[str, str],
+    runtime_node_id: str,
+    graph: Graph | None = None,
+) -> str | None:
+    """Resolve the innermost execution target for ``runtime_node_id``.
+
+    Walks from the full canonical document path up through enclosing region
+    prefixes, checking explicit ``hints`` first and ``RegionNode.execution_target``
+    second at each scope. An inner ``'auto'`` explicitly clears an outer target.
+    """
+    doc_path = canonical_document_path(runtime_node_id)
+    if not doc_path:
+        return None
+    segments = tuple(seg for seg in doc_path.split("/") if seg)
+    for length in range(len(segments), 0, -1):
+        prefix_tuple = segments[:length]
+        prefix = "/".join(prefix_tuple)
+        if prefix in hints:
+            raw = hints[prefix].strip()
+            if raw == "auto":
+                return None
+            return normalize_execution_target(raw)
+        if graph is not None:
+            region = _region_at_path(graph, prefix_tuple)
+            if region is not None and region.execution_target is not None:
+                raw_target = region.execution_target.strip()
+                if raw_target == "auto":
+                    return None
+                return normalize_execution_target(raw_target)
+    return None

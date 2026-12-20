@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Literal, cast
 
+from dinkster_store.primitives import open_read
+
 from .identity import CHUNK_SIZE, DIGEST_PREFIX, AssetError, new_hasher
 from .scratch import ProducedScratchLease, hold_produced_asset_read, retain_produced_asset_path
 
@@ -71,7 +73,7 @@ class AssetVerificationRecord:
     inode: int
     size: int
     mtime_ns: int
-    ctime_ns: int | None
+    ctime_ns: int
 
     def matches(self, stat: os.stat_result | Path) -> bool:
         if self.scheme != _stat_scheme():
@@ -83,7 +85,7 @@ class AssetVerificationRecord:
                 return False
         actual = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
         expected = (self.device, self.inode, self.size, self.mtime_ns)
-        return actual == expected and (self.ctime_ns is None or stat.st_ctime_ns == self.ctime_ns)
+        return actual == expected and stat.st_ctime_ns == self.ctime_ns
 
     def to_json(self) -> dict[str, object]:
         return {
@@ -93,7 +95,7 @@ class AssetVerificationRecord:
             "inode": self.inode,
             "size": self.size,
             "mtimeNs": self.mtime_ns,
-            **({"ctimeNs": self.ctime_ns} if self.ctime_ns is not None else {}),
+            "ctimeNs": self.ctime_ns,
         }
 
     @classmethod
@@ -110,12 +112,11 @@ class AssetVerificationRecord:
         ctime_ns = row.get("ctimeNs")
         if (
             recorded_digest != digest
-            or scheme not in ("posix-v1", "windows-v1", "windows-v2")
-            or not all(isinstance(field, int) for field in (device, inode, size, mtime_ns))
-            or (ctime_ns is not None and not isinstance(ctime_ns, int))
+            or scheme not in ("posix-v1", "windows-v2")
+            or not all(
+                isinstance(field, int) for field in (device, inode, size, mtime_ns, ctime_ns)
+            )
         ):
-            return None
-        if scheme in ("posix-v1", "windows-v2") and not isinstance(ctime_ns, int):
             return None
         return cls(
             digest,
@@ -124,7 +125,7 @@ class AssetVerificationRecord:
             cast("int", inode),
             cast("int", size),
             cast("int", mtime_ns),
-            ctime_ns,
+            cast("int", ctime_ns),
         )
 
 
@@ -139,7 +140,7 @@ def _stat_scheme() -> str | None:
 def _verification_stat(path: Path) -> os.stat_result:
     """Use descriptor change time rather than Windows path creation time."""
     if os.name == "nt":
-        with path.open("rb") as handle:
+        with open_read(path, "rb") as handle:
             return os.fstat(handle.fileno())
     return path.stat()
 
@@ -237,7 +238,7 @@ def digest_file_with_record(
     path: Path,
 ) -> tuple[str, AssetVerificationRecord | None]:
     """Hash one ingest candidate and bind its digest to the same descriptor."""
-    with path.open("rb") as handle:
+    with open_read(path, "rb") as handle:
         before = _fingerprint(os.fstat(handle.fileno()))
         digest = _hash_handle(handle)
         after_stat = os.fstat(handle.fileno())
@@ -246,10 +247,10 @@ def digest_file_with_record(
         return digest, verification_record(digest, after_stat)
 
 
-class _ProducedAssetFile(io.FileIO):
+class _ProducedAssetFile(io.BufferedReader):
     def __init__(self, path: Path, lease: ProducedScratchLease) -> None:
         self._lease = lease
-        super().__init__(path, "rb")
+        super().__init__(open_read(path, "rb", buffering=0))
 
     def close(self) -> None:
         try:
@@ -273,16 +274,12 @@ def open_verified(
     this interpreter (missing blake3) - never a silent downgrade.
     Managed produced bytes hold an OS-backed read lease until the handle closes,
     independently of the invocation that originally published them."""
-    # Older Windows records lack a change stamp. Preserve reads by hashing
-    # their descriptors, never by trusting the old metadata as a proof.
-    if record is not None and record.scheme == "windows-v1":
-        record = None
     lease = hold_produced_asset_read(path)
     try:
         handle = (
-            path.open("rb")
+            open_read(path, "rb")
             if lease is None
-            else cast(BinaryIO, io.BufferedReader(_ProducedAssetFile(path, lease)))
+            else cast(BinaryIO, _ProducedAssetFile(path, lease))
         )
     except BaseException:
         if lease is not None:

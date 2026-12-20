@@ -31,12 +31,14 @@ from dinkster_library import AsyncLibraryClient, LibraryClient
 from dinkster_server.auth import (
     BROWSER_ORIGINS_KEY,
     Principal,
-    handle_ws_ticket,
     install_auth,
     principal_for,
 )
 from dinkster_server.machines import INSTALL_ACCOUNT_KEY
-from dinkster_server.projects import PROJECTS_KEY, project_request
+from dinkster_server.projects import PROJECTS_KEY, call_project
+from dinkster_shared_routes.projects import PROJECT_CALL_KEY
+from dinkster_shared_routes.projects import routes as project_routes
+from dinkster_store.http_endpoints import Routes, install_routes
 
 from dinkster.account import (
     AccountError,
@@ -49,6 +51,7 @@ from dinkster.account_api import add_account_routes
 from dinkster.cli import main
 from dinkster.services import resolve_services
 from tests.async_scenarios import run_scenario
+from tests.project_routes import add_library_project_routes
 
 PROJECT = "89790f18-fdad-4f48-bf67-823fdddb89da"
 MACHINE_CLIENT = "native-machine-client"
@@ -387,7 +390,8 @@ def test_run_credentials_stay_project_bound_and_cannot_survive_new_consent(ident
     other = "c660f30c-c170-4312-a08a-542d6ce39e93"
     identity["project_tokens"] = {PROJECT: "film-bearer", other: "other-bearer"}
     identity["gateway_lifetime"] = 1
-    film = {"issuer": identity["base"], "id": PROJECT}
+    film = session.project_link(PROJECT)
+    assert film == {"issuer": identity["base"], "id": PROJECT, "displayName": "My project"}
     second = {"issuer": identity["base"], "id": other}
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(lambda item: session.prepare_run(*item), (("film", film), ("other", second))))
@@ -517,7 +521,6 @@ def test_server_run_credentials_use_library_links_and_settle_all_terminal_states
     )
     from dinkster_server import create_app
     from dinkster_server.library import run_owned_thread
-    from dinkster_server.projects import add_project_routes
     from dinkster_values import TypeRegistry, register_core_types
     from dinkster_workers import InProcessWorker, current_execution_context
 
@@ -586,7 +589,7 @@ def test_server_run_credentials_use_library_links_and_settle_all_terminal_states
             prepare_remote_run=prepare,
             finish_remote_run=finish,
         )
-        add_project_routes(app, tmp_path / "library", engine_version="0.0.17")
+        add_library_project_routes(app, tmp_path / "library", engine_version="0.0.17")
         async with TestClient(TestServer(app)) as client:
             helper = app[PROJECTS_KEY]
             for local, remote in (("film", PROJECT), ("other", other)):
@@ -1273,7 +1276,7 @@ async def _browser_account_native_flow(identity, tmp_path):
     async def who(request):
         return web.json_response({"principal": principal_for(request).principal_id})
 
-    async def events(request):
+    async def events(request, **_):
         socket = web.WebSocketResponse()
         await socket.prepare(request)
         async for _ in socket:
@@ -1284,8 +1287,11 @@ async def _browser_account_native_flow(identity, tmp_path):
         return socket
 
     app.router.add_get("/who", who)
-    app.router.add_get("/api/events", events)
-    app.router.add_post("/api/auth/ws-ticket", handle_ws_ticket)
+    probe = Routes("probe")
+    probe.get("/api/events", audience={"frontend"}, capability="jobs:read", socket_ticket=True)(
+        events
+    )
+    install_routes(app, probe)
     async with TestClient(TestServer(app)) as client:
         out = await client.get("/api/account")
         assert await out.json() == {
@@ -1303,7 +1309,10 @@ async def _browser_account_native_flow(identity, tmp_path):
         assert pending["signIn"] == {"state": "pending"}
         choices = await client.get("/api/account/projects")
         assert choices.status == 409
-        assert await choices.json() == {"error": "account-sign-in-pending"}
+        assert await choices.json() == {
+            "error": "account-sign-in-pending",
+            "message": "Finish account sign-in before changing projects.",
+        }
         code = await client.post("/api/account/sign-in/code")
         assert code.status == 409
         fields = parse_qs(urlsplit(pending["authorizationUrl"]).query)
@@ -1420,7 +1429,10 @@ async def _browser_account_native_flow(identity, tmp_path):
             identity["profile_denied"] = True
             unavailable = await client.get("/api/account")
             assert unavailable.status == 503
-            assert await unavailable.json() == {"error": "account-status-unavailable"}
+            assert await unavailable.json() == {
+                "error": "account-status-unavailable",
+                "message": "Cannot read account status. Try again.",
+            }
         await asyncio.to_thread(
             session.prepare_run, "browser-run", {"issuer": identity["base"], "id": PROJECT}
         )
@@ -1451,7 +1463,10 @@ async def _browser_account_native_flow(identity, tmp_path):
                 "/api/events", params={"ticket": ticket}, headers={"Upgrade": "websocket"}
             )
             assert old_ticket.status == 401
-            assert await old_ticket.json() == {"error": "account-session-ended"}
+            assert await old_ticket.json() == {
+                "error": "account-session-ended",
+                "message": "Authorization refused: account-session-ended.",
+            }
         assert not session.state_path.exists()
         assert not session.token_path.exists()
         if not legacy:
@@ -1497,7 +1512,10 @@ async def _browser_account_native_flow(identity, tmp_path):
                     session.state_path.write_text(json.dumps(invalid))
                     refused = await client.get("/who")
                     assert refused.status == 401
-                    assert await refused.json() == {"error": "account-session-ended"}
+                    assert await refused.json() == {
+                        "error": "account-session-ended",
+                        "message": "The account session ended. Sign in again.",
+                    }
                     # A later valid native state cannot revive a revoked browser binding.
                     session.state_path.write_text(json.dumps(state))
                     status = await (await client.get("/api/account")).json()
@@ -1589,7 +1607,11 @@ def test_cli_account_link_changes_only_the_named_library_project(
         assert command("link-project", account="ffffffff-ffff-4fff-bfff-ffffffffffff") == 1
         assert command("link-project") == 0
         linked = cast(dict, library.call("projects.get", id="film")["project"])
-        assert linked["accountProject"] == {"issuer": identity["base"], "id": PROJECT}
+        assert linked["accountProject"] == {
+            "issuer": identity["base"],
+            "id": PROJECT,
+            "displayName": "My project",
+        }
         assert linked["revision"] == 2
         assert command("unlink-project") == 1
         assert library.call("projects.get", id="film")["project"] == linked
@@ -1639,11 +1661,21 @@ def test_account_project_link_is_sanitized_authorized_and_revision_guarded(ident
             helper.call("projects.register", id="other")
             helper.call("projects.register", id="deleted")
             helper.call("projects.delete", id="deleted", revision=1)
+            helper.call("projects.register", id="older")
+            old_link = {"issuer": identity["base"], "id": PROJECT}
+            helper.call(
+                "projects.patch", id="older", revision=1, patch={"accountProject": old_link}
+            )
+            assert (
+                cast(dict, helper.call("projects.get", id="older")["project"])["accountProject"]
+                == old_link
+            )
             app = web.Application()
             app[PROJECTS_KEY] = AsyncLibraryClient(helper)
             install_auth(app, Auth())
             add_account_routes(app, session)
-            app.router.add_patch("/api/projects/{project}", project_request)
+            app[PROJECT_CALL_KEY] = call_project
+            install_routes(app, project_routes)
             headers = {"Authorization": "Bearer operator"}
             async with TestClient(TestServer(app), headers=headers) as client:
                 for token, expected in (("unknown", 401), ("agent", 403), ("editor", 403)):
@@ -1666,15 +1698,24 @@ def test_account_project_link_is_sanitized_authorized_and_revision_guarded(ident
                 assert choices["projects"][-1] == {"id": PROJECT, "displayName": "My project"}
                 assert all(set(row) == {"id", "displayName"} for row in choices["projects"])
                 assert response.headers["Cache-Control"] == "no-store"
+                remembered = {**old_link, "displayName": "My project"}
+                assert (
+                    cast(dict, helper.call("projects.get", id="older")["project"])["accountProject"]
+                    == remembered
+                )
                 identity["project_extra"]["display_name"] = " \t"
                 response = await client.get("/api/account/projects")
                 assert (await response.json())["projects"][-1]["displayName"] is None
+                assert (
+                    cast(dict, helper.call("projects.get", id="older")["project"])["accountProject"]
+                    == remembered
+                )
+                identity["project_extra"]["display_name"] = "My project"
                 path = "/api/account/projects/film"
                 for body in (
                     {},
                     {"revision": True, "accountProject": PROJECT},
                     {"revision": 1, "accountProject": "not-a-uuid"},
-                    {"revision": 1, "accountProject": PROJECT, "issuer": "https://wrong.test"},
                 ):
                     assert (await client.put(path, json=body)).status == 400
                 unknown = "ffffffff-ffff-4fff-bfff-ffffffffffff"
@@ -1696,23 +1737,50 @@ def test_account_project_link_is_sanitized_authorized_and_revision_guarded(ident
                     },
                 )
                 assert direct.status == 400
-                response = await client.put(path, json={"revision": 1, "accountProject": PROJECT})
+                response = await client.put(
+                    path,
+                    json={"revision": 1, "accountProject": PROJECT, "issuer": "https://wrong.test"},
+                )
                 assert response.status == 200
                 linked = (await response.json())["project"]
-                assert linked["accountProject"] == {"issuer": identity["base"], "id": PROJECT}
+                assert linked["accountProject"] == remembered
                 assert linked["revision"] == 2
                 other = cast(dict, helper.call("projects.get", id="other")["project"])
                 assert other["accountProject"] is None
                 assert not session.token_path.exists()
+                identity["project_extra"]["display_name"] = "Renamed studio"
+                response = await client.get("/api/account/projects")
+                assert response.status == 200
+                assert (await response.json())["projects"][-1]["displayName"] == "Renamed studio"
+                linked = cast(dict, helper.call("projects.get", id="film")["project"])
+                renamed = {**old_link, "displayName": "Renamed studio"}
+                assert linked["accountProject"] == renamed
+                assert linked["revision"] == 3
+                assert (
+                    cast(dict, helper.call("projects.get", id="older")["project"])["accountProject"]
+                    == renamed
+                )
+                await client.get("/api/account/projects")
+                assert helper.call("projects.get", id="film")["project"] == linked
+                retargeted = helper.call(
+                    "projects.patch",
+                    id="older",
+                    revision=4,
+                    patch={"accountProject": {"id": unknown}},
+                )
+                assert cast(dict, retargeted["project"])["accountProject"] == {
+                    "issuer": identity["base"],
+                    "id": unknown,
+                }
                 stale = await client.put(path, json={"revision": 1, "accountProject": None})
                 assert stale.status == 409
                 await asyncio.to_thread(session.logout)
                 unavailable = await client.put(
-                    path, json={"revision": 2, "accountProject": PROJECT}
+                    path, json={"revision": 3, "accountProject": PROJECT}
                 )
                 assert unavailable.status == 503
                 assert helper.call("projects.get", id="film")["project"] == linked
-                response = await client.put(path, json={"revision": 2, "accountProject": None})
+                response = await client.put(path, json={"revision": 3, "accountProject": None})
                 assert response.status == 200
                 assert (await response.json())["project"]["accountProject"] is None
                 assert not session.state_path.exists()
@@ -1738,7 +1806,10 @@ def test_unconfigured_account_routes_do_not_offer_sign_in():
             }
             response = await client.post("/api/account/sign-in", json={})
             assert response.status == 409
-            assert await response.json() == {"error": "account-unavailable"}
+            assert await response.json() == {
+                "error": "account-unavailable",
+                "message": "Account sign-in is not configured for this engine.",
+            }
 
     run_scenario(scenario())
 

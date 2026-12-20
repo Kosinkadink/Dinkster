@@ -21,16 +21,24 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
+from typing import cast
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 
 import pytest
 import zstandard
-from dinkster_assets import AssetRef, AssetVault, LibraryStore, digest_bytes
+from dinkster_assets import AssetRef, AssetVault, digest_bytes
 from dinkster_registry import Lockfile
 from dinkster_store import object_path
 from dinkster_supervisor.environment_artifacts import acquire_sources, discover
-from dinkster_supervisor.environment_state import Journal, content_digest, writer_lock
+from dinkster_supervisor.environment_state import (
+    Journal,
+    content_digest,
+    writer_lock,
+)
+from dinkster_supervisor.environment_state import (
+    preparation_progress as _ORIG_PREPARATION_PROGRESS,
+)
 from supervisor_subprocess import run as run_with_diagnostics
 from test_environment_artifacts import _artifact, _json, _mirror, _release_sources, _wheel_payload
 from test_environment_generations import _assert_shared, _workspace_tree
@@ -44,7 +52,7 @@ from tests.fixtures.environments.build import read_channel
 pytestmark = pytest.mark.usefixtures("signed_channels")
 
 
-def _run(root: Path, *arguments: str, timeout: float = 120) -> tuple[int, dict]:
+def _run_subprocess(root: Path, *arguments: str, timeout: float = 120) -> tuple[int, dict]:
     command = [
         sys.executable,
         "-m",
@@ -96,6 +104,41 @@ runpy.run_module("dinkster_supervisor.environment", run_name="__main__")
     assert document["format"] == "dinkster.environment-result/1"
     assert document["root"] == str(root)
     return result.returncode, document
+
+
+def _run(root: Path, *arguments: str, timeout: float = 120) -> tuple[int, dict]:
+    if os.environ.get("DINKSTER_TEST_FORBID_RESOLUTION"):
+        return _run_subprocess(root, *arguments, timeout=timeout)
+    from contextlib import ExitStack, redirect_stderr, redirect_stdout
+
+    from dinkster_supervisor import environment
+
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    with ExitStack() as stack:
+        attr = "preparation_progress"
+        for mod in tuple(sys.modules.values()):
+            if getattr(mod, "__name__", "").startswith("dinkster_supervisor.") and hasattr(
+                mod, attr
+            ):
+                current = getattr(mod, attr)
+                if current is not _ORIG_PREPARATION_PROGRESS:
+                    setattr(mod, attr, _ORIG_PREPARATION_PROGRESS)
+                    stack.callback(setattr, mod, attr, current)
+        stack.enter_context(redirect_stdout(stdout_buf))
+        stack.enter_context(redirect_stderr(stderr_buf))
+        try:
+            environment.main(["--root", str(root), *arguments, "--json"])
+        except SystemExit as exited:
+            returncode = exited.code if isinstance(exited.code, int) else 1
+        else:
+            returncode = 0
+    raw = stdout_buf.getvalue()
+    assert raw, stderr_buf.getvalue()
+    document = json.loads(raw)
+    assert document["format"] == "dinkster.environment-result/1"
+    assert document["root"] == str(root)
+    return returncode, document
 
 
 def test_library_api_impact_lists_only_affected_local_records(
@@ -180,23 +223,19 @@ def test_library_list_pages_without_environment_changes_and_reaps_helper(
             ]
         ),
     )
-    code, first = _run(root, "library-list", "projects", "--limit", "2")
+    code, first = _run_subprocess(root, "library-list", "projects", "--limit", "2")
     assert code == 0
     assert [item["id"] for item in first["library"]["items"]] == ["apples", "default"]
     assert first["library"]["cursor"] == "default"
     assert not pid_exists(int(pid_file.read_text()))
-    code, last = _run(
+    code, last = _run_subprocess(
         root, "library-list", "projects", "--limit", "2", "--cursor", first["library"]["cursor"]
     )
     assert code == 0
     assert [item["id"] for item in last["library"]["items"]] == ["zebra"]
     assert last["library"]["cursor"] is None
     assert not pid_exists(int(pid_file.read_text()))
-    database = library / "library.sqlite"
-    assert not database.exists()
-    store = LibraryStore(database)
-    ownership = []
-    try:
+    with LibraryClient(library) as helper:
         for scope, project, count in (
             ("local", "apples", 3),
             ("local", "zebra", 1),
@@ -204,28 +243,38 @@ def test_library_list_pages_without_environment_changes_and_reaps_helper(
         ):
             for index in range(count):
                 name = f"{scope}-{project}-{index}"
-                record = store.create(
-                    scope, name, digest_bytes(name.encode()), "application/x-dinkster-workflow+json"
+                helper.call(
+                    "records.create",
+                    scope=scope,
+                    project=project,
+                    record={
+                        "name": name,
+                        "digest": digest_bytes(name.encode()),
+                        "mediaType": "application/x-dinkster-workflow+json",
+                    },
                 )
-                ownership.append((scope, project, record.id))
                 asset = AssetRef(
                     digest_bytes((name + "-image").encode()), name + ".png", 19, "image/png"
                 )
-                store.record_asset(
-                    scope,
-                    asset,
-                    original_name=asset.name,
-                    kind="media/image",
-                    origin={"kind": "upload"},
-                    project=project,
-                    created=index + 1,
+                helper.call(
+                    "assets.record",
+                    scope=scope,
+                    observation={
+                        "id": hashlib.sha256(name.encode()).hexdigest()[:32],
+                        "asset": asset.to_wire(),
+                        "originalName": asset.name,
+                        "kind": "media/image",
+                        "origin": {"kind": "upload"},
+                        "project": project,
+                        "created": index + 1,
+                    },
                 )
-    finally:
-        store.close()
-    with LibraryClient(library) as helper:
-        for scope, project, identifier in ownership:
-            helper.call("workflows.record", scope=scope, id=identifier, project=project, revision=0)
-    original_database = database.read_bytes()
+        original_changes = helper.call("changes")
+
+    def unchanged() -> bool:
+        with LibraryClient(library) as helper:
+            return helper.call("changes") == original_changes
+
     for kind, key in (("workflows", "records"), ("assets", "assets")):
         code, first = _run(root, "library-list", kind, "--project", "apples", "--limit", "2")
         assert code == 0 and len(first["library"][key]) == 2
@@ -245,7 +294,7 @@ def test_library_list_pages_without_environment_changes_and_reaps_helper(
         )
         assert code == 1 and wrong_cursor["status"] == "error"
         assert not pid_exists(int(pid_file.read_text()))
-    assert database.read_bytes() == original_database
+    assert unchanged()
     with closing(sqlite3.connect(library / "records.sqlite")) as connection:
         connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     (library / "records.sqlite").write_bytes(b"not a database")
@@ -258,7 +307,6 @@ def test_library_list_pages_without_environment_changes_and_reaps_helper(
     assert not pid_exists(int(pid_file.read_text()))
     assert list(root.iterdir()) == [legacy]
     assert legacy.read_text() == "legacy configuration must not be migrated while browsing"
-    assert database.read_bytes() == original_database
 
 
 @pytest.mark.parametrize("api", [1, 2, 4, 5])
@@ -270,7 +318,7 @@ def test_explicit_frontend_version_checks_verified_release_api_without_project_w
     api: int,
     version: str,
 ) -> None:
-    from dinkster_supervisor import environment, environment_downloads
+    from dinkster_supervisor import environment, environment_downloads, environment_frontend
 
     mirror, root, store = tmp_path / "mirror", tmp_path / "project", tmp_path / "store"
     _, engine, channel = _mirror(mirror)
@@ -320,8 +368,8 @@ def test_explicit_frontend_version_checks_verified_release_api_without_project_w
         assert locations == ("https://files.pythonhosted.org/packages",)
         return fetch((str(tmp_path),), name, destination, sha, size)
 
-    monkeypatch.setattr(environment_downloads, "read_metadata", metadata)
-    monkeypatch.setattr(environment_downloads, "fetch_artifact", transfer)
+    monkeypatch.setattr(environment_frontend, "read_metadata", metadata)
+    monkeypatch.setattr(environment_frontend, "fetch_artifact", transfer)
     for variable in ("XDG_DATA_HOME", "LOCALAPPDATA"):
         monkeypatch.setenv(variable, str(tmp_path / "user-data"))
     arguments = [
@@ -755,7 +803,7 @@ def managed_git_source_project(tmp_path: Path, monkeypatch, git_server):
             ),
             "nodes/healthy_nodes.py": HEALTHY_NODES + f"\nVALUE = {value}\n",
             "frontend/package.json": '{"version":"0.2.0"}',
-            "frontend/frontend-release.json": '{"engineApi":{"min":1,"max":2}}',
+            "frontend/frontend-release.json": '{"engineApi":{"min":1,"max":3}}',
         }.items():
             tree.add(
                 pygit2.IndexEntry(
@@ -1437,6 +1485,7 @@ def test_managed_git_frontend_uses_verified_ci_assets_and_retains_exact_update(
         environment,
         environment_artifacts,
         environment_downloads,
+        environment_frontend,
         environment_frontend_sources,
     )
     from dinkster_supervisor.environment_state import Generation, interpreter
@@ -1492,7 +1541,7 @@ def test_managed_git_frontend_uses_verified_ci_assets_and_retains_exact_update(
     tree = pygit2.Index()
     for name, payload in {
         "package.json": b'{"version":"0.2.0"}',
-        "frontend-release.json": b'{"engineApi":{"min":1,"max":2}}',
+        "frontend-release.json": b'{"engineApi":{"min":1,"max":3}}',
     }.items():
         tree.add(
             pygit2.IndexEntry(name, repository.create_blob(payload), pygit2.enums.FileMode.BLOB)
@@ -1761,7 +1810,7 @@ asyncio.run(serve())
                         "format": "dinkster.frontend/1",
                         "repository": "Kosinkadink/Dinkster-Frontend",
                         "version": "0.3.0",
-                        "engineApi": {"min": 1, "max": 2},
+                        "engineApi": {"min": 1, "max": 3},
                     }
                 ),
             )
@@ -1786,8 +1835,8 @@ asyncio.run(serve())
                 locations = (str(tmp_path),)
             return download(locations, name, destination, sha, size)
 
-        monkeypatch.setattr(environment_downloads, "read_metadata", metadata)
-        monkeypatch.setattr(environment_downloads, "fetch_artifact", transfer)
+        monkeypatch.setattr(environment_frontend, "read_metadata", metadata)
+        monkeypatch.setattr(environment_frontend, "fetch_artifact", transfer)
         monkeypatch.setattr(environment_artifacts, "fetch_artifact", transfer)
         published_args = [
             "--root",
@@ -2312,7 +2361,7 @@ def test_catalog_uses_common_envelope_and_leaves_prospective_root_absent(
     mirror = tmp_path / "mirror"
     base, _, channel = _mirror(mirror)
     root = tmp_path / "prospective project"
-    code, result = _run(root, "catalog", "--channel", "nightly", "--mirror", str(mirror))
+    code, result = _run_subprocess(root, "catalog", "--channel", "nightly", "--mirror", str(mirror))
     assert code == 0
     assert result["operation"] == "catalog"
     assert result["plan"] == []
@@ -4144,7 +4193,6 @@ def test_update_workflow_plan_uses_core_adapter_without_mutating_project_or_cach
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bound_library: bool
 ):
     from dinkster_library import LibraryClient
-    from dinkster_library._helper_locks import stopped_cutover
 
     for variable in ("XDG_DATA_HOME", "LOCALAPPDATA"):
         monkeypatch.setenv(variable, str(tmp_path / "user-data"))
@@ -4201,17 +4249,20 @@ def test_update_workflow_plan_uses_core_adapter_without_mutating_project_or_cach
     with vault.writer(identity) as writer:
         writer.write(data)
         writer.commit()
-    library = LibraryStore(library_root / "library.sqlite")
-    try:
-        record = library.create(
-            "local", "Workflow", identity, "application/x-dinkster-workflow+json"
+    with LibraryClient(library_root) as helper:
+        record = cast(
+            "dict[str, object]",
+            helper.call(
+                "records.create",
+                scope="local",
+                record={
+                    "name": "Workflow",
+                    "digest": identity,
+                    "mediaType": "application/x-dinkster-workflow+json",
+                },
+            )["record"],
         )
-    finally:
-        library.close()
-    stopped_cutover(library_root)
-    with LibraryClient(library_root):
-        pass
-    settings["workflows"] = [{"scope": "local", "id": record.id}]
+    settings["workflows"] = [{"scope": "local", "id": record["id"]}]
     (root / "environment.json").write_text(json.dumps(settings))
     before = snapshot()
     code, combined = _run(root, "update", "--plan")

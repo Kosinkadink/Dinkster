@@ -17,13 +17,13 @@ from typing import Literal, NamedTuple, cast
 
 from aiohttp import web
 from cryptography.fernet import Fernet, InvalidToken
-from dinkster_graph import Graph, RegionNode, elaborate_graph
-from dinkster_graph.model import top_level_node_id
+from dinkster_graph import Graph, RegionNode, elaborate_graph, resolve_hierarchical_placement
 from dinkster_protocol import AccountSecretResolver, MachineIdentity
 from dinkster_schema import NodeSchema
 from dinkster_schema.model import SECRET_NAME_PATTERN
+from dinkster_store.primitives import open_sqlite
 
-from .auth import Principal, principal_for
+from .auth import Principal
 from .machines import MachineTrustStore
 
 SECRETS_KEY: web.AppKey[SecretStore] = web.AppKey("secrets")
@@ -176,7 +176,7 @@ class SecretStore:
                 os.fchmod(descriptor, 0o600)
         finally:
             os.close(descriptor)
-        connection = sqlite3.connect(path)
+        connection = open_sqlite(path)
         connection.execute(
             "CREATE TABLE IF NOT EXISTS credentials "
             "(owner TEXT NOT NULL, name TEXT NOT NULL, value BLOB NOT NULL, "
@@ -214,7 +214,7 @@ class SecretStore:
         self.check_name(name)
         with self._lock:
             try:
-                own = self._get("account:" + principal.principal_id, name)
+                own = self._get("account:" + principal.authority_id, name)
                 deployment = (
                     self._get("deployment", name)
                     if principal.is_operator or principal.allows("secrets:use")
@@ -244,7 +244,7 @@ class SecretStore:
 
     def names(self, principal: Principal) -> list[str]:
         """List only entries this account may resolve, without reading values."""
-        owners = ["account:" + principal.principal_id]
+        owners = ["account:" + principal.authority_id]
         if principal.is_operator or principal.allows("secrets:use"):
             owners.append("deployment")
         with self._lock:
@@ -336,7 +336,7 @@ class SecretStore:
                         refusal := self._worker_refusal(
                             principal,
                             node.node_type,
-                            (placement or {}).get(top_level_node_id(path)),
+                            resolve_hierarchical_placement(placement or {}, path),
                             cast("str | None", name),
                             approved or {},
                             unproven,
@@ -457,7 +457,7 @@ class SecretStore:
             raise PermissionError("Only an administrator can change deployment secrets")
         if value is not None and (not isinstance(value, str) or not value or len(value) > 8192):
             raise SecretStoreError("Enter a secret of at most 8192 characters")
-        owner = "deployment" if scope == "deployment" else "account:" + principal.principal_id
+        owner = "deployment" if scope == "deployment" else "account:" + principal.authority_id
         with self._lock:
             try:
                 if self._root is None:
@@ -489,66 +489,9 @@ class SecretStore:
 
 
 def add_secret_routes(app: web.Application, store: SecretStore) -> None:
+    from dinkster_store.http_endpoints import install_routes
+
+    from .routes.identity import secret_routes
+
     app[SECRETS_KEY] = store
-
-    async def secret(request: web.Request) -> web.Response:
-        principal = principal_for(request)
-        name = request.match_info["name"]
-        try:
-            if request.method == "PUT":
-                raw: object = await request.json()
-                if not isinstance(raw, dict):
-                    raise SecretStoreError("Provide a value and optional scope")
-                body = cast("dict[str, object]", raw)
-                if set(body) - {"value", "scope"} or "value" not in body:
-                    raise SecretStoreError("Provide a value and optional scope")
-                scope = body.get("scope", "account")
-                if scope not in ("account", "deployment"):
-                    raise SecretStoreError("Choose Your account or Deployment")
-                await asyncio.to_thread(
-                    store.write,
-                    principal,
-                    name,
-                    body["value"],
-                    scope=scope,
-                )
-            elif request.method == "DELETE":
-                scope = request.query.get("scope", "account")
-                if scope not in ("account", "deployment"):
-                    raise SecretStoreError("Choose Your account or Deployment")
-                await asyncio.to_thread(store.write, principal, name, None, scope=scope)
-            status = await asyncio.to_thread(store.status, principal, name)
-            status["canManageDeployment"] = principal.is_operator
-        except PermissionError:
-            return web.json_response(
-                {"error": "Secret access is not permitted"},
-                status=403,
-                headers={"Cache-Control": "no-store"},
-            )
-        except (ValueError, UnicodeError):
-            return web.json_response(
-                {"error": "Cannot access secret. Try again"},
-                status=400,
-                headers={"Cache-Control": "no-store"},
-            )
-        return web.json_response(status, headers={"Cache-Control": "no-store"})
-
-    async def names(request: web.Request) -> web.Response:
-        principal = principal_for(request)
-        try:
-            available = await asyncio.to_thread(store.names, principal)
-        except SecretStoreError:
-            return web.json_response(
-                {"error": "Cannot access secret. Try again"},
-                status=503,
-                headers={"Cache-Control": "no-store"},
-            )
-        return web.json_response(
-            {"names": available, "canManageDeployment": principal.is_operator},
-            headers={"Cache-Control": "no-store"},
-        )
-
-    app.router.add_get("/api/secrets", names)
-    app.router.add_get("/api/secrets/{name}", secret)
-    app.router.add_put("/api/secrets/{name}", secret)
-    app.router.add_delete("/api/secrets/{name}", secret)
+    install_routes(app, secret_routes)

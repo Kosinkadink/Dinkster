@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
 import sqlite3
 import struct
@@ -12,13 +11,14 @@ import wave
 import zlib
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import closing, nullcontext, suppress
+from fractions import Fraction
 from io import BytesIO
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from typing import cast
 
 import pytest
-from aiohttp import web
+from aiohttp import StreamReader, web
 from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 from dinkster_assets import (
     AssetError,
@@ -45,6 +45,8 @@ from dinkster_server.library import (
     handle_media_upload,
     require_asset_read,
 )
+from dinkster_server.routes.assets import UploadQuery
+from dinkster_store.http_endpoints import EndpointError, StreamBody
 from dinkster_values import TypeRegistry, register_core_types
 from dinkster_workers import InProcessWorker
 from multidict import MultiDict, MultiDictProxy
@@ -778,12 +780,12 @@ def test_verified_mount_sources_grant_only_local_bytes(tmp_path: Path) -> None:
                 json={
                     "path": str(root / "foreign.txt"),
                     "project": "default",
-                    "scope": "shared:board:film",
+                    "scope": "shared",
                 },
             )
             assert response.status == 200
             assert (await response.json())["status"] == "resolved"
-            for scope in ("local", "shared:board:film"):
+            for scope in ("local", "shared"):
                 response = await client.get(f"/api/assets/{digest_bytes(foreign)}?scope={scope}")
                 assert response.status == 404
             for data in (scanned, selected):
@@ -791,7 +793,7 @@ def test_verified_mount_sources_grant_only_local_bytes(tmp_path: Path) -> None:
                 response = await client.get(f"/api/assets/{digest}")
                 assert response.status == 200
                 assert await response.read() == data
-                response = await client.get(f"/api/assets/{digest}?scope=shared:board:film")
+                response = await client.get(f"/api/assets/{digest}?scope=shared")
                 assert response.status == 404
             replacement = b"changed bytes require a fresh verified scan"
             (root / "scanned.txt").write_bytes(replacement)
@@ -962,7 +964,14 @@ def test_media_upload_repeated_cancellation_waits_for_spool_write_before_cleanup
             real_spool(temporary, hasher, chunk)
 
         monkeypatch.setattr(library_module, "_spool_media_upload_chunk", blocked_spool)
-        task = asyncio.create_task(handle_media_upload(cast(web.Request, Request(library))))
+        request = Request(library)
+        task = asyncio.create_task(
+            handle_media_upload(
+                cast(web.Request, request),
+                UploadQuery(scope="local", kind="media/image", name="cancel.png"),
+                StreamBody(cast(StreamReader, request.content), request.content_length),
+            )
+        )
         try:
             assert await asyncio.to_thread(entered.wait, 5)
             task.cancel()
@@ -1350,16 +1359,14 @@ def test_media_ingest_auth_scope_idempotence_and_canonical_response(
             missing = await client.post(path, data=_png(), headers=_media_headers("image/png"))
             assert missing.status == 401
             assert await missing.json() == {
-                "error": {
-                    "code": "asset.media.authentication_required",
-                    "message": "a valid Bearer credential is required",
-                }
+                "error": "authentication-required",
+                "message": "a valid Bearer credential is required",
             }
             denied = await client.post(
                 path, data=_png(), headers=_media_headers("image/png", "none")
             )
             assert denied.status == 403
-            assert (await denied.json())["error"]["code"] == "asset.media.capability_required"
+            assert (await denied.json())["error"] == "capability-required"
             wrong_scope = await client.post(
                 _media_path("b", "media/image", "portrait.png"),
                 data=_png(),
@@ -1367,10 +1374,8 @@ def test_media_ingest_auth_scope_idempotence_and_canonical_response(
             )
             assert wrong_scope.status == 403
             assert await wrong_scope.json() == {
-                "error": {
-                    "code": "asset.media.scope_forbidden",
-                    "message": "scope b does not grant assets:write",
-                }
+                "error": "asset-media-scope-forbidden",
+                "message": "scope b does not grant assets:write",
             }
             generic_wrong_scope = await client.post(
                 "/api/assets",
@@ -1380,7 +1385,8 @@ def test_media_ingest_auth_scope_idempotence_and_canonical_response(
             )
             assert generic_wrong_scope.status == 403
             assert await generic_wrong_scope.json() == {
-                "error": "scope b does not grant assets:write"
+                "error": "forbidden",
+                "message": "scope b does not grant assets:write",
             }
             assert library.vault.digests() == []
             catalog_wrong_scope = await client.get(
@@ -1550,7 +1556,10 @@ def test_digest_reads_require_a_grant_in_the_authorized_scope(tmp_path: Path) ->
                             headers={**denied_headers, **extra},
                         )
                         assert denied.status == 404, (kind, actor, suffix, await denied.read())
-                        assert await denied.json() == {"error": "asset not held here"}
+                        assert await denied.json() == {
+                            "error": "not-found",
+                            "message": "asset not held here",
+                        }
                         assert "ETag" not in denied.headers
                     missing = await client.get(
                         "/api/assets/availability",
@@ -1570,11 +1579,10 @@ def test_digest_reads_require_a_grant_in_the_authorized_scope(tmp_path: Path) ->
                         headers=denied_headers,
                     )
                     assert profile.status == 404
-                    assert await profile.json() == {"error": "asset not held here"}
-                    listing = await client.get(
-                        "/assets", params={"scope": "b"}, headers=denied_headers
-                    )
-                    assert digest not in (await listing.json())["digests"]
+                    assert await profile.json() == {
+                        "error": "not-found",
+                        "message": "asset not held here",
+                    }
 
                 queue_request = make_mocked_request(
                     "POST", "/api/jobs?scope=a&scope=a", app=client.app
@@ -1640,15 +1648,16 @@ def test_digest_reads_require_a_grant_in_the_authorized_scope(tmp_path: Path) ->
 
 
 def test_project_facts_require_scopes_and_skip_unreadable_workflows(tmp_path: Path) -> None:
-    from dinkster_library import AsyncLibraryClient
+    from dinkster_library import AsyncLibraryClient, LibraryClient
     from dinkster_library._records import Records
-    from dinkster_server.projects import PROJECTS_KEY, project_request
+    from dinkster_server.projects import PROJECTS_KEY, call_project
+    from dinkster_shared_routes.projects import PROJECT_CALL_KEY
+    from dinkster_shared_routes.projects import routes as project_routes
+    from dinkster_store.http_endpoints import install_routes
 
     async def scenario() -> None:
         capabilities = frozenset({"assets:read", "assets:write"})
-        library = ServerLibrary(
-            AssetVault(tmp_path / "vault"), LibraryStore(tmp_path / "library.sqlite")
-        )
+        library = ServerLibrary(AssetVault(tmp_path / "vault"), LibraryStore(helper))
         data = json.dumps(
             {
                 "format": "dinkster-workflow",
@@ -1686,7 +1695,8 @@ def test_project_facts_require_scopes_and_skip_unreadable_workflows(tmp_path: Pa
             ),
         )
         app[PROJECTS_KEY] = cast("AsyncLibraryClient", InProcessProjects())
-        app.router.add_get("/api/projects/{project}/needs", project_request)
+        app[PROJECT_CALL_KEY] = call_project
+        install_routes(app, project_routes)
         b = {"Authorization": "Bearer b"}
         both = {"Authorization": "Bearer both"}
         try:
@@ -1728,7 +1738,7 @@ def test_project_facts_require_scopes_and_skip_unreadable_workflows(tmp_path: Pa
                 ).status == 200
                 cached = records.dispatch("workflows.get", {"scope": "b", "id": record.id})
                 assert cached["facts"] is not None
-                with sqlite3.connect(tmp_path / "library.sqlite") as connection:
+                with sqlite3.connect(tmp_path / "records.sqlite") as connection:
                     connection.execute(
                         "DELETE FROM media_grants WHERE scope = ? AND digest = ?", ("b", digest)
                     )
@@ -1760,25 +1770,18 @@ def test_project_facts_require_scopes_and_skip_unreadable_workflows(tmp_path: Pa
         finally:
             records.close()
 
-    run_scenario(scenario())
+    with LibraryClient(tmp_path) as helper:
+        run_scenario(scenario())
 
 
-@pytest.mark.parametrize("helper_list", (False, True))
-def test_library_metadata_reads_require_the_record_scope(tmp_path: Path, helper_list: bool) -> None:
-    from dinkster_library import AsyncLibraryClient
-    from dinkster_library._records import Records
-    from dinkster_server.projects import PROJECTS_KEY
+def test_library_metadata_reads_require_the_record_scope(tmp_path: Path) -> None:
+    from dinkster_library import LibraryClient
+    from dinkster_server.projects import add_project_routes
 
     async def scenario() -> None:
         capabilities = frozenset({"assets:read", "assets:write"})
-        library = ServerLibrary(
-            AssetVault(tmp_path / "vault"), LibraryStore(tmp_path / "library.sqlite")
-        )
-        records = Records(tmp_path)
-
-        class InProcessProjects:
-            async def call(self, operation: str, **arguments: object) -> dict[str, object]:
-                return records.dispatch(operation, arguments)
+        helper = LibraryClient(tmp_path)
+        library = ServerLibrary(AssetVault(tmp_path / "vault"), LibraryStore(helper))
 
         app = create_app(
             _media_engine,
@@ -1794,8 +1797,7 @@ def test_library_metadata_reads_require_the_record_scope(tmp_path: Path, helper_
                 }
             ),
         )
-        if helper_list:
-            app[PROJECTS_KEY] = cast("AsyncLibraryClient", InProcessProjects())
+        add_project_routes(app, helper, engine_version="0.0.21")
         headers = {
             token: {"Authorization": "Bearer " + token}
             for token in ("a", "viewer", "b", "both", "local")
@@ -1825,7 +1827,7 @@ def test_library_metadata_reads_require_the_record_scope(tmp_path: Path, helper_
                 for token in ("a", "viewer", "both", "local"):
                     listed = await client.get("/api/library?scope=a", headers=headers[token])
                     assert listed.status == 200, await listed.text()
-                    assert await listed.json() == {"records": [record]}
+                    assert await listed.json() == {"records": [record | {"project": "default"}]}
                     fetched = await client.get(detail + "?scope=a", headers=headers[token])
                     assert fetched.status == 200, await fetched.text()
                     assert await fetched.json() == record
@@ -1848,7 +1850,7 @@ def test_library_metadata_reads_require_the_record_scope(tmp_path: Path, helper_
                     assert refused.status == 404, await refused.text()
                     assert await refused.json() == await missing.json()
         finally:
-            records.close()
+            helper.close()
 
     run_scenario(scenario())
 
@@ -1866,7 +1868,6 @@ def test_library_references_require_independently_granted_bytes(tmp_path: Path) 
         b = {"Authorization": "Bearer b"}
         try:
             for media_type in (
-                "application/x-dinkster-board+json",
                 "application/x-dinkster-workflow+json",
                 "application/octet-stream",
             ):
@@ -1875,7 +1876,7 @@ def test_library_references_require_independently_granted_bytes(tmp_path: Path) 
                 uploaded = await client.post("/api/assets?scope=a", data=private_bytes, headers=a)
                 assert uploaded.status == 201
                 body = {"scope": "b", "name": "Document", "digest": digest, "mediaType": media_type}
-                before = await (await client.get("/api/library?scope=b", headers=b)).json()
+                before = library.store.query("b")
                 refused = await client.post("/api/library", json=body, headers=b)
                 assert refused.status == 404, await refused.text()
                 missing = await client.post(
@@ -1883,7 +1884,7 @@ def test_library_references_require_independently_granted_bytes(tmp_path: Path) 
                 )
                 assert missing.status == 404
                 assert await missing.json() == await refused.json()
-                assert await (await client.get("/api/library?scope=b", headers=b)).json() == before
+                assert library.store.query("b") == before
                 assert not library.store.has_asset_grant("b", digest)
 
                 own_bytes = ("own " + media_type).encode()
@@ -1921,16 +1922,11 @@ def test_library_references_require_independently_granted_bytes(tmp_path: Path) 
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize(
-    "document_kind", ("board", "board card value", "image", "workflow", "workflow value source")
-)
+@pytest.mark.parametrize("document_kind", ("workflow", "workflow value source"))
 def test_shared_documents_admit_only_exact_scope_asset_grants(
     tmp_path: Path, document_kind: str
 ) -> None:
     from copy import deepcopy
-
-    from tests.test_collab import board_snapshot
-    from tests.test_image_document_adoption import _document
 
     async def scenario() -> None:
         capabilities = frozenset({"assets:read", "assets:write", "sessions:read", "sessions:write"})
@@ -1947,16 +1943,7 @@ def test_shared_documents_admit_only_exact_scope_asset_grants(
         Image.new("RGBA", (2, 1), (11, 57, 133, 255)).save(image, "PNG")
         data = image.getvalue()
         digest = digest_bytes(data)
-        media = {"picture": data, "video": _mp4(), "sound": _wav()}
-        board = board_snapshot()
-        for item in board["items"].values():
-            if "asset" in item:
-                item["asset"]["digest"] = digest_bytes(media[item["kind"]])
-        image_document = _document(data, digest)
-        empty_image = {**image_document, "layers": {}, "rootLayerIds": [], "resources": {}}
         metadata = {"digest": digest_bytes(b"opaque metadata, not an asset reference")}
-        board["items"]["picture"]["asset"]["origin"] = metadata
-        image_document["extensions"] = {"example": metadata}
         empty_workflow = {
             "format": "dinkster-workflow",
             "formatVersion": 1,
@@ -1966,6 +1953,7 @@ def test_shared_documents_admit_only_exact_scope_asset_grants(
                 "main": {
                     "nodes": {
                         "source": {
+                            "id": "source",
                             "type": "example",
                             "metadata": metadata,
                             "values": {"digest": metadata["digest"]},
@@ -1982,25 +1970,7 @@ def test_shared_documents_admit_only_exact_scope_asset_grants(
         source_workflow["graphs"]["main"]["valueSources"] = {
             "shared": {"value": [{"nested": {"digest": digest, "name": "image.png"}}]}
         }
-        card_board = {
-            **board,
-            "items": {
-                "card": {
-                    "id": "card",
-                    "kind": "workflow",
-                    "name": "Card",
-                    "source": {"kind": "library", "recordId": "saved-workflow"},
-                    "values": {"image": {"nested": [{"digest": digest, "name": "image.png"}]}},
-                    "rect": {"x": 0, "y": 0, "width": 340, "height": 240},
-                }
-            },
-            "order": ["card"],
-        }
-        empty_board = {**board, "items": {}, "order": []}
         cases = (
-            ("board", "board", "board-one", board, empty_board),
-            ("board card value", "board", "board-one", card_board, empty_board),
-            ("image", "image", "lineage-1", image_document, empty_image),
             ("workflow", "workflow", "workflow-one", workflow, empty_workflow),
             ("workflow value source", "workflow", "workflow-two", source_workflow, empty_workflow),
         )
@@ -2009,33 +1979,8 @@ def test_shared_documents_admit_only_exact_scope_asset_grants(
             return {"Authorization": f"Bearer {token}"}
 
         try:
-            if document_kind == "image":
-                inline = deepcopy(image_document)
-                inline["formatVersion"] = 2
-                resources = cast("dict[str, dict[str, object]]", inline["resources"])
-                resources["r0"]["inline"] = base64.b64encode(data).decode("ascii")
-                created = await client.post(
-                    "/api/sessions",
-                    json={
-                        "scope": "a",
-                        "documentKind": "image",
-                        "documentId": "lineage-1",
-                        "snapshot": inline,
-                    },
-                    headers=headers("writer"),
-                )
-                assert created.status == 201, await created.text()
-            for payload in media.values():
-                upload = await client.post(
-                    "/api/assets?scope=a", data=payload, headers=headers("a")
-                )
-                assert upload.status == 201
-            if document_kind == "board":
-                for payload in (data, media["video"]):
-                    upload = await client.post(
-                        "/api/assets?scope=b", data=payload, headers=headers("b")
-                    )
-                    assert upload.status == 201
+            upload = await client.post("/api/assets?scope=a", data=data, headers=headers("a"))
+            assert upload.status == 201
             for case, kind, identity, document, empty in cases:
                 if case != document_kind:
                     continue
@@ -2049,7 +1994,10 @@ def test_shared_documents_admit_only_exact_scope_asset_grants(
                     "/api/sessions?scope=a", json=body, headers=headers("both")
                 )
                 assert denied.status == 404, await denied.text()
-                assert await denied.json() == {"error": "asset not held here"}
+                assert await denied.json() == {
+                    "error": "not-found",
+                    "message": "asset not held here",
+                }
                 listed = await client.get("/api/sessions?scope=b", headers=headers("b"))
                 assert await listed.json() == {"sessions": []}
                 no_read = await client.post(
@@ -2083,56 +2031,32 @@ def test_shared_documents_admit_only_exact_scope_asset_grants(
                 clean_op["patch"][0]["value"] = empty
                 clean = await client.post(path + "/ops", json=clean_op, headers=headers("b"))
                 assert clean.status == 200, await clean.text()
-                checkpoint = await client.put(
-                    path + "/snapshot",
-                    json={"revision": 1, "document": document},
-                    headers=headers("b"),
-                )
-                assert checkpoint.status == (400 if kind == "board" else 404), (
-                    await checkpoint.text()
-                )
-                snapshot = await client.get(path + "/snapshot", headers=headers("b"))
-                assert await snapshot.json() == {"revision": 0, "document": empty}
                 # Independently supplied bytes authorize the same reference in B, not A's identity.
-                payload = media["sound"] if document_kind == "board" else data
-                upload = await client.post(
-                    "/api/assets?scope=b", data=payload, headers=headers("b")
-                )
+                upload = await client.post("/api/assets?scope=b", data=data, headers=headers("b"))
                 assert upload.status == 201
                 op["baseRevision"] = 1
                 op["opId"] = "granted"
                 accepted = await client.post(path + "/ops", json=op, headers=headers("b"))
                 assert accepted.status == 200, await accepted.text()
-                # Remove authority out of band so even a matching Board checkpoint
-                # must recheck the grant rather than rely on append admission.
                 with sqlite3.connect(tmp_path / "library.sqlite") as connection:
                     connection.execute(
                         "DELETE FROM media_grants WHERE scope = ? AND digest = ?",
-                        ("b", digest_bytes(payload)),
+                        ("b", digest_bytes(data)),
                     )
-                checkpoint = await client.put(
-                    path + "/snapshot",
-                    json={"revision": 2, "document": document},
-                    headers=headers("b"),
-                )
-                assert checkpoint.status == 404, await checkpoint.text()
-                assert await checkpoint.json() == {"error": "asset not held here"}
-                snapshot = await client.get(path + "/snapshot", headers=headers("b"))
-                assert await snapshot.json() == {"revision": 0, "document": empty}
+                op["baseRevision"] = 2
+                op["opId"] = "revoked"
+                revoked = await client.post(path + "/ops", json=op, headers=headers("b"))
+                assert revoked.status == 404, await revoked.text()
+                assert await revoked.json() == {
+                    "error": "not-found",
+                    "message": "asset not held here",
+                }
                 operations = await client.get(path + "/ops?after=0", headers=headers("b"))
                 assert [item["revision"] for item in (await operations.json())["ops"]] == [1, 2]
-                upload = await client.post(
-                    "/api/assets?scope=b", data=payload, headers=headers("b")
-                )
+                upload = await client.post("/api/assets?scope=b", data=data, headers=headers("b"))
                 assert upload.status == 201
-                checkpoint = await client.put(
-                    path + "/snapshot",
-                    json={"revision": 2, "document": document},
-                    headers=headers("b"),
-                )
-                assert checkpoint.status == 200, await checkpoint.text()
-                snapshot = await client.get(path + "/snapshot", headers=headers("b"))
-                assert await snapshot.json() == {"revision": 2, "document": document}
+                regranted = await client.post(path + "/ops", json=op, headers=headers("b"))
+                assert regranted.status == 200, await regranted.text()
         finally:
             await client.close()
 
@@ -2225,7 +2149,7 @@ def test_latent_ingest_normalizes_integer_digit_limit_to_invalid_input(tmp_path:
                 headers={"Content-Type": "application/x-comfy-latent"},
             )
             assert response.status == 415
-            assert (await response.json())["error"]["code"] == "asset.media.invalid_latent"
+            assert (await response.json())["error"] == "asset-media-invalid-latent"
             assert library.vault.digests() == []
             assert library.latent_reserved_bytes == [0]
             assert not list(library.vault.root.glob(".latent-upload-*"))
@@ -2405,6 +2329,7 @@ def test_chosen_video_has_facts_and_browser_pictures_without_execution(
         stream.pix_fmt = "yuv420p"
         for color in ((220, 20, 10), (20, 210, 30), (10, 30, 220)):
             pixels = np.full((64, 96, 3), color, dtype=np.uint8)
+            pixels[:, :24] = (30, 30, 30)
             for packet in stream.encode(av.VideoFrame.from_ndarray(pixels, format="rgb24")):
                 output.mux(packet)
         for packet in stream.encode():
@@ -2456,9 +2381,180 @@ def test_chosen_video_has_facts_and_browser_pictures_without_execution(
                 frames = list(video.decode(video=0))
                 assert len(frames) == 3
                 assert frames[-1].to_ndarray(format="rgb24")[32, 48, 2] > 180
+            edits = [
+                {"crop": {"x": 24, "y": 16, "width": 48, "height": 32}},
+                {"trim": {"start_time": 1 / 6, "duration": 2 / 6}},
+            ]
+            edited = await client.get(
+                f"/api/assets/{digest}/video", params={"edits": json.dumps(edits)}
+            )
+            assert edited.status == 200
+            assert edited.content_type == "video/mp4"
+            assert edited.headers["ETag"] != playback.headers["ETag"]
+            fragments = []
+            for _ in range(2):
+                streamed = await client.get(
+                    f"/api/assets/{digest}/video",
+                    params={"edits": json.dumps(edits)},
+                    headers={"Accept": "video/mp4;profile=fragmented"},
+                )
+                assert streamed.headers["Content-Type"] == "video/mp4;profile=fragmented"
+                fragments.append(await streamed.read())
+            assert fragments[0] == fragments[1]
+            assert b"moof" in fragments[0] and fragments[0].endswith(b"\x00\x00\x00\x08free")
+            with av.open(BytesIO(fragments[0]), mode="r") as video:
+                green, blue = video.decode(video=0)
+                assert green.to_ndarray(format="rgb24")[8, 8, 1] > 180
+                assert blue.to_ndarray(format="rgb24")[8, 8, 2] > 180
+            with av.open(BytesIO(await edited.read()), mode="r") as video:
+                frames = list(video.decode(video=0))
+                assert len(frames) == 2
+                assert (frames[0].width, frames[0].height) == (48, 32)
+                for frame, channel in zip(frames, (1, 2), strict=True):
+                    pixel = frame.to_ndarray(format="rgb24")[8, 8]
+                    assert pixel[channel] > 180
+                    assert all(value < 60 for at, value in enumerate(pixel) if at != channel)
+            sampled = await client.get(
+                f"/api/assets/{digest}/video",
+                params={
+                    "edits": json.dumps([{"frames": {"pick": {"kind": "every-nth", "nth": 2}}}])
+                },
+            )
+            assert sampled.status == 200
+            assert sampled.headers["ETag"] not in (edited.headers["ETag"], playback.headers["ETag"])
+            with av.open(BytesIO(await sampled.read()), mode="r") as video:
+                frames = list(video.decode(video=0))
+                assert len(frames) == 2
+                # The MP4 encoder quantizes presentation times to its stream ticks.
+                assert frames[1].time_base is not None
+                assert frames[0].pts == 0
+                assert frames[1].pts == round(Fraction(1, 3) / frames[1].time_base)
+                assert frames[0].to_ndarray(format="rgb24")[32, 48, 0] > 180
+                assert frames[1].to_ndarray(format="rgb24")[32, 48, 2] > 180
+            cached = await client.get(
+                f"/api/assets/{digest}/video",
+                params={"edits": json.dumps(edits)},
+                headers={"If-None-Match": edited.headers["ETag"]},
+            )
+            assert cached.status == 304
+            for invalid_edits in ({}, [{"concat": {}}], [{"crop": {}, "trim": {}}], [None]):
+                invalid = await client.get(
+                    f"/api/assets/{digest}/video", params={"edits": json.dumps(invalid_edits)}
+                )
+                assert invalid.status == 400
             for index in (-1, 3, 2**53):
                 invalid = await client.get(f"/api/assets/{digest}/video?frame={index}")
                 assert invalid.status == 400
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
+def test_edited_video_readers_share_progress_before_encoding_finishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster_library import previews
+    from dinkster_values.registry import Rendition
+
+    release = threading.Event()
+    calls = 0
+
+    def render(*args: object, emit: Callable[[bytes], None], **kwargs: object) -> Rendition:
+        nonlocal calls
+        calls += 1
+        emit(b"first")
+        assert release.wait(10)
+        emit(b"last")
+        return Rendition("preview", "video/mp4", b"firstlast")
+
+    monkeypatch.setattr(previews, "file_video_rendition", render)
+
+    async def scenario() -> None:
+        client, _ = await _media_client(tmp_path)
+        try:
+            uploaded = await client.post(
+                _media_path("local", "media/video", "movie.mp4"),
+                data=_mp4(),
+                headers=_media_headers("video/mp4"),
+            )
+            digest = (await uploaded.json())["asset"]["digest"]
+            async with asyncio.timeout(5):
+                readers = [
+                    await client.get(
+                        f"/api/assets/{digest}/video",
+                        params={"edits": json.dumps([{"frames": {"frame_count": 2}}])},
+                        headers={"Accept": "video/mp4;profile=fragmented"},
+                    )
+                    for _ in range(2)
+                ]
+                for reader in readers:
+                    assert await reader.content.readexactly(5) == b"first"
+                readers[0].close()
+                release.set()
+                assert (await readers[1].content.read()).startswith(b"last")
+                assert calls == 1
+        finally:
+            release.set()
+            await client.close()
+
+    run_scenario(scenario())
+
+
+def test_chosen_video_frame_timing_survives_edits_and_cached_reads(tmp_path: Path) -> None:
+    import av
+    import numpy as np
+
+    source = BytesIO()
+    ticks = (0, 80, 310, 360, 920)
+    colors = ((230, 20, 40), (20, 210, 60), (30, 50, 240), (220, 190, 10), (160, 30, 180))
+    with av.open(source, mode="w", format="matroska") as output:
+        stream = cast(av.VideoStream, output.add_stream("ffv1", rate=25))
+        stream.width, stream.height, stream.pix_fmt = 96, 64, "bgr0"
+        stream.time_base = stream.codec_context.time_base = Fraction(1, 1000)
+        for tick, color in zip(ticks, colors, strict=True):
+            frame = av.VideoFrame.from_ndarray(np.full((64, 96, 3), color, np.uint8), "rgb24")
+            frame.pts, frame.time_base = tick, Fraction(1, 1000)
+            for packet in stream.encode(frame):
+                output.mux(packet)
+        for packet in stream.encode():
+            output.mux(packet)
+
+    async def scenario() -> None:
+        client, _library = await _media_client(tmp_path)
+        try:
+            uploaded = await client.post(
+                _media_path("local", "media/video", "irregular.mkv"),
+                data=source.getvalue(),
+                headers=_media_headers("video/x-matroska"),
+            )
+            assert uploaded.status == 201, await uploaded.text()
+            digest = (await uploaded.json())["asset"]["digest"]
+            url = f"/api/assets/{digest}/video"
+            edits = [{"trim": {"start_time": 0.08, "duration": 0.5}}]
+            for selector, operations, index, timestamp, color in (
+                ("2", [], 2, 0.31, colors[2]),
+                ("0.079s", [], 0, 0.0, colors[0]),
+                ("0.08s", [], 1, 0.08, colors[1]),
+                ("1", edits, 1, 0.23, colors[2]),
+                ("0.279s", edits, 1, 0.23, colors[2]),
+                ("0.28s", edits, 2, 0.28, colors[3]),
+            ):
+                params = {"frame": selector, "edits": json.dumps(operations)}
+                for _ in range(2):
+                    response = await client.get(url, params=params)
+                    assert response.status == 200, (
+                        await response.text() if response.status != 200 else ""
+                    )
+                    assert response.headers["X-Dinkster-Frame-Index"] == str(index)
+                    assert float(response.headers["X-Dinkster-Frame-Time"]) == timestamp
+                    with Image.open(BytesIO(await response.read())) as image:
+                        assert image.getpixel((48, 32)) == color
+                    cached = await client.get(
+                        url, params=params, headers={"If-None-Match": response.headers["ETag"]}
+                    )
+                    assert cached.status == 304
+                    assert float(cached.headers["X-Dinkster-Frame-Time"]) == timestamp
         finally:
             await client.close()
 
@@ -2475,7 +2571,7 @@ def test_audio_m4a_upload_rejects_descriptor_free_track(tmp_path: Path) -> None:
                 headers=_media_headers("audio/mp4"),
             )
             assert response.status == 415, await response.text()
-            assert (await response.json())["error"]["code"] == "asset.media.unsupported_media"
+            assert (await response.json())["error"] == "asset-media-unsupported-media"
             assert library.vault.digests() == []
         finally:
             await client.close()
@@ -2510,8 +2606,8 @@ def test_media_ingest_validation_refuses_without_publication(tmp_path: Path) -> 
                 response = await client.post(path, data=data, headers=_media_headers(media_type))
                 assert response.status == status, (path, await response.text())
                 body = await response.json()
-                assert set(body) == {"error"}
-                assert body["error"]["code"].startswith("asset.media.")
+                assert set(body) == {"error", "message"}
+                assert body["error"].startswith("asset-media-")
             assert library.vault.digests() == []
             assert library.store.media_grant("local", digest_bytes(_png()), "media/image") is None
         finally:
@@ -2670,8 +2766,14 @@ def test_default_image_bound_rejects_oversized_content_length_before_reading(
             upload_limits={},
         )
         try:
-            response = await handle_media_upload(cast(web.Request, OversizedRequest(library)))
-            assert response.status == 413
+            request = OversizedRequest(library)
+            with pytest.raises(EndpointError) as refused:
+                await handle_media_upload(
+                    cast(web.Request, request),
+                    UploadQuery(scope="local", kind="media/image", name="big.png"),
+                    StreamBody(cast(StreamReader, request.content), request.content_length),
+                )
+            assert refused.value.status == 413
             assert library.vault.digests() == []
         finally:
             library.store.close()
@@ -2722,17 +2824,21 @@ def test_media_ingest_interruption_and_store_failure_are_atomic(tmp_path: Path) 
             store=LibraryStore(tmp_path / "library.sqlite"),
         )
         request = cast(web.Request, BrokenRequest(library, BrokenContent(), 1))
-        interrupted = await handle_media_upload(request)
-        assert interrupted.status == 400
-        assert isinstance(interrupted.body, bytes)
-        assert b"private/host/path" not in interrupted.body
+        query = UploadQuery(scope="local", kind="media/image", name="x.png")
+        with pytest.raises(EndpointError) as interrupted:
+            await handle_media_upload(request, query, StreamBody(request.content, 1))
+        assert interrupted.value.status == 400
+        assert "private/host/path" not in interrupted.value.message
         assert library.vault.digests() == []
 
-        malformed = await handle_media_upload(
-            cast(web.Request, BrokenRequest(library, MalformedContent(), None))
-        )
-        assert malformed.status == 400
-        assert malformed.body == interrupted.body
+        malformed_request = cast(web.Request, BrokenRequest(library, MalformedContent(), None))
+        with pytest.raises(EndpointError) as malformed:
+            await handle_media_upload(
+                malformed_request, query, StreamBody(malformed_request.content, None)
+            )
+        assert malformed.value.status == 400
+        assert malformed.value.message == interrupted.value.message
+        assert malformed.value.code == interrupted.value.code
         assert library.vault.digests() == []
 
         limited = ServerLibrary(
@@ -2746,8 +2852,9 @@ def test_media_ingest_interruption_and_store_failure_are_atomic(tmp_path: Path) 
             web.Request,
             BrokenRequest(limited, FixedContent(_png()), 1),
         )
-        too_large = await handle_media_upload(misleading)
-        assert too_large.status == 413
+        with pytest.raises(EndpointError) as too_large:
+            await handle_media_upload(misleading, query, StreamBody(misleading.content, 1))
+        assert too_large.value.status == 413
         assert limited.vault.digests() == []
         limited.store.close()
 
@@ -2767,10 +2874,8 @@ def test_media_ingest_interruption_and_store_failure_are_atomic(tmp_path: Path) 
             )
             assert failed.status == 503
             assert await failed.json() == {
-                "error": {
-                    "code": "asset.media.storage_unavailable",
-                    "message": "media storage is unavailable",
-                }
+                "error": "asset-media-storage-unavailable",
+                "message": "media storage is unavailable",
             }
             digest = digest_bytes(_png())
             assert library.vault.resolve(digest) is not None

@@ -11,9 +11,11 @@ without a restart or a control-channel message.
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import sys
+import tempfile
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -21,6 +23,7 @@ from threading import Event
 from typing import cast
 
 import pytest
+from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from dinkster_api.v1 import mount_roots_for_kind
 from dinkster_assets import (
@@ -65,8 +68,30 @@ from dinkster_workers.host import load_pack
 from dinkster.mounts_api import MountService, add_mount_routes
 from tests.async_scenarios import run_scenario
 from tests.platform_support import symlink_or_skip
+from tests.project_routes import add_library_project_routes
 
 STRING = TypeExpr.concrete("STRING")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux native watcher descriptors")
+def test_unused_mount_tables_do_not_hold_native_watchers() -> None:
+    def watchers() -> set[Path]:
+        result: set[Path] = set()
+        for descriptor in Path("/proc/self/fd").iterdir():
+            try:
+                if descriptor.readlink() == Path("anon_inode:inotify"):
+                    result.add(descriptor)
+            except FileNotFoundError:
+                pass
+        return result
+
+    before = watchers()
+    tables = [MountTable() for _ in range(8)]
+    try:
+        assert not watchers() - before
+    finally:
+        for table in tables:
+            table.close()
 
 
 def test_engine_relative_selection_keeps_exact_root_and_project_authority(tmp_path: Path) -> None:
@@ -206,7 +231,6 @@ def test_scan_catalogs_under_mount_namespace(tmp_path: Path) -> None:
 def test_engine_mount_scans_share_helper_hashes_across_aliases_and_libraries(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from dinkster_server.projects import add_project_routes
 
     models = tmp_path / "models"
     seed(
@@ -219,7 +243,8 @@ def test_engine_mount_scans_share_helper_hashes_across_aliases_and_libraries(
     payload = models / "model.bin"
     opened = tmp_path / "payload-reads.txt"
     code = f"""
-import io, os, runpy
+import os, runpy
+import dinkster_library._index as index
 
 class CountedReader:
     def __init__(self, source, name):
@@ -244,7 +269,7 @@ class CountedReader:
             self.recorded = True
         return data
 
-original_open = io.open
+original_open = index.open_read
 
 def counted_open(file, *args, **kwargs):
     source = original_open(file, *args, **kwargs)
@@ -255,7 +280,7 @@ def counted_open(file, *args, **kwargs):
         return CountedReader(source, file)
     return source
 
-io.open = counted_open
+index.open_read = counted_open
 runpy.run_module("dinkster_library", run_name="__main__")
 """
     monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "account"))
@@ -275,7 +300,7 @@ runpy.run_module("dinkster_library", run_name="__main__")
                 resolver=table,
             )
             app = create_app(make_engine, SCHEMAS, library=server_library)
-            add_project_routes(app, library, engine_version="test")
+            add_library_project_routes(app, library, engine_version="test")
             add_mount_routes(app, service)
             async with TestClient(TestServer(app)) as client:
                 for identifier in ("models-upscale", "models-upscaler"):
@@ -523,6 +548,7 @@ def test_missing_directory_is_a_failed_row_not_a_crash(tmp_path: Path) -> None:
         table.scan("gone")
     (row,) = table.descriptors()
     assert row["state"] == "failed"
+    assert row["errorCode"] == "folder-missing"
     assert "unplugged" in str(row["error"])
     # A failed mount serves nothing but stays visible and re-scannable.
     assert table.entries("gone") == ()
@@ -530,6 +556,7 @@ def test_missing_directory_is_a_failed_row_not_a_crash(tmp_path: Path) -> None:
     assert table.scan("gone") == 1
     (row,) = table.descriptors()
     assert row["state"] == "ready"
+    assert "errorCode" not in row
 
 
 # --- the worker snapshot: runtime changes without a restart -------------------
@@ -936,6 +963,11 @@ def test_failed_folder_persistence_preserves_live_and_saved_settings(
 async def make_client(service: MountService) -> TestClient:
     app = create_app(make_engine, SCHEMAS)
     add_mount_routes(app, service)
+
+    async def close_service(app: web.Application) -> None:
+        await service.close()
+
+    app.on_cleanup.append(close_service)
     client = TestClient(TestServer(app))
     await client.start_server()
     return client
@@ -985,18 +1017,27 @@ def test_storage_folder_deletion_requires_operator_and_unused_writable_grant(
                     preview = await response.json()
                     row = preview["folders"][0]
                     assert row["createdByProject"] is None and row["files"] == 2
-                    body = {"revision": preview["revision"], "confirmation": "added"}
-                    assert (await client.delete(url, headers=operator, json=body)).status == 403
+                    body: dict[str, str | int] = {
+                        "revision": preview["revision"],
+                        "confirmation": "added",
+                    }
+                    obsolete = await client.delete(url, headers=operator, json=body)
+                    assert obsolete.status == 400
+                    assert await obsolete.json() == {
+                        "error": "invalid-request",
+                        "message": "'revision' is required",
+                    }
+                    assert (await client.delete(url, headers=operator, params=body)).status == 403
                     helper.call(
                         "folders.grants.patch",
                         revision=body["revision"],
                         patch={"mounts": {"added": {"mode": "readwrite"}}},
                     )
-                    assert (await client.delete(url, headers=operator, json=body)).status == 409
-                    body["revision"] = helper.call("folders.removal.list")["revision"]
+                    assert (await client.delete(url, headers=operator, params=body)).status == 409
+                    body["revision"] = cast(int, helper.call("folders.removal.list")["revision"])
                     assert (
                         await client.delete(
-                            url, headers=operator, json={"revision": body["revision"]}
+                            url, headers=operator, params={"revision": body["revision"]}
                         )
                     ).status == 409
                     helper.call("projects.register", id="film")
@@ -1008,12 +1049,12 @@ def test_storage_folder_deletion_requires_operator_and_unused_writable_grant(
                         revision=membership["revision"],
                         patch={"shared": [], "projects": {"film": ["added"]}},
                     )
-                    assert (await client.delete(url, headers=operator, json=body)).status == 409
+                    assert (await client.delete(url, headers=operator, params=body)).status == 409
                     assert (folder / "inside.txt").read_bytes() == b"remove only this"
                     helper.call("projects.delete", id="film", revision=1)
-                    response = await client.delete(url, headers=operator, json=body)
+                    response = await client.delete(url, headers=operator, params=body)
                     assert response.status == 403, await response.text()
-                    assert "Dinkster did not make this folder" in (await response.json())["error"]
+                    assert "Dinkster did not make this folder" in (await response.json())["message"]
                     assert (folder / "inside.txt").read_bytes() == b"remove only this"
                     assert (outside / "kept.txt").read_bytes() == b"keep outside"
                     assert service.settings_table.get("added") is not None
@@ -1064,7 +1105,10 @@ def test_selection_options_api_uses_live_grants_without_exposing_paths(
             for kind in ("", "../private-model-directory", "model/checkpoint"):
                 response = await client.get("/api/assets/selections", params={"kind": kind})
                 assert response.status == 400
-                assert await response.json() == {"error": "unsupported-selection-kind"}
+                assert await response.json() == {
+                    "error": "unsupported-selection-kind",
+                    "message": "Unsupported selection kind.",
+                }
         finally:
             await client.close()
 
@@ -1078,13 +1122,14 @@ async def wait_for_state(
     timeout: float = 5.0,
     *,
     project: str = "default",
+    error_contains: str = "",
 ) -> None:
     async with asyncio.timeout(timeout):
         while True:
             resp = await client.get("/api/mounts", params={"project": project})
             rows = (await resp.json())["mounts"]
             row = next((r for r in rows if r["id"] == mount_id), None)
-            if row is not None and row["state"] == state:
+            if row is not None and row["state"] == state and error_contains in row.get("error", ""):
                 return
             await asyncio.sleep(0.02)
 
@@ -1232,6 +1277,36 @@ def test_mount_folder_sizes_observe_current_files_without_hashing(
     run_scenario(scenario())
 
 
+def test_mount_folder_sizes_are_unavailable_when_a_rescan_fails_mid_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "models"
+    seed(root, {"one.bin": b"abc"})
+    table = MountTable(tmp_path / "snapshot.json")
+    table.add(MountDef("models", root))
+    table.scan("models")
+    resolve = Path.resolve
+    rescans = 0
+
+    def refuse_listing(path: object) -> None:
+        raise PermissionError(f"Permission denied: {path}")
+
+    def fail_rescan_during_read(path: Path, strict: bool = False) -> Path:
+        nonlocal rescans
+        if path == root and strict and not rescans:
+            rescans += 1
+            with monkeypatch.context() as denied:
+                denied.setattr(os, "scandir", refuse_listing)
+                with pytest.raises(PermissionError):
+                    table.scan("models")
+        return resolve(path, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", fail_rescan_during_read)
+
+    assert table.folder_sizes(("models",)) == {"models": {"status": "unavailable"}}
+    assert rescans == 1
+
+
 def test_mounts_read_surface(tmp_path: Path) -> None:
     root = tmp_path / "granted"
     seed(
@@ -1293,6 +1368,63 @@ def test_mounts_read_surface(tmp_path: Path) -> None:
         assert resp.status == 403
         assert (await resp.json())["error"] == "mount-changes-disabled"
         await client.close()
+
+    run_scenario(scenario())
+
+
+def test_restart_keeps_verified_media_before_its_queued_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    media = tmp_path / "media"
+    seed(media, {"kept.png": b"unchanged", "changed.png": b"before", "removed.png": b"removed"})
+    models = tmp_path / "models"
+    models.mkdir()
+    indexes = tmp_path / "indexes"
+    previous = MountTable(index_root=indexes)
+    previous.add(MountDef("media", media))
+    previous.scan("media")
+    kept = digest_bytes(b"unchanged")
+    changed = digest_bytes(b"before")
+    removed = digest_bytes(b"removed")
+    modified = (media / "changed.png").stat()
+    (media / "changed.png").write_bytes(b"after!")
+    os.utime(media / "changed.png", ns=(modified.st_atime_ns, modified.st_mtime_ns))
+    (media / "removed.png").unlink()
+    previous.close()
+
+    table = MountTable(tmp_path / "mounts.json", index_root=indexes)
+    table.add(MountDef("models", models))
+    table.add(MountDef("media", media))
+    service = MountService(table)
+
+    async def scenario() -> None:
+        client = await make_client(service)
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        scan = service.scan
+
+        async def hold_first_scan(app, mount_id: str, *, pending_only: bool = False) -> None:
+            if mount_id == "models":
+                entered.set()
+                await release.wait()
+            await scan(app, mount_id, pending_only=pending_only)
+
+        monkeypatch.setattr(service, "scan", hold_first_scan)
+        startup = asyncio.create_task(service.scan_all(client.app))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=10)
+            assert table.resolve(kept) == media / "kept.png"
+            assert table.resolve(changed) is None
+            assert table.resolve(removed) is None
+            response = await client.get("/api/mounts/media/entries")
+            assert response.status == 200
+            assert [entry["name"] for entry in (await response.json())["entries"]] == ["kept.png"]
+            assert "media" in table.pending()
+        finally:
+            release.set()
+            await startup
+            await service.close()
+            await client.close()
 
     run_scenario(scenario())
 
@@ -1515,7 +1647,10 @@ def test_mount_entries_emit_and_filter_semantic_model_kind(tmp_path: Path) -> No
             params={"kind": "model/lora", "cursor": body["cursor"]},
         )
         assert mismatch.status == 400
-        assert await mismatch.json() == {"error": "cursor does not match this query"}
+        assert await mismatch.json() == {
+            "error": "invalid-request",
+            "message": "cursor does not match this query",
+        }
 
         empty = await client.get(
             f"/api/mounts/{mount_id}/entries",
@@ -1553,6 +1688,74 @@ def _folder_paging_table(tmp_path: Path) -> MountTable:
     table.add(MountDef(id="mixed", path=root))
     table.scan("mixed")
     return table
+
+
+def test_place_count_route_and_node_listing_count_the_same_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A place's warning and the node that reads it agree on which files count,
+    the route stops counting at the bound it is given, and a catalog that is
+    not complete yet answers unknown."""
+    from dinkster_assets import place_files
+
+    root = tmp_path / "granted"
+    seed(
+        root,
+        {
+            "shots/a.png": b"a",
+            "shots/b.JPG": b"b",
+            "shots/c.exr": b"c",
+            "shots/notes.txt": b"n",
+            "shots/.hidden.png": b"h",
+            "shots/.cache/d.png": b"d",
+            "shots/day2/e.webp": b"e",
+            "shots/day2/f.svg": b"f",
+        },
+    )
+    snapshot = tmp_path / "snap.json"
+    monkeypatch.setenv("DINKSTER_MOUNTS_SNAPSHOT", str(snapshot))
+    table = MountTable(snapshot)
+    table.add(MountDef(id="photos", path=root))
+    table.scan("photos")
+    table.write_snapshot()
+    accept = ("image/png", "image/jpeg", "image/x-exr", "image/webp")
+    listed = {
+        recursive: [
+            name
+            for name, _ in place_files("mounts/photos/shots", accept=accept, recursive=recursive)
+        ]
+        for recursive in (False, True)
+    }
+    assert listed == {
+        False: ["a.png", "b.JPG", "c.exr"],
+        True: ["a.png", "b.JPG", "c.exr", "e.webp"],
+    }
+
+    table.add(MountDef(id="unscanned", path=root))
+
+    async def scenario() -> None:
+        client = await make_client(MountService(table))
+
+        async def count(recursive: bool, at_most: int, mount: str = "photos") -> int | None:
+            resp = await client.get(
+                f"/api/mounts/{mount}/place-count",
+                params=[
+                    *(("accept", media_type) for media_type in accept),
+                    ("path", "shots"),
+                    ("recursive", str(recursive).lower()),
+                    ("atMost", str(at_most)),
+                ],
+            )
+            assert resp.status == 200, await resp.text()
+            return cast("int | None", (await resp.json())["count"])
+
+        assert await count(False, 100) == len(listed[False])
+        assert await count(True, 100) == len(listed[True])
+        assert await count(True, 2) == 2
+        assert await count(True, 100, "unscanned") is None
+        await client.close()
+
+    run_scenario(scenario())
 
 
 @pytest.mark.parametrize(
@@ -1630,7 +1833,10 @@ def test_mount_entries_order_across_enabled_mounts(
                     params={**params, **scope, "cursor": selected_cursor},
                 )
                 assert response.status == 400
-                assert await response.json() == {"error": "cursor does not match this query"}
+                assert await response.json() == {
+                    "error": "invalid-request",
+                    "message": "cursor does not match this query",
+                }
             response = await client.get(
                 "/api/mounts/entries",
                 params={**params, "mount": ["second", "first", "first"], "limit": "10"},
@@ -1672,13 +1878,19 @@ def test_mount_entries_order_across_enabled_mounts(
             )
             response = await client.get("/api/mounts/entries", params={**params, "cursor": cursor})
             assert response.status == 400
-            assert await response.json() == {"error": "cursor does not match this query"}
+            assert await response.json() == {
+                "error": "invalid-request",
+                "message": "cursor does not match this query",
+            }
             response = await client.get(
                 "/api/mounts/entries",
                 params={**params, "mount": "first", "cursor": selected_cursor},
             )
             assert response.status == 400
-            assert await response.json() == {"error": "cursor does not match this query"}
+            assert await response.json() == {
+                "error": "invalid-request",
+                "message": "cursor does not match this query",
+            }
 
     run_scenario(scenario())
 
@@ -1964,12 +2176,15 @@ def test_mount_entries_cursor_binds_every_filter(tmp_path: Path) -> None:
         for params in mismatches:
             resp = await client.get("/api/mounts/mixed/entries", params=params)
             assert resp.status == 400
-            assert await resp.json() == {"error": "cursor does not match this query"}
+            assert await resp.json() == {
+                "error": "invalid-request",
+                "message": "cursor does not match this query",
+            }
         resp = await client.get(
             "/api/mounts/mixed/entries", params={**base, "cursor": "not-a-cursor"}
         )
         assert resp.status == 400
-        assert await resp.json() == {"error": "malformed cursor"}
+        assert await resp.json() == {"error": "invalid-request", "message": "malformed cursor"}
         await client.close()
 
     run_scenario(scenario())
@@ -2039,13 +2254,26 @@ def test_mount_grant_and_revoke_at_runtime(tmp_path: Path, monkeypatch: pytest.M
         assert resp.status == 400
         resp = await client.post("/api/mounts", json={"id": "x", "path": str(tmp_path / "absent")})
         assert resp.status == 400
+        missing = await resp.json()
+        assert missing["error"] == "mount-directory-missing"
+        assert missing["folderErrorCode"] == "folder-missing"
+        resp = await client.post(
+            "/api/mounts", json={"id": "x", "path": str(granted / "nested" / "render.png")}
+        )
+        assert resp.status == 400
+        not_folder = await resp.json()
+        assert not_folder["error"] == "mount-directory-missing"
+        assert not_folder["folderErrorCode"] == "not-a-folder"
         for mount_id, priority in (("bool-priority", True), ("str-priority", "1")):
             resp = await client.post(
                 "/api/mounts",
                 json={"id": mount_id, "path": str(granted), "priority": priority},
             )
             assert resp.status == 400
-            assert "priority must be an integer" in (await resp.json())["error"]
+            assert await resp.json() == {
+                "error": "invalid-request",
+                "message": "'priority' must be an integer",
+            }
         for kind in (True, 42, "model/*", "../input"):
             resp = await client.post(
                 "/api/mounts", json={"id": "invalid-kind", "path": str(granted), "kind": kind}
@@ -2276,11 +2504,19 @@ def test_mount_access_updates_refuse_stale_and_selected_then_persist(
         try:
             state = await (await client.get("/api/mounts")).json()
             revision = state["revision"]
+            invalid = await client.put(
+                "/api/mounts/second/access", json={"mode": "write", "revision": revision}
+            )
+            assert invalid.status == 400
+            assert await invalid.json() == {
+                "error": "invalid-request",
+                "message": "mode must be read or readwrite",
+            }
             refused = await client.put(
                 "/api/mounts/first/access", json={"mode": "read", "revision": revision}
             )
             assert refused.status == 409
-            assert "replacement" in (await refused.json())["error"]
+            assert (await refused.json())["error"] == "replacement-output-required"
             response = await client.put(
                 "/api/mounts/second/access", json={"mode": "read", "revision": revision}
             )
@@ -2295,6 +2531,7 @@ def test_mount_access_updates_refuse_stale_and_selected_then_persist(
                 "/api/mounts/second/access", json={"mode": "readwrite", "revision": revision}
             )
             assert stale.status == 409
+            assert (await stale.json())["error"] == "stale-mount-revision"
             persisted = (
                 MountConfiguration.load(helper).mounts
                 if helper is not None
@@ -2337,6 +2574,9 @@ def test_mount_access_updates_refuse_stale_and_selected_then_persist(
                 "/api/mounts/second/access", json={"mode": "read", "revision": revision}
             )
             assert refused.status == 409
+            assert (await refused.json())["error"] == (
+                "stale-mount-revision" if shared else "mount-settings-restart-required"
+            )
             persisted = (
                 MountConfiguration.load(helper).mounts
                 if helper is not None
@@ -2413,6 +2653,120 @@ def test_access_change_during_scan_keeps_catalog_readable(
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize(
+    ("error_number", "code"),
+    [
+        (errno.ENOTDIR, "not-a-folder"),
+        (errno.EACCES, "permission-denied"),
+        (errno.EPERM, "permission-denied"),
+        (errno.EROFS, "read-only-volume"),
+        (errno.ENOENT, "folder-missing"),
+        (errno.EIO, None),
+    ],
+)
+def test_folder_diagnostics_classify_localized_failures_and_recover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error_number: int, code: str | None
+) -> None:
+    from dinkster_server.auth import Principal, StaticBearerAuthenticator
+
+    root = tmp_path / "input"
+    root.mkdir()
+    table = MountTable(index_root=tmp_path / "indexes")
+    table.add(MountDef("input", root, "readwrite"))
+    table.add(MountDef("readonly", root))
+    table.add(MountDef("hidden", root, "readwrite", kind="model/vae"), source="derived")
+    service = MountService(table, tmp_path / "mounts.toml", allow_changes=True)
+    detail = "Zugriff verweigert - schreibgeschuetztes Dateisystem"
+    scandir, temporary_file = os.scandir, tempfile.NamedTemporaryFile
+    failure = "read"
+
+    def read(path):
+        if Path(path) == root and failure == "read":
+            raise OSError(error_number, detail, str(root))
+        return scandir(path)
+
+    def write(*args, **kwargs):
+        if Path(kwargs.get("dir", ".")) == root and failure == "write":
+            raise OSError(error_number, detail, str(root))
+        return temporary_file(*args, **kwargs)
+
+    monkeypatch.setattr(os, "scandir", read)
+    monkeypatch.setattr(tempfile, "NamedTemporaryFile", write)
+
+    async def scenario() -> None:
+        nonlocal failure
+        app = create_app(
+            make_engine,
+            SCHEMAS,
+            authenticator=StaticBearerAuthenticator(
+                {
+                    "operator": Principal(
+                        "operator",
+                        {"local": frozenset({"assets:read", "assets:write", "settings:write"})},
+                    ),
+                    "reader": Principal("reader", {"local": frozenset({"assets:read"})}),
+                }
+            ),
+        )
+        add_mount_routes(app, service)
+        async with TestClient(
+            TestServer(app), headers={"Authorization": "Bearer operator"}
+        ) as client:
+            try:
+                for stage, field in (("read", "error"), ("write", "saveError")):
+                    failure = stage
+                    for mount_id in ("input", "hidden"):
+                        if stage == "read":
+                            with pytest.raises(OSError):
+                                table.scan(mount_id)
+                        else:
+                            table.scan(mount_id)
+                    rows = (await (await client.get("/api/mounts")).json())["mounts"]
+                    visible = next(row for row in rows if row["id"] == "input")
+                    assert detail in visible[field]
+                    assert visible.get(field + "Code") == code
+                    hidden = next(row for row in rows if row["id"] == "hidden")
+                    assert field + "Code" not in hidden
+                    assert str(root) not in json.dumps(hidden)
+                    redacted = await client.get(
+                        "/api/mounts", headers={"Authorization": "Bearer reader"}
+                    )
+                    assert str(root) not in await redacted.text()
+                    assert all(
+                        field + "Code" not in row for row in (await redacted.json())["mounts"]
+                    )
+                    if stage == "write":
+                        refused = await client.post(
+                            "/api/mounts",
+                            json={"id": "new", "path": str(root), "mode": "readwrite"},
+                        )
+                        payload = await refused.json()
+                        assert refused.status == 400
+                        assert payload["error"] == "mount-not-writable"
+                        assert detail in payload["message"]
+                        assert payload.get("folderErrorCode") == code
+                        state = await (await client.get("/api/mounts")).json()
+                        refused = await client.put(
+                            "/api/mounts/readonly/access",
+                            json={"mode": "readwrite", "revision": state["revision"]},
+                        )
+                        payload = await refused.json()
+                        assert refused.status == 400
+                        assert payload["error"] == "invalid-mount-settings"
+                        assert detail in payload["message"]
+                        assert payload.get("folderErrorCode") == code
+                failure = "none"
+                table.scan("input")
+                recovered = (await (await client.get("/api/mounts")).json())["mounts"]
+                row = next(row for row in recovered if row["id"] == "input")
+                assert row["state"] == "ready"
+                assert not {"error", "errorCode", "saveError", "saveErrorCode"} & row.keys()
+            finally:
+                await service.close()
+
+    run_scenario(scenario())
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX directory permission fixture")
 def test_unwritable_mount_refuses_add_and_keeps_existing_files_readable(tmp_path: Path) -> None:
     if sys.platform != "win32" and os.geteuid() == 0:
@@ -2436,7 +2790,7 @@ def test_unwritable_mount_refuses_add_and_keeps_existing_files_readable(tmp_path
                 "/api/mounts", json={"id": "new", "path": str(root), "mode": "readwrite"}
             )
             assert refused.status == 400
-            assert "Cannot save here" in (await refused.json())["error"]
+            assert "Cannot save here" in (await refused.json())["message"]
             state = await (await client.get("/api/mounts")).json()
             assert [row["id"] for row in state["mounts"]] == ["existing"]
             assert state["mounts"][0]["state"] == "ready"
@@ -2773,7 +3127,6 @@ def test_project_name_order_never_substitutes_for_digest_identity(tmp_path: Path
 def test_project_asset_routes_require_live_library_projects(
     tmp_path: Path, shared_model_folders: dict[str, Path]
 ) -> None:
-    from dinkster_server.projects import add_project_routes
 
     from dinkster.guess_api import add_guess_routes
     from dinkster.workflow_requirements_api import add_workflow_requirement_routes
@@ -2783,6 +3136,7 @@ def test_project_asset_routes_require_live_library_projects(
     table = MountTable(index_root=tmp_path / "indexes")
     table.add(MountDef("input", root))
     table.scan("input")
+    asset = table.list_folder("input", "").entries[0].ref().to_wire()
     service = MountService(table, tmp_path / "mounts.toml", allow_changes=True, shared_models=True)
     document = {
         "format": "dinkster-workflow",
@@ -2795,7 +3149,7 @@ def test_project_asset_routes_require_live_library_projects(
             AssetVault(tmp_path / "vault"), LibraryStore(tmp_path / "library.sqlite")
         )
         app = create_app(make_engine, SCHEMAS, library=library)
-        add_project_routes(app, tmp_path, engine_version="test")
+        add_library_project_routes(app, tmp_path / "library", engine_version="test")
         add_mount_routes(app, service)
         add_guess_routes(app)
         add_workflow_requirement_routes(app, manifests=lambda: {}, engine_variant="linux-cpu")
@@ -2850,8 +3204,12 @@ def test_project_asset_routes_require_live_library_projects(
                             "/api/mounts",
                             {"id": "extra", "path": str(root), "project": project},
                         ),
-                        ("PUT", f"/api/models/hidden/{project}", {}),
-                        ("DELETE", f"/api/models/hidden/{project}", {"identity": "unknown"}),
+                        (
+                            "PUT",
+                            f"/api/models/hidden/{project}",
+                            {"asset": asset, "kind": "model/checkpoint"},
+                        ),
+                        ("DELETE", f"/api/models/hidden/{project}?identity=unknown", None),
                     ):
                         response = await client.request(method, path, json=body)
                         assert response.status == 400, await response.text()
@@ -3246,8 +3604,12 @@ def test_native_file_import_copies_with_upload_policy_and_operator_authority(
                         events = [json.loads(line) for line in (await response.text()).splitlines()]
                         assert events[-1]["type"] == "result"
                         assert events[-1]["status"] == 413
+                        refusal = events[-1]["body"]
                     else:
                         assert response.status == 413, await response.text()
+                        refusal = await response.json()
+                    assert refusal["error"] == "too-large"
+                    assert isinstance(refusal["message"], str)
                     assert not (imports / native.name).exists()
                     assert library.vault.resolve(digest_bytes(body)) is None
                     assert native.read_bytes() == body
@@ -3283,17 +3645,22 @@ def test_native_file_import_copies_with_upload_policy_and_operator_authority(
                 if kind is not None:
                     assert store.media_grant("local", digest_bytes(body), kind) is not None
                 assert native.read_bytes() == body
-            if streaming:
+            for invalid_query in (
+                [("scope", "local"), ("name", "invalid.bin"), ("unknown", "value")],
+                [("scope", "local"), ("scope", "local"), ("name", "invalid.bin")],
+                [("scope", "local")],
+            ):
                 response = await client.post(
                     "/api/mounts/import-file",
-                    params={"scope": "local", "name": "invalid.bin", "unknown": "value"},
+                    params=invalid_query,
                     json={"path": str(small_source), "mediaType": "application/octet-stream"},
-                    headers={"Authorization": "Bearer operator", "Accept": "application/x-ndjson"},
+                    headers={
+                        "Authorization": "Bearer operator",
+                        **({"Accept": "application/x-ndjson"} if streaming else {}),
+                    },
                 )
-                events = [json.loads(line) for line in (await response.text()).splitlines()]
-                assert response.status == 200
-                assert len(events) == 1 and events[0]["type"] == "result"
-                assert events[0]["status"] == 400
+                assert response.status == 400
+                assert (await response.json())["error"] == "invalid-request"
                 assert not (imports / "invalid.bin").exists()
             response = await client.post(
                 "/api/mounts/import-file",
@@ -3763,8 +4130,6 @@ def test_resolve_path_catalogs_exact_current_bytes_without_copy(
 ) -> None:
     import os
 
-    from dinkster_server.projects import add_project_routes
-
     monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "account"))
 
     root = tmp_path / "read-only-input"
@@ -3782,7 +4147,7 @@ def test_resolve_path_catalogs_exact_current_bytes_without_copy(
     async def scenario() -> None:
         app = create_app(make_engine, SCHEMAS)
         if helper:
-            add_project_routes(app, tmp_path / "library", engine_version="test")
+            add_library_project_routes(app, tmp_path / "library", engine_version="test")
         add_mount_routes(app, service)
         client = TestClient(TestServer(app))
         await client.start_server()
@@ -3838,8 +4203,12 @@ def test_resolve_path_catalogs_exact_current_bytes_without_copy(
                     json={"path": str(root / "new.txt"), "project": "default", "scope": "local"},
                 )
                 assert response.status == 500
-                assert await response.json() == {"error": "mount-resolution-failed"}
+                assert await response.json() == {
+                    "error": "mount-resolution-failed",
+                    "message": "Mount resolution failed.",
+                }
         finally:
+            await service.close()
             await client.close()
 
     run_scenario(scenario())
@@ -3891,20 +4260,28 @@ def test_resolve_path_refusals_validation_and_scope(tmp_path: Path) -> None:
                 assert response.status == 200
                 assert await response.json() == {"status": "refused", "reason": "not-resolvable"}
             valid = {"path": str(root / "source.txt"), "project": "default", "scope": "local"}
-            for malformed in (
-                {},
-                [],
-                {**valid, "extra": True},
-                {**valid, "path": "relative.txt"},
-                {**valid, "path": ""},
-                {**valid, "path": "\0"},
-                {**valid, "path": 42},
-                {**valid, "project": "Bad Project"},
-                {**valid, "scope": " "},
+            for malformed, code, message in (
+                ({}, "invalid-request", "'path' is required"),
+                ([], "invalid-request", "request body must be an object"),
+                ({**valid, "extra": True}, "invalid-request", "unknown field: extra"),
+                (
+                    {**valid, "path": "relative.txt"},
+                    "invalid-path-request",
+                    "Invalid native path request.",
+                ),
+                ({**valid, "path": ""}, "invalid-path-request", "Invalid native path request."),
+                ({**valid, "path": "\0"}, "invalid-path-request", "Invalid native path request."),
+                ({**valid, "path": 42}, "invalid-request", "'path' must be a string"),
+                (
+                    {**valid, "project": "Bad Project"},
+                    "invalid-path-request",
+                    "Invalid native path request.",
+                ),
+                ({**valid, "scope": " "}, "invalid-path-request", "Invalid native path request."),
             ):
                 response = await client.post("/api/mounts/resolve-path", json=malformed)
                 assert response.status == 400
-                assert await response.json() == {"error": "invalid-path-request"}
+                assert await response.json() == {"error": code, "message": message}
                 assert str(tmp_path) not in await response.text()
             foreign_path = (
                 "C:\\outside\\file.txt" if Path("/").is_absolute() else "/outside/file.txt"
@@ -3974,7 +4351,7 @@ def test_resolve_path_rechecks_live_authority_and_reports_storage_errors(
             response = await pending
             assert response.status == (500 if change == "persistence" else 200)
             assert await response.json() == (
-                {"error": "mount-resolution-failed"}
+                {"error": "mount-resolution-failed", "message": "Mount resolution failed."}
                 if change == "persistence"
                 else {"status": "refused", "reason": "not-resolvable"}
             )

@@ -6,6 +6,7 @@ from dinkster_schema import (
     ComboWidget,
     Formula,
     Group,
+    HostRoleSpec,
     Input,
     Node,
     NodeOutputError,
@@ -15,10 +16,53 @@ from dinkster_schema import (
     OutputKnownValue,
     OutputListCount,
     StringWidget,
+    TextCompletionItem,
+    TextCompletions,
+    TextCompletionSource,
     TypeExpr,
     schema_from_wire,
     schema_to_wire,
 )
+
+
+def test_completion_sources_preserve_syntax_and_refuse_ambiguous_openings() -> None:
+    from dinkster_schema import schema_signature
+
+    plain = NodeSchema("test.prompt", body=(Input("text", TypeExpr.concrete("STRING")),))
+    sources = (
+        TextCompletionSource(TextCompletions((TextCompletionItem("cat"),))),
+        TextCompletionSource(
+            Formula('["Image " + str(i + 1) for i in range(3)]'),
+            opening="<",
+            prefix="<",
+            suffix=">",
+            detail="Reference slot",
+        ),
+        TextCompletionSource(
+            TextCompletions((TextCompletionItem("detail", insert_text="sd/detail"),)),
+            opening="<lora:",
+            prefix="<lora:",
+            suffix=":1.0>",
+        ),
+    )
+    declared = replace(
+        plain, body=(replace(plain.inputs[0], widget=StringWidget(completions=sources)),)
+    )
+    transported = schema_from_wire(schema_to_wire(declared))
+    assert transported == declared
+    assert schema_signature(transported) == schema_signature(plain)
+    with pytest.raises(ValueError, match="distinct openings"):
+        StringWidget(completions=(sources[1], replace(sources[2], opening="<")))
+    with pytest.raises(ValueError, match="distinct openings"):
+        StringWidget(completions=(sources[0], replace(sources[1], opening="")))
+    with pytest.raises(ValueError, match="immutable tuple of sources"):
+        StringWidget(completions=cast("tuple[TextCompletionSource, ...]", sources[0].items))
+    wire = schema_to_wire(declared)
+    rows = cast("list[dict[str, object]]", wire["body"])
+    widget = cast("dict[str, object]", rows[0]["widget"])
+    widget["completions"] = {"items": [{"value": "old shape"}]}
+    with pytest.raises(ValueError, match="array of sources"):
+        schema_from_wire(wire)
 
 
 def test_output_presentation_survives_transport_without_changing_cache_identity() -> None:
@@ -55,6 +99,28 @@ def test_output_presentation_survives_transport_without_changing_cache_identity(
                 replace(plain.outputs[0], media_facts={"width": Formula("missing")}),
             ),
         )
+
+
+def test_host_role_names_its_rows_and_stays_out_of_cache_identity() -> None:
+    from dinkster_schema import schema_signature
+
+    plain = NodeSchema(
+        "test.join",
+        body=(
+            Group("inputs", value=Input("input", TypeExpr.wildcard()), keys=Numbered("input")),
+            Output("list", TypeExpr.list_of(TypeExpr.wildcard())),
+        ),
+    )
+    role = HostRoleSpec("make-list", {"items": "inputs", "list": "list"})
+    restored = schema_from_wire(schema_to_wire(replace(plain, host_role=role)))
+    assert restored.host_role is not None
+    assert restored.host_role.name == "make-list"
+    assert dict(restored.host_role.parts) == {"items": "inputs", "list": "list"}
+    assert schema_signature(restored) == schema_signature(plain)
+    with pytest.raises(ValueError, match="part 'list' names 'out'"):
+        replace(plain, host_role=HostRoleSpec("make-list", {"items": "inputs", "list": "out"}))
+    with pytest.raises(ValueError, match="names its parts"):
+        HostRoleSpec("make-list", {})
 
 
 def test_hiding_the_preview_section_preserves_outputs_and_cached_computation() -> None:

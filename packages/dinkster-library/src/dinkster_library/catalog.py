@@ -11,7 +11,7 @@ from contextlib import closing
 from typing import TYPE_CHECKING, cast
 from urllib.parse import urlsplit, urlunsplit
 
-from ._legacy_records import legacy_store_exists
+from dinkster_store.primitives import open_sqlite
 
 if TYPE_CHECKING:
     from ._records import Records
@@ -24,8 +24,6 @@ def record_asset(records: Records, arguments: dict[str, object]) -> dict[str, ob
     from ._workflows import text as required_text
     from .client import LibraryError
 
-    if legacy_store_exists(records.root):
-        raise LibraryError("migration", "Finish the complete library migration first")
     if set(arguments) != {"scope", "observation"}:
         raise LibraryError("invalid", "scope and observation are required")
     scope = required_text(arguments["scope"], "asset scope")
@@ -146,17 +144,13 @@ def recorded_assets(records: Records, arguments: dict[str, object]) -> dict[str,
     digests = asset_digests(cast("list[object]", raw))
     if not digests:
         return {"digests": []}
-    path = records.root / "library.sqlite"
-    legacy = legacy_store_exists(records.root)
-    if not legacy:
-        path = records.root / "records.sqlite"
-    saved = "records" if legacy else "saved_records"
-    saved_digest = "digest" if legacy else "json_extract(document,'$.digest')"
-    live = "" if legacy else " AND deleted=0"
+    path = records.root / "records.sqlite"
+    saved_digest = "json_extract(document,'$.digest')"
     placeholders = ",".join("?" for _ in digests)
-    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)) as db:
+    with closing(open_sqlite(path.resolve(), mode="ro", timeout=30)) as db:
         rows = db.execute(
-            f"SELECT {saved_digest} FROM {saved} WHERE {saved_digest} IN ({placeholders}){live} "
+            f"SELECT {saved_digest} FROM saved_records "
+            f"WHERE {saved_digest} IN ({placeholders}) AND deleted=0 "
             f"UNION SELECT digest FROM media_grants WHERE digest IN ({placeholders}) "
             f"UNION SELECT digest FROM asset_observations WHERE digest IN ({placeholders})",
             digests * 3,

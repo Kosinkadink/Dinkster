@@ -22,6 +22,7 @@ from typing import Any, cast
 from uuid import UUID
 
 from dinkster_store import object_path, pack_archive_path
+from dinkster_store.primitives import open_read, read_bytes, read_text
 
 from .environment_adoption import dependency_comparison, standalone_inputs
 from .environment_artifacts import (
@@ -281,12 +282,12 @@ def _query(args: argparse.Namespace, result: dict[str, object]) -> int:
                 raise EnvironmentError("retained base manifest does not match active snapshot")
             result["base"] = base_details(base)
         elif generation.source != "local" and (root / "store").is_file():
-            store = Path((root / "store").read_text(encoding="utf-8").strip())
+            store = Path(read_text(root / "store", encoding="utf-8").strip())
             if not store.is_absolute():
                 raise EnvironmentError("environment store must be absolute")
             manifest = object_path(store / "bases", generation.base) / "manifest.json"
             if manifest.is_file():
-                base = validate_manifest(manifest.read_bytes(), generation.base, generation.variant)
+                base = validate_manifest(read_bytes(manifest), generation.base, generation.variant)
                 result["base"] = base_details(base)
         manifest = generation_root / "engine-manifest.json"
         if manifest.is_file() and read_document(manifest).get("source") == "git":
@@ -313,7 +314,7 @@ def _query(args: argparse.Namespace, result: dict[str, object]) -> int:
                 },
             )
         elif generation.source != "local" and manifest.is_file():
-            engine = validate_manifest(manifest.read_bytes(), generation.engine_release, None)
+            engine = validate_manifest(read_bytes(manifest), generation.engine_release, None)
             if engine["version"] != generation.engine_version:
                 raise EnvironmentError("retained engine version does not match active snapshot")
             if engine.get("label") is not None and not isinstance(engine["label"], str):
@@ -384,7 +385,7 @@ def _query(args: argparse.Namespace, result: dict[str, object]) -> int:
             ]
             if not snapshots:
                 raise EnvironmentError("development snapshot has no captured history")
-            store = Path((root / "store").read_text(encoding="utf-8").strip())
+            store = Path(read_text(root / "store", encoding="utf-8").strip())
             if not store.is_absolute():
                 raise EnvironmentError("environment store must be absolute")
             missing = missing_inputs(snapshots[-1], store, offline=True)
@@ -401,7 +402,7 @@ def _query(args: argparse.Namespace, result: dict[str, object]) -> int:
         if (generation_root / "packs").exists() and not changes:
             store_file = root / "store"
             try:
-                store = Path(store_file.read_text(encoding="utf-8").strip())
+                store = Path(read_text(store_file, encoding="utf-8").strip())
             except OSError as exc:
                 raise EnvironmentError("cannot read environment store pointer") from exc
             if not store.is_absolute():
@@ -442,7 +443,7 @@ def _recover_pending(root: Path, *, locked_store: Path | None = None) -> None:
     if locked_store is not None:
         recover_store_collection(locked_store, locked_root=root)
     elif (root / "store").exists():
-        store = Path((root / "store").read_text(encoding="utf-8").strip())
+        store = Path(read_text(root / "store", encoding="utf-8").strip())
         if not store.is_absolute():
             raise EnvironmentError("environment store must be absolute")
         if (store / "collection").exists() or (store / "collection").is_symlink():
@@ -560,7 +561,7 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
     if args.operation == "update" and (args.port is not None or args.gpu or args.engine != "main"):
         raise EnvironmentError("update preserves engine assignments; stop/start to change them")
     has_requirements = bool(settings and (settings.get("workflows") or settings.get("additions")))
-    snapshot = (root / "environment.json").read_bytes() if settings else None
+    snapshot = read_bytes(root / "environment.json") if settings else None
     channel = args.channel or (cast("str", settings["channel"]) if settings else "stable")
     variant = args.variant or (cast("str", settings["variant"]) if settings else None)
     if variant is None and sys.platform == "darwin" and machine().lower() == "arm64":
@@ -634,7 +635,7 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
     require_idle(root)
     pointer = root / "store"
     requested = args.data
-    store_snapshot = pointer.read_bytes() if pointer.exists() else None
+    store_snapshot = read_bytes(pointer) if pointer.exists() else None
     if store_snapshot is not None:
         configured = Path(store_snapshot.decode("utf-8").strip())
         if not configured.is_absolute() or (requested is not None and requested != configured):
@@ -1050,7 +1051,7 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
             f"workflow requirements: {json.dumps(workflow['requirements'], sort_keys=True)}"
         )
         plan.append("workflow source feasibility: pending target preparation after confirmation")
-        if (root / "environment.json").read_bytes() != snapshot:
+        if read_bytes(root / "environment.json") != snapshot:
             raise EnvironmentError("environment changed during planning; request a new plan")
     plan.extend(f"input {path}: {identity}" for path, identity in supplied_inputs.items())
     if not _confirmed(args, plan):
@@ -1136,11 +1137,9 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
             )
             raise EnvironmentError(f"{subject} changed after planning; request a new plan")
         actual = (
-            (root / "environment.json").read_bytes()
-            if (root / "environment.json").exists()
-            else None
+            read_bytes(root / "environment.json") if (root / "environment.json").exists() else None
         )
-        actual_store = pointer.read_bytes() if pointer.exists() else None
+        actual_store = read_bytes(pointer) if pointer.exists() else None
         if read_current(root) != current or actual != snapshot or actual_store != store_snapshot:
             raise EnvironmentError("environment changed after planning; request a new plan")
         if workflow is not None and previous_root is not None:
@@ -1354,9 +1353,9 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
                             **({} if developing else {"libraryRoot": str(shared_library())}),
                         },
                     )
-                    snapshot = (root / "environment.json").read_bytes()
+                    snapshot = read_bytes(root / "environment.json")
                 atomic_write(pointer, str(store) + "\n")
-                store_snapshot = pointer.read_bytes()
+                store_snapshot = read_bytes(pointer)
                 replace(Journal.read(journal), stage="building").write(journal)
                 prepare_packs = None
                 if local is not None:
@@ -1544,17 +1543,17 @@ def _repair(args: argparse.Namespace, result: dict[str, object]) -> int:
         raise EnvironmentError("environment has no active snapshot")
     previous = root / "builds" / str(current)
     record = previous / "build.json"
-    snapshot = record.read_bytes()
+    snapshot = read_bytes(record)
     generation = Generation.read(record)
     if generation.number != current:
         raise EnvironmentError("snapshot directory and recorded number disagree")
     pointer = root / "store"
-    store_snapshot = pointer.read_bytes()
+    store_snapshot = read_bytes(pointer)
     store = Path(store_snapshot.decode("utf-8").strip())
     if not store.is_absolute():
         raise EnvironmentError("environment store must be absolute")
     select_store(root, store)
-    settings = (root / "environment.json").read_bytes()
+    settings = read_bytes(root / "environment.json")
     expected = dict(generation.files)
     base = object_path(store / "bases", generation.base) / "python"
     release = object_path(store / "engines", generation.engine_release)
@@ -1572,9 +1571,9 @@ def _repair(args: argparse.Namespace, result: dict[str, object]) -> int:
     def revalidate() -> None:
         if (
             read_current(root) != current
-            or record.read_bytes() != snapshot
-            or pointer.read_bytes() != store_snapshot
-            or (root / "environment.json").read_bytes() != settings
+            or read_bytes(record) != snapshot
+            or read_bytes(pointer) != store_snapshot
+            or read_bytes(root / "environment.json") != settings
         ):
             raise EnvironmentError("environment changed after planning; request a new plan")
         if (
@@ -1796,7 +1795,7 @@ def _gc(args: argparse.Namespace, result: dict[str, object]) -> int:
     approved = collection_plan(root)
     current, retained, collected = approved
     pointer = root / "store"
-    store = Path(pointer.read_text(encoding="utf-8").strip()) if pointer.exists() else None
+    store = Path(read_text(pointer, encoding="utf-8").strip()) if pointer.exists() else None
     if store is not None and (
         not store.is_absolute() or store.is_symlink() or pointer.is_symlink()
     ):
@@ -1818,8 +1817,8 @@ def _gc(args: argparse.Namespace, result: dict[str, object]) -> int:
             registry_path().parent.mkdir(parents=True, exist_ok=True)
             locks.enter_context(writer_lock(registry_path().parent))
             locks.enter_context(writer_lock(store))
-            if store_projects(store) != projects or pointer.read_text(
-                encoding="utf-8"
+            if store_projects(store) != projects or read_text(
+                pointer, encoding="utf-8"
             ).strip() != str(store):
                 raise EnvironmentError(
                     "store references changed after planning; request a new plan"
@@ -2085,32 +2084,12 @@ def _runtime(args: argparse.Namespace, result: dict[str, object]) -> int:
                     engines=list(engine_status(root)),
                 )
                 return 0
-    if (
-        args.operation == "stop"
-        and (root / "project.json").is_file()
-        and not (root / "environment.json").exists()
-    ):
-        current = read_current(root)
-        if current is None:
-            raise EnvironmentError("environment has no active snapshot; run setup first")
-        plan = [f"stop engine {args.engine} in snapshot {current}"]
-        result.update(current=current, plan=plan, engines=list(engine_status(root)))
-        if not _confirmed(args, plan):
-            result["status"] = "planned"
-            return 0
-        with writer_lock(root):
-            stop_engine(root, args.engine, generation=current)
-        from .environment_migration import migrate_environment
-
-        migrate_environment(root)
-        result.update(status="applied", engines=list(engine_status(root)))
-        return 0
     settings = _settings(root)
     current = read_current(root)
     result["current"] = current
     if settings is None or current is None:
         raise EnvironmentError("environment has no active snapshot; run setup first")
-    snapshot = (root / "environment.json").read_bytes()
+    snapshot = read_bytes(root / "environment.json")
     generation = Generation.read(root / "builds" / str(current) / "build.json")
     if generation.number != current:
         raise EnvironmentError("snapshot directory and recorded number disagree")
@@ -2156,7 +2135,7 @@ def _runtime(args: argparse.Namespace, result: dict[str, object]) -> int:
             raise EnvironmentError("environment changed after recovery; retry the operation")
         if (
             read_current(root) != current
-            or (root / "environment.json").read_bytes() != snapshot
+            or read_bytes(root / "environment.json") != snapshot
             or _settings(root) != settings
         ):
             raise EnvironmentError("environment changed after planning; request a new plan")
@@ -2336,7 +2315,7 @@ def _security(args: argparse.Namespace, result: dict[str, object]) -> int:
         )
         return 0
     if args.security_action == "import":
-        with args.file.open("rb") as stream:
+        with open_read(args.file, "rb") as stream:
             data = stream.read(SECURITY_FEED_LIMIT_BYTES + 1)
         if len(data) > SECURITY_FEED_LIMIT_BYTES:
             raise EnvironmentError("security feed exceeds maximum document size")
@@ -3008,16 +2987,6 @@ def _run(args: argparse.Namespace) -> int:
                         f"This library moved to {moved_library}. Use that path instead."
                     )
             raise EnvironmentError(f"environment moved to {destination}")
-        if args.operation not in {
-            "stop",
-            "library-list",
-            "project-get",
-            "project-check",
-            "project-select",
-        }:
-            from .environment_migration import migrate_environment
-
-            migrate_environment(args.root)
         if args.operation == "run":
             from .environment_runtime import run_generation
 
@@ -3117,7 +3086,7 @@ def _run(args: argparse.Namespace) -> int:
                     code = 0
         elif args.operation == "installation":
             root = args.root.resolve()
-            store = Path((root / "store").read_text(encoding="utf-8").strip())
+            store = Path(read_text(root / "store", encoding="utf-8").strip())
             if not store.is_absolute():
                 raise EnvironmentError("environment store must be absolute")
             result.update(
@@ -3291,6 +3260,9 @@ def _run(args: argparse.Namespace) -> int:
             admission = cast("dict[str, object]", result["inferenceAdmission"])
             members = cast("list[str]", admission["members"])
             print("Shared inference members: " + (", ".join(members) or "none"))
+            unsandboxed = cast("list[str]", admission.get("unsandboxedMembers", []))
+            if unsandboxed:
+                print("Shared inference members without pack sandboxing: " + ", ".join(unsandboxed))
             refusals = cast("dict[str, dict[str, object]]", admission.get("refusals", {}))
             for refusal in refusals.values():
                 print(refusal["reason"])

@@ -14,10 +14,19 @@ from .model import (
     RegionOutput,
     SeedField,
     TypedLiteral,
+    canonical_document_path,
+    normalize_execution_target,
+    resolve_hierarchical_placement,
     snapshot_graph,
     top_level_node_id,
 )
-from .plan import GraphCycleError, dependency_map, plan
+from .plan import GraphCycleError, dependency_map, node_identities, plan
+from .residency import (
+    BoundaryCrossing,
+    ResidentRoute,
+    ResidentTopology,
+    type_boundary_crossing,
+)
 from .validate import (
     Diagnostic,
     LoopPair,
@@ -37,6 +46,7 @@ __all__ = [
     "REGION_INDEX_PORT_TYPE",
     "SEEDS_NODE_ID",
     "AbsentInput",
+    "BoundaryCrossing",
     "Diagnostic",
     "Graph",
     "GraphCycleError",
@@ -48,9 +58,13 @@ __all__ = [
     "LoopPair",
     "RegionNode",
     "RegionOutput",
+    "ResidentRoute",
+    "ResidentTopology",
     "SeedField",
     "TypedLiteral",
+    "canonical_document_path",
     "dependency_map",
+    "node_identities",
     "elaborate_graph",
     "graph_from_wire",
     "graph_output_types",
@@ -58,10 +72,13 @@ __all__ = [
     "has_errors",
     "lower_selectors",
     "migrate_node_replacements",
+    "normalize_execution_target",
     "plan",
     "region_interface",
+    "resolve_hierarchical_placement",
     "snapshot_graph",
     "top_level_node_id",
+    "type_boundary_crossing",
     "validate",
     "validate_loops",
 ]

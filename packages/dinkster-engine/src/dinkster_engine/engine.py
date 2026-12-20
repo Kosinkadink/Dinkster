@@ -51,12 +51,14 @@ from dinkster_graph import (
     graph_output_types,
     has_errors,
     migrate_node_replacements,
+    node_identities,
     region_interface,
     snapshot_graph,
+    top_level_node_id,
     validate,
     validate_loops,
 )
-from dinkster_graph.plan import dependency_map, output_node_targets
+from dinkster_graph.plan import dependency_map, output_node_targets, reachable_from
 from dinkster_graph.residency import ResidentTopology
 from dinkster_protocol import (
     GRAPH_COMPILE_ERROR_GENERATION_MISMATCH,
@@ -68,6 +70,7 @@ from dinkster_protocol import (
     AttentionRouteToken,
     BlockedOutput,
     CachedResult,
+    CacheKey,
     CacheStore,
     CurrentOutputRef,
     ErrorHint,
@@ -87,11 +90,11 @@ from dinkster_protocol import (
     PreviewPolicy,
     SamplerRegistrySnapshot,
     SavedArtifact,
-    SingleJobMultiGpuConfig,
     Worker,
     canonical_attention_route_token_bytes,
     extension_behavior_hash,
     resolve_attention_runtime_status,
+    use_transient_cache_writes,
 )
 from dinkster_protocol.run_control import InvocationLease
 from dinkster_schema import (
@@ -128,6 +131,7 @@ from dinkster_values import (
     HISTOGRAM_TYPE,
     LENGTH_META_KEY,
     RESOURCES_META_KEY,
+    EncodedPayload,
     ResourcePins,
     TypeRegistry,
     UnresolvablePayload,
@@ -232,7 +236,6 @@ class ExecutionSelection:
     attention_policy: AttentionPolicy = "auto"
     attention_route_token: AttentionRouteToken | None = None
     attention_diagnostic: str | None = None
-    single_job_multi_gpu: SingleJobMultiGpuConfig | None = None
 
     def __post_init__(self) -> None:
         # Planning runs BEFORE cache lookup: a blank selection would key a
@@ -263,13 +266,12 @@ PlanExecution = Callable[
         Mapping[str, Value],
         str,
         AttentionPolicyConfig | None,
-        SingleJobMultiGpuConfig | None,
     ],
     "Awaitable[ExecutionSelection | None]",
 ]
 """Engine hook: decide where one node attempt executes, BEFORE cache
 lookup. Called with (node_id, node_type, effective schema, resolved inputs,
-run_id, attention policy config, single-job multi-GPU config) after input
+run_id, attention policy config) after input
 resolution and absent policies;
 returns None for node types not enrolled in dispatch (the invocation proceeds
 exactly as without the hook). Raises ExecutionError to fail the node loudly
@@ -331,6 +333,10 @@ class ExecutionRuntime:
     """Run-local worker attribution for placed nodes without a dispatch selection."""
     publish_outputs: Callable[[str, str, Mapping[str, Value]], Awaitable[None]] | None = None
     """Persist host ownership before exposing this runtime node's output descriptors."""
+    resident_results: bool = False
+    """Return run-target outputs where they live. The caller reads a value
+    that is still in a worker on demand and decides who keeps it; without
+    this the run copies every such value into this process before returning."""
     on_artifacts: Callable[[tuple[SavedArtifact, ...]], None] | None = None
     """Receive validated files when the run exits, including failure or cancellation."""
     publish_preview_artifacts: (
@@ -501,8 +507,10 @@ class _ProducedReferences:
 
     Lazy edges count until their consumer finishes. Removing an unused branch
     also retires its ancestors, without executing them or dropping a shared
-    ancestor still reachable by another consumer. Resource pins and cache
-    residency have independent owners; this only releases Python references.
+    ancestor still reachable by another consumer. When dynamic graph expansion
+    or run-control overrides exist, intermediate outputs remain retained only
+    while any expanding/control node is still pending; once all expanders have
+    settled, completed non-target intermediates retire immediately.
     """
 
     def __init__(
@@ -510,27 +518,85 @@ class _ProducedReferences:
         deps: Mapping[str, set[str]],
         targets: Sequence[str],
         produced: dict[str, Mapping[str, Value]],
+        *,
+        pending_expanders: Iterable[str] = (),
     ) -> None:
-        self._deps = dict(deps)
+        self._deps: dict[str, set[str]] = {k: set(v) for k, v in deps.items()}
         self._targets = set(targets)
         self._produced = produced
-        self._uses = dict.fromkeys(deps, 0)
-        for dependencies in deps.values():
+        self._uses: dict[str, int] = dict.fromkeys(self._deps, 0)
+        for dependencies in self._deps.values():
             for dependency in dependencies:
-                self._uses[dependency] += 1
+                self._uses[dependency] = self._uses.get(dependency, 0) + 1
+        self._pending_expanders = set(pending_expanders)
+        self._completed_inputs: set[str] = set()
 
-    def finished(self, node_id: str, *, retain_inputs: bool = False) -> None:
-        if retain_inputs and self._uses[node_id] > 0:
+    def register_dynamic_edges(
+        self,
+        new_deps: Mapping[str, set[str]],
+        *,
+        extra_targets: Iterable[str] = (),
+        new_expanders: Iterable[str] = (),
+        completed_expander: str | None = None,
+    ) -> None:
+        self._targets.update(extra_targets)
+        self._pending_expanders.update(new_expanders)
+        for node_id, dependencies in new_deps.items():
+            prev = self._deps.get(node_id)
+            if prev is not None:
+                for dep in prev:
+                    self._uses[dep] = max(0, self._uses.get(dep, 0) - 1)
+            copied = set(dependencies)
+            self._deps[node_id] = copied
+            self._uses.setdefault(node_id, 0)
+            for dep in copied:
+                self._uses[dep] = self._uses.get(dep, 0) + 1
+        if completed_expander is not None:
+            self._pending_expanders.discard(completed_expander)
+        self._drain_retired()
+
+    def expander_finished(self, node_id: str) -> None:
+        if node_id in self._pending_expanders:
+            self._pending_expanders.discard(node_id)
+            self._drain_retired()
+
+    def _drain_retired(self) -> None:
+        if self._pending_expanders:
             return
-        retired = [node_id]
+        for node_id in list(self._completed_inputs):
+            self._retire_from(node_id)
+        for node_id, count in list(self._uses.items()):
+            if count == 0 and node_id not in self._targets:
+                self._retire_from(node_id)
+
+    def _retire_from(self, start: str) -> None:
+        retired = [start]
         while retired:
             current = retired.pop()
-            if self._uses[current] == 0 and current not in self._targets:
+            dead = self._uses.get(current, 0) == 0 and current not in self._targets
+            if dead:
                 self._produced.pop(current, None)
-            for dependency in self._deps.pop(current, ()):
-                self._uses[dependency] -= 1
-                if self._uses[dependency] == 0 and dependency not in self._targets:
-                    retired.append(dependency)
+            if dead or current in self._completed_inputs:
+                for dependency in self._deps.pop(current, ()):
+                    self._uses[dependency] = max(0, self._uses.get(dependency, 0) - 1)
+                    if self._uses[dependency] == 0 and dependency not in self._targets:
+                        retired.append(dependency)
+
+    def finished(self, node_id: str, *, retain_inputs: bool = False) -> None:
+        was_expander = node_id in self._pending_expanders
+        if was_expander:
+            self._pending_expanders.discard(node_id)
+        if retain_inputs and self._uses.get(node_id, 0) > 0:
+            if was_expander and not self._pending_expanders:
+                self._drain_retired()
+            return
+        self._completed_inputs.add(node_id)
+        if self._pending_expanders:
+            return
+        if was_expander:
+            self._drain_retired()
+        else:
+            self._retire_from(node_id)
 
 
 def _selected_branch(schema: NodeSchema, inputs: Mapping[str, Value], node: GraphNode) -> str:
@@ -624,6 +690,8 @@ class Engine:
                 ExecutionSelection | None,
                 dict[str, str],
                 tuple[str, ...] | None,
+                bool,
+                bool,
             ],
         ] = OrderedDict()
         # Execution dispatch (stage 6): plan_execution decides where an
@@ -655,8 +723,9 @@ class Engine:
         self._run_media_sources: dict[str, tuple[MediaSourceAuthority, ...]] = {}
         self._run_attempts: dict[str, int] = {}
         self._run_preview_policy: dict[str, PreviewPolicy] = {}
+        self._run_full_precision: dict[str, frozenset[str] | None] = {}
+        self._run_image_storage_float16: dict[str, bool] = {}
         self._run_attention_config: dict[str, AttentionPolicyConfig] = {}
-        self._run_single_job_multi_gpu: dict[str, SingleJobMultiGpuConfig] = {}
         self._run_artifacts: dict[str, list[SavedArtifact]] = {}
         self._run_prepared_types: dict[str, set[str]] = {}
         self._run_prepare_locks: dict[str, asyncio.Lock] = {}
@@ -665,6 +734,8 @@ class Engine:
             str, dict[tuple[str, str | None], dict[str, ErrorHint]]
         ] = {}
         self._run_expansion_origins: dict[str, dict[str, tuple[str, str]]] = {}
+        self._run_top_targets: dict[str, frozenset[str]] = {}
+        self._run_cache_use: dict[str, Callable[[str, CacheKey], None]] = {}
         self._compiling_run_ids: set[str] = set()
 
     def announce_schemas(self, schemas: Mapping[str, NodeSchema]) -> None:
@@ -1166,12 +1237,16 @@ class Engine:
         inputs: Mapping[str, Value],
         selection: ExecutionSelection | None,
         connected_undemanded_inputs: tuple[str, ...] | None,
+        preserve_image_precision: bool,
+        image_storage_float16: bool,
     ) -> (
         tuple[
             str,
             ExecutionSelection | None,
             dict[str, str],
             tuple[str, ...] | None,
+            bool,
+            bool,
         ]
         | None
     ):
@@ -1190,6 +1265,8 @@ class Engine:
                 selection,
                 fingerprints,
                 connected_undemanded_inputs,
+                preserve_image_precision,
+                image_storage_float16,
             )
             while len(self._key_memory) > _KEY_MEMORY_CAP:
                 self._key_memory.popitem(last=False)
@@ -1208,8 +1285,12 @@ class Engine:
             ExecutionSelection | None,
             dict[str, str],
             tuple[str, ...] | None,
+            bool,
+            bool,
         ]
         | None,
+        preserve_image_precision: bool,
+        image_storage_float16: bool,
     ) -> dict[str, object]:
         """Why did the store have nothing for this key? Named from the key's
         own composite parts (DESIGN 3.9): 'missed because input X
@@ -1225,7 +1306,14 @@ class Engine:
         if previous is None:
             detail["reason"] = "first-seen"
             return detail
-        prev_signature, prev_selection, prev_fingerprints, prev_lazy_state = previous
+        (
+            prev_signature,
+            prev_selection,
+            prev_fingerprints,
+            prev_lazy_state,
+            prev_precision,
+            prev_storage,
+        ) = previous
         changed = sorted(
             input_id
             for input_id, value in inputs.items()
@@ -1241,6 +1329,10 @@ class Engine:
             detail["removed_inputs"] = removed
         if prev_signature != signature:
             detail["reason"] = "schema-changed"
+        elif prev_precision != preserve_image_precision:
+            detail["reason"] = "image-precision-changed"
+        elif prev_storage != image_storage_float16:
+            detail["reason"] = "image-storage-changed"
         elif prev_selection != selection:
             # A deliberate execution-identity rotation (dispatch selected a
             # different arm, or an implementation's identity changed) - name
@@ -1271,6 +1363,8 @@ class Engine:
         connected_undemanded_inputs: tuple[str, ...] | None = None,
         cache_scope: str | None = None,
         input_types: Mapping[str, TypeExpr] | None = None,
+        preserve_image_precision: bool = False,
+        image_storage_float16: bool = False,
     ) -> str:
         runtime = self._runtime()
         # Unpublished direct results must not satisfy a server's publication contract.
@@ -1309,6 +1403,10 @@ class Engine:
                     }
                 )
             )
+        if preserve_image_precision:
+            parts.append(b"preserve-image-precision-v1")
+        if image_storage_float16:
+            parts.append(b"image-storage-float16-v1")
         if runtime.require_image_document_publication:
             parts.append(b"required-image-documents")
         if runtime.publish_image_documents is not None:
@@ -1797,7 +1895,6 @@ class Engine:
                 inputs,
                 run_id,
                 self._run_attention_config.get(run_id),
-                self._run_single_job_multi_gpu.get(run_id),
             )
         except ExecutionError:
             raise
@@ -1814,7 +1911,11 @@ class Engine:
         Companion to _pin_outputs at the same admission seam: a reference
         to a dead worker lifetime can never resolve, so cached entries
         carrying one are misses and fresh results carrying one are
-        contract violations."""
+        contract violations.
+
+        A soft-resident handle counts while its bytes still live only in
+        the worker that made it; once materialized it no longer depends on
+        that worker."""
         owner_alive = self._runtime().owner_alive
         if owner_alive is None:
             return None
@@ -1822,6 +1923,17 @@ class Engine:
             for rid, owner in value_resource_refs(value):
                 if owner is not None and not owner_alive(owner):
                     return (rid, owner)
+            for node in iter_value_tree(value):
+                payload = node.payload
+                if not isinstance(payload, EncodedPayload):
+                    continue
+                if not payload.is_deferred_unmaterialized:
+                    continue
+                handle = payload.handle_ref
+                if handle is not None and (
+                    not payload.handle_available or not owner_alive(handle[0])
+                ):
+                    return (handle[1], handle[0])
         return None
 
     async def _run_node(
@@ -1848,6 +1960,7 @@ class Engine:
         region_ports: Mapping[str, TypeExpr] | None = None,
         round_numbers: tuple[int, ...] = (),
         needed_outputs: tuple[str, ...] | None = None,
+        transient_cache: bool = False,
     ) -> None:
         """Produce one node's outputs: coalesce, hit cache, or invoke.
 
@@ -2124,6 +2237,18 @@ class Engine:
             if lazy_consumer
             else None
         )
+        full_precision = self._run_full_precision.get(run_id, frozenset())
+        image_storage_float16 = self._run_image_storage_float16.get(run_id, False)
+        preserve_image_precision = (
+            full_precision is None or top_level_node_id(label) in full_precision
+        ) and any(
+            (type_id := output.type.runtime_type_id()) is None
+            or contains_records(output.type)
+            or "*" in type_id
+            or (atoms := runtime_type_atoms(type_id)) is None
+            or any(atom in ("IMAGE", "MASK") for atom in atoms)
+            for output in schema.outputs
+        )
         key = self._cache_key(
             schema,
             signatures[node_id],
@@ -2132,6 +2257,8 @@ class Engine:
             connected_undemanded_inputs,
             cache_scope,
             input_types,
+            preserve_image_precision,
+            image_storage_float16,
         )
         previous_components = (
             self._remember_key_components(
@@ -2141,6 +2268,8 @@ class Engine:
                 inputs,
                 selection,
                 connected_undemanded_inputs,
+                preserve_image_precision,
+                image_storage_float16,
             )
             if self._explain_misses
             else None
@@ -2150,6 +2279,8 @@ class Engine:
             and not schema.execution_context
             and (not lazy_consumer or schema.idempotent)
         )
+        if use_cache and (note_use := self._run_cache_use.get(run_id)) is not None:
+            note_use(label, key)
 
         while use_cache and (inflight := self._inflight.get(key)) is not None:
             try:
@@ -2316,21 +2447,22 @@ class Engine:
                     selection,
                     connected_undemanded_inputs,
                     previous_components,
+                    preserve_image_precision,
+                    image_storage_float16,
                 )
                 if entry_problem is not None:
                     detail["reason"] = entry_problem
                 self._emit(EngineEvent("cache_miss", run_id, label, detail))
-            self._emit(
-                EngineEvent(
-                    "node_started",
-                    run_id,
-                    label,
-                    self._execution_detail(label, selection),
+
+            def start_execution() -> tuple[float, int]:
+                self._emit(
+                    EngineEvent(
+                        "node_started", run_id, label, self._execution_detail(label, selection)
+                    )
                 )
-            )
-            started = time.perf_counter()
+                return time.perf_counter(), time.time_ns()
+
             warnings: list[dict[str, object]] = []
-            started_at_ns = time.time_ns()
             preview_policy = self._run_preview_policy.get(run_id)
             invocation = Invocation(
                 invocation_id=uuid.uuid4().hex,
@@ -2371,11 +2503,15 @@ class Engine:
                 attention_route_token=(
                     selection.attention_route_token if selection is not None else None
                 ),
-                single_job_multi_gpu=(
-                    selection.single_job_multi_gpu if selection is not None else None
-                ),
                 media_sources=self._run_media_sources.get(run_id, ()),
+                preserve_image_precision=preserve_image_precision,
+                image_storage_float16=image_storage_float16,
                 saved_file_previews_enabled=self._runtime().saved_file_previews_enabled,
+                allow_deferred_outputs=(
+                    self._runtime().resident_results
+                    or top_level_node_id(label)
+                    not in self._run_top_targets.get(run_id, frozenset())
+                ),
                 preview_mode=(
                     # Schema capability gates the policy: unflagged node types
                     # never pay for preview emitters, provider matching, or
@@ -2389,6 +2525,7 @@ class Engine:
                 ),
             )
             if schema.selector is not None:
+                started, started_at_ns = start_execution()
                 try:
                     branch = _selected_branch(schema, inputs, node)
                 except ValueError as error:
@@ -2417,6 +2554,7 @@ class Engine:
                         invocation = replace(
                             invocation, run_control=lease.bind(control_context(node_id, inputs))
                         )
+                    started, started_at_ns = start_execution()
                     result = await self._runtime().worker.invoke(invocation, on_event=on_event)
             duration_ms = (time.perf_counter() - started) * 1000.0
 
@@ -2610,7 +2748,8 @@ class Engine:
             if publisher := self._runtime().publish_outputs:
                 await publisher(run_id, label, produced[node_id])
             if use_cache:
-                await self._cache.put(key, entry)
+                with use_transient_cache_writes(transient_cache):
+                    await self._cache.put(key, entry)
             future.set_result(entry)
             self._emit_media_diagnostics(run_id, label, schema, inputs, produced[node_id])
             self._emit_curve_histograms(run_id, label, schema, inputs, selection)
@@ -2623,7 +2762,7 @@ class Engine:
                         label,
                         selection,
                         duration_ms=round(duration_ms, 3),
-                        cache_key=key,
+                        cache_key=key if use_cache else None,
                         outputs=output_summary(produced[node_id], self._registry),
                         unmadeOutputs=[
                             out.id for out in schema.outputs if out.id not in produced[node_id]
@@ -2667,6 +2806,7 @@ class Engine:
         region_ports: Mapping[str, TypeExpr] | None = None,
         round_numbers: tuple[int, ...] = (),
         requested_outputs: Mapping[str, Sequence[str]] | None = None,
+        transient_cache_nodes: frozenset[str] = frozenset(),
     ) -> None:
         """Ready-set scheduler over one DAG level (hazard H12): dispatch
         every node whose dependencies are satisfied; completions release
@@ -2771,6 +2911,7 @@ class Engine:
                     region_ports,
                     round_numbers,
                     requested_outputs,
+                    transient_cache_nodes,
                 )
             except BaseException:
                 produced.clear()
@@ -2779,13 +2920,24 @@ class Engine:
 
         tasks: dict[str, asyncio.Task[None]] = {}
         demands: dict[str, set[str]] = {}
+        satisfied_outputs: dict[str, frozenset[str]] = {}
         active: set[str] = set()
-        references = (
-            None
+        all_deps = dependency_map(graph, initial_targets)
+        initial_expanders = (
+            {
+                nid
+                for nid in all_deps
+                if nid in effective
+                and (effective[nid].may_expand_graph or effective[nid].execution_context)
+            }
             if has_expansion
-            else _ProducedReferences(
-                dependency_map(graph, initial_targets), initial_targets, produced
-            )
+            else ()
+        )
+        references = _ProducedReferences(
+            all_deps,
+            initial_targets,
+            produced,
+            pending_expanders=initial_expanders,
         )
         expansion_calls: dict[str, int] = {}
         expansion_scopes: dict[str, str] = {}
@@ -2872,6 +3024,15 @@ class Engine:
                         pending.extend((dep, (*path, child)) for dep in demand.get(child, ()))
                 graph, effective = overlay, admitted
                 signatures = {key: schema_signature(schema) for key, schema in admitted.items()}
+                references.register_dynamic_edges(
+                    {
+                        target: {
+                            val.node_id
+                            for val in overlay.nodes[target].inputs.values()
+                            if isinstance(val, Link) and val.node_id in overlay.nodes
+                        }
+                    }
+                )
 
             return EngineRunContext(
                 node_id,
@@ -2964,6 +3125,26 @@ class Engine:
             expansion_demands[parent_id] = targets
             expansion_demands.update(
                 (node_id, ordinary_dependencies(node_id)) for node_id in children
+            )
+            references.register_dynamic_edges(
+                {
+                    parent_id: set(targets),
+                    **{
+                        child: {
+                            val.node_id
+                            for val in graph.nodes[child].inputs.values()
+                            if isinstance(val, Link) and val.node_id in graph.nodes
+                        }
+                        for child in children
+                    },
+                },
+                new_expanders=(
+                    child
+                    for child in children
+                    if child in effective
+                    and (effective[child].may_expand_graph or effective[child].execution_context)
+                ),
+                completed_expander=parent_id,
             )
             for _, binding in expansion.bindings:
                 if isinstance(binding, (LocalOutputRef, ExternalOutputRef)):
@@ -3083,25 +3264,29 @@ class Engine:
                 self._emit(
                     EngineEvent("node_skipped", run_id, prefix + node_id, {"inhibited": True})
                 )
+                satisfied_outputs[node_id] = frozenset(produced[node_id].keys())
+                references.expander_finished(node_id)
                 return
             if isinstance(node, RegionNode):
-                await self._run_region(
-                    run_id,
-                    node_id,
-                    node,
-                    produced,
-                    executed,
-                    cached,
-                    skipped,
-                    pinned,
-                    export_snapshot,
-                    prefix,
-                    run_cache_enabled and node_id not in rerun_nodes,
-                    round_numbers,
-                    needed_outputs=(
-                        tuple(sorted(demands[node_id])) if repeatable_region(node) else None
-                    ),
-                )
+                with use_transient_cache_writes(node_id in transient_cache_nodes):
+                    await self._run_region(
+                        run_id,
+                        node_id,
+                        node,
+                        produced,
+                        executed,
+                        cached,
+                        skipped,
+                        pinned,
+                        export_snapshot,
+                        prefix,
+                        run_cache_enabled and node_id not in rerun_nodes,
+                        round_numbers,
+                        needed_outputs=(
+                            tuple(sorted(demands[node_id])) if repeatable_region(node) else None
+                        ),
+                        cache_scope=expansion_scopes.get(node_id, cache_scope),
+                    )
             else:
                 if declaration_graph is not graph:
                     output_declarations = graph_output_types(
@@ -3137,19 +3322,20 @@ class Engine:
                         and not effective[node_id].may_expand_graph
                         else None
                     ),
+                    transient_cache=node_id in transient_cache_nodes,
                 )
 
-            if references is not None:
-                declared = (
-                    region_interface(node, self._schemas_for(run_id))
-                    if isinstance(node, RegionNode)
-                    else {output.id for output in effective[node_id].outputs}
-                )
-                # Partial producers may run again while a lazy consumer is
-                # deciding. Retire their inputs when no consumer can ask more.
-                references.finished(
-                    node_id, retain_inputs=any(key not in produced[node_id] for key in declared)
-                )
+            declared = (
+                region_interface(node, self._schemas_for(run_id))
+                if isinstance(node, RegionNode)
+                else {output.id for output in effective[node_id].outputs}
+            )
+            # Partial producers may run again while a lazy consumer is
+            # deciding. Retire their inputs when no consumer can ask more.
+            satisfied_outputs[node_id] = frozenset(produced[node_id].keys())
+            references.finished(
+                node_id, retain_inputs=any(key not in produced[node_id] for key in declared)
+            )
 
         def activate(node_id: str, outputs: Sequence[str] = ()) -> None:
             demands.setdefault(node_id, set()).update(outputs)
@@ -3169,7 +3355,12 @@ class Engine:
                     task = asyncio.create_task(run_one(node_id))
                     tasks[node_id] = task
                 await asyncio.shield(task)
-                if demands[node_id] <= produced[node_id].keys():
+                current_keys = (
+                    produced[node_id].keys()
+                    if node_id in produced
+                    else satisfied_outputs.get(node_id, frozenset())
+                )
+                if demands[node_id] <= current_keys:
                     return
                 # Another lazy round or fragment can grow demand while the
                 # first invocation is in flight. Retained inputs let an
@@ -3226,6 +3417,7 @@ class Engine:
         region_ports: Mapping[str, TypeExpr] | None,
         round_numbers: tuple[int, ...],
         requested_outputs: Mapping[str, Sequence[str]] | None,
+        transient_cache_nodes: frozenset[str] = frozenset(),
     ) -> None:
         """Original ready-set scheduler for graphs without deferred edges."""
         demands: dict[str, set[str]] = {
@@ -3260,21 +3452,23 @@ class Engine:
         async def step(node_id: str, task_group: asyncio.TaskGroup) -> None:
             node = graph.nodes[node_id]
             if isinstance(node, RegionNode):
-                await self._run_region(
-                    run_id,
-                    node_id,
-                    node,
-                    produced,
-                    executed,
-                    cached,
-                    skipped,
-                    pinned,
-                    export_snapshot,
-                    prefix,
-                    run_cache_enabled,
-                    round_numbers,
-                    needed_outputs=tuple(sorted(demands[node_id])),
-                )
+                with use_transient_cache_writes(node_id in transient_cache_nodes):
+                    await self._run_region(
+                        run_id,
+                        node_id,
+                        node,
+                        produced,
+                        executed,
+                        cached,
+                        skipped,
+                        pinned,
+                        export_snapshot,
+                        prefix,
+                        run_cache_enabled,
+                        round_numbers,
+                        needed_outputs=tuple(sorted(demands[node_id])),
+                        cache_scope=cache_scope,
+                    )
             else:
                 await self._run_node(
                     run_id,
@@ -3295,8 +3489,10 @@ class Engine:
                     region_ports=region_ports,
                     round_numbers=round_numbers,
                     needed_outputs=tuple(sorted(demands[node_id])),
+                    transient_cache=node_id in transient_cache_nodes,
                 )
             references.finished(node_id)
+            del remaining[node_id]
             for dependent in dependents[node_id]:
                 remaining[dependent] -= 1
                 if remaining[dependent] == 0:
@@ -3305,10 +3501,13 @@ class Engine:
         try:
             async with asyncio.TaskGroup() as task_group:
                 for node_id in order:
-                    if remaining[node_id] == 0:
+                    if not deps[node_id]:
                         task_group.create_task(step(node_id, task_group))
         except* ExecutionError as group:
             raise group.exceptions[0] from None
+        # TaskGroup treats a cancelled child as success, but its dependents never ran.
+        if remaining:
+            raise asyncio.CancelledError
 
     async def _run_region(
         self,
@@ -3325,6 +3524,7 @@ class Engine:
         cache_enabled: bool = True,
         round_numbers: tuple[int, ...] = (),
         needed_outputs: tuple[str, ...] | None = None,
+        cache_scope: str | None = None,
     ) -> None:
         """Expand one region (DESIGN 3.13): the single repetition primitive
         under the map/fold/while profiles.
@@ -3422,8 +3622,6 @@ class Engine:
             if needed_outputs is None or name in needed_outputs or output.mode == "state"
         }
         sources = [out.source for out in selected_outputs.values()]
-        if region.continue_source is not None:
-            sources.append(region.continue_source)
         if region.until_source is not None:
             sources.append(region.until_source)
         body_targets = sorted(
@@ -3489,14 +3687,6 @@ class Engine:
                 ]
             else:  # pragma: no cover - validation rejects this
                 raise region_error(f"unknown binding mode {region.binding!r}")
-            if (
-                region.until_source is None
-                and region.max_iterations is not None
-                and len(bindings) > region.max_iterations
-            ):
-                raise region_error(
-                    f"{len(bindings)} bindings exceed max_iterations={region.max_iterations}"
-                )
             round_count = len(bindings)
         elif region.count_port is not None:
             count_value = inputs[region.count_port]
@@ -3525,11 +3715,7 @@ class Engine:
                 {
                     "kind": region.kind,
                     "binding": region.binding,
-                    "iterations": (
-                        None
-                        if region.kind == "while" or region.until_source is not None
-                        else round_count
-                    ),
+                    "iterations": None if region.until_source is not None else round_count,
                 },
             )
         )
@@ -3540,6 +3726,27 @@ class Engine:
             if out.mode in ("gather", "compact", "flatten")
         }
         last_values: dict[str, Value] = {}
+
+        transient_cache_nodes: frozenset[str] = frozenset()
+        if region.state_ports:
+            varying_ports = set(region.state_ports) | {REGION_INDEX_PORT_ID}
+            varying: set[str] = set()
+            changed = True
+            while changed:
+                changed = False
+                for body_nid, body_node in region.body.nodes.items():
+                    if body_nid in varying:
+                        continue
+                    for raw_in in body_node.inputs.values():
+                        if isinstance(raw_in, Link) and (
+                            (raw_in.node_id == PORTS_NODE_ID and raw_in.output_id in varying_ports)
+                            or raw_in.node_id == SEEDS_NODE_ID
+                            or raw_in.node_id in varying
+                        ):
+                            varying.add(body_nid)
+                            changed = True
+                            break
+            transient_cache_nodes = frozenset(varying)
 
         async def run_iteration(
             index: int,
@@ -3570,11 +3777,12 @@ class Engine:
                     prefix=f"{label}[{index}]/",
                     targets=body_targets,
                     cache_enabled=cache_enabled and region.cache_policy == "reuse",
-                    cache_scope=f"{label}[{index}]",
+                    cache_scope=cache_scope,
                     run_cache_enabled=cache_enabled,
                     region_ports=region.ports,
                     round_numbers=(*round_numbers, index),
                     requested_outputs=body_requested,
+                    transient_cache_nodes=transient_cache_nodes,
                 )
             except BaseException as exc:
                 self._emit(
@@ -3625,17 +3833,17 @@ class Engine:
 
         iterations_done = 0
         stopped_at_limit = False
-        if region.kind == "map" or (
-            region.kind == "repeat" and not region.state_ports and region.until_source is None
-        ):
+        if not region.state_ports and region.until_source is None:
             # Independent iterations dispatch concurrently; admission lanes
             # still bound real resource use, and identical bindings coalesce
             # through single-flight. Gather order is index order regardless
             # of completion order.
             results: list[dict[str, Mapping[str, Value]] | None] = [None] * round_count
+            map_slots = asyncio.Semaphore(32)
 
             async def map_step(index: int, binding: Mapping[str, Value]) -> None:
-                results[index] = await run_iteration(index, binding, {})
+                async with map_slots:
+                    results[index] = await run_iteration(index, binding, {})
 
             try:
                 async with asyncio.TaskGroup() as tg:
@@ -3645,18 +3853,12 @@ class Engine:
             except* ExecutionError as group:
                 raise group.exceptions[0] from None
             for body_produced in results:
-                assert body_produced is not None
+                if body_produced is None:
+                    raise asyncio.CancelledError
                 collect(body_produced)
                 body_produced.clear()
             iterations_done = round_count
-        elif region.kind == "fold":
-            for index, binding in enumerate(bindings):
-                body_produced = await run_iteration(index, binding, state)
-                collect(body_produced)
-                advance_state(body_produced)
-                body_produced.clear()
-            iterations_done = len(bindings)
-        elif region.kind == "repeat":
+        else:
             for index in range(round_count):
                 body_produced = await run_iteration(
                     index, bindings[index] if region.element_ports else {}, state
@@ -3678,46 +3880,9 @@ class Engine:
                     body_produced.clear()
             else:
                 stopped_at_limit = region.until_source is not None and region.count_port is not None
-        elif region.kind == "while":
-            assert region.continue_source is not None
-            assert region.max_iterations is not None
-            while True:
-                body_produced = {}
-                cont_value = None
-                cont = None
-                try:
-                    body_produced = await run_iteration(iterations_done, {}, state)
-                    cont_value = source_value(body_produced, region.continue_source)
-                    if is_absent(cont_value):
-                        raise region_error("continue source produced no value (absent)")
-                    cont = cont_value.resolve()
-                    if not isinstance(cont, bool):
-                        raise region_error(
-                            f"continue source produced {type(cont).__name__}, expected a boolean"
-                        )
-                    collect(body_produced)
-                    advance_state(body_produced)
-                    iterations_done += 1
-                    if not cont:
-                        break
-                    if iterations_done >= region.max_iterations:
-                        raise region_error(
-                            f"reached max_iterations={region.max_iterations} with continue "
-                            "still true (infinite-loop guard)"
-                        )
-                except BaseException:
-                    gathered.clear()
-                    state.clear()
-                    raise
-                finally:
-                    body_produced.clear()
-                    cont_value = None
-                    cont = None
-        else:  # pragma: no cover - validation rejects this
-            raise region_error(f"unknown region kind {region.kind!r}")
 
-        # Repeat gather keeps absent round positions; compact omits them.
-        # Other profiles and flatten keep whole-collection absence.
+        # Gather keeps absent round positions; compact omits them; flatten
+        # keeps whole-collection absence.
         outputs: dict[str, Value] = {}
         for out_id, out in selected_outputs.items():
             if out.mode == "state":
@@ -3744,7 +3909,7 @@ class Engine:
             assert element_type is not None
             iteration_values = gathered[out_id]
             absent_child = next((c for c in iteration_values if is_absent(c)), None)
-            keep_positions = region.kind == "repeat" and out.mode == "gather"
+            keep_positions = out.mode == "gather"
             if absent_child is not None and out.mode != "compact" and not keep_positions:
                 outputs[out_id] = make_absent_value(
                     origin=str(absent_child.meta.get(ABSENT_ORIGIN_META_KEY, "")),
@@ -3895,8 +4060,8 @@ class Engine:
         media_sources: Sequence[MediaSourceAuthority] = (),
         preview_policy: PreviewPolicy | None = None,
         attention_config: AttentionPolicyConfig | None = None,
-        single_job_multi_gpu: SingleJobMultiGpuConfig | None = None,
         cache_enabled: bool = True,
+        image_storage_float16: bool = False,
     ) -> RunResult:
         """Execute a raw graph, compiling once when this runtime declares compilers."""
         # Preserve legacy raw-run admission order: run-id errors precede a
@@ -3907,6 +4072,8 @@ class Engine:
             raise ValueError("attempt_id must be a positive integer")
         if type(cache_enabled) is not bool:
             raise ValueError("cache_enabled must be a boolean")
+        if type(image_storage_float16) is not bool:
+            raise ValueError("image_storage_float16 must be a boolean")
         run_id = run_id if run_id is not None else uuid.uuid4().hex[:12]
         if run_id in self._run_schemas or run_id in self._compiling_run_ids:
             raise ActiveRunIdError(f"run_id {run_id!r} is already active")
@@ -3935,8 +4102,8 @@ class Engine:
                 media_sources=media_sources,
                 preview_policy=preview_policy,
                 attention_config=attention_config,
-                single_job_multi_gpu=single_job_multi_gpu,
                 cache_enabled=cache_enabled,
+                image_storage_float16=image_storage_float16,
             )
         self._compiling_run_ids.add(run_id)
         try:
@@ -3953,8 +4120,8 @@ class Engine:
             media_sources=media_sources,
             preview_policy=preview_policy,
             attention_config=attention_config,
-            single_job_multi_gpu=single_job_multi_gpu,
             cache_enabled=cache_enabled,
+            image_storage_float16=image_storage_float16,
         )
 
     async def run_compiled(
@@ -3969,14 +4136,16 @@ class Engine:
         media_sources: Sequence[MediaSourceAuthority] = (),
         preview_policy: PreviewPolicy | None = None,
         attention_config: AttentionPolicyConfig | None = None,
-        single_job_multi_gpu: SingleJobMultiGpuConfig | None = None,
         cache_enabled: bool = True,
+        image_storage_float16: bool = False,
     ) -> RunResult:
         """Execute a validated artifact without invoking graph compilation."""
         if type(attempt_id) is not int or attempt_id < 1:
             raise ValueError("attempt_id must be a positive integer")
         if type(cache_enabled) is not bool:
             raise ValueError("cache_enabled must be a boolean")
+        if type(image_storage_float16) is not bool:
+            raise ValueError("image_storage_float16 must be a boolean")
         runtime = (
             self.pin_execution() if execution is None else self._normalize_execution(execution)
         )
@@ -3996,8 +4165,8 @@ class Engine:
             media_sources=media_sources,
             preview_policy=preview_policy,
             attention_config=attention_config,
-            single_job_multi_gpu=single_job_multi_gpu,
             cache_enabled=cache_enabled,
+            image_storage_float16=image_storage_float16,
         )
 
     async def _run_graph(
@@ -4013,8 +4182,8 @@ class Engine:
         media_sources: Sequence[MediaSourceAuthority] = (),
         preview_policy: PreviewPolicy | None = None,
         attention_config: AttentionPolicyConfig | None = None,
-        single_job_multi_gpu: SingleJobMultiGpuConfig | None = None,
         cache_enabled: bool = True,
+        image_storage_float16: bool = False,
     ) -> RunResult:
         """Execute targets. run_id defaults to a fresh unique id; a caller
         that owns job identity (the server's queue) supplies its own so
@@ -4058,31 +4227,45 @@ class Engine:
             raise ValueError("preview_policy must be a PreviewPolicy")
         if attention_config is not None and type(attention_config) is not AttentionPolicyConfig:
             raise ValueError("attention_config must be an AttentionPolicyConfig")
-        if (
-            single_job_multi_gpu is not None
-            and type(single_job_multi_gpu) is not SingleJobMultiGpuConfig
-        ):
-            raise ValueError("single_job_multi_gpu must be a SingleJobMultiGpuConfig")
         runtime_token = _execution_runtime.set(runtime)
         self._run_schemas[run_id] = schemas
         self._run_media_sources[run_id] = sources
         self._run_attempts[run_id] = attempt_id
+        self._run_image_storage_float16[run_id] = image_storage_float16
         self._run_prepared_types[run_id] = set()
         self._run_prepare_locks[run_id] = asyncio.Lock()
         self._run_blocked_origins[run_id] = set()
         self._run_network_problems[run_id] = {}
         self._run_expansion_origins[run_id] = {}
+        self._run_top_targets[run_id] = frozenset(targets)
         if preview_policy is not None:
             self._run_preview_policy[run_id] = preview_policy
         if attention_config is not None:
             self._run_attention_config[run_id] = attention_config
-        if single_job_multi_gpu is not None:
-            self._run_single_job_multi_gpu[run_id] = single_job_multi_gpu
         self._run_artifacts[run_id] = []
         run_context = contextlib.ExitStack()
         try:
             if runtime.run_context is not None:
                 run_context.enter_context(runtime.run_context(run_id))
+            # This run's nodes' results are shed after idle ones from now on.
+            run_scope = getattr(self._cache, "run_scope", None)
+            if callable(run_scope):
+                identities = node_identities(graph)
+                note = run_context.enter_context(
+                    cast(
+                        "AbstractContextManager[Callable[[str, CacheKey], None]]",
+                        run_scope(identities.values()),
+                    )
+                )
+                origins = self._run_expansion_origins[run_id]
+
+                def note_use(label: str, key: CacheKey) -> None:
+                    # Region iterations and expansion children count as the
+                    # document node they come from.
+                    node_id = top_level_node_id(origins.get(label, ("", label))[1])
+                    note(identities.get(node_id, node_id), key)
+
+                self._run_cache_use[run_id] = note_use
             # One elaboration pass per run (hazard H10): the SAME effective map
             # feeds validation, cache keys, and invocations, so what validation
             # approved is exactly what executes - no re-elaboration anywhere.
@@ -4124,6 +4307,82 @@ class Engine:
                         )
                     )
             await self._validate_admission(graph, effective)
+            needed = reachable_from(graph, targets)
+
+            def needs_full_precision_in_graph(
+                target_graph: Graph,
+                target_effective: Mapping[str, NodeSchema],
+                node_id: str,
+                spec: Input,
+            ) -> bool:
+                if not spec.preserve_precision:
+                    return False
+                if not spec.allow_rounding_when:
+                    return True
+                for setting, allowed in spec.allow_rounding_when.items():
+                    declared = target_effective[node_id].input(setting)
+                    if declared is None:
+                        choices = dict(target_effective[node_id].slot_choices)
+                        if setting not in choices or setting in target_graph.nodes[node_id].inputs:
+                            return True
+                        value = choices[setting]
+                    else:
+                        if declared.lazy or declared.secret:
+                            return True
+                        value = target_graph.nodes[node_id].inputs.get(setting, declared.default)
+                    if not any(
+                        type(value) is type(option) and value == option for option in allowed
+                    ):
+                        return True
+                return False
+
+            def region_precision_requirements(region_node: RegionNode) -> tuple[bool, bool]:
+                """Return (has_dynamic_expansion, requires_full_precision) recursively."""
+                body_eff, _ = elaborate_graph(region_node.body, schemas)
+                requires_precision = False
+                for body_nid, body_item in region_node.body.nodes.items():
+                    if isinstance(body_item, RegionNode):
+                        child_dynamic, child_precision = region_precision_requirements(body_item)
+                        if child_dynamic:
+                            return (True, True)
+                        requires_precision = requires_precision or child_precision
+                        continue
+                    body_schema = body_eff[body_nid]
+                    if body_schema.may_expand_graph:
+                        return (True, True)
+                    if any(item.lazy for item in body_schema.inputs) or any(
+                        needs_full_precision_in_graph(region_node.body, body_eff, body_nid, spec)
+                        for spec in body_schema.inputs
+                    ):
+                        requires_precision = True
+                return (False, requires_precision)
+
+            has_dynamic_expansion = False
+            precision_roots: list[str] = []
+            for node_id in needed:
+                item = graph.nodes[node_id]
+                if isinstance(item, RegionNode):
+                    reg_dynamic, reg_precision = region_precision_requirements(item)
+                    if reg_dynamic:
+                        has_dynamic_expansion = True
+                        break
+                    if reg_precision:
+                        precision_roots.append(node_id)
+                elif effective[node_id].may_expand_graph:
+                    has_dynamic_expansion = True
+                    break
+                else:
+                    for spec in effective[node_id].inputs:
+                        if (
+                            needs_full_precision_in_graph(graph, effective, node_id, spec)
+                            or any(inp.lazy for inp in effective[node_id].inputs)
+                        ) and isinstance(link := item.inputs.get(spec.id), Link):
+                            precision_roots.append(link.node_id)
+
+            if has_dynamic_expansion:
+                self._run_full_precision[run_id] = None
+            else:
+                self._run_full_precision[run_id] = frozenset(reachable_from(graph, precision_roots))
             signatures = {node_id: schema_signature(s) for node_id, s in effective.items()}
 
             # Validation above used every edge. Scheduling deliberately starts
@@ -4169,6 +4428,15 @@ class Engine:
                     requested_outputs=requested_outputs,
                 )
                 outputs = {t: produced[t] for t in targets}
+                if not self._runtime().resident_results:
+                    for target_outputs in outputs.values():
+                        for target_val in target_outputs.values():
+                            for leaf in iter_value_tree(target_val):
+                                if (
+                                    isinstance(leaf.payload, EncodedPayload)
+                                    and leaf.payload.is_deferred_unmaterialized
+                                ):
+                                    await leaf.payload.materialize_async()
             finally:
                 # Recursive scheduler closures can survive until cyclic GC.
                 # Only RunResult, not a completed scheduler, owns the exports.
@@ -4207,14 +4475,17 @@ class Engine:
             self._run_media_sources.pop(run_id, None)
             self._run_attempts.pop(run_id, None)
             self._run_preview_policy.pop(run_id, None)
+            self._run_full_precision.pop(run_id, None)
+            self._run_image_storage_float16.pop(run_id, None)
             self._run_attention_config.pop(run_id, None)
-            self._run_single_job_multi_gpu.pop(run_id, None)
             artifacts = tuple(self._run_artifacts.pop(run_id, ()))
             self._run_prepared_types.pop(run_id, None)
             self._run_prepare_locks.pop(run_id, None)
             self._run_blocked_origins.pop(run_id, None)
             self._run_network_problems.pop(run_id, None)
             self._run_expansion_origins.pop(run_id, None)
+            self._run_top_targets.pop(run_id, None)
+            self._run_cache_use.pop(run_id, None)
             _execution_runtime.reset(runtime_token)
             try:
                 try:

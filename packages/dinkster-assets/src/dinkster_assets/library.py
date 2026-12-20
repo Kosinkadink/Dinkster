@@ -14,7 +14,6 @@ layout) and a resolver (digest -> real path) for materialization.
 
 from __future__ import annotations
 
-import importlib
 import json
 import mimetypes
 import os
@@ -25,7 +24,7 @@ from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol, cast
+from typing import cast
 
 from dinkster_library.index_format import DEFAULT_IGNORE as DEFAULT_IGNORE
 from dinkster_library.index_format import INDEX_NAME as INDEX_NAME
@@ -33,6 +32,7 @@ from dinkster_library.index_format import PARTIAL_DOWNLOAD_EXTENSIONS as PARTIAL
 from dinkster_library.index_format import WRITES_SIDECAR_NAME as WRITES_SIDECAR_NAME
 from dinkster_library.index_format import IgnoreRules, retain_missing_versions
 from dinkster_library.reading import wait_for_workflows
+from dinkster_store.primitives import lock_file, open_read, replace_file
 
 from .catalog import AssetCatalog, AssetEntry, FolderListing, validate_virtual_path
 from .identity import AssetError, is_digest
@@ -50,28 +50,12 @@ class AssetScanProgress:
     waiting_for_run: bool = False
 
 
-class _Fcntl(Protocol):
-    LOCK_EX: int
-    LOCK_UN: int
-
-    def flock(self, fd: int, operation: int, /) -> None: ...
-
-
 @contextmanager
 def _sidecar_lock(root: Path) -> Generator[None]:
-    """Serialize sidecar append/prune across processes when flock exists."""
+    """Serialize sidecar append/prune across processes."""
     lock_path = root / f"{WRITES_SIDECAR_NAME}.lock"
-    with lock_path.open("a+b") as handle:
-        try:
-            fcntl = cast("_Fcntl", importlib.import_module("fcntl"))
-        except ImportError:  # pragma: no cover - non-POSIX fallback
-            yield
-            return
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    with lock_file(lock_path):
+        yield
 
 
 def append_write_record(
@@ -111,7 +95,8 @@ def load_write_records(root: Path) -> dict[str, dict[str, object]]:
     files themselves are still on disk for the next scan."""
     rows: dict[str, dict[str, object]] = {}
     try:
-        text = (root / WRITES_SIDECAR_NAME).read_text("utf-8")
+        with open_read(root / WRITES_SIDECAR_NAME, encoding="utf-8") as handle:
+            text = handle.read()
     except OSError:
         return rows
     for line in text.splitlines():
@@ -201,7 +186,6 @@ class LocalAssetLibrary:
         *,
         namespace: str = "models",
         index_path: Path | str | None = None,
-        legacy_index_path: Path | str | None = None,
         ignore: Iterable[str] = DEFAULT_IGNORE,
         root_writable: bool = True,
     ) -> None:
@@ -211,7 +195,6 @@ class LocalAssetLibrary:
         self._root_writable = root_writable
         self._namespace = namespace
         self._index_path = Path(index_path) if index_path is not None else self._root / INDEX_NAME
-        self._legacy_index_path = Path(legacy_index_path) if legacy_index_path is not None else None
         self._ignore = IgnoreRules(ignore)
         self._lock = threading.RLock()
         self._index_write_lock = threading.RLock()
@@ -706,7 +689,7 @@ class LocalAssetLibrary:
                     ),
                     "utf-8",
                 )
-                os.replace(tmp, sidecar)
+                replace_file(tmp, sidecar, durable=False)
         except OSError:
             pass  # a read-only root keeps its sidecar; resolution still works
 
@@ -812,15 +795,9 @@ class LocalAssetLibrary:
             return self._catalog.list_folder(prefix)
 
     def _load_index(self) -> dict[str, object]:
-        source = self._index_path
-        if (
-            not source.exists()
-            and self._legacy_index_path is not None
-            and self._legacy_index_path != source
-        ):
-            source = self._legacy_index_path
         try:
-            loaded: object = json.loads(source.read_text("utf-8"))
+            with open_read(self._index_path, encoding="utf-8") as handle:
+                loaded: object = json.load(handle)
         except (OSError, ValueError):
             return {}
         if not isinstance(loaded, dict):
@@ -844,8 +821,9 @@ class LocalAssetLibrary:
         with self._index_write_lock:
             serialized = json.dumps(index, indent=1)
             try:
-                if self._index_path.read_text("utf-8") == serialized:
-                    return True
+                with open_read(self._index_path, encoding="utf-8") as handle:
+                    if handle.read() == serialized:
+                        return True
             except (OSError, ValueError):
                 pass
             tmp = self._index_path.with_name(
@@ -861,7 +839,7 @@ class LocalAssetLibrary:
                         pass
                     tmp.unlink()
                 else:
-                    os.replace(tmp, self._index_path)
+                    replace_file(tmp, self._index_path, durable=False)
                 return True
             except OSError:
                 # A read-only root degrades to rehash-on-scan, not failure.
@@ -893,7 +871,8 @@ class IndexedAssetResolver:
         ] = {}
         self._entries_by_relative: dict[str, AssetEntry] = {}
         try:
-            loaded: object = json.loads(self._index_path.read_text("utf-8"))
+            with open_read(self._index_path, encoding="utf-8") as handle:
+                loaded: object = json.load(handle)
         except (OSError, ValueError) as error:
             raise AssetError(
                 f"no readable asset index at {self._index_path}: {error} "
@@ -941,6 +920,14 @@ class IndexedAssetResolver:
         except OSError as error:
             raise AssetError("indexed file is unavailable") from error
         return entry.ref(resolver=self)
+
+    def refs(self) -> Iterable[AssetRef]:
+        """Verified indexed files, with the same live containment checks as selection."""
+        for relative in sorted(self._entries_by_relative):
+            try:
+                yield self.ref(relative)
+            except (AssetError, OSError, RuntimeError):
+                continue
 
     def resolve(self, digest: str) -> Path | None:
         """AssetResolver: digest -> a path whose size+mtime still match the

@@ -70,7 +70,7 @@ _DECIMAL_WIRE_INT_MIN = -(2**63)
 _DECIMAL_WIRE_INT_MAX = 2**64 - 1
 _CANONICAL_DECIMAL_INT = re.compile(r"^-?(?:0|[1-9][0-9]*)$")
 
-REGION_KINDS: frozenset[str] = frozenset({"map", "fold", "while", "repeat"})
+REGION_KINDS: frozenset[str] = frozenset({"repeat"})
 BINDING_MODES: frozenset[str] = frozenset({"zip", "cross", "broadcast"})
 OUTPUT_MODES: frozenset[str] = frozenset({"gather", "compact", "state", "flatten", "last"})
 CACHE_POLICIES: frozenset[str] = frozenset({"reuse", "rerun"})
@@ -220,14 +220,12 @@ def _region_to_wire(node: RegionNode) -> JsonObject:
         region["binding"] = node.binding
     if node.cache_policy != "reuse":
         region["cachePolicy"] = node.cache_policy
-    if node.max_iterations is not None:
-        region["maxIterations"] = node.max_iterations
-    if node.continue_source is not None:
-        region["continueSource"] = _link_to_wire(node.continue_source)
     if node.count_port is not None:
         region["countPort"] = node.count_port
     if node.until_source is not None:
         region["untilSource"] = _link_to_wire(node.until_source)
+    if node.execution_target is not None:
+        region["executionTarget"] = node.execution_target
     return {"region": region}
 
 
@@ -322,16 +320,20 @@ def _region_from_wire(node_id: str, wire: JsonObject) -> RegionNode:
             source=_link_from_wire(out_obj.get("source"), f"{where}: output {out_id} source"),
             mode=cast('Literal["gather", "compact", "state", "flatten", "last"]', mode),
         )
-    max_iterations = wire.get("maxIterations")
-    if max_iterations is not None and (
-        isinstance(max_iterations, bool) or not isinstance(max_iterations, int)
-    ):
-        raise GraphWireError(f"{where}: maxIterations must be an integer")
-    continue_wire = wire.get("continueSource")
     until_wire = wire.get("untilSource")
     count_port = wire.get("countPort")
     if count_port is not None and not isinstance(count_port, str):
         raise GraphWireError(f"{where}: countPort must be a string")
+    execution_target = wire.get("executionTarget")
+    if execution_target is not None:
+        if (
+            not isinstance(execution_target, str)
+            or not execution_target.strip()
+            or any(ch.isspace() for ch in execution_target)
+        ):
+            raise GraphWireError(
+                f"{where}: executionTarget must be a non-empty string without whitespace"
+            )
     return RegionNode(
         kind=cast(RegionKind, kind),
         body=graph_from_wire(wire.get("body")),
@@ -342,16 +344,11 @@ def _region_from_wire(node_id: str, wire: JsonObject) -> RegionNode:
         outputs=outputs,
         binding=cast(BindingMode, binding),
         cache_policy=cast('Literal["reuse", "rerun"]', cache_policy),
-        max_iterations=max_iterations,
-        continue_source=(
-            None
-            if continue_wire is None
-            else _link_from_wire(continue_wire, f"{where}: 'continueSource'")
-        ),
         count_port=count_port,
         until_source=(
             None if until_wire is None else _link_from_wire(until_wire, f"{where}: 'untilSource'")
         ),
+        execution_target=execution_target,
     )
 
 

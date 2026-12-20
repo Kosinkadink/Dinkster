@@ -129,29 +129,6 @@ def _counting_hasher(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     return calls
 
 
-def test_legacy_windows_record_reads_verified_bytes_but_rejects_rewrites(tmp_path: Path) -> None:
-    data = b"original bytes"
-    path = write_asset(tmp_path, data)
-    digest = digest_bytes(data)
-    metadata = path.stat()
-    record = integrity_module.AssetVerificationRecord(
-        digest,
-        "windows-v1",
-        metadata.st_dev,
-        metadata.st_ino,
-        metadata.st_size,
-        metadata.st_mtime_ns,
-        None,
-    )
-    with open_verified(path, digest, record) as handle:
-        assert handle.read() == data
-    path.write_bytes(b"replaced bytes")
-    os.utime(path, ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
-    with pytest.raises(AssetIntegrityError) as failure:
-        open_verified(path, digest, record)
-    assert failure.value.reason == "digest_mismatch"
-
-
 def test_cache_entry_never_authorizes_a_different_digest(tmp_path: Path) -> None:
     """The cache records what the content IS, not what a caller asked for:
     a hit for the honest digest must still refuse a different expectation."""
@@ -297,7 +274,8 @@ def test_asset_endpoint_serves_verified_bytes_and_refuses_stale(
                 assert stale.status == 409
                 assert stale.headers["Cache-Control"] == "no-store"
                 body = await stale.json()
-                assert digest in body["error"]
+                assert body["error"] == "asset-integrity-error"
+                assert digest in body["message"]
         finally:
             await server.close()
 
@@ -341,7 +319,10 @@ def test_api_asset_get_and_metadata_refuse_stale_vault_content(tmp_path: Path) -
                 refused = await client.get(f"/api/assets/{digest}", headers={"Range": range_header})
                 assert refused.status == 416
                 assert refused.headers["Content-Range"] == f"bytes */{len(data)}"
-                assert await refused.read() == b""
+                assert await refused.json() == {
+                    "error": "range-not-satisfiable",
+                    "message": "requested byte range is not satisfiable",
+                }
 
             for validator, expected_status, expected_body in (
                 (f'"{digest}"', 206, data[19:32]),
@@ -374,7 +355,9 @@ def test_api_asset_get_and_metadata_refuse_stale_vault_content(tmp_path: Path) -
             stale = await client.get(f"/api/assets/{digest}")
             assert stale.status == 409
             assert stale.headers["Cache-Control"] == "no-store"
-            assert digest in (await stale.json())["error"]
+            body = await stale.json()
+            assert body["error"] == "conflict"
+            assert digest in body["message"]
 
             stale_meta = await client.get(f"/api/assets/{digest}/metadata")
             assert stale_meta.status == 409

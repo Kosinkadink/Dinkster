@@ -783,19 +783,6 @@ def test_cleanup_policy_is_shared_revisioned_and_not_collection_authority(tmp_pa
     with LibraryClient(root) as reopened, LibraryClient(tmp_path / "other") as other:
         assert reopened.call("cleanup.policy.get")["policy"] == current
         assert other.call("cleanup.policy.get")["policy"] == initial
-        legacy = root / "library.sqlite"
-        legacy.write_bytes(b"legacy library remains untouched")
-        for operation, arguments in (
-            ("cleanup.policy.get", {}),
-            (
-                "cleanup.policy.patch",
-                {"revision": current["revision"], "patch": {"limitBytes": 23}},
-            ),
-        ):
-            with pytest.raises(LibraryError) as migration:
-                reopened.call(operation, **arguments)
-            assert migration.value.code == "migration"
-            assert legacy.read_bytes() == b"legacy library remains untouched"
 
 
 def test_model_preferences_share_account_not_library_and_preserve_peer_fields(
@@ -946,27 +933,6 @@ def test_model_preferences_refuse_access_during_account_migration(
         assert helper.call("folders.models.patch", revision=1, patch={"other": True}) == {
             "folders": {"revision": 2, "values": {"future": "retained", "other": True}}
         }
-
-
-@pytest.mark.parametrize("legacy", ["model-settings.json", "model-file-selections.json"])
-def test_model_preferences_refuse_unmigrated_account_files(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy: str
-) -> None:
-    home = tmp_path / "account"
-    home.mkdir()
-    monkeypatch.setenv("DINKSTER_HOME", str(home))
-    original = b"legacy model preferences must not be overwritten"
-    (home / legacy).write_bytes(original)
-    with LibraryClient(tmp_path / "library") as helper:
-        for operation, arguments in (
-            ("folders.models.get", {}),
-            ("folders.models.patch", {"revision": 0, "patch": {}}),
-        ):
-            with pytest.raises(LibraryError) as error:
-                helper.call(operation, **arguments)
-            assert error.value.code == "migration"
-    assert (home / legacy).read_bytes() == original
-    assert not (home / "model-settings.sqlite").exists()
 
 
 def test_finished_history_is_shared_immutable_paged_and_does_not_resurrect(tmp_path: Path) -> None:
@@ -1188,7 +1154,6 @@ def test_finished_history_is_shared_immutable_paged_and_does_not_resurrect(tmp_p
         assert reopened.call("history.clear", scope="private", before=100.0) == {"deleted": 0}
         assert reopened.call("history.clear", scope="private") == {"deleted": 1}
     assert not (tmp_path / "library.sqlite").exists()
-    assert not (tmp_path / "history.sqlite").exists()
 
 
 def test_engine_reference_manifests_are_owned_revisioned_and_survive_restart(
@@ -1301,7 +1266,6 @@ def test_engine_reference_manifests_are_owned_revisioned_and_survive_restart(
                 "futureField": "kept",
             }
     assert not (tmp_path / "library.sqlite").exists()
-    assert not (tmp_path / "history.sqlite").exists()
 
 
 def test_content_manifests_are_immutable_and_reserve_only_reachable_dependencies(
@@ -1554,79 +1518,53 @@ def test_library_store_helper_consumer_shares_records_without_opening_sqlite(
     assert not (root / "library.sqlite").exists()
 
 
-@pytest.mark.parametrize("legacy", [False, True])
-def test_recorded_asset_membership_is_global_bounded_and_read_only(
-    tmp_path: Path, legacy: bool
-) -> None:
-    from dinkster_assets import AssetRef, LibraryStore, MediaGrant
+def test_recorded_asset_membership_is_global_bounded_and_read_only(tmp_path: Path) -> None:
+    from dinkster_assets import AssetRef
 
     saved, observed, granted, deleted, absent = [
         "blake3:" + value * 32 for value in ("12", "34", "56", "78", "9a")
     ]
-    if legacy:
-        store = LibraryStore(tmp_path / "library.sqlite")
-        try:
-            store.create("private", "Saved", saved, "text/plain")
-            store.put_dependencies(saved, [{"digest": absent}])
-            store.record_asset(
-                "other",
-                AssetRef(observed, "observed.bin", 5),
-                original_name="observed.bin",
-                kind="data/file",
-                origin={"kind": "upload"},
-            )
-            store.grant_latent_result(
-                MediaGrant(
-                    "third", granted, "data/latent", "application/x-comfy-latent", "latent", 9
-                )
-            )
-            removed = store.create("private", "Removed", deleted, "text/plain")
-            store.delete("private", removed.id)
-        finally:
-            store.close()
-        _stopped_cutover(tmp_path)
     with LibraryClient(tmp_path) as helper:
-        if not legacy:
+        helper.call(
+            "records.create",
+            scope="private",
+            record={"name": "Saved", "digest": saved, "mediaType": "text/plain"},
+        )
+        helper.call(
+            "assets.record",
+            scope="other",
+            observation={
+                "id": "a" * 32,
+                "asset": AssetRef(observed, "observed.bin", 5).to_wire(),
+                "originalName": "observed.bin",
+                "kind": "data/file",
+                "origin": {"kind": "upload"},
+                "created": 1,
+            },
+        )
+        helper.call(
+            "grants.put",
+            scope="third",
+            grant={
+                "digest": granted,
+                "kind": "data/latent",
+                "mediaType": "application/x-comfy-latent",
+                "extension": "latent",
+                "byteSize": 9,
+            },
+        )
+        removed = cast(
+            "dict[str, object]",
             helper.call(
                 "records.create",
                 scope="private",
-                record={"name": "Saved", "digest": saved, "mediaType": "text/plain"},
-            )
-            helper.call(
-                "assets.record",
-                scope="other",
-                observation={
-                    "id": "a" * 32,
-                    "asset": AssetRef(observed, "observed.bin", 5).to_wire(),
-                    "originalName": "observed.bin",
-                    "kind": "data/file",
-                    "origin": {"kind": "upload"},
-                    "created": 1,
-                },
-            )
-            helper.call(
-                "grants.put",
-                scope="third",
-                grant={
-                    "digest": granted,
-                    "kind": "data/latent",
-                    "mediaType": "application/x-comfy-latent",
-                    "extension": "latent",
-                    "byteSize": 9,
-                },
-            )
-            removed = cast(
-                "dict[str, object]",
-                helper.call(
-                    "records.create",
-                    scope="private",
-                    record={"name": "Removed", "digest": deleted, "mediaType": "text/plain"},
-                )["record"],
-            )
-            helper.call("records.delete", scope="private", id=removed["id"], revision=1)
-            helper.call("dependencies.put", digest=saved, dependencies=[{"digest": absent}])
+                record={"name": "Removed", "digest": deleted, "mediaType": "text/plain"},
+            )["record"],
+        )
+        helper.call("records.delete", scope="private", id=removed["id"], revision=1)
+        helper.call("dependencies.put", digest=saved, dependencies=[{"digest": absent}])
         assert "assets.recorded" in cast("list[str]", helper.hello["capabilities"])
-        path = tmp_path / ("library.sqlite" if legacy else "records.sqlite")
+        path = tmp_path / "records.sqlite"
         with closing(sqlite3.connect(path)) as database:
             before = list(database.iterdump())
         assert helper.call(
@@ -1652,11 +1590,10 @@ def test_recorded_asset_membership_is_global_bounded_and_read_only(
             assert list(database.iterdump()) == before
 
 
-@pytest.mark.parametrize("kind", ("workflow", "board"))
 def test_document_names_are_unique_per_project_without_renaming_existing_duplicates(
-    tmp_path: Path, kind: str
+    tmp_path: Path,
 ) -> None:
-    media_type = f"application/x-dinkster-{kind}+json"
+    media_type = "application/x-dinkster-workflow+json"
     record = {"name": "Untitled", "digest": "blake3:" + "ab" * 32, "mediaType": media_type}
     with LibraryClient(tmp_path) as first, LibraryClient(tmp_path) as second:
         first.call("projects.register", id="other")
@@ -1671,9 +1608,9 @@ def test_document_names_are_unique_per_project_without_renaming_existing_duplica
                 try:
                     accepted.append(cast("dict[str, object]", write.result()["record"]))
                 except LibraryError as error:
-                    refused.append(str(error))
+                    refused.append(error.code)
         assert len(accepted) == 1
-        assert refused == [f"A {kind} with this name already exists."]
+        assert refused == ["duplicate-workflow-name"]
         for arguments in ({"scope": "private"}, {"scope": "local", "project": "other"}):
             assert first.call("records.create", record=record, **arguments)["record"]
         original = accepted[0]
@@ -1683,7 +1620,7 @@ def test_document_names_are_unique_per_project_without_renaming_existing_duplica
                 "record"
             ],
         )
-        with pytest.raises(LibraryError, match=f"A {kind} with this name already exists."):
+        with pytest.raises(LibraryError) as duplicate:
             first.call(
                 "records.patch",
                 scope="local",
@@ -1691,6 +1628,7 @@ def test_document_names_are_unique_per_project_without_renaming_existing_duplica
                 revision=1,
                 patch={"name": "Untitled"},
             )
+        assert duplicate.value.code == "duplicate-workflow-name"
         assert first.call("records.get", scope="local", id=another["id"])["record"] == another
         with closing(sqlite3.connect(tmp_path / "records.sqlite")) as database:
             database.execute(
@@ -2768,41 +2706,6 @@ def test_concurrent_folder_initialization_converges_but_user_edits_remain_strict
         assert [item["revision"] for item in events if item["kind"] == "folders"] == [1, 2, 3, 4, 5]
 
 
-@pytest.mark.parametrize(
-    "kind,legacy",
-    [
-        ("projects", "library.sqlite"),
-        ("projects", "project-folders.json"),
-        ("grants", "library.sqlite"),
-        ("grants", "mounts.toml"),
-    ],
-)
-def test_folder_helper_refuses_legacy_without_touching_it(
-    tmp_path: Path, kind: str, legacy: str
-) -> None:
-    from dinkster_assets import MountConfiguration, MountsError
-
-    from dinkster.project_folders import ProjectFolders
-
-    original = b"legacy folders must not be overwritten"
-    with LibraryClient(tmp_path) as helper:
-        path = tmp_path / legacy
-        path.write_bytes(original)
-        for operation, arguments in (
-            (f"folders.{kind}.get", {}),
-            (f"folders.{kind}.patch", {"revision": 0, "patch": {}}),
-        ):
-            with pytest.raises(LibraryError) as error:
-                helper.call(operation, **arguments)
-            assert error.value.code == "migration"
-        with pytest.raises(MountsError):
-            if kind == "projects":
-                ProjectFolders(helper)
-            else:
-                MountConfiguration.load(helper)
-        assert path.read_bytes() == original
-
-
 def test_filesystem_grant_configuration_preserves_extensions_and_refuses_stale_edits(
     tmp_path: Path,
 ) -> None:
@@ -2984,23 +2887,6 @@ def test_folder_transactions_publish_both_records_or_neither(tmp_path: Path) -> 
             (["folders", "grants"], 2),
             (["folders", "projects"], 3),
         ]
-        for legacy in ("library.sqlite", "mounts.toml", "project-folders.json"):
-            path = tmp_path / legacy
-            original = b"legacy folder records"
-            path.write_bytes(original)
-            try:
-                for operation, arguments in (
-                    ("folders.get", {}),
-                    ("folders.patch", {"grants": {"revision": 2}, "projects": {"revision": 3}}),
-                ):
-                    with pytest.raises(LibraryError) as refused:
-                        first.call(operation, **arguments)
-                    assert refused.value.code == "migration"
-                assert path.read_bytes() == original
-            finally:
-                path.unlink()
-            assert second.call("folders.get") == updated
-            assert second.call("changes")["items"] == baseline_events
 
         def publish() -> None:
             for sequence in range(1, 31):
@@ -3584,31 +3470,6 @@ def test_resolver_bootstrap_persists_user_unsubscribe_and_guards_provider_identi
             holder.call("references.release", lease=lease)
 
 
-@pytest.mark.parametrize("filename", ["library.sqlite", "provenance.json", "resolver-indexes.json"])
-def test_resolvers_refuse_unmigrated_state(tmp_path: Path, filename: str) -> None:
-    (tmp_path / filename).write_bytes(b"legacy resolver state")
-    _stopped_cutover(tmp_path)
-    with LibraryClient(tmp_path) as helper:
-        for action in (
-            "begin",
-            "append",
-            "commit",
-            "cancel",
-            "get",
-            "list",
-            "read",
-            "remove",
-            "bootstrap.get",
-            "bootstrap.put",
-            "state",
-            "patch",
-        ):
-            with pytest.raises(LibraryError) as failure:
-                helper.call("sources.resolvers." + action)
-            assert failure.value.code == "migration"
-    assert (tmp_path / filename).read_bytes() == b"legacy resolver state"
-
-
 def test_provenance_merges_live_layers_without_losing_other_helpers_or_unknown_fields(
     tmp_path: Path,
 ) -> None:
@@ -3731,7 +3592,7 @@ def test_provenance_merges_live_layers_without_losing_other_helpers_or_unknown_f
 def test_provenance_consumer_shares_current_helper_records_and_keeps_extensions(
     tmp_path: Path,
 ) -> None:
-    from dinkster_assets import AssetError, ProvenanceRecord, ProvenanceStore
+    from dinkster_assets import ProvenanceRecord, ProvenanceStore
 
     digest = "blake3:" + "57" * 32
     with LibraryClient(tmp_path) as first, LibraryClient(tmp_path) as second:
@@ -3752,28 +3613,9 @@ def test_provenance_consumer_shares_current_helper_records_and_keeps_extensions(
             "https://example.com/first",
             "https://example.com/second",
         }
-        first.call(
-            "sources.provenance.replace",
-            source="feed",
-            records=[{"digest": digest, "license": "old", "future": {"layer": True}}],
-        )
-        writer.replace_source("feed", (ProvenanceRecord(digest, license="new"),))
-        assert reader.get(digest) == ProvenanceRecord(
-            digest, sources=reader.sources(digest), license="new"
-        )
-        raw = cast(
-            "dict[str, object]",
-            second.call("sources.provenance.get", digest=digest, source="feed")["record"],
-        )
-        assert raw["future"] == {"layer": True}
         for index in range(101):
-            writer.replace_source(
-                f"source-{index:03}", (ProvenanceRecord("blake3:" + f"{index:064x}"),)
-            )
-        assert set(reader.source_names()) == {"feed"} | {f"source-{i:03}" for i in range(101)}
+            writer.add(ProvenanceRecord("blake3:" + f"{index:064x}"))
         assert len(reader.records()) == 102
-        assert reader.remove_source("feed")
-        assert not writer.remove_source("feed")
         assert second.call("sources.provenance.get", digest=digest)["record"] == {
             "digest": digest,
             "sources": list(reader.sources(digest)),
@@ -3782,18 +3624,12 @@ def test_provenance_consumer_shares_current_helper_records_and_keeps_extensions(
             "metadata": {},
             "future": {"keep": True},
         }
-        with pytest.raises(AssetError):
-            writer.replace_source("resolver-index:managed", (ProvenanceRecord(digest),))
         assert first.call("hello")["apiMin"] == 1
     with LibraryClient(tmp_path) as reopened:
         assert len(ProvenanceStore(reopened).records()) == 102
-    assert not (tmp_path / "provenance.json").exists()
 
 
-@pytest.mark.parametrize("failure", ["disconnected", "migration"])
-def test_provenance_leads_remain_advisory_when_metadata_is_unavailable(
-    tmp_path: Path, failure: str
-) -> None:
+def test_provenance_leads_remain_advisory_when_metadata_is_unavailable(tmp_path: Path) -> None:
     from dinkster_assets import AssetError, ProvenanceRecord, ProvenanceStore
 
     digest = "blake3:" + "58" * 32
@@ -3801,10 +3637,7 @@ def test_provenance_leads_remain_advisory_when_metadata_is_unavailable(
         store = ProvenanceStore(helper)
         store.add(ProvenanceRecord(digest, sources=("https://example.com/model",)))
         assert store.sources(digest) == ("https://example.com/model",)
-        if failure == "disconnected":
-            helper.close()
-        else:
-            (tmp_path / "provenance.json").write_bytes(b"preserve legacy metadata")
+        helper.close()
         assert store.sources(digest) == ()
         with pytest.raises(AssetError):
             store.get(digest)
@@ -3812,8 +3645,6 @@ def test_provenance_leads_remain_advisory_when_metadata_is_unavailable(
             store.records()
         with pytest.raises(AssetError):
             store.sources("invalid digest")
-    if failure == "migration":
-        assert (tmp_path / "provenance.json").read_bytes() == b"preserve legacy metadata"
 
 
 def test_resolver_consumer_shares_atomic_refreshes_sources_and_saved_choices(
@@ -3850,10 +3681,8 @@ def test_resolver_consumer_shares_atomic_refreshes_sources_and_saved_choices(
     root = tmp_path / "library"
     with LibraryClient(root) as first, LibraryClient(root) as second:
         provenance = ProvenanceStore(second)
-        writer = ResolverSubscriptionStore(
-            first, ProvenanceStore(first), region="eu", clock=lambda: 20.0
-        )
-        reader = ResolverSubscriptionStore(second, provenance, region="eu")
+        writer = ResolverSubscriptionStore(first, region="eu", clock=lambda: 20.0)
+        reader = ResolverSubscriptionStore(second, region="eu")
         one = writer.subscribe(str(first_path))
         two = writer.subscribe(str(second_path))
         assert [item.id for item in reader.subscriptions()] == [one.id, two.id]
@@ -3951,19 +3780,16 @@ def test_resolver_consumer_shares_atomic_refreshes_sources_and_saved_choices(
             writer.bootstrap_official("https://example.com/changed", "official")
         assert first.call("hello")["apiMin"] == 1
     with LibraryClient(root) as reopened:
-        store = ResolverSubscriptionStore(reopened, ProvenanceStore(reopened))
+        store = ResolverSubscriptionStore(reopened)
         assert [item.id for item in store.subscriptions()] == [two.id]
         assert store.bootstrap_official("https://example.com/index", "official") is None
-    assert not (root / "resolver-indexes.json").exists()
-    assert not (root / "provenance.json").exists()
 
 
-@pytest.mark.parametrize("failure", ["disconnected", "migration", "unreadable"])
+@pytest.mark.parametrize("failure", ["disconnected", "unreadable"])
 def test_resolver_advisory_reads_drop_unavailable_shared_state(
     tmp_path: Path, failure: str
 ) -> None:
     from dinkster_assets import (
-        ProvenanceStore,
         ResolverSubscriptionError,
         ResolverSubscriptionStore,
     )
@@ -3989,11 +3815,10 @@ def test_resolver_advisory_reads_drop_unavailable_shared_state(
     )
     root = tmp_path / "library"
     with LibraryClient(root) as helper, LibraryClient(root) as other:
-        store = ResolverSubscriptionStore(helper, ProvenanceStore(helper))
+        store = ResolverSubscriptionStore(helper)
         subscription = store.subscribe(str(source))
         assert store.suggest("model.bin")[0].digest == digest
         assert store.public_sources(digest)[0].source_id == subscription.id
-        legacy = root / "resolver-indexes.json"
         peer_state: tuple[dict[str, object], dict[str, object]] | None = None
         if failure == "unreadable":
             item = cast("list[dict[str, object]]", other.call("sources.resolvers.state")["items"])[
@@ -4007,13 +3832,8 @@ def test_resolver_advisory_reads_drop_unavailable_shared_state(
             other.call("sources.resolvers.patch", updates=[item])
             peer_state = (other.call("sources.resolvers.state"), other.call("changes"))
         else:
-            assert ResolverSubscriptionStore(other, ProvenanceStore(other)).unsubscribe(
-                subscription.id
-            )
-            if failure == "disconnected":
-                helper.close()
-            else:
-                legacy.write_bytes(b"preserve legacy subscriptions")
+            assert ResolverSubscriptionStore(other).unsubscribe(subscription.id)
+            helper.close()
         assert store.public_sources(digest) == ()
         assert store.suggest("model.bin") == ()
         for operation in (
@@ -4029,9 +3849,6 @@ def test_resolver_advisory_reads_drop_unavailable_shared_state(
             assert other.call("sources.resolvers.state") == peer_state[0]
             assert other.call("changes") == peer_state[1]
             other.call("sources.resolvers.remove", id=subscription.id, revision=2)
-        elif failure == "migration":
-            assert legacy.read_bytes() == b"preserve legacy subscriptions"
-            legacy.unlink()
         if failure != "disconnected":
             assert store.subscriptions() == ()
             assert store.suggest("model.bin") == ()
@@ -4069,8 +3886,8 @@ def test_resolver_consumer_refuses_a_refresh_after_shared_unsubscribe(tmp_path: 
         LibraryClient(tmp_path / "library") as first,
         LibraryClient(tmp_path / "library") as second,
     ):
-        writer = ResolverSubscriptionStore(first, ProvenanceStore(first))
-        other = ResolverSubscriptionStore(second, ProvenanceStore(second))
+        writer = ResolverSubscriptionStore(first)
+        other = ResolverSubscriptionStore(second)
         subscription = writer.subscribe(str(source))
         read_local = transport._read_local
 
@@ -4130,37 +3947,6 @@ def test_provenance_preserves_large_records_merges_and_layer_withdrawals(tmp_pat
         assert reader.call(op + "get", digest=digest) == {"record": expected}
     with LibraryClient(tmp_path) as reopened:
         assert reopened.call(op + "get", digest=digest) == {"record": expected}
-
-
-@pytest.mark.parametrize("filename", ["library.sqlite", "provenance.json", "resolver-indexes.json"])
-@pytest.mark.parametrize("dangling", [False, True])
-def test_provenance_refuses_legacy_sources_without_hiding_them(
-    tmp_path: Path, filename: str, dangling: bool
-) -> None:
-    original = b"legacy source bytes"
-    legacy = tmp_path / filename
-    if dangling:
-        try:
-            legacy.symlink_to(tmp_path / "missing-source")
-        except OSError:
-            pytest.skip("symlink creation is unavailable")
-    else:
-        legacy.write_bytes(original)
-    _stopped_cutover(tmp_path)
-    with LibraryClient(tmp_path) as helper:
-        for action in ("add", "replace", "remove", "get", "list", "layers"):
-            with pytest.raises(LibraryError) as failure:
-                helper.call("sources.provenance." + action)
-            assert failure.value.code == "migration"
-        for action in ("get", "list", "begin", "remove"):
-            with pytest.raises(LibraryError) as failure:
-                helper.call("sources.resolvers." + action)
-            assert failure.value.code == "migration"
-    if dangling:
-        assert legacy.is_symlink()
-        assert not legacy.exists()
-    else:
-        assert legacy.read_bytes() == original
 
 
 def test_acquisition_receipts_are_shared_immutable_and_paged_without_retaining_bytes(
@@ -4410,22 +4196,6 @@ def test_permissions_and_revocations_survive_other_helpers_and_restarts(tmp_path
         assert restarted.call("permissions.get", principalId=principal) == current
         assert restarted.call("delegations.lookup", credentialHash="ab" * 32) == revoked
         assert restarted.call("delegations.create", record=delegation) == {"created": False}
-    legacy = tmp_path / "principals.sqlite"
-    legacy.write_bytes(b"existing permissions and revocations")
-    with LibraryClient(tmp_path) as blocked:
-        for operation, arguments in (
-            ("permissions.get", {"principalId": principal}),
-            ("permissions.patch", {"principalId": principal, "revision": 2, "patch": {}}),
-            ("delegations.get", {"id": "delegation-a"}),
-            ("delegations.lookup", {"credentialHash": "ab" * 32}),
-            ("delegations.list", {"principalId": principal}),
-            ("delegations.create", {"record": delegation}),
-            ("delegations.revoke", {"principalId": principal, "id": "delegation-a"}),
-        ):
-            with pytest.raises(LibraryError) as refusal:
-                blocked.call(operation, **arguments)
-            assert refusal.value.code == "migration"
-    assert legacy.read_bytes() == b"existing permissions and revocations"
 
 
 @pytest.mark.parametrize("missing_identity", ["inode", "device"])
@@ -4562,86 +4332,6 @@ def test_engine_vault_coverage_survives_restart_and_cannot_be_narrowed(tmp_path:
             helper.call("references.release", lease=reservation["lease"])
 
 
-@pytest.mark.parametrize("filename", ["history.sqlite", "library.sqlite"])
-@pytest.mark.parametrize("dangling", [False, True])
-def test_helper_records_refuse_to_hide_unmigrated_data(
-    tmp_path: Path, filename: str, dangling: bool
-) -> None:
-    legacy = tmp_path / filename
-    if dangling:
-        try:
-            legacy.symlink_to(tmp_path / "missing-store")
-        except OSError:
-            pytest.skip("symlink creation is unavailable")
-        before = None
-    else:
-        with closing(sqlite3.connect(legacy)) as database:
-            database.execute("CREATE TABLE history (run_id TEXT PRIMARY KEY)")
-            database.execute("INSERT INTO history VALUES ('existing-run')")
-            database.commit()
-        before = legacy.read_bytes()
-    _stopped_cutover(tmp_path)
-    with LibraryClient(tmp_path) as helper:
-        if filename == "history.sqlite":
-            operations = [
-                (operation, {"scope": "local", "id": "existing-run"})
-                for operation in ("history.list", "history.get", "history.delete", "history.clear")
-            ]
-        else:
-            helper.call("references.engine.attach", engine="12" * 16)
-            operations = [
-                ("sources.receipts.put", {"receipt": {}}),
-                ("sources.receipts.get", {"receiptId": "12" * 16}),
-                ("sources.receipts.list", {}),
-                ("permissions.get", {"principalId": "local"}),
-                ("permissions.patch", {"principalId": "local", "revision": 0, "patch": {}}),
-                ("delegations.get", {"id": "existing"}),
-                ("delegations.lookup", {"credentialHash": "ab" * 32}),
-                ("delegations.list", {"principalId": "local"}),
-                ("delegations.create", {"record": {}}),
-                ("delegations.revoke", {"principalId": "local", "id": "existing"}),
-                ("settings.get", {"environment": "existing"}),
-                ("settings.patch", {"environment": "existing", "revision": 0, "patch": {}}),
-                ("results.terminal.put", {"scope": "local", "jobRef": "run"}),
-                ("results.terminal.get", {"scope": "local", "jobRef": "run"}),
-                ("results.offers.put", {"scope": "local", "offer": {}}),
-                ("results.offers.get", {"scope": "local", "token": "12" * 16}),
-                ("results.renditions.put", {"scope": "local", "token": "12" * 16}),
-                ("results.renditions.get", {"scope": "local", "token": "12" * 16}),
-                ("grants.put", {"scope": "local", "grant": {}}),
-                (
-                    "grants.get",
-                    {"scope": "local", "digest": "blake3:" + "ab" * 32, "kind": "media/image"},
-                ),
-                ("assets.record", {"scope": "local", "observation": {}}),
-                ("records.create", {"scope": "local", "record": {}}),
-                ("records.get", {"scope": "local", "id": "existing-record"}),
-                (
-                    "records.patch",
-                    {"scope": "local", "id": "existing-record", "revision": 1, "patch": {}},
-                ),
-                ("records.delete", {"scope": "local", "id": "existing-record", "revision": 1}),
-                ("dependencies.get", {"digest": "blake3:" + "ab" * 32}),
-                ("dependencies.put", {"digest": "blake3:" + "ab" * 32, "dependencies": []}),
-                ("derivations.get", {"digest": "blake3:" + "ab" * 32}),
-                (
-                    "derivations.put",
-                    {"digest": "blake3:" + "ab" * 32, "manifest": {}, "digests": []},
-                ),
-            ]
-        operations.append(("references.acquire", {}))
-        for operation, arguments in operations:
-            with pytest.raises(LibraryError) as refused:
-                helper.call(operation, **arguments)
-            assert refused.value.code == "migration", operation
-        assert helper.call("projects.list")["items"]
-    if dangling:
-        assert legacy.is_symlink()
-        assert not legacy.exists()
-    else:
-        assert legacy.read_bytes() == before
-
-
 def test_helper_describes_api_without_opening_a_library(tmp_path: Path) -> None:
     library = tmp_path / "not-created"
     result = subprocess.run(
@@ -4662,69 +4352,68 @@ def test_helper_describes_api_without_opening_a_library(tmp_path: Path) -> None:
 
 
 def test_record_browse_keeps_scope_ownership_filters_and_query_bound_pages(tmp_path: Path) -> None:
-    from dinkster_assets import LibraryStore, digest_bytes
+    from dinkster_assets import digest_bytes
 
-    library = tmp_path / "library"
-    store = LibraryStore(library / "library.sqlite")
     workflow = "application/x-dinkster-workflow+json"
-    try:
-        first = store.create(
-            "local", "First film", digest_bytes(b"first"), workflow, labels=["film"]
-        )
-        second = store.create(
-            "local", "Second film", digest_bytes(b"second"), workflow, labels=["film"]
-        )
-        legacy = store.create("local", "Legacy", digest_bytes(b"legacy"), workflow)
-        generic = store.create("local", "Film note", digest_bytes(b"note"), "text/plain")
-        store.create("remote", "Private film", digest_bytes(b"remote"), workflow)
-    finally:
-        store.close()
-    before = (library / "library.sqlite").read_bytes()
-    _stopped_cutover(library)
-    with LibraryClient(library) as helper:
+    with LibraryClient(tmp_path / "library") as helper:
         helper.call("projects.register", id="film")
-        helper.call("workflows.record", scope="local", id=first.id, revision=0, project="film")
-        helper.call("workflows.record", scope="local", id=second.id, revision=0, project="film")
+
+        def create(
+            scope: str, name: str, media_type: str, project: str, labels: list[str]
+        ) -> dict[str, object]:
+            record = {
+                "name": name,
+                "digest": digest_bytes(name.encode()),
+                "mediaType": media_type,
+                "labels": labels,
+            }
+            return cast(
+                "dict[str, object]",
+                helper.call("records.create", scope=scope, project=project, record=record)[
+                    "record"
+                ],
+            )
+
+        first = create("local", "First film", workflow, "film", ["film"])
+        second = create("local", "Second film", workflow, "film", ["film"])
+        unplaced = create("local", "Unplaced", workflow, "default", [])
+        generic = create("local", "Film note", "text/plain", "default", [])
+        create("remote", "Private film", workflow, "default", [])
         needs = helper.call("projects.needs", id="film", includeWorkflows=True)
         assert sorted(
             cast("list[dict[str, str]]", needs["workflows"]), key=lambda item: item["id"]
         ) == sorted(
             [
-                {"scope": "local", "id": item.id, "digest": item.digest, "name": item.name}
+                {key: item[key] for key in ("scope", "id", "digest", "name")}
                 for item in (first, second)
             ],
-            key=lambda item: item["id"],
+            key=lambda item: cast(str, item["id"]),
         )
         assert "workflows" not in helper.call("projects.needs", id="film")
         with pytest.raises(LibraryError) as invalid:
             helper.call("projects.needs", id="film", includeWorkflows="true")
         assert invalid.value.code == "invalid"
         page = helper.call("records.list", scope="local", project="film", limit=1)
-        page_records = cast("list[dict[str, object]]", page["records"])
-        assert [row["id"] for row in page_records] == [second.id]
-        assert page_records == [second.to_wire() | {"project": "film"}]
+        assert page["records"] == [second]
         assert page["cursor"] is not None
         last = helper.call(
             "records.list", scope="local", project="film", cursor=page["cursor"], limit=2
         )
-        assert [row["id"] for row in cast("list[dict[str, object]]", last["records"])] == [first.id]
-        assert last["cursor"] is None
+        assert last == {"records": [first], "cursor": None}
         assert (
             helper.call(
                 "records.list",
                 scope="local",
                 project="film",
-                after=[second.modified, second.id],
+                after=[second["modified"], second["id"]],
                 limit=2,
             )
             == last
         )
-        defaults = cast(
-            "list[dict[str, object]]",
-            helper.call("records.list", scope="local", project="default")["records"],
-        )
-        assert [row["id"] for row in defaults] == [legacy.id]
-        assert defaults[0]["project"] == "default"
+        assert helper.call("records.list", scope="local", project="default")["records"] == [
+            generic,
+            unplaced,
+        ]
         assert (
             helper.call("records.list", scope="local", project="film", mediaType="text/plain")[
                 "records"
@@ -4734,14 +4423,13 @@ def test_record_browse_keeps_scope_ownership_filters_and_query_bound_pages(tmp_p
         selected = helper.call(
             "records.list", scope="local", q="FIRST", label="film", mediaType=workflow
         )
-        selected_records = cast("list[dict[str, object]]", selected["records"])
-        assert [row["id"] for row in selected_records] == [first.id]
-        assert selected_records[0]["labels"] == ["film"]
-        all_rows = cast(
-            "list[dict[str, object]]", helper.call("records.list", scope="local")["records"]
-        )
-        assert [row["id"] for row in all_rows] == [generic.id, legacy.id, second.id, first.id]
-        assert "project" not in all_rows[0]
+        assert selected["records"] == [first]
+        assert helper.call("records.list", scope="local")["records"] == [
+            generic,
+            unplaced,
+            second,
+            first,
+        ]
         for arguments in (
             {"scope": "remote", "project": "film", "cursor": page["cursor"]},
             {"scope": "local", "project": "default", "cursor": page["cursor"]},
@@ -4756,85 +4444,60 @@ def test_record_browse_keeps_scope_ownership_filters_and_query_bound_pages(tmp_p
             with pytest.raises(LibraryError) as invalid:
                 helper.call("records.list", **arguments)
             assert invalid.value.code == "invalid"
-        with pytest.raises(LibraryError) as unmigrated:
-            helper.call("projects.delete", id="film", revision=1)
-        assert unmigrated.value.code == "migration"
         assert helper.call("records.list", scope="local", project="film", limit=1) == page
         with pytest.raises(LibraryError) as missing:
             helper.call("records.list", scope="local", project="absent")
         assert missing.value.code == "missing"
-    assert (library / "library.sqlite").read_bytes() == before
     with LibraryClient(tmp_path / "empty") as helper:
         assert helper.call("records.list", scope="local") == {"records": [], "cursor": None}
     assert not (tmp_path / "empty" / "library.sqlite").exists()
 
 
 def test_asset_browse_groups_aliases_and_binds_scope_project_and_filters(tmp_path: Path) -> None:
-    from dinkster_assets import AssetRef, LibraryStore, digest_bytes
+    from dinkster_assets import AssetRef, digest_bytes
 
-    library = tmp_path / "library"
-    store = LibraryStore(library / "library.sqlite")
     first = AssetRef(digest_bytes(b"first"), "stored.bin", 5, "image/png", "output/stored.bin")
     second = AssetRef(digest_bytes(b"second"), "second.bin", 6, "image/png")
-    try:
-        original = store.record_asset(
-            "local",
-            first,
-            original_name="first.png",
-            kind="media/image",
-            origin={"kind": "upload"},
-            project="film",
-            created=10,
-        )
-        alias = store.record_asset(
-            "local",
-            first,
-            original_name="alias.png",
-            kind="media/image",
-            origin={"kind": "produced", "job": "scene", "node": "save"},
-            project="film",
-            created=30,
-        )
-        store.record_asset(
-            "local",
-            second,
-            original_name="second.png",
-            kind="media/image",
-            origin={"kind": "upload"},
-            project="film",
-            created=20,
-        )
-        store.record_asset(
-            "remote",
-            second,
-            original_name="private.png",
-            kind="media/image",
-            origin={"kind": "upload"},
-            project="film",
-            created=90,
-        )
-        store.record_asset(
-            "local",
-            second,
-            original_name="other.png",
-            kind="media/image",
-            origin={"kind": "upload"},
-            project="default",
-            created=100,
-        )
-    finally:
-        store.close()
-    before = (library / "library.sqlite").read_bytes()
-    _stopped_cutover(library)
-    with LibraryClient(library) as helper:
+
+    def observation(
+        identifier: str,
+        asset: AssetRef,
+        name: str,
+        project: str,
+        created: int,
+        origin: dict[str, object] | None = None,
+    ) -> dict[str, object]:
+        return {
+            "id": identifier * 32,
+            "asset": asset.to_wire(),
+            "originalName": name,
+            "kind": "media/image",
+            "origin": origin or {"kind": "upload"},
+            "project": project,
+            "created": created,
+        }
+
+    original = observation("a", first, "first.png", "film", 10)
+    alias = observation(
+        "b", first, "alias.png", "film", 30, {"kind": "produced", "job": "scene", "node": "save"}
+    )
+    with LibraryClient(tmp_path / "library") as helper:
         helper.call("projects.register", id="film")
+        for scope, document in (
+            ("local", original),
+            ("local", alias),
+            ("local", observation("c", second, "second.png", "film", 20)),
+            ("remote", observation("d", second, "private.png", "film", 90)),
+            ("local", observation("e", second, "other.png", "default", 100)),
+        ):
+            helper.call("assets.record", scope=scope, observation=document)
         page = helper.call("assets.list", scope="local", project="film", limit=1)
         assets = cast("list[dict[str, object]]", page["assets"])
         assert assets == [
             {
                 "asset": first.to_wire(),
                 "aliases": ["first.png", "stored.bin", "alias.png"],
-                "observations": [original.to_wire(), alias.to_wire()],
+                "observations": [original, alias],
             }
         ]
         last = helper.call(
@@ -4914,15 +4577,11 @@ def test_asset_browse_groups_aliases_and_binds_scope_project_and_filters(tmp_pat
             with pytest.raises(LibraryError) as invalid:
                 helper.call("assets.list", scope="local", **invalid_query)
             assert invalid.value.code == "invalid"
-        with pytest.raises(LibraryError) as unmigrated:
-            helper.call("projects.delete", id="film", revision=1)
-        assert unmigrated.value.code == "migration"
         assert helper.call("assets.list", scope="local", project="film", limit=1) == page
         with pytest.raises(LibraryError) as missing:
             helper.call("assets.list", scope="local", project="absent")
         assert missing.value.code == "missing"
         assert len(cast("list[object]", helper.call("assets.list", scope="local")["assets"])) == 1
-    assert (library / "library.sqlite").read_bytes() == before
     with LibraryClient(tmp_path / "empty-assets") as helper:
         assert helper.call("assets.list", scope="local") == {"assets": [], "cursor": None}
     assert not (tmp_path / "empty-assets" / "library.sqlite").exists()
@@ -5493,21 +5152,20 @@ def test_project_registration_allocates_known_folders_and_retains_them(
             )["record"],
         )
         saved_ids: list[object] = []
-        for kind in ("workflow", "board"):
-            record = cast(
-                "dict[str, object]",
-                helper.call(
-                    "records.create",
-                    scope="local",
-                    project="film",
-                    record={
-                        "name": kind,
-                        "digest": "blake3:" + "ab" * 32,
-                        "mediaType": f"application/x-dinkster-{kind}+json",
-                    },
-                )["record"],
-            )
-            saved_ids.append(record["id"])
+        record = cast(
+            "dict[str, object]",
+            helper.call(
+                "records.create",
+                scope="local",
+                project="film",
+                record={
+                    "name": "workflow",
+                    "digest": "blake3:" + "ab" * 32,
+                    "mediaType": "application/x-dinkster-workflow+json",
+                },
+            )["record"],
+        )
+        saved_ids.append(record["id"])
         for identifier in ("film", "portraits"):
             helper.call(
                 "history.append",
@@ -5527,7 +5185,7 @@ def test_project_registration_allocates_known_folders_and_retains_them(
                 | {"assetDigests": []},
             )
         preview = helper.call("projects.removal", id="film")
-        assert (preview["workflows"], preview["boards"], preview["history"]) == (1, 1, 1)
+        assert (preview["workflows"], preview["history"]) == (1, 1)
         assert {
             row["id"]
             for row in cast("list[dict[str, object]]", preview["folders"])
@@ -5735,26 +5393,12 @@ def test_project_identity_fields_filters_and_permanent_deletion(tmp_path: Path) 
         assert film_changes == [1, 2, 3, 4]
     with LibraryClient(tmp_path / "first") as reopened:
         assert reopened.call("projects.get", id="film") == {"project": None}
-        with pytest.raises(LibraryError) as retired:
-            reopened.call("projects.register", id="film", name="Old film", browserImport=True)
-        assert retired.value.code == "retired"
-        assert reopened.call("projects.get", id="film") == {"project": None}
         fresh = cast("dict[str, object]", reopened.call("projects.register", id="film")["project"])
         assert fresh["uid"] != registered["uid"]
         assert fresh["revision"] == 1
     with LibraryClient(tmp_path / "first") as reopened:
-        with pytest.raises(LibraryError) as retired:
-            reopened.call("projects.register", id="film", name="Old film", browserImport=True)
-        assert retired.value.code == "retired"
         assert reopened.call("projects.get", id="film")["project"] == fresh
         assert reopened.call("records.list", scope="local", project="film")["records"] == []
-        recovered = cast(
-            "dict[str, object]",
-            reopened.call("projects.register", id="photo", name="Photo", browserImport=True)[
-                "project"
-            ],
-        )
-        assert recovered["name"] == "Photo"
 
 
 def test_project_environment_selection_does_not_copy_another_environments_run(
@@ -6173,72 +5817,6 @@ def test_helper_scan_wait_keeps_requests_live_and_resumes_committed_files(
         assert result["filesDone"] == 2
         assert result["hashed"] == 1
         assert restarted.call("projects.get", id="while-scanning")["project"] is not None
-
-
-def test_helper_imports_verified_indexes_but_rehashes_stale_or_unverified_rows(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from dinkster_assets import AssetWriter, LocalAssetLibrary, MountDef, MountTable, digest_bytes
-
-    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "fresh-account"))
-    root = tmp_path / "models"
-    root.mkdir()
-    path = root / "model.bin"
-    path.write_bytes(b"original model")
-    legacy = tmp_path / "library" / "asset-indexes" / "models.json"
-    assert LocalAssetLibrary(root, index_path=legacy).scan() == 1
-    original = legacy.read_bytes()
-    mounts = MountTable()
-    mounts.add(MountDef("models", root, mode="readwrite", kind="model/checkpoint"))
-    written = AssetWriter(mounts).save_bytes(
-        {"mount": "models", "prefix": "new"}, b"written without a scan", suffix=".bin"
-    )
-    output = tmp_path / "library" / "worker-state" / "models.json"
-    with LibraryClient(tmp_path / "library") as client:
-        assert (
-            _finished_scan(client, root=str(root), output=str(output), legacy=[str(legacy)])[
-                "hashed"
-            ]
-            == 0
-        )
-        assert legacy.read_bytes() == original
-        rows = json.loads(output.read_text("utf-8"))
-        assert rows[written.name]["digest"] == written.digest
-        assert isinstance(rows[written.name]["publishedAtNs"], int)
-        before = path.stat()
-        path.write_bytes(b"changed model with a different length")
-        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
-        assert (
-            _finished_scan(client, root=str(root), output=str(output), legacy=[str(legacy)])[
-                "hashed"
-            ]
-            == 1
-        )
-        assert json.loads(output.read_text("utf-8"))["model.bin"]["digest"] == digest_bytes(
-            path.read_bytes()
-        )
-    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "another-fresh-account"))
-    metadata = path.stat()
-    legacy.write_text(
-        json.dumps(
-            {
-                "model.bin": {
-                    "digest": digest_bytes(b"wrong bytes"),
-                    "size": metadata.st_size,
-                    "mtimeNs": metadata.st_mtime_ns,
-                }
-            }
-        ),
-        "utf-8",
-    )
-    with LibraryClient(tmp_path / "other-library") as client:
-        result = _finished_scan(
-            client, root=str(root), output=str(tmp_path / "other-output.json"), legacy=[str(legacy)]
-        )
-        assert result["hashed"] == 1
-        assert json.loads((tmp_path / "other-output.json").read_text("utf-8"))["model.bin"][
-            "digest"
-        ] == digest_bytes(path.read_bytes())
 
 
 def test_shipped_list_is_a_copy_safe_hint_not_a_content_proof(
@@ -6763,25 +6341,6 @@ def test_settings_refuse_growth_before_committing_an_unreadable_record(tmp_path:
         }
 
 
-@pytest.mark.parametrize("filename", ["settings.json", "pack-settings/example.json"])
-def test_settings_refuse_unmigrated_files_without_hiding_them(
-    tmp_path: Path, filename: str
-) -> None:
-    legacy = tmp_path / filename
-    legacy.parent.mkdir(parents=True, exist_ok=True)
-    legacy.write_text('{"existing-preference": true}\n')
-    before = legacy.read_bytes()
-    with LibraryClient(tmp_path) as helper:
-        for operation in ("settings.get", "settings.patch"):
-            arguments: dict[str, object] = {"environment": "existing"}
-            if operation == "settings.patch":
-                arguments.update(revision=0, patch={})
-            with pytest.raises(LibraryError) as blocked:
-                helper.call(operation, **arguments)
-            assert blocked.value.code == "migration"
-    assert legacy.read_bytes() == before
-
-
 def test_acquisition_receipts_are_shared_immutable_and_query_bound_paged(
     tmp_path: Path,
 ) -> None:
@@ -6879,27 +6438,3 @@ def test_acquisition_receipts_are_shared_immutable_and_query_bound_paged(
     with LibraryClient(tmp_path) as reopened:
         assert reopened.call("sources.receipts.get", receiptId="12" * 16) == {"receipt": receipt}
         assert reopened.call("sources.receipts.list", digest=digest)["items"] == [receipt, later]
-
-
-@pytest.mark.parametrize(
-    "filename",
-    [
-        "provenance.json",
-        "resolver-indexes.json",
-        "public-acquisition-receipts.json",
-    ],
-)
-def test_source_receipts_refuse_to_hide_legacy_sources(tmp_path: Path, filename: str) -> None:
-    path = tmp_path / filename
-    path.write_text('{"existing": true}\n')
-    original = path.read_bytes()
-    with LibraryClient(tmp_path) as helper:
-        for operation, arguments in (
-            ("sources.receipts.put", {"receipt": {}}),
-            ("sources.receipts.get", {"receiptId": "12" * 16}),
-            ("sources.receipts.list", {}),
-        ):
-            with pytest.raises(LibraryError) as refusal:
-                helper.call(operation, **arguments)
-            assert refusal.value.code == "migration"
-    assert path.read_bytes() == original

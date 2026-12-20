@@ -981,9 +981,11 @@ class NumberWidget:
     ``display`` is an explicit editor presentation when present. Bounds and
     step are independent constraints: they never imply a slider or any other
     presentation. For decimals, ``step`` only controls movement. ``precision``
-    limits decimal places at commit (six when absent), and ``multiple`` snaps
-    a committed value to the nearest increment. Display shows the stored value
-    without rounding or trailing zeros, keeping one decimal on whole values.
+    limits decimal places at commit (six when absent) and may be a ``Formula``
+    reading another field. Zero precision shows whole numbers and rounds halves
+    upward at commit. ``multiple`` snaps a committed value to the nearest increment.
+    Otherwise display shows the stored value without rounding or trailing zeros,
+    keeping one decimal on whole values.
     A whole number is on a step when it is ``offset`` plus a multiple of ``step``; ``offset`` is
     ``min`` when not given, and 0 when there is no ``min``. ``special`` maps
     values allowed outside the limits and off the step to their labels.
@@ -1003,7 +1005,7 @@ class NumberWidget:
     max: int | float | Formula | Lookup | None = None
     step: int | float | Formula | Lookup | None = None
     display: Literal["number", "slider", "knob", "gradientslider", "color"] | None = None
-    precision: int | None = None
+    precision: int | Formula | None = None
     multiple: int | float | None = None
     offset: int | float | Formula | Lookup | None = None
     special: Mapping[int | float, str] = field(
@@ -1014,6 +1016,10 @@ class NumberWidget:
     """Shared by every member. Follow-picture state is derived from exactly one zero."""
     auto_value: Formula | None = None
     """The known number shown beside the zero label; never stored or executed."""
+    unit: str | Formula | None = None
+    """Display-only text after the number; empty text draws no unit."""
+    unit_space: bool = False
+    """Separate a non-empty unit from the number with one space."""
     """``min``, ``max``, ``step`` and ``offset`` may also be a ``Formula`` the
     editor works out or a ``Lookup`` the host calls; ``None`` from either means
     no bound and no offset. While an offset is not known the editor draws no
@@ -1050,6 +1056,7 @@ class NumberWidget:
             and not self.special
             and self.reason is None
             and self.chain is None
+            and self.unit is None
         ):
             raise ValueError(
                 "number widget needs at least one constraint or a display "
@@ -1057,6 +1064,12 @@ class NumberWidget:
             )
         from .body import Formula, Lookup
 
+        if self.unit is not None and not isinstance(cast("object", self.unit), (str, Formula)):
+            raise ValueError("number widget unit must be text or a Formula")
+        if isinstance(self.unit, Formula) and self.unit.fallback is not None:
+            raise ValueError("number widget unit Formula must not have a fallback")
+        if type(self.unit_space) is not bool:
+            raise ValueError("number widget unit_space must be a boolean")
         if self.chain is not None:
             if not isinstance(cast("object", self.chain), NumberChain):
                 raise ValueError("number widget chain must be a NumberChain")
@@ -1097,11 +1110,13 @@ class NumberWidget:
                     f"number widget {name} must fit the supported integer range "
                     f"({_DECIMAL_WIRE_INT_MIN}..{_DECIMAL_WIRE_INT_MAX}), got {bound}"
                 )
-        if self.precision is not None and (
-            type(self.precision) is not int or not 0 <= self.precision <= 100
+        if (
+            self.precision is not None
+            and not isinstance(self.precision, Formula)
+            and (type(self.precision) is not int or not 0 <= self.precision <= 100)
         ):
             raise ValueError(
-                "number widget precision must be a whole number from 0 to 100, "
+                "number widget precision must be a whole number from 0 to 100 or a Formula, "
                 f"got {self.precision!r}"
             )
         if self.multiple is not None and (
@@ -1194,6 +1209,34 @@ class TextCompletions:
 
 
 @dataclass(frozen=True)
+class TextCompletionSource:
+    """One distinguishable completion source for a text field.
+
+    With an opening, filter the text after it and replace from the opening
+    through the caret. Without one, replace the candidate's word or operator.
+    Prefix and suffix wrap the item's insertion text, independently of the
+    opening that activates the source. All fields are presentation-only.
+    """
+
+    items: TextCompletions | Formula | Lookup
+    opening: str = ""
+    prefix: str = ""
+    suffix: str = ""
+    detail: str = ""
+
+    def __post_init__(self) -> None:
+        from .body import Formula, Lookup
+
+        if not isinstance(cast("object", self.items), (TextCompletions, Formula, Lookup)):
+            raise ValueError(
+                "completion source items must be TextCompletions, a Formula or a Lookup"
+            )
+        for name in ("opening", "prefix", "suffix", "detail"):
+            if type(getattr(self, name)) is not str:
+                raise ValueError(f"completion source {name} must be a string")
+
+
+@dataclass(frozen=True)
 class StringWidget:
     """Presentation request for a string editor.
 
@@ -1210,12 +1253,11 @@ class StringWidget:
     multiline: bool | None = True
     placeholder: str | Formula | None = None
     dynamic_prompts: bool | None = None
-    completions: TextCompletions | Formula | Lookup | None = None
-    """Literal ``TextCompletions``, or a ``Formula`` or ``Lookup`` whose
-    list the editor filters while the user types."""
+    completions: tuple[TextCompletionSource, ...] = ()
+    """Sources the editor distinguishes by their opening text, longest first."""
 
     def __post_init__(self) -> None:
-        from .body import Formula, Lookup
+        from .body import Formula
 
         if self.multiline is not None and type(self.multiline) is not bool:
             raise ValueError("string widget multiline must be a bool")
@@ -1226,17 +1268,18 @@ class StringWidget:
         if self.dynamic_prompts is not None and type(self.dynamic_prompts) is not bool:
             raise ValueError("string widget dynamic_prompts must be a bool")
 
-        if self.completions is not None and not isinstance(
-            cast("object", self.completions), (TextCompletions, Formula, Lookup)
+        if not isinstance(cast("object", self.completions), tuple) or any(
+            type(source) is not TextCompletionSource
+            for source in cast("tuple[object, ...]", self.completions)
         ):
-            raise ValueError(
-                "string widget completions must be TextCompletions, a Formula or a Lookup"
-            )
+            raise ValueError("string widget completions must be an immutable tuple of sources")
+        if len({source.opening for source in self.completions}) != len(self.completions):
+            raise ValueError("string widget completion sources must have distinct openings")
         if (
             self.multiline is None
             and self.placeholder is None
             and self.dynamic_prompts is None
-            and self.completions is None
+            and not self.completions
         ):
             raise ValueError("string widget needs at least one presentation field")
 
@@ -1616,6 +1659,10 @@ class Input:
     alpha_policy: Literal["preserve", "require", "create_if_missing", "drop"] = "preserve"
     mask_polarity: Literal["coverage", "transparency"] | None = None
     mask_semantic: Literal["alpha", "selection", "other"] | None = None
+    preserve_precision: bool = True
+    allow_rounding_when: Mapping[str, tuple[str | int | float | bool | None, ...]] = field(
+        default_factory=dict[str, tuple[str | int | float | bool | None, ...]]
+    )
     pin: bool = True
     on_edit: tuple[Step, ...] = ()
     after_run: AfterRunMode | None = None
@@ -1690,6 +1737,10 @@ class Input:
     one value. An atom type id instead of True admits lists of that type,
     without changing the scalar input or its widget. The node consumes the
     unchanged envelope; this never requests repeated execution or scalar wrapping.
+
+    ``allow_rounding_when`` relaxes ``preserve_precision`` only when every
+    named sibling setting is a known scalar matching one of its listed values
+    before upstream execution. Linked or unresolved settings keep precision.
 
     ``on_absent`` is what happens when this input's *linked* value arrives absent
     (DESIGN 3.15). Applied by the engine before invocation - node code never
@@ -1818,6 +1869,10 @@ class Input:
             raise ValueError(
                 f"input {self.id}: accepts_list must be a bool or an atom type id on a scalar input"
             )
+        validate_input_precision(self.id, self.preserve_precision, self.allow_rounding_when)
+        object.__setattr__(
+            self, "allow_rounding_when", MappingProxyType(dict(self.allow_rounding_when))
+        )
         _validate_media_policy(self.alpha_policy, self.mask_polarity, self.mask_semantic)
         descriptors = (
             tuple(item.widget for item in self.widget.representations)
@@ -1962,7 +2017,8 @@ class OutputRepresents:
     ``input`` names a top-level asset-widget input holding a selected asset,
     or a top-level state row holding a value drawn in the node, such as its
     boxes. ``rendition`` names the client-side conversion from that value to
-    this output; clients render only rendition kinds they understand.
+    this output. A formula can select the conversion from the node's inputs;
+    clients render only known, supported rendition kinds.
     ``applies`` limits the promise to declared required combo values, and
     ``when`` to the node states where the formula is true, such as while an
     input that would replace the held value is not wired. This is
@@ -1971,22 +2027,22 @@ class OutputRepresents:
     """
 
     input: str
-    rendition: str
+    rendition: TextOrFormula
     applies: Mapping[str, tuple[str, ...]] | None = None
     when: Formula | None = None
 
     def __post_init__(self) -> None:
+        from .body import Formula
+
         if not isinstance(cast("object", self.input), str) or not self.input:
             raise ValueError("output represents input must be a non-empty string")
-        if not isinstance(cast("object", self.rendition), str) or not self.rendition:
-            raise ValueError("output represents rendition must be a non-empty string")
+        if not isinstance(cast("object", self.rendition), (str, Formula)) or not self.rendition:
+            raise ValueError("output represents rendition must be a non-empty string or formula")
         object.__setattr__(
             self,
             "applies",
             _freeze_applies(self.applies, "output represents"),
         )
-        from .body import Formula
-
         if self.when is not None and not isinstance(cast("object", self.when), Formula):
             raise ValueError("output represents when must be a Formula")
 
@@ -2113,6 +2169,8 @@ class Output:
     """Pre-run media facts over held inputs, never execution values or cache identity."""
     own_row: bool = False
     """Keep this output at its declared position on a row without an input."""
+    preserve_precision: bool = True
+    """Unknown outputs keep their precision; display-image producers may opt into compaction."""
 
     def __post_init__(self) -> None:
         from .body import Formula, check_flag_or_formula, check_id, check_text_or_formula
@@ -2130,6 +2188,8 @@ class Output:
             if not isinstance(cast("object", formula), Formula) or formula.fallback is not None:
                 raise ValueError(f"output {self.id}: media facts need formulas without fallbacks")
         object.__setattr__(self, "media_facts", MappingProxyType(dict(self.media_facts)))
+        if type(self.preserve_precision) is not bool:
+            raise ValueError(f"output {self.id}: preserve_precision must be a bool")
         if type(self.preview) is not bool:
             raise ValueError(f"output {self.id}: preview must be a bool")
         if type(self.own_row) is not bool:
@@ -2234,6 +2294,29 @@ def _type_variables(expr: TypeExpr) -> Iterable[TypeExpr]:
             yield from _type_variables(position)
 
 
+def validate_input_precision(
+    input_id: str,
+    preserve_precision: bool,
+    allow_rounding_when: Mapping[str, tuple[str | int | float | bool | None, ...]],
+) -> None:
+    if type(preserve_precision) is not bool:
+        raise ValueError(f"input {input_id}: preserve_precision must be a bool")
+    if not isinstance(cast("object", allow_rounding_when), Mapping):
+        raise ValueError(f"input {input_id}: allow_rounding_when must be a mapping")
+    if allow_rounding_when and not preserve_precision:
+        raise ValueError(f"input {input_id}: conditional rounding requires preserve_precision")
+    for setting, values in allow_rounding_when.items():
+        if not isinstance(cast("object", setting), str) or not setting or setting == input_id:
+            raise ValueError(f"input {input_id}: rounding condition must name a sibling setting")
+        if not isinstance(cast("object", values), tuple) or not values:
+            raise ValueError(f"input {input_id}: rounding values must be a non-empty tuple")
+        for value in values:
+            if value is not None and type(value) not in (str, int, float, bool):
+                raise ValueError(f"input {input_id}: rounding values must be JSON scalars")
+            if isinstance(value, float) and not math.isfinite(value):
+                raise ValueError(f"input {input_id}: rounding values must be finite")
+
+
 @dataclass(frozen=True)
 class SlotValue:
     """What execute() receives for a dynamic slot: the connected value, the
@@ -2243,6 +2326,34 @@ class SlotValue:
     variant: str
     value: object
     options: Mapping[str, object] = field(default_factory=dict[str, object])
+
+
+@dataclass(frozen=True)
+class HostRoleSpec:
+    """The role by which the host asks for this node, with the rows it uses.
+
+    The host inserts the node that serves a role, for example to take one
+    item from a list, and wires it through ``parts``: each part the role
+    defines names a top-level input, output or input group of the body.
+    One served node holds a role; composition refuses a second one, as it
+    refuses a node type two packs declare. Which editor draws a node is
+    ``editor_role``, a separate fact many nodes may share."""
+
+    name: str
+    parts: Mapping[str, str] = field(hash=False)
+
+    def __post_init__(self) -> None:
+        from .body import check_id
+
+        if not isinstance(cast("object", self.name), str) or not self.name:
+            raise ValueError("host_role name must be a non-empty string")
+        if not isinstance(cast("object", self.parts), Mapping) or not self.parts:
+            raise ValueError(f"host_role {self.name!r} names its parts")
+        for part, row in self.parts.items():
+            check_id(part, f"host_role {self.name!r} part")
+            if not isinstance(cast("object", row), str) or not row:
+                raise ValueError(f"host_role {self.name!r} part {part!r} names a row")
+        object.__setattr__(self, "parts", MappingProxyType(dict(self.parts)))
 
 
 @dataclass(frozen=True)
@@ -2572,6 +2683,8 @@ class NodeSchema:
     description: str = ""
     editor_role: str | None = None
     """Frontend capability role. Presentation metadata only."""
+    host_role: HostRoleSpec | None = None
+    """The role the host asks for this node by; never part of the signature."""
     inputs: tuple[Input, ...] = ()
     outputs: tuple[Output, ...] = ()
     slot_choices: tuple[tuple[str, str], ...] = ()
@@ -2781,6 +2894,23 @@ class NodeSchema:
             except ValueError as exc:
                 raise ValueError(f"{self.node_type}: {exc}") from None
 
+    def _check_host_role(self, role: HostRoleSpec) -> None:
+        if not isinstance(cast("object", role), HostRoleSpec):
+            raise ValueError(f"{self.node_type}: host_role must be a HostRoleSpec")
+        if self.effective:
+            return
+        from .body import Group, scope_rows
+
+        rows = {
+            row.id for row in scope_rows(self.body) if isinstance(row, (Input, Output, Group))
+        } | {spec.id for spec in (*self.inputs, *self.outputs)}
+        for part, row in role.parts.items():
+            if row not in rows:
+                raise ValueError(
+                    f"{self.node_type}: host_role {role.name!r} part {part!r} names "
+                    f"{row!r}, which is not a top-level input, output or input group"
+                )
+
     def _check_selector(self, selector: SelectorSpec) -> None:
         from .body import Group, scope_rows
 
@@ -2859,6 +2989,8 @@ class NodeSchema:
             not isinstance(cast("object", self.editor_role), str) or not self.editor_role
         ):
             raise ValueError(f"{self.node_type}: editor_role must be a non-empty string")
+        if self.host_role is not None:
+            self._check_host_role(self.host_role)
         if self.chunk_safe is not None:
             inputs, outputs = self.chunk_safe
             inputs, outputs = tuple(inputs), tuple(outputs)

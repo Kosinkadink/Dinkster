@@ -5,7 +5,7 @@ release for every installation input.
 
 To run from source without the Desktop app, follow the
 [one-command browser quickstart](quickstart.md). Install Git and Node.js
-26.12 or newer within 26.x with npm, clone Dinkster, and run `./run.sh` on Linux
+26.15.1 or newer within 26.x with npm, clone Dinkster, and run `./run.sh` on Linux
 or Apple Silicon macOS, or `.\run.ps1` on Windows. The scripts install uv user-locally if missing;
 the selected Dinkster-Environments bundle supplies runtime Python. The scripts
 prepare execution environments, build the pinned frontend, and launch the UI
@@ -26,6 +26,18 @@ python -m pip install dinkster
 dinkster setup --variant linux-cpu --channel nightly
 dinkster
 ```
+
+For an existing engine, releases with `workflowVersion` in their bundled
+frontend manifest install the matching `dinkster-workflow` runtime with
+`dinkster` on Linux x86-64 (glibc 2.28+), Windows x64 and Apple Silicon.
+No local engine setup, browser or separate Node.js install is needed:
+
+```sh
+dinkster workflow check example.json --engine http://127.0.0.1:3639 --project default
+dinkster workflow run example.json --engine http://127.0.0.1:3639 --project default --target n3
+```
+
+See [saved file formats, targets and permissions](supported/server-api-and-execution.md).
 
 Use `win-cpu` on Windows or `mac-arm64` on Apple Silicon. Other published
 variants can be selected explicitly. Setup prints the engine, Python/base,
@@ -627,9 +639,10 @@ alone does not enable runtime mount editing. Managed local `dinkster-env`
 launches also enable operator folder editing; direct server launches remain
 opt-in. A deliberately unconfigured library can still report `outputMount: null`.
 
-Model downloads use folders shared by all projects. Managed first serve creates
-`~/.dinkster/model-settings.json` (`%USERPROFILE%\.dinkster\model-settings.json`
-on Windows), or the same filename under `DINKSTER_HOME` when set. Its default
+Model downloads use folders shared by all projects. Every engine, with or
+without a library, keeps them in `~/.dinkster/model-settings.sqlite`
+(`%USERPROFILE%\.dinkster\model-settings.sqlite` on Windows), or the same
+filename under `DINKSTER_HOME` when set. Its default
 location is `~/Dinkster/Models`, with ordinary ComfyUI subfolders including
 `checkpoints`, `loras`, `vae`, `text_encoders`, `diffusion_models`, `controlnet`,
 `upscale_models`, `embeddings`, and `clip_vision`. An existing `clip` folder is
@@ -705,6 +718,13 @@ original manifest alongside them; `bundle_path()` still returns `static`.
 No Node or pnpm toolchain builds the frontend during release packaging.
 The wheel version follows the engine release; the manifest retains the
 independently pinned frontend package version and commit.
+
+For a frontend with `workflowVersion`, verify all three same-version
+`dinkster-workflow` wheels are available before pinning it. Run
+`uv add --group engine-base "dinkster-workflow==VERSION"` and commit the
+updated project and lock with the frontend pin. This gives managed snapshots
+the platform-specific hashes and URLs; the bundled manifest supplies the
+same exact requirement to pip. A release must not select a different compiler.
 
 To bump the frontend, update the commit and sha256 together. Public CI
 artifacts expire after 90 days. A missing or expired artifact fails the

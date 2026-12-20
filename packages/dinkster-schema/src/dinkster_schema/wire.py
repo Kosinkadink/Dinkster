@@ -33,6 +33,7 @@ from .model import (
     CurveWidget,
     Deprecation,
     FileReader,
+    HostRoleSpec,
     Input,
     MirrorBinding,
     MirrorSpec,
@@ -55,6 +56,7 @@ from .model import (
     StringWidget,
     TextCompletionItem,
     TextCompletions,
+    TextCompletionSource,
     TypeExpr,
     Widget,
     WidgetDescriptor,
@@ -65,8 +67,8 @@ from .replace import rule_from_wire, rule_to_wire
 from .replace_join import join_rule_from_wire
 from .replace_repeat import repeat_rule_from_wire
 
-SCHEMA_WIRE_VERSION = 2
-"""Version 2 carries the node body tree and speaks formula language version 1."""
+SCHEMA_WIRE_VERSION = 3
+"""Version 3 permits formula renditions in the body tree using formula language version 1."""
 
 if FORMULA_LANGUAGE_VERSION != 1:
     raise ImportError("a new formula language version needs a new SCHEMA_WIRE_VERSION")
@@ -213,7 +215,19 @@ def _widget_descriptor_to_wire(
             if encoded is not None:
                 number_wire[field] = encoded
         if widget.precision is not None:
-            number_wire["precision"] = widget.precision
+            number_wire["precision"] = (
+                _formula_to_wire(widget.precision)
+                if isinstance(widget.precision, body.Formula)
+                else widget.precision
+            )
+        if widget.unit is not None:
+            number_wire["unit"] = (
+                _formula_to_wire(widget.unit)
+                if isinstance(widget.unit, body.Formula)
+                else widget.unit
+            )
+        if widget.unit_space:
+            number_wire["unitSpace"] = True
         if widget.multiple is not None:
             number_wire["multiple"] = widget.multiple
         if widget.display is not None:
@@ -243,22 +257,29 @@ def _widget_descriptor_to_wire(
             string_wire["placeholder"] = _formula_to_wire(widget.placeholder)
         if widget.dynamic_prompts is not None:
             string_wire["dynamicPrompts"] = widget.dynamic_prompts
-        if isinstance(widget.completions, (body.Formula, body.Lookup)):
-            string_wire["completions"] = _formula_to_wire(widget.completions)
-        elif widget.completions is not None:
-            completions: dict[str, object] = {}
-            if widget.completions.items:
-                completions["items"] = [
-                    {
-                        "value": item.value,
-                        **({"label": item.label} if item.label else {}),
-                        **({"insertText": item.insert_text} if item.insert_text else {}),
-                        **({"detail": item.detail} if item.detail else {}),
-                        **({"kind": item.kind} if item.kind != "identifier" else {}),
-                    }
-                    for item in widget.completions.items
-                ]
-            string_wire["completions"] = completions
+        if widget.completions:
+            string_wire["completions"] = [
+                {
+                    "items": _formula_to_wire(source.items)
+                    if isinstance(source.items, (body.Formula, body.Lookup))
+                    else [
+                        {
+                            "value": item.value,
+                            **({"label": item.label} if item.label else {}),
+                            **({"insertText": item.insert_text} if item.insert_text else {}),
+                            **({"detail": item.detail} if item.detail else {}),
+                            **({"kind": item.kind} if item.kind != "identifier" else {}),
+                        }
+                        for item in source.items.items
+                    ],
+                    **{
+                        name: getattr(source, name)
+                        for name in ("opening", "prefix", "suffix", "detail")
+                        if getattr(source, name)
+                    },
+                }
+                for source in widget.completions
+            ]
         if len(string_wire) == 1:
             return None
         return string_wire
@@ -581,7 +602,7 @@ def _widget_descriptor_from_wire(
         if strict:
             allowed = {"type", "min", "max", "step"}
             allowed.update(("display", "precision", "multiple", "offset", "special", "reason"))
-            allowed.update(("chain", "autoValue"))
+            allowed.update(("chain", "autoValue", "unit", "unitSpace"))
             _reject_unknown_fields(widget_data, frozenset(allowed), "NUMBER widget")
         bounds: dict[str, Any] = {}
         for field in ("min", "max", "step", "offset"):
@@ -594,6 +615,13 @@ def _widget_descriptor_from_wire(
                 else _number_constraint_from_wire(raw, field, wire_version)
             )
         precision = widget_data.get("precision")
+        if isinstance(precision, dict):
+            precision = _formula_from_wire(
+                cast("dict[str, object]", precision), "NUMBER widget precision"
+            )
+        unit = widget_data.get("unit")
+        if isinstance(unit, dict):
+            unit = _formula_from_wire(cast("dict[str, object]", unit), "NUMBER widget unit")
         multiple = widget_data.get("multiple")
         display = widget_data.get("display")
         if "display" in widget_data:
@@ -629,7 +657,9 @@ def _widget_descriptor_from_wire(
             min=bounds["min"],
             max=bounds["max"],
             step=bounds["step"],
-            precision=cast("int | None", precision),
+            precision=cast("int | body.Formula | None", precision),
+            unit=cast("str | body.Formula | None", unit),
+            unit_space=cast("bool", widget_data.get("unitSpace", False)),
             multiple=cast("int | float | None", multiple),
             display=cast("Any", display),
             offset=bounds["offset"],
@@ -660,25 +690,40 @@ def _widget_descriptor_from_wire(
         dynamic_prompts = widget_data.get("dynamicPrompts")
         if "dynamicPrompts" in widget_data and type(dynamic_prompts) is not bool:
             raise ValueError("STRING widget dynamicPrompts must be a boolean")
-        completions: Any = None
-        completion_wire = widget_data.get("completions")
-        if isinstance(completion_wire, dict) and (
-            "formula" in completion_wire or "lookup" in completion_wire
-        ):
-            completions = _formula_from_wire(
-                cast("dict[str, object]", completion_wire), "STRING widget completions"
-            )
-        elif "completions" in widget_data:
-            completion_data = widget_data["completions"]
-            if not isinstance(completion_data, dict):
-                raise ValueError("STRING widget completions must be an object")
-            completion_data = cast("dict[str, object]", completion_data)
+        completion_wire = widget_data.get("completions", [])
+        if not isinstance(completion_wire, list):
+            raise ValueError("STRING widget completions must be an array of sources")
+        completions: list[TextCompletionSource] = []
+        for raw_source in cast("list[object]", completion_wire):
+            if not isinstance(raw_source, dict):
+                raise ValueError("STRING widget completion source must be an object")
+            source = cast("dict[str, object]", raw_source)
             _reject_unknown_fields(
-                completion_data, frozenset({"items"}), "STRING widget completions"
+                source,
+                frozenset({"items", "opening", "prefix", "suffix", "detail"}),
+                "STRING widget completion source",
             )
-            raw_items = completion_data.get("items", [])
+            presentation = {
+                name: source.get(name, "") for name in ("opening", "prefix", "suffix", "detail")
+            }
+            if not all(isinstance(value, str) for value in presentation.values()):
+                raise ValueError("STRING widget completion source text fields must be strings")
+            raw_items = source.get("items")
+            if isinstance(raw_items, dict):
+                resolved = _formula_from_wire(
+                    cast("dict[str, object]", raw_items), "STRING widget completion source items"
+                )
+                completions.append(
+                    TextCompletionSource(
+                        items=cast("body.Formula | body.Lookup", resolved),
+                        **cast("dict[str, str]", presentation),
+                    )
+                )
+                continue
             if not isinstance(raw_items, list):
-                raise ValueError("STRING widget completion items must be an array")
+                raise ValueError(
+                    "STRING widget completion items must be an array, formula or lookup"
+                )
             items: list[TextCompletionItem] = []
             for raw_item in cast("list[object]", raw_items):
                 if not isinstance(raw_item, dict):
@@ -709,12 +754,17 @@ def _widget_descriptor_from_wire(
                         kind=kind_value,
                     )
                 )
-            completions = TextCompletions(items=tuple(items))
+            completions.append(
+                TextCompletionSource(
+                    items=TextCompletions(items=tuple(items)),
+                    **cast("dict[str, str]", presentation),
+                )
+            )
         return StringWidget(
             multiline=cast("bool | None", multiline),
             placeholder=cast("str | body.Formula | None", placeholder),
             dynamic_prompts=cast("bool | None", dynamic_prompts),
-            completions=completions,
+            completions=tuple(completions),
         )
     if kind == "COLOR":
         if strict:
@@ -910,6 +960,8 @@ def _media_policy_to_wire(spec: Input | Output, wire_version: int) -> dict[str, 
         result["maskPolarity"] = spec.mask_polarity
     if spec.mask_semantic is not None:
         result["maskSemantic"] = spec.mask_semantic
+    if not spec.preserve_precision:
+        result["preservePrecision"] = False
     return result
 
 
@@ -922,7 +974,23 @@ def _media_policy_from_wire(entry: dict[str, Any], wire_version: int) -> dict[st
         "mask_semantic": _expect_str(entry["maskSemantic"], "maskSemantic")
         if "maskSemantic" in entry
         else None,
+        **(
+            {"preserve_precision": _expect_bool(entry["preservePrecision"], "preservePrecision")}
+            if "preservePrecision" in entry
+            else {}
+        ),
     }
+
+
+def _input_precision_to_wire(spec: Input | body.TypeChoice) -> dict[str, object]:
+    entry: dict[str, object] = {}
+    if not spec.preserve_precision:
+        entry["preservePrecision"] = False
+    if spec.allow_rounding_when:
+        entry["allowRoundingWhen"] = {
+            setting: list(values) for setting, values in spec.allow_rounding_when.items()
+        }
+    return entry
 
 
 def _input_entry_to_wire(spec: Input, wire_version: int) -> dict[str, object]:
@@ -932,6 +1000,7 @@ def _input_entry_to_wire(spec: Input, wire_version: int) -> dict[str, object]:
         "required": spec.required,
     }
     entry.update(_media_policy_to_wire(spec, wire_version))
+    entry.update(_input_precision_to_wire(spec))
     if spec.default is not None:
         entry["default"] = spec.default
     if spec.on_absent is not None:
@@ -1024,9 +1093,11 @@ def _output_entry_to_wire(out: Output, wire_version: int) -> dict[str, object]:
     if out.type_from_first is not None:
         out_entry["typeFromFirst"] = out.type_from_first
     if out.represents is not None:
+        if wire_version == 2 and isinstance(out.represents.rendition, body.Formula):
+            raise ValueError("formula renditions require schema wire 3")
         represents: dict[str, object] = {
             "input": out.represents.input,
-            "rendition": out.represents.rendition,
+            "rendition": _formula_to_wire(out.represents.rendition),
         }
         if out.represents.applies is not None:
             represents["applies"] = {
@@ -1063,7 +1134,7 @@ def schema_to_wire(
     wire_version: int = SCHEMA_WIRE_VERSION,
     replacement_schemas: Mapping[str, NodeSchema] | None = None,
 ) -> dict[str, object]:
-    if type(wire_version) is not int or wire_version != SCHEMA_WIRE_VERSION:
+    if type(wire_version) is not int or wire_version not in (2, SCHEMA_WIRE_VERSION):
         raise ValueError(f"unsupported schemaVersion: {wire_version!r}")
     interface: list[dict[str, object]] = []
     # A declared schema always carries its body, rows or not; an elaborated one is flat.
@@ -1094,6 +1165,11 @@ def schema_to_wire(
             raise ValueError(f"node {schema.node_type!r}, {exc}") from exc
     if schema.editor_role is not None:
         wire["editorRole"] = schema.editor_role
+    if schema.host_role is not None:
+        wire["hostRole"] = {
+            "name": schema.host_role.name,
+            "parts": dict(sorted(schema.host_role.parts.items())),
+        }
     if schema.additional_inputs is not None:
         wire["additionalInputs"] = type_expr_to_wire(schema.additional_inputs, wire_version)
     if schema.slot_choices:
@@ -1235,6 +1311,8 @@ def schema_signature(schema: NodeSchema) -> str:
         )
     )
     wire = schema_to_wire(signature_schema)
+    # Wire 3 changes only presentation. Keep gateway signatures and execution cache keys stable.
+    wire["schemaVersion"] = 2
     wire.pop("occupies", None)
     wire.pop("ioBound", None)
     wire.pop("deprecation", None)
@@ -1250,6 +1328,7 @@ def schema_signature(schema: NodeSchema) -> str:
     wire.pop("mirrorBindings", None)
     wire.pop("displayName", None)
     wire.pop("editorRole", None)
+    wire.pop("hostRole", None)
     wire.pop("category", None)
     wire.pop("description", None)
 
@@ -1501,6 +1580,7 @@ def _signature_row(
         return entry
     if isinstance(row, body.TypeChoice):
         entry = {"kind": "typeChoice", "id": row.id, "required": bool(row.required)}
+        entry.update(_input_precision_to_wire(row))
         if row.variants is not None:
             entry["variants"] = sorted(
                 (
@@ -1640,8 +1720,11 @@ def type_expr_from_wire(wire: dict[str, Any], wire_version: int = SCHEMA_WIRE_VE
     )
 
 
-_MEDIA_POLICY_FIELDS = frozenset({"alphaPolicy", "maskPolarity", "maskSemantic"})
+_MEDIA_POLICY_FIELDS = frozenset(
+    {"alphaPolicy", "maskPolarity", "maskSemantic", "preservePrecision"}
+)
 _INPUT_FIELDS = _MEDIA_POLICY_FIELDS | {
+    "allowRoundingWhen",
     "id",
     "type",
     "required",
@@ -1763,6 +1846,12 @@ def _input_entry_from_wire(entry: dict[str, Any], wire_version: int) -> Input:
         list_count_of=None
         if "listCountOf" not in entry
         else _expect_str(entry["listCountOf"], "input.listCountOf"),
+        allow_rounding_when={
+            setting: tuple(_expect_list(values, "input.allowRoundingWhen values"))
+            for setting, values in _expect_object(
+                entry.get("allowRoundingWhen", {}), "input.allowRoundingWhen"
+            ).items()
+        },
         **_media_policy_from_wire(entry, wire_version),
     )
 
@@ -1805,9 +1894,12 @@ def _output_entry_from_wire(entry: dict[str, Any], wire_version: int) -> Output:
             when = _formula_from_wire(data.get("when"), "output.represents.when")
             if not isinstance(when, body.Formula):
                 raise ValueError("output.represents.when must be a formula")
+        rendition = _text_or_formula_from_wire(data.get("rendition"), "output.represents.rendition")
+        if wire_version == 2 and isinstance(rendition, body.Formula):
+            raise ValueError("formula renditions require schema wire 3")
         represents = OutputRepresents(
             input=_expect_str(data.get("input"), "output.represents.input"),
-            rendition=_expect_str(data.get("rendition"), "output.represents.rendition"),
+            rendition=rendition,
             applies=applies,
             when=when,
         )
@@ -1880,7 +1972,7 @@ def _output_entry_from_wire(entry: dict[str, Any], wire_version: int) -> Output:
 
 def schema_from_wire(wire: dict[str, Any]) -> NodeSchema:
     wire_version = wire.get("schemaVersion")
-    if type(wire_version) is not int or wire_version != SCHEMA_WIRE_VERSION:
+    if type(wire_version) is not int or wire_version not in (2, SCHEMA_WIRE_VERSION):
         raise ValueError(f"unsupported schemaVersion: {wire.get('schemaVersion')!r}")
     dispatch_affinity = None
     if "dispatchAffinity" in wire:
@@ -1934,6 +2026,15 @@ def schema_from_wire(wire: dict[str, Any]) -> NodeSchema:
         for rule in replacement_data
         if rule.get("kind") in ("repeat", "join")
     )
+    host_role = None
+    if "hostRole" in wire:
+        declaration = _expect_object(wire["hostRole"], "hostRole")
+        _reject_unknown_fields(declaration, frozenset({"name", "parts"}), "hostRole")
+        parts = _expect_object(declaration.get("parts"), "hostRole.parts")
+        host_role = HostRoleSpec(
+            _expect_str(declaration.get("name"), "hostRole.name"),
+            {part: _expect_str(row, f"hostRole.parts.{part}") for part, row in parts.items()},
+        )
     chunk_safe = None
     chunk_safe_applies = None
     if "chunkSafe" in wire:
@@ -1962,6 +2063,7 @@ def schema_from_wire(wire: dict[str, Any]) -> NodeSchema:
         editor_role=(
             _expect_str(wire["editorRole"], "editorRole") if "editorRole" in wire else None
         ),
+        host_role=host_role,
         additional_inputs=(
             type_expr_from_wire(_expect_object(wire["additionalInputs"], "additionalInputs"))
             if "additionalInputs" in wire
@@ -2313,6 +2415,8 @@ def _rule_to_wire(rule: body.Rule, wire_version: int) -> dict[str, object]:
     if rule.fix:
         wire["fix"] = _steps_to_wire(rule.fix, wire_version)
         wire["fixLabel"] = rule.fix_label
+    if rule.fix_description is not None:
+        wire["fixDescription"] = rule.fix_description
     if rule.severity is not None:
         wire["severity"] = rule.severity
     if rule.automatic_fix is not None:
@@ -2323,7 +2427,11 @@ def _rule_to_wire(rule: body.Rule, wire_version: int) -> dict[str, object]:
 def _rule_from_wire(value: object, wire_version: int) -> body.Rule:
     data = _expect_object(value, "rule")
     _reject_unknown_fields(
-        data, frozenset({"check", "message", "fix", "fixLabel", "severity", "automaticFix"}), "rule"
+        data,
+        frozenset(
+            {"check", "message", "fix", "fixLabel", "fixDescription", "severity", "automaticFix"}
+        ),
+        "rule",
     )
     check = _formula_from_wire(data.get("check"), "rule.check")
     if not isinstance(check, body.Formula):
@@ -2341,6 +2449,11 @@ def _rule_from_wire(value: object, wire_version: int) -> body.Rule:
         _expect_str(data.get("fixLabel", ""), "rule.fixLabel"),
         cast("Literal['error', 'warning'] | None", severity),
         cast("Literal['itemOutsideList'] | None", automatic_fix),
+        fix_description=(
+            _expect_str(data["fixDescription"], "rule.fixDescription")
+            if "fixDescription" in data
+            else None
+        ),
     )
 
 
@@ -2570,6 +2683,7 @@ def body_row_to_wire(row: body.BodyRow | body.Use, wire_version: int) -> dict[st
         return wire
     if isinstance(row, body.TypeChoice):
         wire = _common_to_wire(row, {"kind": "typeChoice", "id": row.id})
+        wire.update(_input_precision_to_wire(row))
         if row.variants is not None:
             wire["variants"] = [
                 {
@@ -2790,6 +2904,8 @@ def body_row_from_wire(data: dict[str, Any], wire_version: int) -> body.BodyRow 
             "typeVariable",
             "default",
             "acceptsEdits",
+            "preservePrecision",
+            "allowRoundingWhen",
         }
         _reject_unknown_fields(rest, frozenset(allowed), "typeChoice")
         variants: list[body.Variant] | None = None
@@ -2831,6 +2947,15 @@ def body_row_from_wire(data: dict[str, Any], wire_version: int) -> body.BodyRow 
             if "default" not in rest
             else _expect_str(rest["default"], "typeChoice.default"),
             accepts_edits=_expect_bool(rest.get("acceptsEdits", False), "typeChoice.acceptsEdits"),
+            preserve_precision=_expect_bool(
+                rest.get("preservePrecision", True), "typeChoice.preservePrecision"
+            ),
+            allow_rounding_when={
+                setting: tuple(_expect_list(values, "typeChoice.allowRoundingWhen values"))
+                for setting, values in _expect_object(
+                    rest.get("allowRoundingWhen", {}), "typeChoice.allowRoundingWhen"
+                ).items()
+            },
             **cast("Any", _common_from_wire(rest, "typeChoice")),
         )
     if kind == "described":

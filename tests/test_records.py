@@ -413,7 +413,7 @@ def test_region_record_port_binds_fields_before_exporting(port: str, same_record
                 return cls.outputs(value={source_name: value["seed"] + increment, "prompt": "next"})
 
         region = RegionNode(
-            kind="fold" if port == "state" else "map",
+            kind="repeat",
             body=Graph(nodes={}),
             ports={"record": target, "item": INTEGER},
             inputs={"record": Link("make", "value"), "item": [3, 7]},
@@ -648,7 +648,7 @@ def test_generic_record_containers_keep_fields_for_downstream_and_region_contrac
                 "pick": GraphNode("test.pick", {"value": Link("pair", "value"), "index": -1}),
                 "read": GraphNode("test.read", {"value": Link("pick", "value")}),
                 "region": RegionNode(
-                    kind="map",
+                    kind="repeat",
                     body=Graph(
                         nodes={
                             "pick": GraphNode("test.pick", {"value": Link(PORTS_NODE_ID, "pair")})
@@ -748,6 +748,10 @@ def test_raw_generic_records_retain_optional_fields_across_invocation_wire(empty
                 receiver = ValueCodec(registry, use_shm=False, accept_shm=False)
                 decoded = decode_invocation(receiver, header, blobs, [])
                 if invocation.input_types:
+                    with pytest.raises(BoundaryError, match="per-process sampling ranks"):
+                        decode_invocation(
+                            receiver, {**header, "singleJobMultiGpuExecution": {}}, blobs, []
+                        )
                     bad = {
                         **header,
                         "inputTypes": {"value": {"kind": "concrete", "types": ["INT"]}},

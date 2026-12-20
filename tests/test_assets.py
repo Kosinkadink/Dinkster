@@ -31,6 +31,7 @@ from dinkster_assets import (
     is_digest,
     register_asset_type,
 )
+from dinkster_assets.library import WRITES_SIDECAR_NAME, append_write_record, load_write_records
 from dinkster_assets.value import value_asset_references
 from dinkster_caches import MemoryLRUCache
 from dinkster_engine import Engine
@@ -46,6 +47,7 @@ from dinkster_schema import (
     build_schemas,
 )
 from dinkster_values import (
+    CORE_COMBO,
     CORE_INT,
     CORE_STRING,
     TypeRegistry,
@@ -98,6 +100,17 @@ def test_virtual_paths_reject_traversal() -> None:
 
 
 # --- library: real directories, scanned once, digests cached -----------------
+
+
+def test_sidecar_append_refuses_shared_lock_identity(tmp_path: Path) -> None:
+    identity = tmp_path / "other-lock"
+    identity.touch()
+    os.link(identity, tmp_path / f"{WRITES_SIDECAR_NAME}.lock")
+    with pytest.raises(
+        OSError, match="it is not an ordinary file, is a link, or has a second name"
+    ):
+        append_write_record(tmp_path, "output.bin", digest_bytes(b"output"), 6, 1)
+    assert load_write_records(tmp_path) == {}
 
 
 def make_models_dir(tmp_path: Path) -> Path:
@@ -424,6 +437,50 @@ def test_text_encoder_relative_preflight_preserves_ranked_file_authority(
     assert table.bind_name("vendor/encoder.bin", "model/checkpoint") is None
 
 
+def test_vae_selection_binds_nested_filename_for_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster_assets import resolve_asset_selection
+    from dinkster_server.library import ServerLibrary
+    from dinkster_server.preflight import bind_model_names
+
+    snapshot = tmp_path / "snapshot.json"
+    monkeypatch.setenv("DINKSTER_MOUNTS_SNAPSHOT", str(snapshot))
+    table = MountTable(snapshot, index_root=tmp_path / "indexes")
+    root = tmp_path / "vae"
+    path = root / "nested" / "audio.safetensors"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"audio VAE")
+    table.add(MountDef("vae", root, kind="model/vae"))
+    library = ServerLibrary(
+        AssetVault(tmp_path / "vault"), LibraryStore(tmp_path / "library.sqlite"), resolver=table
+    )
+    schema = NodeSchema(
+        "vae.load",
+        body=(
+            Input(
+                "file",
+                TypeExpr.union(CORE_COMBO, ASSET_TYPE),
+                widget=AssetWidget(kind="model/vae", selection=True),
+            ),
+        ),
+    )
+    graph = Graph({"load": GraphNode("vae.load", {"file": TypedLiteral(CORE_COMBO, path.name)})})
+    schemas = {schema.node_type: schema}
+    bound, missing = bind_model_names(graph, schemas, library)
+    assert not missing
+    literal = bound.nodes["load"].inputs["file"]
+    assert isinstance(literal, TypedLiteral) and literal.type_id == ASSET_TYPE
+    ref = asset_registry(MountSnapshotResolver(snapshot)).wrap(ASSET_TYPE, literal.value).resolve()
+    assert isinstance(ref, LocalAssetRef)
+    selected = resolve_asset_selection("model/vae", ref)
+    assert isinstance(selected, LocalAssetRef) and selected.read_bytes() == b"audio VAE"
+    assert bind_model_names(graph, schemas, library, allow_local=False)[1]
+    (root / "other").mkdir()
+    (root / "other" / path.name).write_bytes(b"different")
+    assert bind_model_names(graph, schemas, library)[1]
+
+
 def test_missing_model_names_offer_template_leads_without_download_authority(
     tmp_path: Path,
 ) -> None:
@@ -464,7 +521,7 @@ def test_missing_model_names_offer_template_leads_without_download_authority(
             "unknown": GraphNode("model/vae", {"file": "not-declared.safetensors"}),
         }
     )
-    graph = Graph({"region": RegionNode(kind="map", body=inner, ports={}, inputs={})})
+    graph = Graph({"region": RegionNode(kind="repeat", body=inner, ports={}, inputs={})})
     bound, missing = bind_model_names(graph, schemas, library)
     region = bound.nodes["region"]
     assert isinstance(region, RegionNode)

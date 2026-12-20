@@ -14,12 +14,27 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
+from dinkster_store.primitives import open_read, open_sqlite
+
 from ._helper_locks import Coordination, database_identity
 from ._references import References
 from .client import LibraryError
 
 FORMAT = 2
 CODE_VERSION = 3
+UNSUPPORTED_FORMAT = "The library format is not supported by these tools."
+
+
+def direct_engine_library(root: Path) -> bool:
+    """A library written before the helper format, which these tools do not read."""
+    if os.path.lexists(root / "library-format.json") or os.path.lexists(
+        root / "record-migration.json"
+    ):
+        return False
+    return any(
+        os.path.lexists(root / name)
+        for name in ("library.sqlite", "history.sqlite", "principals.sqlite")
+    )
 
 
 def object_value(value: object, name: str) -> dict[str, object]:
@@ -61,6 +76,8 @@ class Records:
         retire_deleted: bool = True,
         wait_noticed: bool = False,
     ) -> None:
+        if direct_engine_library(root):
+            raise LibraryError("format", UNSUPPORTED_FORMAT)
         root.mkdir(parents=True, exist_ok=True)
         self.root = root
         self._references = References(root)
@@ -73,7 +90,8 @@ class Records:
             with self._coordination.admission():
                 marker = root / "library-format.json"
                 if marker.exists():
-                    required = object_value(json.loads(marker.read_text("utf-8")), "library format")
+                    with open_read(marker, encoding="utf-8") as stream:
+                        required = object_value(json.load(stream), "library format")
                     if required != {
                         "format": "dinkster.library-format/1",
                         "requiredCapabilities": ["library-helper/1"],
@@ -86,7 +104,7 @@ class Records:
                     before = database_identity(root)
                 else:
                     self._coordination.exclusive("update")
-                self._connection = sqlite3.connect(
+                self._connection = open_sqlite(
                     root / "records.sqlite",
                     timeout=max(0, self._coordination.deadline - time.monotonic()),
                 )
@@ -143,7 +161,7 @@ class Records:
                 before = (
                     database_identity(root) if os.path.lexists(root / "records.sqlite") else None
                 )
-                self._connection = sqlite3.connect(
+                self._connection = open_sqlite(
                     root / "records.sqlite",
                     timeout=max(0, self._coordination.deadline - time.monotonic()),
                 )
@@ -185,7 +203,7 @@ class Records:
                             )
                         )
                         backup_root.mkdir(parents=True)
-                        backup = sqlite3.connect(backup_root / "records.sqlite")
+                        backup = open_sqlite(backup_root / "records.sqlite")
                         try:
                             db.backup(backup)
                         finally:
@@ -378,17 +396,7 @@ class Records:
                     )
                     if self.get_project("default") is None:
                         self.register_project("default", "Default")
-                    from ._legacy_records import legacy_store_exists
-
-                    if retiring and not any(
-                        legacy_store_exists(root, name)
-                        for name in (
-                            "library.sqlite",
-                            "history.sqlite",
-                            "project-folders.json",
-                            "mounts.toml",
-                        )
-                    ):
+                    if retiring:
                         from ._project_removal import retire_deleted_projects
 
                         retire_deleted_projects(self)
@@ -984,10 +992,15 @@ class Records:
                     if field not in patch or patch[field] is None:
                         continue
                     nested = object_value(patch[field], field)
-                    if set(nested) - required:
+                    allowed = required | {"displayName"} if field == "accountProject" else required
+                    if set(nested) - allowed:
                         raise LibraryError("invalid", f"invalid {field} patch")
                     previous = document.get(field)
                     base = object_value(previous, field) if previous else {}
+                    if field == "accountProject" and any(
+                        nested.get(key, base.get(key)) != base.get(key) for key in required
+                    ):
+                        base = {key: value for key, value in base.items() if key != "displayName"}
                     if field == "environment" and nested.get("id", base.get("id")) != base.get(
                         "id"
                     ):
@@ -1008,6 +1021,13 @@ class Records:
                         )
                     else:
                         valid = all(isinstance(value, str) and value for value in nested.values())
+                        name = merged.get("displayName")
+                        valid = valid and (
+                            name is None
+                            or isinstance(name, str)
+                            and bool(name.strip())
+                            and len(name) <= 2048
+                        )
                     if not valid:
                         raise LibraryError("invalid", f"invalid {field} patch")
                     patch[field] = merged

@@ -7,6 +7,7 @@ import io
 import itertools
 import logging
 import math
+import os
 import tempfile
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import ExitStack, closing
@@ -17,6 +18,7 @@ from typing import TYPE_CHECKING, Any, BinaryIO, cast
 from dinkster_values import (
     MEBIBYTE,
     MEDIA_DEFAULT_WINDOW_BYTES,
+    MEDIA_MAX_BATCH,
     VIDEO_DECODE_WORKING_SET_LIMIT_BYTES,
     AudioWindowReader,
     EditedImage,
@@ -43,6 +45,7 @@ from dinkster_values.media_edits import (
     validate_flip,
     validate_rotate_90,
 )
+from dinkster_values.media_work import check_media_work
 from dinkster_values.storage import image_input
 from dinkster_values.video_edits import (
     crop_rectangle,
@@ -56,11 +59,16 @@ from dinkster_values.video_probe import color_space_label
 
 from ._temporal import (
     _measure_clip_span,  # pyright: ignore[reportPrivateUsage]
+    deferred_frame_pixels,
+    deferred_frame_scales,
     has_temporal_edits,
+    preview_scaler,
     temporal_audio_count,
     temporal_audio_frames,
+    temporal_encode_frames,
     temporal_extract_audio,
     temporal_timed_frames,
+    temporal_video_facts,
     temporal_video_frames,
 )
 from .formats import encoded_diagnostics
@@ -428,6 +436,9 @@ def _pixels(frame: Any, depth: int, alpha: bool) -> np.ndarray:
     packed = "rgba64le" if alpha else "rgb48le"
     if depth > 8 and frame.format.name == packed:
         return cast(np.ndarray, frame.to_ndarray())
+    if depth > 8 and frame.format.name in ("gbrp16le", "gbrp16be", "gbrap16le", "gbrap16be"):
+        # Integer RGB loses low-order bits in FFmpeg's planar float conversion.
+        return cast(np.ndarray, frame.to_ndarray(format=packed))
     byte_output = depth <= 8 and (frame.format.is_rgb or frame.color_range == 2)
     fmt = (
         ("rgba" if alpha else "rgb24") if byte_output else ("gbrapf32le" if alpha else "gbrpf32le")
@@ -552,6 +563,64 @@ def _transform(array: np.ndarray, segment: _Segment, depth: int) -> np.ndarray:
     return np.ascontiguousarray(array)
 
 
+def _video_thread_count() -> int:
+    return min(max(2, os.cpu_count() or 4), 16)
+
+
+def _try_crop_planar_frame(frame: Any, box: tuple[int, int, int, int]) -> Any | None:
+    """Slice true-planar VideoFrame planes directly without YUV->float32 RGB round-trips."""
+    import av
+    import numpy as np
+
+    x, y, w, h = box
+    if (x, y, w, h) == (0, 0, frame.width, frame.height):
+        return frame
+    fmt = frame.format
+    if (
+        not fmt.is_planar
+        or fmt.name.endswith("be")
+        or len(fmt.components) != len(frame.planes)
+        or any(
+            comp.plane != idx or comp.bits not in (8, 10, 12, 16)
+            for idx, comp in enumerate(fmt.components)
+        )
+    ):
+        return None
+    plane_specs: list[tuple[Any, int, int, Any]] = []
+    for idx, src_plane in enumerate(frame.planes):
+        if src_plane.width <= 0 or src_plane.height <= 0:
+            return None
+        if frame.width % src_plane.width != 0 or frame.height % src_plane.height != 0:
+            return None
+        sub_x = frame.width // src_plane.width
+        sub_y = frame.height // src_plane.height
+        if x % sub_x != 0 or y % sub_y != 0 or w % sub_x != 0 or h % sub_y != 0:
+            return None
+        dtype = np.uint8 if fmt.components[idx].bits <= 8 else np.dtype("<u2")
+        plane_specs.append((src_plane, sub_x, sub_y, dtype))
+    cropped = av.VideoFrame(w, h, fmt.name)
+    cropped.colorspace = frame.colorspace
+    cropped.color_range = frame.color_range
+    cropped.pts = frame.pts
+    cropped.time_base = frame.time_base
+    for dst_plane, (src_plane, sub_x, sub_y, dtype) in zip(
+        cropped.planes, plane_specs, strict=True
+    ):
+        itemsize = int(np.dtype(dtype).itemsize)
+        src_2d = np.frombuffer(src_plane, dtype=dtype).reshape(
+            src_plane.height, src_plane.line_size // itemsize
+        )
+        dst_2d = np.frombuffer(dst_plane, dtype=dtype).reshape(
+            dst_plane.height, dst_plane.line_size // itemsize
+        )
+        cw = w // sub_x
+        ch = h // sub_y
+        cx = x // sub_x
+        cy = y // sub_y
+        dst_2d[:ch, :cw] = src_2d[cy : cy + ch, cx : cx + cw]
+    return cropped
+
+
 class _FrameTransform:
     def __init__(self, segment: _Segment, depth: int) -> None:
         self._segment = segment
@@ -559,6 +628,25 @@ class _FrameTransform:
         probe = mapping(segment.value["probe"], "probe")
         self._alpha = bool(probe["alpha"])
         rotation = int(cast(float, probe["rotation"]))
+        self._pure_crop_box: tuple[int, int, int, int] | None = None
+        if rotation == 0 and segment.spatial and all("crop" in edit for edit in segment.spatial):
+            cur_x, cur_y = 0, 0
+            cur_w, cur_h = int(cast(int, probe["width"])), int(cast(int, probe["height"]))
+            valid_crop = True
+            for edit in segment.spatial:
+                params = mapping(edit["crop"], "crop")
+                cx = int(cast(int, params.get("x", 0))) // 2 * 2
+                cy = int(cast(int, params.get("y", 0))) // 2 * 2
+                cw = min(int(cast(int, params["width"])), cur_w - cx) // 2 * 2
+                ch = min(int(cast(int, params["height"])), cur_h - cy) // 2 * 2
+                if cw <= 0 or ch <= 0 or cx < 0 or cy < 0 or cx + cw > cur_w or cy + ch > cur_h:
+                    valid_crop = False
+                    break
+                cur_x += cx
+                cur_y += cy
+                cur_w, cur_h = cw, ch
+            if valid_crop:
+                self._pure_crop_box = (cur_x, cur_y, cur_w, cur_h)
         self._resizers: list[FFmpegFrameResize] = []
         for edit in segment.spatial:
             if "resize" not in edit:
@@ -574,10 +662,14 @@ class _FrameTransform:
             spatial=segment.spatial[len(self._resizers) :],
         )
 
-    def apply(self, frame: Any) -> np.ndarray:
+    def apply(self, frame: Any) -> Any:
         import numpy as np
 
         is_array = isinstance(frame, np.ndarray)
+        if not is_array and self._pure_crop_box is not None:
+            planar_cropped = _try_crop_planar_frame(frame, self._pure_crop_box)
+            if planar_cropped is not None:
+                return planar_cropped
         if not self._resizers:
             pixels = (
                 cast("np.ndarray", frame) if is_array else _pixels(frame, self._depth, self._alpha)
@@ -596,20 +688,52 @@ class _FrameTransform:
 def _decoded_video(container: Any, stream: Any) -> Iterator[Any]:
     import av
 
-    stream.codec_context.thread_count = 1
+    threads = _video_thread_count()
+    stream.codec_context.thread_count = threads
     if (
         stream.codec_context.codec.canonical_name != "vp9"
         or stream.metadata.get("alpha_mode") != "1"
     ):
-        yield from container.decode(stream)
+        for frame in container.decode(stream):
+            check_media_work()
+            yield frame
         return
     decoder = cast(Any, av.CodecContext.create("libvpx-vp9", "r"))
-    decoder.thread_count = 1
+    decoder.thread_count = threads
     decoder.extradata = stream.codec_context.extradata
     for packet in container.demux(stream):
+        check_media_work()
         if packet.dts is not None:
             yield from decoder.decode(packet)
     yield from decoder.decode(None)
+
+
+def decoded_segment_frames(
+    container: Any, probe: Mapping[str, object], start: Fraction, end: Fraction | None
+) -> Iterator[tuple[Fraction, Any]]:
+    """Decode a tick-bounded segment with container color metadata restored."""
+    stream = container.streams.video[0]
+    origin = cast(Fraction, probe["start_time"])
+    start_pts = int((origin + start) / stream.time_base)
+    end_pts = int((origin + end) / stream.time_base) if end is not None else None
+    if start:
+        container.seek(start_pts, stream=stream)
+    for frame in _decoded_video(container, stream):
+        # VP8 cannot signal a matrix; the container outranks its decoder default.
+        if stream.codec_context.codec.canonical_name == "vp8" and probe["matrix"] not in (None, 2):
+            frame.colorspace = probe["matrix"]
+        elif frame.colorspace in (0, 2) and probe["matrix"] not in (None, 2):
+            frame.colorspace = probe["matrix"]
+        if frame.color_range == 0 and probe["range"]:
+            frame.color_range = probe["range"]
+        if frame.pts is None:
+            raise ValueError("video frame has no timestamp")
+        # Selection uses truncated stream ticks, not rounded timeline bounds.
+        if frame.pts < start_pts:
+            continue
+        if end_pts is not None and frame.pts >= end_pts:
+            break
+        yield Fraction(frame.pts) * frame.time_base - origin, frame
 
 
 def frame_selection_time(time: Fraction, rate: Fraction | None, tick: Fraction | None) -> Fraction:
@@ -622,11 +746,14 @@ def frame_selection_time(time: Fraction, rate: Fraction | None, tick: Fraction |
     return time
 
 
-def _video_frames(segments: list[_Segment]) -> Generator[tuple[Fraction, Any]]:
+def _video_frames(
+    segments: list[_Segment], *, transform_pixels: bool = True
+) -> Generator[tuple[Fraction, Any]]:
     import av
 
     offset = Fraction(0)
     for segment in segments:
+        check_media_work()
         value = segment.value
         probe = mapping(value["probe"], "probe")
         depth = int(cast(int, probe["bit_depth"]) or 8)
@@ -642,7 +769,7 @@ def _video_frames(segments: list[_Segment]) -> Generator[tuple[Fraction, Any]]:
                     sample_rate=None,
                 )
                 cursor = 0
-                with closing(_video_frames([source])) as frames:
+                with closing(_video_frames([source], transform_pixels=transform_pixels)) as frames:
                     for timestamp, frame in frames:
                         time = frame_selection_time(
                             first + timestamp,
@@ -697,6 +824,7 @@ def _video_frames(segments: list[_Segment]) -> Generator[tuple[Fraction, Any]]:
                     chunk_size = max(1, MEDIA_DEFAULT_WINDOW_BYTES // frame_bytes)
                     with open_media_window(raw_images, max_window_bytes=window_bytes) as reader:
                         for chunk_start in range(first_index, stop_index, chunk_size):
+                            check_media_work()
                             count = min(chunk_size, stop_index - chunk_start)
                             chunk = reader.read(chunk_start, count, normalize=False)
                             for local_idx in range(count):
@@ -720,32 +848,8 @@ def _video_frames(segments: list[_Segment]) -> Generator[tuple[Fraction, Any]]:
                         yield offset + t - segment.start, copy_media_semantics(array, transformed)
         else:
             with open_video_source(video_source(value)) as handle, av.open(handle) as opened:
-                container = cast(Any, opened)
-                stream = container.streams.video[0]
-                origin = cast(Fraction, probe["start_time"])
-                start_pts = int((origin + segment.start) / stream.time_base)
-                end_pts = int((origin + end) / stream.time_base) if end is not None else None
-                if segment.start:
-                    container.seek(start_pts, stream=stream)
-                for frame in _decoded_video(container, stream):
-                    # VP8 cannot signal a matrix; the container outranks its decoder default.
-                    if stream.codec_context.codec.canonical_name == "vp8" and probe[
-                        "matrix"
-                    ] not in (None, 2):
-                        frame.colorspace = probe["matrix"]
-                    elif frame.colorspace in (0, 2) and probe["matrix"] not in (None, 2):
-                        frame.colorspace = probe["matrix"]
-                    if frame.color_range == 0 and probe["range"]:
-                        frame.color_range = probe["range"]
-                    if frame.pts is None:
-                        raise ValueError("video frame has no timestamp")
-                    # Frame selection uses truncated stream ticks, not rounded timeline bounds.
-                    if frame.pts < start_pts:
-                        continue
-                    if end_pts is not None and frame.pts >= end_pts:
-                        break
-                    t = Fraction(frame.pts) * frame.time_base - origin
-                    if segment.spatial or probe["rotation"]:
+                for t, frame in decoded_segment_frames(opened, probe, segment.start, end):
+                    if transform_pixels and (segment.spatial or probe["rotation"]):
                         yield offset + t - segment.start, transform.apply(frame)
                     else:
                         yield offset + t - segment.start, frame
@@ -815,7 +919,7 @@ def _audio_frames(segments: list[_Segment], index: int) -> Generator[tuple[Fract
             with open_video_source(video_source(value)) as handle, av.open(handle) as opened:
                 container = cast(Any, opened)
                 stream = container.streams.audio[index]
-                stream.codec_context.thread_count = 1
+                stream.codec_context.thread_count = _video_thread_count()
                 origin = cast(Fraction, mapping(value["probe"], "probe")["start_time"])
                 resampler = av.AudioResampler(
                     format="fltp", layout=stream.layout.name, rate=stream.rate
@@ -1005,6 +1109,47 @@ def iter_video_pixels(obj: object) -> Generator[tuple[Fraction, Any]]:
             )
 
 
+def select_video_pixels(
+    value: Mapping[str, object], target: int | None, time: Fraction | None
+) -> tuple[int, Fraction, Any] | None:
+    """Keep the selected decoded picture until its presentation interval is known."""
+    import numpy as np
+
+    temporal = has_temporal_edits(value)
+    scales = deferred_frame_scales(value) if temporal else None
+    plan = [] if temporal else _plan(value)
+    encoded = len(plan) == 1 and "source" in plan[0].value
+    if scales is not None:
+        stream = deferred_frame_pixels(value)
+    elif encoded:
+        stream = _video_frames(plan, transform_pixels=False)
+    else:
+        stream = iter_video_pixels(value)
+    selected = None
+    with closing(stream) as frames:
+        for index, (timestamp, item) in enumerate(frames):
+            check_media_work()
+            if time is not None and float(timestamp) > float(time) and selected is not None:
+                break
+            selected = (index, timestamp, item if encoded or scales is not None else item.copy())
+            if target is not None and index >= target:
+                break
+    check_media_work()
+    if (not encoded and scales is None) or selected is None:
+        return selected
+    index, timestamp, frame = selected
+    segment = (
+        _Segment(value, Fraction(0), None, spatial=tuple(scales)) if scales is not None else plan[0]
+    )
+    probe = mapping(segment.value["probe"], "probe")
+    depth = int(cast(int, probe["bit_depth"]) or 8)
+    if segment.spatial or probe["rotation"]:
+        frame = _FrameTransform(segment, depth).apply(frame)
+    if not isinstance(frame, np.ndarray):
+        frame = _pixels(frame, depth, bool(probe["alpha"]))
+    return index, timestamp, image_input(cast(object, frame))
+
+
 def iter_video_audio(obj: object, index: int = 0) -> Generator[tuple[Fraction, Any]]:
     """Yield edited audio frames without accumulating the complete waveform."""
     value = coerce_video(obj)
@@ -1022,6 +1167,76 @@ def disassemble_video(
     import numpy as np
 
     value = coerce_video(obj)
+    if (
+        deferred
+        and images
+        and "source" in value
+        and "complete_audio" not in value
+        and not has_temporal_edits(value)
+        and any(
+            mapping(edit, "edit").keys() & {"concat", "trim", "frames"}
+            for edit in cast(list[object], value["edits"])
+        )
+        and all("source" in segment.value for segment in _plan(value))
+    ):
+        from dinkster_values.image_edits import VideoRecipeSource
+
+        facts = effective_video_facts(value)
+        if facts["frame_count"] and all(
+            facts[key] is not None for key in ("duration", "fps", "frame_count")
+        ):
+            plan = _plan(value)
+            _validate_concat(plan, video_only=value.get("complete_audio") is not None)
+            count = cast(int, facts["frame_count"])
+            from dinkster_values.video_probe import video_has_constant_frame_clock
+
+            exact_samples = True
+            for segment in plan:
+                source_probe = dict(mapping(segment.value["probe"], "probe"))
+                rate = cast(Fraction, source_probe["fps"])
+                source_count = cast(int, source_probe["frame_count"])
+                if (
+                    segment.samples is None
+                    or not rate
+                    or not source_count
+                    or not all(
+                        (t * rate).denominator == 1 and 0 <= t * rate < source_count
+                        for t in segment.samples
+                    )
+                    or not video_has_constant_frame_clock(video_source(segment.value), source_probe)
+                ):
+                    exact_samples = False
+                    break
+            if exact_samples:
+                count = sum(len(cast(tuple[Fraction, ...], s.samples)) for s in plan)
+            # PTS sampling can exhaust a VFR window before its nominal sample count.
+            elif facts["frame_count_kind"] != "header" or any(s.samples is not None for s in plan):
+                count = 0
+                with closing(_video_frames(plan, transform_pixels=False)) as frames:
+                    for _ in frames:
+                        count += 1
+                        if count > MEDIA_MAX_BATCH:
+                            raise ValueError("video image batch exceeds MEDIA_MAX_BATCH")
+                if count == 0:
+                    raise ValueError("video selection contains no frames")
+            probe = mapping(value["probe"], "probe")
+            color = {"primaries": probe["primaries"], "transfer": probe["transfer"], "range": 2}
+            if probe["matrix"] not in (0, 2):
+                color["matrix"] = probe["matrix"]
+            if probe["bit_depth"] is not None:
+                color["bit_depth"] = probe["bit_depth"]
+            edited = annotate_image(EditedImage(VideoRecipeSource(value, count)), color=color)
+            duration = cast(Fraction, facts["duration"])
+            audio = _extract_audio(_plan(value, audio=True), duration)
+            return {
+                "images": edited,
+                "audio": audio,
+                "frame_count": edited.batch_size,
+                "fps": float(cast(Fraction, facts["fps"])),
+                "duration": float(duration),
+                "bit_depth": probe["bit_depth"],
+                "color_space": probe["color_space"],
+            }
     if has_temporal_edits(value) or "complete_audio" in value:
         facts = effective_video_facts(value)
         probe = mapping(
@@ -1037,6 +1252,7 @@ def disassemble_video(
             "probe",
         )
         if not images:
+            facts = temporal_video_facts(value)
             if any(facts[key] is None for key in ("duration", "fps", "frame_count")):
                 raise ValueError("decode-free extraction requires recorded timing and frame count")
             return {
@@ -1047,6 +1263,37 @@ def disassemble_video(
                 "bit_depth": probe["bit_depth"],
                 "color_space": probe["color_space"],
             }
+        if (
+            deferred
+            and "complete_audio" not in value
+            and not has_temporal_edits(value, include_frames=False)
+        ):
+            clips = [value]
+            for clip in clips:
+                for edit in cast(list[Mapping[str, object]], clip.get("edits", [])):
+                    clips.extend(cast(list[dict[str, object]], edit.get("concat", [])))
+            if all("source" in clip for clip in clips):
+                from dinkster_values.image_edits import VideoRecipeSource
+
+                facts = temporal_video_facts(value)
+                count = cast(int, facts["frame_count"])
+                color = {"primaries": probe["primaries"], "transfer": probe["transfer"], "range": 2}
+                if probe["matrix"] not in (0, 2):
+                    color["matrix"] = probe["matrix"]
+                if probe["bit_depth"] is not None:
+                    color["bit_depth"] = probe["bit_depth"]
+                duration = cast(Fraction, facts["duration"])
+                return {
+                    "images": annotate_image(
+                        EditedImage(VideoRecipeSource(value, count)), color=color
+                    ),
+                    "audio": temporal_extract_audio(value, duration),
+                    "frame_count": count,
+                    "fps": float(cast(Fraction, facts["fps"])),
+                    "duration": float(duration),
+                    "bit_depth": probe["bit_depth"],
+                    "color_space": probe["color_space"],
+                }
         arrays: list[np.ndarray] = []
         size = 0
         measured_end = Fraction(0)
@@ -1063,7 +1310,7 @@ def disassemble_video(
         if not arrays:
             raise ValueError("video selection contains no frames")
         duration = measured_end
-        rate = cast("Fraction | None", facts["fps"])
+        rate = cast("Fraction | None", temporal_video_facts(value)["fps"])
         if rate is None:
             if duration <= 0:
                 raise ValueError("decoded VIDEO has no usable timing information")
@@ -1190,12 +1437,14 @@ def disassemble_video(
     if "components" in value:
         pixels = copy_media_semantics(mapping(value["components"], "components")["images"], pixels)
     color = {"primaries": probe["primaries"], "transfer": probe["transfer"], "range": 2}
-    if probe["matrix"] not in (0, 2):
+    if probe["matrix"] != 0:
         color["matrix"] = probe["matrix"]
     if probe["bit_depth"] is not None:
         color["bit_depth"] = probe["bit_depth"]
     return {
-        "images": annotate_image(pixels, color=color),
+        "images": annotate_image(
+            pixels, color=color, preserve_precision=probe["bit_depth"] is None
+        ),
         "audio": _extract_audio(_plan(value, audio=True), duration, value.get("complete_audio")),
         "frame_count": len(arrays),
         "fps": float(rate),
@@ -1338,6 +1587,16 @@ def _copy_preflight(segments: list[_Segment], *, video_only: bool = False) -> bo
     return safe
 
 
+def _set_movie_timescale(output: Any) -> None:
+    if output.format.name not in ("mp4", "mov") or not output.streams.audio:
+        return
+    # Edit-list durations use the movie clock, not the audio stream clock.
+    # Represent whole samples and milliseconds exactly when the common clock
+    # fits FFmpeg's int32 limit; otherwise use its finest supported clock.
+    timescale = math.lcm(1000, *(stream.rate for stream in output.streams.audio))
+    output.options["movie_timescale"] = str(min(timescale, 2**31 - 1))
+
+
 def _copy_packets(
     segments: list[_Segment], output: Any, tags: Mapping[str, str], *, video_only: bool = False
 ) -> Generator[tuple[Fraction, Any]]:
@@ -1360,6 +1619,8 @@ def _copy_packets(
                 output.metadata.update(source.metadata)
                 output.metadata.update(tags)
                 streams = [output.add_stream_from_template(s) for s in incoming]
+                if not video_only:
+                    _set_movie_timescale(output)
             destinations = {s.index: target for s, target in zip(incoming, streams, strict=True)}
             for packet in source.demux():
                 if not packet.size or packet.stream.index not in destinations:
@@ -1517,6 +1778,15 @@ def _repeat_frames(
                     del frame
 
 
+def _encoding_audio_layout(layout: str) -> str:
+    import av
+
+    channels = av.AudioLayout(layout).channels
+    if layout == "2c" or len(channels) == 2 and all(c.name == "NONE" for c in channels):
+        return "stereo"
+    return layout
+
+
 @encoded_diagnostics
 def save_video_stream(
     obj: object,
@@ -1532,19 +1802,23 @@ def save_video_stream(
     on_diagnostic: Callable[[Mapping[str, object]], None] | None = None,
     source_components: bool = False,
     preset: str | None = None,
-    hold_first_frame: bool = False,
+    browser_preview: bool = False,
     ping_pong: bool = False,
     loop_count: int = 0,
+    bit_depth: str = "auto",
 ) -> tuple[str, str]:
     """Write one container; the caller owns bounded spooling and atomic publication."""
     import av
     import numpy as np
     from av.codec.codec import UnknownCodecError
     from av.error import FFmpegError
+    from av.video.frame import PictureType
 
     from .formats import metadata_tags
 
     value = coerce_video(obj)
+    if bit_depth not in ("auto", "8", "10", "16"):
+        raise ValueError("bit_depth must be auto, 8, 10 or 16")
     if source_components and ("components" not in value or value["edits"]):
         raise ValueError("source component encoding requires an unedited component VIDEO")
     if preset is not None and not source_components:
@@ -1626,6 +1900,38 @@ def save_video_stream(
         profile = "auto"
     if name not in (*_ENCODERS, "prores", "ffv1", "gif", "mjpeg", "png", "rawvideo"):
         name = "ffv1"
+    if (
+        alpha
+        and kind != "gif"
+        and (
+            name in ("h264", "hevc", "av1", "vp8", "mjpeg")
+            or name == "vp9"
+            and depth > 8
+            or name == "prores"
+            and profile not in ("auto", "4444", "4444xq")
+        )
+    ):
+        # An alpha channel alone must not change an opaque clip's requested format.
+        # Replay the bounded frame reader so a later translucent frame is not lost.
+        with closing(iter_video_pixels(value)) as frames:
+            alpha = any(
+                pixels.shape[-1] == 4 and not np.all(pixels[..., 3] == 1) for _, pixels in frames
+            )
+    flatten_alpha = alpha and (
+        name in ("hevc", "av1") or name == "prores" and profile in ("lt", "standard", "hq")
+    )
+    if flatten_alpha:
+        alpha = False
+    if bit_depth != "auto":
+        if name == "ffv1":
+            if bit_depth not in ("8", "16"):
+                raise ValueError("FFV1 bit_depth must be 8 or 16")
+        elif name in ("hevc", "av1"):
+            if bit_depth not in ("8", "10"):
+                raise ValueError("H.265 and AV1 bit_depth must be 8 or 10")
+        else:
+            raise ValueError("explicit bit_depth requires FFV1, H.265 or AV1")
+        depth = int(bit_depth)
     complete_audio = value.get("complete_audio")
     audio_count = (
         _audio_count(value)
@@ -1671,9 +1977,16 @@ def save_video_stream(
         format_diagnostic(requested, effective, on_diagnostic)
     mime = video_rendition_mime({"container": kind})
     mux_options = {"movflags": "use_metadata_tags"} if kind in ("mp4", "mov") else {}
+    fragmented = browser_preview and not destination.seekable()
+    if fragmented:
+        mux_options.update(
+            movflags="delay_moov+default_base_moof+skip_trailer+frag_keyframe",
+            frag_duration="125000",
+            flush_packets="1",
+        )
     plan = [] if (timeline_stream is not None or temporal_mode) else _plan(value)
     _validate_concat(plan, video_only=complete_audio is not None)
-    facts = effective_video_facts(value)
+    facts = temporal_video_facts(value) if temporal_mode else effective_video_facts(value)
     unchanged = (
         not temporal_mode
         and len(plan) == 1
@@ -1683,8 +1996,21 @@ def save_video_stream(
         and not plan[0].spatial
         and plan[0].samples is None
     )
-    copy_requested = crf is None and profile == "auto" and audio_layout == "preserve"
-    copy_requested = copy_requested and not trim_to_audio and not ping_pong and not loop_count
+    copy_requested = (
+        crf is None and profile == "auto" and audio_layout == "preserve" and bit_depth == "auto"
+    )
+    copy_requested = (
+        copy_requested
+        and not trim_to_audio
+        and not ping_pong
+        and not loop_count
+        and not flatten_alpha
+    )
+    audio_layout_unchanged = all(
+        _encoding_audio_layout(track["layout"]) == track["layout"]
+        for segment in plan
+        for track in cast(list[Any], mapping(segment.value["probe"], "probe")["audio"])
+    )
     audio_aligned = timeline_stream is None and all(
         mapping(track, "audio")["duration"] == probe["duration"]
         and mapping(track, "audio")["start_time"] == probe["start_time"]
@@ -1697,6 +2023,7 @@ def save_video_stream(
         and audio_aligned
         and name == probe["video_codec"]
         and copy_requested
+        and audio_layout_unchanged
     ):
         with open_video_source(video_source(value)) as handle:
             if kind == probe["container"] and not tags:
@@ -1717,6 +2044,7 @@ def save_video_stream(
                     for s in incoming.streams
                     if s.type in ("video", "audio")
                 }
+                _set_movie_timescale(outgoing)
                 for packet in incoming.demux():
                     if packet.dts is not None and packet.stream.index in streams:
                         packet.stream = streams[packet.stream.index]
@@ -1728,7 +2056,7 @@ def save_video_stream(
         and _copy_preflight(plan, video_only=complete_audio is not None)
     )
     copy_video = copy_safe and name == probe["video_codec"] and copy_requested
-    if complete_audio is None and copy_safe and name == probe["video_codec"] and copy_requested:
+    if complete_audio is None and copy_video and audio_layout_unchanged:
         with av.open(
             destination, "w", format=_CONTAINERS.get(kind, kind), options=mux_options
         ) as opened:
@@ -1751,10 +2079,10 @@ def save_video_stream(
             tracks = cast(list[Any], mapping(segment.value["probe"], "probe")["audio"])
         for track in tracks:
             try:
-                layout_name = str(track["layout"])
+                layout_name = _encoding_audio_layout(str(track["layout"]))
                 if layout_name.endswith("c") and layout_name[:-1].isdigit():
                     raise ValueError("channel count does not declare speaker positions")
-                channels = av.AudioLayout(track["layout"]).channels
+                channels = av.AudioLayout(layout_name).channels
                 if len(channels) > 8:
                     raise ValueError("PyAV planar audio conversion exceeds eight channels")
                 if audio_layout != "preserve" and any(c.name == "NONE" for c in channels):
@@ -1765,7 +2093,7 @@ def save_video_stream(
                     "source bytes or apply an explicit canonical AUDIO channel_map matrix"
                 ) from error
     if complete_audio is not None:
-        layout_name = str(effective_audio_facts(complete_audio)["layout"])
+        layout_name = _encoding_audio_layout(str(effective_audio_facts(complete_audio)["layout"]))
         if layout_name.endswith("c") and layout_name[:-1].isdigit():
             raise ValueError("PyAV cannot safely encode this discrete audio layout")
     if uncertain_audio_end:
@@ -1805,6 +2133,8 @@ def save_video_stream(
             ("rgba64le" if alpha else "rgb48le") if depth > 8 else "bgra" if alpha else "bgr0"
         )
     chroma = mapping(value.get("components", {}), "components").get("chroma_subsampling")
+    if bit_depth != "auto" and name in ("hevc", "av1"):
+        chroma = None
     if chroma is None and source_components and name == "prores":
         chroma = "444"
     if chroma is not None and name in (*_ENCODERS, "prores"):
@@ -1836,6 +2166,7 @@ def save_video_stream(
     source_format = probe["pix_fmt"]
     if (
         codec == "auto"
+        and bit_depth == "auto"
         and isinstance(source_format, str)
         and source_format in formats
         and (not alpha or any(c.is_alpha for c in av.VideoFormat(source_format).components))
@@ -1884,16 +2215,25 @@ def save_video_stream(
         rate = Fraction(round(rate * 1000), 1000)
     audio_plan = [] if (timeline_stream is not None or temporal_mode) else _plan(value, audio=True)
     audio_duration = cast("Fraction | None", facts["duration"])
-    if temporal_mode and audio_count:
+    # Frame windows have an exact presentation grid, including the clipped last interval.
+    scale_preview = preview_scaler(value) if browser_preview else None
+    if temporal_mode and audio_count and scale_preview is None:
         _, audio_duration = _measure_clip_span(value)
     if source_components:
         audio_duration = Fraction(cast(int, facts["frame_count"]), rate)
         audio_plan = [replace(plan[0], duration=audio_duration)]
     color = {key: probe[key] for key in _COLOR_KEYS}
+    if "components" in value and all(
+        color[key] == 2 for key in ("primaries", "transfer", "matrix")
+    ):
+        color.update(primaries=1, transfer=1, matrix=1, range=1)
     if pixel.is_rgb:
         color.update(matrix=0, range=2)
     elif color["matrix"] == 0:
         color["matrix"] = _MATRIX_FOR_PRIMARIES.get(cast(int, color["primaries"]), 2)
+    if name == "prores":
+        # ProRes writes limited-range YUV, including when the source is full-range RGB.
+        color["range"] = 1
     destination_matrix = 0 if pixel.is_rgb else color["matrix"] if color["matrix"] != 2 else 5
     destination_range = color["range"] or 1
     with (
@@ -1916,7 +2256,7 @@ def save_video_stream(
             video.width, video.height = facts["width"], facts["height"]
             video.pix_fmt = pixel_format
             if not source_components:
-                video.codec_context.thread_count = 1
+                video.codec_context.thread_count = _video_thread_count()
                 video.codec_context.max_b_frames = 0
                 video.codec_context.time_base = Fraction(1, 1_000_000)
             for key, attr in zip(
@@ -1933,6 +2273,9 @@ def save_video_stream(
             video.options = (
                 {"crf": str(crf if crf is not None else default_crf)} if name in _ENCODERS else {}
             )
+            if fragmented:
+                video.options.update(tune="zerolatency", preset="veryfast")
+                video.gop_size = 24
             if source_components:
                 if name == "h264" and preset is not None:
                     video.options["preset"] = preset
@@ -1944,7 +2287,7 @@ def save_video_stream(
                     {
                         "preset": "medium",
                         "tune": "zerolatency",
-                        "x265-params": "pools=none:frame-threads=1:log-level=error",
+                        "x265-params": "log-level=error",
                     }
                 )
             elif name == "prores":
@@ -1953,25 +2296,29 @@ def save_video_stream(
                 video.options = {
                     "level": "3",
                     "coder": "1",
-                    "context": "0",
+                    "context": "1",
                     "slicecrc": "1",
-                    "slices": "4",
+                    "slices": "16",
                 }
                 video.gop_size = 1
             elif name in ("vp8", "vp9"):
                 video.options["lag-in-frames"] = "0"
             elif name == "av1":
-                parameters = "lp=1" + (":crf=0" if crf == 0 else "")
-                video.options.update({"preset": "8", "svtav1-params": parameters})
+                parameters = "crf=0" if crf == 0 else ""
+                video.options.update(
+                    {"preset": "8", **({"svtav1-params": parameters} if parameters else {})}
+                )
             video_items = readers.enter_context(
                 closing(
                     timeline_stream[1]
                     if timeline_stream
-                    else (
-                        (t, (duration, pixels))
-                        for t, duration, pixels in temporal_timed_frames(value)
-                    )
+                    else temporal_encode_frames(value, scale_preview)
                     if temporal_mode
+                    else (
+                        (t, scale_preview(frame))
+                        for t, frame in _video_frames(plan, transform_pixels=False)
+                    )
+                    if scale_preview is not None
                     else _video_frames(plan)
                 )
             )
@@ -1982,7 +2329,7 @@ def save_video_stream(
                             video_items,
                             rate,
                             depth,
-                            alpha,
+                            alpha or flatten_alpha,
                             ping_pong=ping_pong,
                             loop_count=loop_count,
                         )
@@ -2024,6 +2371,7 @@ def save_video_stream(
                 layout = cast(
                     str, mapping(cast(list[object], probe["audio"])[index], "audio")["layout"]
                 )
+            layout = _encoding_audio_layout(layout)
             audio_encoder = (
                 "libopus"
                 if kind == "webm"
@@ -2083,7 +2431,7 @@ def save_video_stream(
             )
             audio.layout = layout
             if not source_components:
-                audio.codec_context.thread_count = 1
+                audio.codec_context.thread_count = _video_thread_count()
             streams.append(audio)
             iterators.append(itertools.chain([first], iterator))
             resamplers.append(
@@ -2093,6 +2441,7 @@ def save_video_stream(
                     rate=audio.rate,
                 )
             )
+        _set_movie_timescale(output)
         frame_intervals: dict[Fraction, Fraction] = {}
 
         def mux_packet(index: int, packet: Any) -> None:
@@ -2124,6 +2473,27 @@ def save_video_stream(
                 if following is not None:
                     heapq.heappush(queue, (following[0], index, following[1]))
                 continue
+            if index == 0 and flatten_alpha:
+                source_item = cast(Any, item)
+                samples = cast(
+                    np.ndarray,
+                    image_input(cast(np.ndarray, item))
+                    if isinstance(source_item, np.ndarray)
+                    else image_input(
+                        _pixels(
+                            source_item,
+                            depth,
+                            any(c.is_alpha for c in source_item.format.components),
+                        )
+                    ),
+                )
+                if samples.shape[-1] == 4:
+                    item = (
+                        samples[..., :3]
+                        if media_semantics(cast(object, source_item)).get("alpha")
+                        == "premultiplied"
+                        else samples[..., :3] * samples[..., 3:]
+                    )
             if index == 0 and source_components:
                 if isinstance(item, np.ndarray):
                     samples = cast(np.ndarray, item)
@@ -2133,12 +2503,14 @@ def save_video_stream(
                     if not save_alpha:
                         samples = samples[..., :3]
                     if pixel.components[0].bits > 8:
-                        pixels = np.clip(samples.astype(np.float32) * 65535, 0, 65535).astype("<u2")
+                        pixels = np.rint(
+                            np.clip(samples.astype(np.float32) * 65535, 0, 65535)
+                        ).astype("<u2")
                         frame = av.VideoFrame.from_ndarray(
                             pixels, format="rgba64le" if save_alpha else "rgb48le"
                         )
                     else:
-                        pixels = np.clip(samples * 255, 0, 255).astype(np.uint8)
+                        pixels = np.rint(np.clip(samples * 255, 0, 255)).astype(np.uint8)
                         frame = av.VideoFrame.from_ndarray(
                             pixels, format="rgba" if save_alpha else "rgb24"
                         )
@@ -2159,6 +2531,17 @@ def save_video_stream(
                     if isinstance(item, np.ndarray)
                     else cast(Any, item)
                 )
+            frame = cast(Any, frame)
+            if index and _encoding_audio_layout(frame.layout.name) != frame.layout.name:
+                # Declare the pair before resampling so no speaker matrix mixes its samples.
+                sample_rate = frame.sample_rate
+                frame = cast(
+                    Any,
+                    av.AudioFrame.from_ndarray(
+                        frame.to_ndarray(), format=frame.format.name, layout="stereo"
+                    ),
+                )
+                frame.sample_rate = sample_rate
             if index == 0 and not source_components:
                 coverage = _alpha_pixels(frame) if alpha and pixel.is_planar else None
                 frame = frame.reformat(
@@ -2175,7 +2558,6 @@ def save_video_stream(
                     samples = np.zeros((plane.height, plane.line_size // dtype.itemsize), dtype)
                     samples[:, : frame.width] = np.rint(coverage * (2**component.bits - 1))
                     plane.update(samples.tobytes())
-            frame = cast(Any, frame)
             if index or not source_components or ping_pong or loop_count:
                 frame.time_base = (
                     Fraction(1, 1_000_000) if index == 0 else Fraction(1, frame.sample_rate)
@@ -2184,11 +2566,14 @@ def save_video_stream(
                 # Browsers otherwise subtract that gap from the playable video timeline.
                 frame.pts = (
                     0
-                    if hold_first_frame and index == 0 and video_frames == 1
+                    if browser_preview and index == 0 and video_frames == 1
                     else round(t / frame.time_base)
                 )
                 if index == 0 and interval is not None:
                     frame_intervals[Fraction(frame.pts) * frame.time_base] = interval
+            # Firefox needs a random access point after the fragment with AAC priming.
+            if fragmented and index == 0 and video_frames == 2 and len(streams) > 1:
+                frame.pict_type = PictureType.I
             frames = [frame] if index == 0 else resamplers[index].resample(frame)
             for converted in frames:
                 for packet in streams[index].encode(converted):
@@ -2210,4 +2595,11 @@ def save_video_stream(
                         output.mux(packet)
             for packet in stream.encode():
                 mux_packet(index, packet)
+    if flatten_alpha and on_diagnostic is not None:
+        on_diagnostic(
+            {
+                "code": "transparency_over_black",
+                "message": "See-through parts were saved over black in the chosen format.",
+            }
+        )
     return "." + kind, mime

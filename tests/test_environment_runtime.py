@@ -215,6 +215,7 @@ def test_managed_settings_permission_persists_with_installation(
 ) -> None:
     from urllib.error import HTTPError
 
+    from dinkster_library import LibraryClient
     from dinkster_registry import LockedPack, Lockfile, build_artifact
     from dinkster_workers.doctor import prepare_catalog
     from test_serve import write_shutdown_pack
@@ -242,12 +243,18 @@ def test_managed_settings_permission_persists_with_installation(
     project = tmp_path / "environment.json"
     settings = {} if grant is None else {"allowSettingsChanges": grant}
     project.write_text(json.dumps(settings))
-    library = tmp_path / "dinkster-library"
-    library.mkdir()
     mapping = tmp_path / "extra_model_paths.yaml"
     mapping.write_text("desktop:\n  checkpoints: /models/checkpoints\n")
     arguments = ["--extra-model-paths-config", str(mapping)]
-    (library / "settings.json").write_text(json.dumps({"worker-comfy-args": arguments}))
+    identity = "e" * 32
+    (tmp_path / "environment-id").write_text(identity + "\n")
+    with LibraryClient(tmp_path / "dinkster-library") as helper:
+        helper.call(
+            "settings.patch",
+            environment=identity,
+            revision=0,
+            patch={"worker-comfy-args": arguments},
+        )
     port = free_port()
     base = f"http://127.0.0.1:{port}/api/settings"
     try:
@@ -758,6 +765,57 @@ def test_node_exclusions_refuse_malformed_settings_without_saving(
     )
     assert result.returncode != 0 and "excludedNodeTypes" in result.stdout
     assert project.read_bytes() == original
+
+
+@pytest.mark.parametrize("engine_store", [False, True])
+def test_library_launcher_preserves_selected_engine_imports(
+    tmp_path: Path, engine_store: bool
+) -> None:
+    from dinkster_store import library_lock
+
+    engine = tmp_path / "engine"
+    (engine / "dinkster").mkdir(parents=True)
+    (engine / "dinkster/__init__.py").touch()
+    if engine_store:
+        (engine / "dinkster_store").mkdir()
+        (engine / "dinkster_store/__init__.py").write_text("OWNER = 'selected engine'\n")
+        (engine / "dinkster_store/primitives.py").write_text("OWNER = 'selected primitives'\n")
+    (engine / "dinkster/serve.py").write_text(
+        "import sys\n"
+        "assert 'dinkster_store' not in sys.modules\n"
+        "assert 'dinkster_store.primitives' not in sys.modules\n"
+        f"if {engine_store!r}:\n"
+        " import dinkster_store, dinkster_store.primitives\n"
+        " assert dinkster_store.OWNER == 'selected engine'\n"
+        " assert dinkster_store.primitives.OWNER == 'selected primitives'\n"
+        "else:\n"
+        " import importlib.util\n"
+        " assert importlib.util.find_spec('dinkster_store') is None\n"
+        "print('selected engine imports preserved')\n"
+    )
+    library = tmp_path / "library"
+    library.mkdir()
+    with sqlite3.connect(library / "library.sqlite") as connection:
+        connection.execute("CREATE TABLE untouched(value TEXT)")
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            "-c",
+            "import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); "
+            "sys.argv=sys.argv[1:]; runpy.run_path(sys.argv[0],run_name='__main__')",
+            str(engine),
+            str(Path(library_lock.__file__).resolve()),
+            str(library),
+            "fixture engine",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "selected engine imports preserved"
 
 
 @pytest.mark.parametrize("requirement", ["hidden-models", "unknown-schema", "library-helper"])
@@ -2515,7 +2573,7 @@ def test_supervisor_exit_during_status_read_refuses_idle(
                 assert child.wait(timeout=10) == 0
                 return stream.read()
 
-        monkeypatch.setattr(Path, "read_text", read_text)
+        monkeypatch.setattr("dinkster_supervisor.environment_runtime.read_text", read_text)
         assert engine_status(tmp_path)[0]["state"] == "failed"
         with pytest.raises(EnvironmentError, match="cannot verify"):
             require_idle(tmp_path)
@@ -2597,12 +2655,13 @@ def test_generations_keep_assignments_but_take_turns_on_the_library(tmp_path: Pa
 def test_status_reader_does_not_abort_supervisor_state_publication(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from dinkster_supervisor import environment_state
     from dinkster_supervisor.environment_process import process_state
 
     lifecycle = tmp_path / "lifecycle"
     prepare_process(lifecycle, "concurrent-status")
     opened, release = Event(), Event()
-    original_open = Path.open
+    original_open = environment_state.open_read
 
     def pause_reader(handle):
         read = handle.read
@@ -2620,15 +2679,7 @@ def test_status_reader_does_not_abort_supervisor_state_publication(
         handle = original_open(path, *args, **kwargs)
         return pause_reader(handle) if path == lifecycle / "state.json" else handle
 
-    if os.name == "nt":
-        original_fdopen = os.fdopen
-
-        def open_native_reader(*args, **kwargs):
-            return pause_reader(original_fdopen(*args, **kwargs))
-
-        monkeypatch.setattr(os, "fdopen", open_native_reader)
-    else:
-        monkeypatch.setattr(Path, "open", open_reader)
+    monkeypatch.setattr(environment_state, "open_read", open_reader)
     command = [
         sys.executable,
         "-c",

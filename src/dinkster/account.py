@@ -28,6 +28,7 @@ from uuid import UUID
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from dinkster_library import LibraryClient, LibraryError
+from dinkster_store.primitives import read_bytes, read_text, replace_file
 
 from .services import Services, resolve_services
 from .setup import default_project
@@ -87,7 +88,7 @@ def _private_write(path: Path, value: str) -> None:
             stream.write(value)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        replace_file(Path(temporary), path, durable=False)
     finally:
         Path(temporary).unlink(missing_ok=True)
 
@@ -205,7 +206,7 @@ class AccountSession:
     def _machine_key(self) -> Ed25519PrivateKey:
         """Load this install's machine key, creating it on first machine sign-in."""
         try:
-            key = serialization.load_pem_private_key(self.machine_key_path.read_bytes(), None)
+            key = serialization.load_pem_private_key(read_bytes(self.machine_key_path), None)
         except FileNotFoundError:
             key = Ed25519PrivateKey.generate()
             _private_write(
@@ -224,7 +225,7 @@ class AccountSession:
 
     def _read(self) -> dict[str, object]:
         try:
-            value = json.loads(self.state_path.read_text(encoding="utf-8"))
+            value = json.loads(read_text(self.state_path, encoding="utf-8"))
         except (OSError, ValueError):
             raise AccountError("Sign in to use remote nodes") from None
         if not isinstance(value, dict) or value.get("format") != "dinkster.account/1":
@@ -689,9 +690,15 @@ class AccountSession:
 
     def project_link(self, project_id: str) -> dict[str, str] | None:
         project = str(UUID(project_id))
-        if not any(str(UUID(str(row.get("id", "")))) == project for row in self.projects()):
-            return None
-        return {"issuer": self.services.identity_base, "id": project}
+        for row in self.projects():
+            if str(UUID(str(row.get("id", "")))) != project:
+                continue
+            link = {"issuer": self.services.identity_base, "id": project}
+            name = row.get("display_name")
+            if isinstance(name, str) and name.strip() and len(name) <= 2048:
+                link["displayName"] = name.strip()
+            return link
+        return None
 
     def migrate_project_link(
         self, library: LibraryClient, *, library_root: Path, environment: str
@@ -790,7 +797,10 @@ class AccountSession:
             path.unlink(missing_ok=True)
             if link is None:
                 return
-            if set(link) != {"issuer", "id"} or link["issuer"] != self.services.identity_base:
+            if (
+                set(link) not in ({"issuer", "id"}, {"issuer", "id", "displayName"})
+                or link["issuer"] != self.services.identity_base
+            ):
                 raise AccountError("Project account issuer does not match the configured service")
             project = str(UUID(_text(link, "id")))
             state = self._read()

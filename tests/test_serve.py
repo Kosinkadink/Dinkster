@@ -10,7 +10,6 @@ a silently degraded surface: absence always has a queryable reason.
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import json
 import os
@@ -27,6 +26,7 @@ import pytest
 from supervisor_subprocess import _request_snapshot
 from test_compose import write_iso_manifest
 
+from tests.account_model_settings import save_model_settings
 from tests.async_scenarios import run_scenario
 
 TESTS_DIR = Path(__file__).parent
@@ -40,11 +40,8 @@ def _use_current_python_for_standard_pack_workers(
     monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
 ) -> None:
     monkeypatch.setenv("DINKSTER_SERVING_PYTHON", sys.executable)
-    account = tmp_path_factory.mktemp("serve-account")
-    (account / "model-settings.json").write_text(
-        '{"version":1,"locations":[],"downloadLocation":null,"disabled":true}'
-    )
-    monkeypatch.setenv("DINKSTER_HOME", str(account))
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path_factory.mktemp("serve-account")))
+    save_model_settings({"locations": [], "downloadLocation": None})
 
 
 @pytest.fixture
@@ -258,102 +255,6 @@ def test_parse_memory_budget() -> None:
             parse_memory_budget(bad)
 
 
-def test_parse_cuda_devices_requires_canonical_unique_indices() -> None:
-    from dinkster.serve import parse_cuda_devices
-
-    assert parse_cuda_devices("1,0") == (1, 0)
-    assert parse_cuda_devices("2,1,0") == (2, 1, 0)
-    for bad in ("", "0", "0,0", "0,-1", "0, 1", "00,1", "gpu0,1", "0,1,"):
-        with pytest.raises(argparse.ArgumentTypeError):
-            parse_cuda_devices(bad)
-
-
-_ADA = "0, GPU-aaaaaaaa-1111-2222-3333-444444444444, 8.9, NVIDIA GeForce RTX 4090"
-_PASCAL = "1, GPU-bbbbbbbb-5555-6666-7777-888888888888, 6.1, NVIDIA GeForce GTX 1080"
-_ALL_DTYPES = frozenset({"float16", "bfloat16", "float32"})
-
-
-def _probe_smi(monkeypatch: pytest.MonkeyPatch, rows: list[str] | None) -> None:
-    """nvidia-smi answering ``rows``, or absent entirely when None."""
-    from dinkster import serve
-
-    def run(command: list[str], **_kwargs: object) -> object:
-        assert command[0] == "nvidia-smi"
-        if rows is None:
-            raise FileNotFoundError("nvidia-smi")
-        return type("Completed", (), {"stdout": "\n".join(rows) + "\n"})()
-
-    monkeypatch.setattr(serve.subprocess, "run", run)
-    monkeypatch.setattr(serve.platform, "win32_ver", lambda: ("",))
-
-
-def test_native_compute_dtypes_single_device(monkeypatch: pytest.MonkeyPatch) -> None:
-    from dinkster import serve
-
-    _probe_smi(monkeypatch, [_ADA])
-    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    assert serve.detect_native_compute_dtypes() == _ALL_DTYPES
-
-
-def test_native_compute_dtypes_intersects_unordered_multi_gpu(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Without CUDA_VISIBLE_DEVICES the CUDA runtime's device order is not
-    # knowable from nvidia-smi, so every device must support the answer.
-    from dinkster import serve
-
-    _probe_smi(monkeypatch, [_ADA, _PASCAL])
-    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    assert serve.detect_native_compute_dtypes() == frozenset({"float32"})
-    assert serve.detect_native_compute_dtypes((0,)) == frozenset({"float32"})
-
-
-def test_native_compute_dtypes_follows_visible_device_selection(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from dinkster import serve
-
-    _probe_smi(monkeypatch, [_ADA, _PASCAL])
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
-    assert serve.detect_native_compute_dtypes() == _ALL_DTYPES
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
-    assert serve.detect_native_compute_dtypes() == frozenset({"float32"})
-    # Positions index into the visible pool, exactly as lane launch does.
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1,0")
-    assert serve.detect_native_compute_dtypes((1,)) == _ALL_DTYPES
-    assert serve.detect_native_compute_dtypes((0, 1)) == frozenset({"float32"})
-
-
-@pytest.mark.parametrize(
-    ("rows", "visible", "indices"),
-    [
-        # No nvidia-smi: the accelerator is unidentified, stay permissive.
-        (None, None, ()),
-        # Probe ran but reported nothing.
-        ([], None, ()),
-        # A selector the probe cannot classify (MIG slice).
-        ([_ADA], "MIG-aaaaaaaa-1111-2222-3333-444444444444", ()),
-        # An executing index outside the visible pool: worker launch is
-        # the layer that refuses this, the probe must not crash serve.
-        ([_ADA], "0", (5,)),
-    ],
-)
-def test_native_compute_dtypes_falls_back_permissive(
-    monkeypatch: pytest.MonkeyPatch,
-    rows: list[str] | None,
-    visible: str | None,
-    indices: tuple[int, ...],
-) -> None:
-    from dinkster import serve
-
-    _probe_smi(monkeypatch, rows)
-    if visible is None:
-        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    else:
-        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
-    assert serve.detect_native_compute_dtypes(indices) == _ALL_DTYPES
-
-
 def test_settings_gate_unknown_is_startup_parser_error(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -485,25 +386,22 @@ def test_partial_identity_auth_configuration_refuses_startup(
     assert "requires --identity-jwks-url" in capsys.readouterr().err
 
 
-def test_serve_single_job_and_replica_multi_gpu_are_mutually_exclusive(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("extra", "error"),
+    [
+        ([], "cannot load requested pack 'absent-wheel'"),
+        (["--execution-python", "another-python"], "requires the serving interpreter"),
+        (["--generation", str(TESTS_DIR)], "cannot be combined with other pack sources"),
+    ],
+)
+def test_explicit_wheels_never_fall_back_to_other_pack_sources(
+    extra: list[str], error: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     from dinkster import serve
 
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "dinkster-serve",
-            "--multi-gpu-devices",
-            "0,1",
-            "--single-job-multi-gpu-devices",
-            "0,1",
-        ],
-    )
-    with pytest.raises(SystemExit) as exc:
-        serve.main()
-    assert exc.value.code == 2
+    with pytest.raises(SystemExit, match="2"):
+        serve.main(["--library-root", "", "--trusted-installed-pack", "absent-wheel", *extra])
+    assert error in capsys.readouterr().err
 
 
 def test_serve_is_governed_with_declared_budgets(tmp_path: Path) -> None:
@@ -607,6 +505,29 @@ def serve_with_library_command(port: int, library_root: Path, *extra: str) -> li
         str(library_root),
         *extra,
     ]
+
+
+def test_startup_explains_a_linked_cache_lock_without_a_traceback(tmp_path: Path) -> None:
+    cache = tmp_path / "execution-cache"
+    cache.mkdir()
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"unrelated")
+    lock = cache / ".lock"
+    lock.hardlink_to(outside)
+    expected = (
+        f"Cannot lock {lock}: it is not an ordinary file, is a link, "
+        "or has a second name. Close Dinkster, delete that file, and try again."
+    )
+    result = subprocess.run(
+        serve_command(free_port(), "--no-default-packs", "--execution-cache-dir", str(cache)),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 1
+    assert result.stderr.splitlines()[-1] == expected
+    assert "Traceback" not in result.stdout + result.stderr
+    assert outside.read_bytes() == b"unrelated" and lock.stat().st_nlink == 2
 
 
 @pytest.mark.parametrize("frontend", ["absent", "bundle", "dev", "explicit"])
@@ -1024,7 +945,7 @@ def test_serve_explicit_generation_uses_only_its_sources(
 ) -> None:
     import venv
 
-    from dinkster_assets import MountConfiguration, MountDef, dump_mounts
+    from dinkster_assets import MountConfiguration, MountDef
     from dinkster_library import LibraryClient
     from dinkster_registry import LockedPack, Lockfile, build_artifact
     from dinkster_workers.doctor import prepare_catalog
@@ -1071,9 +992,12 @@ def test_serve_explicit_generation_uses_only_its_sources(
                 output_path,
                 "readwrite" if expected_output else "read",
             )
-            (library_root / "mounts.toml").write_text(
-                dump_mounts((existing_mount,), output_mount=expected_output), encoding="utf-8"
-            )
+            # Seeding must not create account preferences before serve publishes them.
+            seeding = dict(os.environ, DINKSTER_HOME=str(tmp_path / "seed-account"))
+            with LibraryClient(library_root, environment=seeding) as helper:
+                MountConfiguration.load(helper).save(
+                    (existing_mount,), output_mount=expected_output
+                )
     port = free_port()
     log = tmp_path / "server.log"
     with log.open("wb") as output:
@@ -1217,104 +1141,6 @@ def child_pids(parent: subprocess.Popen[bytes]) -> tuple[int, ...]:
     return tuple(int(pid) for pid in children.read_text("ascii").split())
 
 
-@pytest.mark.parametrize("startup", ["managed", "direct", "explicit-state"])
-def test_start_publishes_legacy_records_before_serving(tmp_path: Path, startup: str) -> None:
-    from dinkster_assets import LibraryStore, digest_bytes
-    from dinkster_graph import Graph, GraphNode, graph_to_wire
-    from dinkster_store import library_lock
-
-    library = tmp_path / "library"
-    store = LibraryStore(library / "library.sqlite")
-    try:
-        record = store.create(
-            "local", "Preserved workflow", digest_bytes(b"workflow"), "application/json"
-        )
-    finally:
-        store.close()
-    (library / "settings.json").write_text('{"jobs":{"maxRunningJobs":3}}')
-    port = free_port()
-    manifest = write_iso_manifest(tmp_path / "pack")
-    pack_args = ("--no-default-packs", "--pack", str(manifest))
-    engine = "sha256:" + "ab" * 32
-    command = [
-        sys.executable,
-        str(library_lock.__file__),
-        str(library),
-        "test engine",
-        "--engine-state",
-        str(tmp_path / "engine"),
-        "1",
-        json.dumps({"engine": engine, "readers": [engine]}),
-        "--",
-        *serve_with_library_command(port, library, *pack_args)[3:],
-    ]
-    if startup != "managed":
-        command = serve_with_library_command(port, library, *pack_args)
-        if startup == "explicit-state":
-            command.extend(["--engine-state-root", str(tmp_path / "engine")])
-    environment = dict(os.environ, PYTHONPATH=str(TESTS_DIR))
-    process, log = start_logged_serve(command, tmp_path, env=environment)
-    error: BaseException | None = None
-    try:
-        wait_for_composition(process, port)
-
-        async def scenario() -> None:
-            async with aiohttp.ClientSession() as client:
-                async with client.get(
-                    f"http://127.0.0.1:{port}/api/library/{record.id}?scope=local"
-                ) as response:
-                    assert response.status == 200
-                    document = await response.json()
-                    assert document["id"] == record.id
-                    assert document["name"] == "Preserved workflow"
-                async with client.get(f"http://127.0.0.1:{port}/api/settings") as response:
-                    assert response.status == 200
-                    settings = await response.json()
-                    assert settings["settings"]["jobs"]["value"]["maxRunningJobs"] == 3
-                base = f"http://127.0.0.1:{port}"
-                async with client.patch(
-                    base + f"/api/library/{record.id}",
-                    json={"scope": "local", "revision": 1, "name": "Saved after migration"},
-                ) as response:
-                    assert response.status == 200, await response.text()
-                    assert (await response.json())["name"] == "Saved after migration"
-                async with client.post(
-                    base + "/api/jobs",
-                    json={
-                        "clientId": "migration",
-                        "jobId": "after-migration",
-                        "graph": graph_to_wire(
-                            Graph(nodes={"talk": GraphNode("iso.talky", {"value": "migrated"})})
-                        ),
-                        "targets": ["talk"],
-                    },
-                ) as response:
-                    assert response.status == 202, await response.text()
-                async with asyncio.timeout(30):
-                    while True:
-                        async with client.get(
-                            base + "/api/jobs/migration/after-migration"
-                        ) as response:
-                            assert response.status == 200, await response.text()
-                            job = await response.json()
-                        if job["state"] in {"completed", "failed", "cancelled"}:
-                            break
-                        await asyncio.sleep(0.05)
-                assert job["state"] == "completed", job
-
-        run_scenario(scenario())
-        assert json.loads((library / "record-migration.json").read_text())["complete"] is True
-        assert not (library / "history.sqlite").exists()
-        assert not (library / "principals.sqlite").exists()
-        assert not (library / "settings.json").exists()
-        assert len(list((library / "backups").glob("before-migration-*/manifest.json"))) == 1
-    except BaseException as exc:
-        error = exc
-        raise
-    finally:
-        stop_logged_serve(process, log, error)
-
-
 def test_explicit_engine_state_keeps_recovery_sessions_and_uploads_separate(tmp_path: Path) -> None:
     from dinkster_assets import digest_bytes
     from dinkster_graph import Graph
@@ -1357,13 +1183,9 @@ def test_explicit_engine_state_keeps_recovery_sessions_and_uploads_separate(tmp_
             stop_logged_serve(process, log, pending_error)
     from dinkster_library import LibraryClient
 
-    legacy_path = tmp_path / "unrelated-library/history.sqlite"
-    for state, run_id in ((None, "legacy"), (first, "first"), (second, "second")):
+    for state, run_id in ((first, "first"), (second, "second")):
         helper = LibraryClient(library)
-        store = HistoryStore(
-            helper if state else legacy_path,
-            accepted_path=state / "accepted.sqlite" if state else None,
-        )
+        store = HistoryStore(helper, accepted_path=state / "accepted.sqlite")
         try:
             store.job_accepted(
                 Job(
@@ -1443,7 +1265,15 @@ def test_explicit_engine_state_keeps_recovery_sessions_and_uploads_separate(tmp_
                     if session_id is None:
                         async with client.post(
                             base + "/api/sessions",
-                            json={"scope": "local", "documentId": "one", "snapshot": {"v": 7}},
+                            json={
+                                "scope": "local",
+                                "documentId": "one",
+                                "snapshot": {
+                                    "format": "dinkster-workflow",
+                                    "formatVersion": 1,
+                                    "graphs": {},
+                                },
+                            },
                         ) as response:
                             assert response.status == 201, await response.text()
                             session_id = (await response.json())["sessionId"]
@@ -1473,7 +1303,6 @@ def test_explicit_engine_state_keeps_recovery_sessions_and_uploads_separate(tmp_
                 )
                 assert competitor.returncode != 0
                 assert "Engine state is already in use" in competitor.stderr
-                assert not (tmp_path / "other-library" / "history.sqlite").exists()
         except BaseException as error:
             pending_error = error
             raise
@@ -1511,7 +1340,6 @@ def test_explicit_engine_state_keeps_recovery_sessions_and_uploads_separate(tmp_
     try:
         assert process.wait(timeout=10) != 0
         assert "Engine state belongs to another library" in log.read_text("utf-8")
-        assert not (tmp_path / "other-library" / "history.sqlite").exists()
     except BaseException as error:
         pending_error = error
         raise
@@ -1527,11 +1355,6 @@ def test_explicit_engine_state_keeps_recovery_sessions_and_uploads_separate(tmp_
     finally:
         original.close()
         helper.close()
-    legacy = HistoryStore(legacy_path)
-    try:
-        assert [record.run_id for record in legacy.recover_interrupted()] == ["legacy"]
-    finally:
-        legacy.close()
     for name in ("worker-state", "execution.sqlite", "sessions.sqlite", "value-store"):
         assert not (library / name).exists()
 
@@ -1604,7 +1427,6 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             assert interrupted.returncode == 73, interrupted.stderr
             if snapshot == 5:
                 assert not (state / "state.json").exists()
-                assert not (library / "history.sqlite").exists()
             else:
                 selected = json.loads((state / "state.json").read_text("utf-8"))
                 assert selected["lastSnapshot"] == 7
@@ -1790,7 +1612,6 @@ main(sys.argv[2:])
         timeout=15,
     )
     assert interrupted.returncode == 73, interrupted.stderr
-    assert not (library / "history.sqlite").exists()
     assert not (state / "accepted.sqlite").exists()
     process, log = start_logged_serve(command, tmp_path)
     pending_error: BaseException | None = None
@@ -1799,7 +1620,6 @@ main(sys.argv[2:])
         assert (state / "accepted.sqlite").is_file()
         assert (state / "sessions.sqlite").is_file()
         assert (library / "records.sqlite").is_file()
-        assert not (library / "history.sqlite").exists()
     except BaseException as error:
         pending_error = error
         raise
@@ -1833,7 +1653,6 @@ def test_engine_state_refuses_linked_pending_ownership(
     assert "Cannot verify engine state ownership" in result.stderr
     assert retained.read_bytes() == b"must not overwrite this file"
     assert not (state / "owner.json").exists()
-    assert not (library / "history.sqlite").exists()
 
 
 @pytest.mark.parametrize("owner", [None, "not json", "[]"])
@@ -1860,7 +1679,6 @@ def test_engine_state_refuses_unbound_or_invalid_existing_state(
     assert result.returncode != 0
     assert "Cannot verify engine state ownership" in result.stderr
     assert retained.read_bytes() == b"keep this engine's state"
-    assert not (library / "history.sqlite").exists()
     assert not (state / "sessions.sqlite").exists()
     if owner is not None:
         assert (state / "owner.json").read_text("utf-8") == owner
@@ -1977,7 +1795,15 @@ runpy.run_module("dinkster_library", run_name="__main__")
                 aiohttp.ClientSession() as session,
                 session.post(
                     f"http://127.0.0.1:{first_port}/api/sessions",
-                    json={"scope": "local", "documentId": "open-before-peer", "snapshot": {"v": 7}},
+                    json={
+                        "scope": "local",
+                        "documentId": "open-before-peer",
+                        "snapshot": {
+                            "format": "dinkster-workflow",
+                            "formatVersion": 1,
+                            "graphs": {},
+                        },
+                    },
                 ) as response,
             ):
                 assert response.status == 201, await response.text()
@@ -2624,13 +2450,22 @@ def test_cli_memory_budget_overrides_one_config_device(tmp_path: Path) -> None:
 def test_settings_precedence_cli_over_persisted_over_memory_config(
     tmp_path: Path,
 ) -> None:
+    import hashlib
+
+    from dinkster_library import LibraryClient
+
     (tmp_path / "memory.toml").write_text(
         '[budgets]\nram = "64M"\n"vram:cuda:0" = "32M"\n', "utf-8"
     )
-    (tmp_path / "settings.json").write_text(
-        '{"memory-budgets":{"ram":"80M","vram:cuda:0":"48M"}}\n',
-        "utf-8",
-    )
+    # An unmanaged engine keeps its settings under an identity derived from its interpreter.
+    environment = hashlib.sha256(str(Path(sys.prefix).resolve()).encode()).hexdigest()[:32]
+    with LibraryClient(tmp_path) as helper:
+        helper.call(
+            "settings.patch",
+            environment=environment,
+            revision=0,
+            patch={"memory-budgets": {"ram": "80M", "vram:cuda:0": "48M"}},
+        )
     port = free_port()
     process, log = start_logged_serve(
         serve_with_library_command(port, tmp_path, "--memory-budget", "ram=96M"), tmp_path
@@ -3130,7 +2965,7 @@ def test_unavailable_default_pack_is_reported_after_diagnostic_host_binds(
 
     monkeypatch.setattr(serve, "default_pack_spec", fail_one_default)
     monkeypatch.setattr(serve.web, "run_app", fake_run_app)
-    monkeypatch.setattr(sys, "argv", ["dinkster-serve", "--library-root", ""])
+    monkeypatch.setattr(sys, "argv", ["dinkster-serve", "--port", "0", "--library-root", ""])
 
     catalog_base = os.environ.get("DINKSTER_REMOTE_CATALOG_BASE")
     gateway_base = os.environ.get("DINKSTER_REMOTE_GATEWAY_BASE")
@@ -3440,10 +3275,10 @@ def test_serve_runtime_mounts_end_to_end(
     from dinkster.project_folders import ProjectFolders
 
     library_root = tmp_path / "library"
-    library_root.mkdir()
-    projects = ProjectFolders(library_root / "project-folders.json")
-    projects.initialize(())
-    projects.update("film", [], available=(), output=None)
+    with LibraryClient(library_root) as helper:
+        projects = ProjectFolders(helper)
+        projects.initialize(())
+        projects.update("film", [], available=(), output=None)
     granted = tmp_path / "granted"
     granted.mkdir(parents=True)
     payload = b"mounted-bytes"
@@ -3756,6 +3591,7 @@ def test_serve_refuses_session_writes_outside_number_limits(tmp_path: Path) -> N
                     "root": {
                         "nodes": {
                             "s": {
+                                "id": "s",
                                 "type": "limits.sampler",
                                 "values": {
                                     "steps": 12000,
@@ -3859,7 +3695,11 @@ def test_serve_refuses_session_writes_outside_number_limits(tmp_path: Path) -> N
             pasted = {
                 "op": "add",
                 "path": ["graphs", "root", "nodes", "p"],
-                "value": {"type": "limits.sampler", "values": {"steps": 12000, "frames": 6}},
+                "value": {
+                    "id": "p",
+                    "type": "limits.sampler",
+                    "values": {"steps": 12000, "frames": 6},
+                },
             }
             status, refusal = await post([pasted])
             assert status == 422
@@ -4106,6 +3946,7 @@ def test_sandboxed_serve_rotates_remote_bearer_without_exposing_private_credenti
         tmp_path,
         env={
             **os.environ,
+            "HOME": str(tmp_path),
             "DINKSTER_HOME": str(credentials),
             "DINKSTER_REMOTE_PARTNER_MODE": "fake",
             "DINKSTER_REMOTE_FAKE_OUTCOME": "slow",

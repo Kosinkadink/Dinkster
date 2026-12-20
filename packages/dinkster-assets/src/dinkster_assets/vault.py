@@ -13,7 +13,7 @@ whose name begins with the source's complete 64-hex name plus a dot.
 
 Ingest streams: multi-gigabyte models never pass through memory whole.
 A writer hashes chunks as they arrive and lands the file atomically
-(dot-prefixed temp + ``os.replace``) only if the bytes hash to the digest
+(dot-prefixed temp + ``replace_file``) only if the bytes hash to the digest
 the caller expected - a failed or tampered download leaves nothing behind
 but the temp file it cleans up. Reads trust the name: content was verified
 on the way in, and re-hashing many-GB files on every resolve would make
@@ -30,6 +30,8 @@ import uuid
 from collections.abc import Callable
 from pathlib import Path
 from types import TracebackType
+
+from dinkster_store.primitives import open_read, replace_file
 
 from .identity import AssetError, new_hasher, require_digest
 from .integrity import (
@@ -79,7 +81,8 @@ class AssetVault:
             return None
         record: AssetVerificationRecord | None = None
         try:
-            loaded: object = json.loads(_record_path(path).read_text("utf-8"))
+            with open_read(_record_path(path), encoding="utf-8") as handle:
+                loaded: object = json.load(handle)
         except (OSError, ValueError):
             pass
         else:
@@ -167,7 +170,7 @@ class VaultWriter:
                 raise AssetPublicationError("asset publication metadata is unavailable") from exc
         self._target.parent.mkdir(parents=True, exist_ok=True)
         try:
-            os.replace(self._tmp, self._target)
+            replace_file(self._tmp, self._target, durable=False)
         except OSError as exc:
             self._discard()
             # A racing ingest of the same content already landed identical
@@ -279,7 +282,7 @@ def _persist_verification_record(
         record_target = _record_path(target)
         tmp = record_target.with_name(record_target.name + f".tmp-{os.getpid()}-{uuid.uuid4().hex}")
         tmp.write_text(json.dumps(record.to_json(), sort_keys=True), "utf-8")
-        os.replace(tmp, record_target)
+        replace_file(tmp, record_target, durable=False)
     except OSError:
         if tmp is not None:
             with contextlib.suppress(OSError):

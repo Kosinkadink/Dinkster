@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import time
 import uuid
@@ -60,15 +59,8 @@ def workflow_executing() -> bool:
 def wait_for_workflows(report: Callable[[bool], None]) -> None:
     waited = False
     while workflow_executing():
-        home = _directory().parent
-        legacy = home / "model-settings.json"
-        if legacy.exists():
-            values = cast("dict[str, object]", json.loads(legacy.read_text("utf-8")))
-        else:
-            record = cast(
-                "dict[str, object]", model_preferences("folders.models.get", {})["folders"]
-            )
-            values = cast("dict[str, object]", record["values"])
+        record = cast("dict[str, object]", model_preferences("folders.models.get", {})["folders"])
+        values = cast("dict[str, object]", record["values"])
         if values.get("readFoldersWhileRunning", False) is True:
             break
         report(True)

@@ -8,7 +8,6 @@ import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
-from ._legacy_records import legacy_store_exists
 from ._records import make_directory, object_value, project_id
 from ._saved import saved
 from ._settings import preference
@@ -48,24 +47,13 @@ def _create_project(
     created: list[Path],
     published: list[Path],
 ) -> dict[str, object]:
-    if "browserImport" in arguments and arguments["browserImport"] is not True:
-        raise LibraryError("invalid", "browserImport must be true")
     if "defaultFilesFolder" in arguments and type(arguments["defaultFilesFolder"]) is not bool:
         raise LibraryError("invalid", "defaultFilesFolder must be a boolean")
-    if (
-        arguments.get("browserImport") is True
-        and records.db.execute(
-            "SELECT 1 FROM deleted_project_ids WHERE id=?", (identifier,)
-        ).fetchone()
-    ):
-        raise LibraryError("retired", "this project was permanently deleted")
     existing = records.get_project(identifier)
     if existing is not None:
         return {"project": existing}
     start = object_value(arguments.get("startWith", {"kind": "empty"}), "startWith")
     kind = start.get("kind")
-    if kind != "empty" and legacy_store_exists(records.root):
-        raise LibraryError("migration", "Finish the complete library migration first")
     source: dict[str, object] | None = None
     contents: list[tuple[str, dict[str, object]]] = []
     workflow_data: bytes | None = None

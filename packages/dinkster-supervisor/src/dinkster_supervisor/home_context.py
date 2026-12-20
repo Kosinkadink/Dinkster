@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import cast
 
+from dinkster_store.primitives import read_text
+
 from .environment_state import EnvironmentError
 
 _UNC = re.compile(r"^\\\\(?:wsl\.localhost|wsl\$)\\([^\\]+)(?:\\(.*))?$", re.IGNORECASE)
@@ -100,7 +102,7 @@ def configured_wsl() -> WslContext | None:
     config = os.environ.get("DINKSTER_DESKTOP_WSL_CONTEXT")
     if sys.platform != "win32" or not config or not Path(config).exists():
         return None
-    value = json.loads(Path(config).read_text(encoding="utf-8"))
+    value = json.loads(read_text(Path(config), encoding="utf-8"))
     if not isinstance(value, dict):
         raise EnvironmentError("invalid Desktop WSL context")
     value = cast("dict[str, object]", value)
@@ -288,6 +290,10 @@ def _dispatch(root: Path, operation: str, arguments: list[object]) -> object:
         )
     if operation == "node-table":
         return home.recorded_node_table(home.OpenTarget(root, cast("str", arguments[0])))
+    if operation == "node-replacements":
+        return home.recorded_node_replacements(
+            home.OpenTarget(root, cast("str", arguments[0])), cast("str", arguments[1])
+        )
     if operation == "frontend":
         found = home_frontend.installation_frontend(root, cast("str", arguments[0]))
         return {
@@ -308,7 +314,7 @@ def _dispatch(root: Path, operation: str, arguments: list[object]) -> object:
 
 def main() -> None:
     if len(sys.argv) > 2 and sys.argv[1] in {"--environment-owner", "--library-owner"}:
-        if Path("/etc/dinkster-desktop-owner").read_text().strip() != sys.argv[2]:
+        if read_text(Path("/etc/dinkster-desktop-owner")).strip() != sys.argv[2]:
             raise EnvironmentError("WSL distribution is not owned by Desktop")
         context = WslContext(sys.argv[2], sys.executable)
         arguments = [
@@ -326,7 +332,7 @@ def main() -> None:
     try:
         request = json.load(sys.stdin)
         distribution = request["distribution"]
-        if Path("/etc/dinkster-desktop-owner").read_text().strip() != distribution:
+        if read_text(Path("/etc/dinkster-desktop-owner")).strip() != distribution:
             raise EnvironmentError("WSL distribution is not owned by Desktop")
         root = Path(request["root"])
         if not root.is_absolute():

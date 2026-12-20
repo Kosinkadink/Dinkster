@@ -57,18 +57,32 @@ from dinkster_protocol import (
     ExportSnapshot,
     PreviewPolicy,
     SavedArtifact,
-    SingleJobMultiGpuConfig,
     attention_policy_config_to_wire,
-    single_job_multi_gpu_config_to_wire,
 )
 from dinkster_schema.reporting import ImageDocumentArtifact
-from dinkster_values import Value
+from dinkster_values import (
+    DetachedPayload,
+    EncodedPayload,
+    Value,
+    iter_value_tree,
+    replace_value_leaves,
+)
 
 from .preflight import ModelLicenseRequired
 from .projects import ProjectEnvironmentError
 from .redaction import PathRedactor
 
 JobState = Literal["queued", "running", "completed", "failed", "cancelled"]
+
+
+def _worker_held(value: Value) -> bool:
+    payload = value.payload
+    return isinstance(payload, EncodedPayload) and payload.is_deferred_unmaterialized
+
+
+def _description_only(value: Value) -> Value:
+    return replace(value, payload=DetachedPayload()) if _worker_held(value) else value
+
 
 TERMINAL_STATES: frozenset[JobState] = frozenset({"completed", "failed", "cancelled"})
 log = logging.getLogger("dinkster.server.queue")
@@ -110,6 +124,9 @@ class Job:
     project_uid: str | None = field(default=None, kw_only=True)
     principal_id: str = "local"
     principal_kind: str = "human"
+    owner_id: str | None = field(default=None, kw_only=True)
+    """The human an agent submitted for; their secrets run the job and their
+    other submissions share its job keys."""
     source_document: str = ""
     """Optional canonical asset digest ("blake3:<hex>") of the workflow
     document this job was compiled from - an execution-OPAQUE provenance
@@ -133,8 +150,6 @@ class Job:
     attention_config: AttentionPolicyConfig | None = None
     """Effective job-scoped attention routing policy. None preserves the
     legacy automatic route for non-HTTP callers."""
-    single_job_multi_gpu: SingleJobMultiGpuConfig | None = None
-    """Effective run-scoped single-job multi-GPU mode and CUDA lanes."""
     cache_enabled: bool = True
     """Whether native result reuse and single-flight coalescing apply."""
     automatic: tuple[AutomaticRecord, ...] = ()
@@ -142,6 +157,8 @@ class Job:
     whether it was worked out or was the field's default."""
     corrected: tuple[CorrectedRecord, ...] = ()
     """Stored numeric fields corrected in the run, not in its source document."""
+    image_storage_float16: bool = False
+    """Workflow storage policy captured when the job was accepted."""
     attempt: int = 1
     """Engine-side execution attempt for this jobRef. Retry plumbing is not
     implemented yet, so every current job has exactly one attempt."""
@@ -162,6 +179,10 @@ class Job:
     artifacts_publication_started: bool = False
     artifacts_published: bool = False
     task: asyncio.Task[None] | None = None
+
+    @property
+    def authority_id(self) -> str:
+        return self.owner_id or self.principal_id
 
 
 JobListener = Callable[[Job], None]
@@ -210,7 +231,12 @@ class JobQueue:
             | None
         ) = None,
         cache_hit_valid: Callable[[str, Mapping[str, Value]], bool] | None = None,
+        result_cache_key: Callable[[str, str], str | None] | None = None,
     ) -> None:
+        """``result_cache_key`` maps a run and node to the cache key the run
+        reported for that node. Given it, a finished job keeps only the
+        description of a final output the cache holds, and its readers go
+        through the cache."""
         if max_running_jobs < 1:
             raise ValueError("max_running_jobs must be >= 1")
         if history_limit < 1:
@@ -232,6 +258,7 @@ class JobQueue:
         self._publish_outputs = publish_outputs
         self._publish_image_documents = publish_image_documents
         self._cache_hit_valid = cache_hit_valid
+        self._result_cache_key = result_cache_key
         self._jobs: dict[JobKey, Job] = {}
         self._pending: list[Job] = []  # sorted by (-priority, seq) at dispatch
         self._seq = itertools.count()
@@ -291,6 +318,7 @@ class JobQueue:
         project_uid: str | None = None,
         principal_id: str = "local",
         principal_kind: str = "human",
+        owner_id: str | None = None,
         source_document: str = "",
         workflow_name: str = "",
         fingerprint: str = "",
@@ -299,10 +327,10 @@ class JobQueue:
         export_snapshot: ExportSnapshot | None = None,
         previews: PreviewPolicy | None = None,
         attention_config: AttentionPolicyConfig | None = None,
-        single_job_multi_gpu: SingleJobMultiGpuConfig | None = None,
         cache_enabled: bool = True,
         automatic: tuple[AutomaticRecord, ...] = (),
         corrected: tuple[CorrectedRecord, ...] = (),
+        image_storage_float16: bool = False,
     ) -> Job:
         """Queue a lowered graph under an optional pre-pinned execution."""
         if self._closed:
@@ -316,11 +344,13 @@ class JobQueue:
             execution = replace(execution, cache_hit_valid=cache_hit_valid)
         if self._publish_outputs is not None:
             execution = replace(execution, publish_outputs=self._publish_outputs)
+        if self._result_cache_key is not None:
+            execution = replace(execution, resident_results=True)
         execution = replace(
             execution,
             publish_image_documents=self._publish_image_documents,
             require_image_document_publication=True,
-            secret_account_id=principal_id,
+            secret_account_id=owner_id or principal_id,
         )
         assert execution.schemas is not None
         schemas = execution.schemas
@@ -338,13 +368,10 @@ class JobQueue:
             )
         if attention_config is not None and type(attention_config) is not AttentionPolicyConfig:
             raise TypeError("attention_config must be an AttentionPolicyConfig")
-        if (
-            single_job_multi_gpu is not None
-            and type(single_job_multi_gpu) is not SingleJobMultiGpuConfig
-        ):
-            raise TypeError("single_job_multi_gpu must be a SingleJobMultiGpuConfig")
         if type(cache_enabled) is not bool:
             raise TypeError("cache_enabled must be a boolean")
+        if type(image_storage_float16) is not bool:
+            raise TypeError("image_storage_float16 must be a boolean")
         export_snapshot = deepcopy(export_snapshot)
         if not fingerprint:
             fingerprint_payload: dict[str, object] = {
@@ -367,12 +394,10 @@ class JobQueue:
                 }
             if attention_config is not None and attention_config != AttentionPolicyConfig():
                 fingerprint_payload["attention"] = attention_policy_config_to_wire(attention_config)
-            if single_job_multi_gpu is not None:
-                fingerprint_payload["singleJobMultiGpu"] = single_job_multi_gpu_config_to_wire(
-                    single_job_multi_gpu
-                )
             if not cache_enabled:
                 fingerprint_payload["cacheEnabled"] = False
+            if image_storage_float16:
+                fingerprint_payload["imageStorageFloat16"] = True
             fingerprint = hashlib.sha256(
                 json.dumps(
                     fingerprint_payload,
@@ -383,7 +408,10 @@ class JobQueue:
         key = JobKey(client_id, job_id)
         existing = self._jobs.get(key)
         if existing is not None and existing.state not in TERMINAL_STATES:
-            if existing.principal_id == principal_id and existing.fingerprint == fingerprint:
+            if (
+                existing.authority_id == (owner_id or principal_id)
+                and existing.fingerprint == fingerprint
+            ):
                 return existing
             raise ValueError(
                 f"job key {key} is in use by {existing.state} job with different content"
@@ -401,16 +429,17 @@ class JobQueue:
             project_uid=project_uid,
             principal_id=principal_id,
             principal_kind=principal_kind,
+            owner_id=owner_id,
             source_document=source_document,
             workflow_name=workflow_name,
             export_snapshot=export_snapshot,
             execution=execution,
             preview_policy=previews,
             attention_config=attention_config,
-            single_job_multi_gpu=single_job_multi_gpu,
             cache_enabled=cache_enabled,
             automatic=automatic,
             corrected=corrected,
+            image_storage_float16=image_storage_float16,
         )
         if self._store is not None:
             # Durability before acknowledgment: if the accepted-job record
@@ -437,6 +466,37 @@ class JobQueue:
 
     def get(self, client_id: str, job_id: str) -> Job | None:
         return self._jobs.get(JobKey(client_id, job_id))
+
+    async def _settle_result_owners(self, job: Job, result: RunResult) -> RunResult:
+        """Give each final output that is still in a worker one owner.
+
+        When the cache holds the output, the cache owns it: the job keeps its
+        description and the worker's copy lives and dies with the cache
+        entry. Otherwise the job owns it and reads it out of the worker now.
+        Keeping the worker's value referenced from the job as well would hold
+        it for as long as the job is listed, outside every cache budget."""
+        assert self._result_cache_key is not None
+        settled: dict[str, Mapping[str, Value]] = {}
+        for node_id, outputs in result.outputs.items():
+            if not any(
+                _worker_held(leaf) for value in outputs.values() for leaf in iter_value_tree(value)
+            ):
+                settled[node_id] = outputs
+                continue
+            key = self._result_cache_key(job.run_id, node_id)
+            held = await self._engine.cache.get(key) if key is not None else None
+            kept: dict[str, Value] = {}
+            for output_id, value in outputs.items():
+                cached = held.get(output_id) if held is not None else None
+                if cached is not None and cached.fingerprint == value.fingerprint:
+                    kept[output_id] = replace_value_leaves(value, _description_only)
+                    continue
+                for leaf in iter_value_tree(value):
+                    if isinstance(leaf.payload, EncodedPayload):
+                        await leaf.payload.materialize_async()
+                kept[output_id] = value
+            settled[node_id] = kept
+        return replace(result, outputs=settled)
 
     def job_for_run(self, run_id: str) -> Job | None:
         """Correlate an engine event's run_id back to its job."""
@@ -637,8 +697,8 @@ class JobQueue:
                         export_snapshot=job.export_snapshot,
                         preview_policy=job.preview_policy,
                         attention_config=job.attention_config,
-                        single_job_multi_gpu=job.single_job_multi_gpu,
                         cache_enabled=job.cache_enabled,
+                        image_storage_float16=job.image_storage_float16,
                     )
                 else:
                     result = await self._engine.run(
@@ -650,9 +710,11 @@ class JobQueue:
                         export_snapshot=job.export_snapshot,
                         preview_policy=job.preview_policy,
                         attention_config=job.attention_config,
-                        single_job_multi_gpu=job.single_job_multi_gpu,
                         cache_enabled=job.cache_enabled,
+                        image_storage_float16=job.image_storage_float16,
                     )
+            if self._result_cache_key is not None:
+                result = await self._settle_result_owners(job, result)
             if self._complete_result is not None:
                 completion = asyncio.ensure_future(self._complete_result(job, result))
                 cancelled = False

@@ -69,10 +69,9 @@ Surface:
                                          /docs/assets/{digest} routes
 - POST   /api/jobs                       submit {clientId, jobId, graph,
                                          targets, priority?, attention?,
-                                         singleJobMultiGpu?,
                                          sourceDocument?, workflowName?, scope?,
                                          placement?}
-                                         (placement maps top-level node ids
+                                         (placement maps document node paths
                                          to worker names; scope is
                                          selected from jobs:submit grants;
                                          sourceDocument:
@@ -225,10 +224,9 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapp
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Never, Protocol, cast
 
 from aiohttp import WSMsgType, web
-from aiohttp.web_response import ContentCoding
 from dinkster_assets import (
     AssetError,
     AssetIntegrityError,
@@ -244,6 +242,7 @@ from dinkster_assets import (
 from dinkster_assets.acquisition_plan import AcquisitionSource
 from dinkster_assets.resolution import ResolutionStore
 from dinkster_assets.value import value_asset_references
+from dinkster_caches import DiskCacheStore, LayeredCache, clear_disk_cache
 from dinkster_engine import (
     CompiledGraph,
     Engine,
@@ -264,18 +263,17 @@ from dinkster_graph import (
     graph_from_wire,
     lower_selectors,
     migrate_node_replacements,
-    top_level_node_id,
+    resolve_hierarchical_placement,
 )
+from dinkster_graph.model import placement_nodes
 from dinkster_image_document import IMAGE_DOCUMENT_MEDIA_TYPE, InvalidDocument, decode_document
-from dinkster_library import LibraryClient, LibraryError
+from dinkster_library import LibraryClient
 from dinkster_memory import (
     AcceleratorMemoryPolicy,
-    BudgetExceeded,
-    ConsumerItem,
     Lease,
     LeaseBroker,
     MemoryGovernor,
-    ReservationTimeout,
+    Shedder,
 )
 from dinkster_protocol import (
     AssetFolderContext,
@@ -291,8 +289,6 @@ from dinkster_protocol import (
     attention_policy_config_from_wire,
     attention_policy_config_to_wire,
     canonical_extension_snapshot,
-    single_job_multi_gpu_config_from_wire,
-    single_job_multi_gpu_config_to_wire,
     validate_attention_policy,
     validate_preview_animation,
     validate_preview_mode,
@@ -302,12 +298,14 @@ from dinkster_schema import (
     SCHEMA_WIRE_VERSION,
     NodeSchema,
     ReplacementProblem,
+    ReplacementRule,
     TypeAcceptanceProvider,
     TypeExpr,
     combo_choices_json_bytes,
     core_logger,
     plan_type_equivalence,
     problem_to_wire,
+    removed_node_rules,
     schema_signature,
     schema_to_wire,
     validate_name,
@@ -316,19 +314,40 @@ from dinkster_schema import (
 )
 from dinkster_schema.body import numeric_limit_diagnostics
 from dinkster_schema.model import schema_type_atoms
+from dinkster_schema.replace import rule_to_wire
 from dinkster_schema.reporting import EncodedPreviewArtifact, ImageDocumentArtifact
+from dinkster_store.http_endpoints import (
+    DEFAULT_BODY_LIMIT,
+    WORKFLOW_BODY_LIMIT,
+    EndpointError,
+    install_routes,
+    invalid_request,
+    set_body_limits,
+)
+from dinkster_store.http_policy import authority_hostname as _authority_hostname
+from dinkster_store.http_policy import cors_origin as cors_origin
+from dinkster_store.http_policy import install_cors as install_http_cors
+from dinkster_store.http_policy import (
+    install_response_compression,
+    install_runtime_network_policy,
+)
+from dinkster_store.primitives import replace_file
 from dinkster_values import (
     CORE_COMBO,
     CORE_STRING,
     ENGINE_EVENT_FRAME_LIMIT_BYTES,
-    ENGINE_JOB_SUBMISSION_LIMIT_BYTES,
+    ENGINE_EVENT_QUEUE_LIMIT_BYTES,
     MEBIBYTE,
+    VIDEO_TYPE,
+    DetachedPayload,
+    EncodedPayload,
     InvalidRenditionRequest,
     Rendition,
     RenditionUnavailable,
     TypeRegistry,
     UnresolvablePayload,
     Value,
+    iter_value_tree,
     list_children,
 )
 from dinkster_values.asset_folders import use_asset_folders
@@ -338,11 +357,9 @@ from .asset_stream import open_verified_sized, stream_verified
 from .auth import (
     BROWSER_ORIGINS_KEY,
     Authenticator,
-    Principal,
     PrincipalPermissionStore,
     add_principal_routes,
     authorization_reason,
-    handle_ws_ticket,
     install_auth,
     principal_for,
     resolve_scope,
@@ -355,6 +372,7 @@ from .events import (
     ProgressThrottle,
     encode_binary_event,
     engine_event_to_wire,
+    event_wire_size,
 )
 from .execution_journal import ExecutionJournal, add_execution_journal_routes
 from .history import HistoryStore, add_history_routes
@@ -363,7 +381,6 @@ from .library import (
     LIBRARY_KEY,
     ServerLibrary,
     add_library_routes,
-    effective_upload_limits,
     recover_asset_observations,
     require_asset_read,
     run_media_publication,
@@ -379,6 +396,7 @@ from .lookups import (
     recorded_asset_kinds,
 )
 from .machines import MachineTrustStore, add_machine_routes
+from .media_reads import MediaRead, read_media
 from .pack_functions import PackFunctionDispatch, install_pack_functions
 from .pack_settings import PackSettingsStore
 from .pack_surfaces import FrontendModuleRead, PackRouteDispatch, install_pack_surfaces
@@ -404,17 +422,32 @@ from .secrets import (
     SecretWorker,
     add_secret_routes,
 )
-from .settings import SETTINGS_CATEGORIES, RuntimeSettings, add_settings_routes
-from .training_sessions import TrainingSessionStore, add_training_routes
+from .settings import SETTING_DEFAULTS, SETTINGS_CATEGORIES, RuntimeSettings, add_settings_routes
+from .training_sessions import TRAINING_SESSIONS_KEY, TrainingSessionStore
+
+if TYPE_CHECKING:
+    from .routes.assets import DigestParams, ScopeQuery, SelectionQuery
+    from .routes.catalog import (
+        BlueprintParams,
+        DocsQuery,
+        PackDigestParams,
+        PackParams,
+        PackStaticParams,
+        TemplateParams,
+    )
+    from .routes.execution import EventsQuery, ValueQuery
 
 _log = core_logger("server")
 
 SCHEMA_VERSION = 1
 JOB_EVENT_BUFFER = 512
+EXECUTION_CACHE_CONSUMER = "execution-cache"
+"""The execution cache's name among the governor's consumers, as /memory/status
+lists it and /cache/trim targets it."""
 _EVENT_AUTHORITY_RECHECK_SECONDS = 1.0
 
 PlaceExecution = Callable[
-    [ExecutionRuntime, Mapping[str, str]],
+    [ExecutionRuntime, Mapping[str, str], Graph],
     ExecutionRuntime,
 ]
 FullFree = Callable[[str], Awaitable[Sequence[dict[str, object]]]]
@@ -427,8 +460,6 @@ PACK_SETTINGS_KEY: web.AppKey[PackSettingsStore] = web.AppKey("pack_settings")
 # the fetch timeout so a hung provider yields a deterministic error before
 # the frontend's own request deadline races it.
 LazyChoiceFetcher = Callable[[], Awaitable[Sequence[str]]]
-
-LAZY_CHOICE_TIMEOUT_SECONDS = 4.0
 
 
 class ChoiceOwnerGone(Exception):
@@ -671,6 +702,7 @@ def job_to_wire(
         "unmadeOutputs": {node: list(outputs) for node, outputs in job.unmade_outputs.items()},
         "latestSeq": job.latest_seq,
         "cacheEnabled": job.cache_enabled,
+        "imageStorageFloat16": job.image_storage_float16,
     }
     if job.execution is not None:
         wire["extensionSnapshotDigest"] = job.execution.extension_snapshot_digest
@@ -987,6 +1019,9 @@ class PackInfo:
     """Starter workflow documents the pack ships; descriptors ride the
     packs table inline, bodies ride the lazy per-pack endpoint. Never
     identity - excluded from schema signatures and execution identity."""
+    removed: tuple[ReplacementRule, ...] = ()
+    """Node types the pack no longer serves ([[pack.removed]]), as rules
+    without cases. They ride the replacement table, never to_wire()."""
     assets: tuple[DeclaredAsset, ...] = ()
     """Digest-pinned assets the pack distributes ([[pack.assets]]):
     declarations only, exposed as descriptors so clients can narrate
@@ -1109,11 +1144,12 @@ class WorkerInfo:
 
 
 class _JobReplay:
-    """One jobRef's soft-bounded, gap-detecting event replay buffer."""
+    """One jobRef's bounded, gap-detecting event replay buffer."""
 
     def __init__(self, limit: int = JOB_EVENT_BUFFER) -> None:
         self._limit = limit
-        self._events: deque[tuple[dict[str, object], bool]] = deque()
+        self._events: deque[tuple[dict[str, object], bool, int]] = deque()
+        self._used_bytes = 0
         self.floor = 0
 
     def append(self, event: Mapping[str, object], *, droppable: bool) -> None:
@@ -1123,31 +1159,41 @@ class _JobReplay:
         if BINARY_BLOB_KEY in wire:
             del wire[BINARY_BLOB_KEY]
             wire["blobOmitted"] = True
-        if len(self._events) >= self._limit:
+        size = event_wire_size(wire)
+        if size > ENGINE_EVENT_FRAME_LIMIT_BYTES:
+            self.floor = max(self.floor, seq)
+            return
+        while (
+            len(self._events) >= self._limit
+            or self._used_bytes + size > ENGINE_EVENT_QUEUE_LIMIT_BYTES
+        ):
             # Evict the oldest queued droppable, not the incoming event: a
             # replaying client needs the newest state (the final progress
             # update has no later superseder), and evicting the oldest keeps
             # the floor as low as possible.
-            for index, (queued, queued_droppable) in enumerate(self._events):
+            for index, (queued, queued_droppable, queued_size) in enumerate(self._events):
                 if queued_droppable:
                     queued_seq = queued["seq"]
                     assert isinstance(queued_seq, int)
                     self.floor = max(self.floor, queued_seq)
                     del self._events[index]
+                    self._used_bytes -= queued_size
                     break
             else:
                 if droppable:
                     self.floor = max(self.floor, seq)
                     return
-                # With only job_state entries, exceed the soft bound rather
-                # than lose an authoritative transition.
-        self._events.append((wire, droppable))
+                oldest, _, oldest_size = self._events.popleft()
+                self.floor = max(self.floor, cast("int", oldest["seq"]))
+                self._used_bytes -= oldest_size
+        self._events.append((wire, droppable, size))
+        self._used_bytes += size
 
     def after(self, seq: int) -> list[dict[str, object]] | None:
         if seq < self.floor:
             return None
         result: list[dict[str, object]] = []
-        for event, _ in self._events:
+        for event, _, _ in self._events:
             event_seq = event["seq"]
             assert isinstance(event_seq, int)
             if event_seq > seq:
@@ -1156,17 +1202,7 @@ class _JobReplay:
 
 
 def _placement_worker_for_node(hints: Mapping[str, str], node_id: str) -> str | None:
-    return hints.get(top_level_node_id(node_id))
-
-
-def _region_node_types(region: RegionNode) -> set[str]:
-    result: set[str] = set()
-    for node in region.body.nodes.values():
-        if isinstance(node, GraphNode):
-            result.add(node.node_type)
-        else:
-            result.update(_region_node_types(node))
-    return result
+    return resolve_hierarchical_placement(hints, node_id)
 
 
 @dataclass(frozen=True)
@@ -1319,6 +1355,7 @@ class ServerState:
             _log.warning("replacement rule problem: %s", problem.message)
         self.hub = EventHub()
         self._rendition_cache: OrderedDict[str, Rendition] = OrderedDict()
+        self.media_reads: dict[str, MediaRead] = {}
         self._rendition_cache_bytes = 0
         self._rendition_cache_max_entries = 64
         self._rendition_cache_max_bytes = 16 * MEBIBYTE
@@ -1326,7 +1363,15 @@ class ServerState:
         # Leases exist exactly when a governor does: the broker adds TTL
         # mortality to reservations for holders on the other end of a wire.
         self.leases = LeaseBroker(governor) if governor is not None else None
-        self.engine = make_engine(self._on_engine_event)
+        self.engine = make_engine(self.on_engine_event)
+        # The execution cache is a governed consumer: memory pressure evicts
+        # its oldest results before worker resource pools give anything up.
+        if governor is not None and isinstance(self.engine.cache, Shedder):
+            governor.register_shedder(
+                self.engine.cache, name=EXECUTION_CACHE_CONSUMER, results=True
+            )
+        # One RAM relief at a time runs beside the jobs; see on_engine_event.
+        self.ram_relief: asyncio.Task[None] | None = None
         self.history = history
         self.queue = JobQueue(
             self.engine,
@@ -1343,6 +1388,7 @@ class ServerState:
             publish_outputs=publish_outputs,
             publish_image_documents=publish_image_documents,
             cache_hit_valid=cache_hit_valid,
+            result_cache_key=self.run_cache_key,
         )
         default_budgets = {
             device: budget
@@ -1363,6 +1409,9 @@ class ServerState:
                 "worker-comfy-args": (),
                 "jobs": {"maxRunningJobs": max_running_jobs},
                 "logging": {"level": "info", "overrides": {}},
+                "execution-cache-ram": SETTING_DEFAULTS["execution-cache-ram"],
+                "execution-cache-disk": SETTING_DEFAULTS["execution-cache-disk"],
+                "agent-presence-seconds": None,
             },
             {category: "default" for category in SETTINGS_CATEGORIES},
         )
@@ -1370,6 +1419,7 @@ class ServerState:
             self.governor,
             self.queue,
             memory_headroom_changed=memory_headroom_changed,
+            execution_cache_changed=self._execution_cache_changed,
         )
         self._node_states: dict[str, dict[str, str]] = {}  # run_id -> node -> state
         self._job_events: dict[str, _JobReplay] = {}
@@ -1400,6 +1450,9 @@ class ServerState:
         # or nothing (evicted) - never a newer one.
         self._run_keys: dict[str, dict[str, str]] = {}
         self._job_admission_locks: dict[tuple[str, str], tuple[asyncio.Lock, int]] = {}
+        self.replacement_tables: tuple[int, dict[str, str]] = (0, {})
+        self.unfiltered_replacements: tuple[int, str] | None = None
+        self.removed_rules: tuple[int, dict[str, tuple[ReplacementRule, ...]]] = (0, {})
 
     def workers(self) -> tuple[WorkerInfo, ...]:
         if self._workers is None:
@@ -1424,14 +1477,13 @@ class ServerState:
         *,
         submitted_graph: Graph | None = None,
     ) -> None:
+        if not hints:
+            return
         workers = {worker.name: worker for worker in self.workers()}
+        supported = {name: set(worker.node_types) for name, worker in workers.items()}
+        nodes = placement_nodes(graph)
         for node_id, worker_name in hints.items():
-            if "/" in node_id:
-                raise ValueError(
-                    f"placement hint {node_id!r} is invalid: keys must be top-level "
-                    "node ids without '/'"
-                )
-            node = graph.nodes.get(node_id)
+            node = nodes.get(node_id)
             if node is None:
                 submitted_node = (
                     None if submitted_graph is None else submitted_graph.nodes.get(node_id)
@@ -1448,47 +1500,44 @@ class ServerState:
                         f"placement hint {node_id!r} names a node that was pruned by "
                         "selector lowering"
                     )
-                raise ValueError(f"placement hint {node_id!r} names unknown top-level node id")
+                raise ValueError(f"placement hint {node_id!r} names unknown node path")
             worker = workers.get(worker_name)
-            if worker is None:
+            if worker is None or worker_name == "auto":
                 raise ValueError(f"placement hint {node_id!r} names unknown worker {worker_name!r}")
             if worker.status != "connected":
                 raise ValueError(
                     f"placement hint {node_id!r} names worker {worker_name!r}, "
                     "which is not connected"
                 )
-            node_types = (
-                {node.node_type} if isinstance(node, GraphNode) else _region_node_types(node)
-            )
-            unsupported = sorted(node_types - set(worker.node_types))
-            if unsupported:
-                subject = "region body node type" if isinstance(node, RegionNode) else "node type"
+        for node_id, node in nodes.items():
+            if isinstance(node, RegionNode):
+                continue
+            worker_name = resolve_hierarchical_placement(hints, node_id)
+            if worker_name is None:
+                continue
+            if node.node_type not in supported[worker_name]:
                 raise ValueError(
                     f"placement hint {node_id!r} names worker {worker_name!r}, "
-                    f"which cannot execute {subject} {unsupported[0]!r}"
+                    f"which cannot execute node type {node.node_type!r}"
                 )
-            lazy_types = sorted(
-                node_type
-                for node_type in node_types
-                if (schema := self.schemas.get(node_type)) is not None
-                and any(input_spec.lazy for input_spec in schema.inputs)
-            )
-            if worker_name != "local" and lazy_types:
+            schema = self.schemas.get(node.node_type)
+            if worker_name != "local" and schema and any(spec.lazy for spec in schema.inputs):
                 raise ValueError(
                     f"placement hint {node_id!r} names worker {worker_name!r}, but remote "
-                    f"placement does not support lazy node type {lazy_types[0]!r}"
+                    f"placement does not support lazy node type {node.node_type!r}"
                 )
 
     def place_execution(
         self,
         execution: ExecutionRuntime,
         hints: Mapping[str, str],
+        graph: Graph,
     ) -> ExecutionRuntime:
         if not hints:
             return execution
         copied = dict(hints)
         if self._place_execution is not None:
-            return self._place_execution(execution, copied)
+            return self._place_execution(execution, copied, graph)
 
         def placement_worker(node_id: str) -> str | None:
             return _placement_worker_for_node(copied, node_id)
@@ -2162,7 +2211,56 @@ class ServerState:
             _, evicted = self._rendition_cache.popitem(last=False)
             self._rendition_cache_bytes -= len(evicted.data)
 
-    def _on_engine_event(self, event: EngineEvent) -> None:  # listener is sync
+    def _execution_cache_changed(self, category: str, value: Mapping[str, object]) -> None:
+        self.relieve_ram(self._apply_execution_cache(category, value))
+
+    async def _apply_execution_cache(self, category: str, value: Mapping[str, object]) -> None:
+        cache = self.engine.cache
+        if category == "execution-cache-ram":
+            set_max_bytes = getattr(cache, "set_max_bytes", None)
+            if callable(set_max_bytes):
+                await cast("Awaitable[None]", set_max_bytes(value["capBytes"]))
+            return
+        enabled = cast(bool, value["enabled"])
+        if not isinstance(cache, LayeredCache):
+            if enabled:
+                _log.warning("the execution cache has no directory, so its disk layer stays off")
+            return
+        cache.set_disk_enabled(enabled)
+        for disk in cache.layers:
+            if isinstance(disk, DiskCacheStore):
+                await asyncio.to_thread(disk.set_max_bytes, cast(int, value["budgetBytes"]))
+                if not enabled:
+                    await asyncio.to_thread(clear_disk_cache, disk)
+
+    def relieve_ram(self, first: Awaitable[None] | None = None) -> None:
+        """Shed memory down to the RAM thresholds beside the running jobs,
+        after ``first``. A relief already pending stands in for a node's."""
+        pending = self.ram_relief
+        if first is None and (
+            self.governor is None or (pending is not None and not pending.done())
+        ):
+            return
+        governor = self.governor
+
+        async def relieve() -> None:
+            if pending is not None:
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    await pending
+            if first is not None:
+                try:
+                    await first
+                except Exception:  # noqa: BLE001 - the setting is recorded; relief still runs
+                    _log.warning("could not apply an execution cache setting", exc_info=True)
+            if governor is not None:
+                await governor.relieve_ram()
+
+        self.ram_relief = asyncio.get_running_loop().create_task(relieve())
+
+    def on_engine_event(self, event: EngineEvent) -> None:  # listener is sync
+        if event.kind in ("node_finished", "node_cached"):
+            # ComfyUI's RAM check after each node, without holding the run.
+            self.relieve_ram()
         if event.kind == "node_event" and event.detail.get("name") == PROGRESS_EVENT:
             data = event.detail.get("data")
             if isinstance(data, Mapping) and not self.progress_throttle.admit(
@@ -2265,6 +2363,14 @@ class ServerState:
             "runId": job.run_id,
             "attemptId": job.attempt,
         }
+        if job.state == "failed":
+            # A node failure can race with legitimate sibling work. Only the
+            # queue's terminal transition means the run has unwound.
+            states = self.node_states(job.run_id)
+            for node_id, state in states.items():
+                if state == "running":
+                    states[node_id] = "interrupted"
+            wire["nodeStates"] = dict(states)
         if job.error is not None:
             wire["error"] = job.error
         if job.result_offers:
@@ -2310,62 +2416,24 @@ def _bad_request(message: str) -> web.HTTPBadRequest:
     return web.HTTPBadRequest(text=json.dumps({"error": message}), content_type="application/json")
 
 
-def _provider_resolution_response(error: ProviderResolutionError) -> web.Response:
-    return web.json_response(
-        {
-            "error": "capability-unavailable",
-            "diagnostics": [
-                {
-                    "severity": "error",
-                    "code": "capability-unavailable",
-                    "message": str(error),
-                    "nodeId": error.node_id,
-                    "nodeType": error.node_type,
-                    "title": error.title,
-                    "capability": error.capability,
-                    "remedy": error.remedy,
-                }
-            ],
-        },
-        status=400,
+def _provider_resolution_response(error: ProviderResolutionError) -> Never:
+    raise EndpointError(
+        400,
+        "capability-unavailable",
+        str(error),
+        diagnostics=[
+            {
+                "severity": "error",
+                "code": "capability-unavailable",
+                "message": str(error),
+                "nodeId": error.node_id,
+                "nodeType": error.node_type,
+                "title": error.title,
+                "capability": error.capability,
+                "remedy": error.remedy,
+            }
+        ],
     )
-
-
-def cors_origin(request: web.Request, allowed: frozenset[str]) -> str | None:
-    """The Access-Control-Allow-Origin value for this request, or None for
-    no CORS response headers (no Origin, or an origin not allowed)."""
-    origin = request.headers.get("Origin")
-    if origin is None or not allowed:
-        return None
-    if "*" in allowed:
-        return "*"
-    return origin if origin in allowed else None
-
-
-def _authority_hostname(authority: str) -> str | None:
-    if not authority or authority != authority.strip():
-        return None
-    if authority.startswith("["):
-        closing = authority.find("]")
-        if closing < 0:
-            return None
-        hostname = authority[1:closing]
-        suffix = authority[closing + 1 :]
-        if suffix and (not suffix.startswith(":") or not suffix[1:].isdigit()):
-            return None
-    else:
-        if authority.count(":") > 1:
-            return None
-        hostname, separator, port = authority.partition(":")
-        if separator and not port.isdigit():
-            return None
-    if not hostname or any(character.isspace() or character in "/\\@?#" for character in hostname):
-        return None
-    hostname = hostname.rstrip(".").lower()
-    try:
-        return str(ipaddress.ip_address(hostname))
-    except ValueError:
-        return hostname
 
 
 def _configured_hostname(host: str) -> str | None:
@@ -2433,101 +2501,6 @@ def install_browser_request_security(
     app.middlewares.append(validate_browser_boundary)
 
 
-def install_runtime_network_policy(app: web.Application, *, offline: bool) -> None:
-    async def stamp(request: web.Request, response: web.StreamResponse) -> None:
-        response.headers["X-Dinkster-Runtime-Network"] = "offline" if offline else "online"
-        if offline:
-            websocket_origin = f"{'wss' if request.secure else 'ws'}://{request.host}"
-            response.headers["Content-Security-Policy"] = (
-                "default-src 'self' data: blob:; "
-                f"connect-src 'self' {websocket_origin} http://127.0.0.1:*/prove; "
-                "script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; "
-                "style-src 'self' 'unsafe-inline'; "
-                "worker-src 'self' blob:; frame-src 'self'; "
-                "object-src 'none'; base-uri 'self'; form-action 'self'"
-            )
-
-    app.on_response_prepare.append(stamp)
-
-
-def install_response_compression(app: web.Application) -> None:
-    """Negotiate gzip for ordinary text responses without changing streaming protocols."""
-
-    @web.middleware
-    async def compress(
-        request: web.Request,
-        handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
-    ) -> web.StreamResponse:
-        response = await handler(request)
-        if (
-            response.prepared
-            or not isinstance(response, (web.Response, web.FileResponse))
-            or request.method not in {"GET", "HEAD"}
-            or response.status != 200
-            or "Range" in request.headers
-            or "Content-Encoding" in response.headers
-            or "no-transform" in response.headers.get("Cache-Control", "").lower()
-            or response.content_type == "text/event-stream"
-        ):
-            return response
-        media_type = response.content_type
-        if not (
-            media_type.startswith("text/")
-            or media_type in {"application/json", "application/javascript", "application/xml"}
-            or media_type.endswith(("+json", "+xml"))
-        ):
-            return response
-        if isinstance(response, web.FileResponse):
-            try:
-                # aiohttp exposes no public path or size until FileResponse prepares.
-                size = (await asyncio.to_thread(response._path.stat)).st_size  # pyright: ignore[reportPrivateUsage]
-            except OSError:
-                return response
-            if size < 1024:
-                return response
-        elif not isinstance(response.body, bytes) or len(response.body) < 1024:
-            return response
-        if not any(
-            item.strip().lower() in {"accept-encoding", "*"}
-            for value in response.headers.getall("Vary", [])
-            for item in value.split(",")
-        ):
-            response.headers.add("Vary", "Accept-Encoding")
-        qualities: dict[str, float] = {}
-        for value in request.headers.getall("Accept-Encoding", []):
-            for item in value.split(","):
-                coding, *parameters = item.lower().strip().split(";")
-                quality = 1.0
-                for parameter in parameters:
-                    name, _, weight = parameter.strip().partition("=")
-                    if name == "q":
-                        try:
-                            quality = float(weight)
-                        except ValueError:
-                            quality = 0.0
-                qualities[coding.strip()] = quality if 0 <= quality <= 1 else 0.0
-        gzip_quality = qualities.get("gzip", qualities.get("*", 0.0))
-        if gzip_quality > 0 and gzip_quality >= qualities.get("identity", 0.0):
-            if request.method == "HEAD":
-                response.headers["Content-Encoding"] = "gzip"
-            else:
-                response.enable_compression(force=ContentCoding.gzip)
-        return response
-
-    async def weaken_etag(request: web.Request, response: web.StreamResponse) -> None:
-        if response.headers.get("Content-Encoding") == "gzip":
-            # HEAD advertises GET's encoding without flushing a gzip body or claiming
-            # the uncompressed file length is its encoded length.
-            if request.method == "HEAD":
-                response.headers.popall("Content-Length", None)
-            etag = response.headers.get("ETag")
-            if etag and not etag.startswith("W/"):
-                response.headers["ETag"] = "W/" + etag
-
-    app.middlewares.append(compress)
-    app.on_response_prepare.append(weaken_etag)
-
-
 def install_cors(app: web.Application, allow_origins: Sequence[str]) -> None:
     """Opt-in CORS (DESIGN: owned by whoever owns the public port). Off by
     default - a local instance must not be reachable from any website the
@@ -2535,79 +2508,14 @@ def install_cors(app: web.Application, allow_origins: Sequence[str]) -> None:
     deployment decision. Preflights are answered before routing (so they
     work on every path, including 404s), and actual responses are stamped
     in on_response_prepare so streamed responses are covered too."""
-    allowed = frozenset(allow_origins)
-    if not allowed:
-        return
-
-    @web.middleware
-    async def preflight(
-        request: web.Request,
-        handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
-    ) -> web.StreamResponse:
-        if request.method == "OPTIONS" and "Access-Control-Request-Method" in request.headers:
-            origin = cors_origin(request, allowed)
-            if origin is not None:
-                headers = {
-                    "Access-Control-Allow-Origin": origin,
-                    "Access-Control-Allow-Methods": request.headers[
-                        "Access-Control-Request-Method"
-                    ],
-                    "Access-Control-Max-Age": "600",
-                }
-                requested = request.headers.get("Access-Control-Request-Headers")
-                if requested:
-                    headers["Access-Control-Allow-Headers"] = requested
-                if origin != "*":
-                    headers["Vary"] = "Origin"
-                return web.Response(status=204, headers=headers)
-        return await handler(request)
-
-    async def stamp(request: web.Request, response: web.StreamResponse) -> None:
-        origin = cors_origin(request, allowed)
-        if origin is None:
-            return
-        response.headers["Access-Control-Allow-Origin"] = origin
-        response.headers["Access-Control-Expose-Headers"] = (
+    install_http_cors(
+        app,
+        frozenset(allow_origins),
+        expose_headers=(
             "ETag, X-Dinkster-Type-Id, X-Dinkster-Fingerprint, X-Dinkster-Rendition, "
             "X-Dinkster-Frame-Index, X-Dinkster-Frame-Time"
-        )
-        if origin != "*" and not any(
-            "origin" in value.lower() for value in response.headers.getall("Vary", [])
-        ):
-            response.headers.add("Vary", "Origin")
-
-    app.middlewares.append(preflight)
-    app.on_response_prepare.append(stamp)
-
-
-async def handle_health(request: web.Request) -> web.Response:
-    """Liveness/readiness plus composition state and progress.
-
-    200 means the app is serving - with progressive announcement that is
-    the diagnostic host surface, bound before pack workers start, so the port
-    opens in milliseconds instead of after every pack import. ``ok`` is false
-    when no node types composed or any pack failed. ``compositionState`` is
-    stable after startup; the optional ``composition`` object retains the
-    existing in-flight progress contract for supervisors."""
-    state = request.app[STATE_KEY]
-    if not state.composition_started:
-        body: dict[str, object] = {"ok": True}
-        if state.composition_progress is not None:
-            body["composition"] = dict(state.composition_progress)
-        return web.json_response(body)
-    failed = sum(entry.get("state") == "failed" for entry in state.composition_packs.values())
-    composed = len(state.schemas)
-    body = {
-        "ok": composed > 0 and failed == 0,
-        "compositionState": {
-            "composed": composed,
-            "failed": failed,
-            "epoch": state.schema_epoch,
-        },
-    }
-    if state.composition_progress is not None:
-        body["composition"] = dict(state.composition_progress)
-    return web.json_response(body)
+        ),
+    )
 
 
 async def handle_composition(request: web.Request) -> web.Response:
@@ -2634,45 +2542,11 @@ async def handle_workers(request: web.Request) -> web.Response:
     return web.json_response({"workers": [worker.to_wire() for worker in state.workers()]})
 
 
-async def handle_nodes(request: web.Request) -> web.Response:
-    from dinkster_library import LibraryError
-
-    from .projects import PROJECTS_KEY, project_needs
-
-    state = request.app[STATE_KEY]
-    enabled: set[str] | None = None
-    if "project" in request.query:
-        if PROJECTS_KEY not in request.app:
-            raise web.HTTPServiceUnavailable(text="project library is unavailable")
-        try:
-            needs = await project_needs(request, request.query["project"])
-        except LibraryError as error:
-            from dinkster_library.http_routes import library_error_body
-
-            status = {"missing": 404, "invalid": 400}.get(error.code, 503)
-            return web.json_response(library_error_body(error), status=status)
-        enabled = {
-            CORE_PACK_ID,
-            *cast("list[str]", needs["extra"]),
-            *(str(pack["pack"]) for pack in cast("list[dict[str, object]]", needs["packs"])),
-        }
-    wire = nodes_wire(state, enabled)
-    library = request.app.get(LIBRARY_KEY)
-    if library is not None:
-        limits = effective_upload_limits(request)
-        header = cast("dict[str, object]", wire["dinkster"])
-        header["uploadLimits"] = dict(limits) if limits is not None else None
-        header["uploadLimitsPartial"] = limits is library.local_upload_limits
-        header["uploadLimitsDefault"] = (
-            dict(library.upload_limits) if library.upload_limits is not None else None
-        )
-        header["localUploadProof"] = True
-    return web.json_response(wire, headers={"Cache-Control": "no-store"})
-
-
 def nodes_wire(state: ServerState, enabled: set[str] | None = None) -> dict[str, object]:
     """The ``/api/nodes`` body, limited to the ``enabled`` packs when given."""
     nodes: dict[str, dict[str, object]] = {}
+    rules_by_successor: dict[str, list[dict[str, object]]] = {}
+    replacement_sources: set[str] = set()
     documented_nodes: set[tuple[str, str]] = set()
     documented_nodes = {
         (pack_id, page.id)
@@ -2681,11 +2555,15 @@ def nodes_wire(state: ServerState, enabled: set[str] | None = None) -> dict[str,
         if page.kind == "node"
     }
     execution = state.engine.pin_execution()
-    for type_id, schema in state.schemas.items():
+    for type_id, schema in sorted(state.schemas.items()):
         pack_id = state.node_packs.get(type_id, CORE_PACK_ID)
         if enabled is not None and pack_id not in enabled:
             continue
         entry = schema_to_wire(schema, replacement_schemas=state.schemas)
+        schema_rules = cast("list[dict[str, object]] | None", entry.pop("replacements", None))
+        if schema_rules:
+            rules_by_successor[type_id] = schema_rules
+            replacement_sources.update(str(rule["from"]) for rule in schema_rules)
         # Attribution rides the publication, never the schema: the host
         # attaches pack ids at collection, so a node cannot claim a pack.
         # The key is always present ("core" included) by frontend contract.
@@ -2718,6 +2596,30 @@ def nodes_wire(state: ServerState, enabled: set[str] | None = None) -> dict[str,
         # signature can never feed back into its own input.
         entry["signature"] = schema_signature(schema)
         nodes[type_id] = entry
+    if state.removed_rules[0] != state.schema_epoch:
+        removed, problems = removed_node_rules(
+            {pack_id: info.removed for pack_id, info in state.packs.items()},
+            {type_id: state.node_packs.get(type_id, CORE_PACK_ID) for type_id in state.schemas},
+            {type_id: schema.replacements for type_id, schema in state.schemas.items()},
+        )
+        for problem in problems:
+            _log.warning("%s", problem)
+        state.removed_rules = (state.schema_epoch, removed)
+    # Pack-level rules ride the same table under "pack:<id>"; no node type
+    # can start with "pack:" because pack claims never contain a colon.
+    for pack_id, rules in state.removed_rules[1].items():
+        if enabled is None or pack_id in enabled:
+            rules_by_successor[f"pack:{pack_id}"] = [rule_to_wire(rule) for rule in rules]
+            replacement_sources.update(rule.from_type for rule in rules)
+    canonical_replacements = json.dumps(rules_by_successor, sort_keys=True, separators=(",", ":"))
+    replacements_hash = hashlib.sha256(canonical_replacements.encode("utf-8")).hexdigest()
+    cached_epoch, cached_tables = state.replacement_tables
+    if cached_epoch != state.schema_epoch:
+        cached_tables = {}
+        state.replacement_tables = (state.schema_epoch, cached_tables)
+    cached_tables[replacements_hash] = canonical_replacements
+    if enabled is None:
+        state.unfiltered_replacements = (state.schema_epoch, canonical_replacements)
     wire: dict[str, object] = {
         "schemaVersion": SCHEMA_VERSION,
         # Surface epoch (settled contract with the frontend, distinct
@@ -2762,6 +2664,10 @@ def nodes_wire(state: ServerState, enabled: set[str] | None = None) -> dict[str,
                 for type_id in state.engine.registry.type_ids()
                 if state.engine.registry.batch_merge_for(type_id) is not None
             ),
+            "replacements": {
+                "hash": replacements_hash,
+                "sources": sorted(replacement_sources),
+            },
         },
         "packs": {
             pack_id: info.to_wire(
@@ -2769,7 +2675,7 @@ def nodes_wire(state: ServerState, enabled: set[str] | None = None) -> dict[str,
                     type_id for type_id, entry in nodes.items() if entry["pack"] == pack_id
                 ),
             )
-            for pack_id, info in state.packs.items()
+            for pack_id, info in sorted(state.packs.items())
             if enabled is None or pack_id in enabled
         },
         "nodes": nodes,
@@ -2841,6 +2747,8 @@ def write_node_table_record(state: ServerState, path: Path, snapshot: str | None
     the epoch, the extension snapshot digest, the composing flag and services.
     """
     wire = nodes_wire(state)
+    assert state.unfiltered_replacements is not None
+    canonical_replacements = state.unfiltered_replacements[1]
     for key in ("epoch", "extensionSnapshotDigest", "composing"):
         wire.pop(key, None)
     cast("dict[str, object]", wire["dinkster"]).pop("services", None)
@@ -2848,9 +2756,13 @@ def write_node_table_record(state: ServerState, path: Path, snapshot: str | None
     if snapshot is not None:
         wire["snapshot"] = snapshot
     path.parent.mkdir(parents=True, exist_ok=True)
+    replacements_path = path.with_name(f"{path.name.removesuffix('.json')}.replacements.json")
+    staged_replacements = replacements_path.with_name(f".{replacements_path.name}.pending")
+    staged_replacements.write_text(canonical_replacements, encoding="utf-8")
+    replace_file(staged_replacements, replacements_path, durable=False)
     staged = path.with_name(f".{path.name}.pending")
     staged.write_text(json.dumps(wire, separators=(",", ":")), encoding="utf-8")
-    os.replace(staged, path)
+    replace_file(staged, path, durable=False)
 
 
 async def handle_extension_snapshot(request: web.Request) -> web.Response:
@@ -2905,71 +2817,7 @@ async def handle_diagnostics(request: web.Request) -> web.Response:
     )
 
 
-async def handle_choices(request: web.Request) -> web.Response:
-    """One combo choice list as a JSON array of strings - the remote half
-    of the wire-v9 ComboWidget contract: a successful fetch REPLACES the
-    schema's baked static options, an unknown id is a plain 404. Choice
-    ids are single namespaced tokens (``comfy.samplers``), so an ordinary
-    path variable carries them. Static lists are enumerated at worker
-    startup and change only on pack add/reload/remove; lazy lists run the
-    owning worker's provider on every fetch. The response is deliberately
-    uncached: refresh cadence is frontend policy."""
-    state = request.app[STATE_KEY]
-    choice_id = request.match_info["choice_id"]
-    values: Sequence[str] | None = state.choices.get(choice_id)
-    if values is None:
-        fetcher = state.lazy_choices.get(choice_id)
-        if fetcher is None:
-            raise web.HTTPNotFound(
-                text=json.dumps({"error": "no such choice list"}),
-                content_type="application/json",
-                headers={"Cache-Control": "no-store"},
-            )
-        # Lazy list: run the owning worker's provider, exactly once per
-        # fetch, under the server-owned timeout. Provider failures are the
-        # owner's fault (502), a hung provider is a timeout (504), and a
-        # dead owner is unavailability (503) - all uncached JSON, so a
-        # refresh retries against live state.
-        try:
-            values = tuple(await asyncio.wait_for(fetcher(), LAZY_CHOICE_TIMEOUT_SECONDS))
-        except TimeoutError:
-            raise web.HTTPGatewayTimeout(
-                text=json.dumps({"error": f"choice list {choice_id!r} timed out"}),
-                content_type="application/json",
-                headers={"Cache-Control": "no-store"},
-            ) from None
-        except ChoiceOwnerGone:
-            raise web.HTTPServiceUnavailable(
-                text=json.dumps({"error": f"choice list {choice_id!r} owner is not connected"}),
-                content_type="application/json",
-                headers={"Cache-Control": "no-store"},
-            ) from None
-        except Exception as exc:
-            raise web.HTTPBadGateway(
-                text=json.dumps({"error": f"choice list {choice_id!r} provider failed: {exc}"}),
-                content_type="application/json",
-                headers={"Cache-Control": "no-store"},
-            ) from None
-    try:
-        body = combo_choices_json_bytes(
-            values,
-            subject=f"HTTP choice {choice_id!r}",
-        )
-    except ValueError as exc:
-        raise web.HTTPBadGateway(
-            text=json.dumps({"error": f"choice list {choice_id!r} is invalid: {exc}"}),
-            content_type="application/json",
-            headers={"Cache-Control": "no-store"},
-        ) from None
-    return web.Response(
-        body=body,
-        content_type="application/json",
-        charset="utf-8",
-        headers={"Cache-Control": "no-store"},
-    )
-
-
-async def handle_pack_icon(request: web.Request) -> web.Response:
+async def handle_pack_icon(request: web.Request, params: PackParams) -> web.Response:
     """Raster badge bytes for one packs-table entry. Exists exactly for
     packs whose /api/nodes entry declares an icon - the descriptor's
     presence is the client's only signal, so unknown packs and packs
@@ -2977,12 +2825,9 @@ async def handle_pack_icon(request: web.Request) -> web.Response:
     digest are immutable, hence the rendition-style caching: quoted digest
     ETag, If-None-Match -> 304, and a forever cache lifetime."""
     state = request.app[STATE_KEY]
-    info = state.packs.get(request.match_info["pack_id"])
+    info = state.packs.get(params.pack_id)
     if info is None or info.icon is None:
-        raise web.HTTPNotFound(
-            text=json.dumps({"error": "no such pack icon"}),
-            content_type="application/json",
-        )
+        raise EndpointError(404, "not-found", "no such pack icon")
     icon = info.icon
     etag = f'"{icon.digest}"'
     if any(tag.value in (icon.digest, "*") for tag in (request.if_none_match or ())):
@@ -2997,20 +2842,17 @@ async def handle_pack_icon(request: web.Request) -> web.Response:
     )
 
 
-async def handle_pack_static(request: web.Request) -> web.Response:
+async def handle_pack_static(request: web.Request, params: PackStaticParams) -> web.Response:
     """Serve one exact immutable file from a pack's validated asset tree."""
-    info = request.app[STATE_KEY].packs.get(request.match_info["pack_id"])
-    relative = request.match_info["path"]
+    info = request.app[STATE_KEY].packs.get(params.pack_id)
+    relative = params.path
     parts = relative.replace("\\", "/").split("/")
     asset = None
     if info is not None and relative and all(part not in ("", ".", "..") for part in parts):
         normalized = "/".join(parts)
         asset = next((item for item in info.frontend_assets if item.path == normalized), None)
     if asset is None:
-        raise web.HTTPNotFound(
-            text=json.dumps({"error": "no such pack static asset"}),
-            content_type="application/json",
-        )
+        raise EndpointError(404, "not-found", "no such pack static asset")
     return web.Response(
         body=asset.data,
         content_type=asset.media_type,
@@ -3018,69 +2860,7 @@ async def handle_pack_static(request: web.Request) -> web.Response:
     )
 
 
-def _pack_settings_info(request: web.Request) -> tuple[str, PackInfo, PackSettingsSchema]:
-    pack_id = request.match_info["pack_id"]
-    info = request.app[STATE_KEY].packs.get(pack_id)
-    if info is None or info.settings_schema is None:
-        raise web.HTTPNotFound(
-            text=json.dumps({"error": "no such pack settings"}),
-            content_type="application/json",
-        )
-    return pack_id, info, info.settings_schema
-
-
-def _pack_settings_wire(
-    pack_id: str, info: PackInfo, schema: PackSettingsSchema, values: Mapping[str, object]
-) -> dict[str, object]:
-    return {
-        "packId": pack_id,
-        "displayName": info.display_name,
-        "schema": schema.to_wire(),
-        "values": dict(values),
-    }
-
-
-async def handle_pack_settings_get(request: web.Request) -> web.Response:
-    pack_id, info, schema = _pack_settings_info(request)
-    try:
-        values = await asyncio.to_thread(request.app[PACK_SETTINGS_KEY].read, pack_id, schema)
-    except LibraryError as exc:
-        from dinkster_library.http_routes import library_error_body
-
-        return web.json_response(library_error_body(exc), status=503)
-    except ValueError as exc:
-        return web.json_response({"error": str(exc)}, status=500)
-    return web.json_response(_pack_settings_wire(pack_id, info, schema, values))
-
-
-async def handle_pack_settings_put(request: web.Request) -> web.Response:
-    pack_id, info, schema = _pack_settings_info(request)
-    try:
-        body = await request.json()
-        if not isinstance(body, Mapping):
-            raise ValueError("pack settings must be a JSON object")
-        values = await asyncio.to_thread(
-            request.app[PACK_SETTINGS_KEY].write,
-            pack_id,
-            schema,
-            cast(Mapping[str, object], body),
-        )
-    except LibraryError as exc:
-        from dinkster_library.http_routes import library_error_body
-
-        return web.json_response(
-            library_error_body(exc, mutating=True), status=409 if exc.code == "stale" else 503
-        )
-    except (json.JSONDecodeError, ValueError) as exc:
-        return web.json_response({"error": str(exc)}, status=400)
-    except OSError as exc:
-        return web.json_response(
-            {"error": f"pack settings could not be persisted: {exc}"}, status=500
-        )
-    return web.json_response(_pack_settings_wire(pack_id, info, schema, values))
-
-
-async def handle_pack_blueprint(request: web.Request) -> web.Response:
+async def handle_pack_blueprint(request: web.Request, params: BlueprintParams) -> web.Response:
     """Blueprint document bytes for one packs-table descriptor. Copies the
     icon endpoint's contract verbatim: the descriptor's presence in
     /api/nodes is the client's only signal, so unknown packs and unknown
@@ -3089,16 +2869,13 @@ async def handle_pack_blueprint(request: web.Request) -> web.Response:
     table - hence the rendition-style caching: quoted digest ETag,
     If-None-Match -> 304, and a forever cache lifetime."""
     state = request.app[STATE_KEY]
-    info = state.packs.get(request.match_info["pack_id"])
+    info = state.packs.get(params.pack_id)
     blueprint = None
     if info is not None:
-        blueprint_id = request.match_info["blueprint_id"]
+        blueprint_id = params.blueprint_id
         blueprint = next((bp for bp in info.blueprints if bp.id == blueprint_id), None)
     if blueprint is None:
-        raise web.HTTPNotFound(
-            text=json.dumps({"error": "no such pack blueprint"}),
-            content_type="application/json",
-        )
+        raise EndpointError(404, "not-found", "no such pack blueprint")
     etag = f'"{blueprint.digest}"'
     if any(tag.value in (blueprint.digest, "*") for tag in (request.if_none_match or ())):
         return web.Response(status=304, headers={"ETag": etag})
@@ -3112,7 +2889,7 @@ async def handle_pack_blueprint(request: web.Request) -> web.Response:
     )
 
 
-async def handle_pack_template(request: web.Request) -> web.Response:
+async def handle_pack_template(request: web.Request, params: TemplateParams) -> web.Response:
     """Template document bytes for one /api/templates descriptor. Copies
     the blueprint endpoint's contract verbatim: unknown packs and unknown
     template ids are both plain 404s (no probing contract), and bytes for
@@ -3120,16 +2897,13 @@ async def handle_pack_template(request: web.Request) -> web.Response:
     index - hence the rendition-style caching: quoted digest ETag,
     If-None-Match -> 304, and a forever cache lifetime."""
     state = request.app[STATE_KEY]
-    info = state.packs.get(request.match_info["pack_id"])
+    info = state.packs.get(params.pack_id)
     template = None
     if info is not None:
-        template_id = request.match_info["template_id"]
+        template_id = params.template_id
         template = next((tp for tp in info.templates if tp.id == template_id), None)
     if template is None:
-        raise web.HTTPNotFound(
-            text=json.dumps({"error": "no such pack template"}),
-            content_type="application/json",
-        )
+        raise EndpointError(404, "not-found", "no such pack template")
     etag = f'"{template.digest}"'
     if any(tag.value in (template.digest, "*") for tag in (request.if_none_match or ())):
         return web.Response(status=304, headers={"ETag": etag})
@@ -3143,19 +2917,18 @@ async def handle_pack_template(request: web.Request) -> web.Response:
     )
 
 
-async def handle_pack_template_thumbnail(request: web.Request) -> web.Response:
+async def handle_pack_template_thumbnail(
+    request: web.Request, params: TemplateParams
+) -> web.Response:
     """Immutable thumbnail bytes for one template descriptor."""
     state = request.app[STATE_KEY]
-    info = state.packs.get(request.match_info["pack_id"])
+    info = state.packs.get(params.pack_id)
     template = None
     if info is not None:
-        template_id = request.match_info["template_id"]
+        template_id = params.template_id
         template = next((tp for tp in info.templates if tp.id == template_id), None)
     if template is None or template.thumbnail is None:
-        raise web.HTTPNotFound(
-            text=json.dumps({"error": "no such template thumbnail"}),
-            content_type="application/json",
-        )
+        raise EndpointError(404, "not-found", "no such template thumbnail")
     return _immutable_pack_response(
         request,
         template.thumbnail.digest,
@@ -3229,22 +3002,19 @@ def _doc_matches(
     return any(needle in value.lower() for value in values)
 
 
-async def handle_docs_list(request: web.Request) -> web.Response:
+async def handle_docs_list(request: web.Request, query: DocsQuery) -> web.Response:
     """Paged descriptors for pack-shipped node pages and guides."""
     state = request.app[STATE_KEY]
-    text = request.query.get("q", "")
-    kind = request.query.get("kind", "")
-    pack_filter = request.query.get("pack", "")
-    content_id = request.query.get("id", "")
+    text = query.q
+    kind = query.kind
+    pack_filter = query.pack
+    content_id = query.id
     if kind not in ("", "node", "guide"):
         raise _bad_request("'kind' must be 'node' or 'guide'")
-    try:
-        limit = min(200, max(1, int(request.query.get("limit", "50"))))
-    except ValueError:
-        raise _bad_request("'limit' must be an integer") from None
+    limit = min(200, max(1, query.limit))
     bound = {"q": text, "k": kind, "p": pack_filter, "i": content_id}
     after_id = ""
-    cursor = request.query.get("cursor")
+    cursor = query.cursor
     if cursor:
         after_id = decode_cursor(cursor, bound)[1]
 
@@ -3294,33 +3064,27 @@ def _immutable_pack_response(
     )
 
 
-async def handle_pack_doc_page(request: web.Request) -> web.Response:
+async def handle_pack_doc_page(request: web.Request, params: PackDigestParams) -> web.Response:
     page = _doc_by_digest(
         request.app[STATE_KEY],
-        request.match_info["pack_id"],
-        request.match_info["digest"],
+        params.pack_id,
+        params.digest,
         asset=False,
     )
     if not isinstance(page, PackDocPageAsset):
-        raise web.HTTPNotFound(
-            text=json.dumps({"error": "no such pack doc page"}),
-            content_type="application/json",
-        )
+        raise EndpointError(404, "not-found", "no such pack doc page")
     return _immutable_pack_response(request, page.digest, page.data, "text/markdown")
 
 
-async def handle_pack_doc_asset(request: web.Request) -> web.Response:
+async def handle_pack_doc_asset(request: web.Request, params: PackDigestParams) -> web.Response:
     asset = _doc_by_digest(
         request.app[STATE_KEY],
-        request.match_info["pack_id"],
-        request.match_info["digest"],
+        params.pack_id,
+        params.digest,
         asset=True,
     )
     if not isinstance(asset, PackDocAsset):
-        raise web.HTTPNotFound(
-            text=json.dumps({"error": "no such pack doc asset"}),
-            content_type="application/json",
-        )
+        raise EndpointError(404, "not-found", "no such pack doc asset")
     return _immutable_pack_response(request, asset.digest, asset.data, asset.media_type)
 
 
@@ -3338,95 +3102,21 @@ def _valid_locale_catalogs(state: ServerState, pack_id: str) -> tuple[PackLocale
     )
 
 
-async def handle_pack_locale_catalog(request: web.Request) -> web.Response:
-    digest = request.match_info["digest"]
+async def handle_pack_locale_catalog(
+    request: web.Request, params: PackDigestParams
+) -> web.Response:
+    digest = params.digest
     catalog = next(
         (
             item
-            for item in _valid_locale_catalogs(
-                request.app[STATE_KEY], request.match_info["pack_id"]
-            )
+            for item in _valid_locale_catalogs(request.app[STATE_KEY], params.pack_id)
             if item.digest == digest
         ),
         None,
     )
     if catalog is None:
-        raise web.HTTPNotFound(
-            text=json.dumps({"error": "no such pack locale catalog"}),
-            content_type="application/json",
-        )
+        raise EndpointError(404, "not-found", "no such pack locale catalog")
     return _immutable_pack_response(request, catalog.digest, catalog.data, "application/json")
-
-
-def _template_matches(template: PackTemplateAsset, text: str, tag_filter: str) -> bool:
-    if tag_filter and tag_filter not in template.tags:
-        return False
-    if text:
-        needle = text.lower()
-        hay = (
-            template.id,
-            template.name,
-            template.description,
-            *template.tags,
-        )
-        if not any(needle in value.lower() for value in hay):
-            return False
-    return True
-
-
-async def handle_templates_list(request: web.Request) -> web.Response:
-    """Query-first paged template index over every pack's shipped
-    templates. The frontend collection contract: listings own their
-    query (q= substring over id/name/description/tags, tag= exact tag,
-    pack= exact pack id), the cursor BINDS the query that minted it
-    (mismatch is a loud 400 via decode_cursor), and descriptors stay
-    kilobyte-scale - bodies ride the lazy per-pack endpoint. Order is
-    deterministic (pack id, then template id); the keyset cursor carries
-    the last row's qualified id, so pages stay stable as long as the
-    composition does. Asset requirements ride as pack-local ids that
-    clients join against the packs table's asset descriptors."""
-    state = request.app[STATE_KEY]
-    text = request.query.get("q", "")
-    tag_filter = request.query.get("tag", "")
-    pack_filter = request.query.get("pack", "")
-    try:
-        limit = min(200, max(1, int(request.query.get("limit", "50"))))
-    except ValueError:
-        raise web.HTTPBadRequest(
-            text=json.dumps({"error": "limit must be an integer"}),
-            content_type="application/json",
-        ) from None
-    bound = {"q": text, "t": tag_filter, "p": pack_filter}
-    after_id = ""
-    cursor = request.query.get("cursor")
-    if cursor:
-        after_id = decode_cursor(cursor, bound)[1]
-
-    # Collect-then-sort over the qualified "pack/template" id: the SAME
-    # key the cursor carries, so keyset resumption can never skip or
-    # repeat a row (iterating packs in dict-sorted order would disagree
-    # with qualified-string order for pack ids containing '-' or '.').
-    # The collection is composition-bounded and descriptors are tiny, so
-    # materializing the filtered set is cheap.
-    rows: list[tuple[str, str, PackTemplateAsset]] = []
-    for pack_id, info in state.packs.items():
-        if pack_filter and pack_id != pack_filter:
-            continue
-        for template in info.templates:
-            if not _template_matches(template, text, tag_filter):
-                continue
-            qualified = f"{pack_id}/{template.id}"
-            if after_id and qualified <= after_id:
-                continue
-            rows.append((qualified, pack_id, template))
-    rows.sort(key=lambda row: row[0])
-
-    wire: dict[str, object] = {
-        "templates": [template.descriptor(pack_id) for _, pack_id, template in rows[:limit]]
-    }
-    if len(rows) > limit:
-        wire["cursor"] = encode_cursor(bound, (0.0, rows[limit - 1][0]))
-    return web.json_response(wire)
 
 
 def _parse_previews(
@@ -3533,9 +3223,13 @@ async def _with_source_document(
     )
 
 
-async def handle_submit(request: web.Request) -> web.Response:
+async def handle_submit(
+    request: web.Request, payload: object, *, check_only: bool = False
+) -> web.Response:
     state = request.app[STATE_KEY]
-    body = await _json_body(request)
+    if not isinstance(payload, dict):
+        raise invalid_request("request body must be an object")
+    body = cast("dict[str, Any]", payload)
     principal = principal_for(request)
     scope = resolve_scope(
         principal,
@@ -3546,64 +3240,66 @@ async def handle_submit(request: web.Request) -> web.Response:
     client_id = body.get("clientId")
     job_id = body.get("jobId")
     if not isinstance(client_id, str) or not client_id:
-        raise _bad_request("'clientId' must be a non-empty string")
+        raise invalid_request("'clientId' must be a non-empty string")
     if not isinstance(job_id, str) or not job_id:
-        raise _bad_request("'jobId' must be a non-empty string")
+        raise invalid_request("'jobId' must be a non-empty string")
     raw_targets = body.get("targets")
     if (
         not isinstance(raw_targets, list)
         or not raw_targets
         or not all(isinstance(t, str) for t in cast(list[Any], raw_targets))
     ):
-        raise _bad_request("'targets' must be a non-empty list of node ids")
+        raise invalid_request("'targets' must be a non-empty list of node ids")
     targets = cast(list[str], raw_targets)
     priority = body.get("priority", 0)
     if not isinstance(priority, int) or isinstance(priority, bool):
-        raise _bad_request("'priority' must be an integer")
+        raise invalid_request("'priority' must be an integer")
     cache_enabled = body.get("cacheEnabled", True)
     if type(cache_enabled) is not bool:
-        raise _bad_request("'cacheEnabled' must be a boolean")
+        raise invalid_request("'cacheEnabled' must be a boolean")
+    image_storage_float16 = body.get("imageStorageFloat16", False)
+    if type(image_storage_float16) is not bool:
+        raise invalid_request("'imageStorageFloat16' must be a boolean")
     try:
         submitted_attention = (
             attention_policy_config_from_wire(body["attention"]) if "attention" in body else None
         )
     except (TypeError, ValueError) as exc:
-        raise _bad_request(f"'attention' is invalid: {exc}") from exc
+        raise invalid_request(f"'attention' is invalid: {exc}") from exc
     attention_config = submitted_attention or state.attention_default
-    try:
-        single_job_multi_gpu = (
-            single_job_multi_gpu_config_from_wire(body["singleJobMultiGpu"])
-            if "singleJobMultiGpu" in body
-            else None
+    if "singleJobMultiGpu" in body:
+        raise invalid_request(
+            "'singleJobMultiGpu' no longer selects worker processes. "
+            "Remove it and use workflow device preferences within the runner's GPU assignment."
         )
-    except (TypeError, ValueError) as exc:
-        raise _bad_request(f"'singleJobMultiGpu' is invalid: {exc}") from exc
     # Execution-opaque provenance (frontend contract 2026-07): the canonical
     # asset digest of the workflow document this job was compiled from.
     # Syntax-checked only - it never joins execution or cache identity, so
     # whether the asset exists is not this endpoint's business.
     source_document = body.get("sourceDocument", "")
     if not isinstance(source_document, str) or (source_document and not is_digest(source_document)):
-        raise _bad_request("'sourceDocument' must be a canonical asset digest ('blake3:<64 hex>')")
+        raise invalid_request(
+            "'sourceDocument' must be a canonical asset digest ('blake3:<64 hex>')"
+        )
     # The name the person sees for the workflow, kept for the run's record. Like
     # sourceDocument it never joins execution or cache identity.
     workflow_name = body.get("workflowName", "")
     if not isinstance(workflow_name, str) or len(workflow_name) > 1024:
-        raise _bad_request("'workflowName' must be a string of at most 1024 characters")
+        raise invalid_request("'workflowName' must be a string of at most 1024 characters")
     workflow_name = workflow_name.strip()
     export_snapshot = None
     if "exportSnapshot" in body:
         raw_snapshot = body["exportSnapshot"]
         if not isinstance(raw_snapshot, dict):
-            raise _bad_request("'exportSnapshot' must be an object")
+            raise invalid_request("'exportSnapshot' must be an object")
         snapshot_fields = cast("dict[str, object]", raw_snapshot)
         if set(snapshot_fields) - {"prompt", "extraPnginfo"}:
-            raise _bad_request("'exportSnapshot' has unknown fields")
+            raise invalid_request("'exportSnapshot' has unknown fields")
         prompt = snapshot_fields.get("prompt")
         extra_pnginfo = snapshot_fields.get("extraPnginfo")
         for field_name in ("prompt", "extraPnginfo"):
             if field_name in snapshot_fields and not isinstance(snapshot_fields[field_name], dict):
-                raise _bad_request(f"'exportSnapshot.{field_name}' must be an object")
+                raise invalid_request(f"'exportSnapshot.{field_name}' must be an object")
         export_snapshot = ExportSnapshot(
             prompt=cast("dict[str, object] | None", prompt),
             extra_pnginfo=cast("dict[str, object] | None", extra_pnginfo),
@@ -3611,19 +3307,19 @@ async def handle_submit(request: web.Request) -> web.Response:
     try:
         graph = graph_from_wire(body.get("graph"))
     except GraphWireError as exc:
-        raise _bad_request(str(exc)) from exc
+        raise invalid_request(str(exc)) from exc
     raw_placement = body.get("placement", {})
     if not isinstance(raw_placement, Mapping):
-        raise _bad_request("'placement' must be an object mapping node ids to worker names")
+        raise invalid_request("'placement' must be an object mapping node ids to worker names")
     if any(
         not isinstance(node_id, str) or not node_id or not isinstance(worker, str) or not worker
         for node_id, worker in cast("Mapping[object, object]", raw_placement).items()
     ):
-        raise _bad_request("'placement' keys and values must be non-empty strings")
+        raise invalid_request("'placement' keys and values must be non-empty strings")
     placement = dict(cast("Mapping[str, str]", raw_placement))
     raw_previews = body.get("previews")
     if "previews" in body and raw_previews is None:
-        raise _bad_request(
+        raise invalid_request(
             "'previews' must be an object with 'mode', optional 'nodes', and optional 'animation'"
         )
     previews = _parse_previews(
@@ -3632,7 +3328,7 @@ async def handle_submit(request: web.Request) -> web.Response:
         default_animation=state.preview_animation,
     )
     if isinstance(previews, str):
-        raise _bad_request(previews)
+        raise invalid_request(previews)
     library = request.app.get(LIBRARY_KEY)
     project = body.get("project", "default")
     from .projects import validate_project
@@ -3641,12 +3337,19 @@ async def handle_submit(request: web.Request) -> web.Response:
     asset_folders = _project_asset_folders(library, project)
     parsed = parse_asset_consent(body)
     if isinstance(parsed, str):
-        raise _bad_request(parsed)
+        raise invalid_request(parsed)
     consented, hinted_sources = parsed
+    if check_only and (consented or hinted_sources):
+        raise invalid_request("workflow checks cannot acquire assets")
+
+    observations_recovered = False
+    verified_local_digests: set[str] = set()
+    acquired_any_assets = False
 
     async def preflight_assets(
         referenced: Mapping[str, str], graph: Graph
     ) -> list[dict[str, object]]:
+        nonlocal observations_recovered, acquired_any_assets
         # Selectable model inputs and defaults are never downloaded during submission.
         models = (
             graph_model_assets(graph, execution.schemas) if execution.schemas is not None else {}
@@ -3654,27 +3357,43 @@ async def handle_submit(request: web.Request) -> web.Response:
         referenced = {**{digest: name for digest, (name, _kind) in models.items()}, **referenced}
         if not referenced:
             return []
+        unchecked = {
+            digest: name
+            for digest, name in referenced.items()
+            if digest not in verified_local_digests
+        }
+        if not unchecked:
+            return []
         resolve_scope(principal, "assets:read", scope)
         if library is None:
-            for digest in referenced:
+            for digest in unchecked:
                 await require_asset_read(request, digest, scope=scope)
+            verified_local_digests.update(unchecked)
             return []
-        await run_media_publication(
-            library, lambda library=library: recover_asset_observations(library)
-        )
+        if not observations_recovered:
+            await run_media_publication(
+                library, lambda library=library: recover_asset_observations(library)
+            )
+            observations_recovered = True
         acquired_kinds: set[str] = set()
         plan = await asyncio.to_thread(
             asset_preflight,
             library,
-            referenced,
+            unchecked,
             consented,
             hinted_sources,
             scope=scope,
             project=project,
             acquired_kinds=acquired_kinds,
-            model_kinds={digest: kind for digest, (_name, kind) in models.items()},
+            model_kinds={
+                digest: kind for digest, (_name, kind) in models.items() if digest in unchecked
+            },
         )
+        if acquired_kinds:
+            acquired_any_assets = True
         announce_asset_kinds(request.app, acquired_kinds)
+        if not plan:
+            verified_local_digests.update(unchecked)
         return plan
 
     fingerprint_payload: dict[str, object] = {
@@ -3712,12 +3431,10 @@ async def handle_submit(request: web.Request) -> web.Response:
         }
     if submitted_attention is not None and submitted_attention != state.attention_default:
         fingerprint_payload["attention"] = attention_policy_config_to_wire(submitted_attention)
-    if single_job_multi_gpu is not None:
-        fingerprint_payload["singleJobMultiGpu"] = single_job_multi_gpu_config_to_wire(
-            single_job_multi_gpu
-        )
     if not cache_enabled:
         fingerprint_payload["cacheEnabled"] = False
+    if image_storage_float16:
+        fingerprint_payload["imageStorageFloat16"] = True
     fingerprint = hashlib.sha256(
         json.dumps(
             fingerprint_payload,
@@ -3727,22 +3444,18 @@ async def handle_submit(request: web.Request) -> web.Response:
     ).hexdigest()
     async with state.job_admission(client_id, job_id):
         existing = state.queue.get(client_id, job_id)
-        if existing is not None and existing.state not in TERMINAL_STATES:
+        if not check_only and existing is not None and existing.state not in TERMINAL_STATES:
             if (
-                existing.principal_id != principal.principal_id
+                existing.authority_id != principal.authority_id
                 or existing.fingerprint != fingerprint
             ):
-                return web.json_response(
-                    {
-                        "error": "job-key-in-use",
-                        "message": (
-                            f"job key {existing.key} is in use by {existing.state} job "
-                            "with different content"
-                        ),
-                        "clientId": client_id,
-                        "jobId": job_id,
-                    },
-                    status=409,
+                raise EndpointError(
+                    409,
+                    "job-key-in-use",
+                    f"job key {existing.key} is in use by {existing.state} job "
+                    "with different content",
+                    clientId=client_id,
+                    jobId=job_id,
                 )
             wire = job_to_wire(
                 existing,
@@ -3756,23 +3469,22 @@ async def handle_submit(request: web.Request) -> web.Response:
         try:
             graph = migrate_node_replacements(graph, execution.schemas)
         except ValueError as exc:
-            return web.json_response({"error": "node-replacement", "message": str(exc)}, status=400)
+            raise EndpointError(400, "node-replacement", str(exc)) from exc
         lowered = lower_selectors(graph, targets, execution.schemas)
         if lowered.problems:
-            return web.json_response(
-                {
-                    "error": "selector-lowering",
-                    "problems": [
-                        {
-                            "code": p.code,
-                            "message": p.message,
-                            "nodeId": p.node_id,
-                            **({"inputId": p.input_id} if p.input_id else {}),
-                        }
-                        for p in lowered.problems
-                    ],
-                },
-                status=400,
+            raise EndpointError(
+                400,
+                "selector-lowering",
+                lowered.problems[0].message,
+                problems=[
+                    {
+                        "code": p.code,
+                        "message": p.message,
+                        "nodeId": p.node_id,
+                        **({"inputId": p.input_id} if p.input_id else {}),
+                    }
+                    for p in lowered.problems
+                ],
             )
         try:
             state.validate_placement(
@@ -3781,17 +3493,19 @@ async def handle_submit(request: web.Request) -> web.Response:
                 submitted_graph=graph,
             )
         except ValueError as exc:
-            raise _bad_request(str(exc)) from exc
+            raise invalid_request(str(exc)) from exc
         graph = lowered.graph
         targets = list(lowered.targets)
         # Facts and FILE_3D binding read source bytes, so admission must precede both.
         try:
             referenced = graph_asset_names(graph, execution.schemas, allow_local=allow_local)
         except AssetError as error:
-            raise _bad_request(str(error)) from error
+            raise invalid_request(str(error)) from error
         early_plan = await preflight_assets(referenced, graph)
         if early_plan:
-            return web.json_response({"error": "assets-missing", "assets": early_plan}, status=409)
+            raise EndpointError(
+                409, "assets-missing", "Required assets are unavailable.", assets=early_plan
+            )
         file_facts: dict[str, Mapping[str, object]] = {}
         if library is not None:
             for digest, name in referenced.items():
@@ -3820,12 +3534,12 @@ async def handle_submit(request: web.Request) -> web.Response:
                     bind_model_names, graph, execution.schemas, library, allow_local=allow_local
                 )
             except (AssetError, OSError, ValueError) as error:
-                raise _bad_request(str(error)) from error
+                raise invalid_request(str(error)) from error
         if missing_names:
-            return web.json_response(
-                {"error": "assets-missing", "assets": missing_names}, status=409
+            raise EndpointError(
+                409, "assets-missing", "Required assets are unavailable.", assets=missing_names
             )
-        execution = state.place_execution(execution, placement)
+        execution = state.place_execution(execution, placement, graph)
         if (remote_model_needs := execution.remote_model_needs) is not None and hinted_sources:
             source_hints = {digest: tuple(urls) for digest, urls in hinted_sources.items()}
 
@@ -3855,10 +3569,7 @@ async def handle_submit(request: web.Request) -> web.Response:
             except ProviderResolutionError as exc:
                 return _provider_resolution_response(exc)
             except ValueError as exc:
-                return web.json_response(
-                    {"error": "vision-provider-unavailable", "message": str(exc)},
-                    status=400,
-                )
+                raise EndpointError(400, "vision-provider-unavailable", str(exc)) from exc
         compiled_graph = None
         if execution.graph_compiler_registry.contributions:
             try:
@@ -3868,10 +3579,7 @@ async def handle_submit(request: web.Request) -> web.Response:
                     execution=execution,
                 )
             except GraphCompileError as exc:
-                return web.json_response(
-                    {"error": exc.code, "message": str(exc)},
-                    status=400,
-                )
+                raise EndpointError(400, exc.code, str(exc)) from exc
             preflight_graph = compiled_graph.graph
             if execution.resolve_providers is not None:
                 try:
@@ -3879,10 +3587,7 @@ async def handle_submit(request: web.Request) -> web.Response:
                 except ProviderResolutionError as exc:
                     return _provider_resolution_response(exc)
                 except ValueError as exc:
-                    return web.json_response(
-                        {"error": "vision-provider-unavailable", "message": str(exc)},
-                        status=400,
-                    )
+                    raise EndpointError(400, "vision-provider-unavailable", str(exc)) from exc
                 compiled_graph = CompiledGraph(
                     preflight_graph,
                     compiled_graph.targets,
@@ -3900,18 +3605,23 @@ async def handle_submit(request: web.Request) -> web.Response:
                 execution.schemas,
                 placement,
             )
-        except SecretStoreError:
-            return web.json_response(
-                {"error": "secrets-unavailable", "message": "Cannot check secrets. Try again"},
-                status=503,
-                headers={"Cache-Control": "no-store"},
+        except SecretStoreError as error:
+            failure = EndpointError(
+                503,
+                "secrets-unavailable",
+                "Cannot check secrets. Try again",
             )
+            failure.headers = {"Cache-Control": "no-store"}
+            raise failure from error
         if secret_problems:
-            return web.json_response(
-                {"error": "secrets-not-ready", "problems": secret_problems},
-                status=409,
-                headers={"Cache-Control": "no-store"},
+            failure = EndpointError(
+                409,
+                "secrets-not-ready",
+                "Required secrets are unavailable.",
+                problems=secret_problems,
             )
+            failure.headers = {"Cache-Control": "no-store"}
+            raise failure
         pending = [("", preflight_graph)]
         while pending:
             prefix, level = pending.pop()
@@ -3920,15 +3630,11 @@ async def handle_submit(request: web.Request) -> web.Response:
                 if isinstance(node, RegionNode):
                     pending.append((path, node.body))
                 elif reason := execution.node_unavailability.get(node.node_type):
-                    return web.json_response(
-                        {
-                            "error": "node-unavailable",
-                            "message": reason,
-                            "problems": [
-                                {"code": "node-unavailable", "message": reason, "nodeId": path}
-                            ],
-                        },
-                        status=400,
+                    raise EndpointError(
+                        400,
+                        "node-unavailable",
+                        reason,
+                        problems=[{"code": "node-unavailable", "message": reason, "nodeId": path}],
                     )
         if execution.resident_topology is not None:
             assert execution.schemas is not None
@@ -3936,21 +3642,19 @@ async def handle_submit(request: web.Request) -> web.Response:
                 preflight_graph, execution.schemas, execution.placement_worker
             )
             if residency_problems:
-                return web.json_response(
-                    {
-                        "error": "resident-process-boundary",
-                        "message": residency_problems[0].message,
-                        "problems": [
-                            {
-                                "code": problem.code,
-                                "message": problem.message,
-                                "nodeId": problem.node_id,
-                                "inputId": problem.input_id,
-                            }
-                            for problem in residency_problems
-                        ],
-                    },
-                    status=400,
+                raise EndpointError(
+                    400,
+                    "resident-process-boundary",
+                    residency_problems[0].message,
+                    problems=[
+                        {
+                            "code": problem.code,
+                            "message": problem.message,
+                            "nodeId": problem.node_id,
+                            "inputId": problem.input_id,
+                        }
+                        for problem in residency_problems
+                    ],
                 )
         if library is not None:
             with use_asset_folders(asset_folders):
@@ -3959,14 +3663,17 @@ async def handle_submit(request: web.Request) -> web.Response:
                     preflight_graph,
                     execution.schemas,
                     library,
-                    principal.principal_id,
+                    principal.authority_id,
                     execution.remote_model_needs(preflight_graph)
                     if execution.remote_model_needs is not None
                     else (),
                 )
             if license_problems:
-                return web.json_response(
-                    {"error": "model-license-required", "models": license_problems}, status=409
+                raise EndpointError(
+                    409,
+                    "model-license-required",
+                    "Required model licenses need approval.",
+                    models=license_problems,
                 )
         remote_provider_digests = frozenset[str]()
         remote_provider_plan: list[dict[str, object]] = []
@@ -3996,7 +3703,7 @@ async def handle_submit(request: web.Request) -> web.Response:
                 preflight_graph, execution.schemas, allow_local=allow_local
             )
         except AssetError as error:
-            raise _bad_request(str(error)) from error
+            raise invalid_request(str(error)) from error
         if library is not None:
             # Node-declared requirements ([[pack.assets]] nodes = [...]): a
             # fixed internal model a node type needs joins the preflight set
@@ -4036,25 +3743,30 @@ async def handle_submit(request: web.Request) -> web.Response:
                 seen_missing.add(digest)
             missing_assets.append(entry)
         if missing_assets:
-            return web.json_response(
-                {"error": "assets-missing", "assets": missing_assets}, status=409
+            raise EndpointError(
+                409, "assets-missing", "Required assets are unavailable.", assets=missing_assets
             )
-        if library is not None:
+        if library is not None and (acquired_any_assets or consented):
             with use_asset_folders(asset_folders):
                 license_problems = await asyncio.to_thread(
                     model_license_problems,
                     preflight_graph,
                     execution.schemas,
                     library,
-                    principal.principal_id,
+                    principal.authority_id,
                     execution.remote_model_needs(preflight_graph)
                     if execution.remote_model_needs is not None
                     else (),
                 )
             if license_problems:
-                return web.json_response(
-                    {"error": "model-license-required", "models": license_problems}, status=409
+                raise EndpointError(
+                    409,
+                    "model-license-required",
+                    "Required model licenses need approval.",
+                    models=license_problems,
                 )
+        if check_only:
+            return web.json_response({"checked": True, "targets": targets})
         export_snapshot = await _with_source_document(
             request, library, export_snapshot, source_document, scope
         )
@@ -4064,7 +3776,7 @@ async def handle_submit(request: web.Request) -> web.Response:
             secret_deployment_allowed=principal.is_operator or principal.allows("secrets:use"),
         )
         if await validate_project(request, project) != project_uid:
-            raise _bad_request("project is unavailable")
+            raise invalid_request("project is unavailable")
         try:
             job = state.queue.submit(
                 client_id,
@@ -4077,6 +3789,7 @@ async def handle_submit(request: web.Request) -> web.Response:
                 project_uid=project_uid,
                 principal_id=principal.principal_id,
                 principal_kind=principal.kind,
+                owner_id=principal.owner_id,
                 source_document=source_document,
                 workflow_name=workflow_name,
                 export_snapshot=export_snapshot,
@@ -4085,107 +3798,36 @@ async def handle_submit(request: web.Request) -> web.Response:
                 compiled_graph=compiled_graph,
                 previews=previews,
                 attention_config=attention_config,
-                single_job_multi_gpu=single_job_multi_gpu,
                 cache_enabled=cache_enabled,
                 automatic=automatic,
                 corrected=corrected,
+                image_storage_float16=image_storage_float16,
             )
         except JobGraphAdmissionError as exc:
-            return web.json_response(
-                {"error": "selector-admission", "message": str(exc)},
-                status=400,
-            )
+            raise EndpointError(400, "selector-admission", str(exc)) from exc
         return web.json_response(
             job_to_wire(job, None, state.engine.registry),
             status=202,
         )
 
 
-async def handle_job_status(request: web.Request) -> web.Response:
-    state = request.app[STATE_KEY]
-    job = state.queue.get(request.match_info["client_id"], request.match_info["job_id"])
-    if job is None or not principal_for(request).allows_in(job.scope, "jobs:read"):
-        raise web.HTTPNotFound(
-            text=json.dumps({"error": "no such job"}), content_type="application/json"
-        )
-    return web.json_response(
-        job_to_wire(
-            job,
-            state.node_states(job.run_id),
-            state.engine.registry,
-        )
-    )
+class _ResidentValueGone(Exception):
+    """The worker that held a value no longer has it."""
 
 
-def _job_by_ref(
-    state: ServerState,
-    job_ref: str,
-    *,
-    principal: Principal | None = None,
-    preserve_keyed_route: bool = False,
-) -> Job:
-    job = state.queue.job_for_run(job_ref)
-    if job is None and preserve_keyed_route:
-        # `/api/jobs/by-ref/{jobRef}` overlaps the pre-existing keyed route
-        # for clientId="by-ref". Preserve those legacy keys when the segment
-        # does not resolve as a global reference.
-        job = state.queue.get("by-ref", job_ref)
-    if job is None or (principal is not None and not principal.allows_in(job.scope, "jobs:read")):
-        raise web.HTTPNotFound(
-            text=json.dumps({"error": "no such job"}), content_type="application/json"
-        )
-    return job
-
-
-async def handle_job_status_by_ref(request: web.Request) -> web.Response:
-    state = request.app[STATE_KEY]
-    job = _job_by_ref(
-        state,
-        request.match_info["job_ref"],
-        principal=principal_for(request),
-        preserve_keyed_route=True,
-    )
-    return web.json_response(
-        job_to_wire(
-            job,
-            state.node_states(job.run_id),
-            state.engine.registry,
-        )
-    )
-
-
-async def handle_job_events(request: web.Request) -> web.Response:
-    state = request.app[STATE_KEY]
-    job = _job_by_ref(state, request.match_info["job_ref"], principal=principal_for(request))
-    raw_after = request.query.get("after", "0")
-    if not raw_after.isdigit():
-        return web.json_response({"error": "after must be a non-negative integer"}, status=400)
-    after = int(raw_after)
-    events = state.replay_events(job.run_id, after)
-    if events is None:
-        return web.json_response({"error": "resync-required"}, status=410)
-    return web.json_response({"events": events, "latestSeq": state.latest_seq(job.run_id)})
-
-
-def _value_unavailable(status: int, reason: str, message: str) -> web.Response:
+def _value_unavailable(status: int, reason: str, message: str) -> Never:
     """The peek contract's safety half (DESIGN 3.5): a value that cannot be
     served resolves to a structured refusal - never silently to a
     different/newer value."""
-    return web.json_response(
-        {"available": False, "reason": reason, "error": message}, status=status
-    )
+    raise EndpointError(status, reason, message, available=False, reason=reason)
 
 
-def _rendition_problem(status: int, reason: str, message: str) -> web.Response:
-    return web.json_response(
-        {"available": False, "reason": reason, "error": message},
-        status=status,
-        content_type="application/problem+json",
-    )
+def _rendition_problem(status: int, reason: str, message: str) -> Never:
+    raise EndpointError(status, reason.replace("_", "-"), message, available=False, reason=reason)
 
 
-async def handle_value(request: web.Request) -> web.Response:
-    """GET /api/values - completed-run output value retrieval (DESIGN 3.5).
+async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Response:
+    """GET /api/values - finished node output retrieval (DESIGN 3.5).
 
     Query: clientId, jobId, nodeId (runtime id, region iteration paths
     included), outputId; optional element (comma-separated list indices),
@@ -4199,30 +3841,24 @@ async def handle_value(request: web.Request) -> web.Response:
     reported - which is content-derived, so it can only yield the exact
     value this run saw, or nothing."""
     state = request.app[STATE_KEY]
-    query = request.rel_url.query
-    missing = [p for p in ("clientId", "jobId", "nodeId", "outputId") if p not in query]
-    if missing:
-        raise _bad_request(f"missing query parameter(s): {', '.join(missing)}")
-    node_id = query["nodeId"]
-    output_id = query["outputId"]
+    node_id = query.node_id
+    output_id = query.output_id
 
-    job = state.queue.get(query["clientId"], query["jobId"])
+    job = state.queue.get(query.client_id, query.job_id)
     if job is None or not principal_for(request).allows_in(job.scope, "jobs:read"):
         return _value_unavailable(404, "unknown-job", "no such job")
-    if job.state not in TERMINAL_STATES:
-        # Frozen-view contract: peek serves finished runs. Live values ride
-        # the event stream; serving a mid-run snapshot here would blur the
-        # "exact value this run saw" guarantee while states still mutate.
-        return _value_unavailable(
-            409, "not-complete", f"job is {job.state}; values are served once terminal"
-        )
 
     outputs: Mapping[str, Value] | None = None
     if job.result is not None and node_id in job.result.outputs:
         outputs = job.result.outputs[node_id]
     else:
+        # Only node_finished and node_cached publish a run-scoped key.
         cache_key = state.run_cache_key(job.run_id, node_id)
         if cache_key is None:
+            if job.state not in TERMINAL_STATES and state.node_states(job.run_id).get(
+                node_id
+            ) not in {"completed", "cached"}:
+                return _value_unavailable(409, "not-complete", "node output is not available yet")
             return _value_unavailable(
                 404,
                 "not-retained",
@@ -4239,13 +3875,13 @@ async def handle_value(request: web.Request) -> web.Response:
     offer = job.result_offers.get(node_id, {}).get(output_id)
 
     element_path: list[int] = []
-    for index_text in [e for e in query.get("element", "").split(",") if e]:
+    for index_text in [e for e in query.element.split(",") if e]:
         try:
             index = int(index_text)
         except ValueError:
             # Malformed query, not a data condition: 400 regardless of what
             # the value turned out to be.
-            raise _bad_request(f"element indices must be integers: {index_text!r}") from None
+            raise invalid_request(f"element indices must be integers: {index_text!r}") from None
         children = list_children(value)
         if children is None:
             return _value_unavailable(404, "bad-element", f"{value.type_id} is not a list")
@@ -4258,8 +3894,20 @@ async def handle_value(request: web.Request) -> web.Response:
         value = children[index]
         element_path.append(index)
 
+    if any(isinstance(leaf.payload, DetachedPayload) for leaf in iter_value_tree(value)):
+        # The job kept this output's description; the cache owns the value.
+        cache_key = state.run_cache_key(job.run_id, node_id)
+        retained = await state.engine.cache.get(cache_key) if cache_key is not None else None
+        held = retained.get(output_id) if retained is not None else None
+        for index in element_path:
+            children = list_children(held) if held is not None else None
+            held = children[index] if children is not None and index < len(children) else None
+        if held is None or held.fingerprint != value.fingerprint:
+            return _value_unavailable(410, "evicted", f"outputs of node {node_id!r} were evicted")
+        value = held
+
     registry = state.engine.registry
-    kind = query.get("rendition")
+    kind = query.rendition
     renditions: list[tuple[Any, str]] = []
     for rendition_spec in registry.renditions_of(value.type_id):
         try:
@@ -4305,23 +3953,15 @@ async def handle_value(request: web.Request) -> web.Response:
         None,
     )
     if spec is None:
-        return web.json_response(
-            {
-                "available": False,
-                "reason": "no-rendition",
-                "error": f"{value.type_id} has no rendition {kind!r}",
-                "renditions": [s.kind for s, _mime in renditions],
-            },
-            status=406,
+        raise EndpointError(
+            406,
+            "no-rendition",
+            f"{value.type_id} has no rendition {kind!r}",
+            available=False,
+            reason="no-rendition",
+            renditions=[s.kind for s, _mime in renditions],
         )
-    request_parameters = set(query) - {
-        "clientId",
-        "jobId",
-        "nodeId",
-        "outputId",
-        "element",
-        "rendition",
-    }
+    request_parameters = set(query.parameters)
     unsupported = request_parameters - set(spec.parameters)
     if unsupported:
         return _rendition_problem(
@@ -4331,13 +3971,34 @@ async def handle_value(request: web.Request) -> web.Response:
         )
     raw_parameters: dict[str, str] = {}
     for name in spec.parameters:
-        values = query.getall(name, [])
+        values = query.parameters.get(name, [])
         if len(values) > 1:
             return _rendition_problem(
                 400, "invalid_rendition_request", f"rendition parameter {name!r} is repeated"
             )
         if values:
             raw_parameters[name] = values[0]
+
+    def unavailable(error: RenditionUnavailable) -> web.Response:
+        if value.type_id == VIDEO_TYPE and spec.kind == "preview":
+            state.on_engine_event(
+                EngineEvent(
+                    "node_event",
+                    job.run_id,
+                    node_id,
+                    {
+                        "name": "log",
+                        "data": {
+                            "level": "info",
+                            "logOnly": True,
+                            "ts": time.time(),
+                            "message": f"Video preview {output_id}{element_path}: {error}",
+                        },
+                    },
+                )
+            )
+        return _rendition_problem(404, "rendition_unavailable", str(error))
+
     try:
         _mime, normalized_parameters = await registry.resolve_rendition(
             spec,
@@ -4347,7 +4008,7 @@ async def handle_value(request: web.Request) -> web.Response:
     except InvalidRenditionRequest as error:
         return _rendition_problem(400, "invalid_rendition_request", str(error))
     except RenditionUnavailable as error:
-        return _rendition_problem(404, "rendition_unavailable", str(error))
+        return unavailable(error)
     # Immutable responses require the version in the URL; ETag alone cannot
     # rotate a fresh immutable cache entry. Kind/default aliases revalidate.
     etag_value = spec.cache_key(value.fingerprint, normalized_parameters)
@@ -4378,12 +4039,38 @@ async def handle_value(request: web.Request) -> web.Response:
         )
     cacheable_thumbnail = not document_rendition and spec.kind in ("png", "frame", "poster")
 
-    async def _render_value() -> Rendition:
+    async def _produce_value() -> Rendition:
+        # A value still resident in a worker is read for this request only,
+        # so the worker keeps it and its next consumer there takes no copy.
+        readable = value
+        if isinstance(value.payload, EncodedPayload):
+            try:
+                payload = await value.payload.readable_here_async()
+            except UnresolvablePayload as error:
+                raise _ResidentValueGone(str(error)) from error
+            if payload is not value.payload:
+                readable = replace(value, payload=payload)
         if spec.render_async is not None:
-            return await registry.render_async(value, spec.kind, normalized_parameters or None)
-        return await asyncio.to_thread(
-            registry.render, value, spec.kind, normalized_parameters or None
+            return await registry.render_async(readable, spec.kind, normalized_parameters or None)
+        return await run_owned_thread(
+            lambda: registry.render(readable, spec.kind, normalized_parameters or None)
         )
+
+    async def _render_value() -> Rendition:
+        if value.type_id != VIDEO_TYPE:
+            return await _produce_value()
+
+        async def produce() -> Rendition:
+            if library is None:
+                return await _produce_value()
+            from dinkster_assets.scratch import hold_produced_vault
+
+            # The producer, not its first HTTP reader, owns borrowed sources.
+            with contextlib.closing(hold_produced_vault(library.vault.root)):
+                async with library.video_rendition_slots:
+                    return await _produce_value()
+
+        return await read_media(request, state.media_reads, etag_value, produce)
 
     try:
         if library is None:
@@ -4462,19 +4149,20 @@ async def handle_value(request: web.Request) -> web.Response:
     except InvalidRenditionRequest as error:
         return _rendition_problem(400, "invalid_rendition_request", str(error))
     except RenditionUnavailable as error:
-        return _rendition_problem(404, "rendition_unavailable", str(error))
+        return unavailable(error)
     except (AssetError, InvalidDocument):
         return _rendition_problem(404, "rendition_unavailable", "rendition source is unavailable")
+    except _ResidentValueGone:
+        return _value_unavailable(410, "evicted", f"outputs of node {node_id!r} were evicted")
     except UnresolvablePayload:
-        return web.json_response(
-            {
-                "available": False,
-                "reason": "type-not-loadable",
-                "error": f"{value.type_id} is not loadable in this process "
-                "(pack type registered only in an isolated worker)",
-            },
-            status=406,
-        )
+        raise EndpointError(
+            406,
+            "type-not-loadable",
+            f"{value.type_id} is not loadable in this process "
+            "(pack type registered only in an isolated worker)",
+            available=False,
+            reason="type-not-loadable",
+        ) from None
     if not_modified:
         return web.Response(
             status=304,
@@ -4506,145 +4194,12 @@ async def handle_value(request: web.Request) -> web.Response:
     )
 
 
-async def handle_cancel(request: web.Request) -> web.Response:
+async def handle_events(request: web.Request, *, query: EventsQuery) -> web.WebSocketResponse:
     state = request.app[STATE_KEY]
-    principal = principal_for(request)
-    job = state.queue.get(request.match_info["client_id"], request.match_info["job_id"])
-    if job is None or not (
-        principal.allows_in(job.scope, "jobs:read")
-        and principal.allows_in(job.scope, "jobs:cancel")
-    ):
-        raise web.HTTPNotFound(
-            text=json.dumps({"error": "no such job"}), content_type="application/json"
-        )
-    job = state.queue.cancel(job.key.client_id, job.key.job_id)
-    assert job is not None
-    return web.json_response(
-        job_to_wire(
-            job,
-            state.node_states(job.run_id),
-            state.engine.registry,
-        )
-    )
-
-
-async def handle_cancel_by_ref(request: web.Request) -> web.Response:
-    state = request.app[STATE_KEY]
-    job = _job_by_ref(
-        state,
-        request.match_info["job_ref"],
-        principal=principal_for(request),
-        preserve_keyed_route=True,
-    )
-    if not principal_for(request).allows_in(job.scope, "jobs:cancel"):
-        raise web.HTTPNotFound(
-            text=json.dumps({"error": "no such job"}), content_type="application/json"
-        )
-    cancelled = state.queue.cancel(job.key.client_id, job.key.job_id)
-    assert cancelled is job
-    return web.json_response(
-        job_to_wire(
-            job,
-            state.node_states(job.run_id),
-            state.engine.registry,
-        )
-    )
-
-
-async def handle_jobs_list(request: web.Request) -> web.Response:
-    state = request.app[STATE_KEY]
-    client_id = request.query.get("clientId")  # absent -> every client's jobs
-    jobs = state.queue.jobs(client_id)
-    principal = principal_for(request)
-    return web.json_response(
-        {
-            "jobs": [
-                job_to_wire(
-                    job,
-                    None,
-                    state.engine.registry,
-                )
-                for job in jobs
-                if principal.allows_in(job.scope, "jobs:read")
-            ]
-        }
-    )
-
-
-def _queue_wire(state: ServerState) -> dict[str, object]:
-    status = state.queue.status()
-    status["queued"] = [
-        job_to_wire(
-            job,
-            None,
-            state.engine.registry,
-        )
-        for job in state.queue.pending()
-    ]
-    status["running"] = [
-        job_to_wire(
-            job,
-            None,
-            state.engine.registry,
-        )
-        for job in state.queue.running()
-    ]
-    return status
-
-
-def _publish_queue_state(state: ServerState) -> None:
-    # Control-state changes are rare and load-bearing (a paused queue that
-    # looks live is a support ticket): broadcast, never shed.
-    wire: dict[str, object] = {"type": "queue_state"}
-    wire.update(state.queue.status())
-    state.hub.publish(wire, client_id=None, droppable=False)
-
-
-async def handle_queue_idle(request: web.Request) -> web.Response:
-    queue = request.app[STATE_KEY].queue
-    return web.json_response({"idle": not queue.pending() and not queue.running()})
-
-
-async def handle_queue_status(request: web.Request) -> web.Response:
-    return web.json_response(_queue_wire(request.app[STATE_KEY]))
-
-
-async def handle_queue_pause(request: web.Request) -> web.Response:
-    state = request.app[STATE_KEY]
-    state.queue.pause()
-    _publish_queue_state(state)
-    return web.json_response(state.queue.status())
-
-
-async def handle_queue_resume(request: web.Request) -> web.Response:
-    state = request.app[STATE_KEY]
-    try:
-        state.queue.resume()
-    except RuntimeError as exc:
-        return web.json_response({"error": str(exc)}, status=409)
-    _publish_queue_state(state)
-    return web.json_response(state.queue.status())
-
-
-async def handle_queue_clear(request: web.Request) -> web.Response:
-    state = request.app[STATE_KEY]
-    body = await _json_body(request) if request.can_read_body else {}
-    client_id = body.get("clientId")
-    if client_id is not None and (not isinstance(client_id, str) or not client_id):
-        raise _bad_request("'clientId' must be a non-empty string when present")
-    cleared = state.queue.clear(client_id)
-    # Each cleared job already emitted its cancelled job_state transition.
-    return web.json_response(
-        {"cleared": [{"clientId": j.key.client_id, "jobId": j.key.job_id} for j in cleared]}
-    )
-
-
-async def handle_events(request: web.Request) -> web.WebSocketResponse:
-    state = request.app[STATE_KEY]
-    client_id = request.query.get("clientId")  # absent -> observe all clients
+    client_id = query.client_id  # absent -> observe all clients
     ws = web.WebSocketResponse(
         heartbeat=30,
-        max_msg_size=ENGINE_EVENT_FRAME_LIMIT_BYTES,
+        max_msg_size=ENGINE_EVENT_FRAME_LIMIT_BYTES + 1,
     )
     await ws.prepare(request)
 
@@ -4675,7 +4230,10 @@ async def handle_events(request: web.Request) -> web.WebSocketResponse:
             except TimeoutError:
                 continue
             if event is None:
-                break
+                await ws.close(
+                    code=sub.close_code, message=b"event stream closed; recover job state"
+                )
+                return
             principal = principal_for(request)
             if not principal.allows("jobs:read"):
                 await ws.close(
@@ -4715,7 +4273,7 @@ async def handle_events(request: web.Request) -> web.WebSocketResponse:
     return ws
 
 
-def _lease_wire(lease: Lease) -> dict[str, object]:
+def lease_wire(lease: Lease) -> dict[str, object]:
     return {
         "reservationId": lease.lease_id,
         "device": lease.device,
@@ -4724,69 +4282,7 @@ def _lease_wire(lease: Lease) -> dict[str, object]:
     }
 
 
-def _governed(state: ServerState) -> tuple[MemoryGovernor, LeaseBroker]:
-    """The coordination endpoints exist only on governed instances; a peer
-    probing an ungoverned one gets a clean 409, never a pretend-yes."""
-    if state.governor is None or state.leases is None:
-        raise web.HTTPConflict(
-            text=json.dumps({"error": "this instance runs ungoverned"}),
-            content_type="application/json",
-        )
-    return state.governor, state.leases
-
-
-async def _json_body(request: web.Request) -> dict[str, Any]:
-    try:
-        raw = cast(object, await request.json())
-    except json.JSONDecodeError as exc:
-        raise _bad_request(f"invalid JSON: {exc}") from exc
-    if not isinstance(raw, dict):
-        raise _bad_request("request body must be an object")
-    return cast(dict[str, Any], raw)
-
-
-def _require_device(body: Mapping[str, Any]) -> str:
-    device = body.get("device")
-    if not isinstance(device, str) or not device:
-        raise _bad_request("'device' must be a non-empty string")
-    return device
-
-
-def _require_bytes(body: Mapping[str, Any], key: str = "bytes") -> int:
-    nbytes = body.get(key)
-    if isinstance(nbytes, bool) or not isinstance(nbytes, int) or nbytes < 0:
-        raise _bad_request(f"'{key}' must be a non-negative integer")
-    return nbytes
-
-
-def _optional_seconds(body: Mapping[str, Any], key: str) -> float | None:
-    value = body.get(key)
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
-        raise _bad_request(f"'{key}' must be a positive number of seconds")
-    return float(value)
-
-
-def _item_wire(item: ConsumerItem) -> dict[str, object]:
-    wire: dict[str, object] = {
-        "itemId": item.item_id,
-        "displayName": item.display_name,
-        "bytesByResidency": dict(item.bytes_by_residency),
-    }
-    if item.in_use is not None:
-        wire["inUse"] = item.in_use
-    if item.pages is not None:
-        # Geometry travels with the data: no client hardcodes a page size.
-        wire["pages"] = {
-            "pageBytes": item.pages.page_bytes,
-            "pageCount": item.pages.page_count,
-            "flags": list(item.pages.flags),
-        }
-    return wire
-
-
-def _memory_status_payload(state: ServerState) -> dict[str, object]:
+def memory_status_payload(state: ServerState) -> dict[str, object]:
     """The instance's memory picture: one shape for the HTTP endpoint and
     the pushed memory_status event, so a memory panel (live allocation
     visualization, DESIGN 3.10 telemetry) renders either without caring
@@ -4800,13 +4296,46 @@ def _memory_status_payload(state: ServerState) -> dict[str, object]:
         # runs ungoverned - honest, not a placeholder.
         "memoryGovernor": governor_status,
         "acceleratorPolicy": _accelerator_policy_payload(state, governor_status),
+        "ramHeadroom": _ram_headroom_payload(state.governor),
+        "executionCache": _execution_cache_payload(state),
         # Live cross-instance leases, TTLs included: a peer reading
         # status sees exactly what is pinned and for how long.
         "leases": (
-            [_lease_wire(lease) for lease in state.leases.leases()]
+            [lease_wire(lease) for lease in state.leases.leases()]
             if state.leases is not None
             else None
         ),
+    }
+
+
+def _ram_headroom_payload(governor: MemoryGovernor | None) -> dict[str, int] | None:
+    """The RAM thresholds the governor sheds to, and the reading they apply to."""
+    if governor is None:
+        return None
+    try:
+        active, inactive, snapshot = governor.ram_thresholds()
+    except (AttributeError, OSError, RuntimeError, ValueError):
+        return None
+    return {
+        "activeBytes": active,
+        "inactiveBytes": inactive,
+        "availableBytes": snapshot.effective_available_bytes,
+        "totalBytes": snapshot.effective_total_bytes,
+    }
+
+
+def _execution_cache_payload(state: ServerState) -> dict[str, object]:
+    """The execution cache's RAM and disk, measured from the cache itself."""
+    cache = state.engine.cache
+    disks = [layer for layer in getattr(cache, "layers", ()) if isinstance(layer, DiskCacheStore)]
+    return {
+        "ramBytes": cache.footprint("ram") if isinstance(cache, Shedder) else 0,
+        "capBytes": state.settings.execution_cache_ram["capBytes"],
+        "disk": {
+            "enabled": isinstance(cache, LayeredCache) and cache.disk_enabled and bool(disks),
+            "budgetBytes": disks[0].max_bytes if disks else None,
+            "usedBytes": disks[0].used_bytes() if disks else None,
+        },
     }
 
 
@@ -4895,218 +4424,20 @@ def _accelerator_policy_payload(
     }
 
 
-async def handle_memory_status(request: web.Request) -> web.Response:
-    state = request.app[STATE_KEY]
-    payload = _memory_status_payload(state)
-    # Item-level contents are opt-in (?details=1): peers polling for
-    # admission stay cheap; a memory panel asks for the full picture.
-    if request.query.get("details") in ("1", "true") and state.governor is not None:
-        payload["consumerDetails"] = {
-            name: [_item_wire(item) for item in items]
-            for name, items in state.governor.details().items()
-        }
-    return web.json_response(payload)
-
-
-async def handle_memory_reset_peak(request: web.Request) -> web.Response:
-    governor, _ = _governed(request.app[STATE_KEY])
-    device = _require_device(await _json_body(request))
-    if device not in governor.status():
-        raise web.HTTPNotFound(text="Device is not reported")
-    return web.json_response({"device": device, "peakUsedBytes": governor.reset_peak(device)})
-
-
-async def handle_memory_shed(request: web.Request) -> web.Response:
-    state = request.app[STATE_KEY]
-    governor, _ = _governed(state)
-    body = await _json_body(request)
-    device = _require_device(body)
-    nbytes = _require_bytes(body)
-    freed = await governor.shed(device, nbytes)
-    # Freed is what consumers actually gave back - possibly short. The
-    # caller decides what short means; this endpoint never inflates.
-    return web.json_response({"device": device, "requestedBytes": nbytes, "freedBytes": freed})
-
-
-def _full_free_worker_complete(worker: Mapping[str, object]) -> bool:
-    consumers = worker.get("consumers")
-    if worker.get("status") != "complete" or not isinstance(consumers, list):
-        return False
-    for consumer in cast("list[object]", consumers):
-        if not isinstance(consumer, Mapping):
-            return False
-        if cast("Mapping[str, object]", consumer).get("status") != "complete":
-            return False
-    return True
-
-
-async def handle_memory_free(request: web.Request) -> web.Response:
-    state = request.app[STATE_KEY]
-    body = await _json_body(request)
-    request_id = body.get("requestId")
-    if not isinstance(request_id, str) or not request_id:
-        raise _bad_request("'requestId' must be a non-empty string")
-    refusal = state.queue.begin_maintenance()
-    if refusal is not None:
-        return web.json_response(
-            {
-                "requestId": request_id,
-                "completed": False,
-                "queuePaused": state.queue.paused,
-                "workers": [],
-            },
-            status=409,
-            reason=refusal,
-        )
-    try:
-        if state.full_free is None:
-            workers: list[dict[str, object]] = []
-        else:
-            workers = list(await state.full_free(request_id))
-        completed = bool(workers) and all(_full_free_worker_complete(worker) for worker in workers)
-        return web.json_response(
-            {
-                "requestId": request_id,
-                "completed": completed,
-                "queuePaused": state.queue.paused,
-                "workers": workers,
-            }
-        )
-    finally:
-        state.queue.end_maintenance()
-
-
-DEFAULT_LEASE_TTL = 60.0
-
-
-async def handle_memory_reserve(request: web.Request) -> web.Response:
-    state = request.app[STATE_KEY]
-    _, broker = _governed(state)
-    body = await _json_body(request)
-    device = _require_device(body)
-    nbytes = _require_bytes(body)
-    ttl = _optional_seconds(body, "ttlSeconds") or DEFAULT_LEASE_TTL
-    timeout = _optional_seconds(body, "timeoutSeconds")
-    try:
-        lease = await broker.acquire(device, nbytes, ttl=ttl, timeout=timeout)
-    except BudgetExceeded as exc:
-        # It can never fit: no amount of waiting or shedding helps.
-        return web.json_response({"error": str(exc)}, status=507)
-    except ReservationTimeout as exc:
-        # It did not fit in time: try later, or shed and retry.
-        return web.json_response({"error": str(exc)}, status=503)
-    return web.json_response(_lease_wire(lease), status=201)
-
-
-async def handle_memory_reserve_renew(request: web.Request) -> web.Response:
-    state = request.app[STATE_KEY]
-    _, broker = _governed(state)
-    body = await _json_body(request)
-    ttl = _optional_seconds(body, "ttlSeconds") or DEFAULT_LEASE_TTL
-    lease = broker.renew(request.match_info["lease_id"], ttl=ttl)
-    if lease is None:
-        raise web.HTTPNotFound(
-            text=json.dumps({"error": "no such reservation (expired or released)"}),
-            content_type="application/json",
-        )
-    return web.json_response(_lease_wire(lease))
-
-
-async def handle_memory_release(request: web.Request) -> web.Response:
-    state = request.app[STATE_KEY]
-    _, broker = _governed(state)
-    if not await broker.release(request.match_info["lease_id"]):
-        raise web.HTTPNotFound(
-            text=json.dumps({"error": "no such reservation (expired or released)"}),
-            content_type="application/json",
-        )
-    return web.Response(status=204)
-
-
-async def handle_cache_trim(request: web.Request) -> web.Response:
-    state = request.app[STATE_KEY]
-    governor, _ = _governed(state)
-    body = await _json_body(request)
-    device = _require_device(body)
-    # Bytes omitted means full maintenance: everything sheddable goes.
-    nbytes = _require_bytes(body) if "bytes" in body else governor.footprint(device)
-    consumers = body.get("consumers")
-    if consumers is not None and (
-        not isinstance(consumers, list)
-        or not all(isinstance(c, str) for c in cast(list[Any], consumers))
-    ):
-        raise _bad_request("'consumers' must be a list of shedder names")
-    # Item IDs come from the detail contract (?details=1 on /memory/status);
-    # "unload this model" is a trim naming its consumer and its item.
-    items = body.get("items")
-    if items is not None:
-        if not isinstance(items, list) or not all(
-            isinstance(i, str) for i in cast(list[Any], items)
-        ):
-            raise _bad_request("'items' must be a list of item IDs")
-        if not isinstance(consumers, list) or len(cast(list[Any], consumers)) != 1:
-            raise _bad_request(
-                "'items' requires exactly one consumer: item IDs are meaningful only "
-                "within one consumer's namespace"
-            )
-    freed = await governor.shed(
-        device,
-        nbytes,
-        consumers=cast("list[str] | None", consumers),
-        items=cast("list[str] | None", items),
-    )
-    return web.json_response({"device": device, "requestedBytes": nbytes, "freedBytes": freed})
-
-
-async def handle_cache_entry(request: web.Request) -> web.Response:
-    export = request.app[CACHE_EXPORT_KEY]
-    manifest = await export.entry_wire(request.match_info["key"])
-    if manifest is None:
-        return web.json_response({"error": "cache miss"}, status=404)
-    return web.json_response(dict(manifest))
-
-
-async def handle_cache_blob(request: web.Request) -> web.Response:
-    digest = request.match_info["digest"]
-    if not is_digest(digest):
-        return web.json_response(
-            {"error": "malformed digest (expected 'blake3:<64 hex>')"}, status=400
-        )
-    export = request.app[CACHE_EXPORT_KEY]
-    data = await export.blob(digest)
-    if data is None:
-        return web.json_response({"error": "unknown blob"}, status=404)
-    return web.Response(body=data, content_type="application/octet-stream")
-
-
-async def handle_assets_list(request: web.Request) -> web.Response:
-    if len(request.query.getall("scope", [])) > 1:
-        return web.json_response({"error": "at most one scope is allowed"}, status=400)
-    scope = resolve_scope(principal_for(request), "assets:read", request.query.get("scope"))
-    export = request.app[ASSET_EXPORT_KEY]
-    store = request.app.get(ASSET_GRANTS_KEY)
-
-    def available() -> list[str]:
-        if store is None:
-            return []
-        return [digest for digest in export.digests() if store.has_asset_grant(scope, digest)]
-
-    digests = await asyncio.to_thread(available)
-    return web.json_response({"digests": sorted(digests)}, headers={"Cache-Control": "no-store"})
-
-
-async def handle_asset_selections(request: web.Request) -> web.Response:
+async def handle_asset_selections(request: web.Request, query: SelectionQuery) -> web.Response:
     from .projects import validate_project
 
-    kind = request.query.get("kind", "")
-    project = request.query.get("project", "default")
+    kind = query.kind
+    project = query.project
     await validate_project(request, project)
     folders = _project_asset_folders(request.app.get(LIBRARY_KEY), project)
     try:
         with use_asset_folders(folders):
             options = await asyncio.to_thread(asset_selection_options, kind)
     except AssetError:
-        return web.json_response({"error": "unsupported-selection-kind"}, status=400)
+        raise EndpointError(
+            400, "unsupported-selection-kind", "Unsupported selection kind."
+        ) from None
     return web.json_response({"kind": kind, "options": list(options)})
 
 
@@ -5123,33 +4454,43 @@ def _project_asset_folders(
         raise _bad_request(str(exc)) from exc
 
 
-async def handle_asset_bytes(request: web.Request) -> web.StreamResponse:
-    digest = request.match_info["digest"]
+async def handle_asset_bytes(
+    request: web.Request, params: DigestParams, query: ScopeQuery
+) -> web.StreamResponse:
+    digest = params.digest
     if not is_digest(digest):
-        return web.json_response(
-            {"error": "malformed digest (expected 'blake3:<64 hex>')"}, status=400
-        )
-    await require_asset_read(request, digest)
+        raise invalid_request("malformed digest (expected 'blake3:<64 hex>')")
+    await require_asset_read(request, digest, scope=query.scope)
     export = request.app[ASSET_EXPORT_KEY]
-    path = await asyncio.to_thread(export.resolve, digest)
+    from dinkster_assets.model import RecordedAssetResolver
+
+    record = None
+    if isinstance(export, RecordedAssetResolver):
+        resolution = await asyncio.to_thread(export.resolve_asset, digest)
+        path = None if resolution is None else resolution.path
+        record = None if resolution is None else resolution.verification
+    else:
+        path = await asyncio.to_thread(export.resolve, digest)
     if path is None:
-        return web.json_response({"error": "asset not held here"}, status=404)
+        raise EndpointError(404, "asset-not-held", "Asset not held here.")
 
     # The response streams from the SAME descriptor the digest was verified
     # on - see asset_stream.py for the invariant and cancellation story.
     try:
-        handle, size = await open_verified_sized(path, digest)
+        handle, size = await open_verified_sized(path, digest, record=record)
     except AssetIntegrityError:
         # Deliberately no filesystem path in the public body.
-        return web.json_response(
-            {"error": f"asset content on disk no longer matches {digest}"},
-            status=409,
-            headers={"Cache-Control": "no-store"},
+        failure = EndpointError(
+            409,
+            "asset-integrity-error",
+            f"asset content on disk no longer matches {digest}",
         )
+        failure.headers = {"Cache-Control": "no-store"}
+        raise failure from None
     except AssetError as error:
-        return web.json_response({"error": str(error)}, status=500)
+        raise EndpointError(500, "asset-read-error", str(error)) from error
     except OSError:
-        return web.json_response({"error": "asset not held here"}, status=404)
+        raise EndpointError(404, "asset-not-held", "Asset not held here.") from None
     return await stream_verified(request, handle, size)
 
 
@@ -5163,6 +4504,7 @@ def create_app(
     lookup_marks: LookupMarks | None = None,
     frontend_module_read: FrontendModuleRead | None = None,
     max_running_jobs: int = 1,
+    workflow_body_limit: int = WORKFLOW_BODY_LIMIT.size,
     governor: MemoryGovernor | None = None,
     cache_export: CacheExport | None = None,
     asset_export: AssetExport | None = None,
@@ -5180,7 +4522,6 @@ def create_app(
     runtime_offline: bool = False,
     authenticator: Authenticator | None = None,
     principal_permissions: PrincipalPermissionStore | None = None,
-    user_session_freshness_seconds: float = 600,
     library: ServerLibrary | None = None,
     make_library: Callable[[Engine], ServerLibrary] | None = None,
     history: HistoryStore | None = None,
@@ -5191,7 +4532,7 @@ def create_app(
     choice_owners: Mapping[str, str] | None = None,
     compat_skips: Mapping[str, Mapping[str, CompatGateDiagnostic]] | None = None,
     settings: RuntimeSettings | None = None,
-    pack_settings_root: Path | LibraryClient | None = None,
+    pack_settings_root: LibraryClient | None = None,
     secrets_root: Path | None = None,
     machine_trust_path: Path | None = None,
     secret_execution_available: bool = True,
@@ -5496,7 +4837,7 @@ def create_app(
                     license_graph,
                     job.execution.schemas,
                     library,
-                    job.principal_id,
+                    job.authority_id,
                     job.execution.remote_model_needs(license_graph)
                     if job.execution.remote_model_needs is not None
                     else (),
@@ -5533,7 +4874,7 @@ def create_app(
                         schema,
                         inputs,
                         library,
-                        job.principal_id,
+                        job.authority_id,
                         remote_needs,
                     )
                 if problems:
@@ -5679,7 +5020,15 @@ def create_app(
         publish_image_documents=publish_image_documents if has_library else None,
         cache_hit_valid=cache_hit_valid if has_library or export_grants is not None else None,
     )
-    app = web.Application(client_max_size=ENGINE_JOB_SUBMISSION_LIMIT_BYTES)
+    from .routes import assets as asset_routes
+    from .routes import catalog as catalog_routes
+    from .routes import execution as execution_routes
+    from .routes import health as health_routes
+    from .routes import memory as memory_routes
+    from .routes import packs as pack_routes
+    from .routes import training as training_routes
+
+    app = web.Application(client_max_size=DEFAULT_BODY_LIMIT.size)
     if (
         os.environ.get("DINKSTER_MOVE_HEALTH") is not None
         or os.environ.get("DINKSTER_LIBRARY_MOVE") is not None
@@ -5708,92 +5057,55 @@ def create_app(
     install_runtime_network_policy(app, offline=runtime_offline)
     if response_compression:
         install_response_compression(app)
-    route_capabilities = install_pack_surfaces(
+    install_pack_surfaces(
         app, lambda: state.engine.extension_snapshot, pack_route_dispatch, frontend_module_read
     )
-    route_capabilities.update(
-        install_pack_functions(
-            app,
-            pack_function_dispatch,
-            app[CALL_BUDGETS_KEY]["press"],
-            schemas=lambda: state.schemas,
-        )
+    install_pack_functions(
+        app,
+        pack_function_dispatch,
+        app[CALL_BUDGETS_KEY]["press"],
+        schemas=lambda: state.schemas,
     )
-    route_capabilities.update(
-        install_lookups(
-            app,
-            schemas=lambda: state.schemas,
-            node_pack=lambda node_type: state.node_packs.get(node_type, CORE_PACK_ID),
-            epoch=lambda: state.schema_epoch,
-            dispatch=lookup_dispatch,
-            budgets=app[CALL_BUDGETS_KEY],
-            marks=lookup_marks,
-            publish=lambda event: state.hub.publish(dict(event), client_id=None, droppable=False),
-        )
+    install_lookups(
+        app,
+        schemas=lambda: state.schemas,
+        node_pack=lambda node_type: state.node_packs.get(node_type, CORE_PACK_ID),
+        epoch=lambda: state.schema_epoch,
+        dispatch=lookup_dispatch,
+        budgets=app[CALL_BUDGETS_KEY],
+        marks=lookup_marks,
+        publish=lambda event: state.hub.publish(dict(event), client_id=None, droppable=False),
     )
     federated_paths = frozenset[str]()
     if federated_asset_paths is not None:
         if federated_asset_store is None or federated_asset_provider_policy is None:
             raise ValueError("federated asset routes require a store and provider policy")
-        route_capabilities.update(
-            add_federated_asset_routes(
-                app,
-                paths=federated_asset_paths,
-                store=federated_asset_store,
-                sources=federated_asset_sources,
-                provider_policy=federated_asset_provider_policy,
-                cursor_key=_federated_asset_cursor_key,
-                clock=_federated_asset_clock,
-            )
+        add_federated_asset_routes(
+            app,
+            paths=federated_asset_paths,
+            store=federated_asset_store,
+            sources=federated_asset_sources,
+            provider_policy=federated_asset_provider_policy,
+            cursor_key=_federated_asset_cursor_key,
+            clock=_federated_asset_clock,
         )
         federated_paths = frozenset(federated_asset_paths.values())
     install_auth(
         app,
         authenticator,
-        route_capabilities=route_capabilities,
         federated_asset_paths=federated_paths,
         permission_store=permission_store,
-        user_session_freshness_seconds=user_session_freshness_seconds,
+        agent_presence_seconds=lambda: state.settings.agent_presence_seconds,
     )
-    app.router.add_get("/api/health", handle_health)
-    app.router.add_post("/api/auth/ws-ticket", handle_ws_ticket)
+    set_body_limits(app, {WORKFLOW_BODY_LIMIT.name: workflow_body_limit})
+    install_routes(app, health_routes.routes)
     add_principal_routes(app, authenticator, permission_store)
-    app.router.add_get("/api/nodes", handle_nodes)
-    app.router.add_get("/api/workers", handle_workers)
-    app.router.add_get("/api/extensions/snapshot", handle_extension_snapshot)
-    app.router.add_get("/api/composition", handle_composition)
-    app.router.add_get("/api/diagnostics", handle_diagnostics)
-    app.router.add_get("/api/choices/{choice_id}", handle_choices)
-    app.router.add_get("/api/packs/{pack_id}/icon", handle_pack_icon)
-    app.router.add_get("/packs/{pack_id}/static/{path:.*}", handle_pack_static)
-    app.router.add_get("/api/packs/{pack_id}/settings", handle_pack_settings_get)
-    app.router.add_put("/api/packs/{pack_id}/settings", handle_pack_settings_put)
-    app.router.add_get("/api/packs/{pack_id}/blueprints/{blueprint_id}", handle_pack_blueprint)
+    install_routes(app, catalog_routes.routes)
+    install_routes(app, catalog_routes.choice_routes)
+    install_routes(app, pack_routes.routes)
     if state.settings.features["templates"]["enabled"]:
-        app.router.add_get("/api/templates", handle_templates_list)
-        app.router.add_get("/api/packs/{pack_id}/templates/{template_id}", handle_pack_template)
-        app.router.add_get(
-            "/api/packs/{pack_id}/templates/{template_id}/thumbnail",
-            handle_pack_template_thumbnail,
-        )
-    app.router.add_get("/api/docs", handle_docs_list)
-    app.router.add_get("/api/packs/{pack_id}/docs/pages/{digest}", handle_pack_doc_page)
-    app.router.add_get("/api/packs/{pack_id}/docs/assets/{digest}", handle_pack_doc_asset)
-    app.router.add_get("/api/packs/{pack_id}/locales/{digest}", handle_pack_locale_catalog)
-    app.router.add_post("/api/jobs", handle_submit)
-    app.router.add_get("/api/jobs", handle_jobs_list)
-    app.router.add_get("/api/jobs/by-ref/{job_ref}/events", handle_job_events)
-    app.router.add_get("/api/jobs/by-ref/{job_ref}", handle_job_status_by_ref)
-    app.router.add_delete("/api/jobs/by-ref/{job_ref}", handle_cancel_by_ref)
-    app.router.add_get("/api/jobs/{client_id}/{job_id}", handle_job_status)
-    app.router.add_delete("/api/jobs/{client_id}/{job_id}", handle_cancel)
-    app.router.add_get("/api/values", handle_value)
-    app.router.add_get("/api/queue/idle", handle_queue_idle)
-    app.router.add_get("/api/queue", handle_queue_status)
-    app.router.add_post("/api/queue/pause", handle_queue_pause)
-    app.router.add_post("/api/queue/resume", handle_queue_resume)
-    app.router.add_post("/api/queue/clear", handle_queue_clear)
-    app.router.add_get("/api/events", handle_events)
+        install_routes(app, catalog_routes.template_routes)
+    install_routes(app, execution_routes.routes)
     machine_trust = MachineTrustStore(machine_trust_path)
     add_secret_routes(
         app,
@@ -5804,25 +5116,16 @@ def create_app(
             machine_trust=machine_trust,
         ),
     )
-    add_machine_routes(app, machine_trust, state.workers)
+    add_machine_routes(app, machine_trust)
     add_settings_routes(app, state.settings)
-    app.router.add_get("/memory/status", handle_memory_status)
-    app.router.add_post("/memory/reset-peak", handle_memory_reset_peak)
-    app.router.add_post("/memory/shed", handle_memory_shed)
-    app.router.add_post("/memory/free", handle_memory_free)
-    app.router.add_post("/memory/reserve", handle_memory_reserve)
-    app.router.add_post("/memory/reserve/{lease_id}/renew", handle_memory_reserve_renew)
-    app.router.add_delete("/memory/reserve/{lease_id}", handle_memory_release)
-    app.router.add_post("/cache/trim", handle_cache_trim)
+    install_routes(app, memory_routes.routes)
     if cache_export is not None:
         app[CACHE_EXPORT_KEY] = cache_export
-        app.router.add_get("/cache/entry/{key}", handle_cache_entry)
-        app.router.add_get("/cache/cas/{digest}", handle_cache_blob)
+        install_routes(app, memory_routes.cache_exchange)
     if asset_export is not None:
         app[ASSET_EXPORT_KEY] = asset_export
-        app.router.add_get("/assets", handle_assets_list)
-        app.router.add_get("/assets/{digest}", handle_asset_bytes)
-    app.router.add_get("/api/assets/selections", handle_asset_selections)
+        install_routes(app, asset_routes.export_routes)
+    install_routes(app, asset_routes.selection_routes)
     if library is not None:
         add_library_routes(app, library, trusted_origins=trusted_upload_origins)
     elif export_grants is not None:
@@ -5830,7 +5133,8 @@ def create_app(
     if history is not None:
         add_history_routes(app, history)
     if training_sessions is not None:
-        add_training_routes(app, training_sessions)
+        app[TRAINING_SESSIONS_KEY] = training_sessions
+        install_routes(app, training_routes.routes)
     if execution_journal is not None:
         add_execution_journal_routes(app, execution_journal)
 
@@ -5845,7 +5149,7 @@ def create_app(
         while True:
             await asyncio.sleep(interval)
             wire: dict[str, object] = {"type": "memory_status"}
-            wire.update(_memory_status_payload(state))
+            wire.update(memory_status_payload(state))
             state.hub.publish(wire, client_id=None, droppable=True)
 
     async def on_startup(app: web.Application) -> None:
@@ -5883,9 +5187,14 @@ def create_app(
             # close lands them (and their finalize pruning) before the
             # store goes away.
             await execution_journal.close()
-        await asyncio.to_thread(permission_store.close)
         if state.leases is not None:
             await state.leases.close()
+        if state.ram_relief is not None:
+            state.ram_relief.cancel()
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await state.ram_relief
+        if governor is not None and isinstance(state.engine.cache, Shedder):
+            governor.unregister_shedder(state.engine.cache)
         state.hub.close()
 
     app.on_startup.append(on_startup)

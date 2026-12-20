@@ -15,6 +15,7 @@ import gc
 import json
 import os
 import shutil
+import signal
 import weakref
 from collections.abc import Mapping
 from dataclasses import replace
@@ -26,7 +27,7 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from dinkster_assets import AssetError, AssetRef
 from dinkster_assets.scratch import claim_inactive_produced_job
-from dinkster_caches import LayeredCache, MemoryLRUCache
+from dinkster_caches import DiskCacheStore, LayeredCache, MemoryLRUCache
 from dinkster_engine import EngineEvent, ExecutionError, GraphValidationError
 from dinkster_graph import (
     Graph,
@@ -43,7 +44,6 @@ from dinkster_memory import (
     MemoryGovernor,
     ReportedTelemetry,
 )
-from dinkster_memory.resident import ResidentPool
 from dinkster_registry import LockedPack, Lockfile
 from dinkster_schema import build_schemas, schema_signature
 from dinkster_server import PackInfo, create_app
@@ -60,6 +60,7 @@ from dinkster_workers.doctor import prepare_catalog
 
 from dinkster.compose import (
     CompositionError,
+    ExecutionCacheMode,
     PackSpec,
     ServingComposer,
     compose_serving,
@@ -204,13 +205,6 @@ def test_default_pack_specs_verify_independently_versioned_checkout_sources(
     finally:
         compose.default_pack_specs.cache_clear()
         compose._default_pack_lock.cache_clear()
-
-
-@pytest.fixture
-def isolated_full_free_pool(monkeypatch: pytest.MonkeyPatch) -> ResidentPool:
-    pool = ResidentPool()
-    monkeypatch.setattr("dinkster.compose.default_pool", lambda: pool)
-    return pool
 
 
 def write_iso_manifest(
@@ -515,12 +509,12 @@ def test_composed_layered_cache_reuses_disk_then_promotes_to_memory(tmp_path: Pa
         graph = Graph(nodes={"g": GraphNode("dev.image.gradient", {"width": 8, "height": 4})})
         cache_dir = tmp_path / "execution-cache"
 
-        async def compose():
+        async def compose(cache_mode: ExecutionCacheMode = "layered"):
             return await compose_serving(
                 [PackSpec(DEV_PACK_MANIFEST, trust_reserved=True)],
                 include_default_packs=False,
                 dev=True,
-                cache_mode="layered",
+                cache_mode=cache_mode,
                 cache_memory_entries=1,
                 cache_dir=cache_dir,
                 cache_disk_budget=1024**2,
@@ -552,12 +546,27 @@ def test_composed_layered_cache_reuses_disk_then_promotes_to_memory(tmp_path: Pa
         finally:
             await restarted.close()
 
+        # Starting with the disk layer off removes what it held and keeps
+        # it empty.
+        disk_off = await compose("memory")
+        try:
+            engine = disk_off.make_engine(lambda _event: None)
+            disk = next(
+                layer
+                for layer in cast(LayeredCache, engine.cache).layers
+                if isinstance(layer, DiskCacheStore)
+            )
+            assert disk.used_bytes() == 0
+            assert (await engine.run(graph, ["g"])).executed == ("g",)
+            await disk_off.flush_caches()
+            assert disk.used_bytes() == 0
+        finally:
+            await disk_off.close()
+
     run_scenario(scenario())
 
 
-def test_full_free_clears_memory_execution_cache_but_preserves_disk(
-    tmp_path: Path, isolated_full_free_pool: ResidentPool
-) -> None:
+def test_full_free_clears_memory_execution_cache_but_preserves_disk(tmp_path: Path) -> None:
     async def scenario() -> None:
         composer = ServingComposer(
             dev=True,
@@ -602,9 +611,7 @@ def test_full_free_clears_memory_execution_cache_but_preserves_disk(
     run_scenario(scenario())
 
 
-def test_full_free_releases_tensors_held_by_memory_execution_cache(
-    isolated_full_free_pool: ResidentPool,
-) -> None:
+def test_full_free_releases_tensors_held_by_memory_execution_cache() -> None:
     torch = pytest.importorskip("torch")
 
     async def scenario() -> None:
@@ -1330,6 +1337,60 @@ def test_compose_rejects_separator_equivalent_pack_names(tmp_path: Path) -> None
     run_scenario(scenario())
 
 
+def _role_pack(root: Path, name: str, host_role: str | None, editor_role: str) -> Path:
+    root.mkdir()
+    (root / f"{name}_nodes.py").write_text(
+        "from dinkster_schema import HostRoleSpec,Input,Node,NodeSchema,Output,TypeExpr\n"
+        "T=TypeExpr.wildcard()\n"
+        "class Pick(Node):\n"
+        "    @classmethod\n"
+        "    def define_schema(cls):\n"
+        f"        return NodeSchema(node_type='{name}.pick', editor_role='{editor_role}',\n"
+        + (
+            f"            host_role=HostRoleSpec('{host_role}',{{'list':'items','item':'item'}}),\n"
+            if host_role
+            else ""
+        )
+        + "            body=(Input('items',T),Output('item',T)))\n"
+        "    @classmethod\n"
+        "    def execute(cls,*,items): return cls.outputs(item=items)\n"
+        "NODES=[Pick]\n"
+    )
+    manifest = root / "dinkster-pack.toml"
+    manifest.write_text(
+        f'[pack]\nname = "{name}"\npublisher = "dinkster"\n'
+        f'namespaces = ["{name}"]\n[pack.entry]\nnodes = "{name}_nodes:NODES"\n'
+    )
+    return manifest
+
+
+def test_compose_gives_a_host_role_one_node_and_lets_editor_roles_repeat(tmp_path: Path) -> None:
+    """The host inserts the one node that serves a role, so two served nodes
+    declaring a role is the same startup error as two packs declaring a node
+    type. Sharing an editor role, which only picks the editor, still composes."""
+
+    async def scenario() -> None:
+        first = _role_pack(tmp_path / "a", "rolea", "get-item", "shared")
+        second = _role_pack(tmp_path / "b", "roleb", None, "shared")
+        composition = await compose_serving(
+            [first, second], include_default_packs=False, worker_env=WORKER_ENV
+        )
+        try:
+            assert composition.schemas["rolea.pick"].host_role is not None
+        finally:
+            await composition.close()
+        third = _role_pack(tmp_path / "c", "rolec", "get-item", "other")
+        with pytest.raises(
+            CompositionError,
+            match="host role 'get-item' is declared by both 'rolea.pick' .* and 'rolec.pick'",
+        ):
+            await compose_serving(
+                [first, third], include_default_packs=False, worker_env=WORKER_ENV
+            )
+
+    run_scenario(scenario())
+
+
 def test_compose_rejects_uncovered_node_type(tmp_path: Path) -> None:
     """A worker announcing a node type outside its manifest's claims is a
     startup error: the loading record, not the schema, is the authority
@@ -1933,6 +1994,152 @@ def test_sibling_execution_ownership_and_reload(tmp_path: Path, hosting: str) ->
     run_scenario(scenario())
 
 
+@pytest.mark.parametrize("hosting", ["isolated", "group", "warming_group"])
+def test_killed_catalog_worker_starts_again_for_the_next_run(
+    tmp_path: Path, hosting: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pack = tmp_path / "pack"
+    pack.mkdir()
+    broken = tmp_path / "broken"
+    module = "respawn_" + hosting
+    (pack / f"{module}.py").write_text(
+        "import os\n"
+        "from dinkster_api.v1 import Input, Node, NodeSchema, Output, TypeExpr\n"
+        "if os.path.exists(os.environ['RESPAWN_BROKEN']):\n"
+        "    raise RuntimeError('respawn pack refuses to import')\n"
+        "INT = TypeExpr.concrete('INT')\n"
+        "class Main(Node):\n"
+        "    @classmethod\n"
+        "    def define_schema(cls):\n"
+        "        return NodeSchema(node_type='respawn.main',\n"
+        "            body=(Input('run', INT), Output('pid', INT)))\n"
+        "    @classmethod\n"
+        "    def execute(cls, run): return cls.outputs(pid=os.getpid())\n"
+        "class Plain(Main):\n"
+        "    @classmethod\n"
+        "    def define_schema(cls):\n"
+        "        return NodeSchema(node_type='respawn.plain',\n"
+        "            body=(Input('run', INT), Output('pid', INT)))\n"
+        "MAIN = (Main,)\nPLAIN = (Plain,)\n",
+        encoding="ascii",
+    )
+    manifest = pack / "dinkster-pack.toml"
+    manifest.write_text(
+        '[pack]\nname="respawn"\npublisher="example"\nnamespaces=["respawn"]\n'
+        '[pack.contracts]\nhost="dinkster-pack-host/1"\napi="dinkster-api/v1"\n'
+        f'[pack.entry]\nnodes="{module}:MAIN"\n'
+        f'[[pack.parts]]\nname="plain"\n[pack.parts.entry]\nnodes="{module}:PLAIN"\n',
+        encoding="ascii",
+    )
+    environment = {"PYTHONPATH": str(pack), "RESPAWN_BROKEN": str(broken)}
+    for part in (None, "plain"):
+        assert prepare_catalog(manifest, part=part, environment=environment).ok
+    grouped = hosting != "isolated"
+    specs = tuple(
+        PackSpec(
+            manifest,
+            part=part,
+            env=environment,
+            require_catalog=True,
+            worker_group="respawn" if grouped else None,
+            group_manifests=(manifest, manifest) if grouped else (),
+            group_parts=(None, "plain") if grouped else (),
+        )
+        for part in (None, "plain")
+    )
+
+    async def scenario() -> None:
+        composer = ServingComposer()
+        try:
+            for spec in composer.order_pack_entries(specs):
+                await composer.add_pack(spec)
+            engine = composer.composition.make_engine(lambda _event: None)
+
+            async def run(number: int) -> tuple[int, int]:
+                result = await engine.run(
+                    Graph(
+                        nodes={
+                            "main": GraphNode("respawn.main", {"run": number}),
+                            "plain": GraphNode("respawn.plain", {"run": number}),
+                        }
+                    ),
+                    ["main", "plain"],
+                )
+                return (
+                    cast("int", result.outputs["main"]["pid"].resolve()),
+                    cast("int", result.outputs["plain"]["pid"].resolve()),
+                )
+
+            async def kill(pid: int) -> None:
+                os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+                dead = composer._records["respawn"].worker
+                async with asyncio.timeout(10):
+                    while dead.alive:
+                        await asyncio.sleep(0.01)
+
+            if hosting == "warming_group":
+                owner = composer._group_owners["respawn"]
+                start = owner.start
+                plain = composer._records["respawn~plain"].worker
+                start_plain = plain._start
+                sessions_ready = asyncio.Event()
+                finish_activation = asyncio.Event()
+                plain_requested = asyncio.Event()
+
+                async def blocked_start() -> None:
+                    await start()
+                    sessions_ready.set()
+                    await finish_activation.wait()
+
+                async def observe_plain_start() -> object:
+                    plain_requested.set()
+                    return await start_plain()
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(owner, "start", blocked_start)
+                    patch.setattr(plain, "_start", observe_plain_start)
+                    warm = asyncio.create_task(composer.prewarm_worker_groups())
+                    try:
+                        async with asyncio.timeout(10):
+                            await sessions_ready.wait()
+                            first_run = asyncio.create_task(
+                                engine.run(
+                                    Graph(nodes={"plain": GraphNode("respawn.plain", {"run": 0})}),
+                                    ["plain"],
+                                )
+                            )
+                            await plain_requested.wait()
+                            assert plain.cold
+                            finish_activation.set()
+                            first_result = await first_run
+                            assert first_result.outputs["plain"]["pid"].resolve() != os.getpid()
+                    finally:
+                        finish_activation.set()
+                        await warm
+            main_pid, plain_pid = await run(1)
+            assert (main_pid == plain_pid) == grouped
+            await kill(main_pid)
+            restarted_main, restarted_plain = await run(2)
+            assert restarted_main not in (main_pid, os.getpid())
+            # One replacement process for the group; an unrelated pack keeps its process.
+            assert restarted_plain == (restarted_main if grouped else plain_pid)
+
+            broken.touch()
+            await kill(restarted_main)
+            with pytest.raises(
+                ExecutionError, match="'respawn' failed to start: exited with code 1"
+            ):
+                await run(3)
+            broken.unlink()
+            recovered_main, recovered_plain = await run(4)
+            assert recovered_main not in (main_pid, restarted_main)
+            assert recovered_plain == (recovered_main if grouped else plain_pid)
+        finally:
+            await composer.close()
+
+    run_scenario(scenario())
+
+
 @pytest.mark.parametrize("offline", [False, True])
 def test_remote_catalog_pack_announces_live_nodes_instead_of_prepared_schemas(
     tmp_path: Path,
@@ -1960,7 +2167,6 @@ def test_remote_catalog_pack_announces_live_nodes_instead_of_prepared_schemas(
                 manifest,
                 require_catalog=True,
                 env={**environment, "REFUSE_REMOTE": "1"},
-                replica_cuda_indices=(0, 1) if offline else (),
             )
             await composer.add_pack(spec)
             assert "remote-catalog" in composer.composition.packs
@@ -2007,24 +2213,14 @@ def test_remote_catalog_pack_announces_live_nodes_instead_of_prepared_schemas(
     run_scenario(scenario())
 
 
-@pytest.mark.usefixtures("unrestricted_cuda_devices")
-@pytest.mark.parametrize("replica_cuda_indices", [(), (0, 1)], ids=["lazy", "replica-pool"])
-def test_cold_catalog_pack_renditions_relay_through_composed_registry(
-    tmp_path: Path, replica_cuda_indices: tuple[int, ...]
-) -> None:
+def test_cold_catalog_pack_renditions_relay_through_composed_registry(tmp_path: Path) -> None:
     async def scenario() -> None:
         manifest = write_iso_manifest(tmp_path)
         environment = {**os.environ, **WORKER_ENV}
         assert prepare_catalog(manifest, environment=environment).ok
         composer = ServingComposer(worker_env=WORKER_ENV)
         try:
-            await composer.add_pack(
-                PackSpec(
-                    manifest,
-                    require_catalog=True,
-                    replica_cuda_indices=replica_cuda_indices,
-                )
-            )
+            await composer.add_pack(PackSpec(manifest, require_catalog=True))
             worker = composer._records["isopack"].worker
             assert worker.cold
 
@@ -2404,9 +2600,14 @@ def test_composed_worker_unloads_idle_models_and_invalidates_released_references
             assert await governor.shed("ram", 300) == 300
             recomputed = await engine.run(graph, ["load"])
             assert recomputed.executed == ("load",)
+            from dinkster_values import RESOURCE_ID_META_KEY
+
+            assert recomputed.outputs["load"]["model"].meta.get(
+                RESOURCE_ID_META_KEY
+            ) != result.outputs["load"]["model"].meta.get(RESOURCE_ID_META_KEY)
             assert (
                 recomputed.outputs["load"]["model"].fingerprint
-                != result.outputs["load"]["model"].fingerprint
+                == result.outputs["load"]["model"].fingerprint
             )
         finally:
             await composer.close()
@@ -2416,7 +2617,6 @@ def test_composed_worker_unloads_idle_models_and_invalidates_released_references
 
 def test_serving_composer_full_free_releases_live_worker_without_startup_guard(
     tmp_path: Path,
-    isolated_full_free_pool: ResidentPool,
 ) -> None:
     async def scenario() -> None:
         governor = MemoryGovernor({"ram": 1000})

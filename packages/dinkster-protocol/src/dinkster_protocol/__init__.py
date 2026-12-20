@@ -106,15 +106,6 @@ from .extensions import (
     is_extension_snapshot_digest,
 )
 from .frontend_modules import FrontendContribution, FrontendModule
-from .multigpu import (
-    SingleJobMultiGpuConfig,
-    SingleJobMultiGpuExecution,
-    SingleJobMultiGpuMode,
-    single_job_multi_gpu_config_from_wire,
-    single_job_multi_gpu_config_to_wire,
-    single_job_multi_gpu_execution_from_wire,
-    single_job_multi_gpu_execution_to_wire,
-)
 from .pack_surfaces import (
     JsonField,
     JsonObjectSchema,
@@ -146,56 +137,6 @@ from .training import (
     is_training_operation_id,
     is_training_session_id,
     training_session_stream,
-)
-from .workgroup import (
-    MAX_REASON_BYTES,
-    MAX_WORKGROUP_REPLICAS,
-    MAX_WORKGROUP_UNITS,
-    WORKGROUP_CAPABILITY,
-    WORKGROUP_DATA_PLANE_CAPABILITY,
-    WORKGROUP_VERSION,
-    AbortWorkGroup,
-    BeginAdmission,
-    BeginWorkGroup,
-    CancelWorkGroup,
-    CommitWorkGroup,
-    DeviceResourceId,
-    DispatchWork,
-    GatherFailed,
-    GatherSucceeded,
-    PrepareReplica,
-    ReleaseWorkGroup,
-    ReplicaBinding,
-    ReplicaId,
-    ReplicaReady,
-    ReplicaRecipeId,
-    ReplicaRefused,
-    RequestCancellation,
-    RunWorkUnit,
-    SemanticSlot,
-    SettleFailure,
-    WorkerInstanceId,
-    WorkGroupAttempt,
-    WorkGroupCancelled,
-    WorkGroupDefinition,
-    WorkGroupEvent,
-    WorkGroupId,
-    WorkGroupLifecycle,
-    WorkGroupMessage,
-    WorkGroupPrepared,
-    WorkGroupProtocolError,
-    WorkGroupRefused,
-    WorkGroupReleased,
-    WorkGroupState,
-    WorkUnitDefinition,
-    WorkUnitFailed,
-    WorkUnitId,
-    WorkUnitProgress,
-    WorkUnitResult,
-    negotiate_workgroup_capabilities,
-    reduce_workgroup,
-    workgroup_message_from_wire,
-    workgroup_message_to_wire,
 )
 
 CacheKey = str
@@ -486,10 +427,6 @@ class Invocation:
     attention_policy: AttentionPolicy = "auto"
     attention_route_token: AttentionRouteToken | None = None
     """Worker-authenticated attention route evidence selected by the host."""
-    single_job_multi_gpu: SingleJobMultiGpuConfig | None = None
-    """Host-side run selection consumed by a same-host multi-GPU pool."""
-    single_job_multi_gpu_execution: SingleJobMultiGpuExecution | None = None
-    """Rank-local distributed facts resolved by the same-host pool."""
     extension_snapshot_digest: str | None = None
     """The extension generation pinned when this execution was admitted.
     It crosses the worker boundary as an opaque ``sha256:<hex>`` handle; the
@@ -501,8 +438,14 @@ class Invocation:
     media_sources: tuple[MediaSourceAuthority, ...] = ()
     """Exact current-run media authorities. They are execution data only and
     deliberately do not participate in graph, schema, or cache identity."""
+    preserve_image_precision: bool = False
+    """An upstream precision requirement shared with the invocation's cache identity."""
+    image_storage_float16: bool = False
+    """Workflow opt-in to reduced image storage, never reduced node computation."""
     saved_file_previews_enabled: bool = False
     """Host permission for lazy optional saved-file preview encoding."""
+    allow_deferred_outputs: bool = False
+    """Engine-scheduled intermediate invocation opt-in for soft-resident worker handles."""
     preview_mode: PreviewMode = "off"
     """This invocation's resolved sampling-preview spend. Execution data
     only: previews are droppable side effects, so the mode never joins
@@ -542,6 +485,12 @@ class Invocation:
             raise ValueError("Invocation.job_ref must be a non-empty string when present")
         if type(self.attempt_id) is not int or self.attempt_id < 1:
             raise ValueError("Invocation.attempt_id must be a positive integer")
+        if type(self.preserve_image_precision) is not bool:
+            raise ValueError("Invocation.preserve_image_precision must be a boolean")
+        if type(self.image_storage_float16) is not bool:
+            raise ValueError("Invocation.image_storage_float16 must be a boolean")
+        if type(self.allow_deferred_outputs) is not bool:
+            raise ValueError("Invocation.allow_deferred_outputs must be a boolean")
         validate_preview_mode(self.preview_mode)
         validate_preview_animation(self.preview_animation)
         if len(set(self.connected_undemanded_inputs)) != len(self.connected_undemanded_inputs):
@@ -569,13 +518,6 @@ class Invocation:
                 "expected_execution_identity"
             )
         resolve_attention_runtime_status(self.attention_policy, self.attention_route_token)
-        if (
-            self.single_job_multi_gpu is not None
-            and self.single_job_multi_gpu_execution is not None
-        ):
-            raise ValueError(
-                "Invocation cannot contain host and rank multi-GPU selections together"
-            )
 
 
 @dataclass(frozen=True)
@@ -856,6 +798,28 @@ class CachedResult(Mapping[str, Value]):
         return len(self.outputs)
 
 
+_transient_cache_writes: ContextVar[bool] = ContextVar(
+    "dinkster_transient_cache_writes", default=False
+)
+
+
+def is_transient_cache_write() -> bool:
+    """Whether the current cache write holds transient loop-step state that
+    should remain in memory without persisting or spilling to disk."""
+    return _transient_cache_writes.get()
+
+
+@contextmanager
+def use_transient_cache_writes(transient: bool = True) -> Generator[None]:
+    """Scope transient cache writes (inheriting an outer transient scope)."""
+    effective = _transient_cache_writes.get() or transient
+    token = _transient_cache_writes.set(effective)
+    try:
+        yield
+    finally:
+        _transient_cache_writes.reset(token)
+
+
 class CacheStore(Protocol):
     async def get(self, key: CacheKey) -> CachedResult | None: ...
 
@@ -952,6 +916,8 @@ __all__ = [
     "BehaviorValue",
     "CacheKey",
     "CacheStore",
+    "is_transient_cache_write",
+    "use_transient_cache_writes",
     "CompatGateDiagnostic",
     "CompositionMode",
     "ContributionSurfaceDescriptor",
@@ -986,9 +952,6 @@ __all__ = [
     "validate_preview_animation",
     "validate_preview_mode",
     "SamplerRegistrySnapshot",
-    "SingleJobMultiGpuConfig",
-    "SingleJobMultiGpuExecution",
-    "SingleJobMultiGpuMode",
     "Worker",
     "RESULT_ALGEBRA_MAX_COUNT",
     "RESULT_ALGEBRA_MAX_DOCUMENT_BYTES",
@@ -1032,10 +995,6 @@ __all__ = [
     "resolve_role_policy",
     "use_sampling_model_preparer",
     "validate_attention_policy",
-    "single_job_multi_gpu_config_from_wire",
-    "single_job_multi_gpu_config_to_wire",
-    "single_job_multi_gpu_execution_from_wire",
-    "single_job_multi_gpu_execution_to_wire",
     "TrainingEventName",
     "TrainingJournalEvent",
     "TrainingSessionHandle",
@@ -1044,52 +1003,4 @@ __all__ = [
     "is_training_operation_id",
     "is_training_session_id",
     "training_session_stream",
-    "MAX_REASON_BYTES",
-    "MAX_WORKGROUP_REPLICAS",
-    "MAX_WORKGROUP_UNITS",
-    "WORKGROUP_CAPABILITY",
-    "WORKGROUP_VERSION",
-    "AbortWorkGroup",
-    "BeginAdmission",
-    "BeginWorkGroup",
-    "CancelWorkGroup",
-    "CommitWorkGroup",
-    "DeviceResourceId",
-    "DispatchWork",
-    "GatherFailed",
-    "GatherSucceeded",
-    "PrepareReplica",
-    "ReleaseWorkGroup",
-    "ReplicaBinding",
-    "ReplicaId",
-    "ReplicaReady",
-    "ReplicaRecipeId",
-    "ReplicaRefused",
-    "RequestCancellation",
-    "RunWorkUnit",
-    "SemanticSlot",
-    "SettleFailure",
-    "WorkerInstanceId",
-    "WorkGroupAttempt",
-    "WorkGroupCancelled",
-    "WorkGroupDefinition",
-    "WorkGroupEvent",
-    "WorkGroupId",
-    "WorkGroupLifecycle",
-    "WorkGroupMessage",
-    "WorkGroupPrepared",
-    "WorkGroupProtocolError",
-    "WorkGroupRefused",
-    "WorkGroupReleased",
-    "WorkGroupState",
-    "WorkUnitDefinition",
-    "WorkUnitFailed",
-    "WorkUnitId",
-    "WorkUnitProgress",
-    "WorkUnitResult",
-    "negotiate_workgroup_capabilities",
-    "reduce_workgroup",
-    "workgroup_message_from_wire",
-    "workgroup_message_to_wire",
-    "WORKGROUP_DATA_PLANE_CAPABILITY",
 ]

@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sqlite3
+from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +18,7 @@ from dinkster_assets.civitai import CivitaiFile
 from dinkster_assets.huggingface import HuggingFaceFile
 from dinkster_assets.model import AssetLocationResolver, NamedAssetResolver, model_visibility_ids
 from dinkster_assets.selections import SELECTION_KINDS, resolve_asset_selection
+from dinkster_store.primitives import open_sqlite, read_bytes
 
 Category = Literal["commercial", "non-commercial", "unknown"]
 DEFAULT_RULES: dict[str, str] = {
@@ -69,7 +71,7 @@ class ModelLicenseRules:
         )
         # Maintainer-reviewed source list, bundled without a mutable runtime fetch:
         # https://github.com/Kosinkadink/dinkster-model-provider/blob/109f03c19b66b5d68b5283da31095ef2513ffd58/curated/license-sources.json
-        bundle = Path(__file__).with_name("model-license-sources.json").read_bytes()
+        bundle = read_bytes(Path(__file__).with_name("model-license-sources.json"))
         self.catalog = cast("dict[str, object]", json.loads(bundle))
         self.catalog_revision = hashlib.sha256(bundle).hexdigest()
         if self.catalog.get("schemaVersion") != 1:
@@ -77,7 +79,7 @@ class ModelLicenseRules:
 
     def _connect(self) -> sqlite3.Connection:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(self.path, timeout=10)
+        connection = open_sqlite(self.path, timeout=10)
         connection.executescript(
             "CREATE TABLE IF NOT EXISTS rules (id INTEGER PRIMARY KEY CHECK(id=1), "
             "revision INTEGER NOT NULL, actions TEXT NOT NULL);"
@@ -101,18 +103,32 @@ class ModelLicenseRules:
                             )
                     connection.execute("DROP TABLE IF EXISTS acknowledgements")
                     connection.execute("PRAGMA user_version=2")
+        if connection.execute("PRAGMA user_version").fetchone()[0] < 3:
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                if connection.execute("PRAGMA user_version").fetchone()[0] < 3:
+                    # Who last changed the rules; rules saved before this was kept say nobody.
+                    connection.execute("ALTER TABLE rules ADD COLUMN changed_by TEXT")
+                    connection.execute("PRAGMA user_version=3")
         return connection
 
     def settings(self) -> dict[str, object]:
         with closing(self._connect()) as connection:
-            row = connection.execute("SELECT revision, actions FROM rules WHERE id=1").fetchone()
+            row = connection.execute(
+                "SELECT revision, actions, changed_by FROM rules WHERE id=1"
+            ).fetchone()
         return {
             "revision": row[0] if row else 0,
             "rules": json.loads(row[1]) if row else dict(DEFAULT_RULES),
             "sourceListVersion": self.catalog["version"],
+            **({"changedBy": json.loads(row[2])} if row and row[2] else {}),
         }
 
-    def update(self, rules: object, revision: object) -> dict[str, object]:
+    def update(
+        self, rules: object, revision: object, changed_by: Mapping[str, str] | None = None
+    ) -> dict[str, object]:
+        """Save the rules; ``changed_by`` names who accepted them, as ``principalId``
+        and ``kind``, with ``ownerId`` for an agent."""
         if (
             not isinstance(rules, dict)
             or set(cast("dict[object, object]", rules)) != set(DEFAULT_RULES)
@@ -130,8 +146,12 @@ class ModelLicenseRules:
             if current != revision:
                 raise ValueError("model license rules changed; reload before saving")
             connection.execute(
-                "INSERT OR REPLACE INTO rules VALUES (1, ?, ?)",
-                (current + 1, json.dumps(rules, sort_keys=True)),
+                "INSERT OR REPLACE INTO rules VALUES (1, ?, ?, ?)",
+                (
+                    current + 1,
+                    json.dumps(rules, sort_keys=True),
+                    None if changed_by is None else json.dumps(dict(changed_by), sort_keys=True),
+                ),
             )
         return self.settings()
 

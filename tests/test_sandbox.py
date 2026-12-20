@@ -1088,6 +1088,56 @@ assert not Path({str(library / "records.sqlite")!r}).exists()
 
         run_scenario(scenario())
 
+    def test_explicit_group_cannot_lend_mount_access(self, tmp_path: Path) -> None:
+        from dinkster.compose import PackSpec, ServingComposer
+
+        mount = tmp_path / "mount"
+        mount.mkdir()
+        manifests = []
+        for name in ("reader", "writer"):
+            root = tmp_path / name
+            root.mkdir()
+            manifest = root / "dinkster-pack.toml"
+            manifest.write_text(
+                f'[pack]\nname="{name}"\nnamespaces=["{name}"]\n'
+                f'[pack.entry]\nnodes="{name}:NODES"\n'
+                + ("[pack.sandbox]\nwritable-mounts=true\n" if name == "writer" else "")
+            )
+            (root / f"{name}.py").write_text(
+                "import os\n"
+                "from dinkster_api.v1 import Node, NodeSchema, Output, TypeExpr\n"
+                "class Probe(Node):\n"
+                "    @classmethod\n"
+                "    def define_schema(cls):\n"
+                f"        return NodeSchema(node_type='{name}.probe', body=(\n"
+                "            Output('access', TypeExpr.concrete('STRING')),))\n"
+                "    @classmethod\n"
+                "    def execute(cls):\n"
+                f"        return cls.outputs(access=str(os.access({str(mount)!r}, os.W_OK)))\n"
+                "NODES=(Probe,)\n"
+            )
+            manifests.append(manifest)
+
+        async def scenario() -> None:
+            composer = ServingComposer(
+                sandbox_policy=SandboxPolicy(ro_binds=(str(mount),)),
+                sandbox_writable_mounts=(str(mount),),
+            )
+            try:
+                for manifest in manifests:
+                    await composer.add_pack(
+                        PackSpec(manifest, worker_group="mixed", group_manifests=tuple(manifests))
+                    )
+                nodes = {name: GraphNode(name + ".probe", {}) for name in ("reader", "writer")}
+                engine = composer.composition.make_engine(lambda _event: None)
+                result = await engine.run(Graph(nodes=nodes), list(nodes))
+                assert result.outputs["reader"]["access"].resolve() == "False"
+                assert result.outputs["writer"]["access"].resolve() == "True"
+            finally:
+                await composer.close()
+
+        run_scenario(scenario())
+
     @pytest.mark.parametrize("sandbox,granted", [(False, False), (True, False), (True, True)])
     @pytest.mark.parametrize("catalog", [False, True])
     @pytest.mark.parametrize("parts", [False, True])
@@ -1961,7 +2011,9 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
         """The production flag reaches a real pack worker. Its declared vault
         and private scratch remain usable, while sibling library state,
         another pack's scratch and venv, and host loopback stay hidden."""
+        from dinkster_assets import MountConfiguration, MountDef
         from dinkster_graph import Graph, GraphNode, graph_to_wire
+        from dinkster_library import LibraryClient
 
         library = tmp_path / "library"
         library.mkdir()
@@ -1985,14 +2037,16 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
         write_mount = tmp_path / "write-mount"
         write_mount.mkdir()
         write_mount_file = write_mount / "worker-output.txt"
-        (library / "mounts.toml").write_text(
-            "[mounts.read-test]\n"
-            f"path = {json.dumps(str(read_mount))}\n\n"
-            "[mounts.write-test]\n"
-            f"path = {json.dumps(str(write_mount))}\n"
-            'mode = "readwrite"\n',
-            encoding="utf-8",
-        )
+        # Seeding grants must not create account preferences before serve publishes them.
+        seeding = dict(os.environ, DINKSTER_HOME=str(tmp_path / "seed-account"))
+        with LibraryClient(library, environment=seeding) as helper:
+            MountConfiguration.load(helper).save(
+                (
+                    MountDef("read-test", read_mount),
+                    MountDef("write-test", write_mount, "readwrite"),
+                )
+            )
+        records = library / "records.sqlite"
 
         with socket.socket() as reservation:
             reservation.bind(("127.0.0.1", 0))
@@ -2007,8 +2061,6 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
             '[pack.entry]\nnodes = "probe_nodes:NODES"\n',
             encoding="utf-8",
         )
-        principals = library / "principals.sqlite"
-        principals.touch()
         (pack / "probe_nodes.py").write_text(
             "import json, os, resource, socket\n"
             "from pathlib import Path\n"
@@ -2042,7 +2094,7 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
             "            loopback = False\n"
             "        report = {\n"
             f"            'auth': readable({str(auth)!r}),\n"
-            f"            'principals': readable({str(principals)!r}),\n"
+            f"            'records': readable({str(records)!r}),\n"
             f"            'other_venv': readable({str(other_venv)!r}),\n"
             "            'scratch': ''.join('1' if result else '0' for result in (\n"
             "                readable(scratch / 'seed.txt'),\n"
@@ -2149,7 +2201,7 @@ Path({str(observed)!r}).write_text("proxied", encoding="utf-8")
                     "mount_read_write": False,
                     "mount_write": True,
                     "other_venv": False,
-                    "principals": False,
+                    "records": False,
                     "scratch": "110",
                     "vault": True,
                     "vault_write": False,

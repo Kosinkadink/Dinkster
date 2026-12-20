@@ -11,11 +11,11 @@ import stat
 import sys
 import time
 from collections.abc import Generator, Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Self, cast
 
-from filelock import lock_descriptor, unlock_descriptor
+from dinkster_store.primitives import lock_file, open_read
 
 from .client import LibraryError
 
@@ -33,76 +33,56 @@ class NativeLock:
         self.path = path
         self.shared = shared
         self.fd: int | None = None
+        self._held = ExitStack()
 
     def acquire(self, deadline: float, *, existing: bool = False) -> Self:
         if self.fd is not None:
             raise RuntimeError("native lock is already held")
         if self.path.is_symlink() or self.path.is_junction():
             raise LibraryError("storage", "Library coordination must not use linked files")
+        if self.path.exists():
+            entry = self.path.stat(follow_symlinks=False)
+            if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
+                raise LibraryError(
+                    "storage", "Library coordination requires regular unshared files"
+                )
         try:
-            fd = (
-                _windows_open(self.path, existing=existing)
-                if os.name == "nt"
-                else os.open(
+            handle = self._held.enter_context(
+                lock_file(
                     self.path,
-                    os.O_RDWR
-                    | (0 if existing else os.O_CREAT)
-                    | getattr(os, "O_NOFOLLOW", 0)
-                    | getattr(os, "O_NONBLOCK", 0),
-                    0o600,
+                    shared=self.shared,
+                    timeout=max(0, deadline - time.monotonic()),
+                    existing=existing,
                 )
             )
         except FileNotFoundError as error:
             if not existing:
                 raise
             raise LibraryError("recovery", "An established coordination file is missing") from error
-        try:
-            entry = os.fstat(fd)
-            if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
-                raise LibraryError(
-                    "storage", "Library coordination requires regular unshared files"
-                )
-            while True:
-                if self._try_lock(fd):
-                    current = self.path.stat(follow_symlinks=False)
-                    if (entry.st_dev, entry.st_ino) != (current.st_dev, current.st_ino):
-                        raise LibraryError("storage", "Library coordination identity changed")
-                    self.fd = fd
-                    return self
-                if time.monotonic() >= deadline:
-                    raise LibraryError("busy", "The library is still in use by another operation")
-                time.sleep(min(0.025, max(0, deadline - time.monotonic())))
-        except BaseException:
-            os.close(fd)
-            raise
-
-    def _try_lock(self, fd: int) -> bool:
-        try:
-            if not self.shared:
-                return lock_descriptor(fd, blocking=False)
-            if os.name == "nt":
-                return _windows_shared(fd)
-            import fcntl
-
-            try:
-                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            except OSError as error:
-                if error.errno in (errno.EACCES, errno.EAGAIN):
-                    return False
-                raise
-            return True
+        except TimeoutError as error:
+            raise LibraryError(
+                "busy", "The library is still in use by another operation"
+            ) from error
         except OSError as error:
             raise LibraryError(
                 "locking",
                 "This library cannot be opened because native file locking is unavailable: "
                 f"{str(error).rstrip('.')}.",
             ) from error
+        try:
+            entry = os.fstat(handle.fileno())
+            current = self.path.stat(follow_symlinks=False)
+            if (entry.st_dev, entry.st_ino) != (current.st_dev, current.st_ino):
+                raise LibraryError("storage", "Library coordination identity changed")
+            self.fd = handle.fileno()
+            return self
+        except BaseException:
+            self._held.close()
+            raise
 
     def release(self) -> None:
         if self.fd is not None:
-            fd = self.fd
-            unlock_descriptor(fd)
-            os.close(fd)
+            self._held.close()
             self.fd = None
 
     def __enter__(self) -> Self:
@@ -157,43 +137,6 @@ def _open_readonly(path: Path) -> int:
     )
 
 
-def _windows_shared(fd: int) -> bool:
-    if sys.platform != "win32":
-        raise OSError(errno.ENOSYS, "Windows native locking is unavailable")
-    import ctypes
-    import msvcrt
-    from ctypes import wintypes
-
-    class Overlapped(ctypes.Structure):
-        _fields_ = [
-            ("Internal", ctypes.c_void_p),
-            ("InternalHigh", ctypes.c_void_p),
-            ("Offset", wintypes.DWORD),
-            ("OffsetHigh", wintypes.DWORD),
-            ("hEvent", wintypes.HANDLE),
-        ]
-
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    lock = kernel.LockFileEx
-    lock.argtypes = [
-        wintypes.HANDLE,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        ctypes.POINTER(Overlapped),
-    ]
-    lock.restype = wintypes.BOOL
-    overlapped = Overlapped()
-    # FAIL_IMMEDIATELY without EXCLUSIVE locks the same byte as lock_descriptor.
-    if lock(msvcrt.get_osfhandle(fd), 1, 0, 1, 0, ctypes.byref(overlapped)):
-        return True
-    error = ctypes.get_last_error()
-    if error == 33:
-        return False
-    raise ctypes.WinError(error)
-
-
 def database_identity(root: Path) -> tuple[int, int, int, int]:
     entry = (root / "records.sqlite").stat(follow_symlinks=False)
     if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
@@ -215,7 +158,8 @@ def _move_history(
 ) -> str:
     try:
         journal = Path(cast("str", move["journal"]))
-        document = json.loads(journal.read_text("utf-8"))
+        with open_read(journal, encoding="utf-8") as stream:
+            document = json.load(stream)
         relocation = document["relocation"]
         if (
             document.get("format") != "dinkster.journal/1"
@@ -237,7 +181,8 @@ def _move_history(
             target = Path(relocation["targetRoot"])
             reservation = target.parent / (".dinkster-move-" + journal.stem)
             marker = reservation / "journal" / journal.name
-            claimed = json.loads(marker.read_text("utf-8"))
+            with open_read(marker, encoding="utf-8") as stream:
+                claimed = json.load(stream)
             if (
                 document["stage"] == "complete"
                 or marker.resolve() != marker
@@ -519,7 +464,8 @@ def _active_move_lock(state: dict[str, object]) -> bool:
         journal = Path(cast("str", move["journal"]))
         if not journal.is_absolute() or journal.is_symlink():
             return False
-        document = json.loads(journal.read_text("utf-8"))
+        with open_read(journal, encoding="utf-8") as stream:
+            document = json.load(stream)
         if document.get("stage") not in {
             "planned",
             "building",
@@ -582,7 +528,8 @@ def _incomplete_migration(root: Path) -> bool:
     if not os.path.lexists(journal) or journal.is_symlink() or journal.is_junction():
         return False
     try:
-        raw: object = json.loads(journal.read_text("utf-8"))
+        with open_read(journal, encoding="utf-8") as stream:
+            raw: object = json.load(stream)
     except (OSError, ValueError):
         return True
     return not isinstance(raw, dict) or cast("dict[str, object]", raw).get("complete") is not True
@@ -737,7 +684,8 @@ class Coordination:
             raise LibraryError("cutover", "Finish the stopped library tools cutover first")
         journal = self.root / "record-migration.json"
         if journal.exists():
-            document = json.loads(journal.read_text("utf-8"))
+            with open_read(journal, encoding="utf-8") as stream:
+                document = json.load(stream)
             if not migration and document.get("complete") is not True:
                 raise LibraryError("migration", "Finish the interrupted library migration first")
         if not self.state and os.path.lexists(self.root / "records.sqlite"):
@@ -762,7 +710,8 @@ class Coordination:
             journal = Path(cast("str", move["journal"]))
             if not journal.is_absolute() or journal.is_symlink():
                 raise ValueError("invalid library move journal")
-            document = json.loads(journal.read_text("utf-8"))
+            with open_read(journal, encoding="utf-8") as stream:
+                document = json.load(stream)
             if (
                 document.get("format") != "dinkster.journal/1"
                 or document.get("operation") != "move"
@@ -858,11 +807,10 @@ class Coordination:
                 yield self
                 self.validate(migration=operation == "migration")
                 journal = self.root / "record-migration.json"
-                if (
-                    journal.exists()
-                    and json.loads(journal.read_text("utf-8")).get("complete") is not True
-                ):
-                    return
+                if journal.exists():
+                    with open_read(journal, encoding="utf-8") as stream:
+                        if json.load(stream).get("complete") is not True:
+                            return
                 self.publish("ordinary")
             finally:
                 self.lifetime.release()

@@ -41,6 +41,7 @@ import json
 import logging
 import os
 import re
+import stat
 import struct
 import sys
 import tempfile
@@ -54,14 +55,14 @@ from pathlib import Path
 from typing import cast
 
 from dinkster_library import LibraryClient, LibraryError
+from dinkster_store.primitives import open_read, replace_file
 from dinkster_values.asset_folders import current_asset_folders, use_asset_folders
 
 from .catalog import AssetEntry, FolderListing, validate_virtual_path
 from .identity import AssetError, require_digest
-from .integrity import AssetVerificationRecord, verified_local_path
+from .integrity import AssetVerificationRecord
 from .kind import KIND_MODEL_EMBEDDING, canonical_asset_kind, file_asset_kind, require_asset_kind
 from .library import (
-    INDEX_NAME,
     WRITES_SIDECAR_NAME,
     AssetScanProgress,
     IndexedAssetResolver,
@@ -107,6 +108,32 @@ class MountsError(Exception):
     """A mount is misconfigured or unknown - named loudly, never defaulted."""
 
 
+def folder_failure_code(error: BaseException) -> str | None:
+    """Classify filesystem failures without interpreting platform-localized detail."""
+    while True:
+        if isinstance(error, NotADirectoryError):
+            return "not-a-folder"
+        if isinstance(error, PermissionError):
+            return "permission-denied"
+        if isinstance(error, FileNotFoundError):
+            return "folder-missing"
+        if isinstance(error, OSError) and error.errno is not None:
+            code = {
+                errno.ENOTDIR: "not-a-folder",
+                errno.EACCES: "permission-denied",
+                errno.EPERM: "permission-denied",
+                errno.EROFS: "read-only-volume",
+                errno.ENOENT: "folder-missing",
+            }.get(error.errno)
+            if code is not None:
+                return code
+        cause = error.__cause__
+        if cause is None:
+            break
+        error = cause
+    return None
+
+
 @dataclass(frozen=True)
 class _ExactIndexedPathResolver:
     root: Path
@@ -142,7 +169,8 @@ class EmbeddingNameIndex:
     def __init__(self, snapshot_path: Path | str) -> None:
         path = Path(snapshot_path)
         try:
-            loaded: object = json.loads(path.read_text("utf-8"))
+            with open_read(path, encoding="utf-8") as handle:
+                loaded: object = json.load(handle)
         except (OSError, ValueError) as exc:
             raise MountsError(f"malformed configured mounts snapshot {path}: {exc}") from exc
         snapshot = cast("dict[str, object]", loaded) if isinstance(loaded, dict) else {}
@@ -172,7 +200,8 @@ class EmbeddingNameIndex:
                 raise MountsError(f"malformed embedding mount row in {path}")
             root_path, index_path = Path(cast("str", root)), Path(cast("str", index))
             try:
-                document: object = json.loads(index_path.read_text("utf-8"))
+                with open_read(index_path, encoding="utf-8") as handle:
+                    document: object = json.load(handle)
             except (OSError, ValueError) as exc:
                 raise MountsError(f"malformed embedding asset index {index_path}: {exc}") from exc
             if not isinstance(document, dict):
@@ -369,9 +398,6 @@ class ModelFileSelection:
         try:
             if path.resolve(strict=True) != path or not path.is_file():
                 return None
-            if self.verification.scheme == "windows-v1":
-                verified_local_path(path, self.ref.digest)
-                return AssetResolution(path)
             if not self.verification.matches(path):
                 return None
         except (AssetError, OSError, RuntimeError):
@@ -518,14 +544,16 @@ def load_mounts(path: Path) -> tuple[MountDef, ...]:
     (an install with no grants is valid, not an error)."""
     if not path.is_file():
         return ()
-    return parse_mounts(path.read_text("utf-8"), str(path))
+    with open_read(path, encoding="utf-8") as handle:
+        return parse_mounts(handle.read(), str(path))
 
 
 def load_output_mount(path: Path) -> str | None:
     """Read the configured default output mount, if one is selected."""
     if not path.is_file():
         return None
-    _, output_mount = _parse_mount_config(path.read_text("utf-8"), str(path))
+    with open_read(path, encoding="utf-8") as handle:
+        _, output_mount = _parse_mount_config(handle.read(), str(path))
     return output_mount
 
 
@@ -643,7 +671,9 @@ class _MountRow:
         self.kind = kind
         self.state = "pending"
         self.error: str | None = None
+        self.error_code: str | None = None
         self.save_error: str | None = None
+        self.save_error_code: str | None = None
         self.library: LocalAssetLibrary | None = None
         self.entry_count: int | None = None
         self.missing_entry_count: int | None = None
@@ -686,8 +716,14 @@ class _DirectoryWatcher:
         self._lock = threading.Lock()
         self._fd: int | None = None
         self._libc: ctypes.CDLL | None = None
+        self._initialized = False
         self._wd_to_roots: dict[int, set[tuple[int, int]]] = {}
         self._root_to_wds: dict[tuple[int, int], set[int]] = {}
+
+    def _initialize_locked(self) -> None:
+        if self._initialized:
+            return
+        self._initialized = True
         if sys.platform == "linux":
             try:
                 libc = ctypes.CDLL("libc.so.6", use_errno=True)
@@ -707,10 +743,13 @@ class _DirectoryWatcher:
 
     @property
     def active(self) -> bool:
-        return self._fd is not None and self._libc is not None
+        with self._lock:
+            self._initialize_locked()
+            return self._fd is not None and self._libc is not None
 
     def watch_root(self, root_identity: tuple[int, int], dirs: Sequence[Path]) -> bool:
         with self._lock:
+            self._initialize_locked()
             if self._fd is None or self._libc is None:
                 return False
             if not dirs or len(dirs) > _MAX_WATCHES_PER_ROOT:
@@ -806,6 +845,7 @@ class _DirectoryWatcher:
 
     def close(self) -> None:
         with self._lock:
+            self._initialized = True
             fd = self._fd
             if fd is not None:
                 self._fd = None
@@ -1085,7 +1125,9 @@ class MountTable:
         result: dict[str, dict[str, object]] = {}
         for mount_id, row in rows.items():
             observation: dict[str, object] = {"status": "unavailable"}
-            if row is not None and row.state == "ready" and row.library is not None:
+            # A failing rescan clears the row's library while this read runs.
+            library = row.library if row is not None and row.state == "ready" else None
+            if row is not None and library is not None:
                 try:
                     cached = cached_identities.get(mount_id)
                     if cached is not None and cached[0] is row:
@@ -1112,7 +1154,7 @@ class MountTable:
                         fresh_mount_identities[mount_id] = (row, identity)
                     elif identity not in observations:
                         visited_dirs: list[Path] = []
-                        size = row.library.folder_size(
+                        size = library.folder_size(
                             deadline=deadline,
                             visited_dirs=visited_dirs if self._folder_size_watcher.active else None,
                         )
@@ -1222,10 +1264,14 @@ class MountTable:
                     }
                 if row.error is not None:
                     wire["error"] = "model root unavailable" if hidden_semantic_root else row.error
+                    if not hidden_semantic_root and row.error_code is not None:
+                        wire["errorCode"] = row.error_code
                 if row.save_error is not None:
                     wire["saveError"] = (
                         "Cannot save here" if hidden_semantic_root else row.save_error
                     )
+                    if not hidden_semantic_root and row.save_error_code is not None:
+                        wire["saveErrorCode"] = row.save_error_code
                 out.append(wire)
             return out
 
@@ -1266,6 +1312,7 @@ class MountTable:
                 raise MountsError(f"unknown mount: {mount_id!r}")
             row.state = "scanning"
             row.error = None
+            row.error_code = None
             row.progress = None
             row.scan_started = time.monotonic()
             row.local_binding_capability = mount_revision_capability(row.mount.path)
@@ -1275,19 +1322,29 @@ class MountTable:
             )
             self.write_snapshot()
         try:
-            if not row.mount.path.is_dir():
-                raise AssetError(f"asset library root is not a directory: {row.mount.path}")
+            try:
+                if not stat.S_ISDIR(row.mount.path.stat().st_mode):
+                    raise NotADirectoryError(
+                        errno.ENOTDIR, "asset library root is not a directory", str(row.mount.path)
+                    )
+            except OSError as exc:
+                raise AssetError(
+                    f"asset library root is not a directory: {row.mount.path}: {exc}"
+                ) from exc
             # Recursive globbing suppresses read errors, including at the granted root.
             with os.scandir(row.mount.path) as children:
                 next(children, None)
             save_error = None
+            save_error_code = None
             if row.mount.mode == "readwrite":
                 try:
                     row.mount.require_writable()
                 except MountsError as exc:
                     save_error = str(exc)
+                    save_error_code = folder_failure_code(exc)
             with self._lock:
                 row.save_error = save_error
+                row.save_error_code = save_error_code
                 library = self._library_for(row)
 
             with self._lock:
@@ -1327,6 +1384,7 @@ class MountTable:
                 if self._rows.get(mount_id) is row:
                     row.state = "failed"
                     row.error = str(exc)
+                    row.error_code = folder_failure_code(exc)
                     row.library = None
                     row.entry_count = None
                     row.progress = None
@@ -1358,10 +1416,32 @@ class MountTable:
                 row.mount.path,
                 namespace=f"{MOUNT_NAMESPACE}/{row.mount.id}",
                 index_path=index_path,
-                legacy_index_path=row.mount.path / INDEX_NAME if index_path is not None else None,
                 root_writable=row.mount.mode == "readwrite",
             )
         return row.library
+
+    def restore_indexes(self) -> None:
+        """Restore verified, unchanged files without waiting for queued scans.
+
+        This performs filesystem reads and belongs off the event loop. Missing
+        roots stay pending so their scan can report the failure normally.
+        """
+        with self._lock:
+            rows = tuple(self._rows.values())
+        for row in rows:
+            try:
+                with self._lock:
+                    if self._rows.get(row.mount.id) is not row or row.state != "pending":
+                        continue
+                    library = self._library_for(row)
+                count = library.refresh_index()
+            except (AssetError, OSError):
+                continue
+            with self._lock:
+                if self._rows.get(row.mount.id) is row:
+                    row.entry_count = count
+                    self._bump_catalog_locked()
+        self.write_snapshot()
 
     def refresh_publication(self, mount_id: str) -> None:
         """Expose verified writer records without waiting for the mount's full scan."""
@@ -1377,13 +1457,19 @@ class MountTable:
         self.write_snapshot()
 
     def entries(self, mount_id: str) -> tuple[AssetEntry, ...]:
-        """Entries indexed so far for one mount (empty until scanning starts)."""
+        """Entries restored or indexed so far for one mount."""
         with self._lock:
             row = self._rows.get(mount_id)
             if row is None:
                 raise MountsError(f"unknown mount: {mount_id!r}")
             library = row.library
         return library.entries() if library is not None else ()
+
+    def ready(self, mount_id: str) -> bool:
+        """Whether the mount's catalog holds all of its files."""
+        with self._lock:
+            row = self._rows.get(mount_id)
+        return row is not None and row.state == "ready"
 
     def missing_entries(self, mount_id: str) -> tuple[AssetEntry, ...]:
         """Previously indexed identities retained after disappearance or replacement."""
@@ -2044,7 +2130,7 @@ class MountTable:
             )
             self._snapshot_path.parent.mkdir(parents=True, exist_ok=True)
             tmp.write_text(serialized, "utf-8")
-            os.replace(tmp, self._snapshot_path)
+            replace_file(tmp, self._snapshot_path, durable=False)
 
 
 class MountSnapshotResolver:
@@ -2090,6 +2176,31 @@ class MountSnapshotResolver:
                 return tuple(root for _, root in roots)
             by_id = dict(roots)
             return tuple(by_id[mount_id] for mount_id in context.mounts if mount_id in by_id)
+
+    def indexed_names_for_kind(self, kind: str) -> tuple[str, ...]:
+        """Live directory-index names in grant order, without discovering files.
+
+        Exact-file aliases are not paths beneath the granted tokenizer roots.
+        Missing indexes stay empty; callers never fall back to scanning.
+        """
+        require_asset_kind(kind)
+        kind = canonical_asset_kind(kind)
+        rows = {
+            mount_id: (root, resolver)
+            for mount_id, row_kind, root, resolver in self._refresh()
+            if row_kind == kind
+        }
+        context = current_asset_folders()
+        order = rows if context is None else context.mounts
+        names: dict[str, None] = {}
+        for mount_id in order:
+            if mount_id not in rows:
+                continue
+            root, resolver = rows[mount_id]
+            for ref in resolver.refs():
+                if not model_is_hidden(root / ref.virtual_path, ref.digest):
+                    names.setdefault(ref.virtual_path, None)
+        return tuple(names)
 
     def model_file_refs(
         self, kind: str, *, include_unavailable: bool = False
@@ -2403,7 +2514,8 @@ class MountSnapshotResolver:
         if stamp is None:
             return
         try:
-            loaded: object = json.loads(self._path.read_text("utf-8"))
+            with open_read(self._path, encoding="utf-8") as handle:
+                loaded: object = json.load(handle)
         except (OSError, ValueError):
             return
         if not isinstance(loaded, dict):
