@@ -40,13 +40,6 @@ os = "windows"
 torch-index = "https://download.pytorch.org/whl/cpu"
 cuda = ""
 
-[variants.linux-nvidia]
-os = "linux"
-torch-index = "https://download.pytorch.org/whl/cu132"
-cuda = "cu132"
-minimumDriver = "580"
-minimumComputeCapability = "7.5"
-
 [variants.linux-cpu]
 os = "linux"
 torch-index = "https://download.pytorch.org/whl/cpu"
