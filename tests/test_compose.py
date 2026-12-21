@@ -213,6 +213,57 @@ def test_default_pack_specs_verify_independently_versioned_checkout_sources(
         compose._default_pack_lock.cache_clear()
 
 
+def test_host_pack_settings_survive_replacement_and_generation_staging(tmp_path: Path) -> None:
+    manifest = tmp_path / "dinkster-pack.toml"
+    manifest.write_text(
+        '[pack]\nname="probe"\npublisher="example"\nnamespaces=["probe"]\n'
+        '[pack.entry]\nnodes="probe:NODES"\n'
+    )
+    (tmp_path / "probe.py").write_text(
+        "import os\n"
+        "from dinkster_api.v1 import CORE_STRING, Node, NodeSchema, Output, TypeExpr\n"
+        "class Probe(Node):\n"
+        "    @classmethod\n"
+        "    def define_schema(cls):\n"
+        "        return NodeSchema(node_type='probe.read', "
+        "body=(Output('value', TypeExpr.concrete(CORE_STRING)),))\n"
+        "    @classmethod\n"
+        "    def execute(cls):\n"
+        "        return cls.outputs(value=os.environ['PROBE_AUTHORITY'])\n"
+        "NODES = (Probe,)\n"
+    )
+    spec = PackSpec(manifest, env={"PYTHONPATH": str(tmp_path), "PROBE_AUTHORITY": "legacy"})
+
+    async def scenario() -> None:
+        composer = ServingComposer(
+            runtime_pack_settings=lambda pack: replace(
+                pack, env={**pack.env, "PROBE_AUTHORITY": "host-selected"}
+            )
+        )
+        staged = composer.spawn_empty()
+        try:
+            await composer.add_pack(spec)
+            graph = Graph({"read": GraphNode("probe.read", {})})
+
+            async def read(host: ServingComposer) -> object:
+                engine = host.composition.make_engine(lambda event: None)
+                result = await engine.run(graph, ["read"])
+                return result.outputs["read"]["value"].resolve()
+
+            assert await read(composer) == "host-selected"
+            await composer.reload_pack("probe", spec)
+            assert await read(composer) == "host-selected"
+            await composer.reload_pack("probe")
+            assert await read(composer) == "host-selected"
+            await staged.add_pack(spec)
+            assert await read(staged) == "host-selected"
+        finally:
+            await staged.close()
+            await composer.close()
+
+    run_scenario(scenario())
+
+
 def write_iso_manifest(
     directory: Path,
     name: str = "isopack",
