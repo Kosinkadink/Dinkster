@@ -136,14 +136,29 @@ def test_partner_media_is_private_and_reads_only_owned_verified_bytes() -> None:
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize("delivery", ["late", "unrelated", "crossing", "timely"])
+@pytest.mark.parametrize(
+    "delivery",
+    [
+        "late",
+        "unrelated",
+        "unrelated-timely",
+        "cancelled",
+        "cancelled-unrelated",
+        "expired",
+        "crossing",
+        "ambiguous",
+        "timely",
+    ],
+)
 def test_pending_return_cutoff_prevents_preparation_and_preserves_revocation(
     tmp_path: Path, delivery: str
 ) -> None:
     async def scenario() -> None:
         now = 100.0
         entered = asyncio.Event()
+        release = asyncio.Event()
         registered: list[str] = []
+        gateway_ended: list[str] = []
         dispatched: list[str] = []
         revoked: set[str] = set()
         pass_id = str(uuid4())
@@ -165,6 +180,8 @@ def test_pending_return_cutoff_prevents_preparation_and_preserves_revocation(
                 return {"group": "completed"}
 
         async def introspect(request: web.Request) -> web.Response:
+            if delivery == "expired":
+                return web.Response(status=401)
             return web.json_response(claims)
 
         async def register(request: web.Request) -> web.Response:
@@ -172,12 +189,16 @@ def test_pending_return_cutoff_prevents_preparation_and_preserves_revocation(
             registered.append(request.match_info["run_id"])
             if delivery == "crossing":
                 now = 120.0
+            if delivery == "ambiguous":
+                assert request.transport is not None
+                request.transport.abort()
             return web.Response(status=204)
 
         async def derive(request: web.Request) -> web.Response:
             return web.json_response({"manifest": manifest})
 
         async def end_run(request: web.Request) -> web.Response:
+            gateway_ended.append(request.match_info["run_id"])
             return web.Response(status=204)
 
         async def end_pass(request: web.Request) -> web.Response:
@@ -229,9 +250,11 @@ def test_pending_return_cutoff_prevents_preparation_and_preserves_revocation(
                 now = 120.0
             else:
                 now = 119.999
-            if delivery == "unrelated":
+            if "unrelated" in delivery:
                 claims["run_id"] = str(uuid4())
             entered.set()
+            if delivery.startswith("cancelled"):
+                await release.wait()
             return {
                 "id": pass_id,
                 "access_token": "synthetic-access",
@@ -279,14 +302,34 @@ def test_pending_return_cutoff_prevents_preparation_and_preserves_revocation(
                     )
                     await asyncio.wait_for(entered.wait(), 10)
                     assert job.task is not None
-                    await asyncio.wait_for(job.task, 10)
-                    assert job.state == ("completed" if delivery == "timely" else "failed")
-                    assert dispatched == (["partner"] if delivery == "timely" else [])
-                    assert registered == (
-                        [str(claims["run_id"])] if delivery in {"crossing", "timely"} else []
+                    if delivery.startswith("cancelled"):
+                        queue.cancel("client", "pending")
+                        await asyncio.sleep(0)
+                        release.set()
+                    done, _ = await asyncio.wait({job.task}, timeout=10)
+                    assert done, "consent did not settle"
+                    expected = (
+                        "cancelled"
+                        if delivery.startswith("cancelled")
+                        else "completed"
+                        if delivery == "timely"
+                        else "failed"
                     )
-                    assert revoked == (set() if delivery == "unrelated" else {pass_id})
+                    assert job.state == expected
+                    assert dispatched == (["partner"] if delivery == "timely" else [])
+                    assert set(registered) == (
+                        {str(claims["run_id"])}
+                        if delivery in {"crossing", "ambiguous", "timely"}
+                        else set()
+                    )
+                    if delivery != "ambiguous":
+                        assert len(registered) == int(delivery in {"crossing", "timely"})
+                    assert revoked == (
+                        set() if "unrelated" in delivery or delivery == "expired" else {pass_id}
+                    )
+                    assert set(gateway_ended) == set(registered)
                 finally:
+                    release.set()
                     await queue.close()
         finally:
             journal.close()
@@ -305,6 +348,7 @@ def test_queue_cancellation_drains_consent_without_dispatch(action: str, deliver
         revoked: set[str] = set()
         handoffs: list[asyncio.Task[object]] = []
         pass_id = str(uuid4())
+        claims: dict[str, object] = {}
 
         class PartnerNode(Node):
             @classmethod
@@ -324,6 +368,9 @@ def test_queue_cancellation_drains_consent_without_dispatch(action: str, deliver
             revoked.add(request.match_info["pass_id"])
             return web.Response(status=204)
 
+        async def introspect(request: web.Request) -> web.Response:
+            return web.json_response(claims)
+
         async def receive_grant(
             binding: Mapping[str, str], calls: Sequence[Mapping[str, object]]
         ) -> tuple[Mapping[str, object], Mapping[str, object]]:
@@ -331,6 +378,20 @@ def test_queue_cancellation_drains_consent_without_dispatch(action: str, deliver
             task = asyncio.current_task()
             assert task is not None
             handoffs.append(task)
+            issued = int(time.time())
+            claims.update(
+                {
+                    **binding,
+                    "pass_id": pass_id,
+                    "iss": base,
+                    "aud": "gateway:run",
+                    "purpose": "partner-run",
+                    "iat": issued,
+                    "exp": issued + 600,
+                    "deadline": issued + 86400,
+                    "manifest_digest": hashlib.sha256(b"{}").hexdigest(),
+                }
+            )
             entered.set()
             try:
                 try:
@@ -349,6 +410,7 @@ def test_queue_cancellation_drains_consent_without_dispatch(action: str, deliver
                 stopped.set()
 
         identity = web.Application()
+        identity.router.add_post("/v1/run-passes/introspect", introspect)
         identity.router.add_delete("/v1/run-passes/{pass_id}", end_pass)
         async with TestServer(identity) as server:
             base = str(server.make_url("")).rstrip("/")
