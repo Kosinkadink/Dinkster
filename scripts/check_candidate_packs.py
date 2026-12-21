@@ -57,7 +57,7 @@ def minimum(name: str, bounds: SpecifierSet) -> Version:
     return floors[0]
 
 
-def check_ranges(name: str, engine: str, dependencies: list[str], dev: str, stable: str) -> Version:
+def check_ranges(name: str, engine: str, dependencies: list[str], dev: str) -> Version:
     bounds = SpecifierSet(engine)
     floor = minimum(name, bounds)
     (api,) = [
@@ -65,23 +65,24 @@ def check_ranges(name: str, engine: str, dependencies: list[str], dev: str, stab
     ]
     if api.url or api.marker or not bounds.contains(dev, prereleases=True):
         raise ValueError(f"{name}: invalid API dependency or incompatible development engine")
-    if api.specifier or floor.is_devrelease:
-        if minimum(name, api.specifier) != floor:
-            raise ValueError(f"{name}: engine and API minima differ")
-        for version in (dev, stable):
-            if bounds.contains(version, prereleases=True) != api.specifier.contains(
-                version, prereleases=True
-            ):
-                raise ValueError(f"{name}: engine and API disagree on {version}")
+    if api.specifier != bounds:
+        raise ValueError(f"{name}: engine and API ranges differ")
     # Stable 0.0.23 was built from dev1827, before later fixes on the same line.
-    if Version("0.0.23.dev1827") < floor < Version("0.0.23") and any(
-        spec.contains("0.0.23") for spec in (bounds, api.specifier)
-    ):
+    if Version("0.0.23.dev1827") < floor < Version("0.0.23") and bounds.contains("0.0.23"):
         raise ValueError(f"{name}: incompatible Stable 0.0.23 not excluded")
     return floor
 
 
-def installers(links: Path, api: str, expected: dict[str, str]) -> None:
+def published_versions(package: str) -> set[Version]:
+    releases = json.loads(read_metadata("https://pypi.org", f"pypi/{package}/json"))["releases"]
+    return {
+        Version(version)
+        for version, files in releases.items()
+        if any(row["packagetype"] == "bdist_wheel" and not row["yanked"] for row in files)
+    }
+
+
+def installers(links: Path, api: str, expected: dict[str, str], urls: set[str]) -> None:
     args = [
         "--dry-run",
         "--only-binary=:all:",
@@ -99,14 +100,17 @@ def installers(links: Path, api: str, expected: dict[str, str]) -> None:
         r["metadata"]["name"]: r["metadata"]["version"]
         for r in json.loads(report.read_bytes())["install"]
     }
-    uv = subprocess.check_output(
-        ["uv", "pip", "install", "--python", sys.executable, *args],
+    # uv requires transitive URL dependencies (such as NVIDIA VFX) to be explicit.
+    uv = subprocess.run(
+        ["uv", "pip", "install", "--python", sys.executable, *args, *sorted(urls)],
+        stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
     )
-    print(uv)
+    print(uv.stdout)
+    uv.check_returncode()
     for name, version in expected.items():
-        if pip.get(name) != version or f" + {name}=={version}" not in uv.splitlines():
+        if pip.get(name) != version or f" + {name}=={version}" not in uv.stdout.splitlines():
             raise ValueError(f"{name}: pip and uv must resolve {version} on API {api}")
 
 
@@ -120,6 +124,10 @@ def check(nodes: Path, packs: Path, engine: dict, stable: dict, links: Path) -> 
     dev = engine["version"]
     previous = stable["version"]
     selected = {dev: {}, previous: {}}
+    urls = {api: set() for api in selected}
+    published = published_versions("dinkster-engine") & published_versions("dinkster-api")
+    if not {Version(dev), Version(previous)} <= published:
+        raise ValueError("selected engine and API wheels must be published")
     results = {}
     for pack in catalog.packs:
         name = pack.pack
@@ -136,15 +144,14 @@ def check(nodes: Path, packs: Path, engine: dict, stable: dict, links: Path) -> 
             shutil.copy(wheel, links)
             continue
         data = tomllib.loads(manifest.read_text())["pack"]
-        floor = check_ranges(name, data["engine"], project["dependencies"], dev, previous)
+        floor = check_ranges(name, data["engine"], project["dependencies"], dev)
+        if floor.is_devrelease and floor not in published:
+            raise ValueError(f"{name}: unpublished development minimum {floor}")
         results[name] = {"minimum": str(floor), "version": pack.version}
         if name in engine["defaultPacks"] and Version(pack.version) < Version(
             engine["defaultPacks"][name]
         ):
             raise ValueError(f"{name}: below the signed default minimum")
-        if not floor.is_devrelease:
-            shutil.copy(wheel, links)
-            continue
         # Registry archives bind pack.engine. The ordinary project wheels carry
         # Requires-Dist for the API, so exercise both independent mechanisms.
         subprocess.run(["uv", "build", "--wheel", str(folder), "--out-dir", str(links)], check=True)
@@ -188,12 +195,14 @@ def check(nodes: Path, packs: Path, engine: dict, stable: dict, links: Path) -> 
                 )
                 if artifact_digest(path.read_bytes()) != chosen.artifact_digest:
                     raise ValueError(f"{name}: invalid fallback wheel")
+            if chosen.version == pack.version:
+                urls[api].update(d for d in project["dependencies"] if Requirement(d).url)
             selected[api][name] = chosen.version
     if missing := engine["defaultPacks"].keys() - results.keys():
         raise ValueError(f"missing default packs: {sorted(missing)}")
     for api, expected in selected.items():
         if expected:
-            installers(links, api, expected)
+            installers(links, api, expected, urls[api])
     return {"commit": commit, "packs": results, "resolution": selected}
 
 
@@ -223,11 +232,14 @@ if __name__ == "__main__":
     if read_metadata(mirrors[0], "channels/nightly.json") != nightly.channel_envelope:
         raise ValueError("Nightly changed during pack checks")
     (output / "pack-resolution.json").write_text(json.dumps(evidence, indent=2) + "\n")
+    frontend = nightly.engine["frontend"]
+    if not isinstance(frontend, dict):
+        raise ValueError("missing frontend identity")
     candidate = {
         "channel": "nightly",
         "sourceCommit": nightly.engine["commit"],
         "engineRelease": nightly.channel.engine_release,
         "toolsManifestSha256": tools_digest,
-        "frontend": {key: nightly.engine["frontend"][key] for key in ("version", "sha256")},
+        "frontend": {key: frontend[key] for key in ("version", "sha256")},
     }
     (output / "acceptance-candidate.json").write_text(json.dumps(candidate, indent=2) + "\n")
