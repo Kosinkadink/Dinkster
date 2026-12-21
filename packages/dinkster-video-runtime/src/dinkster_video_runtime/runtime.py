@@ -72,6 +72,7 @@ from ._temporal import (
     temporal_video_frames,
 )
 from .formats import encoded_diagnostics
+from .save_progress import SaveProgress
 
 if TYPE_CHECKING:
     import numpy as np
@@ -483,11 +484,18 @@ def _frame(array: np.ndarray, depth: int) -> Any:
             np.ascontiguousarray(array, dtype="<u2"), format="rgb48le"
         )
     array = cast(np.ndarray, image_input(array))
-    if depth <= 8:
-        pixels = np.rint(np.clip(array, 0, 1) * 255).astype(np.uint8)
-        return av.VideoFrame.from_ndarray(pixels, format="rgba" if alpha else "rgb24")
-    pixels = np.rint(np.clip(array, 0, 1) * 65535).astype("<u2")
-    return av.VideoFrame.from_ndarray(pixels, format="rgba64le" if alpha else "rgb48le")
+    # Keep the float scratch hot in cache and lend PyAV the packed buffer directly.
+    pixels = np.empty(array.shape, dtype="u1" if depth <= 8 else "<u2")
+    rows = max(1, 256 * 1024 // array[0].nbytes)
+    scratch = np.empty_like(array[:rows])
+    for start in range(0, len(array), rows):
+        band = array[start : start + rows]
+        work = scratch[: len(band)]
+        np.clip(band, 0, 1, out=work)
+        work *= 255 if depth <= 8 else 65535
+        np.rint(work, out=pixels[start : start + rows], casting="unsafe")
+    fmt = ("rgba" if alpha else "rgb24") if depth <= 8 else ("rgba64le" if alpha else "rgb48le")
+    return av.VideoFrame.from_numpy_buffer(pixels, format=fmt)
 
 
 def _encoder_frame(array: np.ndarray, depth: int) -> Any:
@@ -1542,13 +1550,16 @@ def _copy_preflight(segments: list[_Segment], *, video_only: bool = False) -> bo
     kinds = ("video",) if video_only else ("video", "audio")
     for segment in segments:
         value = segment.value
-        if "source" not in value:
+        if (
+            "source" not in value
+            or segment.spatial
+            or segment.samples is not None
+            or segment.duration is None
+        ):
             return False
         probe = mapping(value["probe"], "probe")
         with open_video_source(video_source(value)) as handle, av.open(handle) as opened:
             source = cast(Any, opened)
-            if segment.spatial or segment.samples is not None or segment.duration is None:
-                return False
             origin = cast(Fraction, probe["start_time"])
             start, end = segment.start, segment.start + segment.duration
             if any(
@@ -1559,6 +1570,7 @@ def _copy_preflight(segments: list[_Segment], *, video_only: bool = False) -> bo
                 return False
             spans: dict[int, tuple[Fraction, Fraction]] = {}
             for packet in source.demux():
+                check_media_work()
                 if packet.stream.type not in kinds or not packet.size:
                     continue
                 if packet.pts is None or packet.dts is None or not packet.duration:
@@ -1623,6 +1635,7 @@ def _copy_packets(
                     _set_movie_timescale(output)
             destinations = {s.index: target for s, target in zip(incoming, streams, strict=True)}
             for packet in source.demux():
+                check_media_work()
                 if not packet.size or packet.stream.index not in destinations:
                     continue
                 t = Fraction(packet.pts) * packet.time_base - origin
@@ -1816,6 +1829,7 @@ def save_video_stream(
 
     from .formats import metadata_tags
 
+    progress = SaveProgress(browser_preview=browser_preview)
     value = coerce_video(obj)
     if bit_depth not in ("auto", "8", "10", "16"):
         raise ValueError("bit_depth must be auto, 8, 10 or 16")
@@ -2027,9 +2041,13 @@ def save_video_stream(
     ):
         with open_video_source(video_source(value)) as handle:
             if kind == probe["container"] and not tags:
+                progress.stage("Copying video")
                 while chunk := handle.read(MEBIBYTE):
+                    check_media_work()
                     destination.write(chunk)
+                progress.stage("Finalizing video")
                 return "." + kind, mime
+            progress.stage("Remuxing video")
             with (
                 av.open(handle) as source,
                 av.open(
@@ -2046,22 +2064,27 @@ def save_video_stream(
                 }
                 _set_movie_timescale(outgoing)
                 for packet in incoming.demux():
+                    check_media_work()
                     if packet.dts is not None and packet.stream.index in streams:
                         packet.stream = streams[packet.stream.index]
                         outgoing.mux(packet)
+                progress.stage("Finalizing video")
                 return "." + kind, mime
-    copy_safe = (
-        timeline_stream is None
+    copy_video = (
+        copy_requested
+        and name == probe["video_codec"]
+        and timeline_stream is None
         and not temporal_mode
         and _copy_preflight(plan, video_only=complete_audio is not None)
     )
-    copy_video = copy_safe and name == probe["video_codec"] and copy_requested
     if complete_audio is None and copy_video and audio_layout_unchanged:
+        progress.stage("Remuxing video")
         with av.open(
             destination, "w", format=_CONTAINERS.get(kind, kind), options=mux_options
         ) as opened:
             output = cast(Any, opened)
             _copy_segments(plan, output, tags)
+            progress.stage("Finalizing video")
         return "." + kind, mime
     uncertain_audio_end = False
     for segment in plan:
@@ -2452,6 +2475,10 @@ def save_video_stream(
             output.mux(packet)
 
         queue: list[tuple[Fraction, int, object]] = []
+        progress.stage("Remuxing video" if copy_video else "Encoding video")
+        if not trim_to_audio and facts.get("frame_count_kind") == "header":
+            count = cast(int, facts["frame_count"])
+            progress.total = (count + (max(0, count - 2) if ping_pong else 0)) * (loop_count + 1)
         for index, iterator in enumerate(iterators):
             item = next(iterator, None)
             if item is not None:
@@ -2459,6 +2486,7 @@ def save_video_stream(
         video_frames = 0
         stop_at: Fraction | None = None
         while queue:
+            check_media_work()
             t, index, item = heapq.heappop(queue)
             if stop_at is not None and t >= stop_at:
                 continue
@@ -2578,6 +2606,8 @@ def save_video_stream(
             for converted in frames:
                 for packet in streams[index].encode(converted):
                     mux_packet(index, packet)
+            if index == 0:
+                progress.encoded(video_frames, frame)
             following = next(iterators[index], None)
             if following is not None:
                 heapq.heappush(queue, (following[0], index, following[1]))
@@ -2586,6 +2616,7 @@ def save_video_stream(
                 stop_at = min(stop_at, audio_end) if stop_at is not None else audio_end
         if not video_frames:
             raise ValueError("video selection contains no frames")
+        progress.stage("Finalizing video", 0 if copy_video else video_frames)
         for index, stream in enumerate(streams):
             if index == 0 and copy_video:
                 continue
@@ -2594,6 +2625,7 @@ def save_video_stream(
                     for packet in stream.encode(frame):
                         output.mux(packet)
             for packet in stream.encode():
+                check_media_work()
                 mux_packet(index, packet)
     if flatten_alpha and on_diagnostic is not None:
         on_diagnostic(
