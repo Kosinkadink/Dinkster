@@ -39,6 +39,15 @@ def test_deep_install_reads_and_job_ownership(tmp_path: Path) -> None:
     with open_read(member, "rb") as stream:
         assert stream.read() == b"license"
 
+    # A short staging name can publish to a much longer digest name.
+    staged = tmp_path / "audio"
+    staged.write_bytes(b"audio")
+    digest = member.with_name("a" * 64)
+    replace_file(staged, digest, durable=False)
+    assert filesystem_path(digest).read_bytes() == b"audio"
+    replace_file(digest, staged)
+    assert staged.read_bytes() == b"audio"
+
     scratch = root / "engine-state" / "main" / ("working-" + "a" * 32) / "scratch"
     with closing(hold_produced_job(scratch, "job")):
         with claim_inactive_produced_job(filesystem_path(scratch), "job") as idle:
