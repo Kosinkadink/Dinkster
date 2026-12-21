@@ -694,6 +694,34 @@ def _static_releases(
         if identity in identities:
             raise InstallError(f"registry static index repeats {name}@{version}")
         identities.add(identity)
+        dependencies = row.get("dependencies")
+        if not isinstance(dependencies, list):
+            raise InstallError(f"registry release {name}@{version} must declare pack dependencies")
+        dependency_names: set[str] = set()
+        for dependency in dependencies:
+            if not isinstance(dependency, dict):
+                raise InstallError(
+                    f"registry release {name}@{version} has invalid pack dependencies"
+                )
+            pack, requirement = dependency.get("packName"), dependency.get("versionRange")
+            if (
+                not isinstance(pack, str)
+                or validate_name(pack) is not None
+                or canonical_name(pack) != pack
+                or pack in dependency_names
+                or not isinstance(requirement, str)
+                or not requirement
+            ):
+                raise InstallError(
+                    f"registry release {name}@{version} has invalid pack dependencies"
+                )
+            try:
+                SpecifierSet(requirement)
+            except ValueError as exc:
+                raise InstallError(
+                    f"registry release {name}@{version} has invalid dependency range: {exc}"
+                ) from exc
+            dependency_names.add(pack)
         static_release_wheel(registry, row)
         releases.append(row)
     return tuple(releases)
@@ -1279,6 +1307,40 @@ def read_registry_pack_locks(
     return tuple(locks)
 
 
+def _registry_dependency_conflicts(
+    config: RegistryConfig,
+    sources: Lockfile,
+    index: StaticPackIndex,
+    selected: NamedRegistry | None,
+) -> list[str]:
+    entries = {entry.pack: entry for entry in sources.packs}
+    failures: list[str] = []
+    for entry in sources.packs:
+        if entry.source != "registry" and not entry.source.startswith("registry:"):
+            continue
+        try:
+            registry = config.registry_for(entry, selected)
+            row = static_pack_release(registry, entry.pack, entry.version, index=index)
+            _, digest = static_release_wheel(registry, row)
+            if digest != entry.artifact_digest:
+                raise InstallError("dependency metadata differs from selected archive")
+        except (InstallError, OSError, ValueError, http.client.HTTPException) as exc:
+            failures.append(f"{entry.pack}@{entry.version}: {exc}")
+            continue
+        for dependency in cast("list[dict[str, str]]", row["dependencies"]):
+            name, requirement = dependency["packName"], dependency["versionRange"]
+            provider = entries.get(name)
+            if provider is None or not SpecifierSet(requirement).contains(
+                provider.version, prereleases=True
+            ):
+                actual = f"{name}@{provider.version}" if provider is not None else f"no {name}"
+                failures.append(
+                    f"{entry.pack}@{entry.version} requires {name}{requirement}; "
+                    f"selected pack set contains {actual}"
+                )
+    return failures
+
+
 def plan_registry_sources(
     config: RegistryConfig,
     registry: NamedRegistry,
@@ -1293,7 +1355,7 @@ def plan_registry_sources(
     skipped: list[str] | None = None,
     errors: list[str] | None = None,
 ) -> tuple[Lockfile, tuple[PackLock, ...]]:
-    """Select sources and bound locks from metadata without acquiring pack archives."""
+    """Select a dependency-compatible set and bound locks before acquiring pack archives."""
     entries: list[LockedPack] = []
     failures: list[str] = []
     for pack, minimum in minimums.items():
@@ -1315,6 +1377,7 @@ def plan_registry_sources(
         except (InstallError, OSError, ValueError, http.client.HTTPException) as exc:
             failures.append(f"{pack}: {exc}")
     sources = Lockfile.of(entries)
+    failures.extend(_registry_dependency_conflicts(config, sources, index, registry))
     locks = read_registry_pack_locks(
         config,
         sources,
@@ -1423,6 +1486,10 @@ def plan_registry_changes(
         except (InstallError, OSError, ValueError, http.client.HTTPException) as exc:
             failures.append(f"{name}: {exc}")
     sources = Lockfile.of(replacements)
+    result = Lockfile.of(
+        [entry for entry in installed.packs if entry.pack not in requested] + replacements
+    )
+    failures.extend(_registry_dependency_conflicts(config, result, index, selected))
     locks = read_registry_pack_locks(
         config,
         sources,
@@ -1438,12 +1505,7 @@ def plan_registry_changes(
         errors.extend(failures)
     elif failures:
         raise InstallError("registry pack changes refused:\n" + "\n".join(failures))
-    return (
-        Lockfile.of(
-            [entry for entry in installed.packs if entry.pack not in requested] + replacements
-        ),
-        locks,
-    )
+    return result, locks
 
 
 def prepare_registry_pack_locks(
