@@ -31,7 +31,7 @@ from collections.abc import Callable
 from pathlib import Path
 from types import TracebackType
 
-from dinkster_store.primitives import open_read, replace_file
+from dinkster_store.primitives import filesystem_path, open_read, replace_file
 
 from .identity import AssetError, new_hasher, require_digest
 from .integrity import (
@@ -56,7 +56,9 @@ class AssetPublicationError(RuntimeError):
 
 class AssetVault:
     def __init__(self, root: Path | str) -> None:
-        self._root = Path(root)
+        # The digest and verification sidecars can exceed MAX_PATH even when
+        # the staging file fits. Use the same namespace for the whole lifecycle.
+        self._root = filesystem_path(Path(root))
         self._root.mkdir(parents=True, exist_ok=True)
 
     @property
