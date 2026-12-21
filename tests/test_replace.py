@@ -457,19 +457,26 @@ def _policy_choice(*extra: Option) -> Choice:
 
 
 @pytest.mark.parametrize("linked", [False, True])
-def test_explicit_copy_accepts_dormant_state_without_sending_it_to_the_run(linked: bool) -> None:
+@pytest.mark.parametrize(
+    "pin",
+    [
+        Input("seed", INT, default=0),
+        TypeChoice("seed", type=INT),
+        TypeChoice("seed", variants=(Variant("number", INT),), default="number"),
+    ],
+)
+@pytest.mark.parametrize("selected", ["on", "off"])
+def test_explicit_copy_accepts_dormant_state_without_sending_it_to_the_run(
+    linked: bool, pin: Input | TypeChoice, selected: str
+) -> None:
     from dinkster_graph import Graph, GraphNode, Link, migrate_node_replacements
 
-    body = (
-        Choice(
-            "sampling", options=(Option("on", rows=(Input("seed", INT, default=0),)), Option("off"))
-        ),
-    )
+    body = (Choice("sampling", options=(Option("on", rows=(pin,)), Option("off"))),)
     source = NodeSchema(node_type="old.node", body=body)
     rule = _rule(
         ReplacementCase.build(
             "new.node",
-            slot_variants={"sampling": "off"},
+            slot_variants={"sampling": selected},
             inputs={"sampling.seed": MappingSource.copy("sampling.seed")},
         )
     )
@@ -480,7 +487,7 @@ def test_explicit_copy_accepts_dormant_state_without_sending_it_to_the_run(linke
     original = GraphNode(
         source.node_type,
         {"sampling.seed": value},
-        slot_variants={"sampling": "off"},
+        slot_variants={"sampling": selected},
         fixed_seed_inputs=("sampling.seed",),
     )
     graph = Graph({"generate": original})
@@ -489,9 +496,9 @@ def test_explicit_copy_accepts_dormant_state_without_sending_it_to_the_run(linke
     node = migrated.nodes["generate"]
     assert isinstance(node, GraphNode)
     assert node.node_type == target.node_type
-    assert node.inputs == {}
-    assert node.slot_variants == {"sampling": "off"}
-    assert node.fixed_seed_inputs == ()
+    assert node.inputs == ({"sampling.seed": value} if selected == "on" else {})
+    assert node.slot_variants["sampling"] == selected
+    assert node.fixed_seed_inputs == (("sampling.seed",) if selected == "on" else ())
     assert graph.nodes["generate"] is original
     assert migrate_node_replacements(migrated, served) == migrated
     for path, mapping in (

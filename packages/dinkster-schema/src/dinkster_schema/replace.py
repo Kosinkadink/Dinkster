@@ -2101,12 +2101,15 @@ def is_materializable_input_path(schema: NodeSchema, path: str) -> bool:
 def _is_non_family_port_path(
     rows: Sequence[object], path: str, kind: Literal["input", "output"] = "output"
 ) -> bool:
+    from .body import TypeChoice
     from .model import Input, Output
 
     head, _, tail = path.partition(".")
     for row in _body_scope(rows):
         if getattr(row, "id", None) != head:
             continue
+        if kind == "input" and isinstance(row, TypeChoice) and not tail:
+            return True
         if isinstance(row, Input if kind == "input" else Output):
             return not tail
         if tail and any(
