@@ -1,0 +1,69 @@
+name: Verified development candidate
+
+on:
+  push:
+    tags: ["engine-node-declaration-preview-*"]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  candidate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Wait for the desk-authorized preview, including channel publication
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$GITHUB_REF_NAME" = "engine-node-declaration-preview-$GITHUB_SHA"
+          git merge-base --is-ancestor HEAD origin/feature/node-declaration
+          until (( SECONDS >= 8400 )); do
+            result=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?event=push&head_sha=$GITHUB_SHA" \
+              --jq '[.workflow_runs[] | select(.head_branch == env.GITHUB_REF_NAME)]')
+            count=$(jq length <<<"$result")
+            test "$count" -le 1
+            if [[ $(jq -r '.[0].status' <<<"$result") == completed ]]; then
+              jq -e '.[0].conclusion == "success"' <<<"$result"
+              jq -r '.[0] | "run=\(.id)/attempts/\(.run_attempt)"' <<<"$result" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 60
+          done
+          exit 1
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Check the original signed selection, release artifacts and wheel producers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          uv run --no-project --with ./packages/dinkster-supervisor --with pypi-attestations==0.0.32 \
+            python -m scripts.verify_development_candidate --run '${{ steps.release.outputs.run }}' --output candidate
+          jq -r '"nodes=\(.DEFAULT_PACKS_REF)"' .github/ci-siblings.json >> "$GITHUB_OUTPUT"
+        id: verified
+      - uses: actions/checkout@v4
+        with:
+          repository: Kosinkadink/dinkster-nodes
+          ref: ${{ steps.verified.outputs.nodes }}
+          path: .run/nodes
+          persist-credentials: false
+      - name: Build and resolve packs at the pinned revision
+        env:
+          DINKSTER_ACCELERATOR: cpu
+        run: |
+          uv run --no-project python scripts/develop.py setup --variant linux-cpu --yes
+          python scripts/develop.py stop --yes
+          python scripts/develop.py run -- python .run/nodes/scripts/build_official_packs.py --output "$PWD/candidate/packs"
+          python scripts/develop.py run -- python -m scripts.check_candidate_packs .run/nodes candidate
+      - uses: actions/upload-artifact@v4
+        with:
+          name: development-candidate-${{ github.sha }}
+          path: candidate/
+          if-no-files-found: error
