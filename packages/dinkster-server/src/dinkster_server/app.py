@@ -337,6 +337,7 @@ from dinkster_values import (
     CORE_STRING,
     ENGINE_EVENT_FRAME_LIMIT_BYTES,
     ENGINE_EVENT_QUEUE_LIMIT_BYTES,
+    IMAGE_TYPE,
     MEBIBYTE,
     VIDEO_TYPE,
     DetachedPayload,
@@ -1214,7 +1215,9 @@ class _SurfaceValidation:
     replacement_problems: tuple[ReplacementProblem, ...]
 
 
-ResidentPng = Callable[[str, Value, str | None, Mapping[str, str]], Awaitable[Rendition | None]]
+ResidentPng = Callable[
+    [str, Value, str, str | None, Mapping[str, str]], Awaitable[Rendition | None]
+]
 
 
 class ServerState:
@@ -4042,7 +4045,10 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Respon
                 "Vary": "Authorization",
             },
         )
-    cacheable_thumbnail = not document_rendition and spec.kind in ("png", "frame", "poster")
+    image_thumbnail = value.type_id == IMAGE_TYPE and spec.kind == "thumbnail"
+    cacheable_thumbnail = not document_rendition and (
+        image_thumbnail or spec.kind in ("png", "frame", "poster")
+    )
 
     async def _produce_value() -> Rendition:
         # A value still resident in a worker is read for this request only,
@@ -4051,9 +4057,13 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Respon
         if isinstance(value.payload, EncodedPayload):
             try:
                 handle = value.payload.handle_ref
-                if handle and spec.kind == "png" and state.resident_png is not None:
+                if (
+                    handle
+                    and (image_thumbnail or spec.kind == "png")
+                    and state.resident_png is not None
+                ):
                     png = await state.resident_png(
-                        handle[0], value, spec.version, normalized_parameters or {}
+                        handle[0], value, spec.kind, spec.version, normalized_parameters or {}
                     )
                     if png is not None:
                         return png

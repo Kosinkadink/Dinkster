@@ -29,6 +29,7 @@ from dinkster_values.image_codec import (
     media_semantics,
     normalize_image_png_request,
     normalize_mask_png_request,
+    register_image_thumbnail,
 )
 from dinkster_values.image_edits import (
     ArrayPixelSource,
@@ -255,6 +256,7 @@ def register_image_value_type(
             defaults={"batch": "0"},
             normalize=normalize_image_png_request,
         )
+    register_image_thumbnail(registry, type_id)
 
 
 def register_mask_value_type(

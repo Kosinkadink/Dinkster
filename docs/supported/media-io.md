@@ -148,6 +148,10 @@
   storage with actual host-RAM byte accounting; ordinary typed consumers
   receive normalized float32 values at invocation, while inputs that declare
   compact-storage support receive the retained dtype unchanged
+- IMAGE values keep full PNG as their default rendition. The optional
+  `thumbnail` PNG selects one `batch` index (default 0) and samples pixel
+  centers at a maximum edge of `size` 128, 256 (default), or 512 without
+  upscaling or registering an asset. Use the original for pixel operations.
 - Public bound-image component decoding returns first-frame RGB float32 pixels
   or ordered frames with optional straight alpha under explicit source ownership,
   using the same PyAV precision, channel, alignment, and display-orientation

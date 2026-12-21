@@ -4228,19 +4228,24 @@ class ServingComposer:
         return token in self._live_token_owners(self._topology)
 
     async def resident_png(
-        self, token: str, value: Value, version: str | None, parameters: Mapping[str, str]
+        self,
+        token: str,
+        value: Value,
+        kind: str,
+        version: str | None,
+        parameters: Mapping[str, str],
     ) -> Rendition | None:
         # Return just the requested frame, not the entire float batch.
         if value.type_id not in (IMAGE_TYPE, MASK_TYPE):
             return None
         domain = self._resolve_owner(self._topology, token)
         if domain is None or not any(
-            item.type_id == value.type_id and item.kind == "png" and item.version == version
+            item.type_id == value.type_id and item.kind == kind and item.version == version
             for item in domain.worker.renditions
         ):
             return None
         self._check_worker_execution(domain.worker)
-        return await domain.worker.render_rendition(value, "png", parameters)
+        return await domain.worker.render_rendition(value, kind, parameters)
 
     def _resolve_owner(self, topology: Topology, token: str) -> _ResidencyDomain | None:
         return self._live_token_owners(topology).get(token)
