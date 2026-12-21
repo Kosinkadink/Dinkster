@@ -36,6 +36,11 @@ class PartnerRuns:
             Awaitable[tuple[Mapping[str, object], Mapping[str, object]]],
         ],
     ) -> None:
+        """Receive grants from a cancellation-cooperative handoff.
+
+        The handoff must cancel pending issuance or revoke authority it cannot
+        deliver. A grant returned during cancellation is consumed only to revoke it.
+        """
         self.services = services
         self.receive_grant = receive_grant
         self._runs: dict[str, _PartnerRun] = {}
@@ -72,15 +77,36 @@ class PartnerRuns:
             delivery = asyncio.ensure_future(
                 self.receive_grant(binding, json.loads(json.dumps(calls)))
             )
+            cancelled = False
+            cancellation_deadline = 0.0
+            while not delivery.done():
+                try:
+                    if cancelled:
+                        done, _ = await asyncio.wait(
+                            {delivery},
+                            timeout=max(
+                                0.0, cancellation_deadline - asyncio.get_running_loop().time()
+                            ),
+                        )
+                        if not done:
+                            delivery.cancel()
+                            break
+                    else:
+                        await asyncio.shield(delivery)
+                except asyncio.CancelledError:
+                    if not cancelled:
+                        cancellation_deadline = asyncio.get_running_loop().time() + 5.0
+                    cancelled = True
+                    # A late grant can only be consumed for revocation, never dispatch.
+                    await run.finish()
+            # Join the cancelled handoff too: it may return already-issued authority.
             while not delivery.done():
                 try:
                     await asyncio.shield(delivery)
                 except asyncio.CancelledError:
-                    # Consume late authority so cancellation can revoke an issued pass.
-                    await run.finish()
+                    cancelled = True
             grant, manifest = delivery.result()
-            task = asyncio.current_task()
-            if task is not None and task.cancelling():
+            if cancelled:
                 await run.finish()
             await run.start(grant, manifest, calls)
             job.execution = replace(job.execution, partner_operation=run.bind)
