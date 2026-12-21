@@ -148,6 +148,13 @@ def test_partner_media_is_private_and_reads_only_owned_verified_bytes() -> None:
         "crossing",
         "ambiguous",
         "timely",
+        "acknowledged",
+        "ack-lost",
+        "ack-mismatch",
+        "ack-cancelled",
+        "ack-stale",
+        "ack-historical",
+        "ack-past-pending",
     ],
 )
 def test_pending_return_cutoff_prevents_preparation_and_preserves_revocation(
@@ -161,6 +168,8 @@ def test_pending_return_cutoff_prevents_preparation_and_preserves_revocation(
         gateway_ended: list[str] = []
         dispatched: list[str] = []
         revoked: set[str] = set()
+        acknowledgements: list[str] = []
+        stale = False
         pass_id = str(uuid4())
         claims: dict[str, object] = {}
         manifest: dict[str, object] = {"steps": []}
@@ -180,7 +189,7 @@ def test_pending_return_cutoff_prevents_preparation_and_preserves_revocation(
                 return {"group": "completed"}
 
         async def introspect(request: web.Request) -> web.Response:
-            if delivery == "expired":
+            if delivery == "expired" or pass_id in revoked:
                 return web.Response(status=401)
             return web.json_response(claims)
 
@@ -212,7 +221,7 @@ def test_pending_return_cutoff_prevents_preparation_and_preserves_revocation(
                 "browser",
                 "machine",
                 "workflow",
-                "link",
+                "changed-link" if stale else "link",
                 base,
                 "user",
                 "payer",
@@ -261,6 +270,30 @@ def test_pending_return_cutoff_prevents_preparation_and_preserves_revocation(
                 "renewal_token": "synthetic-renewal",
             }, manifest
 
+        async def acknowledge(binding: Mapping[str, object]) -> Mapping[str, object]:
+            nonlocal stale, now
+            assert binding == {
+                key: value for key, value in claims.items() if key not in {"iat", "exp"}
+            }
+            records = journal.read("pending-partner-run/" + str(binding["run_id"])).records
+            assert [record.name for record in records] == ["pending", "consumed"]
+            assert dispatched == []
+            acknowledgements.append(pass_id)
+            if delivery == "ack-lost":
+                raise AccountError("Acknowledgement result was lost")
+            if delivery == "ack-stale":
+                stale = True
+            if delivery == "ack-historical":
+                revoked.add(pass_id)
+            if delivery == "ack-past-pending":
+                now = 120.0
+            if delivery == "ack-cancelled":
+                queue.cancel("client", "pending")
+            return {
+                "id": str(uuid4()) if delivery == "ack-mismatch" else pass_id,
+                "acknowledged": True,
+            }
+
         identity = web.Application()
         identity.router.add_post("/v1/run-passes/introspect", introspect)
         identity.router.add_delete("/v1/run-passes/{pass_id}", end_pass)
@@ -277,6 +310,7 @@ def test_pending_return_cutoff_prevents_preparation_and_preserves_revocation(
                     Services("test", base, base, base, "gateway"),
                     lambda *_: handoff(PendingRunRequest("", "")),
                     pending_actions=actions,
+                    acknowledge=acknowledge if delivery.startswith("ack") else None,
                 )
                 registry = TypeRegistry()
                 register_core_types(registry)
@@ -308,26 +342,29 @@ def test_pending_return_cutoff_prevents_preparation_and_preserves_revocation(
                         release.set()
                     done, _ = await asyncio.wait({job.task}, timeout=10)
                     assert done, "consent did not settle"
+                    completed = delivery in {"timely", "acknowledged", "ack-past-pending"}
+                    attempted = delivery in {
+                        "crossing",
+                        "ambiguous",
+                        "timely",
+                    } or delivery.startswith("ack")
                     expected = (
                         "cancelled"
-                        if delivery.startswith("cancelled")
+                        if delivery.startswith("cancelled") or delivery == "ack-cancelled"
                         else "completed"
-                        if delivery == "timely"
+                        if completed
                         else "failed"
                     )
                     assert job.state == expected
-                    assert dispatched == (["partner"] if delivery == "timely" else [])
-                    assert set(registered) == (
-                        {str(claims["run_id"])}
-                        if delivery in {"crossing", "ambiguous", "timely"}
-                        else set()
-                    )
+                    assert dispatched == (["partner"] if completed else [])
+                    assert set(registered) == ({str(claims["run_id"])} if attempted else set())
                     if delivery != "ambiguous":
-                        assert len(registered) == int(delivery in {"crossing", "timely"})
+                        assert len(registered) == int(attempted)
                     assert revoked == (
                         set() if "unrelated" in delivery or delivery == "expired" else {pass_id}
                     )
                     assert set(gateway_ended) == set(registered)
+                    assert acknowledgements == ([pass_id] if delivery.startswith("ack") else [])
                 finally:
                     release.set()
                     await queue.close()
