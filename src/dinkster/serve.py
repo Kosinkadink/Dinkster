@@ -2427,6 +2427,7 @@ def _serve(
                     str(engine_root.resolve()).encode("utf-8")
                 ).hexdigest()
                 temporary_root = preview_root / "engines" / state_identity / "temporary"
+            temporary_root = filesystem_path(temporary_root)
             preview_root = temporary_root / "vault"
             for directory in (temporary_root, preview_root):
                 if any(
@@ -2544,7 +2545,7 @@ def _serve(
             cache_mode=cache_mode,
             cache_memory_entries=args.execution_cache_memory_entries,
             cache_memory_bytes=cast("int | None", cache_ram["capBytes"]),
-            cache_dir=cache_dir,
+            cache_dir=filesystem_path(cache_dir) if cache_dir is not None else None,
             cache_disk_budget=cast(int, cache_disk["budgetBytes"]),
             composition_mode="development" if development else "production",
         )

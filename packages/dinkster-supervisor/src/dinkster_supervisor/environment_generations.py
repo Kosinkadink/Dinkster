@@ -1163,5 +1163,5 @@ def build_generation(
         return generation
     except BaseException:
         if destination.exists():
-            shutil.rmtree(destination)
+            shutil.rmtree(filesystem_path(destination))
         raise
