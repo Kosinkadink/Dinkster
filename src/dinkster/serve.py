@@ -135,6 +135,7 @@ from dinkster_store.http_endpoints import WORKFLOW_BODY_LIMIT
 from dinkster_store.library_paths import DEFAULT_LIBRARY_DIRECTORY, default_library_root
 from dinkster_store.primitives import (
     LockIdentityError,
+    filesystem_path,
     open_read,
     read_bytes,
     read_text,
@@ -2496,6 +2497,13 @@ def _serve(
                 schema_reload_pending.add(name)
                 schema_reload_requests.put_nowait(name)
 
+        pack_scratch = (
+            filesystem_path(scratch_root / "packs")
+            if scratch_root
+            else filesystem_path(engine_root / "scratch")
+            if engine_root is not None
+            else None
+        )
         composer = ServingComposer(
             saved_preview_vault=preview_vault,
             security=security,
@@ -2506,13 +2514,7 @@ def _serve(
             sandbox_network_grants=sandbox_network_grants,
             sandbox_network_policy=sandbox_network_policy,
             sandbox_writable_mounts=sandbox_writable_mounts,
-            pack_scratch_root=(
-                scratch_root / "packs"
-                if scratch_root
-                else engine_root / "scratch"
-                if engine_root is not None
-                else None
-            ),
+            pack_scratch_root=pack_scratch,
             worker_temporary_root=scratch_root / "workers" if scratch_root else None,
             dev=args.watch_packs,
             on_diagnostic=(assembler.on_boundary_diagnostic if assembler is not None else None),
@@ -2531,7 +2533,9 @@ def _serve(
             remote_asset_token=remote_asset_token,
             # Bulk boundary values land once and later runs cross as digest references.
             remote_value_store=(
-                BudgetedDiskCAS(engine_root / "value-store") if engine_root is not None else None
+                BudgetedDiskCAS(filesystem_path(engine_root / "value-store"))
+                if engine_root is not None
+                else None
             ),
             machine_issuer=(
                 IdentityMachineIssuer(services.identity_base) if services.identity_base else None
@@ -2663,7 +2667,7 @@ def _serve(
                 keep_temporary_files=args.keep_temporary_files,
                 store=LibraryStore(library_helper),
                 upload_limits=upload_limits,
-                scratch_root=scratch_root / "packs" if scratch_root else engine_root / "scratch",
+                scratch_root=pack_scratch,
                 upload_staging_root=selected_upload_staging,
                 # Digest GETs fall through to ready mounts so a browsed
                 # file previews without ever being copied into the vault.
