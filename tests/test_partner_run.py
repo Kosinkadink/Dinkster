@@ -3,23 +3,132 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Mapping, Sequence
+from types import SimpleNamespace
+from typing import cast
 from uuid import uuid4
 
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from dinkster_assets import digest_bytes
 from dinkster_caches import MemoryLRUCache
 from dinkster_engine import Engine
 from dinkster_graph import Graph, GraphNode
+from dinkster_protocol import Invocation
 from dinkster_schema import Node, NodeSchema, Output, TypeExpr, build_node_types, build_schemas
 from dinkster_server.queue import Job, JobQueue
 from dinkster_values import TypeRegistry, register_core_types
 from dinkster_workers import InProcessWorker
 
-from dinkster.partner_run import PartnerRuns
+from dinkster.account import AccountError
+from dinkster.partner_operations import BoundPartnerOperation
+from dinkster.partner_run import PartnerRuns, _PartnerRun
 from dinkster.services import Services
 from tests.async_scenarios import run_scenario
+
+
+def test_partner_media_is_private_and_reads_only_owned_verified_bytes() -> None:
+    async def scenario() -> None:
+        job_id = str(uuid4())
+        content = b"owned-media"
+        digest = digest_bytes(content)
+        downloads: list[str] = []
+
+        async def download(request: web.Request) -> web.Response:
+            assert "Authorization" not in request.headers and "Cookie" not in request.headers
+            assert request.query["signature"] == "private-canary"
+            downloads.append(request.path)
+            return web.Response(body=content)
+
+        app = web.Application()
+        app.router.add_get("/v1/downloads/{job}/{output}", download)
+        async with TestServer(app) as server:
+            base = str(server.make_url("")).rstrip("/")
+            descriptor = {
+                "digest": digest,
+                "size": len(content),
+                "mediaType": "image/png",
+                "downloadUrl": f"{base}/v1/downloads/{job_id}/images.0?signature=private-canary",
+                "expiresAt": "private-expiry",
+                "signature": "private-canary",
+                "extra": {"url": "private-canary"},
+                "width": 7,
+            }
+
+            async def gateway_request(*args: object, **kwargs: object) -> object:
+                return {
+                    "job": {
+                        "jobId": job_id,
+                        "previews": [descriptor],
+                        "outputs": {"nested": [{"image": descriptor}]},
+                    }
+                }
+
+            run = cast(
+                _PartnerRun,
+                SimpleNamespace(
+                    run_id=str(uuid4()),
+                    services=Services("test", base, base, base, "gateway"),
+                    require_live=lambda: None,
+                    gateway_request=gateway_request,
+                    _manifest={"steps": [{"id": "step", "schema_signature": "schema"}]},
+                ),
+            )
+            schema = NodeSchema("dinkster.remote.image")
+            invocation = Invocation("invocation", "image", schema.node_type, {}, schema)
+            operation = BoundPartnerOperation(run, invocation, "step")
+            request = {
+                "gateway": base,
+                "submission": {
+                    "nodeType": schema.node_type,
+                    "schemaVersion": schema.version,
+                    "schemaSignature": "schema",
+                    "inputs": {},
+                    "routing": {"mode": "pooled"},
+                    "resultDelivery": "client",
+                },
+            }
+            reply, _ = await operation("submit", request)
+            safe = {"digest": digest, "size": len(content), "mediaType": "image/png", "width": 7}
+            assert reply == {
+                "job": {
+                    "jobId": job_id,
+                    "previews": [safe],
+                    "outputs": {"nested": [{"image": safe}]},
+                }
+            }
+            assert "private-canary" not in json.dumps(reply)
+            read = {"gateway": base, "digest": digest, "offset": 2}
+            metadata, data = await operation("read", read)
+            assert metadata == {"size": len(content)} and data == content[2:]
+            with pytest.raises(AccountError, match="no owned"):
+                await operation("read", {**read, "digest": digest_bytes(b"other-invocation")})
+            with pytest.raises(AccountError, match="offset"):
+                await operation("read", {**read, "offset": len(content) + 1})
+            assert len(downloads) == 1
+            for changes in (
+                {"downloadUrl": f"{base}/v1/downloads/{uuid4()}/images.0"},
+                {"downloadUrl": f"{base}/v1/downloads/{job_id}/%2e%2e"},
+                {"downloadUrl": "https://other.example/private"},
+                {"digest": "invalid"},
+                {"size": True},
+                {"size": -1},
+                {"size": len(content) + 1},
+            ):
+                previous = dict(descriptor)
+                descriptor.update(changes)
+                with pytest.raises(AccountError):
+                    await operation("poll", {"gateway": base, "jobId": job_id})
+                descriptor.clear()
+                descriptor.update(previous)
+            descriptor["digest"] = digest_bytes(b"wrong-content")
+            await operation("poll", {"gateway": base, "jobId": job_id})
+            with pytest.raises(AccountError, match="does not match"):
+                await operation("read", {**read, "digest": descriptor["digest"]})
+
+    run_scenario(scenario())
 
 
 @pytest.mark.parametrize("action", ["cancel", "shutdown"])

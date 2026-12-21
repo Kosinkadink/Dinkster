@@ -6,11 +6,11 @@ import asyncio
 import re
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, cast
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from uuid import UUID, uuid5
 
 from aiohttp import ClientSession, ClientTimeout, DummyCookieJar
-from dinkster_assets import AssetRef, digest_bytes
+from dinkster_assets import AssetRef, digest_bytes, is_digest
 from dinkster_protocol import Invocation
 from dinkster_protocol.partner_operations import (
     PARTNER_CHUNK_BYTES,
@@ -94,29 +94,59 @@ class BoundPartnerOperation:
             raise AccountError("Partner retry changed the original invocation")
         return previous
 
-    def _remember(self, value: object) -> None:
+    def _worker_result(self, value: object, descriptors: dict[str, Mapping[str, object]]) -> object:
         if isinstance(value, dict):
             if "downloadUrl" in value:
                 url = value.get("downloadUrl")
                 digest, size = value.get("digest"), value.get("size")
-                if not isinstance(url, str) or not isinstance(digest, str) or type(size) is not int:
+                if (
+                    not isinstance(url, str)
+                    or not isinstance(digest, str)
+                    or not is_digest(digest)
+                    or type(size) is not int
+                ):
                     raise AccountError("Invalid partner media descriptor")
                 parsed, base = urlsplit(url), urlsplit(self.run.services.gateway_base)
                 prefix = f"{base.path}/v1/downloads/{self.job_id}/"
+                output = unquote(parsed.path.removeprefix(prefix))
                 if (
                     (parsed.scheme, parsed.netloc) != (base.scheme, base.netloc)
                     or not parsed.path.startswith(prefix)
+                    or not output
+                    or output in {".", ".."}
+                    or "/" in output
+                    or "\\" in output
                     or parsed.fragment
                     or not 0 <= size <= PARTNER_MEDIA_BYTES
                 ):
                     raise AccountError("Partner media is outside this job's gateway")
-                self.descriptors[digest] = value
-            else:
-                for child in value.values():
-                    self._remember(child)
-        elif isinstance(value, list):
-            for child in value:
-                self._remember(child)
+                previous = descriptors.get(digest, self.descriptors.get(digest))
+                if previous is not None and previous["size"] != size:
+                    raise AccountError("Partner media changed its declared size")
+                descriptors[digest] = {"downloadUrl": url, "size": size}
+                # Only descriptive scalars cross IPC; locators and authorization stay here.
+                return {
+                    key: child
+                    for key, child in value.items()
+                    if key
+                    in {
+                        "digest",
+                        "size",
+                        "mediaType",
+                        "name",
+                        "width",
+                        "height",
+                        "stream",
+                        "frameIndex",
+                        "frameCount",
+                        "fps",
+                    }
+                    and (child is None or isinstance(child, str | int | float | bool))
+                }
+            return {key: self._worker_result(child, descriptors) for key, child in value.items()}
+        if isinstance(value, list):
+            return [self._worker_result(child, descriptors) for child in value]
+        return value
 
     async def _job(self, method: str, path: str, document: object = None) -> dict[str, object]:
         result = await self.run.gateway_request(
@@ -139,8 +169,10 @@ class BoundPartnerOperation:
         if self.job_id is not None and identifier != self.job_id:
             raise AccountError("Partner response changed job identity")
         self.job_id = identifier
-        self._remember(job)
-        return result
+        descriptors: dict[str, Mapping[str, object]] = {}
+        safe = cast(dict[str, object], self._worker_result(result, descriptors))
+        self.descriptors.update(descriptors)
+        return safe
 
     async def __call__(
         self,
