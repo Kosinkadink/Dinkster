@@ -1150,6 +1150,7 @@ class ReplacementRule:
     preset_name: str = ""
     preset_category: str = ""
     preset_search_terms: tuple[str, ...] = ()
+    preset_searchable: bool = True
 
     def __post_init__(self) -> None:
         for field_name, value in (
@@ -1162,6 +1163,8 @@ class ReplacementRule:
                 raise ValueError(f"replacement rule {field_name} must be a string")
         if not self.from_type:
             raise ValueError("replacement rule requires a source node type")
+        if not isinstance(cast(object, self.preset_searchable), bool):
+            raise ValueError("preset searchable must be a boolean")
         if not isinstance(cast(object, self.preset_search_terms), tuple) or any(
             not isinstance(cast(object, term), str) or not term for term in self.preset_search_terms
         ):
@@ -1387,6 +1390,7 @@ def rule_to_wire(rule: ReplacementRule) -> dict[str, object]:
             "name": rule.preset_name,
             "category": rule.preset_category,
             "searchTerms": list(rule.preset_search_terms),
+            **({} if rule.preset_searchable else {"searchable": False}),
         }
     if rule.note:
         wire["note"] = rule.note
@@ -1769,8 +1773,8 @@ def rule_from_wire(wire: Any) -> ReplacementRule:
     if not isinstance(preset_wire, dict):
         raise ValueError("replacement preset must be an object")
     preset = cast("dict[str, Any]", preset_wire)
-    if set(preset) - {"name", "category", "searchTerms"}:
-        raise ValueError("replacement preset must contain name, category and searchTerms")
+    if set(preset) - {"name", "category", "searchTerms", "searchable"}:
+        raise ValueError("replacement preset contains unknown fields")
     if preset and (not isinstance(preset.get("name"), str) or not preset["name"]):
         raise ValueError("replacement preset requires a name")
     if "searchTerms" in preset and not isinstance(preset["searchTerms"], list):
@@ -1815,6 +1819,7 @@ def rule_from_wire(wire: Any) -> ReplacementRule:
         preset_name=preset.get("name", ""),
         preset_category=preset.get("category", ""),
         preset_search_terms=tuple(preset.get("searchTerms", ())),
+        preset_searchable=preset.get("searchable", True),
     )
 
 

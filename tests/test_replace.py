@@ -373,6 +373,11 @@ def test_replacements_never_join_the_signature() -> None:
         }
     ]
     assert schema_signature(configured) == schema_signature(bare)
+    menu_only = dataclasses.replace(preset, preset_searchable=False)
+    assert rule_from_wire(rule_to_wire(menu_only)) == menu_only
+    hidden = dataclasses.replace(SUCCESSOR, replacements=(menu_only,))
+    assert schema_to_wire(hidden)["presets"][0]["searchable"] is False
+    assert schema_signature(hidden) == schema_signature(configured)
     with pytest.raises(ValueError, match="one unconditional operation"):
         dataclasses.replace(preset, cases=(FALLBACK, FALLBACK))
 
