@@ -24,6 +24,8 @@ from .services import Services
 if TYPE_CHECKING:
     from dinkster_server.queue import Job
 
+    from .pending_run import PendingRunActions
+
 
 class PartnerRuns:
     """Own one-run authority through the server's preparation and cleanup hooks."""
@@ -35,6 +37,8 @@ class PartnerRuns:
             [Mapping[str, str], Sequence[Mapping[str, object]]],
             Awaitable[tuple[Mapping[str, object], Mapping[str, object]]],
         ],
+        *,
+        pending_actions: PendingRunActions | None = None,
     ) -> None:
         """Receive grants from a cancellation-cooperative handoff.
 
@@ -43,6 +47,7 @@ class PartnerRuns:
         """
         self.services = services
         self.receive_grant = receive_grant
+        self.pending_actions = pending_actions
         self._runs: dict[str, _PartnerRun] = {}
         self._preparing: set[str] = set()
 
@@ -76,6 +81,8 @@ class PartnerRuns:
             # Grant delivery cannot change the plan pinned by admission.
             delivery = asyncio.ensure_future(
                 self.receive_grant(binding, json.loads(json.dumps(calls)))
+                if self.pending_actions is None
+                else self.pending_actions.receive(job, binding, json.loads(json.dumps(calls)))
             )
             cancelled = False
             cancellation_deadline = 0.0
@@ -109,6 +116,9 @@ class PartnerRuns:
             if cancelled:
                 await run.finish()
             await run.start(grant, manifest, calls)
+            if self.pending_actions is not None:
+                assert run._binding is not None
+                await self.pending_actions.consume(job, run._binding)
             job.execution = replace(job.execution, partner_operation=run.bind)
         except BaseException:
             self._preparing.discard(job.run_id)
@@ -122,10 +132,15 @@ class PartnerRuns:
 
     async def finish_run(self, run_id: str) -> None:
         run = self._runs.get(run_id)
-        if run is not None:
-            await run.finish()
-            if run_id not in self._preparing:
-                self._runs.pop(run_id, None)
+        try:
+            if self.pending_actions is not None:
+                self.pending_actions.finish(run_id)
+        finally:
+            # A failed local tombstone must not skip remote authority cleanup.
+            if run is not None:
+                await run.finish()
+                if run_id not in self._preparing:
+                    self._runs.pop(run_id, None)
 
 
 class _PartnerRun:
