@@ -39,15 +39,22 @@ class PartnerRuns:
         ],
         *,
         pending_actions: PendingRunActions | None = None,
+        acknowledge: Callable[[Mapping[str, object]], Awaitable[Mapping[str, object]]]
+        | None = None,
     ) -> None:
         """Receive grants from a cancellation-cooperative handoff.
 
         The handoff must cancel pending issuance or revoke authority it cannot
         deliver. A grant returned during cancellation is consumed only to revoke it.
+        Acknowledgement authenticates the exact verified grant to its issuer;
+        an ambiguous reply must raise, never authorize dispatch or resubmit work.
         """
+        if acknowledge is not None and pending_actions is None:
+            raise ValueError("Issuer acknowledgement requires one-use pending consumption")
         self.services = services
         self.receive_grant = receive_grant
         self.pending_actions = pending_actions
+        self.acknowledge = acknowledge
         self._runs: dict[str, _PartnerRun] = {}
         self._preparing: set[str] = set()
 
@@ -124,6 +131,14 @@ class PartnerRuns:
             if self.pending_actions is not None:
                 assert run._binding is not None
                 await self.pending_actions.consume(job, run._binding)
+                if self.acknowledge is not None:
+                    result = await self.acknowledge(dict(run._binding))
+                    if result.get("id") != run._pass_id or result.get("acknowledged") is not True:
+                        raise AccountError("The issuer did not confirm this run's acceptance")
+                    # Historical acknowledgement is not current execution authority.
+                    await run._check(run._token)
+                    await self.pending_actions.confirm(job, run._binding)
+                    run.require_live()
             job.execution = replace(job.execution, partner_operation=run.bind)
         except BaseException:
             self._preparing.discard(job.run_id)

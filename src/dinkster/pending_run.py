@@ -139,6 +139,13 @@ class PendingRunActions:
 
     async def consume(self, job: Job, claims: Mapping[str, object]) -> None:
         """Revalidate after grant verification, before the queue dispatches a node."""
+        await self._validate(job, claims, consume=True)
+
+    async def confirm(self, job: Job, claims: Mapping[str, object]) -> None:
+        """Recheck consumed authority after issuer acceptance, without extending P."""
+        await self._validate(job, claims, consume=False)
+
+    async def _validate(self, job: Job, claims: Mapping[str, object], *, consume: bool) -> None:
         run_id = str(UUID(job.run_id))
         if run_id not in self._opened:
             raise AccountError("The pending run does not belong to this live queue")
@@ -152,8 +159,9 @@ class PendingRunActions:
             expected["account_id"] = account
             binding = cast("Mapping[str, object]", payload["binding"])
             if (
-                state != "pending"
-                or self.clock() >= cast(float, payload["deadline"])
+                state != ("pending" if consume else "consumed")
+                or consume
+                and self.clock() >= cast(float, payload["deadline"])
                 or job.task is not None
                 and job.task.cancelling()
                 or current != expected
@@ -173,7 +181,8 @@ class PendingRunActions:
                 )
             ):
                 raise AccountError("The pending run expired, ended or changed authority")
-            txn.append(_PREFIX + run_id, "consumed", {}, durable=True)
+            if consume:
+                txn.append(_PREFIX + run_id, "consumed", {}, durable=True)
 
         self.journal.transact(claim)
 
