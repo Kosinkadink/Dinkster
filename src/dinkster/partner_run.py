@@ -115,7 +115,12 @@ class PartnerRuns:
             grant, manifest = delivery.result()
             if cancelled:
                 await run.finish()
-            await run.start(grant, manifest, calls)
+            expired = (
+                not cancelled
+                and self.pending_actions is not None
+                and self.pending_actions.expired(job.run_id)
+            )
+            await run.start(grant, manifest, calls, revoke_only=expired)
             if self.pending_actions is not None:
                 assert run._binding is not None
                 await self.pending_actions.consume(job, run._binding)
@@ -318,6 +323,8 @@ class _PartnerRun:
         grant: Mapping[str, object],
         manifest: Mapping[str, object],
         calls: Sequence[Mapping[str, object]],
+        *,
+        revoke_only: bool = False,
     ) -> None:
         """Validate the issued binding and gateway-derived plan before dispatch."""
         async with self._lock:
@@ -326,14 +333,22 @@ class _PartnerRun:
             self._claimed = True
             try:
                 self._pass_id = str(UUID(_text(grant, "id")))
-                self._token = _text(grant, "access_token")
-                self._renewal = _text(grant, "renewal_token")
+                token = _text(grant, "access_token")
+                if not revoke_only:
+                    self._token = token
+                    self._renewal = _text(grant, "renewal_token")
                 if self._ended:
                     raise AccountError("The partner run has ended")
                 self._manifest = json.loads(json.dumps(dict(manifest), ensure_ascii=True))
                 admitted = json.loads(json.dumps(list(calls), ensure_ascii=True))
                 self._calls = admitted
-                await self._check(self._token)
+                await self._check(token)
+                if revoke_only:
+                    # A late return may name unrelated authority. Adopt its
+                    # revocation credential only after verifying this binding.
+                    self._token = token
+                    self._renewal = _text(grant, "renewal_token")
+                    raise AccountError("The pending run expired before gateway preparation")
                 if self._ended:
                     raise AccountError("The partner run has ended")
                 await self._request(

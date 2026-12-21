@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import time
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 from uuid import uuid4
@@ -18,6 +21,7 @@ from dinkster_engine import Engine
 from dinkster_graph import Graph, GraphNode
 from dinkster_protocol import Invocation
 from dinkster_schema import Node, NodeSchema, Output, TypeExpr, build_node_types, build_schemas
+from dinkster_server.journal import JournalStore
 from dinkster_server.queue import Job, JobQueue
 from dinkster_values import TypeRegistry, register_core_types
 from dinkster_workers import InProcessWorker
@@ -25,6 +29,7 @@ from dinkster_workers import InProcessWorker
 from dinkster.account import AccountError
 from dinkster.partner_operations import BoundPartnerOperation
 from dinkster.partner_run import PartnerRuns, _PartnerRun
+from dinkster.pending_run import PendingRunActions, PendingRunContext, PendingRunRequest
 from dinkster.services import Services
 from tests.async_scenarios import run_scenario
 
@@ -127,6 +132,164 @@ def test_partner_media_is_private_and_reads_only_owned_verified_bytes() -> None:
             await operation("poll", {"gateway": base, "jobId": job_id})
             with pytest.raises(AccountError, match="does not match"):
                 await operation("read", {**read, "digest": descriptor["digest"]})
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("delivery", ["late", "unrelated", "crossing", "timely"])
+def test_pending_return_cutoff_prevents_preparation_and_preserves_revocation(
+    tmp_path: Path, delivery: str
+) -> None:
+    async def scenario() -> None:
+        now = 100.0
+        entered = asyncio.Event()
+        registered: list[str] = []
+        dispatched: list[str] = []
+        revoked: set[str] = set()
+        pass_id = str(uuid4())
+        claims: dict[str, object] = {}
+        manifest: dict[str, object] = {"steps": []}
+        journal = JournalStore(tmp_path / "pending.sqlite")
+
+        class PartnerNode(Node):
+            @classmethod
+            def define_schema(cls) -> NodeSchema:
+                return NodeSchema(
+                    "dinkster.remote.seedance.asset_group",
+                    body=(Output("group", TypeExpr.concrete("STRING")),),
+                )
+
+            @classmethod
+            async def execute(cls) -> dict[str, object]:
+                dispatched.append("partner")
+                return {"group": "completed"}
+
+        async def introspect(request: web.Request) -> web.Response:
+            return web.json_response(claims)
+
+        async def register(request: web.Request) -> web.Response:
+            nonlocal now
+            registered.append(request.match_info["run_id"])
+            if delivery == "crossing":
+                now = 120.0
+            return web.Response(status=204)
+
+        async def derive(request: web.Request) -> web.Response:
+            return web.json_response({"manifest": manifest})
+
+        async def end_run(request: web.Request) -> web.Response:
+            return web.Response(status=204)
+
+        async def end_pass(request: web.Request) -> web.Response:
+            assert request.headers["Authorization"] == "Bearer synthetic-renewal"
+            revoked.add(request.match_info["pass_id"])
+            return web.Response(status=204)
+
+        async def current(job: Job) -> PendingRunContext:
+            return PendingRunContext(
+                "requester",
+                "browser",
+                "machine",
+                "workflow",
+                "link",
+                base,
+                "user",
+                "payer",
+                7300,
+                may_submit=True,
+                account_id="account",
+            )
+
+        async def handoff(
+            request: PendingRunRequest,
+        ) -> tuple[Mapping[str, object], Mapping[str, object]]:
+            nonlocal now
+            document = json.loads(request.document)
+            issued = int(time.time())
+            claims.update(
+                {
+                    **document["binding"],
+                    "pass_id": pass_id,
+                    "iss": base,
+                    "aud": "gateway:run",
+                    "purpose": "partner-run",
+                    "sub": "account",
+                    "payer_type": "user",
+                    "payer_id": "payer",
+                    "max_cost_uc": 7300,
+                    "iat": issued,
+                    "exp": issued + 600,
+                    "deadline": issued + 86400,
+                    "manifest_digest": hashlib.sha256(
+                        json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("ascii")
+                    ).hexdigest(),
+                }
+            )
+            if delivery in {"late", "unrelated"}:
+                now = 120.0
+            else:
+                now = 119.999
+            if delivery == "unrelated":
+                claims["run_id"] = str(uuid4())
+            entered.set()
+            return {
+                "id": pass_id,
+                "access_token": "synthetic-access",
+                "renewal_token": "synthetic-renewal",
+            }, manifest
+
+        identity = web.Application()
+        identity.router.add_post("/v1/run-passes/introspect", introspect)
+        identity.router.add_delete("/v1/run-passes/{pass_id}", end_pass)
+        identity.router.add_put("/v1/runs/{run_id}", register)
+        identity.router.add_delete("/v1/runs/{run_id}", end_run)
+        identity.router.add_post("/v1/run-manifests", derive)
+        try:
+            async with TestServer(identity) as server:
+                base = str(server.make_url("")).rstrip("/")
+                actions = PendingRunActions(
+                    journal, current, handoff, lifetime=20, clock=lambda: now
+                )
+                manager = PartnerRuns(
+                    Services("test", base, base, base, "gateway"),
+                    lambda *_: handoff(PendingRunRequest("", "")),
+                    pending_actions=actions,
+                )
+                registry = TypeRegistry()
+                register_core_types(registry)
+                engine = Engine(
+                    schemas=build_schemas([PartnerNode]),
+                    registry=registry,
+                    worker=InProcessWorker(build_node_types([PartnerNode]), registry),
+                    cache=MemoryLRUCache(),
+                )
+
+                async def prepare(job: Job) -> None:
+                    await manager.prepare_run(job, {"issuer": base, "id": str(uuid4())})
+
+                queue = JobQueue(engine, prepare_job=prepare, finish_run=manager.finish_run)
+                queue.start()
+                try:
+                    job = queue.submit(
+                        "client",
+                        "pending",
+                        Graph({"group": GraphNode(PartnerNode.define_schema().node_type)}),
+                        ["group"],
+                        principal_id="requester",
+                    )
+                    await asyncio.wait_for(entered.wait(), 10)
+                    assert job.task is not None
+                    await asyncio.wait_for(job.task, 10)
+                    assert job.state == ("completed" if delivery == "timely" else "failed")
+                    assert dispatched == (["partner"] if delivery == "timely" else [])
+                    assert registered == (
+                        [str(claims["run_id"])] if delivery in {"crossing", "timely"} else []
+                    )
+                    assert revoked == (set() if delivery == "unrelated" else {pass_id})
+                finally:
+                    await queue.close()
+        finally:
+            journal.close()
 
     run_scenario(scenario())
 

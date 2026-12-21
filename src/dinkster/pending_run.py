@@ -132,6 +132,11 @@ class PendingRunActions:
         self._opened.add(run_id)
         return await self.handoff(PendingRunRequest(run_id, document))
 
+    def expired(self, run_id: str) -> bool:
+        """Check the original cutoff without consuming or extending the action."""
+        records = self.journal.read(_PREFIX + str(UUID(run_id))).records
+        return self.clock() >= cast(float, records[0].payload["deadline"])
+
     async def consume(self, job: Job, claims: Mapping[str, object]) -> None:
         """Revalidate after grant verification, before the queue dispatches a node."""
         run_id = str(UUID(job.run_id))
