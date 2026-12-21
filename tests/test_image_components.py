@@ -100,6 +100,17 @@ def test_decode_image_components_preserves_rgb_rgba_and_odd_width(
             np.testing.assert_array_equal(decoded.alpha, expected_alpha.astype(np.float32))
 
 
+def test_packed_png_fits_frame_budget_but_still_checks_expansion(tmp_path: Path) -> None:
+    path = tmp_path / "packed.png"
+    Image.new("RGBA", (384, 216), (11, 97, 254, 63)).save(path)
+    decoded = decode_image_components(_asset(path), max_working_set_bytes=3 * 1024**2)
+    assert decoded.alpha is not None
+    np.testing.assert_array_equal(decoded.pixels[-1, -1], np.array([11, 97, 254], np.float32) / 255)
+    assert decoded.alpha[0, 0, 0] == np.float32(63 / 255)
+    with pytest.raises(ValueError, match="working-set"):
+        decode_image_components(_asset(path), max_working_set_bytes=1024**2)
+
+
 def test_decode_image_components_preserves_sixteen_bit_grayscale(tmp_path: Path) -> None:
     grayscale = np.linspace(0, 65535, 64, dtype=np.uint16)[None]
     path = tmp_path / "sixteen-bit.png"
@@ -203,7 +214,7 @@ def test_open_image_components_preserves_animation_order_and_alpha(
     colors = ((19, 73, 211), (241, 5, 91), (37, 183, 13))
     arrays = [
         np.full(
-            (2, 32 if suffix == "gif" else 3, 4),
+            (2, 3, 4),
             (*color, 255 if suffix == "gif" else 71 + i * 61),
             np.uint8,
         )
@@ -213,12 +224,6 @@ def test_open_image_components_preserves_animation_order_and_alpha(
     images = [Image.fromarray(array) for array in arrays]
     images[0].save(path, save_all=True, append_images=images[1:], duration=80, loop=0)
     expected_frames = [array.astype(np.float32) / 255 for array in arrays]
-    if suffix == "gif":
-        # GIF decodes as BGRA, whose float conversion is not byte normalization.
-        with av.open(path) as container:
-            expected_frames = [
-                frame.to_ndarray(format="gbrapf32le") for frame in container.decode(video=0)
-            ]
 
     with open_image_components(_asset(path)) as frames:
         decoded = list(frames)
