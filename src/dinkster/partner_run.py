@@ -173,6 +173,7 @@ class _PartnerRun:
         self._lock = asyncio.Lock()
         self._ended = False
         self._claimed = False
+        self._registration_attempted = False
         self._token = ""
         self._renewal = ""
         self._pass_id = ""
@@ -334,23 +335,21 @@ class _PartnerRun:
             try:
                 self._pass_id = str(UUID(_text(grant, "id")))
                 token = _text(grant, "access_token")
-                if not revoke_only:
-                    self._token = token
-                    self._renewal = _text(grant, "renewal_token")
-                if self._ended:
-                    raise AccountError("The partner run has ended")
+                renewal = _text(grant, "renewal_token")
                 self._manifest = json.loads(json.dumps(dict(manifest), ensure_ascii=True))
                 admitted = json.loads(json.dumps(list(calls), ensure_ascii=True))
                 self._calls = admitted
                 await self._check(token)
+                # Even cancellation may return unrelated authority. Adopt its
+                # revocation credential only after verifying this run's binding.
+                self._token = token
+                self._renewal = renewal
                 if revoke_only:
-                    # A late return may name unrelated authority. Adopt its
-                    # revocation credential only after verifying this binding.
-                    self._token = token
-                    self._renewal = _text(grant, "renewal_token")
                     raise AccountError("The pending run expired before gateway preparation")
                 if self._ended:
                     raise AccountError("The partner run has ended")
+                # A lost PUT response does not establish that registration failed.
+                self._registration_attempted = True
                 await self._request(
                     self.services.gateway_base,
                     "PUT",
@@ -439,7 +438,7 @@ class _PartnerRun:
         finally:
             # The engine ends gateway work even when the worker cannot send cancellation.
             remote_ended = not self._token and not self._renewal
-            if self._token and self._binding is not None:
+            if self._registration_attempted and self._token and self._binding is not None:
                 try:
                     await self._request(
                         self.services.gateway_base,
