@@ -408,6 +408,18 @@ Partner nodes reduce to: schema + typed request/response contract + endpoint pat
   as data on the definition (a constraint grammar, not validation code) so
   obviously-invalid calls fail locally - a fast-fail courtesy; the remote answer
   remains authoritative.
+- **Pending browser actions retain the original queue job.** The opt-in
+  `PendingRunActions` host seam journals the requester/browser binding, machine,
+  workflow and project revisions, payer and limit before handoff. Sign-in alone
+  supplies no spending authority. After the normal `PartnerRuns` grant checks,
+  the host revalidates current access and atomically consumes the continuation
+  before any node dispatch. Cancellation and terminal settlement retain a
+  tombstone; exclusive startup recovery interrupts unfinished continuations and
+  never reconstructs or resubmits their graphs. Run credentials stay in memory.
+  Serve and CLI do not construct this seam. Production browser/session binding,
+  separate-tab status and consent delivery, and issuer cleanup of undelivered
+  grants require their own service/frontend contracts. The native operator-only
+  sign-in path is not a remote spending bridge.
 
 ### 3.8 Legacy ComfyUI node packs: a quarantined on-ramp, never a support surface
 
