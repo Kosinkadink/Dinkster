@@ -401,6 +401,7 @@ from .pack_functions import PackFunctionDispatch, install_pack_functions
 from .pack_settings import PackSettingsStore
 from .pack_surfaces import FrontendModuleRead, PackRouteDispatch, install_pack_surfaces
 from .paging import decode_cursor, encode_cursor
+from .partner_runs import PartnerRunService
 from .preflight import (
     ModelLicenseRequired,
     asset_preflight,
@@ -1261,6 +1262,7 @@ class ServerState:
         execution_journal: ExecutionJournal | None = None,
         full_free: FullFree | None = None,
         prepare_job: Callable[[Job], Awaitable[None]] | None = None,
+        finish_run: Callable[[str], Awaitable[None]] | None = None,
         complete_result: Callable[[Job, RunResult], Awaitable[RunResult]] | None = None,
         settle_job: Callable[[Job, JobState], Awaitable[None]] | None = None,
         job_context: Callable[[Job], contextlib.AbstractContextManager[object]] | None = None,
@@ -1393,6 +1395,7 @@ class ServerState:
             redactor=self.redactor,
             store=history,
             prepare_job=prepare_job,
+            finish_run=finish_run,
             complete_result=complete_result,
             settle_job=settle_job,
             job_context=job_context,
@@ -4571,6 +4574,7 @@ def create_app(
     prepare_project_run: Callable[[str], Awaitable[None]] | None = None,
     prepare_remote_run: Callable[[str, Mapping[str, object] | None], Awaitable[None]] | None = None,
     finish_remote_run: Callable[[str], Awaitable[None]] | None = None,
+    partner_runs: PartnerRunService | None = None,
     federated_asset_paths: Mapping[str, str] | None = None,
     federated_asset_store: ResolutionStore | None = None,
     federated_asset_sources: Sequence[AcquisitionSource] = (),
@@ -4593,6 +4597,10 @@ def create_app(
     """
     if library is not None and make_library is not None:
         raise ValueError("supply a library or its factory, not both")
+    if partner_runs is not None and (
+        prepare_remote_run is not None or finish_remote_run is not None
+    ):
+        raise ValueError("partner runs cannot share legacy remote credentials")
     has_library = library is not None or make_library is not None
     export_grants = (
         LibraryStore(":memory:") if asset_export is not None and not has_library else None
@@ -4974,12 +4982,21 @@ def create_app(
         project = await project_for_run(app, job.project, project_uid=job.project_uid)
         if prepare_project_run is not None:
             await prepare_project_run(job.project)
+        if partner_runs is not None:
+            link = (
+                cast("Mapping[str, object] | None", project["accountProject"]) if project else None
+            )
+            await partner_runs.prepare_run(job, link)
         if prepare_remote_run is not None:
             link = (
                 cast("Mapping[str, object] | None", project["accountProject"]) if project else None
             )
             await prepare_remote_run(job.run_id, link)
-        if prepare_project_run is not None or prepare_remote_run is not None:
+        if (
+            prepare_project_run is not None
+            or prepare_remote_run is not None
+            or partner_runs is not None
+        ):
             await project_for_run(app, job.project, project_uid=job.project_uid)
 
     def prepare_engine(on_event: EventListener) -> Engine:
@@ -5033,6 +5050,7 @@ def create_app(
         execution_journal=execution_journal,
         full_free=full_free,
         prepare_job=prepare_job,
+        finish_run=partner_runs.finish_run if partner_runs is not None else None,
         complete_result=complete_result if has_library else None,
         settle_job=settle_job,
         job_context=job_context if has_library else None,

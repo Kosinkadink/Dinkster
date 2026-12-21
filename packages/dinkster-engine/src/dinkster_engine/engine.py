@@ -96,6 +96,7 @@ from dinkster_protocol import (
     resolve_attention_runtime_status,
     use_transient_cache_writes,
 )
+from dinkster_protocol.partner_operations import PartnerOperation
 from dinkster_protocol.run_control import InvocationLease
 from dinkster_schema import (
     ColorWidget,
@@ -319,6 +320,10 @@ class ExecutionRuntime:
         default=None, compare=False, repr=False
     )
     """Account-scoped authority pinned at admission, separate from graph and cache data."""
+    partner_operation: Callable[[Invocation], PartnerOperation | None] | None = field(
+        default=None, compare=False, repr=False
+    )
+    """Engine-owned factory binding partner operations to the actual invocation."""
     extension_snapshot: ExtensionSnapshot = ExtensionSnapshot()
     sampler_registry_snapshot: SamplerRegistrySnapshot = SamplerRegistrySnapshot()
     graph_compiler_registry: GraphCompilerRegistrySnapshot = GraphCompilerRegistrySnapshot()
@@ -2524,6 +2529,9 @@ class Engine:
                     preview_policy.animation if preview_policy is not None else "ring"
                 ),
             )
+            partner_factory = self._runtime().partner_operation
+            if partner_factory is not None:
+                invocation = replace(invocation, partner_operation=partner_factory(invocation))
             if schema.selector is not None:
                 started, started_at_ns = start_execution()
                 try:

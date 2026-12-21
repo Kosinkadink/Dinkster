@@ -28,6 +28,7 @@ from dinkster_protocol import (
     validate_preview_animation,
     validate_preview_mode,
 )
+from dinkster_protocol.partner_operations import PartnerOperation
 from dinkster_schema import report_preview, report_progress
 from dinkster_values.asset_folders import use_asset_folders
 from dinkster_values.media_work import MediaFeedback, media_feedback
@@ -89,6 +90,7 @@ class ExecutionContext:
     started_at_ns: int = 0
     job_ref: str | None = None
     image_storage_float16: bool = False
+    partner_operation: PartnerOperation | None = None
 
     def __post_init__(self) -> None:
         if type(self.image_storage_float16) is not bool:

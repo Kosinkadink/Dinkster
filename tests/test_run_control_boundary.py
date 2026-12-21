@@ -15,9 +15,17 @@ from dinkster_engine import Engine
 from dinkster_graph import Graph, GraphNode, Link
 from dinkster_memory import GovernorReservationService, MemoryGovernor, ReservationRequest
 from dinkster_protocol import Invocation
-from dinkster_schema import RunExecutionContext, build_schemas, report_progress
+from dinkster_schema import (
+    Node,
+    NodeSchema,
+    Output,
+    RunExecutionContext,
+    TypeExpr,
+    build_schemas,
+    report_progress,
+)
 from dinkster_values import TypeRegistry, Value, ValueMeta, is_absent, register_core_types
-from dinkster_workers import IsolatedWorker, RemoteWorker
+from dinkster_workers import IsolatedWorker, RemoteWorker, current_execution_context
 
 from tests.async_scenarios import run_scenario
 from tests.test_run_control import NODES, Publisher, Waiter
@@ -56,7 +64,70 @@ class SignallingWaiter(Waiter):
         return await super().execute(execution_context)
 
 
-PACK_NODES = [*NODES, SourcePublisher, SignallingWaiter]
+class PartnerReader(Node):
+    @classmethod
+    def define_schema(cls) -> NodeSchema:
+        return NodeSchema("control.partner", body=(Output("value", TypeExpr.concrete("INT")),))
+
+    @classmethod
+    async def execute(cls) -> dict[str, object]:
+        context = current_execution_context()
+        assert context is not None and context.partner_operation is not None
+        with pytest.raises(ValueError, match="Unsupported"):
+            await context.partner_operation("sign", {"url": "https://invalid.example"})
+        reply, data = await context.partner_operation("read", {"offset": 3}, b"")
+        assert data == b"host-owned-media"
+        return {"value": reply["value"]}
+
+
+PACK_NODES = [*NODES, SourcePublisher, SignallingWaiter, PartnerReader]
+
+
+def test_partner_operations_bind_to_the_actual_isolated_invocation(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        manifest = tmp_path / "dinkster-pack.toml"
+        manifest.write_text(
+            '[pack]\nname = "control"\nnamespaces = ["control"]\n'
+            '[pack.entry]\nnodes = "tests.test_run_control_boundary:PACK_NODES"\n',
+            encoding="ascii",
+        )
+        registry = TypeRegistry()
+        register_core_types(registry)
+        worker = IsolatedWorker(
+            manifest,
+            registry,
+            extra_env={"PYTHONPATH": str(Path(__file__).resolve().parent.parent)},
+        )
+        seen: list[tuple[str, str]] = []
+
+        def bind(invocation: Invocation):
+            async def operation(name: str, document: Mapping[str, object], payload: bytes = b""):
+                assert name == "read" and document == {"offset": 3} and payload == b""
+                seen.append((invocation.job_ref or "", invocation.node_id))
+                return {"value": -37}, b"host-owned-media"
+
+            return operation
+
+        try:
+            await worker.start()
+            engine = Engine(
+                schemas=build_schemas(PACK_NODES),
+                registry=registry,
+                worker=worker,
+                cache=MemoryLRUCache(),
+            )
+            result = await engine.run(
+                Graph({"first": GraphNode("control.partner")}),
+                ["first"],
+                run_id="restricted-partner-run",
+                execution=replace(engine.pin_execution(), partner_operation=bind),
+            )
+            assert result.outputs["first"]["value"].resolve() == -37
+            assert seen == [("restricted-partner-run", "first")]
+        finally:
+            await worker.close()
+
+    run_scenario(scenario())
 
 
 def reserve(_invocation: Invocation) -> Sequence[ReservationRequest]:

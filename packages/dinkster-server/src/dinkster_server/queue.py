@@ -222,6 +222,7 @@ class JobQueue:
         redactor: PathRedactor | None = None,
         store: QueuePersistence | None = None,
         prepare_job: Callable[[Job], Awaitable[None]] | None = None,
+        finish_run: Callable[[str], Awaitable[None]] | None = None,
         complete_result: Callable[[Job, RunResult], Awaitable[RunResult]] | None = None,
         settle_job: Callable[[Job, JobState], Awaitable[None]] | None = None,
         job_context: Callable[[Job], AbstractContextManager[object]] | None = None,
@@ -252,6 +253,7 @@ class JobQueue:
         self._redactor = redactor if redactor is not None else PathRedactor()
         self._store = store
         self._prepare_job = prepare_job
+        self._finish_run = finish_run
         self._complete_result = complete_result
         self._settle_job = settle_job
         self._job_context = job_context
@@ -804,6 +806,21 @@ class JobQueue:
             }
         finally:
             try:
+                if self._finish_run is not None:
+                    termination = asyncio.ensure_future(self._finish_run(job.run_id))
+                    while not termination.done():
+                        try:
+                            await asyncio.shield(termination)
+                        except asyncio.CancelledError:
+                            terminal_state = "cancelled"
+                    try:
+                        termination.result()
+                    except Exception:  # noqa: BLE001 - local settlement must still run
+                        terminal_state = "failed"
+                        error = {
+                            "kind": "run-authority",
+                            "message": "Run authority termination could not be confirmed",
+                        }
                 if self._settle_job is not None:
                     try:
                         settlement = asyncio.ensure_future(self._settle_job(job, terminal_state))
