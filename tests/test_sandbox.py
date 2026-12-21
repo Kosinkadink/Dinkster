@@ -639,8 +639,11 @@ class TestBuildBwrapCommand:
         for prefix in (runtime, pack):
             (prefix / "bin").mkdir(parents=True)
         (runtime / "bin" / "python3").touch()
+        alias = generation / "python-current"
+        alias.symlink_to(runtime)
+        monkeypatch.setattr(sys, "base_prefix", str(alias))
         python = pack / "bin" / "python"
-        python.symlink_to(runtime / "bin" / "python3")
+        python.symlink_to(alias / "bin" / "python3")
         policy = SandboxPolicy(
             protected_roots=(str(generation),),
             protected_ro_exceptions=(str(pack),),
@@ -648,6 +651,8 @@ class TestBuildBwrapCommand:
         spec = make_spec(tmp_path, python=str(python), pack_root=pack)
         argv = build_bwrap_command(spec, policy)
         binds = pairs(argv, "--ro-bind")
+        assert (str(runtime), str(alias)) in pairs(argv, "--symlink")
+        assert (str(alias), str(alias)) not in binds
         assert (str(runtime), str(runtime)) in binds
         assert (str(editable), str(editable)) in binds
         assert (str(pack), str(pack)) in binds

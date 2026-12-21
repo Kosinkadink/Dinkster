@@ -332,7 +332,12 @@ def interpreter_mounts(
         if executable_step is None:
             break
         python_path = executable_step[2]
-    binds.append(sys.base_prefix)
+    # A bind at or below a uv interpreter alias creates a directory where
+    # bubblewrap needs to create the symlink. Mount its target instead.
+    base = sys.base_prefix
+    if any(Path(base).is_relative_to(link) for _, link in symlinks):
+        base = _resolved(base)
+    binds.append(base)
     binds = [
         path
         for path in _existing(binds)
