@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 from functools import cache
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 from zipfile import ZipFile
 
@@ -90,7 +91,7 @@ def verify_wheel(wheel: Path, source: str) -> str:
         encoded = value.encode()
         if key == 23:
             encoded = bytes([12, len(encoded)]) + encoded
-        if field.value != encoded:
+        if not isinstance(field, x509.UnrecognizedExtension) or field.value != encoded:
             raise ValueError(f"unexpected certificate claim {key}: {name}")
     prefix = f"https://github.com/{repo}/actions/runs/"
     run = claims[oid + "21"].removeprefix(prefix)
@@ -158,17 +159,23 @@ def release_files(root: Path, kind: str, manifest: dict, raw: bytes) -> dict:
     return match
 
 
-def supervisor_files(path: Path) -> dict[str, bytes]:
+def supervisor_files(path: Path, packages: set[str] | None = None) -> dict[str, bytes]:
     files = {}
     with ZipFile(path) as archive:
         for name in archive.namelist():
-            relative = name.split("site-packages/")[-1]
-            if (
-                relative.startswith("dinkster_supervisor/") and relative.endswith(".py")
-            ) or re.fullmatch(r"dinkster_supervisor-[^/]+\.dist-info/METADATA", relative):
-                if relative in files:
-                    raise ValueError(f"duplicate supervisor file: {relative}")
-                files[relative] = archive.read(name)
+            relative = name
+            if packages is not None:
+                _, separator, relative = name.rpartition("site-packages/")
+                if not separator or relative.split("/", 1)[0] not in packages:
+                    continue
+            if relative.endswith(("/", ".pyc")):
+                continue
+            # Installers rewrite RECORD and add installation metadata.
+            if ".dist-info/" in relative and not relative.endswith("/METADATA"):
+                continue
+            if relative in files:
+                raise ValueError(f"duplicate supervisor file: {relative}")
+            files[relative] = archive.read(name)
     return files
 
 
@@ -200,11 +207,12 @@ def verify_artifact(root: Path, run: str, source: str, name: str) -> str:
 def verify_supervisor(root: Path, wheel: Path) -> None:
     expected = supervisor_files(wheel)
     if "dinkster_supervisor/__init__.py" not in expected or not any(
-        n.endswith("/METADATA") for n in expected
+        re.fullmatch(r"dinkster_supervisor-[^/]+\.dist-info/METADATA", n) for n in expected
     ):
         raise ValueError("missing supervisor wheel files")
+    packages = {name.split("/", 1)[0] for name in expected}
     for item in root.glob("*.zip"):
-        if supervisor_files(item) != expected:
+        if supervisor_files(item, packages) != expected:
             raise ValueError(f"installed supervisor differs from wheel: {item.name}")
 
 
@@ -212,7 +220,7 @@ def authenticate(root: Path, work: Path, run: str) -> dict:
     source = git_head(root)
     check_run(ENGINE, source, PREVIEW + source, run)
     catalog = discover((MIRROR,), "nightly")
-    engine = catalog.engine
+    engine: dict[str, Any] = catalog.engine
     ref = tools_reference(catalog.document["tools"])
     if (
         ref["release"] != f"{MIRROR}/tools/{ref['label']}"
