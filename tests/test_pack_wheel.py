@@ -474,6 +474,7 @@ def test_static_registry_installs_exact_pack_and_library_and_refuses_corruption(
             "engine": ">=0.0.2",
             "library": False,
             "requires": ["demo-core>=2"],
+            "dependencies": [],
             "installLocks": {
                 "cpu": {
                     "baseId": base_id,
