@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import weakref
 from collections.abc import Mapping
 from pathlib import Path
 from typing import cast
@@ -42,7 +43,9 @@ from dinkster_inference_wire.conditioning import (
     PayloadReference,
 )
 from dinkster_inference_wire.conditioning_wire import (
+    ConditioningWireError,
     PayloadBinding,
+    decode_conditioning_carrier,
     encode_conditioning_carrier,
     make_conditioning_carrier,
 )
@@ -67,10 +70,12 @@ from dinkster_values import (
     COST_META_KEY,
     IMAGE_COMPACT_MAGIC,
     IMAGE_TYPE,
+    MASK_TYPE,
     TRANSPORT_NETWORK_COMPACT,
     EncodedLatentTensor,
     EncodedPayload,
     TypeRegistry,
+    annotate_mask,
     decode_image_array,
     decode_latent,
     encode_image_array,
@@ -83,6 +88,7 @@ from dinkster_values import (
     prepare_latent_encoding,
     register_core_types,
     register_resident_type,
+    stable_hash,
     validate_image_encoded,
     validate_latent_encoded_buffer,
 )
@@ -162,9 +168,18 @@ def test_conditioning_cost_meta_and_compact_image_profile() -> None:
     graph = Graph(nodes={"encode": GraphNode("test.encode_text", {})})
     wrapped_cond = asyncio.run(engine.run(graph, ["encode"])).outputs["encode"]["text"]
     assert wrapped_cond.fingerprint == registry.wrap(CONDITIONING_TYPE_ID, carrier).fingerprint
+    assert wrapped_cond.fingerprint == stable_hash([encoded_cond])
     cost = cast("Mapping[str, int]", wrapped_cond.meta.get(COST_META_KEY))
-    assert cost["ram"] >= raw_cond.nbytes
+    assert cost["ram"] == len(encoded_cond)
     assert len(encoded_cond) >= raw_cond.nbytes
+    decoded = decode_conditioning_carrier(encoded_cond)
+    assert decoded == carrier
+    binding = weakref.ref(decoded.bindings[0])
+    del decoded
+    gc.collect()
+    assert binding() is None
+    with pytest.raises(ConditioningWireError, match="content-id-mismatch"):
+        decode_conditioning_carrier(encoded_cond[:-1] + b"\x01")
 
     img = np.ones((1, 128, 128, 3), dtype=np.float32) * 0.25
     raw_img = encode_image_array(img)
@@ -188,6 +203,38 @@ def test_conditioning_cost_meta_and_compact_image_profile() -> None:
     assert stat.size_bytes == len(compact_img)
     decoded_val, _ = receiver.decode(wire, blobs, [])
     assert np.allclose(cast("np.ndarray", decoded_val.resolve()), img)
+
+
+def test_compact_mask_limit_includes_header_and_semantics(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dinkster_values import image_codec
+
+    registry = TypeRegistry()
+    register_inference_types(registry)
+    mask = annotate_mask(np.ones((2, 64, 64), dtype=np.float32), interpretation="categorical")
+    value = registry.wrap(MASK_TYPE, mask)
+    raw = encode_image_array(mask)
+    monkeypatch.setattr(image_codec, "_COMPACT_MAX_BYTES", len(raw))
+    compact = encode_image_array_compact(mask)
+    assert compact.startswith(IMAGE_COMPACT_MAGIC)
+    validate_image_encoded(compact, value.meta.codec_entries)
+    with pytest.raises(ValueError, match="length mismatch"):
+        validate_image_encoded(compact + b"extra", {})
+
+    monkeypatch.setattr(image_codec, "_COMPACT_MAX_BYTES", len(raw) - 1)
+    with pytest.raises(ValueError, match="decompression limit"):
+        validate_image_encoded(compact, {})
+    sender = ValueCodec(
+        registry, use_shm=False, transport_profile=TRANSPORT_NETWORK_COMPACT, cas_threshold=1
+    )
+    receiver = ValueCodec(registry, use_shm=False)
+    sender.enable_cas()
+    receiver.enable_cas()
+    for expected_blobs in ([raw], []):
+        blobs: list[bytes] = []
+        wire, _ = sender.encode(value, blobs, [])
+        assert blobs[1:] == expected_blobs
+        received, _ = receiver.decode(wire, blobs, [])
+        assert registry.wrap(MASK_TYPE, received.resolve()).fingerprint == value.fingerprint
 
 
 def test_disk_cas_stat_fastpath_and_produced_scratch_owner_lock_cleanup(
