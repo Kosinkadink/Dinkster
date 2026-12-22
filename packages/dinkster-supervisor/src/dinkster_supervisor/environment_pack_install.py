@@ -593,6 +593,11 @@ def plan_pack_install(
     if "metadata" not in review:
         return review
     metadata = cast("dict[str, object]", review["metadata"])
+    if metadata.get("planningErrors"):
+        raise EnvironmentError(
+            "published pack review refused:\n"
+            + "\n".join(cast("list[str]", metadata["planningErrors"]))
+        )
     with writer_lock(store), writer_lock(root):
         source, generation, actual_store = current_software(
             root, allow_metadata_drift=True, allow_runtime_drift=diagnostic_python is not None

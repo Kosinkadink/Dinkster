@@ -365,6 +365,37 @@ def test_installed_wheel_pack_add_and_update_without_index_resolution(
                     label=label,
                 )
 
+            if number == 2:
+                releases[0]["dependencies"] = [
+                    {"packName": "absent-provider", "versionRange": ">=2,<3"}
+                ]
+                files.update(_static_indexes(releases))
+                requests.clear()
+                before = retained_snapshot()
+                conflict = run_with_diagnostics(
+                    [
+                        str(python),
+                        "-I",
+                        "-m",
+                        "dinkster.cli",
+                        "pack",
+                        "--root",
+                        str(root),
+                        *args,
+                        "--yes",
+                    ],
+                    label="incompatible pack preparation refuses before payload acquisition",
+                    cwd=tmp_path,
+                    stdin=subprocess.DEVNULL,
+                    timeout=120,
+                )
+                assert conflict.returncode != 0
+                assert "requires absent-provider>=2,<3" in conflict.stdout + conflict.stderr
+                assert not any(path.startswith("/static/wheels/") for path, _ in requests)
+                assert retained_snapshot() == before
+                releases[0]["dependencies"] = []
+                files.update(_static_indexes(releases))
+
             base_id = initial["base"]["fixture-cpu"]["id"]
             base = object_path(store / "bases", base_id)
             unavailable_base = tmp_path / f"unavailable-base-{number}"

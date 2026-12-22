@@ -1411,6 +1411,7 @@ def plan_registry_changes(
     markers: Mapping[str, str] | None = None,
     skipped: list[str] | None = None,
     errors: list[str] | None = None,
+    planning_errors: list[str] | None = None,
 ) -> tuple[Lockfile, tuple[PackLock, ...]]:
     """Inspect published replacements, retaining every unselected source verbatim."""
     if selections and updates is not None:
@@ -1490,6 +1491,8 @@ def plan_registry_changes(
         [entry for entry in installed.packs if entry.pack not in requested] + replacements
     )
     failures.extend(_registry_dependency_conflicts(config, result, index, selected))
+    if planning_errors is not None:
+        planning_errors.extend(failures)
     locks = read_registry_pack_locks(
         config,
         sources,
