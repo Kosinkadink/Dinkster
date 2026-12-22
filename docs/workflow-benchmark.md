@@ -242,6 +242,12 @@ tenths of a second for a few gigabytes. Every sample names the owned processes
 still present with their memory, so the first sample after `halt_epoch_ns`
 without a `terminated` process shows when they were gone.
 
+An owned process counts as present until its last thread is gone. Linux shows a
+process as a zombie once its main thread has exited, while its other threads
+still hold its memory and devices; a server holding tens of gigabytes spends
+seconds there. Such a process stays in the samples, with no resident memory of
+its own, and the shutdown steps keep their deadlines while they wait for it.
+
 Memory sampling runs until the server is gone and takes one sample after it, so
 `memory.jsonl` shows what the server gave back. Sampled peaks, swap traffic and
 guard readings therefore include the shutdown, and a guard limit passed there

@@ -374,9 +374,15 @@ def run_supervisor(
     """Run one supervisor operation, retaining its receipt and diagnostics."""
     receipt, log = output / f"supervisor-{name}.json", output / f"supervisor-{name}.log"
     with receipt.open("xb") as stdout, log.open("xb") as stderr:
-        code = subprocess.run(
-            command, env=environment, stdout=stdout, stderr=stderr, timeout=timeout
-        ).returncode
+        try:
+            code = subprocess.run(
+                command, env=environment, stdout=stdout, stderr=stderr, timeout=timeout
+            ).returncode
+        except subprocess.TimeoutExpired:
+            # That error's text is the command line.
+            raise RuntimeError(
+                f"supervisor {name} did not finish in {timeout:g} seconds; inspect {log.name}"
+            ) from None
     try:
         result = json.loads(receipt.read_text())
     except ValueError:
