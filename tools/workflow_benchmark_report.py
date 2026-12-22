@@ -521,6 +521,13 @@ def validate_workflow_report(report: dict[str, Any]) -> tuple[str, ...]:
         problems.append("run failed or is incomplete")
     if report.get("cleanup_verified") is not True:
         problems.append("owned process cleanup is not verified")
+    shutdown = report.get("shutdown")
+    if shutdown is not None and (
+        not isinstance(shutdown, dict)
+        or shutdown.get("job_outstanding") is not False
+        or "terminated" in shutdown
+    ):
+        problems.append("the server was stopped with a job outstanding")
     sources = report.get("sources")
     if not isinstance(sources, dict):
         problems.append("missing source provenance")

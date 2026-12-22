@@ -637,6 +637,11 @@ def dinkster_execution_receipt(accepted: dict[str, Any], commit: str) -> dict[st
     return receipt
 
 
+def job_outstanding(report: dict[str, Any]) -> bool:
+    """Whether a submitted job has not ended, so its workers may still allocate."""
+    return any("start_epoch_ns" in row and "end_epoch_ns" not in row for row in report["runs"])
+
+
 def run_jobs(
     args: argparse.Namespace,
     report: dict[str, Any],
@@ -724,6 +729,7 @@ def run_jobs(
                 raise RuntimeError("server exited while a job was outstanding")
             response = request(base, route, timeout=min(10, max(0.01, deadline - time.monotonic())))
             received = time.monotonic()
+            sampler.check()
             history = response.get(identity) if args.system == "comfyui" else response
             if history:
                 save(args.output / row["history_file"], history)
@@ -1137,7 +1143,12 @@ def main(system: str, argv: Sequence[str] | None = None) -> int:
                 raise
         else:
             server = OwnedServer(command, cwd, environment, args.output / "server.log")
-        sampler = MemorySampler(server, args.output / "memory.jsonl", args.gpu_uuid)
+        sampler = MemorySampler(
+            server,
+            args.output / "memory.jsonl",
+            args.gpu_uuid,
+            functools.partial(job_outstanding, report),
+        )
         sampler.start()
         mounts = wait_ready(args, server, base)
         report["startup_seconds"] = time.monotonic() - start
@@ -1146,6 +1157,10 @@ def main(system: str, argv: Sequence[str] | None = None) -> int:
             require_isolated_mounts(mounts, args.isolated_root, report["artifacts"])
             check_jobs(report["workload"], base, start + args.startup_timeout)
             report["owned_processes"] = sorted(process.name() for process in server.members())
+            status = request(base, "/supervisor/status")
+            report["engine_process"] = server.name_engine(
+                status["supervisor"]["pid"], status["engine"]["pid"]
+            )
         if observer is not None:
             observer.wait_for_registration("local")
         run_jobs(args, report, server, base, sampler, observer, mounts if managed else None)
@@ -1256,29 +1271,48 @@ def main(system: str, argv: Sequence[str] | None = None) -> int:
         ):
             raise ValueError("managed installation changed during execution")
     except (Exception, KeyboardInterrupt) as error:
-        report["errors"].append(f"{type(error).__name__}: {error}")
+        failure = f"{type(error).__name__}: {error}"
+        if sampler is not None and sampler.guard.stopped is not None:
+            # A guard stop halts the server, so what the caller met may be its effect.
+            cause = "RuntimeError: memory pressure: " + sampler.guard.stopped["reason"]
+            if cause != failure:
+                report["errors"].append(cause)
+        report["errors"].append(failure)
     finally:
+        # Sampling outlasts the server, so the record shows the memory it gave back.
         try:
-            if sampler is not None:
-                report["memory"] = sampler.stop()
-                report["memory"].update(report.get("allocator_memory", {}))
-                report["errors"].extend(report["memory"]["errors"])
-                if not report["memory"]["cleanup_verified"]:
-                    report["errors"].append("memory sampler still running; retain GPU claim")
+            if server is not None:
+                begun = time.monotonic()
+                shutdown: dict[str, Any] = {
+                    "start_epoch_ns": time.time_ns(),
+                    "job_outstanding": job_outstanding(report),
+                }
+                report["shutdown"] = shutdown
+                try:
+                    if shutdown["job_outstanding"]:
+                        server.halt()
+                finally:
+                    shutdown.update(server.halted())
+                    report["cleanup_verified"] = server.stop()
+                    shutdown["seconds"] = time.monotonic() - begun
+                report["server_exit_code"] = server.exit_code()
+                if log is not None:
+                    with (
+                        log.open("rb") as stream,
+                        (args.output / "server.log").open("xb") as retained,
+                    ):
+                        stream.seek(log_offset)
+                        shutil.copyfileobj(stream, retained)
+        except Exception as error:
+            report["errors"].append(f"server cleanup: {type(error).__name__}: {error}")
         finally:
             try:
-                if server is not None:
-                    report["cleanup_verified"] = server.stop()
-                    report["server_exit_code"] = server.exit_code()
-                    if log is not None:
-                        with (
-                            log.open("rb") as stream,
-                            (args.output / "server.log").open("xb") as retained,
-                        ):
-                            stream.seek(log_offset)
-                            shutil.copyfileobj(stream, retained)
-            except Exception as error:
-                report["errors"].append(f"server cleanup: {type(error).__name__}: {error}")
+                if sampler is not None:
+                    report["memory"] = sampler.stop()
+                    report["memory"].update(report.get("allocator_memory", {}))
+                    report["errors"].extend(report["memory"]["errors"])
+                    if not report["memory"]["cleanup_verified"]:
+                        report["errors"].append("memory sampler still running; retain GPU claim")
             finally:
                 if observer is not None:
                     observer.close()
