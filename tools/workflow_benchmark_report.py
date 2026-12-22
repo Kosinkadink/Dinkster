@@ -146,11 +146,57 @@ def seeded_workflow(graph: dict[str, Any], bindings: list[str], seed: int) -> di
     return result
 
 
+def job_texts(workload: dict[str, Any]) -> list[dict[str, str]]:
+    """Text each job submits under the workload's literal text inputs.
+
+    A workload without changed text varies only seeds, so a warm job reuses the
+    text encoding cached by the job before it. With changed text the cold job
+    keeps the source graph's text and every warm job replaces it; no two jobs
+    share text, so each one encodes its own.
+    """
+    seeds = workload["seeds"]
+    if "changed_text" not in workload:
+        return [{} for _ in seeds]
+    changed = workload["changed_text"]
+    if not isinstance(changed, list) or not changed or len(changed) != len(seeds) - 1:
+        raise ValueError("changed text needs exactly one entry per warm run")
+    if not isinstance(changed[0], dict) or not changed[0]:
+        raise ValueError("changed text entries must map text inputs to strings")
+    graph = workload["graph"]
+    source = {}
+    for binding in changed[0]:
+        node, separator, name = binding.rpartition(".")
+        inputs = graph[node].get("inputs", {}) if separator and node in graph else {}
+        if type(inputs.get(name)) is not str:
+            raise ValueError(f"text input is not a literal string: {binding}")
+        source[binding] = inputs[name]
+    for entry in changed:
+        if (
+            not isinstance(entry, dict)
+            or entry.keys() != source.keys()
+            or any(type(text) is not str for text in entry.values())
+        ):
+            raise ValueError("changed text entries must give strings for the same inputs")
+    texts = [source, *changed]
+    if len({json_digest(text) for text in texts}) != len(texts):
+        raise ValueError("every job needs text that no other job submits")
+    return texts
+
+
+def job_workflow(workload: dict[str, Any], index: int) -> dict[str, Any]:
+    """Source API graph of one job: its seed and, when the workload changes text, its text."""
+    result = seeded_workflow(workload["graph"], workload["seed_inputs"], workload["seeds"][index])
+    for binding, text in job_texts(workload)[index].items():
+        node, _, name = binding.rpartition(".")
+        result[node]["inputs"][name] = text
+    return result
+
+
 def native_job_request(workload: dict[str, Any], index: int) -> dict[str, Any]:
     """Authenticate a compiler export without converting or rewriting its graph."""
     export = workload["native_jobs"]
     seed = workload["seeds"][index]
-    source = seeded_workflow(workload["graph"], workload["seed_inputs"], seed)
+    source = job_workflow(workload, index)
     if (
         not isinstance(export, dict)
         or export.get("api_sha256") != workload["api_sha256"]
@@ -165,7 +211,7 @@ def native_job_request(workload: dict[str, Any], index: int) -> dict[str, Any]:
         or row.get("seed") != seed
         or row.get("source_graph_sha256") != json_digest(source)
     ):
-        raise ValueError("native job export source graph or seed differs")
+        raise ValueError("native job export source graph, seed or text differs")
     body = row.get("request")
     if not isinstance(body, dict) or set(body) - {
         "clientId",
@@ -185,12 +231,15 @@ def native_job_request(workload: dict[str, Any], index: int) -> dict[str, Any]:
         or any(not isinstance(target, str) or target not in graph.nodes for target in targets)
     ):
         raise ValueError("native job export targets must name graph nodes")
-    for binding in workload["seed_inputs"]:
+    literals: dict[str, int | str] = {binding: seed for binding in workload["seed_inputs"]}
+    literals.update(job_texts(workload)[index])
+    for binding, expected in literals.items():
         node_id, _, input_id = binding.rpartition(".")
         node = graph.nodes.get(node_id)
         value = node.inputs.get(input_id) if isinstance(node, GraphNode) else None
-        if type(value) is not int or value != seed:
-            raise ValueError(f"native job export literal seed differs: {binding}")
+        if type(value) is not type(expected) or value != expected:
+            kind = "seed" if type(expected) is int else "text"
+            raise ValueError(f"native job export literal {kind} differs: {binding}")
     result = copy.deepcopy(body)
     result.update(clientId="workflow-benchmark", jobId=f"run-{index}")
     return result
@@ -298,6 +347,7 @@ def validate_workload(workload: dict[str, Any]) -> None:
         raise ValueError("need a cold seed and distinct seeds")
     for seed in seeds:
         seeded_workflow(graph, bindings, seed)
+    job_texts(workload)
     if not _hex(workload["api_sha256"], 64):
         raise ValueError("invalid workflow export digest")
     if workload["graph_sha256"] != json_digest(graph):
@@ -368,7 +418,7 @@ def validate_workflow_report(report: dict[str, Any]) -> tuple[str, ...]:
         if not isinstance(workload, dict) or not isinstance(rows, list):
             raise ValueError("missing workload/runs")
         validate_workload(workload)
-        graph, bindings, seeds = workload["graph"], workload["seed_inputs"], workload["seeds"]
+        seeds = workload["seeds"]
         if len(rows) != len(seeds):
             raise ValueError("run count differs from workload")
         identities = set()
@@ -379,9 +429,9 @@ def validate_workflow_report(report: dict[str, Any]) -> tuple[str, ...]:
                 raise ValueError("Dinkster allocator observer identity is missing")
             observer_sha256 = observer["source_sha256"]
         for index, (row, seed) in enumerate(zip(rows, seeds, strict=True)):
-            expected = seeded_workflow(graph, bindings, seed)
+            expected = job_workflow(workload, index)
             if row["seed"] != seed or row["submitted_sha256"] != json_digest(expected):
-                raise ValueError("submitted graph/seed differs from workload")
+                raise ValueError("submitted graph, seed or text differs from workload")
             if "native_jobs" in workload and (
                 report.get("system") != "dinkster"
                 or row.get("native_request_sha256")
@@ -746,6 +796,11 @@ def workflow_comparability_problems(
     return tuple(problems)
 
 
+def warm_jobs_change(workload: dict[str, Any]) -> str:
+    """What separates each warm job from the job before it."""
+    return "seed and text" if "changed_text" in workload else "seed only"
+
+
 def compare_workflows(ours: dict[str, Any], theirs: dict[str, Any]) -> dict[str, Any]:
     def pair(a: float, b: float) -> dict[str, Any]:
         return {"dinkster": a, "comfyui": b, "ratio": None if b == 0 else a / b}
@@ -760,6 +815,7 @@ def compare_workflows(ours: dict[str, Any], theirs: dict[str, Any]) -> dict[str,
         "cold_client_wall_seconds": pair(
             ours["runs"][0]["client_wall_seconds"], theirs["runs"][0]["client_wall_seconds"]
         ),
+        "warm_jobs_change": warm_jobs_change(ours["workload"]),
         "warm_client_wall_seconds": {
             key: pair(ours["warm_summary"][key], theirs["warm_summary"][key])
             for key in ours["warm_summary"]
