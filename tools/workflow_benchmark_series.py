@@ -14,8 +14,8 @@ workload, input set, device, machine and set of revisions, and their job clocks
 must show the systems strictly alternating without overlap. The summary lists
 each side's samples in run order with the median, the Dinkster / ComfyUI ratio
 of medians and the ComfyUI spread, (max - min) / median, for wall time, tree RSS
-and, when the workload times steps, step medians. Host RAM and swap readings are
-listed per report without a ratio. It states no verdict.
+and, when the workload times steps, step medians. Host RAM, swap and page-out
+readings are listed per report without a ratio. It states no verdict.
 """
 
 from __future__ import annotations
@@ -115,8 +115,8 @@ def compare_series(ours: Reports, theirs: Reports) -> dict[str, Any]:
             "comfyui_spread is (max - min) / median of the ComfyUI samples.",
             "Cold means first job in a fresh server, not cold disk/page caches.",
             "Complete HTTP graphs include output saving and polling.",
-            "Memory peaks are sampled lower bounds. Host RAM and swap are host-wide readings "
-            "per report in run order, null in reports that did not sample them.",
+            "Memory peaks are sampled lower bounds. Host RAM, swap and pages written out are "
+            "host-wide readings per report in run order, null in reports that did not sample them.",
             "Outputs are not compared; this is not a parity verdict.",
         ],
     }

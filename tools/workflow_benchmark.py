@@ -649,7 +649,7 @@ def run_jobs(
     workload = report["workload"]
     steps = workload.get("step_progress")
     for index, seed in enumerate(workload["seeds"]):
-        sampler.check()
+        sampler.admit()
         graph = job_workflow(workload, index)
         body = (
             native_job_request(workload, index)

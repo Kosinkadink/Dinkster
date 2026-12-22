@@ -8,6 +8,7 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -16,6 +17,7 @@ from typing import Any
 
 import psutil
 
+from tools.workflow_benchmark_guard import PressureGuard
 from tools.workflow_benchmark_report import system_memory_summary
 
 
@@ -260,8 +262,110 @@ def system_memory() -> dict[str, int]:
     }
 
 
+class PagingCounters:
+    """Host paging rates, RAM use and commit charge between consecutive reads.
+
+    Windows keeps psutil's swap traffic at zero, so its rates come from PDH and
+    count every page written to disk to free RAM, mapped files included.
+    Elsewhere psutil's swap traffic gives the rates in 4 KiB pages, and no
+    commit charge is read because the host does not enforce one by default.
+    A read that fails raises: a run without pressure readings must stop.
+    """
+
+    PATHS = {
+        "pages_in_per_second": r"\Memory\Pages Input/sec",
+        "pages_out_per_second": r"\Memory\Pages Output/sec",
+        "committed_bytes": r"\Memory\Committed Bytes",
+        "commit_limit_bytes": r"\Memory\Commit Limit",
+    }
+
+    class Value(ctypes.Structure):
+        _fields_ = [("status", ctypes.c_ulong), ("value", ctypes.c_double)]
+
+    def __init__(self) -> None:
+        self.lib: Any = None
+        self.query: ctypes.c_void_p | None = None
+        self.counters: dict[str, ctypes.c_void_p] = {}
+        if sys.platform == "win32":
+            self.lib = ctypes.WinDLL("pdh")
+            handle = ctypes.POINTER(ctypes.c_void_p)
+            signatures = {
+                "PdhOpenQueryW": [ctypes.c_wchar_p, ctypes.c_size_t, handle],
+                "PdhAddEnglishCounterW": [
+                    ctypes.c_void_p,
+                    ctypes.c_wchar_p,
+                    ctypes.c_size_t,
+                    handle,
+                ],
+                "PdhCollectQueryData": [ctypes.c_void_p],
+                "PdhGetFormattedCounterValue": [
+                    ctypes.c_void_p,
+                    ctypes.c_ulong,
+                    ctypes.c_void_p,
+                    ctypes.POINTER(self.Value),
+                ],
+                "PdhCloseQuery": [ctypes.c_void_p],
+            }
+            for name, arguments in signatures.items():
+                function = getattr(self.lib, name)
+                function.argtypes = arguments
+                function.restype = ctypes.c_ulong
+            self.query = ctypes.c_void_p()
+            self._pdh("PdhOpenQueryW", None, 0, ctypes.byref(self.query))
+            for name, path in self.PATHS.items():
+                self.counters[name] = ctypes.c_void_p()
+                self._pdh(
+                    "PdhAddEnglishCounterW", self.query, path, 0, ctypes.byref(self.counters[name])
+                )
+            self._pdh("PdhCollectQueryData", self.query)
+            # A rate needs two collections apart; the first read would be invalid.
+            time.sleep(0.25)
+        self.swap = psutil.swap_memory()
+        self.previous = time.monotonic()
+
+    def _pdh(self, name: str, *arguments: Any) -> None:
+        status = getattr(self.lib, name)(*arguments)
+        if status:
+            raise RuntimeError(f"{name} failed: PDH status {status:#010x}")
+
+    def read(self) -> dict[str, Any]:
+        now = time.monotonic()
+        interval, self.previous = now - self.previous, now
+        result: dict[str, Any] = {
+            "interval_seconds": interval,
+            "ram_percent": psutil.virtual_memory().percent,
+        }
+        if self.query is not None:
+            self._pdh("PdhCollectQueryData", self.query)
+            for name, counter in self.counters.items():
+                value = self.Value()
+                # 0x200 formats a double; statuses 0 and 1 are valid and new data.
+                self._pdh("PdhGetFormattedCounterValue", counter, 0x200, None, ctypes.byref(value))
+                if value.status not in (0, 1):
+                    raise RuntimeError(f"invalid paging counter {name}: status {value.status:#x}")
+                result[name] = value.value
+            if result["commit_limit_bytes"] <= 0:
+                raise RuntimeError("invalid commit limit")
+            return result
+        swap = psutil.swap_memory()
+        seconds = interval * 4096
+        result["pages_in_per_second"] = (swap.sin - self.swap.sin) / seconds if seconds else 0.0
+        result["pages_out_per_second"] = (swap.sout - self.swap.sout) / seconds if seconds else 0.0
+        result["committed_bytes"] = result["commit_limit_bytes"] = None
+        self.swap = swap
+        return result
+
+    def close(self) -> None:
+        if self.query is not None:
+            self._pdh("PdhCloseQuery", self.query)
+
+
 class MemorySampler:
-    """Sample tree RSS, host RAM and swap, and optional device memory, without hooks."""
+    """Sample tree RSS, host RAM, swap and paging pressure, and optional device memory.
+
+    Sampling needs no hooks in the server. Every sample also passes through the
+    pressure guard; `check` raises once the guard has stopped the run.
+    """
 
     def __init__(
         self, server: OwnedServer, path: Path, gpu_uuid: str | None, interval: float = 0.1
@@ -269,6 +373,7 @@ class MemorySampler:
         self.server, self.path, self.gpu_uuid, self.interval = server, path, gpu_uuid, interval
         self.stopping, self.ready = threading.Event(), threading.Event()
         self.errors: list[str] = []
+        self.guard = PressureGuard()
         self.state: dict[str, Any] = {
             "samples_file": path.name,
             "requested_interval_seconds": interval,
@@ -289,7 +394,12 @@ class MemorySampler:
     def _run(self) -> None:
         try:
             context = NvmlDevice(self.gpu_uuid) if self.gpu_uuid else contextlib.nullcontext()
-            with context as device, self.path.open("x", buffering=1) as output:
+            counters = PagingCounters()
+            with (
+                contextlib.closing(counters),
+                context as device,
+                self.path.open("x", buffering=1) as output,
+            ):
                 previous = first_system = None
                 while not self.stopping.is_set():
                     start = time.monotonic()
@@ -315,9 +425,11 @@ class MemorySampler:
                         "processes": processes,
                         "device": memory,
                         "system": system,
+                        "pressure": counters.read(),
                         "query_seconds": time.monotonic() - start,
                     }
                     output.write(json.dumps(row) + "\n")
+                    self.guard.observe(start, row["epoch_ns"], row["pressure"])
                     first_system = first_system or system
                     self.state.update(system_memory_summary(self.state, first_system, system))
                     self.state["sampled_peak_tree_rss_bytes"] = max(
@@ -351,6 +463,15 @@ class MemorySampler:
             raise RuntimeError(f"memory sampling stopped: {self.errors}")
         if time.monotonic() - self.state["last_sample_monotonic_seconds"] > 5:
             raise RuntimeError("memory sampling is stale; stopping the workload")
+        if self.guard.stopped is not None:
+            raise RuntimeError("memory pressure: " + self.guard.stopped["reason"])
+
+    def admit(self) -> None:
+        """Refuse the next job unless the run is unstopped and the host has headroom."""
+        self.check()
+        refusal = self.guard.refusal()
+        if refusal is not None:
+            raise RuntimeError("memory pressure: " + refusal)
 
     def stop(self) -> dict[str, Any]:
         self.stopping.set()
@@ -358,6 +479,7 @@ class MemorySampler:
             self.thread.join(5)
         return {
             **self.state,
+            "pressure_guard": self.guard.summary(),
             "errors": list(self.errors),
             "cleanup_verified": not self.thread.is_alive(),
         }

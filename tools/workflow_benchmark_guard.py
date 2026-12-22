@@ -1,0 +1,158 @@
+"""Host memory-pressure limits that stop a benchmark before it pages the machine.
+
+The guard folds timestamped pressure samples one at a time and reads nothing
+else, so the samples a run retains replay to the decision the run took:
+
+  PYTHONPATH=. python tools/workflow_benchmark_guard.py /evidence/dinkster-1/memory.jsonl
+
+A sample is adverse while RAM is at the sustained limit, pages are written out
+at the sustained rate, or pages are read in at the sustained rate with RAM at
+its paging limit. Adverse samples stop a run only when they last unbroken for
+the sustained time, and separated bursts never do. The pages written out are
+therefore also summed over a rolling window that outlasts the gaps between
+stages and jobs; pages read in add nothing to it, so reading model files into a
+host with free RAM never counts.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+from collections import deque
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+LIMITS: dict[str, float] = {
+    "admit_below_ram_percent": 90.0,
+    "admit_below_commit_fraction": 0.9,
+    "stop_at_ram_percent": 98.0,
+    "stop_at_commit_fraction": 0.95,
+    "sustained_seconds": 5.0,
+    "sustained_ram_percent": 95.0,
+    "sustained_pages_out_per_second": 256.0,
+    "sustained_paging_ram_percent": 90.0,
+    "sustained_pages_in_per_second": 4096.0,
+    "rolling_seconds": 300.0,
+    "rolling_pages_out": 16384.0,
+}
+
+
+def _commit_fraction(pressure: dict[str, Any]) -> float | None:
+    """Commit charge over its limit; absent where the host enforces no limit."""
+    if pressure["committed_bytes"] is None:
+        return None
+    return pressure["committed_bytes"] / pressure["commit_limit_bytes"]
+
+
+class PressureGuard:
+    """Fold pressure samples into one latched stop and the peaks that led to it."""
+
+    def __init__(self) -> None:
+        self.stopped: dict[str, Any] | None = None
+        self.latest: dict[str, Any] | None = None
+        self.adverse_since: float | None = None
+        self.window: deque[tuple[float, float]] = deque()
+        self.state: dict[str, Any] = {
+            "samples": 0,
+            "pages_out": 0.0,
+            "peak_rolling_pages_out": 0.0,
+            "peak_ram_percent": 0.0,
+            "peak_commit_fraction": None,
+        }
+
+    def observe(self, seconds: float, epoch_ns: int, pressure: dict[str, Any]) -> None:
+        """Fold the sample read at `seconds` on a clock that never steps back."""
+        values = [pressure[name] for name in ("ram_percent", "interval_seconds")]
+        values += [pressure[name] for name in ("pages_in_per_second", "pages_out_per_second")]
+        if any(type(value) not in (int, float) or not 0 <= value < math.inf for value in values):
+            raise ValueError("invalid pressure sample")
+        ram, interval, pages_in, pages_out = values
+        commit = _commit_fraction(pressure)
+        written = pages_out * interval
+        if written > 0:
+            self.window.append((seconds, written))
+        while self.window and self.window[0][0] <= seconds - LIMITS["rolling_seconds"]:
+            self.window.popleft()
+        rolling = math.fsum(pages for _, pages in self.window)
+        adverse = (
+            ram >= LIMITS["sustained_ram_percent"]
+            or pages_out >= LIMITS["sustained_pages_out_per_second"]
+            or (
+                ram >= LIMITS["sustained_paging_ram_percent"]
+                and pages_in >= LIMITS["sustained_pages_in_per_second"]
+            )
+        )
+        if not adverse:
+            self.adverse_since = None
+        elif self.adverse_since is None:
+            self.adverse_since = seconds
+        reason = None
+        if ram >= LIMITS["stop_at_ram_percent"]:
+            reason = "RAM reached {stop_at_ram_percent:g}%"
+        elif commit is not None and commit >= LIMITS["stop_at_commit_fraction"]:
+            reason = "commit charge reached {stop_at_commit_fraction:g} of its limit"
+        elif (
+            self.adverse_since is not None
+            and seconds - self.adverse_since >= LIMITS["sustained_seconds"]
+        ):
+            reason = (
+                "{sustained_seconds:g} unbroken seconds at {sustained_ram_percent:g}% RAM, "
+                "{sustained_pages_out_per_second:g} pages out per second, or "
+                "{sustained_pages_in_per_second:g} pages in per second with "
+                "{sustained_paging_ram_percent:g}% RAM"
+            )
+        elif rolling >= LIMITS["rolling_pages_out"]:
+            reason = "{rolling_pages_out:g} pages written out within {rolling_seconds:g} seconds"
+        if reason is not None and self.stopped is None:
+            self.stopped = {"reason": reason.format(**LIMITS), "epoch_ns": epoch_ns}
+        self.latest = pressure
+        self.state["samples"] += 1
+        self.state["pages_out"] += written
+        self.state["peak_rolling_pages_out"] = max(rolling, self.state["peak_rolling_pages_out"])
+        self.state["peak_ram_percent"] = max(ram, self.state["peak_ram_percent"])
+        if commit is not None:
+            self.state["peak_commit_fraction"] = max(
+                commit, self.state["peak_commit_fraction"] or 0.0
+            )
+
+    def refusal(self) -> str | None:
+        """Why the latest sample leaves too little headroom to submit a job."""
+        if self.latest is None:
+            return "no pressure sample"
+        commit = _commit_fraction(self.latest)
+        if self.latest["ram_percent"] >= LIMITS["admit_below_ram_percent"]:
+            return "RAM is not below {admit_below_ram_percent:g}%".format(**LIMITS)
+        if commit is not None and commit >= LIMITS["admit_below_commit_fraction"]:
+            return "commit charge is not below {admit_below_commit_fraction:g} of its limit".format(
+                **LIMITS
+            )
+        return None
+
+    def summary(self) -> dict[str, Any]:
+        return {"limits": LIMITS, "stopped": self.stopped, **self.state}
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "samples",
+        type=Path,
+        nargs="+",
+        help="retained memory.jsonl files of one host, replayed in order as one record",
+    )
+    args = parser.parse_args(argv)
+    guard = PressureGuard()
+    for path in args.samples:
+        with path.open() as stream:
+            for line in stream:
+                row = json.loads(line)
+                guard.observe(row["monotonic_seconds"], row["epoch_ns"], row["pressure"])
+    print(json.dumps(guard.summary(), indent=2, sort_keys=True))
+    return 1 if guard.stopped else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
