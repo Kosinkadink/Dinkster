@@ -233,10 +233,14 @@ for it.
 
 Reports record this under `shutdown`: `job_outstanding`, `start_epoch_ns` and
 the `seconds` until every owned process was gone. After a kill it also has
-`halt_epoch_ns`, the `terminated` processes by pid, creation time and name, and
-`terminated_seconds` from the first kill until none was left, null if some
-outlived it. Such a report never validates. A guard stop is the first error of
-its report, ahead of whatever the kill then made the job poll meet.
+`halt_epoch_ns` and the `terminated` processes by pid, creation time and name.
+Such a report never validates. A guard stop is the first error of its report,
+ahead of whatever the kill then made the job poll meet.
+
+A killed process allocates nothing more, but gives its memory back over some
+tenths of a second for a few gigabytes. Every sample names the owned processes
+still present with their memory, so the first sample after `halt_epoch_ns`
+without a `terminated` process shows when they were gone.
 
 Memory sampling runs until the server is gone and takes one sample after it, so
 `memory.jsonl` shows what the server gave back. Sampled peaks, swap traffic and
@@ -259,10 +263,10 @@ fails the report like one passed during a job.
   available RAM, swap and paging pressure. The host readings include every other
   process. On Windows every sample also has each owned process's private bytes
   and their sum, `tree_private_bytes`: the tree's share of the host commit
-  charge, which RSS does not show. Other systems record none. Swap traffic is
-  bytes swapped in and out between the first and last sample; Windows reports no
-  traffic there, only swap in use, and its paging is in the pressure readings
-  instead.
+  charge, which RSS does not show, and zero once no owned process is left.
+  Other systems record none. Swap traffic is bytes swapped in and out between
+  the first and last sample; Windows reports no traffic there, only swap in
+  use, and its paging is in the pressure readings instead.
 - Allocator peaks and unload residue need the observer, which only the checkout
   route installs.
 - Nothing limits device memory. Apply the same external limit to both systems
