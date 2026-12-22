@@ -74,6 +74,28 @@ receives the source graph with each job's seed and text, and its history must
 echo that graph. Reports record the changed text in the workload, so two reports
 compare only when they ran the same text.
 
+## Alternating series
+
+One report per system leaves page-cache, thermal and ordering effects on
+whichever ran first. For a matched series, alternate the systems, each
+invocation in a fresh server with its own port and output directory and the same
+workflow, seed, changed text, artifacts and revisions. `--warm-runs 1` gives one
+cold and one changed-text job per invocation, and every Dinkster invocation can
+reuse one native export. Summarize the reports afterward:
+
+```bash
+PYTHONPATH="$repo" "$python" tools/workflow_benchmark_series.py \
+  --dinkster /evidence/dinkster-1/report.json /evidence/dinkster-2/report.json \
+  --comfyui /evidence/comfyui-1/report.json /evidence/comfyui-2/report.json \
+  --json /evidence/series.json
+```
+
+The summary validates every report with its retained files. It refuses reports
+that differ in workload, inputs, device, machine or revisions, and reports whose
+job clocks overlap or do not alternate. It lists each side's cold and warm
+samples in run order with the median, the Dinkster / ComfyUI ratio of medians
+and the ComfyUI spread, `(max - min) / median`. It states no verdict.
+
 ## Limits
 
 - The runner contains its server in a POSIX session and does not start on
