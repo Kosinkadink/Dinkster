@@ -174,8 +174,10 @@ are listed per report. It states no verdict.
 
 Every run reads host paging pressure with each memory sample and stops itself
 before it pages the machine. A stop ends the run: the server is shut down, no
-further job is submitted, and the report fails with the reason. The stop takes
-effect at the next poll of the job: within `--poll-interval`, or within the 10
+further job is submitted, and the report fails with the reason. With a job
+outstanding, the sample that passes a limit also kills the processes that
+allocate, as Shutdown describes, without waiting for the job poll; the rest of
+the shutdown follows at the next poll, within `--poll-interval` or the 10
 second request timeout when the server no longer answers.
 
 - No job is submitted unless RAM is below 90% and the commit charge is below
@@ -209,6 +211,37 @@ read them does not start, and a read that fails stops it. The guard starts with
 the run, so pages written out by an earlier invocation do not count.
 `--job-timeout` remains the only bound on a job that neither finishes nor
 builds pressure.
+
+## Shutdown
+
+A run whose jobs have all ended stops its server the supported way: the
+supervisor's `stop` for a managed installation, an interrupt for a server the
+benchmark started. A run that fails while a job is outstanding, through a guard
+stop, a job timeout or any other error, first kills the processes that allocate
+memory, without grace, and then runs the same shutdown:
+
+- For a managed installation it kills the owned processes below the engine. At
+  startup the supervisor names its own process and its engine's at
+  `/supervisor/status`; a run does not start unless the first is the owned
+  listener and the second an owned process. The supervisor and that engine are
+  never killed this way, so `stop` still answers and cleans up.
+- A server the benchmark started has no supervisor to keep and is killed whole.
+
+Nothing outside the owned processes is signalled. The kill loses the job and
+whatever its workers held, so point the benchmark only at an installation made
+for it.
+
+Reports record this under `shutdown`: `job_outstanding`, `start_epoch_ns` and
+the `seconds` until every owned process was gone. After a kill it also has
+`halt_epoch_ns`, the `terminated` processes by pid, creation time and name, and
+`terminated_seconds` from the first kill until none was left, null if some
+outlived it. Such a report never validates. A guard stop is the first error of
+its report, ahead of whatever the kill then made the job poll meet.
+
+Memory sampling runs until the server is gone and takes one sample after it, so
+`memory.jsonl` shows what the server gave back. Sampled peaks, swap traffic and
+guard readings therefore include the shutdown, and a guard limit passed there
+fails the report like one passed during a job.
 
 ## Limits
 

@@ -123,6 +123,11 @@ class OwnedServer:
             self.process, self.pid = process, process.pid
         self.created = None
         self.root = root
+        self.engine: psutil.Process | None = None
+        self.halting = threading.Lock()
+        self.halt_start: tuple[float, int] | None = None
+        self.halt_seconds: float | None = None
+        self.killed: dict[tuple[int, float], str] = {}
         self.known: dict[tuple[int, float], psutil.Process] = {}
         with contextlib.suppress(psutil.NoSuchProcess):
             self.root = root or psutil.Process(self.pid)
@@ -206,6 +211,72 @@ class OwnedServer:
                 ):
                     return
         raise RuntimeError("HTTP listener is not owned by the benchmark session")
+
+    def name_engine(self, supervisor: object, engine: object) -> dict[str, Any]:
+        """Record the engine an attached supervisor names; `halt` spares both of them."""
+        if supervisor != self.pid:
+            raise RuntimeError("the supervisor is not the owned listener")
+        for process in self.members():
+            if process.pid == engine:
+                self.engine = process
+                return {"pid": process.pid, "created": process.create_time()}
+        raise RuntimeError("the supervisor's engine is not an owned process")
+
+    def _allocating(self) -> list[psutil.Process]:
+        if self.release is None:
+            return self.members()
+        if self.engine is None:
+            return []
+        owned = set(self.members())
+        with contextlib.suppress(psutil.Error):
+            return [child for child in self.engine.children(recursive=True) if child in owned]
+        return []
+
+    def halt(self, timeout: float = 5.0) -> None:
+        """Kill what allocates memory, without the grace a supported shutdown gives.
+
+        An attached supervisor and the engine it named stay alive, so `stop`
+        still runs the supported shutdown; only owned processes below that
+        engine die, and none when no engine was named. A server this harness
+        started has nothing to preserve and dies whole. Any thread may call
+        this, any number of times; `halted` reports what all the calls did.
+        """
+        with self.halting:
+            start = time.monotonic()
+            if self.halt_start is None:
+                self.halt_start = (start, time.time_ns())
+            killed = False
+            while True:
+                targets = self._allocating()
+                if not targets or time.monotonic() - start >= timeout:
+                    break
+                for process in targets:
+                    with contextlib.suppress(psutil.Error):
+                        identity = (process.pid, process.create_time())
+                        if identity not in self.killed:
+                            name = process.name()
+                            process.kill()
+                            self.killed[identity] = name
+                            killed = True
+                time.sleep(0.02)
+            if targets:
+                self.halt_seconds = None
+            elif killed or self.halt_seconds is None:
+                self.halt_seconds = time.monotonic() - self.halt_start[0]
+
+    def halted(self) -> dict[str, Any]:
+        """What `halt` killed and how long that took; empty when it never ran."""
+        with self.halting:
+            if self.halt_start is None:
+                return {}
+            return {
+                "halt_epoch_ns": self.halt_start[1],
+                "terminated": [
+                    {"pid": pid, "created": created, "name": name}
+                    for (pid, created), name in self.killed.items()
+                ],
+                "terminated_seconds": self.halt_seconds,
+            }
 
     def stop(self) -> bool:
         steps: list[tuple[int | None, float]] = []
@@ -366,13 +437,20 @@ class MemorySampler:
 
     Sampling needs no hooks in the server. Windows also reports each process's
     private bytes, its share of the host commit charge. Every sample passes
-    through the pressure guard; `check` raises once the guard has stopped the run.
+    through the pressure guard; `check` raises once the guard has stopped the run,
+    and a stop with a job outstanding halts the server from the sampling thread.
     """
 
     def __init__(
-        self, server: OwnedServer, path: Path, gpu_uuid: str | None, interval: float = 0.1
+        self,
+        server: OwnedServer,
+        path: Path,
+        gpu_uuid: str | None,
+        job_outstanding: Callable[[], bool],
+        interval: float = 0.1,
     ):
         self.server, self.path, self.gpu_uuid, self.interval = server, path, gpu_uuid, interval
+        self.job_outstanding = job_outstanding
         self.stopping, self.ready = threading.Event(), threading.Event()
         self.errors: list[str] = []
         self.guard = PressureGuard()
@@ -404,7 +482,10 @@ class MemorySampler:
                 self.path.open("x", buffering=1) as output,
             ):
                 previous = first_system = None
-                while not self.stopping.is_set():
+                final = False
+                while not final:
+                    # One sample follows the stop request, so the record ends after it.
+                    final = self.stopping.is_set()
                     start = time.monotonic()
                     rss = 0
                     processes = []
@@ -437,6 +518,9 @@ class MemorySampler:
                     }
                     output.write(json.dumps(row) + "\n")
                     self.guard.observe(start, row["epoch_ns"], row["pressure"])
+                    if self.guard.stopped is not None and self.job_outstanding():
+                        # The caller may be waiting on a server too starved to answer.
+                        self.server.halt(1.0)
                     first_system = first_system or system
                     self.state.update(system_memory_summary(self.state, first_system, system))
                     self.state["sampled_peak_tree_rss_bytes"] = max(
