@@ -16,7 +16,9 @@ artifacts.json is a list of {path, category, name, sha256}; paths are absolute,
 category is a ComfyUI model-folder category (or input), and name is its relative
 workflow filename. export.json records template_commit, template_path,
 template_sha256, api_sha256 and exporter. Dinkster also requires native_jobs_sha256
-and --native-jobs containing one native frontend compiler export per seed.
+and --native-jobs containing one native frontend compiler export per job.
+Warm runs change only the seed unless --changed-text gives each of them new text
+for the same literal text inputs; the cold run keeps the exported text.
 No fixed model or reference revision is embedded here. --offline-check authenticates
 inputs and prepares commands without starting servers, querying GPUs or importing Torch.
 
@@ -61,6 +63,7 @@ from tools.workflow_benchmark_report import (
     comfyui_history_status,
     dinkster_journal_completed,
     file_digest,
+    job_workflow,
     json_digest,
     native_job_request,
     seeded_workflow,
@@ -474,7 +477,7 @@ def run_jobs(
     workload = report["workload"]
     for index, seed in enumerate(workload["seeds"]):
         sampler.check()
-        graph = seeded_workflow(workload["graph"], workload["seed_inputs"], seed)
+        graph = job_workflow(workload, index)
         body = (
             native_job_request(workload, index)
             if args.system == "dinkster"
@@ -673,7 +676,7 @@ def parse_arguments(system: str, argv: Sequence[str] | None = None) -> argparse.
             "--native-jobs",
             type=Path,
             required=True,
-            help="per-seed native job requests exported by the frontend importer/compiler",
+            help="per-job native job requests exported by the frontend importer/compiler",
         )
     parser.add_argument(
         "--reference-commit", required=True, help="exact full reference revision actually run"
@@ -685,6 +688,12 @@ def parse_arguments(system: str, argv: Sequence[str] | None = None) -> argparse.
         "--seed-input", action="append", required=True, help="literal NODE_ID.INPUT to vary"
     )
     parser.add_argument("--seed", type=int, default=1064)
+    parser.add_argument(
+        "--changed-text",
+        type=Path,
+        help="JSON list with one {NODE_ID.INPUT: text} object per warm run; "
+        "without it warm runs change only the seed",
+    )
     parser.add_argument(
         "--warm-runs",
         type=int,
@@ -719,9 +728,11 @@ def parse_arguments(system: str, argv: Sequence[str] | None = None) -> argparse.
         "server_python",
         "reference_root",
         "output",
+        "changed_text",
     ):
         # Preserve a venv interpreter symlink; resolving it would select the base environment.
-        setattr(args, name, getattr(args, name).absolute())
+        if getattr(args, name) is not None:
+            setattr(args, name, getattr(args, name).absolute())
     return args
 
 
@@ -779,6 +790,8 @@ def main(system: str, argv: Sequence[str] | None = None) -> int:
             "seed_inputs": args.seed_input,
             "seeds": seeds,
         }
+        if args.changed_text is not None:
+            report["workload"]["changed_text"] = json.loads(args.changed_text.read_text())
         if system == "dinkster":
             native_bytes = args.native_jobs.read_bytes()
             report["workload"]["native_jobs"] = json.loads(native_bytes)

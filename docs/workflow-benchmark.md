@@ -56,20 +56,55 @@ The benchmark does not grant a GPU claim. Hold the host's normal GPU lock
 around physical runs and verify the server process, port, and lock are released
 afterward. `--warm-runs 0` produces one cold run and no warm summary.
 
+## Changed-text jobs
+
+Without `--changed-text`, each warm run changes only the seed, so it reuses the
+text encoding cached by the job before it. `--changed-text FILE` makes every
+warm run submit new text along with its seed. The file is a JSON list with one
+object per warm run; every object maps the same literal text inputs, named
+`NODE_ID.INPUT` like seed inputs, to that run's text:
+
+```json
+[{"6.text": "a lighthouse in a storm, oil painting"}]
+```
+
+The cold run keeps the exported workflow's text, and no two jobs may submit the
+same text. Give both systems the same file, seed and warm-run count. ComfyUI
+receives the source graph with each job's seed and text, and its history must
+echo that graph. Reports record the changed text in the workload, so two reports
+compare only when they ran the same text.
+
+## Limits
+
+- The runner contains its server in a POSIX session and does not start on
+  Windows.
+- Timings are client wall intervals of whole jobs, resolved to the polling
+  interval and including output saving. Sampling steps are not timed.
+- Memory evidence is sampled tree RSS and device-used bytes. Swap is not
+  sampled.
+- Nothing limits device memory. Apply the same external limit to both systems
+  and record it beside the reports.
+- Artifacts are hashed before every server start, which reads them into the
+  page cache when RAM allows; a cold run is a fresh server, not a cold disk.
+- Output files are retained and hashed, not decoded or compared. Digests can
+  differ between systems through container metadata alone.
+
 ## Native job exports
 
 Dinkster submits to `/api/jobs`. Export the graph and targets through the existing
-frontend importer/compiler for every requested seed, retaining the request JSON
-and the frontend commit. The benchmark does not convert ComfyUI graphs. It changes
-only client/job IDs; seed inputs must already match in each compiled graph under
-the source node and input IDs. Native integer wire markers are decoded when
-checking seeds, not rewritten. Acquisition requests are not accepted; artifact
-provisioning remains the authenticated local manifest's responsibility.
+frontend importer/compiler for every job's seed and text, retaining the request
+JSON and the frontend commit. The benchmark does not convert ComfyUI graphs. It
+changes only client/job IDs; seed and changed-text inputs must already match in
+each compiled graph as literals under the source node and input IDs. Native
+integer wire markers are decoded when checking seeds, not rewritten. Acquisition
+requests are not accepted; artifact provisioning remains the authenticated local
+manifest's responsibility.
 
 `--native-jobs` is a JSON object with `api_sha256` (the source API file digest),
 `frontend_commit`, and `jobs` in cold-then-warm order. Each job has `seed`,
 `source_graph_sha256` (canonical sorted compact JSON SHA-256 of the source API
-graph with that seed), and `request` (the ordinary native graph/targets request).
+graph with that job's seed and text), and `request` (the ordinary native
+graph/targets request).
 The workflow provenance file also records `native_jobs_sha256`, the SHA-256 of
 the exact export file bytes. Use the same source provenance for both systems;
 ComfyUI still receives the source API graph through `/prompt` and needs no native
