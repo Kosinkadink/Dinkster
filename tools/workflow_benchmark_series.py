@@ -13,7 +13,9 @@ Every report is validated with its retained files. All of them must describe one
 workload, input set, device, machine and set of revisions, and their job clocks
 must show the systems strictly alternating without overlap. The summary lists
 each side's samples in run order with the median, the Dinkster / ComfyUI ratio
-of medians and the ComfyUI spread, (max - min) / median. It states no verdict.
+of medians and the ComfyUI spread, (max - min) / median, for wall time, tree RSS
+and, when the workload times steps, step medians. Host RAM and swap readings are
+listed per report without a ratio. It states no verdict.
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ from typing import Any
 
 from tools.workflow_benchmark_report import (
     REPORT_KIND,
+    host_memory,
     validate_workflow_files,
     validate_workflow_report,
     warm_jobs_change,
@@ -88,7 +91,7 @@ def compare_series(ours: Reports, theirs: Reports) -> dict[str, Any]:
             "comfyui_spread": (max(comfyui) - min(comfyui)) / reference,
         }
 
-    return {
+    result = {
         "report_kind": REPORT_KIND,
         "runs_per_side": len(ours),
         "execution_order": [
@@ -103,15 +106,35 @@ def compare_series(ours: Reports, theirs: Reports) -> dict[str, Any]:
         "sampled_peak_tree_rss_bytes": metric(
             lambda report: report["memory"]["sampled_peak_tree_rss_bytes"]
         ),
+        "host_memory": {
+            "dinkster": [host_memory(report) for report in ours],
+            "comfyui": [host_memory(report) for report in theirs],
+        },
         "notes": [
             "Ratios are Dinkster / ComfyUI medians; a warm sample is one report's warm median.",
             "comfyui_spread is (max - min) / median of the ComfyUI samples.",
             "Cold means first job in a fresh server, not cold disk/page caches.",
-            "Complete HTTP graphs include output saving and polling; steps are not timed.",
-            "Memory peaks are sampled lower bounds; swap is not sampled.",
+            "Complete HTTP graphs include output saving and polling.",
+            "Memory peaks are sampled lower bounds. Host RAM and swap are host-wide readings "
+            "per report in run order, null in reports that did not sample them.",
             "Outputs are not compared; this is not a parity verdict.",
         ],
     }
+    if "step_progress" in ours[0]["workload"]:
+        result["cold_step_median_seconds"] = metric(
+            lambda report: report["runs"][0]["steps"]["median_seconds"]
+        )
+        result["warm_step_median_seconds"] = metric(
+            lambda report: statistics.median(
+                row["steps"]["median_seconds"] for row in report["runs"][1:]
+            )
+        )
+        result["notes"].append(
+            "A step sample is one job's median time between progress ticks, timed in-process "
+            "for ComfyUI and at the engine's progress events for Dinkster; a warm sample is "
+            "the median over one report's warm jobs."
+        )
+    return result
 
 
 def _load(path: Path, label: str) -> tuple[dict[str, Any], list[str]]:
