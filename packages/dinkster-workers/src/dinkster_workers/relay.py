@@ -298,28 +298,48 @@ class MemoryRelay:
         for name, body_raw in consumers.items():
             if not isinstance(body_raw, Mapping):
                 continue
-            body = cast("Mapping[str, Any]", body_raw)
-            snapshot = self._snapshots.setdefault(name, _ConsumerSnapshot())
-            # Independent group pipes can deliver an older observation last.
-            revision = body.get("revision", 0)
-            if not isinstance(revision, int) or revision < snapshot.revision:
+            self._apply_body(
+                self._snapshots.setdefault(name, _ConsumerSnapshot()),
+                cast("Mapping[str, Any]", body_raw),
+            )
+
+    def apply_process_pools(self, bodies: object) -> None:
+        """Land a child's observation of pools its sibling packs declared."""
+        if self._pools is None or not isinstance(bodies, list):
+            return
+        for body_raw in cast("list[object]", bodies):
+            if not isinstance(body_raw, Mapping):
                 continue
-            footprints: dict[str, int] = {}
-            for key, nbytes in cast("Mapping[str, object]", body.get("footprints", {})).items():
-                parent_key = self._parent_residency(str(key))
-                footprints[parent_key] = footprints.get(parent_key, 0) + int(cast("int", nbytes))
-            items = tuple(
-                consumer_item_from_wire(cast("Mapping[str, Any]", wire), self._parent_residency)
-                for wire in cast("Sequence[object]", body.get("items", ()))
-                if isinstance(wire, Mapping)
-            )
-            snapshot.unmeasured = tuple(
-                self._parent_residency(key) for key in body.get("unmeasuredProcessDevices", ())
-            )
-            snapshot.footprints, snapshot.items, snapshot.revision = footprints, items, revision
+            body = cast("Mapping[str, Any]", body_raw)
+            pool = body.get("pool")
+            snapshot = self._pools.snapshots.get(pool) if type(pool) is int else None
+            if snapshot is not None:
+                self._apply_body(snapshot, body)
+
+    def _apply_body(self, snapshot: _ConsumerSnapshot, body: Mapping[str, Any]) -> None:
+        # Independent group pipes can deliver an older observation last.
+        revision = body.get("revision", 0)
+        if not isinstance(revision, int) or revision < snapshot.revision:
+            return
+        footprints: dict[str, int] = {}
+        for key, nbytes in cast("Mapping[str, object]", body.get("footprints", {})).items():
+            parent_key = self._parent_residency(str(key))
+            footprints[parent_key] = footprints.get(parent_key, 0) + int(cast("int", nbytes))
+        items = tuple(
+            consumer_item_from_wire(cast("Mapping[str, Any]", wire), self._parent_residency)
+            for wire in cast("Sequence[object]", body.get("items", ()))
+            if isinstance(wire, Mapping)
+        )
+        snapshot.unmeasured = tuple(
+            self._parent_residency(key) for key in body.get("unmeasuredProcessDevices", ())
+        )
+        snapshot.footprints, snapshot.items, snapshot.revision = footprints, items, revision
 
     def worker_footprint(self, device: str) -> int:
-        snapshots = {id(s): s for s in self._snapshots.values()}
+        # The same pools worker_pools names, so a pack that plans against a sibling's
+        # pool is credited with what the process already holds.
+        found = self._snapshots.values() if self._pools is None else self._pools.snapshots.values()
+        snapshots = {id(s): s for s in found}
         return sum(s.footprints.get(device, 0) for s in snapshots.values())
 
     def worker_pools(self) -> tuple[Shedder, ...]:
@@ -483,6 +503,7 @@ class MemoryRelay:
         consumers = header.get("consumers")
         if isinstance(consumers, Mapping):
             self.apply_report(cast("Mapping[str, Any]", consumers))
+        self.apply_process_pools(header.get("processPools"))
         request_id = str(header.get("requestId"))
         future = self._replies.pop(request_id, None)
         if future is None:

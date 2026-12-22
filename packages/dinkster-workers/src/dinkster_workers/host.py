@@ -982,9 +982,17 @@ async def serve(
 
 class _ProcessMemory:
     def __init__(self) -> None:
-        self.pools: dict[int, int] = {}
+        # Every pool a pack in this process declared, at the index its hello names.
+        self.pools: list[Shedder] = []
         self.revisions = itertools.count(1)
         self.holds: dict[object, Callable[[], set[str]]] = {}
+
+    def pool_index(self, pool: Shedder) -> int:
+        for index, known in enumerate(self.pools):
+            if known is pool:
+                return index
+        self.pools.append(pool)
+        return len(self.pools) - 1
 
     def held(self) -> set[str]:
         return {ref for read in self.holds.values() for ref in read()}
@@ -1339,11 +1347,30 @@ async def serve_connection(
                 measured[device] = wire
         return measured
 
+    def sibling_pools() -> list[dict[str, object]]:
+        """Pools only other packs in this process declared. Any pack's call can fill or
+        free them, and the parent would otherwise admit against their last size."""
+        if process_memory is None:
+            return []
+        found: list[dict[str, object]] = []
+        for index, pool in enumerate(process_memory.pools):
+            if any(pool is own for own in consumers.values()):
+                continue
+            try:
+                body = consumer_snapshot(pool, declared_devices, details=True)
+            except Exception:  # noqa: BLE001 - a sibling's pool must not drop this pack's report
+                log.warning("worker could not read a sibling pack's memory pool", exc_info=True)
+                continue
+            found.append({"pool": index, **body, "revision": next(process_memory.revisions)})
+        return found
+
     async def memory_snapshot(release: int | None = None) -> dict[str, object]:
         report = build_report()
         if host_memory is not None:
             await host_memory.report(report, release=release)
         header: dict[str, object] = {"consumers": report}
+        if pools := sibling_pools():
+            header["processPools"] = pools
         if telemetry is not None:
             header["measured"] = measure()
         return header
@@ -1455,9 +1482,8 @@ async def serve_connection(
         for name, consumer in consumers.items()
     }
     if process_memory is not None:
-        pools = process_memory.pools
         for name, pool in consumers.items():
-            memory_consumers[name]["pool"] = pools.setdefault(id(pool), len(pools))
+            memory_consumers[name]["pool"] = process_memory.pool_index(pool)
     hello["memoryConsumers"] = memory_consumers
     if telemetry is not None:
         # Measured device memory rides the handshake so the parent sees

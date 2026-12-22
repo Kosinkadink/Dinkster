@@ -808,6 +808,41 @@ def test_group_charges_one_pool_across_member_lifetimes(
     run_scenario(scenario())
 
 
+def test_group_member_reports_a_pool_only_its_sibling_declared(manifests: list[Path]) -> None:
+    """A pack's call can fill a pool it never declared. Admission must see the new size."""
+
+    async def scenario() -> None:
+        declared = 'consumers = "memorypack_nodes:memory_consumers"\n'
+        for manifest, consumers in zip(
+            manifests, ('consumers = "memorypack_nodes:scratch_consumers"\n', ""), strict=True
+        ):
+            manifest.write_text(manifest.read_text().replace(declared, consumers))
+        registry = core_registry()
+        governor = MemoryGovernor({"ram": 1000})
+        group = GroupIsolatedWorker(
+            "shared",
+            manifests,
+            registry,
+            extra_env={"PYTHONPATH": str(TESTS_DIR)},
+            governor=governor,
+            release_guard=ReleaseGuard(ResourcePins(), ()),
+        )
+        await group.start()
+        try:
+            for name, held in (("alpha", 300), ("beta", 600)):
+                engine = make_engine(registry, cast("Any", group.members[name]))
+                await engine.run(
+                    Graph(nodes={"fill": GraphNode("mem.scratch", {"ram": held})}), ["fill"]
+                )
+                assert await eventually(lambda held=held: governor.available("ram") == 1000 - held)
+            # The reusable credit of a later request covers what the process holds.
+            assert cast("Any", group.members["beta"])._session._relay.worker_footprint("ram") == 600
+        finally:
+            await group.close()
+
+    run_scenario(scenario())
+
+
 def test_group_full_release_stays_busy_until_cancelled_thread_settles(
     tmp_path: Path, manifests: list[Path]
 ) -> None:

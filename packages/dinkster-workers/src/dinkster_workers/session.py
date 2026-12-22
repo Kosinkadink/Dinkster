@@ -1290,6 +1290,8 @@ class BoundarySession:
         consumers = header.get("consumers")
         if self._relay is not None and isinstance(consumers, dict):
             self._relay.apply_report(cast("dict[str, Any]", consumers))
+        if self._relay is not None:
+            self._relay.apply_process_pools(header.get("processPools"))
         self._apply_measured(header)
 
     def _apply_measured(self, header: Mapping[str, Any]) -> None:

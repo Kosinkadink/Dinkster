@@ -103,6 +103,27 @@ def memory_consumers() -> dict[str, object]:
     return {"models": POOL, "zero-cost": consumer}
 
 
+class ScratchPool:
+    """Private storage any pack in the process can fill, whichever packs declare it."""
+
+    def __init__(self) -> None:
+        self.ram = 0
+
+    def footprint(self, device: str) -> int:
+        return self.ram if device == "ram" else 0
+
+    async def shed(self, pressure: PressureSignal) -> int:
+        del pressure
+        return 0
+
+
+SCRATCH = ScratchPool()
+
+
+def scratch_consumers() -> dict[str, object]:
+    return {"scratch": SCRATCH}
+
+
 class SerialFullReleaseConsumer:
     def __init__(self) -> None:
         self.active = False
@@ -209,6 +230,20 @@ class MemLoad(Node):
         return cls.outputs(model=model)
 
 
+class MemScratch(Node):
+    @classmethod
+    def define_schema(cls) -> NodeSchema:
+        return NodeSchema(
+            node_type="mem.scratch",
+            body=(Input("ram", INT), Output("done", STRING)),
+        )
+
+    @classmethod
+    def execute(cls, *, ram: int) -> Mapping[str, object]:
+        SCRATCH.ram = ram
+        return cls.outputs(done="done")
+
+
 class MemExit(Node):
     """Kills the worker process mid-conversation (crash-path fixture)."""
 
@@ -300,4 +335,4 @@ class MemThreadHold(Node):
         return cls.outputs(done="done")
 
 
-NODES = [MemLoad, MemExit, MemUse, MemHold, MemConsumerState, MemThreadHold]
+NODES = [MemLoad, MemScratch, MemExit, MemUse, MemHold, MemConsumerState, MemThreadHold]
