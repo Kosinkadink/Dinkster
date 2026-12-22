@@ -84,6 +84,16 @@ class NvmlDevice:
         self.call("nvmlShutdown")
 
 
+def _present(process: psutil.Process) -> bool:
+    """Whether a process still runs, or has stopped running without letting go.
+
+    Linux reports a process as a zombie once its leader thread has exited. Its
+    other threads keep its memory and devices until the last of them is gone,
+    which takes seconds for tens of gigabytes; only then can it be reaped.
+    """
+    return process.status() != psutil.STATUS_ZOMBIE or process.num_threads() > 1
+
+
 class OwnedServer:
     """A server and every process it starts, never a shared server.
 
@@ -162,11 +172,7 @@ class OwnedServer:
         if self.process is not None:
             return self.process.poll()
         with contextlib.suppress(psutil.NoSuchProcess):
-            if (
-                self.root is not None
-                and self.root.is_running()
-                and self.root.status() != psutil.STATUS_ZOMBIE
-            ):
+            if self.root is not None and self.root.is_running() and _present(self.root):
                 return None
         return 0
 
@@ -180,7 +186,7 @@ class OwnedServer:
                         process.pid == self.pid and process.create_time() != self.created
                     ):
                         raise RuntimeError("session ownership changed")
-                    if process.status() != psutil.STATUS_ZOMBIE:
+                    if _present(process):
                         members.append(process)
         return members
 
@@ -193,7 +199,7 @@ class OwnedServer:
             members = []
             for process in self.known.values():
                 with contextlib.suppress(psutil.Error):
-                    if process.is_running() and process.status() != psutil.STATUS_ZOMBIE:
+                    if process.is_running() and _present(process):
                         members.append(process)
             return members
 
@@ -298,8 +304,7 @@ class OwnedServer:
             while True:
                 members = self.members()
                 if not members:
-                    if self.process is not None:
-                        self.process.wait(timeout=2)
+                    self._reap()
                     return True
                 for process in members:
                     with contextlib.suppress(psutil.Error):
@@ -310,7 +315,20 @@ class OwnedServer:
                 if time.monotonic() >= deadline:
                     break
                 time.sleep(0.1)
-        return not self.members()
+        if self.members():
+            return False
+        self._reap()
+        return True
+
+    def _reap(self) -> None:
+        """Collect the exit of a server this harness started, once no owned process is left."""
+        if self.process is None:
+            return
+        try:
+            self.process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            # That error's text is the server's command line.
+            raise RuntimeError("the owned server left no process but could not be reaped") from None
 
 
 def system_memory() -> dict[str, int]:
