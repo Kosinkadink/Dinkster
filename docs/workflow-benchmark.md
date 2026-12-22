@@ -224,9 +224,12 @@ builds pressure.
   `--step-progress`, from two different clocks: see Step timing.
 - Memory evidence is sampled tree RSS, device-used bytes, and host-wide
   available RAM, swap and paging pressure. The host readings include every other
-  process. Swap traffic is bytes swapped in and out between the first and last
-  sample; Windows reports no traffic there, only swap in use, and its paging is
-  in the pressure readings instead.
+  process. On Windows every sample also has each owned process's private bytes
+  and their sum, `tree_private_bytes`: the tree's share of the host commit
+  charge, which RSS does not show. Other systems record none. Swap traffic is
+  bytes swapped in and out between the first and last sample; Windows reports no
+  traffic there, only swap in use, and its paging is in the pressure readings
+  instead.
 - Allocator peaks and unload residue need the observer, which only the checkout
   route installs.
 - Nothing limits device memory. Apply the same external limit to both systems

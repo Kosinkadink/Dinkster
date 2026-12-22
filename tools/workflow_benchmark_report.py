@@ -885,7 +885,7 @@ def validate_workflow_files(report: dict[str, Any], directory: Path) -> tuple[st
             unload = report["memory"]["unload_record"]
             if full_free != {"request": unload["request"], "response": unload["response"]}:
                 raise ValueError("retained full-free response differs")
-        count, rss, device_used = 0, 0, None
+        count, rss, private, device_used = 0, 0, None, None
         system_summary: dict[str, Any] = {}
         first_system = None
         guard = PressureGuard()
@@ -894,6 +894,8 @@ def validate_workflow_files(report: dict[str, Any], directory: Path) -> tuple[st
                 sample = json.loads(line)
                 count += 1
                 rss = max(rss, sample["tree_rss_bytes"])
+                if sample.get("tree_private_bytes") is not None:
+                    private = max(private or 0, sample["tree_private_bytes"])
                 if sample["device"] is not None:
                     device_used = max(device_used or 0, sample["device"]["used"])
                 if "system" in sample:
@@ -909,6 +911,7 @@ def validate_workflow_files(report: dict[str, Any], directory: Path) -> tuple[st
         if (
             count != memory["count"]
             or rss != memory["sampled_peak_tree_rss_bytes"]
+            or private != memory.get("sampled_peak_tree_private_bytes")
             or device_used != memory["sampled_peak_device_used_bytes"]
             or any(memory.get(name) != value for name, value in system_summary.items())
             or memory.get("pressure_guard") != (guard.summary() if guard.state["samples"] else None)
