@@ -364,8 +364,9 @@ class PagingCounters:
 class MemorySampler:
     """Sample tree RSS, host RAM, swap and paging pressure, and optional device memory.
 
-    Sampling needs no hooks in the server. Every sample also passes through the
-    pressure guard; `check` raises once the guard has stopped the run.
+    Sampling needs no hooks in the server. Windows also reports each process's
+    private bytes, its share of the host commit charge. Every sample passes
+    through the pressure guard; `check` raises once the guard has stopped the run.
     """
 
     def __init__(
@@ -380,6 +381,7 @@ class MemorySampler:
             "requested_interval_seconds": interval,
             "sampled_peaks_are_lower_bounds": True,
             "sampled_peak_tree_rss_bytes": 0,
+            "sampled_peak_tree_private_bytes": None,
             "sampled_peak_device_used_bytes": None,
             "sampled_minimum_available_bytes": None,
             "sampled_peak_swap_used_bytes": None,
@@ -408,21 +410,25 @@ class MemorySampler:
                     processes = []
                     for process in self.server.members():
                         with contextlib.suppress(psutil.Error):
-                            size = process.memory_info().rss
-                            rss += size
+                            usage = process.memory_info()
+                            rss += usage.rss
                             processes.append(
                                 {
                                     "pid": process.pid,
                                     "created": process.create_time(),
-                                    "rss_bytes": size,
+                                    "rss_bytes": usage.rss,
+                                    "private_bytes": getattr(usage, "private", None),
                                 }
                             )
+                    charges = [process["private_bytes"] for process in processes]
+                    private = sum(charges) if charges and None not in charges else None
                     memory = device.read() if device else None
                     system = system_memory()
                     row = {
                         "monotonic_seconds": start,
                         "epoch_ns": time.time_ns(),
                         "tree_rss_bytes": rss,
+                        "tree_private_bytes": private,
                         "processes": processes,
                         "device": memory,
                         "system": system,
@@ -436,6 +442,10 @@ class MemorySampler:
                     self.state["sampled_peak_tree_rss_bytes"] = max(
                         rss, self.state["sampled_peak_tree_rss_bytes"]
                     )
+                    if private is not None:
+                        self.state["sampled_peak_tree_private_bytes"] = max(
+                            private, self.state["sampled_peak_tree_private_bytes"] or 0
+                        )
                     if memory:
                         self.state["sampled_peak_device_used_bytes"] = max(
                             memory["used"], self.state["sampled_peak_device_used_bytes"] or 0
