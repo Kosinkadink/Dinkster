@@ -10,10 +10,13 @@ import signal
 import subprocess
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import psutil
+
+from tools.workflow_benchmark_report import system_memory_summary
 
 
 class NvmlDevice:
@@ -80,44 +83,119 @@ class NvmlDevice:
 
 
 class OwnedServer:
-    """Use a private POSIX session, including orphaned workers, never a shared server."""
+    """A server and every process it starts, never a shared server.
 
-    process: subprocess.Popen[bytes]
+    A POSIX root that leads its own session owns that session, which keeps
+    orphaned workers. Any other root owns the descendants seen while it runs;
+    they are remembered so a worker that outlives its parent stays owned.
+    """
+
+    process: subprocess.Popen[Any] | None
     created: float | None
 
-    def __init__(self, command: list[str], cwd: Path, env: dict[str, str], log: Path):
-        if os.name != "posix":
-            raise RuntimeError("workflow HTTP runner needs POSIX session containment")
-        with log.open("xb") as output:
-            self.process = subprocess.Popen(
-                command,
-                cwd=cwd,
-                env=env,
-                stdout=output,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
+    def __init__(
+        self,
+        command: list[str] | None,
+        cwd: Path | None,
+        env: dict[str, str] | None,
+        log: Path | None,
+        *,
+        root: psutil.Process | None = None,
+        release: Callable[[], object] | None = None,
+    ):
+        self.release = release
+        self.lock = threading.Lock()
+        self.process = None
+        self.pid = 0 if root is None else root.pid
+        if root is None:
+            assert command is not None and log is not None
+            group: dict[str, Any] = (
+                {"start_new_session": True}
+                if os.name == "posix"
+                else {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
             )
+            with log.open("xb") as output:
+                process = subprocess.Popen(
+                    command, cwd=cwd, env=env, stdout=output, stderr=subprocess.STDOUT, **group
+                )
+            self.process, self.pid = process, process.pid
         self.created = None
+        self.root = root
+        self.known: dict[tuple[int, float], psutil.Process] = {}
         with contextlib.suppress(psutil.NoSuchProcess):
-            self.created = psutil.Process(self.process.pid).create_time()
+            self.root = root or psutil.Process(self.pid)
+            self.created = self.root.create_time()
+            self.known[(self.pid, self.created)] = self.root
+        self.session = os.name == "posix" and self.created is not None and self._leads_session()
 
-    def members(self) -> list[psutil.Process]:
+    def _leads_session(self) -> bool:
+        with contextlib.suppress(ProcessLookupError):
+            return os.getsid(self.pid) == self.pid
+        return False
+
+    @classmethod
+    def attach(cls, port: int, release: Callable[[], object]) -> OwnedServer:
+        """Own the server another command started, found by its loopback listener."""
+        for connection in psutil.net_connections(kind="inet"):
+            address = connection.laddr
+            if (
+                connection.status == psutil.CONN_LISTEN
+                and address
+                and address.port == port
+                and address.ip in ("127.0.0.1", "0.0.0.0")
+                and connection.pid
+            ):
+                return cls(
+                    None, None, None, None, root=psutil.Process(connection.pid), release=release
+                )
+        raise RuntimeError("started server has no listener to own")
+
+    def exit_code(self) -> int | None:
+        """The owned child's exit code, or zero once an attached root is gone."""
+        if self.process is not None:
+            return self.process.poll()
+        with contextlib.suppress(psutil.NoSuchProcess):
+            if (
+                self.root is not None
+                and self.root.is_running()
+                and self.root.status() != psutil.STATUS_ZOMBIE
+            ):
+                return None
+        return 0
+
+    def _session_members(self) -> list[psutil.Process]:
         # A worker can outlive its parent; ancestry alone is not a cleanup boundary.
         members = []
         for process in psutil.process_iter():
             with contextlib.suppress(psutil.NoSuchProcess, ProcessLookupError):
-                if os.getsid(process.pid) == self.process.pid:
+                if os.getsid(process.pid) == self.pid:
                     if (self.created is not None and process.create_time() < self.created) or (
-                        process.pid == self.process.pid and process.create_time() != self.created
+                        process.pid == self.pid and process.create_time() != self.created
                     ):
                         raise RuntimeError("session ownership changed")
                     if process.status() != psutil.STATUS_ZOMBIE:
                         members.append(process)
         return members
 
+    def _tree_members(self) -> list[psutil.Process]:
+        with self.lock:
+            for process in list(self.known.values()):
+                with contextlib.suppress(psutil.Error):
+                    for child in process.children(recursive=True):
+                        self.known.setdefault((child.pid, child.create_time()), child)
+            members = []
+            for process in self.known.values():
+                with contextlib.suppress(psutil.Error):
+                    if process.is_running() and process.status() != psutil.STATUS_ZOMBIE:
+                        members.append(process)
+            return members
+
+    def members(self) -> list[psutil.Process]:
+        return self._session_members() if self.session else self._tree_members()
+
     def assert_listener(self, port: int) -> None:
         for process in self.members():
-            with contextlib.suppress(psutil.NoSuchProcess):
+            with contextlib.suppress(psutil.Error):
                 if any(
                     c.status == psutil.CONN_LISTEN
                     and c.laddr.port == port
@@ -128,18 +206,41 @@ class OwnedServer:
         raise RuntimeError("HTTP listener is not owned by the benchmark session")
 
     def stop(self) -> bool:
-        for sig, timeout in ((signal.SIGINT, 15), (signal.SIGTERM, 5), (signal.SIGKILL, 5)):
+        steps: list[tuple[int | None, float]] = []
+        refused: Exception | None = None
+        if self.release is not None:
+            # An attached server gets its supported shutdown before any signal.
+            try:
+                self.release()
+            except Exception as error:
+                refused = error
+            steps.append((None, 60 if refused is None else 0))
+        if os.name == "posix":
+            interrupt = [] if self.release is not None else [(int(signal.SIGINT), 15.0)]
+            steps += [*interrupt, (int(signal.SIGTERM), 5), (int(signal.SIGKILL), 5)]
+        else:
+            steps.append((int(signal.SIGTERM), 20))
+        stopped = self._signal_until_gone(steps)
+        if refused is not None:
+            raise RuntimeError("supported shutdown failed; owned processes were signalled") from (
+                refused
+            )
+        return stopped
+
+    def _signal_until_gone(self, steps: list[tuple[int | None, float]]) -> bool:
+        for sig, timeout in steps:
             deadline = time.monotonic() + timeout
             signalled = set()
             while True:
                 members = self.members()
                 if not members:
-                    self.process.wait(timeout=2)
+                    if self.process is not None:
+                        self.process.wait(timeout=2)
                     return True
                 for process in members:
-                    with contextlib.suppress(psutil.NoSuchProcess):
+                    with contextlib.suppress(psutil.Error):
                         identity = (process.pid, process.create_time())
-                        if identity not in signalled:
+                        if sig is not None and identity not in signalled:
                             process.send_signal(sig)
                             signalled.add(identity)
                 if time.monotonic() >= deadline:
@@ -148,8 +249,19 @@ class OwnedServer:
         return not self.members()
 
 
+def system_memory() -> dict[str, int]:
+    """Host-wide RAM and swap; swap traffic counters stay zero on Windows."""
+    swap = psutil.swap_memory()
+    return {
+        "available_bytes": psutil.virtual_memory().available,
+        "swap_used_bytes": swap.used,
+        "swap_in_bytes": swap.sin,
+        "swap_out_bytes": swap.sout,
+    }
+
+
 class MemorySampler:
-    """Sample tree RSS and optional UUID-bound device memory without execution hooks."""
+    """Sample tree RSS, host RAM and swap, and optional device memory, without hooks."""
 
     def __init__(
         self, server: OwnedServer, path: Path, gpu_uuid: str | None, interval: float = 0.1
@@ -163,6 +275,10 @@ class MemorySampler:
             "sampled_peaks_are_lower_bounds": True,
             "sampled_peak_tree_rss_bytes": 0,
             "sampled_peak_device_used_bytes": None,
+            "sampled_minimum_available_bytes": None,
+            "sampled_peak_swap_used_bytes": None,
+            "swap_in_bytes": None,
+            "swap_out_bytes": None,
             "allocator_peak_bytes": None,
             "unload_residual_bytes": None,
             "count": 0,
@@ -174,13 +290,13 @@ class MemorySampler:
         try:
             context = NvmlDevice(self.gpu_uuid) if self.gpu_uuid else contextlib.nullcontext()
             with context as device, self.path.open("x", buffering=1) as output:
-                previous = None
+                previous = first_system = None
                 while not self.stopping.is_set():
                     start = time.monotonic()
                     rss = 0
                     processes = []
                     for process in self.server.members():
-                        with contextlib.suppress(psutil.NoSuchProcess):
+                        with contextlib.suppress(psutil.Error):
                             size = process.memory_info().rss
                             rss += size
                             processes.append(
@@ -191,15 +307,19 @@ class MemorySampler:
                                 }
                             )
                     memory = device.read() if device else None
+                    system = system_memory()
                     row = {
                         "monotonic_seconds": start,
                         "epoch_ns": time.time_ns(),
                         "tree_rss_bytes": rss,
                         "processes": processes,
                         "device": memory,
+                        "system": system,
                         "query_seconds": time.monotonic() - start,
                     }
                     output.write(json.dumps(row) + "\n")
+                    first_system = first_system or system
+                    self.state.update(system_memory_summary(self.state, first_system, system))
                     self.state["sampled_peak_tree_rss_bytes"] = max(
                         rss, self.state["sampled_peak_tree_rss_bytes"]
                     )
