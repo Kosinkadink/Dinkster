@@ -56,6 +56,78 @@ The benchmark does not grant a GPU claim. Hold the host's normal GPU lock
 around physical runs and verify the server process, port, and lock are released
 afterward. `--warm-runs 0` produces one cold run and no warm summary.
 
+## Managed installations
+
+The `--server-python` route above starts `dinkster.serve` from a checkout. To
+measure an installation built by the supervisor instead, run the benchmark
+module directly and name the installation. This is the route that also runs on
+Windows:
+
+```bash
+cd "$harness"   # checkout that holds tools/, clean
+"$python" -B -m tools.workflow_benchmark dinkster \
+  --installation "$root/i" \
+  --supervisor-python "$supervisor_python" \
+  --isolated-root "$root" \
+  --repo "$engine_checkout" \
+  --workflow "$workflow" --workflow-provenance "$provenance" \
+  --native-jobs "$native_jobs" --artifacts "$artifacts" \
+  --reference-root "$reference_root" --reference-commit "$reference_commit" \
+  --seed-input NODE.INPUT --seed SEED --changed-text "$changed_text" --warm-runs 1 \
+  --step-progress NODE_ID=STEPS \
+  --gpu-uuid "$gpu_uuid" --sampled-memory-only \
+  --port PORT --output "$evidence"
+```
+
+`python -m tools.workflow_benchmark comfyui` takes the same workload arguments
+with `--server-python` and without the three installation arguments and
+`--native-jobs`. The harness interpreter needs `psutil` and `dinkster_graph`;
+the installation's own snapshot interpreter has both.
+
+The benchmark starts the installation's engine with the supervisor's `start`
+command, owns the supervisor and every process under it, and stops it with
+`stop`. It changes nothing in the installation: it stages no files, registers no
+mounts and installs no observer.
+
+- `--repo` is the clean engine checkout the active snapshot was built from. The
+  snapshot's build record must name that commit, not dirty and not live. The
+  record's pack and library sources are retained in the report.
+- `--port` is the port the installation already listens on.
+- Register mounts before the run. Every artifact in the manifest must lie inside
+  a mount. Every mount must lie inside `--isolated-root`, except a read-only
+  mount that holds an artifact.
+- `DINKSTER_HOME` and the account's home directories (`HOME`, or `USERPROFILE`,
+  `APPDATA` and `LOCALAPPDATA` on Windows) must point inside `--isolated-root`.
+  The engine grants the account's default model folders as writable mounts when
+  it starts, so a run with the real home is refused before anything starts.
+- Outputs are copied from the files the job history publishes, so the save node
+  may write to any mount.
+- The first job of a report must execute every node. A report whose cold job
+  reuses a cached result fails.
+- With `--gpu-uuid`, add `--sampled-memory-only` on both systems. The allocator
+  observer is installed into a server interpreter and is not available for an
+  installation; reports then carry sampled device memory and no allocator peaks.
+- The engine accepts a job only after it has indexed the mounted inputs. The
+  benchmark waits for every job to pass the engine's workflow check within
+  `--startup-timeout` before it times the first one; raise the timeout for large
+  model sets.
+
+## Step timing
+
+`--step-progress NODE_ID=TOTAL` names the source node whose progress counts
+sampling steps and the step total it counts to. Each job then records the ticks
+of that node and the median time of the steps between them. The first step has
+no opening tick, so model load and warm-up are not in the median. Give both
+systems the same value; a native export names its own node with `step_node`.
+
+ComfyUI ticks are recorded in-process by the benchmark node pack at every step.
+Dinkster ticks are the engine's progress events, read from the run journal while
+the job runs, because the engine prunes them when the run ends. The engine
+publishes a node's progress at most every 0.1 seconds: when steps are faster
+than that, a tick covers several steps and each of them gets the span's mean,
+counted in `averaged_steps`. Ticks published between the last poll and the end
+of the run can be lost.
+
 ## Changed-text jobs
 
 Without `--changed-text`, each warm run changes only the seed, so it reuses the
@@ -94,16 +166,28 @@ The summary validates every report with its retained files. It refuses reports
 that differ in workload, inputs, device, machine or revisions, and reports whose
 job clocks overlap or do not alternate. It lists each side's cold and warm
 samples in run order with the median, the Dinkster / ComfyUI ratio of medians
-and the ComfyUI spread, `(max - min) / median`. It states no verdict.
+and the ComfyUI spread, `(max - min) / median`, for wall time, sampled tree RSS
+and, with `--step-progress`, step medians. Host RAM and swap readings are listed
+per report. It states no verdict.
 
 ## Limits
 
-- The runner contains its server in a POSIX session and does not start on
-  Windows.
+- A server the benchmark starts is contained in a POSIX session. On Windows, and
+  for a managed installation's supervisor on any system, it owns the process
+  tree instead: every descendant seen while the root runs. A process that
+  detaches before the first sample is not seen.
+- On Windows the ComfyUI route hard-links artifacts into the output directory
+  and copies them when the output is on another volume; keep both on one volume
+  for large models. The `dinkster.serve` checkout route is not exercised there.
 - Timings are client wall intervals of whole jobs, resolved to the polling
-  interval and including output saving. Sampling steps are not timed.
-- Memory evidence is sampled tree RSS and device-used bytes. Swap is not
-  sampled.
+  interval and including output saving. Steps are timed only with
+  `--step-progress`, from two different clocks: see Step timing.
+- Memory evidence is sampled tree RSS, device-used bytes, and host-wide
+  available RAM and swap. The host readings include every other process. Swap
+  traffic is bytes swapped in and out between the first and last sample; Windows
+  reports no traffic, only swap in use.
+- Allocator peaks and unload residue need the observer, which only the checkout
+  route installs.
 - Nothing limits device memory. Apply the same external limit to both systems
   and record it beside the reports.
 - Artifacts are hashed before every server start, which reads them into the
@@ -127,6 +211,15 @@ manifest's responsibility.
 `source_graph_sha256` (canonical sorted compact JSON SHA-256 of the source API
 graph with that job's seed and text), and `request` (the ordinary native
 graph/targets request).
+
+Requests that did not come from the frontend compiler state `origin`, a
+description of how they were built, instead of `frontend_commit`. When their
+node or input IDs differ from the source graph, `bindings` maps each varied
+source input to its native one, for example
+`{"noise.noise_seed": "sampler.seed", "cond.prompt": "cond.text"}`, and
+`step_node` names the native node for `--step-progress`. Every job's seed and
+text must still be literals at the bound inputs; the benchmark checks them and
+rewrites nothing.
 The workflow provenance file also records `native_jobs_sha256`, the SHA-256 of
 the exact export file bytes. Use the same source provenance for both systems;
 ComfyUI still receives the source API graph through `/prompt` and needs no native
