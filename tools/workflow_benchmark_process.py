@@ -318,10 +318,11 @@ class PagingCounters:
                     "PdhAddEnglishCounterW", self.query, path, 0, ctypes.byref(self.counters[name])
                 )
             self._pdh("PdhCollectQueryData", self.query)
-            # A rate needs two collections apart; the first read would be invalid.
-            time.sleep(0.25)
         self.swap = psutil.swap_memory()
         self.previous = time.monotonic()
+        if self.query is not None:
+            # A rate needs two collections apart; the first read spans this wait.
+            time.sleep(0.25)
 
     def _pdh(self, name: str, *arguments: Any) -> None:
         status = getattr(self.lib, name)(*arguments)
