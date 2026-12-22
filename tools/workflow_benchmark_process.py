@@ -125,9 +125,9 @@ class OwnedServer:
         self.root = root
         self.engine: psutil.Process | None = None
         self.halting = threading.Lock()
-        self.halt_start: tuple[float, int] | None = None
-        self.halt_seconds: float | None = None
-        self.killed: dict[tuple[int, float], str] = {}
+        self.halt_epoch_ns: int | None = None
+        self.below: set[psutil.Process] = set()
+        self.killed: dict[psutil.Process, dict[str, Any]] = {}
         self.known: dict[tuple[int, float], psutil.Process] = {}
         with contextlib.suppress(psutil.NoSuchProcess):
             self.root = root or psutil.Process(self.pid)
@@ -223,14 +223,14 @@ class OwnedServer:
         raise RuntimeError("the supervisor's engine is not an owned process")
 
     def _allocating(self) -> list[psutil.Process]:
+        owned = self.members()
         if self.release is None:
-            return self.members()
-        if self.engine is None:
-            return []
-        owned = set(self.members())
-        with contextlib.suppress(psutil.Error):
-            return [child for child in self.engine.children(recursive=True) if child in owned]
-        return []
+            return owned
+        if self.engine is not None:
+            # A process whose parent died first is no longer found below the engine.
+            with contextlib.suppress(psutil.Error):
+                self.below.update(self.engine.children(recursive=True))
+        return [process for process in owned if process in self.below]
 
     def halt(self, timeout: float = 5.0) -> None:
         """Kill what allocates memory, without the grace a supported shutdown gives.
@@ -238,45 +238,36 @@ class OwnedServer:
         An attached supervisor and the engine it named stay alive, so `stop`
         still runs the supported shutdown; only owned processes below that
         engine die, and none when no engine was named. A server this harness
-        started has nothing to preserve and dies whole. Any thread may call
-        this, any number of times; `halted` reports what all the calls did.
+        started has nothing to preserve and dies whole. This returns once each
+        of them was killed or the timeout passed, not once they are gone: a
+        killed process takes time to give its memory back, which the memory
+        samples show. Any thread may call this, any number of times.
         """
         with self.halting:
             start = time.monotonic()
-            if self.halt_start is None:
-                self.halt_start = (start, time.time_ns())
-            killed = False
+            if self.halt_epoch_ns is None:
+                self.halt_epoch_ns = time.time_ns()
             while True:
-                targets = self._allocating()
-                if not targets or time.monotonic() - start >= timeout:
-                    break
-                for process in targets:
+                pending = [process for process in self._allocating() if process not in self.killed]
+                for process in pending:
                     with contextlib.suppress(psutil.Error):
-                        identity = (process.pid, process.create_time())
-                        if identity not in self.killed:
-                            name = process.name()
-                            process.kill()
-                            self.killed[identity] = name
-                            killed = True
+                        identity = {
+                            "pid": process.pid,
+                            "created": process.create_time(),
+                            "name": process.name(),
+                        }
+                        process.kill()
+                        self.killed[process] = identity
+                if not pending or time.monotonic() - start >= timeout:
+                    break
                 time.sleep(0.02)
-            if targets:
-                self.halt_seconds = None
-            elif killed or self.halt_seconds is None:
-                self.halt_seconds = time.monotonic() - self.halt_start[0]
 
     def halted(self) -> dict[str, Any]:
-        """What `halt` killed and how long that took; empty when it never ran."""
+        """When `halt` first ran and what it killed; empty when it never ran."""
         with self.halting:
-            if self.halt_start is None:
+            if self.halt_epoch_ns is None:
                 return {}
-            return {
-                "halt_epoch_ns": self.halt_start[1],
-                "terminated": [
-                    {"pid": pid, "created": created, "name": name}
-                    for (pid, created), name in self.killed.items()
-                ],
-                "terminated_seconds": self.halt_seconds,
-            }
+            return {"halt_epoch_ns": self.halt_epoch_ns, "terminated": list(self.killed.values())}
 
     def stop(self) -> bool:
         steps: list[tuple[int | None, float]] = []
@@ -482,6 +473,7 @@ class MemorySampler:
                 self.path.open("x", buffering=1) as output,
             ):
                 previous = first_system = None
+                reports_private = hasattr(psutil.Process().memory_info(), "private")
                 final = False
                 while not final:
                     # One sample follows the stop request, so the record ends after it.
@@ -501,8 +493,11 @@ class MemorySampler:
                                     "private_bytes": getattr(usage, "private", None),
                                 }
                             )
-                    charges = [process["private_bytes"] for process in processes]
-                    private = sum(charges) if charges and None not in charges else None
+                    private = (
+                        sum(process["private_bytes"] or 0 for process in processes)
+                        if reports_private
+                        else None
+                    )
                     memory = device.read() if device else None
                     system = system_memory()
                     row = {
@@ -520,7 +515,7 @@ class MemorySampler:
                     self.guard.observe(start, row["epoch_ns"], row["pressure"])
                     if self.guard.stopped is not None and self.job_outstanding():
                         # The caller may be waiting on a server too starved to answer.
-                        self.server.halt(1.0)
+                        self.server.halt(0)
                     first_system = first_system or system
                     self.state.update(system_memory_summary(self.state, first_system, system))
                     self.state["sampled_peak_tree_rss_bytes"] = max(
