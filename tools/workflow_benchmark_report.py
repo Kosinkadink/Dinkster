@@ -18,6 +18,7 @@ from typing import Any
 
 from dinkster_graph import GraphNode, graph_from_wire
 
+from tools.workflow_benchmark_guard import LIMITS, PressureGuard
 from tools.workflow_benchmark_observer import validate_free_response, validate_window
 
 REPORT_KIND = "workflow_http"
@@ -772,6 +773,13 @@ def validate_workflow_report(report: dict[str, Any]) -> tuple[str, ...]:
                 allocator_memory_invalid = revalidated != unload
     if base_memory_invalid or allocator_memory_invalid:
         problems.append("missing sampled memory evidence")
+    guard = memory.get("pressure_guard") if isinstance(memory, dict) else None
+    if guard is not None and (
+        not isinstance(guard, dict)
+        or guard.get("limits") != LIMITS
+        or guard.get("stopped") is not None
+    ):
+        problems.append("memory pressure guard stopped the run or ran other limits")
     if (
         not isinstance(device, dict)
         or device.get("kind") not in ("cpu", "cuda")
@@ -880,6 +888,7 @@ def validate_workflow_files(report: dict[str, Any], directory: Path) -> tuple[st
         count, rss, device_used = 0, 0, None
         system_summary: dict[str, Any] = {}
         first_system = None
+        guard = PressureGuard()
         with local(report["memory"]["samples_file"]).open() as stream:
             for line in stream:
                 sample = json.loads(line)
@@ -892,12 +901,17 @@ def validate_workflow_files(report: dict[str, Any], directory: Path) -> tuple[st
                     system_summary = system_memory_summary(
                         system_summary, first_system, sample["system"]
                     )
+                if "pressure" in sample:
+                    guard.observe(
+                        sample["monotonic_seconds"], sample["epoch_ns"], sample["pressure"]
+                    )
         memory = report["memory"]
         if (
             count != memory["count"]
             or rss != memory["sampled_peak_tree_rss_bytes"]
             or device_used != memory["sampled_peak_device_used_bytes"]
             or any(memory.get(name) != value for name, value in system_summary.items())
+            or memory.get("pressure_guard") != (guard.summary() if guard.state["samples"] else None)
         ):
             raise ValueError("sampled memory summary differs from retained readings")
     except (OSError, KeyError, TypeError, ValueError, AttributeError) as error:
@@ -962,15 +976,22 @@ def step_medians(report: dict[str, Any]) -> dict[str, float | None]:
 
 
 def host_memory(report: dict[str, Any]) -> dict[str, Any]:
-    """Host-wide RAM and swap readings of one report; absent before they were sampled."""
+    """Host-wide RAM, swap and paging readings of one report; absent before they were sampled."""
+    guard = report["memory"].get("pressure_guard") or {}
     return {
-        name: report["memory"].get(name)
-        for name in (
-            "sampled_minimum_available_bytes",
-            "sampled_peak_swap_used_bytes",
-            "swap_in_bytes",
-            "swap_out_bytes",
-        )
+        **{
+            name: report["memory"].get(name)
+            for name in (
+                "sampled_minimum_available_bytes",
+                "sampled_peak_swap_used_bytes",
+                "swap_in_bytes",
+                "swap_out_bytes",
+            )
+        },
+        **{
+            name: guard.get(name)
+            for name in ("pages_out", "peak_rolling_pages_out", "peak_ram_percent")
+        },
     }
 
 

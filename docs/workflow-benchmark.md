@@ -167,8 +167,48 @@ that differ in workload, inputs, device, machine or revisions, and reports whose
 job clocks overlap or do not alternate. It lists each side's cold and warm
 samples in run order with the median, the Dinkster / ComfyUI ratio of medians
 and the ComfyUI spread, `(max - min) / median`, for wall time, sampled tree RSS
-and, with `--step-progress`, step medians. Host RAM and swap readings are listed
-per report. It states no verdict.
+and, with `--step-progress`, step medians. Host RAM, swap and page-out readings
+are listed per report. It states no verdict.
+
+## Memory pressure guard
+
+Every run reads host paging pressure with each memory sample and stops itself
+before it pages the machine. A stop ends the run: the server is shut down, no
+further job is submitted, and the report fails with the reason. The stop takes
+effect at the next poll of the job: within `--poll-interval`, or within the 10
+second request timeout when the server no longer answers.
+
+- No job is submitted unless RAM is below 90% and the commit charge is below
+  0.9 of its limit.
+- The run stops at once at 98% RAM or a commit charge of 0.95 of its limit.
+- It stops after 5 unbroken seconds at 95% RAM, at 256 pages written out per
+  second, or at 4096 pages read in per second with RAM at 90%.
+- It stops once 16384 pages (64 MiB of 4 KiB pages) have been written out within
+  any 300 seconds. This catches bursts too short and too far apart for the
+  unbroken rule, across stages and across the jobs of one run. Pages read in do
+  not count, so loading model files into free RAM never stops a run.
+
+The limits are constants in `tools/workflow_benchmark_guard.py`, not options.
+Reports record them with the pages written out, the peak rolling volume and the
+peak RAM and commit charge under `memory.pressure_guard`, and every sample keeps
+its `pressure` reading. File validation replays the samples and fails a report
+whose recorded guard state differs. To see where a retained record stops:
+
+```bash
+PYTHONPATH="$repo" "$python" tools/workflow_benchmark_guard.py /evidence/dinkster-1/memory.jsonl
+```
+
+It prints the guard state and exits 1 when the record stops.
+
+Windows readings come from the PDH counters `Memory\Pages Input/sec`,
+`Pages Output/sec`, `Committed Bytes` and `Commit Limit`; pages written out
+include mapped-file writes as well as the page file. Elsewhere the rates are
+psutil's swap traffic in 4 KiB pages and no commit charge is read. The readings
+are host-wide: another process that pages stops the run too. A run that cannot
+read them does not start, and a read that fails stops it. The guard starts with
+the run, so pages written out by an earlier invocation do not count.
+`--job-timeout` remains the only bound on a job that neither finishes nor
+builds pressure.
 
 ## Limits
 
@@ -183,9 +223,10 @@ per report. It states no verdict.
   interval and including output saving. Steps are timed only with
   `--step-progress`, from two different clocks: see Step timing.
 - Memory evidence is sampled tree RSS, device-used bytes, and host-wide
-  available RAM and swap. The host readings include every other process. Swap
-  traffic is bytes swapped in and out between the first and last sample; Windows
-  reports no traffic, only swap in use.
+  available RAM, swap and paging pressure. The host readings include every other
+  process. Swap traffic is bytes swapped in and out between the first and last
+  sample; Windows reports no traffic there, only swap in use, and its paging is
+  in the pressure readings instead.
 - Allocator peaks and unload residue need the observer, which only the checkout
   route installs.
 - Nothing limits device memory. Apply the same external limit to both systems
