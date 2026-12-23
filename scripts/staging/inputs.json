@@ -1,0 +1,5 @@
+{
+  "editor": {"commit":"85e16969467564dc15a29c636ad9b76996281f0e","run":51237024718,"attempt":1,"version":"0.1.1.dev51237024718"},
+  "runtime": {"commit":"85e16969467564dc15a29c636ad9b76996281f0e","run":51237024781,"attempt":1,"version":"26.15.1.post1"},
+  "inference": {"commit":"2e5ade2c1567db61aea452dabfbca1522c0f9d0b","run":50711123894,"attempt":1,"version":"0.1.19.dev6412"}
+}
