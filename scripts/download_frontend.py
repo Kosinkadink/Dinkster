@@ -42,10 +42,12 @@ def download(sources: dict, output: Path, *, staged: bool = False) -> None:
     if staged:
 
         class NoRedirect(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, *args):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
                 return None
 
-        request = urllib.request.build_opener(NoRedirect()).open
+        opener = urllib.request.build_opener(NoRedirect())
+        opener.addheaders = [("User-Agent", "dinkster-frontend")]
+        request = opener.open
     with request(url.geturl(), timeout=60) as response:
         payload = response.read()
     verify_wheel(payload, sources)
