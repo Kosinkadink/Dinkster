@@ -330,6 +330,39 @@ class HistoryStore:
                 )
                 """
             )
+            # Request identities outlive terminal history deletion. A missing
+            # result must never turn a retry into another execution.
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS request_runs ("
+                "client_id TEXT NOT NULL, job_id TEXT NOT NULL, principal TEXT NOT NULL, "
+                "fingerprint TEXT NOT NULL, project_uid TEXT NOT NULL, scope TEXT NOT NULL, "
+                "run_id TEXT NOT NULL, PRIMARY KEY(client_id, job_id))"
+            )
+
+    def request_run(
+        self,
+        client_id: str,
+        job_id: str,
+        principal: str,
+        fingerprint: str,
+        project_uid: str,
+        scope: str,
+    ) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM request_runs WHERE client_id = ? AND job_id = ?",
+                (client_id, job_id),
+            ).fetchone()
+        if row is None:
+            return None
+        if (row["principal"], row["fingerprint"], row["project_uid"], row["scope"]) != (
+            principal,
+            fingerprint,
+            project_uid,
+            scope,
+        ):
+            raise EndpointError(409, "request-conflict", "Request id already names different work")
+        return cast(str, row["run_id"])
 
     def close(self) -> None:
         with self._lock:
@@ -415,6 +448,19 @@ class HistoryStore:
         with self._lock, self._conn:
             if self._invalidate_asset_references is not None:
                 self._invalidate_asset_references()
+            if job.durable_request:
+                self._conn.execute(
+                    "INSERT INTO request_runs VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        job.key.client_id,
+                        job.key.job_id,
+                        job.authority_id,
+                        job.fingerprint,
+                        job.project_uid,
+                        job.scope,
+                        job.run_id,
+                    ),
+                )
             self._conn.execute(
                 "INSERT INTO accepted"
                 " (run_id, scope, principal, principal_kind, client_id, job_id,"
