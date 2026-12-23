@@ -31,6 +31,8 @@ def publisher(role: str, expected: dict):
     source = f"https://github.com/Kosinkadink/{repo}"
     workflow = "release" if role == "inference" else f"stage-{role}"
     ref = "refs/tags/v" + expected["version"] if role == "inference" else REF
+    if role == "selection":
+        ref = REF + "-seal"
     commit = expected["commit"]
     if not re.fullmatch("[0-9a-f]{40}", commit):
         raise ValueError("producer requires a reviewed full commit")
