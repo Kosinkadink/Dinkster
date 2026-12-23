@@ -1557,6 +1557,22 @@
     {
       "listener": "supervisor",
       "area": "home",
+      "name": "prepareEnrollment",
+      "method": "POST",
+      "path": "/supervisor/remote-enrollment",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "loopback",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "supervisor",
+      "area": "home",
       "name": "projectInstallation",
       "method": "GET",
       "path": "/supervisor/projects/{project}/installation",

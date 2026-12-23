@@ -16,7 +16,25 @@ from pathlib import Path
 from aiohttp import web
 from dinkster_store.http_endpoints import EndpointError, Routes
 
+from ..home_enrollment import EnrollmentBody, HomeEnrollment
+
 routes = Routes("home")
+ENROLLMENT_KEY: web.AppKey[HomeEnrollment] = web.AppKey("home_enrollment")
+
+
+@routes.post(
+    "/supervisor/remote-enrollment",
+    audience={"operator"},
+    capability="loopback",
+    body=EnrollmentBody,
+    strict=True,
+)
+async def prepare_enrollment(request: web.Request, *, body: EnrollmentBody) -> web.Response:
+    try:
+        record = await request.app[ENROLLMENT_KEY].prepare(body)
+    except (OSError, ValueError) as error:
+        raise EndpointError(409, "enrollment-unavailable", str(error)) from error
+    return web.json_response(record, headers={"Cache-Control": "no-store"})
 
 
 def _non_empty(name: str, value: str) -> None:

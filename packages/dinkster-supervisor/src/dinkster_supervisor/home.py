@@ -211,6 +211,7 @@ from .home_context import (
     installation_context,
     resolve_installation_root,
 )
+from .home_enrollment import HomeEnrollment
 from .home_folders import folder_controls
 from .home_frontend import (
     FrontendSource,
@@ -240,6 +241,7 @@ from .routes import HOME_LIBRARY_ROUTES
 from .routes.folders import FOLDER_CONTROLS_KEY
 from .routes.folders import routes as folder_routes
 from .routes.home import (
+    ENROLLMENT_KEY,
     HOME_CONTROLS_KEY,
     HomeControls,
     OpenEngineBody,
@@ -773,6 +775,7 @@ class Home:
         self.link = EngineLink(state="stopped")
         self.home_id = uuid4().hex
         self.remote_access = RemoteAccessConsent(dinkster_home())
+        self.enrollment = HomeEnrollment(dinkster_home(), self.remote_access)
         self.updating = False
         self.selection_epoch = 0
         self.target: OpenTarget | None = None
@@ -2606,13 +2609,28 @@ def create_home_app(
     app.on_shutdown.append(close)
     app.on_cleanup.append(close_session)
 
+    async def enrollment_lifecycle(app: web.Application):
+        task = asyncio.create_task(home.enrollment.maintain())
+        try:
+            yield
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    app[ENROLLMENT_KEY] = home.enrollment
+    app.cleanup_ctx.append(enrollment_lifecycle)
+
     async def remote_access(body: RemoteAccessBody | None) -> web.Response:
-        choice = await asyncio.to_thread(
-            home.remote_access.read
-            if body is None
-            else lambda: home.remote_access.set_enabled(body.enabled)
-        )
-        return web.json_response(choice.wire())
+        async with home.enrollment.lock:
+            choice = await asyncio.to_thread(
+                home.remote_access.read
+                if body is None
+                else lambda: home.remote_access.set_enabled(body.enabled)
+            )
+            if body is not None:
+                home.enrollment.wake.set()
+            return web.json_response({**choice.wire(), **home.enrollment.status()})
 
     app[STATUS_KEY] = _status
     app[RESTART_ENGINE_KEY] = _restart_engine

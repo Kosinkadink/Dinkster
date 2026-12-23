@@ -1,4 +1,4 @@
-# Home remote-access consent
+# Private Home directory connection
 
 Remote access defaults off. Signing in to an installation does not enable it.
 Home records an explicit local choice independently of installation accounts;
@@ -29,11 +29,12 @@ dinkster remote-access revoke
 ```
 
 The CLI finds Home through `$DINKSTER_HOME/home.json`. It does not start a Home
-or edit consent offline. Home need not have an engine running. No listener,
-public port, cloud request or provider call is added by these commands.
+or edit consent offline. Home need not have an engine running. Enabling consent
+alone adds no listener, public port or cloud request. Revoking an enrolled Home
+also asks identity to revoke its directory credential.
 
-Answers contain `enabled`, `revision`, and `connection`. `connection` is always
-`"not-configured"`: enabled consent is not connected access. A fresh Home has
+Answers contain `enabled`, `revision`, and `connection`. Until enrollment,
+`connection` is `"not-configured"`. A fresh Home has
 `enabled:false` and `revision:null`. Choices persist in the private
 `$DINKSTER_HOME/remote-access.json` through atomic durable publication under a
 native writer lock. Repeating the same choice preserves its revision. Changing
@@ -48,21 +49,52 @@ credentials, machine proof, installation policy or project metadata are changed.
 Consent grants no software installation, machine administration, Library access
 or spending authority, and never widens existing machine-policy grants.
 
-## Outbound connection integration
+## Enrollment is explicit and account-bound
 
-`Home.remote_access` is the consent owner for the future Home-level outbound
-connection lifecycle. `RemoteAccessConsent.permits(revision)` rereads durable
-state and refuses old, disabled, missing or unreadable consent, including after
-another Home instance revokes it. It does not authorize an existing worker
-service or change installation-level `AccountMachineProver` behavior.
+Sign in with the existing native account command and an approved machine client
+(`machines:manage`). Select the isolated identity environment with the existing
+`DINKSTER_SERVICES` and service-address environment variables, then run:
 
-The connector must be owned by Home startup/shutdown, not engine open/restart.
-It must capture an enabled revision and check it before connect, reconnect and
-each remote admission, intersecting authenticated identity and existing machine
-policy with separate execution and Library grants. It must serialize admission
-with local revocation, close the active transport, cancel connection tasks and
-discard connection credentials when that revision is revoked or replaced.
-Startup must reread consent before restoring any connection. Revocation cannot
-wait for machine assertions to expire. Transport cancellation and identity
-enrollment are remaining connector work; this API does not claim to implement
-them or a relay.
+```
+dinkster remote-access enable
+dinkster remote-access enroll --root /path/to/signed-in-install --name "My Home"
+dinkster remote-access list --root /path/to/signed-in-install
+```
+
+Enrollment uses the running Home's loopback-only
+`POST /supervisor/remote-enrollment`. It captures the consent revision, identity
+origin and verified account. Its private credential and enrollment id persist
+in `$DINKSTER_HOME/remote-enrollment.json` before the issuer request, so retrying
+an ambiguous enrollment does not create another directory entry. Switching
+accounts requires revocation first. The credential grants presence and its own
+revocation only; it is not an account login, engine token or spending grant.
+Account login material goes only to the configured identity service.
+
+Home owns outbound presence across engine and installation changes and process
+restarts. It contacts the configured issuer every 15 seconds without redirects
+or an inbound listener. Discovery returns only the caller's active enrollments;
+an entry becomes offline after 45 seconds without presence. Identity checks the
+source machine sign-in family, account, client and QA invitation on each pulse.
+Revoking that sign-in or the enrollment denies further presence.
+
+Local revocation invalidates the captured consent immediately. Home retains a
+revocation-only credential until identity acknowledges deletion, including
+across offline restarts; it never reconnects the revoked revision. Status shows
+`revoking` while that acknowledgment is pending. An interrupted enrollment that
+never reached identity also remains pending rather than silently discarding an
+ambiguous credential. No new enrollment replaces an unresolved one.
+
+## Execution remains disabled
+
+Directory status reports `execution:false`. There is no workflow route, relay,
+arbitrary HTTP forwarding, project upload, Library access or paid operation.
+These local development endpoints do not establish a second-network result.
+
+The shared private-hop caller boundary uses an independently pinned entry key,
+the existing `Principal` and existing route capabilities. A listener configured
+with `forwarded_by` refuses missing or invalid caller assertions even over
+loopback; it never falls back to `LOCAL_PRINCIPAL`. Ordinary direct local use
+remains unchanged. This subset is not wired to a remote execution listener.
+Enabling execution still needs project-scoped admission, live permission
+rechecks through Home and engine transitions, and durable completed-run replay
+protection. Active-job deduplication alone is insufficient.

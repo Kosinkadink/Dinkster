@@ -283,6 +283,33 @@ class AccountSession:
             document = self._object("/userinfo", token=self._oauth(state))
             return _text(state, "session_id"), _text(document, "sub")
 
+    def homes(self) -> dict[str, object]:
+        """Discover only this account's Homes; login credentials stay at identity."""
+        with hold_lock(self.lock_path, timeout=20):
+            state = self._read()
+            return self._object("/homes", token=self._oauth(state))
+
+    def enroll_home(self, record: Mapping[str, str]) -> dict[str, object]:
+        """Bind a staged Home credential to the explicitly selected native account."""
+        if record["identity"] != self.services.identity_base:
+            raise AccountError("Home enrollment belongs to another identity service")
+        with hold_lock(self.lock_path, timeout=20):
+            state = self._read()
+            token = self._oauth(state)
+            identity = self._object("/userinfo", token=token)
+            if identity.get("sub") != record["subject"]:
+                raise AccountError("The signed-in account changed; revoke Home enrollment first")
+            return self._object(
+                "/homes",
+                token=token,
+                document={
+                    "id": record["id"],
+                    "consent_revision": record["revision"],
+                    "name": record["name"],
+                    "token": record["token"],
+                },
+            )
+
     def machine_assertion(
         self, certificate_sha256: str, enrollment_id: str | None = None
     ) -> tuple[str, str, str] | None:
