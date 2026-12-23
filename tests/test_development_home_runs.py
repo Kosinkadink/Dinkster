@@ -114,6 +114,12 @@ def test_private_home_run_replay_restart_and_dispatch_revocation(tmp_path: Path)
                 )
                 assert response.status == 403
                 assert (await response.json())["error"] == "home-free-only"
+                response = await client.post(
+                    "/api/jobs",
+                    headers=headers(),
+                    json={**body(), "scope": other_scope},
+                )
+                assert response.status == 403
                 response = await client.post("/api/jobs", headers=headers(), json=body())
                 assert response.status == 202, await response.text()
                 run_id = (await response.json())["runId"]

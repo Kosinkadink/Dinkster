@@ -3348,6 +3348,10 @@ async def handle_submit(
             raise invalid_request("development Home runs accept only graph, targets and project")
         if project_uid is None:
             raise EndpointError(403, "home-project-required", "A durable project is required")
+        if scope != "project:" + project_uid:
+            raise EndpointError(
+                403, "home-project-mismatch", "Scope must name this engine's project"
+            )
         await home_gate.admit(principal, client_id, job_id, project, scope, graph, targets)
     asset_folders = _project_asset_folders(library, project)
     parsed = parse_asset_consent(body)
