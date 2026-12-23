@@ -285,7 +285,9 @@ output is one JSON row per line, of these kinds:
   page. Per backing it gives `committed_bytes`, `resident_bytes` (pages in the
   process's working set) and `resident_shared_bytes` (resident pages their
   section still backs):
-  - `private`: memory the process allocated, backed by the page file.
+  - `private`: memory the process allocated, backed by the page file. Shared
+    resident bytes here are pages of private regions that the system marks
+    shareable; they are counted and belong to no file.
   - `mapped_file`: views of files. Its shared resident bytes are backed by the
     files; the rest of its resident bytes are copies the process wrote to,
     backed by the page file.
@@ -327,7 +329,8 @@ module or directory path: a run is named by the position of its `--samples`
 argument and the name of its directory.
 
 A sweep takes time in proportion to the committed pages of the processes, and
-counter rows pause while it runs. `sweep_seconds` records each one, and the
+counter rows pause while it runs. It asks about a few thousand pages per call,
+so no single call into a measured process is long. `sweep_seconds` records each one, and the
 next waits at least twenty times as long, so sweeps take at most a twentieth of
 the time. `--snapshot-interval 0` writes no backing rows.
 

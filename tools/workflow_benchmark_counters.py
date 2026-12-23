@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import ctypes
+import functools
 import http.client
 import json
 import re
@@ -63,8 +64,9 @@ PRIVATE, MAPPED, IMAGE = 0x20000, 0x40000, 0x1000000
 # error of a section the page file backs.
 A_FILE, NOT_A_FILE = 0, 1006
 BACKINGS = ("private", "mapped_file", "mapped_section", "mapped_unknown", "image", "other")
-# Pages per working-set query, and the share of time the sweeps may take.
-QUERY_PAGES, SWEEP_SHARE = 65536, 0.05
+# Pages that fill a working-set query, kept small so that no single call into the
+# measured process is long, and the share of time the sweeps may take.
+QUERY_PAGES, SWEEP_SHARE = 4096, 0.05
 # Per page of a working-set answer: bit 0 of byte 8 says the page is in the
 # working set, bit 7 of byte 9 that a section still backs it.
 ENTRY_BYTES = 16
@@ -377,37 +379,47 @@ class Processes:
     def close(self, handle: int) -> None:
         self.lib.CloseHandle(handle)
 
+    def regions(self, handle: int, problems: list[str]) -> Iterator[tuple[int, int, int, int]]:
+        """Each committed range of a process: base, size, type and allocation base.
+
+        A walk that stops early says why in `problems`.
+        """
+        found = self.Range()
+        address = 0
+        while address < self.highest_address:
+            if not self.lib.VirtualQueryEx(
+                handle, address, ctypes.byref(found), ctypes.sizeof(found)
+            ):
+                problems.append(f"VirtualQueryEx error {ctypes.get_last_error()}")
+                return
+            if found.state == self.COMMITTED:
+                yield found.base or 0, found.size, found.type, found.allocation or 0
+            address = (found.base or 0) + found.size
+
+    def mapping(self, handle: int, address: int) -> int:
+        """Whether the view at an address has a file: `A_FILE`, or the error that says not."""
+        if self.lib.K32GetMappedFileNameW(handle, address, self.name, len(self.name)):
+            return A_FILE
+        # No error at all is not an answer either.
+        return ctypes.get_last_error() or -1
+
+    def resident(self, handle: int, entries: array[int]) -> bytes:
+        """The answer to a working-set query made with `page_entries`."""
+        address, count = entries.buffer_info()
+        if not self.lib.K32QueryWorkingSetEx(handle, address, count * entries.itemsize):
+            raise OSError(f"QueryWorkingSetEx error {ctypes.get_last_error()}")
+        return entries.tobytes()
+
     def backing(self, handle: int) -> dict[str, Any]:
         """One sweep of a process: `attribute` of its address space, and whether it is whole."""
         problems: list[str] = []
-
-        def regions() -> Iterator[tuple[int, int, int, int]]:
-            found = self.Range()
-            address = 0
-            while address < self.highest_address:
-                if not self.lib.VirtualQueryEx(
-                    handle, address, ctypes.byref(found), ctypes.sizeof(found)
-                ):
-                    problems.append(f"VirtualQueryEx error {ctypes.get_last_error()}")
-                    return
-                if found.state == self.COMMITTED:
-                    yield found.base or 0, found.size, found.type, found.allocation or 0
-                address = (found.base or 0) + found.size
-
-        def mapping(address: int) -> int:
-            if self.lib.K32GetMappedFileNameW(handle, address, self.name, len(self.name)):
-                return A_FILE
-            # No error at all is not an answer either.
-            return ctypes.get_last_error() or -1
-
-        def resident(entries: array[int]) -> bytes:
-            address, count = entries.buffer_info()
-            if not self.lib.K32QueryWorkingSetEx(handle, address, count * entries.itemsize):
-                raise OSError(f"QueryWorkingSetEx error {ctypes.get_last_error()}")
-            return entries.tobytes()
-
         try:
-            result = attribute(regions(), mapping, resident, self.page_size)
+            result = attribute(
+                self.regions(handle, problems),
+                functools.partial(self.mapping, handle),
+                functools.partial(self.resident, handle),
+                self.page_size,
+            )
         except OSError as error:
             return {"status": f"incomplete: {error}"}
         code = ctypes.c_ulong()
