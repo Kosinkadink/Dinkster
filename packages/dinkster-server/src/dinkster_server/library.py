@@ -1958,6 +1958,12 @@ async def handle_asset_get(
         return _json_error(500, "asset read failed" if source else str(error))
     except OSError:
         return _json_error(404, "asset not held here")  # moved since resolve
+    if source:
+        try:
+            await _media_source(request, params.digest, query.scope)
+        except BaseException:
+            handle.close()
+            raise
     return await stream_verified(
         request,
         handle,
@@ -2183,7 +2189,15 @@ async def handle_asset_video(
                     410, "video preview expired", headers={"Cache-Control": "no-store"}
                 )
         if streaming:
-            return await stream_video(request, library, path, digest, edits, params.digest)
+            return await stream_video(
+                request,
+                library,
+                path,
+                digest,
+                edits,
+                params.digest,
+                partial(_media_source, request, params.digest, query.scope),
+            )
 
         async def render() -> Rendition:
             # Leave capacity for status reads, even across multiple players.

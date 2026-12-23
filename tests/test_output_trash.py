@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 from io import BytesIO
 from pathlib import Path
@@ -227,6 +228,36 @@ def test_output_custody(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
                 assert response.status == status
             await call("restore", id=keys[1].split(":")[-1])
             assert (root / copies[1].name).read_bytes() == image.getvalue()
+
+            from dinkster_server.video_stream import FRAGMENTED, VideoStream
+
+            from tests.test_video_runtime import _source
+
+            movie = publish(_source(), suffix=".mp4")
+            receipt = (await call("move", **await selection(movie)))["item"]
+            started, release = asyncio.Event(), asyncio.Event()
+            produce = VideoStream.produce
+
+            async def pending(stream: VideoStream, *args: Any) -> None:
+                started.set()
+                await release.wait()
+                await produce(stream, *args)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(VideoStream, "produce", pending)
+                reader = asyncio.create_task(
+                    client.get(
+                        f"/api/assets/trash:default:{receipt['id']}/video",
+                        params={"edits": '[{"trim":{"duration":1}}]'},
+                        headers={**auth, "Accept": FRAGMENTED},
+                    )
+                )
+                await asyncio.wait_for(started.wait(), 10)
+                now = receipt["expires"]
+                release.set()
+                denied = await reader
+                assert denied.status == 404 and b"ftyp" not in await denied.read()
+            storage.maintain()
 
             interrupted = publish(b"recover")
             target = await selection(interrupted)
