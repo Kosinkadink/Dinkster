@@ -134,6 +134,9 @@ class FrameInspection:
         self.admitted: ContextVar[_Reservation | None] = ContextVar(
             "frame_inspection_reservation", default=None
         )
+        self.reader_admitted: ContextVar[bool] = ContextVar(
+            "frame_inspection_reader", default=False
+        )
         self.session: _Session | None = None
         self.waiters = 0
         self.paused = 0
@@ -205,64 +208,78 @@ class FrameInspection:
             self._send(session, buffer.read(metadata["offset"], metadata["size"]))
 
     @contextmanager
+    def reader(self) -> Generator[None]:
+        """Count HTTP aliases before sharing work, and direct callers once."""
+        self._check()
+        if self.reader_admitted.get():
+            yield
+            return
+        with self.state:
+            if self.waiters >= 8:
+                raise RenditionUnavailable("frame inspection is busy")
+            self.waiters += 1
+        token = self.reader_admitted.set(True)
+        try:
+            yield
+        finally:
+            self.reader_admitted.reset(token)
+            with self.state:
+                self.waiters -= 1
+
+    @contextmanager
     def _admit(self) -> Generator[_Reservation]:
         self._check()
         active = self.admitted.get()
         if active is not None:
             yield active
             return
-        with self.state:
-            if self.waiters >= 8:
-                raise RenditionUnavailable("frame inspection is busy")
-            self.waiters += 1
-        acquired = False
-        work: _Reservation | None = None
-        try:
-            while not self.serial.acquire(timeout=0.02):
-                self._check()
-            acquired = True
-            self._check()
-            # Reserve the maximum input, receive-copy and parser scratch set
-            # before fetching or allocating. Retained PNGs keep their own
-            # split credits, including after they leave this method.
-            while work is None:
-                self._check()
-                work = self.credits.acquire(_WORK_BYTES)
-                if work is not None:
-                    break
-                # A slow HTTP reader may hold credits, never decoder/source
-                # ownership. Execution can preempt this wait without it.
-                if self.session is not None:
-                    self.session.dispose()
-                    self.session = None
-                with self.credits.changed:
-                    self.credits.changed.wait(timeout=0.02)
-            with self.state:
-                self.activity += 1
-                if self.idle is not None:
-                    self.idle.cancel()
-                    self.idle = None
-            token = self.admitted.set(work)
+        with self.reader():
+            acquired = False
+            work: _Reservation | None = None
             try:
-                yield work
-            finally:
-                self.admitted.reset(token)
-        finally:
-            if work is not None:
-                work.close()
-            if acquired:
-                # Component leases end with the request, never the idle cursor.
-                if self.session is not None and self.session.snapshot.buffers:
-                    self.session.dispose()
-                    self.session = None
+                while not self.serial.acquire(timeout=0.02):
+                    self._check()
+                acquired = True
+                self._check()
+                # Reserve the maximum input, receive-copy and parser scratch set
+                # before fetching or allocating. Retained PNGs keep their own
+                # split credits, including after they leave this method.
+                while work is None:
+                    self._check()
+                    work = self.credits.acquire(_WORK_BYTES)
+                    if work is not None:
+                        break
+                    # A slow HTTP reader may hold credits, never decoder/source
+                    # ownership. Execution can preempt this wait without it.
+                    if self.session is not None:
+                        self.session.dispose()
+                        self.session = None
+                    with self.credits.changed:
+                        self.credits.changed.wait(timeout=0.02)
                 with self.state:
-                    if self.session is not None and not self.paused and not self.closed:
-                        self.idle = Timer(2.0, self._expire, args=(self.activity,))
-                        self.idle.daemon = True
-                        self.idle.start()
-                self.serial.release()
-            with self.state:
-                self.waiters -= 1
+                    self.activity += 1
+                    if self.idle is not None:
+                        self.idle.cancel()
+                        self.idle = None
+                token = self.admitted.set(work)
+                try:
+                    yield work
+                finally:
+                    self.admitted.reset(token)
+            finally:
+                if work is not None:
+                    work.close()
+                if acquired:
+                    # Component leases end with the request, never the idle cursor.
+                    if self.session is not None and self.session.snapshot.buffers:
+                        self.session.dispose()
+                        self.session = None
+                    with self.state:
+                        if self.session is not None and not self.paused and not self.closed:
+                            self.idle = Timer(2.0, self._expire, args=(self.activity,))
+                            self.idle.daemon = True
+                            self.idle.start()
+                    self.serial.release()
 
     def produce(self, read: Callable[[], Rendition]) -> Rendition:
         """Admit source preparation and nested cache/decoder reads together."""

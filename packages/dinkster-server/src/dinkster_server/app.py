@@ -4181,7 +4181,10 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Respon
             )
         return result
 
+    admission = contextlib.ExitStack()
     try:
+        if value.type_id == VIDEO_TYPE and spec.kind in ("frame", "poster"):
+            admission.enter_context(state.inspection.reader())
         if library is None:
             cached_rendition = state.cached_rendition(etag_value) if cacheable_thumbnail else None
             if cached_rendition is not None:
@@ -4276,6 +4279,8 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Respon
             available=False,
             reason="type-not-loadable",
         ) from None
+    finally:
+        admission.close()
     if value.type_id == VIDEO_TYPE and not await sources_available():
         return _rendition_problem(404, "rendition_unavailable", "rendition source is unavailable")
     if not_modified:

@@ -2167,15 +2167,20 @@ async def handle_asset_video(
                     else produce
                 )
 
-        rendition = await read_media(
-            request,
-            library.video_reads,
-            json.dumps(
-                [digest, frame, offset, edits, query.quality], sort_keys=True, allow_nan=False
-            ),
-            render,
-            ownership=inspection_ownership,
-        )
+        with (
+            inspection.reader()
+            if frame is not None and inspection is not None
+            else contextlib.nullcontext()
+        ):
+            rendition = await read_media(
+                request,
+                library.video_reads,
+                json.dumps(
+                    [digest, frame, offset, edits, query.quality], sort_keys=True, allow_nan=False
+                ),
+                render,
+                ownership=inspection_ownership,
+            )
     except InvalidRenditionRequest as error:
         return _json_error(400, str(error))
     except (AssetIntegrityError, ContentMismatch):
