@@ -19,11 +19,13 @@ from dinkster_values.image_codec import (
     image_encoded_meta,
     media_semantics,
     read_image_array_parts,
+    read_image_recipe,
 )
 from dinkster_values.image_edits import ArrayPixelSource, EditedImage, EditedMedia
+from dinkster_values.media_bytes import MediaExtent
 from dinkster_values.media_work import check_media_work
 from dinkster_values.storage import storage_dtype
-from dinkster_values.video_codec import video_buffer_materialization
+from dinkster_values.video_codec import VideoInlineSource, video_buffer_materialization
 
 SLICE_BYTES = 256 * 1024
 
@@ -40,7 +42,7 @@ class ComponentBuffer:
         array: Any = None,
         check: Callable[[], None] = check_media_work,
         *,
-        encoded: memoryview | None = None,
+        encoded: memoryview | MediaExtent | None = None,
         prefix: bytes = b"",
     ) -> None:
         import numpy as np
@@ -51,7 +53,7 @@ class ComponentBuffer:
         self.aliases: list[ComponentBuffer] = []
         if encoded is not None:
             self.header = b""
-            self.size = encoded.nbytes
+            self.size = len(encoded)
             self.digest = self.identity()
             return
         header = io.BytesIO()
@@ -74,7 +76,11 @@ class ComponentBuffer:
             raise ValueError("component read exceeds its admitted byte extent")
         self.check_work()
         if self.encoded is not None:
-            return bytes(self.encoded[offset : offset + size])
+            return (
+                self.encoded.read(offset, size)
+                if isinstance(self.encoded, MediaExtent)
+                else bytes(self.encoded[offset : offset + size])
+            )
         prefix = self.header[offset : min(offset + size, len(self.header))]
         start = max(offset, len(self.header)) - len(self.header)
         end = max(offset + size, len(self.header)) - len(self.header)
@@ -111,7 +117,7 @@ class CompactComponentBuffer(ComponentBuffer):
 
     def __init__(
         self,
-        encoded: memoryview,
+        encoded: memoryview | MediaExtent,
         buffers: dict[str, ComponentBuffer],
         check: Callable[[], None],
         copy_budget: int = 0,
@@ -121,7 +127,12 @@ class CompactComponentBuffer(ComponentBuffer):
         self.buffers = buffers
         self.aliases: list[ComponentBuffer] = []
         self.header = b""
-        size = compact_image_size(encoded)
+        prefix = (
+            encoded.read(0, min(len(encoded), len(IMAGE_COMPACT_MAGIC) + 8))
+            if isinstance(encoded, MediaExtent)
+            else encoded
+        )
+        size = compact_image_size(prefix)
         assert size is not None
         self.size = size
         self.stream_size = size
@@ -157,17 +168,17 @@ class CompactComponentBuffer(ComponentBuffer):
                     for item in (stored, *stored.aliases)
                     if isinstance(item, CompactComponentBuffer)
                 )
-                if self.size > copy_budget - used:
-                    raise ValueError("compact recipe exceeds the inspection copy budget")
-                # Recipes retain their ordinary decoder and format checks. The
-                # shared copy budget includes nested recipes before allocating.
-                self.expanded_size = self.size
-                raw = bytearray(self.size)
-                for start in range(0, self.size, SLICE_BYTES):
-                    chunk = self.read(start, min(SLICE_BYTES, self.size - start))
-                    raw[start : start + len(chunk)] = chunk
-                self.metadata = _recipe_metadata(memoryview(raw), copy_budget - used - self.size)
-                self.recipe = borrow_image_array(memoryview(raw))
+
+                def charge(size: int) -> None:
+                    if size > copy_budget - used - self.expanded_size:
+                        raise ValueError("compact recipe exceeds the inspection copy budget")
+                    self.expanded_size += size
+
+                extent = MediaExtent(self.size, self.read, charge)
+                # Validate portable facts before private sources change asset refs.
+                # Structural slices and repeated inline leaves never expand the tree.
+                self.metadata = _recipe_metadata(extent, copy_budget - used)
+                self.recipe, _ = read_image_recipe(extent)
         finally:
             self.reset()
 
@@ -187,7 +198,11 @@ class CompactComponentBuffer(ComponentBuffer):
         while True:
             self.check_work()
             if not pending and position < len(self.encoded):
-                pending = self.encoded[position : position + 64 * 1024]
+                pending = (
+                    self.encoded.read(position, min(64 * 1024, len(self.encoded) - position))
+                    if isinstance(self.encoded, MediaExtent)
+                    else self.encoded[position : position + 64 * 1024]
+                )
                 position += len(pending)
             try:
                 chunk = decoder.decompress(pending, SLICE_BYTES)
@@ -262,7 +277,7 @@ def _retain(buffer: ComponentBuffer, buffers: dict[str, ComponentBuffer]) -> Com
     return existing if existing is not None else buffer
 
 
-def _recipe_metadata(data: memoryview, copy_budget: int) -> dict[str, object]:
+def _recipe_metadata(data: memoryview | MediaExtent, copy_budget: int) -> dict[str, object]:
     """Validate portable facts without exposing private borrowed asset identities.
 
     Nested VIDEO keeps its ordinary component representations. Charge their
@@ -272,15 +287,27 @@ def _recipe_metadata(data: memoryview, copy_budget: int) -> dict[str, object]:
     from dinkster_values.audio_codec import decode_audio
 
     remaining = copy_budget
+    sources: dict[str, VideoInlineSource] = {}
 
-    def materialize(kind: str, chunk: memoryview) -> object:
+    def materialize(kind: str, chunk: memoryview | MediaExtent) -> object:
         nonlocal remaining
         check_media_work()
-        size = compact_image_size(chunk) if kind in ("images", "images-meta") else None
+        if kind == "source":
+            buffer = ComponentBuffer(check=check_media_work, encoded=chunk)
+            return sources.setdefault(
+                buffer.digest, VideoInlineSource(buffer.size, buffer.digest, buffer.open)
+            )
+        prefix = (
+            chunk.read(0, min(len(chunk), len(IMAGE_COMPACT_MAGIC) + 8))
+            if isinstance(chunk, MediaExtent)
+            else chunk
+        )
+        size = compact_image_size(prefix) if kind in ("images", "images-meta") else None
         allocation = len(chunk) if size is None else size
         if allocation > remaining:
             raise ValueError("recipe validation exceeds the inspection copy budget")
         remaining -= allocation
+        chunk = memoryview(bytes(chunk)) if isinstance(chunk, MediaExtent) else chunk
         if kind == "images-meta":
             return image_encoded_meta(chunk)
         if kind == "images":
@@ -290,12 +317,16 @@ def _recipe_metadata(data: memoryview, copy_budget: int) -> dict[str, object]:
         return bytes(chunk)
 
     with video_buffer_materialization(materialize):
-        return image_encoded_meta(data)
+        return (
+            read_image_recipe(data)[1]
+            if isinstance(data, MediaExtent)
+            else image_encoded_meta(data)
+        )
 
 
 def materialize_component(
     kind: str,
-    data: memoryview,
+    data: memoryview | MediaExtent,
     buffers: dict[str, ComponentBuffer],
     check: Callable[[], None],
     copy_budget: int = 0,
@@ -331,6 +362,10 @@ def materialize_component(
                 ),
                 semantics=semantics,
             )
+        if isinstance(data, MediaExtent):
+            if kind == "images-meta":
+                return _recipe_metadata(data, copy_budget)
+            return read_image_recipe(data)[0]
         if kind == "images-meta":
             from dinkster_values.image_codec import IMAGE_EDIT_MAGIC
 
@@ -342,6 +377,11 @@ def materialize_component(
         return borrow_image_array(data)
     if kind == "audio":
         from dinkster_values.audio_codec import decode_audio
+
+        if isinstance(data, MediaExtent):
+            if len(data) > copy_budget:
+                raise ValueError("recipe audio exceeds the inspection copy budget")
+            data = memoryview(bytes(data))
 
         def audio_source(chunk: memoryview, rate: int | None) -> ComponentBuffer:
             buffer = (

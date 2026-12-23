@@ -72,12 +72,12 @@ class VideoCache:
                 if sidecar.is_symlink():
                     return None
                 timing = json.loads(read_text(sidecar))
-                index = int(timing["index"])
+                index = int(timing["index"]) if timing["index"] is not None else None
                 selector = key.removeprefix("frame-")
                 if selector.isdecimal() and index != int(selector):
                     # Old renderers aliased invalid ordinals to the last frame.
                     return None
-                if not target.exists():
+                if not target.exists() and index is not None:
                     target = self.path(f"frame-{index}")
                     if target.is_symlink():
                         return None
@@ -99,8 +99,12 @@ class VideoCache:
     def store(self, key: str, result: Rendition) -> bool:
         target = self.path(key)
         files: dict[Path, bytes] = {}
-        if result.frame_index is not None:
-            canonical = self.path(f"frame-{result.frame_index}")
+        if result.frame_time is not None:
+            canonical = (
+                self.path(f"frame-{result.frame_index}")
+                if result.frame_index is not None
+                else target
+            )
             timing = json.dumps(
                 {"index": result.frame_index, "time": result.frame_time}, allow_nan=False
             ).encode()

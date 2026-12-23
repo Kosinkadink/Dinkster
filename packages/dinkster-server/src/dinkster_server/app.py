@@ -4294,11 +4294,13 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Respon
             "X-Dinkster-Fingerprint": value.fingerprint,
             "X-Dinkster-Rendition": rendition.kind,
             **(
-                {
-                    "X-Dinkster-Frame-Index": str(rendition.frame_index),
-                    "X-Dinkster-Frame-Time": str(rendition.frame_time),
-                }
+                {"X-Dinkster-Frame-Index": str(rendition.frame_index)}
                 if rendition.frame_index is not None
+                else {}
+            ),
+            **(
+                {"X-Dinkster-Frame-Time": str(rendition.frame_time)}
+                if rendition.frame_time is not None
                 else {}
             ),
         },

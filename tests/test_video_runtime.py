@@ -570,7 +570,8 @@ def test_frame_rendition_selects_real_vfr_pictures_and_presentation_times() -> N
                 {"frame": selector, "offset": str(offset)}, value.meta.entries
             ),
         )
-        assert rendition.frame_index == expected
+        # A timestamp seek proves a picture and PTS, not an absolute ordinal.
+        assert rendition.frame_index == (None if selector == "5s" else expected)
         assert rendition.frame_time == ticks[expected] / 1000
         with Image.open(io.BytesIO(rendition.data)) as image:
             assert image.size == (1024, 31)

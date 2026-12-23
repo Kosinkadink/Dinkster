@@ -34,6 +34,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any, cast
 
 from .limits import MEDIA_HEADER_LIMIT, MEDIA_INLINE_LIMIT, MEDIA_MAX_ARRAY_SHARDS
+from .media_bytes import MediaBytes, MediaExtent, media_view
 from .media_edits import (
     MASK_INTERPRETATIONS,
     MEDIA_DEFAULT_WINDOW_BYTES,
@@ -293,7 +294,7 @@ def _is_v2_recipe_bytes(data: bytes | memoryview) -> bool:
     return prefix.startswith(_IMAGE_EDIT_PREFIX) or prefix.startswith(_MASK_EDIT_PREFIX)
 
 
-def _v2_magic_and_kind(data: bytes | memoryview) -> tuple[bytes, str]:
+def _v2_magic_and_kind(data: MediaBytes) -> tuple[bytes, str]:
     prefix = bytes(data[: len(IMAGE_EDIT_MAGIC)])
     if prefix.startswith(IMAGE_EDIT_MAGIC):
         return IMAGE_EDIT_MAGIC, "image"
@@ -460,7 +461,7 @@ def _encode_edited_media(obj: Any) -> bytes:
     return magic + struct.pack("<I", len(header_bytes)) + header_bytes + tail
 
 
-def _decode_edited_media(data: bytes | memoryview, *, expected_kind: str | None = None) -> Any:
+def _decode_edited_media(data: MediaBytes, *, expected_kind: str | None = None) -> Any:
     from .image_edits import (
         ArrayPixelSource,
         EditedImage,
@@ -510,7 +511,7 @@ def _decode_edited_media(data: bytes | memoryview, *, expected_kind: str | None 
     if header["kind"] != magic_kind:
         raise ValueError("media recipe kind does not match wire magic")
 
-    tail = memoryview(data)[header_prefix + header_len :]
+    tail = media_view(data, header_prefix + header_len)
     raw_src = header["source"]
     if not isinstance(raw_src, dict):
         raise ValueError("media recipe source must be an object")
@@ -642,7 +643,7 @@ def _decode_edited_media(data: bytes | memoryview, *, expected_kind: str | None 
             n = src_obj["inline_npy"]
             if type(n) is not int or n < 16 or n > MEDIA_INLINE_LIMIT or len(tail) != n:
                 raise ValueError("invalid inline_npy payload size")
-            hdr_shape, hdr_fortran, hdr_dtype, hdr_offset = read_npy_header(tail)
+            hdr_shape, hdr_fortran, hdr_dtype, hdr_offset = read_npy_header(bytes(tail[:10_032]))
             if (
                 hdr_shape != shape
                 or hdr_fortran != fortran_order
@@ -1180,6 +1181,14 @@ def image_encoded_meta(data: bytes | memoryview, *, mask: bool = False) -> dict[
         return meta
     shape, _, dtype, _, semantics = _encoded_parts(data)
     return image_array_encoded_meta(shape, dtype, semantics, mask=mask)
+
+
+def read_image_recipe(data: MediaExtent) -> tuple[object, dict[str, object]]:
+    """Use the portable recipe validator on caller-owned bounded read extents."""
+    edited = _decode_edited_media(data, expected_kind="image")
+    metadata = _edited_media_meta(edited, mask=False)
+    metadata[COST_META_KEY] = {"ram": len(data)}
+    return edited, metadata
 
 
 def image_array_encoded_meta(

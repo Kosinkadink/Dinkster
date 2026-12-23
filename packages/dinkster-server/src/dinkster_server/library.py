@@ -2209,6 +2209,7 @@ async def handle_asset_video(
     }
     if rendition.frame_index is not None:
         headers["X-Dinkster-Frame-Index"] = str(rendition.frame_index)
+    if rendition.frame_time is not None:
         headers["X-Dinkster-Frame-Time"] = str(rendition.frame_time)
     elif edits:
         headers["Vary"] = "Authorization, Accept"

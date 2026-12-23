@@ -31,7 +31,8 @@ pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux descripto
 
 @pytest.mark.parametrize("representation", ["file", "edited", "components"])
 def test_inspection_steps_keep_pixels_and_real_presentation_times(tmp_path, representation):
-    data = _source(patterned=True, timestamps=(0, 80, 310, 360, 920), container="matroska")
+    ticks = tuple(sum((80, 230, 50, 400)[j % 4] for j in range(i)) for i in range(90))
+    data = _source(patterned=True, timestamps=ticks, b_frames=2, container="matroska")
     vault = AssetVault(tmp_path / "vault")
     digest = digest_bytes(data)
     with vault.writer(digest) as writer:
@@ -49,7 +50,16 @@ def test_inspection_steps_keep_pixels_and_real_presentation_times(tmp_path, repr
     with closing(FrameInspection()) as inspection:
         # Forward continuation, reversal in and behind the window, and EOF
         # clamping must all select the same independent presentation oracle.
-        for selector, offset in (("0.30s", 1), ("2", 1), ("3", -1), ("2", -2), ("1", 99)):
+        for selector, offset in (
+            ("0.30s", 1),
+            ("8s", 1),
+            ("8s", -1),
+            ("8s", -8),
+            ("2", 1),
+            ("3", -1),
+            ("2", -2),
+            ("1", 99),
+        ):
             if selector.endswith("s"):
                 time = Fraction(selector[:-1])
                 base = max((i for i, (pts, _) in enumerate(pictures) if pts <= time), default=0)
@@ -59,7 +69,7 @@ def test_inspection_steps_keep_pixels_and_real_presentation_times(tmp_path, repr
             result = inspection.inspect(value, {"frame": selector, "offset": str(offset)})
             assert result is not None
             assert (result.frame_index, result.frame_time) == (
-                expected,
+                None if selector == "8s" and representation != "components" else expected,
                 float(pictures[expected][0]),
             )
             with (
@@ -212,8 +222,39 @@ def test_inspection_large_components_keep_pixels_without_copying_the_whole_video
         mapping.close()
 
 
-@pytest.mark.parametrize("compact", [False, True])
-def test_inspection_video_image_recipe_keeps_portable_metadata_and_pixels(compact):
+def test_inspection_full_size_png_keeps_room_after_decoding_history(tmp_path):
+    import av
+
+    pixels = np.random.default_rng(2878).integers(0, 256, (4, 1280, 2048, 3), dtype=np.uint8)
+    output = io.BytesIO()
+    with av.open(output, "w", format="matroska") as opened:
+        stream = opened.add_stream("ffv1", rate=30)
+        stream.width, stream.height, stream.pix_fmt = 2048, 1280, "bgr0"
+        stream.codec_context.thread_count = 2
+        for picture in pixels:
+            for packet in stream.encode(av.VideoFrame.from_ndarray(picture, "rgb24")):
+                opened.mux(packet)
+        for packet in stream.encode():
+            opened.mux(packet)
+    data = output.getvalue()
+    vault = AssetVault(tmp_path / "vault")
+    digest = digest_bytes(data)
+    with vault.writer(digest) as writer:
+        writer.write(data)
+        writer.commit()
+    value = video_from_source(AssetRef(digest, "noise.mkv", len(data), resolver=vault))
+    with closing(FrameInspection()) as inspection:
+        # Native look-behind pictures must leave room for a near-limit PNG in
+        # the same contained child, including after continuation and reversal.
+        for index in (2, 3, 2):
+            result = inspection.inspect(value, {"frame": str(index)}, source=True)
+            assert result is not None and result.frame_index == index
+            with Image.open(io.BytesIO(result.data)) as image:
+                np.testing.assert_array_equal(np.asarray(image), pixels[index])
+
+
+@pytest.mark.parametrize(("compact", "clips"), [(False, 1), (True, 1), (True, 96)])
+def test_inspection_video_image_recipe_keeps_portable_metadata_and_pixels(compact, clips):
     import struct
     import zlib
 
@@ -223,11 +264,33 @@ def test_inspection_video_image_recipe_keeps_portable_metadata_and_pixels(compac
     from dinkster_values.image_edits import EditedImage, VideoRecipeSource
     from dinkster_values.video_codec import decode_video, encode_video
 
-    source = video_from_source(_source(patterned=True))
+    if clips == 1:
+        source = video_from_source(_source(patterned=True))
+    else:
+        import av
+
+        output = io.BytesIO()
+        with av.open(output, "w", format="matroska") as opened:
+            stream = opened.add_stream("ffv1", rate=30)
+            stream.width, stream.height, stream.pix_fmt = 128, 128, "bgr0"
+            stream.codec_context.thread_count = 2
+            random = np.random.default_rng(2878)
+            for _ in range(3):
+                frame = av.VideoFrame.from_ndarray(
+                    random.integers(0, 256, (128, 128, 3), dtype=np.uint8), "rgb24"
+                )
+                for packet in stream.encode(frame):
+                    opened.mux(packet)
+            for packet in stream.encode():
+                opened.mux(packet)
+        source = video_from_source(output.getvalue())
+        source = edit_video(source, {"concat": [source] * (clips - 1)})
     source = edit_video(source, {"flip": {"horizontal": True, "vertical": False}})
-    images = EditedImage(VideoRecipeSource(source, source["probe"]["frame_count"]))
+    count = source["probe"]["frame_count"] * clips
+    images = EditedImage(VideoRecipeSource(source, count))
     value = assemble_video(images, fps=30)
-    expected = render_frame(value, {"frame": "1"})
+    parameters = {"frame": str(count - 2)}
+    expected = render_frame(value, parameters)
     data = encode_video(value)
     prefix = len(b"DINKSTER-VIDEO\x02")
     size = struct.unpack_from("<Q", data, prefix)[0]
@@ -246,14 +309,14 @@ def test_inspection_video_image_recipe_keeps_portable_metadata_and_pixels(compac
         )
 
     with closing(FrameInspection()) as inspection:
-        result = inspection.inspect(payload(), {"frame": "1"})
+        result = inspection.inspect(payload(), parameters)
         assert result is not None and result.data == expected.data
         del result
         # Private source identities must neither reject valid portable facts
         # nor allow a forged declaration to bypass ordinary validation.
         header["video"]["components"]["images"]["meta"]["shape"][2] += 1
         with pytest.raises(RenditionUnavailable):
-            inspection.inspect(payload(), {"frame": "1"})
+            inspection.inspect(payload(), parameters)
         assert inspection.credits.used == 0
 
 
