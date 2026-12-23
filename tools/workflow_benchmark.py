@@ -953,8 +953,8 @@ def parse_arguments(system: str, argv: Sequence[str] | None = None) -> argparse.
     parser.add_argument(
         "--ram-qualified-rolling-limit",
         action="store_true",
-        help="diagnostic: stop on pages written out by whether RAM was short; "
-        "the report does not validate",
+        help="diagnostic: stop on pages written out by whether RAM was short, and "
+        "below an available-RAM floor; the report does not validate",
     )
     parser.add_argument("--offline-check", action="store_true")
     args = parser.parse_args(argv)

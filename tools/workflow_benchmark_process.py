@@ -531,7 +531,9 @@ class MemorySampler:
                         "query_seconds": time.monotonic() - start,
                     }
                     output.write(json.dumps(row) + "\n")
-                    self.guard.observe(start, row["epoch_ns"], row["pressure"])
+                    self.guard.observe(
+                        start, row["epoch_ns"], row["pressure"], system["available_bytes"]
+                    )
                     if self.guard.stopped is not None and self.job_outstanding():
                         # The caller may be waiting on a server too starved to answer.
                         self.server.halt(0)

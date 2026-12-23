@@ -198,13 +198,18 @@ second request timeout when the server no longer answers.
 `--ram-qualified-rolling-limit` is a diagnostic form of the last limit, for
 finding out what follows pages written out while RAM is free. With it the
 16384 pages stop a run only when RAM reached 90% within the same 300 seconds,
-whether before the pages or after them while they still count; 65536 pages
-(256 MiB) within 300 seconds stop it whatever RAM read. The other limits and
-the admission rule are the same. The report records the rule under
-`memory.pressure_guard.ram_qualified_rolling` and never validates, so such a
-run cannot enter a comparison. The replay below takes the same flag. A monitor
-outside the benchmark that enforces the plain limit still stops such a run at
-16384 pages; give it the same rule with `PressureGuard(ram_qualified=True)`.
+whether before the pages or after them while they still count; 262144 pages
+(1 GiB) within 300 seconds stop it whatever RAM read. It also stops the run at
+once when a sample reads less than 2 GiB of RAM available, pages written or
+not. The other limits and the admission rule are the same. The report records
+the rule under `memory.pressure_guard.ram_qualified_rolling` and never
+validates, so such a run cannot enter a comparison; file validation replays
+the rule the report recorded. The replay below takes the same flag and needs
+each sample's `system.available_bytes`. A monitor outside the benchmark that
+enforces the plain limit still stops such a run at 16384 pages; give it the
+same rule with `PressureGuard(ram_qualified=True)` and pass each sample's
+available bytes as the fourth argument of `observe`, which refuses a sample
+without them.
 
 The limits are constants in `tools/workflow_benchmark_guard.py`, not options.
 Reports record them with the pages written out, the peak rolling volume and the
