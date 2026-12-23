@@ -18,7 +18,7 @@ from scripts.staging.assemble import identify, pages
 from scripts.staging.engine import INPUTS, editor_pin
 from scripts.staging.provenance import FRONTEND, ROLES, verify
 
-SEAL = {"commit": "3cf37ba53b2b8cb05cb4cc3f8770d26479d891f4", "run": 51238708647, "attempt": 1}
+SEAL = {"commit": "549ff994d01aa1be6bd74a88c06f56d1022cf2af", "run": 51250728956, "attempt": 1}
 PLAN = Path(__file__).with_name("selection.json").read_bytes()
 PREFIX = "snapshots/" + json.loads(PLAN)["producers"]["engine"]["version"] + "/"
 SEAL_FILES = ("staging.pub", "selection.proof.json", "selection.signed.json")

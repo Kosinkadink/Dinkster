@@ -1,23 +1,26 @@
-# Isolated development snapshot
+# Development release handoff
 
 Nothing here updates a channel or uses release signing keys. The reviewed
 `inputs.json` names the editor, private runtime and inference publishers.
 The paired engine job consumes the attested editor. Collect the ten wheels
 and four publisher bundles (`editor.json`, `runtime.json`, `engine.json`,
-and the PyPI provenance `inference.json`) in `inputs`. Use Python 3.12 with
+and `inference.json`) in `inputs`. The retained inference pin uses its PyPI
+publish proof; new dev tags use the release workflow's build attestation.
+Use Python 3.12 with
 the checkout's supervisor, pypi-attestations 0.0.32, sigstore 4.6.0 and
 botocore 1.45.7. Run from the repository root.
 
 1. `python -m scripts.staging.assemble inputs bases cache --engine engine.json`
    checks the independent producer identities, resolves the scoped lock and
    validates all pinned base manifests. Review `cache/selection.json` before
-   committing it to `scripts/staging/selection.json` on `dev-distribution-seal`.
+   committing it to `scripts/staging/selection.json` on `dev-transition-seal`.
 2. Pin the reviewed seal run, attempt and commit in `restore.py`. Place the
    resulting `staging.pub`, `selection.signed.json` and attestation bundle
    `selection.proof.json` in `cache`. Run `python -m scripts.staging.restore
    cache --handoff` offline. Independently confirm the printed SHA256 and
    inspect `python -I scripts/staging/upload.py cache SHA256` before upload.
-3. Only the authorized operator runs the same command with `--upload` in a
+3. **Stop until live approval.** The prefix is `dev/v1/`, not staging.
+   Only the authorized operator runs the same command with `--upload` in a
    trusted local terminal. Supply the account, existing releases bucket and
    R2 pair at the hidden prompts only. The helper derives separate 15-minute
    PutObject sessions locally, creates each exact key conditionally and checks
@@ -30,4 +33,16 @@ botocore 1.45.7. Run from the repository root.
    uses a new cache and disposable Python 3.14 environment. This replaces
    its packages. Repeat with `--offline` instead of `--cold ...` to replay
    retained proofs and verified wheels. Use only the checked `frontend.json`
-   with Desktop's `node scripts/prepare-frontend.mjs --staged-pin PATH`.
+   with Desktop's `node scripts/prepare-frontend.mjs --dev-pin PATH`.
+5. Download `supervisor-tools-release` and the build attestation for its
+   `tools-manifest.json` from the same engine run. Run `python -m
+   scripts.staging.candidate cache/transfer.json SHA256 tools tools.proof.json
+   bases candidate --minimum-desktop-version 0.2.9`. This reads every object
+   back into a new cache and validates the native tools and all base pins.
+   The local Nightly document is unsigned and cannot activate anything.
+6. Only after separate approval, use the trusted engine preview publication
+   path at the exact landed producer commit. Mirror `candidate/release` and
+   the paired tools first. Pass `--frontend candidate/frontend.json` and
+   `--tools tools` to `scripts.publish_environment_channel` for Nightly last.
+   Never promote a branch build as a landed tag. Rebuild and repeat verification
+   if the producer commit or ref changes. Keep the prior sealed selection.
