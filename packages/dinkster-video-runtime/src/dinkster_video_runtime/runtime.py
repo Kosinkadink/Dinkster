@@ -1160,67 +1160,134 @@ def iter_video_pixels(obj: object) -> Generator[tuple[Fraction, Any]]:
             )
 
 
+class VideoFrameCursor:
+    """Own one presentation iterator and its last two decoded pictures.
+
+    Callers must close the cursor before releasing its borrowed sources. A
+    read behind this window restarts the same timeline rather than inventing
+    an ordinal from a timestamp or retaining an offset-sized frame array.
+    """
+
+    def __init__(self, value: Mapping[str, object]) -> None:
+        self.value = value
+        temporal = has_temporal_edits(value)
+        self.convert = deferred_frame_converter(value) if temporal else None
+        self.plan = [] if temporal else _plan(value)
+        self.encoded = len(self.plan) == 1 and "source" in self.plan[0].value
+        self.frames: Generator[tuple[Fraction, Any]] | None = None
+        self.recent: list[tuple[int, Fraction, Any]] = []
+        self.exhausted = False
+        self.count = 0
+
+    def close(self) -> None:
+        if self.frames is not None:
+            self.frames.close()
+            self.frames = None
+        self.recent.clear()
+        self.count = 0
+        self.exhausted = False
+
+    def _next(self) -> bool:
+        check_media_work()
+        if self.exhausted:
+            return False
+        if self.frames is None:
+            if self.convert is not None:
+                self.frames = deferred_frame_pixels(self.value)
+            elif self.encoded:
+                self.frames = _video_frames(self.plan, transform_pixels=False)
+            else:
+                self.frames = iter_video_pixels(self.value)
+        try:
+            timestamp, item = next(self.frames)
+        except StopIteration:
+            self.exhausted = True
+            return False
+        self.recent.append(
+            (
+                self.count,
+                timestamp,
+                item if self.encoded or self.convert is not None else item.copy(),
+            )
+        )
+        self.count += 1
+        if len(self.recent) > 2:
+            del self.recent[0]
+        return True
+
+    def _ordinal(self, index: int) -> tuple[int, Fraction, Any] | None:
+        if self.recent and index < self.recent[0][0]:
+            self.close()
+        while self.count <= index and self._next():
+            pass
+        return next((frame for frame in self.recent if frame[0] == index), None)
+
+    def locate(
+        self, target: int | None, time: Fraction | None, offset: int = 0
+    ) -> tuple[int, Fraction, Any] | None:
+        check_media_work()
+        if target is not None:
+            base = self._ordinal(target)
+            if base is None and self.recent:
+                raise InvalidRenditionRequest("frame is outside the video's source frames")
+        else:
+            assert time is not None
+            if self.recent and self.recent[0][0] and float(self.recent[0][1]) > float(time):
+                self.close()
+            if not self.recent:
+                self._next()
+            while self.recent and float(self.recent[-1][1]) <= float(time) and self._next():
+                pass
+            base = next(
+                (frame for frame in reversed(self.recent) if float(frame[1]) <= float(time)),
+                self.recent[0] if self.recent else None,
+            )
+        if base is None:
+            return None
+        destination = max(0, base[0] + offset)
+        selected = self._ordinal(destination)
+        if selected is None:
+            # Only a valid relative base reaches this clamp. Bare invalid
+            # ordinals were rejected above, even when an offset points back.
+            selected = self.recent[-1]
+        check_media_work()
+        return selected
+
+    def pixels(
+        self, selected: tuple[int, Fraction, Any] | None
+    ) -> tuple[int, Fraction, Any] | None:
+        import numpy as np
+
+        if selected is None:
+            return None
+        check_media_work()
+        index, timestamp, frame = selected
+        if self.convert is not None:
+            frame = self.convert(frame)
+        elif self.encoded:
+            segment = self.plan[0]
+            probe = mapping(segment.value["probe"], "probe")
+            depth = int(cast(int, probe["bit_depth"]) or 8)
+            if segment.spatial or probe["rotation"]:
+                frame = _FrameTransform(segment, depth).apply(frame)
+            if not isinstance(frame, np.ndarray):
+                frame = _pixels(frame, depth, bool(probe["alpha"]))
+        return index, timestamp, image_input(cast(object, frame))
+
+    def select(
+        self, target: int | None, time: Fraction | None, offset: int = 0
+    ) -> tuple[int, Fraction, Any] | None:
+        return self.pixels(self.locate(target, time, offset))
+
+
 def select_video_pixels(
     value: Mapping[str, object], target: int | None, time: Fraction | None, offset: int = 0
 ) -> tuple[int, Fraction, Any] | None:
-    """Keep the selected decoded picture until its presentation interval is known."""
-    import numpy as np
-
-    temporal = has_temporal_edits(value)
-    convert = deferred_frame_converter(value) if temporal else None
-    plan = [] if temporal else _plan(value)
-    encoded = len(plan) == 1 and "source" in plan[0].value
-    if convert is not None:
-        stream = deferred_frame_pixels(value)
-    elif encoded:
-        stream = _video_frames(plan, transform_pixels=False)
-    else:
-        stream = iter_video_pixels(value)
-    selected = previous = None
-    base = None
-    destination = None
-    with closing(stream) as frames:
-        for index, (timestamp, item) in enumerate(frames):
-            check_media_work()
-            if base is None:
-                if time is not None and float(timestamp) > float(time) and selected is not None:
-                    base = selected[0]
-                elif target is not None and index == target:
-                    base = target
-                if base is not None:
-                    destination = max(0, base + offset)
-                    if selected is not None and destination <= selected[0]:
-                        break
-            previous = selected
-            selected = (index, timestamp, item if encoded or convert is not None else item.copy())
-            if destination is not None and index >= destination:
-                break
-    check_media_work()
-    if selected is not None:
-        if target is not None and base is None:
-            raise InvalidRenditionRequest("frame is outside the video's source frames")
-        destination = max(0, (selected[0] if base is None else base) + offset)
-        if destination < selected[0]:
-            if previous is not None and previous[0] == destination:
-                selected = previous
-            else:
-                # Large reverse shifts need another bounded scan, not an
-                # offset-sized array of native frames. Adjacent steps use the
-                # previous picture retained by this request only.
-                return select_video_pixels(value, destination, None)
-    if (not encoded and convert is None) or selected is None:
-        return selected
-    index, timestamp, frame = selected
-    if convert is not None:
-        return index, timestamp, image_input(cast(object, convert(frame)))
-    segment = plan[0]
-    probe = mapping(segment.value["probe"], "probe")
-    depth = int(cast(int, probe["bit_depth"]) or 8)
-    if segment.spatial or probe["rotation"]:
-        frame = _FrameTransform(segment, depth).apply(frame)
-    if not isinstance(frame, np.ndarray):
-        frame = _pixels(frame, depth, bool(probe["alpha"]))
-    return index, timestamp, image_input(cast(object, frame))
+    """Select a picture without retaining a decoder beyond this read."""
+    with closing(VideoFrameCursor(value)) as cursor:
+        selected = cursor.locate(target, time, offset)
+    # One-shot reads release codec threads before starting color conversion.
+    return cursor.pixels(selected)
 
 
 def iter_video_audio(obj: object, index: int = 0) -> Generator[tuple[Fraction, Any]]:
