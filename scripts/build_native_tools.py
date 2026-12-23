@@ -37,7 +37,7 @@ def build(environments: Path, supervisor_wheel: Path, output: Path, uv: str = "u
                     "--locked",
                     "--project",
                     str(environments),
-                    "--group",
+                    "--only-group",
                     "sqlite-build",
                     "python",
                     str(environments / "windows_sqlite.py"),

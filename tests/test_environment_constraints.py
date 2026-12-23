@@ -29,6 +29,19 @@ def _base(version: str = "2.14.1+cpu") -> dict[str, object]:
     }
 
 
+def test_local_base_compares_only_native_machine_pins():
+    engine = (
+        'torch==2.14.1 ; platform_machine != "other" --hash=sha256:' + "a" * 64 + "\n"
+        'torch==99.0 ; platform_machine == "other" --hash=sha256:' + "c" * 64 + "\n"
+    )
+    assert (
+        effective_constraints(engine, _base())
+        == "torch==2.14.1+cpu --hash=sha256:" + "b" * 64 + "\n"
+    )
+    with pytest.raises(EnvironmentError, match="disagrees with engine lock"):
+        effective_constraints(engine.replace("2.14.1", "2.13.0"), _base())
+
+
 def test_cpu_replaces_cuda_closure_and_keeps_unrelated_markers_and_all_hashes():
     engine = (
         "torch==2.14.1 --hash=sha256:" + "a" * 64 + "\n"

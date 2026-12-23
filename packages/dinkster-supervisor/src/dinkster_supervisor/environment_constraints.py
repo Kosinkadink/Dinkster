@@ -349,9 +349,11 @@ def effective_constraints(
         hashes.setdefault(name, set()).update(_HASH.findall(line))
         try:
             version = Version(pins[0].version)
+            # Contributor exports carry pins for other machines. Published locks
+            # already target one platform and must match every supplied row.
             if (
-                requirement.marker is None
-                or (interfaces is None and (not custom or name != "torch"))
+                strict
+                or requirement.marker is None
                 or requirement.marker.evaluate(marker_environment)
             ):
                 locked.setdefault(name, set()).add(version)
