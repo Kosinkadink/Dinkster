@@ -5,12 +5,21 @@ from __future__ import annotations
 import io
 import math
 import struct
-from collections.abc import Callable, Mapping
+import zlib
+from collections.abc import Callable, Generator, Mapping
 from dataclasses import replace
 from typing import Any, BinaryIO, cast
 
 from blake3 import blake3
-from dinkster_values.image_codec import borrow_image_array, media_semantics
+from dinkster_values.image_codec import (
+    IMAGE_COMPACT_MAGIC,
+    borrow_image_array,
+    compact_image_size,
+    image_array_encoded_meta,
+    image_encoded_meta,
+    media_semantics,
+    read_image_array_parts,
+)
 from dinkster_values.image_edits import ArrayPixelSource, EditedImage, EditedMedia
 from dinkster_values.media_work import check_media_work
 from dinkster_values.storage import storage_dtype
@@ -96,13 +105,111 @@ class ComponentBuffer:
         return io.BufferedReader(SliceReader(self.size, self.read))
 
 
+class CompactComponentBuffer(ComponentBuffer):
+    """Validate the complete compact stream, retaining only one read window."""
+
+    def __init__(
+        self, encoded: memoryview, buffers: dict[str, ComponentBuffer], check: Callable[[], None]
+    ) -> None:
+        self.encoded = encoded
+        self.check_work = check
+        self.buffers = buffers
+        self.aliases: list[ComponentBuffer] = []
+        self.header = b""
+        size = compact_image_size(encoded)
+        assert size is not None
+        self.size = size
+        self.cursor: Generator[bytes] | None = None
+        self.chunk = b""
+        self.position = 0
+        self.chunk_offset = 0
+        self.digest = self.identity()
+        shape, fortran, dtype, offset, semantics = read_image_array_parts(self.read, self.size)
+        self.metadata = image_array_encoded_meta(shape, dtype, semantics)
+        self.parts = shape, fortran, dtype, offset, semantics
+        self.reset()
+
+    def reset(self) -> None:
+        if self.cursor is not None:
+            self.cursor.close()
+        self.cursor = None
+        self.chunk = b""
+        self.position = self.chunk_offset = 0
+
+    def chunks(self) -> Generator[bytes]:
+        assert self.encoded is not None
+        decoder = zlib.decompressobj()
+        position = len(IMAGE_COMPACT_MAGIC) + 8
+        total = 0
+        pending: bytes | memoryview = b""
+        while True:
+            self.check_work()
+            if not pending and position < len(self.encoded):
+                pending = self.encoded[position : position + 64 * 1024]
+                position += len(pending)
+            try:
+                chunk = decoder.decompress(pending, SLICE_BYTES)
+            except zlib.error as error:
+                raise ValueError("invalid compact media stream") from error
+            pending = decoder.unconsumed_tail
+            total += len(chunk)
+            if total > self.size:
+                raise ValueError("compact media payload length mismatch")
+            if chunk:
+                yield chunk
+            if decoder.eof:
+                if (
+                    decoder.unused_data
+                    or pending
+                    or position != len(self.encoded)
+                    or total != self.size
+                ):
+                    raise ValueError("compact media payload length mismatch")
+                return
+            if not chunk and not pending and position == len(self.encoded):
+                raise ValueError("compact media payload length mismatch")
+
+    def identity(self) -> str:
+        digest = blake3()
+        for chunk in self.chunks():
+            digest.update(chunk)
+        return "blake3:" + digest.hexdigest()
+
+    def read(self, offset: int, size: int) -> bytes:
+        if type(offset) is not int or type(size) is not int:
+            raise ValueError("component extent requires integer bounds")
+        if offset < 0 or size < 0 or size > SLICE_BYTES or offset + size > self.size:
+            raise ValueError("component read exceeds its admitted byte extent")
+        self.check_work()
+        # Only one compact input owns inflater state or a retained output chunk.
+        for other in self.buffers.values():
+            if isinstance(other, CompactComponentBuffer) and other is not self:
+                other.reset()
+        if offset < self.position:
+            self.reset()
+        if self.cursor is None:
+            self.cursor = self.chunks()
+        result = bytearray()
+        end = offset + size
+        while self.position < end:
+            if self.chunk_offset == len(self.chunk):
+                self.chunk = next(self.cursor)
+                self.chunk_offset = 0
+            count = min(len(self.chunk) - self.chunk_offset, end - self.position)
+            skip = min(count, max(0, offset - self.position))
+            result.extend(self.chunk[self.chunk_offset + skip : self.chunk_offset + count])
+            self.position += count
+            self.chunk_offset += count
+        return bytes(result)
+
+
 def _retain(buffer: ComponentBuffer, buffers: dict[str, ComponentBuffer]) -> ComponentBuffer:
     existing = buffers.get(buffer.digest)
     if existing is None:
         buffers[buffer.digest] = buffer
     else:
         existing.aliases.append(buffer)
-    return buffer
+    return existing if existing is not None else buffer
 
 
 def materialize_component(
@@ -112,7 +219,36 @@ def materialize_component(
     check: Callable[[], None],
 ) -> object:
     """Borrow validated codec storage while the snapshot owns its input lease."""
-    if kind == "images":
+    if kind in ("images", "images-meta"):
+        if bytes(data[: len(IMAGE_COMPACT_MAGIC)]) == IMAGE_COMPACT_MAGIC:
+            buffer = next(
+                (
+                    item
+                    for stored in buffers.values()
+                    for item in (stored, *stored.aliases)
+                    if isinstance(item, CompactComponentBuffer) and item.encoded is data
+                ),
+                None,
+            )
+            if buffer is None:
+                buffer = CompactComponentBuffer(data, buffers, check)
+                _retain(buffer, buffers)
+            if kind == "images-meta":
+                return buffer.metadata
+            shape, fortran, dtype, offset, semantics = buffer.parts
+            return EditedImage(
+                source=ArrayPixelSource(
+                    shape=shape,
+                    storage_dtype=cast(str, buffer.metadata["storage_dtype"]),
+                    dtype=str(dtype),
+                    asset=buffers[buffer.digest],
+                    data_offset=offset,
+                    fortran_order=fortran,
+                ),
+                semantics=semantics,
+            )
+        if kind == "images-meta":
+            return image_encoded_meta(data)
         return borrow_image_array(data)
     if kind == "audio":
         from dinkster_values.audio_codec import decode_audio

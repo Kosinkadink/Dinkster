@@ -398,7 +398,7 @@ from .lookups import (
     recorded_asset_kinds,
 )
 from .machines import MachineTrustStore, add_machine_routes
-from .media_reads import INSPECTION_KEY, MediaRead, read_media, read_video_payload
+from .media_reads import INSPECTION_KEY, MediaRead, media_body, read_media, read_video_payload
 from .pack_functions import PackFunctionDispatch, install_pack_functions
 from .pack_settings import PackSettingsStore
 from .pack_surfaces import FrontendModuleRead, PackRouteDispatch, install_pack_surfaces
@@ -4284,7 +4284,7 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Respon
             },
         )
     return web.Response(
-        body=rendition.data,
+        body=media_body(request, rendition.data),
         content_type=rendition.mime,
         headers={
             "ETag": f'"{etag_value}"',

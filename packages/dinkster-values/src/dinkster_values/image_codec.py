@@ -709,23 +709,32 @@ def encode_image_array_compact(obj: object) -> bytes:
 
 
 def _unwrap_compact_image_bytes(data: bytes | memoryview) -> bytes | memoryview:
+    expected_len = compact_image_size(data)
+    if expected_len is None:
+        return data
     header_len = len(IMAGE_COMPACT_MAGIC) + 8
-    if len(data) < len(IMAGE_COMPACT_MAGIC):
-        return data
-    prefix = bytes(data[: len(IMAGE_COMPACT_MAGIC)])
-    if prefix != IMAGE_COMPACT_MAGIC:
-        return data
-    if len(data) < header_len:
-        raise ValueError("truncated compact media payload header")
-    expected_len = struct.unpack("<Q", bytes(data[len(IMAGE_COMPACT_MAGIC) : header_len]))[0]
-    if expected_len > _COMPACT_MAX_BYTES:
-        raise ValueError("compact media payload exceeds decompression limit")
     decompressor = zlib.decompressobj()
     # flush() would inflate any remaining input without the output bound.
     out = decompressor.decompress(data[header_len:], max_length=expected_len + 1)
     if not decompressor.eof or decompressor.unused_data or len(out) != expected_len:
         raise ValueError("compact media payload length mismatch")
     return out
+
+
+def compact_image_size(data: bytes | memoryview) -> int | None:
+    """Validate the compact envelope without allocating its expanded payload."""
+    if len(data) < len(IMAGE_COMPACT_MAGIC):
+        return None
+    prefix = bytes(data[: len(IMAGE_COMPACT_MAGIC)])
+    if prefix != IMAGE_COMPACT_MAGIC:
+        return None
+    header_len = len(IMAGE_COMPACT_MAGIC) + 8
+    if len(data) < header_len:
+        raise ValueError("truncated compact media payload header")
+    expected_len = struct.unpack("<Q", bytes(data[len(IMAGE_COMPACT_MAGIC) : header_len]))[0]
+    if expected_len > _COMPACT_MAX_BYTES:
+        raise ValueError("compact media payload exceeds decompression limit")
+    return expected_len
 
 
 class _HeaderCapture:
@@ -845,13 +854,20 @@ _array_header = read_npy_header
 def _encoded_parts(
     data: bytes | memoryview,
 ) -> tuple[tuple[int, ...], bool, Any, int, dict[str, object]]:
-    shape, fortran, dtype, offset = _array_header(data)
+    return read_image_array_parts(lambda start, size: data[start : start + size], len(data))
+
+
+def read_image_array_parts(
+    read: Callable[[int, int], bytes | memoryview], size: int
+) -> tuple[tuple[int, ...], bool, Any, int, dict[str, object]]:
+    """Validate array extents and semantics without materializing pixel storage."""
+    shape, fortran, dtype, offset = _array_header(read(0, min(size, 10_032)))
     end = offset + math.prod(shape) * int(dtype.itemsize)
-    if end > len(data):
+    if end > size:
         raise ValueError("media array dimensions exceed its payload")
-    if len(data) - end > _MEDIA_LIMIT + len(_MEDIA_MAGIC) + 4:
+    if size - end > _MEDIA_LIMIT + len(_MEDIA_MAGIC) + 4:
         raise ValueError("media metadata exceeds its budget")
-    trailer = bytes(data[end:])
+    trailer = bytes(read(end, size - end))
     if not trailer:
         return shape, fortran, dtype, offset, {}
     header_size = len(_MEDIA_MAGIC) + 4
@@ -1163,6 +1179,13 @@ def image_encoded_meta(data: bytes | memoryview, *, mask: bool = False) -> dict[
         meta[COST_META_KEY] = {"ram": len(data)}
         return meta
     shape, _, dtype, _, semantics = _encoded_parts(data)
+    return image_array_encoded_meta(shape, dtype, semantics, mask=mask)
+
+
+def image_array_encoded_meta(
+    shape: tuple[int, ...], dtype: Any, semantics: Mapping[str, object], *, mask: bool = False
+) -> dict[str, object]:
+    """Describe validated storage identically for contiguous and bounded readers."""
     kind = storage_dtype(_numpy().empty(0, dtype=dtype))
     return {
         **_array_meta(shape, "float32" if kind == "bf16" else str(dtype), semantics, mask=mask),
@@ -1501,7 +1524,11 @@ def render_image_png(obj: object, parameters: Mapping[str, str] | None = None) -
         color_type = 6  # RGBA
     else:
         raise ValueError(f"cannot render shape {array.shape} as PNG")
-    pixels = np.rint(np.clip(array, 0.0, 1.0) * 255.0).astype(np.uint8)  # pyright: ignore[reportUnknownMemberType]
+    scaled = np.clip(array, 0.0, 1.0)
+    np.multiply(scaled, 255.0, out=scaled)
+    np.rint(scaled, out=scaled)
+    pixels = scaled.astype(np.uint8)
+    del scaled
     height, width = pixels.shape[0], pixels.shape[1]
     if height < 1 or width < 1:
         raise ValueError(f"cannot render shape {array.shape} as PNG")

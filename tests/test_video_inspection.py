@@ -144,7 +144,7 @@ def test_inspection_execution_barrier_releases_child_and_refuses_new_work():
 
 
 @pytest.mark.parametrize("frames", [3, 12])
-@pytest.mark.parametrize("representation", ["object", "mapped"])
+@pytest.mark.parametrize("representation", ["object", "mapped", "compact"])
 def test_inspection_large_components_keep_pixels_without_copying_the_whole_video(
     frames, representation
 ):
@@ -167,12 +167,25 @@ def test_inspection_large_components_keep_pixels_without_copying_the_whole_video
     parameters = {"frame": "1"}
     expected = render_frame(value, parameters)
     mapping = None
-    if representation == "mapped":
+    if representation != "object":
         if frames == 3:
             value = assemble_video(np.asfortranarray(images), fps=30)
         value = edit_video(value, {"flip": {"horizontal": True, "vertical": False}})
         expected = render_frame(value, parameters)
         data = encode_video(value)
+        if representation == "compact":
+            import struct
+
+            from dinkster_values.image_codec import encode_image_array_compact
+
+            prefix = len(b"DINKSTER-VIDEO\x02")
+            size = struct.unpack_from("<Q", data, prefix)[0]
+            header = json.loads(data[prefix + 8 : prefix + 8 + size])
+            compact = encode_image_array_compact(value["components"]["images"])
+            assert len(header["chunks"]) == 1
+            header["chunks"] = [len(compact)]
+            wire = json.dumps(header, separators=(",", ":")).encode()
+            data = data[:prefix] + struct.pack("<Q", len(wire)) + wire + compact
         mapping = mmap.mmap(-1, len(data))
         mapping[:] = data
         value = EncodedPayload.from_buffer(
@@ -201,6 +214,7 @@ def test_inspection_large_components_keep_pixels_without_copying_the_whole_video
 
 def test_inspection_concurrent_worker_reads_share_one_parent_copy_budget():
     import asyncio
+    import gc
     import mmap
     import tracemalloc
     from threading import Barrier
@@ -210,7 +224,7 @@ def test_inspection_concurrent_worker_reads_share_one_parent_copy_budget():
     from dinkster_values.builtin_types import VIDEO_TYPE
     from dinkster_values.video_codec import decode_video, encode_video
 
-    images = np.random.default_rng(2878).integers(0, 256, (12, 1080, 1920, 3), dtype=np.uint8)
+    images = np.random.default_rng(2878).integers(0, 256, (12, 1280, 2048, 3), dtype=np.uint8)
     value = assemble_video(images, fps=30)
     expected = render_source_frame(value, {"frame": "7"})
     encoded = encode_video(value)
@@ -254,15 +268,20 @@ def test_inspection_concurrent_worker_reads_share_one_parent_copy_budget():
 
             tracemalloc.start()
             try:
-                results = await asyncio.gather(*(asyncio.to_thread(request) for _ in range(8)))
+                # Completed readers release their storage before later ones
+                # can consume the same finite response budget.
+                for completed in asyncio.as_completed(asyncio.to_thread(request) for _ in range(8)):
+                    result = await completed
+                    assert result is not None and result.frame_index == 7
+                    assert result.data == expected.data
+                    del result, completed
                 assert tracemalloc.get_traced_memory()[1] < 64 * 1024 * 1024
             finally:
                 tracemalloc.stop()
             assert active == 0 and peak == 1 and reads == 8
             assert payload.is_deferred_unmaterialized
-            for result in results:
-                assert result is not None and result.frame_index == 7
-                assert result.data == expected.data
+            gc.collect()
+            assert inspection.credits.used == 0
         mapping.close()
 
     asyncio.run(scenario())

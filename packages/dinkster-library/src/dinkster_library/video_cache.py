@@ -13,7 +13,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from dinkster_store.primitives import atomic_write, lock_file, read_bytes, read_text
+from dinkster_store.primitives import atomic_write, lock_file, open_read, read_bytes, read_text
 
 from .asset_identity import digest_bytes, require_digest
 
@@ -58,6 +58,7 @@ class VideoCache:
 
     def read(self, key: str) -> Rendition | None:
         from dinkster_values.registry import Rendition
+        from dinkster_video_runtime.renditions import frame_png_reader
 
         target = self.path(key)
         try:
@@ -80,7 +81,13 @@ class VideoCache:
                     target = self.path(f"frame-{index}")
                     if target.is_symlink():
                         return None
-                result = Rendition("frame", "image/png", read_bytes(target), index, timing["time"])
+                reader = frame_png_reader.get()
+                if reader is None:
+                    data = read_bytes(target)
+                else:
+                    with open_read(target, "rb", buffering=0) as handle:
+                        data = reader(handle)
+                result = Rendition("frame", "image/png", data, index, timing["time"])
                 with suppress(OSError):
                     os.utime(sidecar, follow_symlinks=False)
             with suppress(OSError):

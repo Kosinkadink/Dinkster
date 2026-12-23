@@ -40,7 +40,12 @@ from dinkster_values.video_codec import (
     video_meta,
 )
 
-from .inspection_buffers import ComponentBuffer, SliceReader, materialize_component, prepare_components
+from .inspection_buffers import (
+    ComponentBuffer,
+    SliceReader,
+    materialize_component,
+    prepare_components,
+)
 
 SNAPSHOT_BYTES = 8 * 1024 * 1024
 SOURCE_LIMIT = 128
@@ -117,6 +122,17 @@ class InspectionSnapshot:
                         return
                     if len(self.sources) >= SOURCE_LIMIT:
                         raise InspectionTooLarge("too many inspection sources")
+                    # The parent leases descriptors, not read-ahead buffers.
+                    # Reopen the admitted inode without following a host path.
+                    raw = open_read(f"/proc/self/fd/{handle.fileno()}", "rb", buffering=0)
+                    try:
+                        if _fingerprint(raw.fileno()) != fp:
+                            raise ValueError("inspection descriptor was rebound")
+                    except BaseException:
+                        raw.close()
+                        raise
+                    handle.close()
+                    handle = raw
                     self.resources.enter_context(handle)
                     self.sources[digest] = handle, wire, fp
                 except BaseException:

@@ -8,10 +8,10 @@ import select
 import struct
 import subprocess
 import sys
-from collections.abc import Callable, Mapping
-from contextlib import AbstractContextManager, nullcontext
-from threading import Lock, Timer
-from typing import Any
+from collections.abc import Callable, Generator, Mapping
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from threading import Condition, Lock, Timer
+from typing import Any, BinaryIO
 
 from dinkster_values.media_work import check_media_work
 from dinkster_values.registry import InvalidRenditionRequest, Rendition, RenditionUnavailable
@@ -26,11 +26,60 @@ from dinkster_video_runtime.inspection_worker import main
 main()
 """
 _RESPONSE_BYTES = 8 * 1024 * 1024
+_WORK_BYTES = 40 * 1024 * 1024
+
+
+class _Credits:
+    def __init__(self) -> None:
+        self.changed = Condition()
+        self.used = 0
+        self.peak = 0
+
+    def acquire(self, size: int) -> _Reservation | None:
+        with self.changed:
+            if self.used + size > 64 * 1024 * 1024:
+                return None
+            self.used += size
+            self.peak = max(self.peak, self.used)
+            return _Reservation(self, size)
+
+
+class _Reservation:
+    def __init__(self, credits: _Credits, size: int) -> None:
+        self.credits = credits
+        self.size = size
+
+    def split(self, size: int) -> _Reservation:
+        if not 0 <= size <= self.size:
+            raise ValueError("inspection allocation exceeds its reservation")
+        self.size -= size
+        return _Reservation(self.credits, size)
+
+    def close(self) -> None:
+        with self.credits.changed:
+            self.credits.used -= self.size
+            self.size = 0
+            self.credits.changed.notify_all()
+
+
+class InspectionPNG(bytes):
+    """One immutable PNG allocation, charged until its last alias disappears."""
+
+    reservation: _Reservation
+
+    def __new__(cls, data: bytearray, reservation: _Reservation) -> InspectionPNG:
+        result = super().__new__(cls, data)
+        result.reservation = reservation
+        return result
+
+    def __del__(self) -> None:
+        self.reservation.close()
 
 
 class _Session:
-    def __init__(self, snapshot: InspectionSnapshot) -> None:
+    def __init__(self, snapshot: InspectionSnapshot, reservation: _Reservation) -> None:
         self.snapshot = snapshot
+        self.reservation = reservation
         self.stopping = Lock()
         self.sequence = 0
         self.process = subprocess.Popen(
@@ -59,6 +108,7 @@ class _Session:
         # Disposal holds the caller gate as well: a parent slice read may
         # still own the buffer after a concurrent pause has stopped the child.
         self.snapshot.close()
+        self.reservation.close()
         if self.process.stdin is not None:
             self.process.stdin.close()
         if self.process.stdout is not None:
@@ -79,6 +129,7 @@ class FrameInspection:
         self.source_owner = source_owner
         self.serial = Lock()
         self.state = Lock()
+        self.credits = _Credits()
         self.session: _Session | None = None
         self.waiters = 0
         self.paused = 0
@@ -109,7 +160,7 @@ class FrameInspection:
         self._write(handle.fileno(), struct.pack("!I", len(data)))
         self._write(handle.fileno(), data)
 
-    def _read(self, fd: int, size: int) -> bytes:
+    def _read(self, fd: int, size: int, work: _Reservation | None = None) -> bytes:
         result = bytearray()
         while len(result) < size:
             self._check()
@@ -118,15 +169,22 @@ class FrameInspection:
                 if not chunk:
                     raise EOFError("inspection child closed")
                 result.extend(chunk)
-        return bytes(result)
+        if work is None:
+            return bytes(result)
+        reservation = work.split(size)
+        try:
+            return InspectionPNG(result, reservation)
+        except BaseException:
+            reservation.close()
+            raise
 
-    def _receive(self, session: _Session, limit: int) -> bytes:
+    def _receive(self, session: _Session, limit: int, work: _Reservation | None = None) -> bytes:
         handle = session.process.stdout
         assert handle is not None
         size = struct.unpack("!I", self._read(handle.fileno(), 4))[0]
         if size > limit:
             raise ValueError("inspection response exceeds its budget")
-        return self._read(handle.fileno(), size)
+        return self._read(handle.fileno(), size, work)
 
     def _metadata(self, session: _Session) -> dict[str, Any]:
         while True:
@@ -141,6 +199,82 @@ class FrameInspection:
             self._check()
             self._send(session, buffer.read(metadata["offset"], metadata["size"]))
 
+    @contextmanager
+    def _admit(self) -> Generator[_Reservation]:
+        self._check()
+        with self.state:
+            if self.waiters >= 8:
+                raise RenditionUnavailable("frame inspection is busy")
+            self.waiters += 1
+        acquired = False
+        work: _Reservation | None = None
+        try:
+            while not self.serial.acquire(timeout=0.02):
+                self._check()
+            acquired = True
+            self._check()
+            # Reserve the maximum input, receive-copy and parser scratch set
+            # before fetching or allocating. Retained PNGs keep their own
+            # split credits, including after they leave this method.
+            while work is None:
+                self._check()
+                work = self.credits.acquire(_WORK_BYTES)
+                if work is not None:
+                    break
+                # A slow HTTP reader may hold credits, never decoder/source
+                # ownership. Execution can preempt this wait without it.
+                if self.session is not None:
+                    self.session.dispose()
+                    self.session = None
+                with self.credits.changed:
+                    self.credits.changed.wait(timeout=0.02)
+            with self.state:
+                self.activity += 1
+                if self.idle is not None:
+                    self.idle.cancel()
+                    self.idle = None
+            yield work
+        finally:
+            if work is not None:
+                work.close()
+            if acquired:
+                # Component leases end with the request, never the idle cursor.
+                if self.session is not None and self.session.snapshot.buffers:
+                    self.session.dispose()
+                    self.session = None
+                with self.state:
+                    if self.session is not None and not self.paused and not self.closed:
+                        self.idle = Timer(2.0, self._expire, args=(self.activity,))
+                        self.idle.daemon = True
+                        self.idle.start()
+                self.serial.release()
+            with self.state:
+                self.waiters -= 1
+
+    def read_png(self, handle: BinaryIO) -> bytes:
+        """Charge cached pictures through the same gate as decoded pictures."""
+        with self._admit() as work:
+            size = os.fstat(handle.fileno()).st_size
+            if not 0 <= size <= _RESPONSE_BYTES:
+                raise ValueError("cached inspection response exceeds its budget")
+            result = bytearray(size)
+            with memoryview(result) as view:
+                position = 0
+                while position < size:
+                    self._check()
+                    chunk = handle.read(min(size - position, 64 * 1024))
+                    if not chunk:
+                        raise ValueError("cached inspection response was truncated")
+                    view[position : position + len(chunk)] = chunk
+                    position += len(chunk)
+            self._check()
+            reservation = work.split(size)
+            try:
+                return InspectionPNG(result, reservation)
+            except BaseException:
+                reservation.close()
+                raise
+
     def inspect(
         self,
         obj: object,
@@ -152,23 +286,20 @@ class FrameInspection:
     ) -> Rendition | None:
         if not self.supported:
             return None
-        self._check()
-        with self.state:
-            if self.waiters >= 8:
-                raise RenditionUnavailable("frame inspection is busy")
-            self.waiters += 1
-        acquired = False
+        with self._admit() as work:
+            return self._inspect(obj, parameters, source, ownership, resolve, work)
+
+    def _inspect(
+        self,
+        obj: object,
+        parameters: Mapping[str, str],
+        source: bool,
+        ownership: str,
+        resolve: Callable[[Callable[[], None]], AbstractContextManager[object]] | None,
+        work: _Reservation,
+    ) -> Rendition:
         snapshot: InspectionSnapshot | None = None
         try:
-            while not self.serial.acquire(timeout=0.02):
-                self._check()
-            acquired = True
-            self._check()
-            with self.state:
-                self.activity += 1
-                if self.idle is not None:
-                    self.idle.cancel()
-                    self.idle = None
             try:
                 snapshot = InspectionSnapshot(
                     obj, self.source_owner(), ownership, self._check, resolve
@@ -187,7 +318,12 @@ class FrameInspection:
                 with self.state:
                     if self.paused or self.closed:
                         raise RenditionUnavailable("execution takes priority over frame inspection")
-                    self.session = session = _Session(snapshot)
+                    retained = work.split(len(snapshot.header) + len(snapshot.payload))
+                    try:
+                        self.session = session = _Session(snapshot, retained)
+                    except BaseException:
+                        retained.close()
+                        raise
                     snapshot = None
                 self._send(session, session.snapshot.header)
                 self._send(session, session.snapshot.payload)
@@ -200,7 +336,7 @@ class FrameInspection:
                 ).encode(),
             )
             metadata = self._metadata(session)
-            data = self._receive(session, _RESPONSE_BYTES)
+            data = self._receive(session, _RESPONSE_BYTES, work)
             session.snapshot.check()
             self._check()
             if metadata["sequence"] != session.sequence:
@@ -216,7 +352,7 @@ class FrameInspection:
                 metadata["frameTime"],
             )
         except BaseException as error:
-            if acquired and self.session is not None:
+            if self.session is not None:
                 self.session.dispose()
                 self.session = None
             if isinstance(error, InvalidRenditionRequest):
@@ -227,21 +363,6 @@ class FrameInspection:
         finally:
             if snapshot is not None:
                 snapshot.close()
-            if acquired:
-                # A component view can pin a much larger shared allocation.
-                # Borrow it only for the active request; never extend that
-                # allocation's lifetime through the idle cursor cache.
-                if self.session is not None and self.session.snapshot.buffers:
-                    self.session.dispose()
-                    self.session = None
-                with self.state:
-                    if self.session is not None and not self.paused and not self.closed:
-                        self.idle = Timer(2.0, self._expire, args=(self.activity,))
-                        self.idle.daemon = True
-                        self.idle.start()
-                self.serial.release()
-            with self.state:
-                self.waiters -= 1
 
     def _expire(self, activity: int) -> None:
         if self.serial.acquire(blocking=False):

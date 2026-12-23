@@ -9,7 +9,7 @@ from contextlib import closing
 from contextvars import ContextVar
 from fractions import Fraction
 from pathlib import Path
-from typing import cast
+from typing import BinaryIO, cast
 
 from dinkster_values import (
     MEDIA_DEFAULT_WINDOW_BYTES,
@@ -36,6 +36,9 @@ PREVIEW_END = b"\x00\x00\x00\x08free"
 frame_inspector: ContextVar[
     Callable[[object, Mapping[str, str], bool], Rendition | None] | None
 ] = ContextVar("video_frame_inspector", default=None)
+frame_png_reader: ContextVar[Callable[[BinaryIO], bytes] | None] = ContextVar(
+    "video_frame_png_reader", default=None
+)
 
 
 class _PreviewOutput(io.BytesIO):

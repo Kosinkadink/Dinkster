@@ -810,7 +810,12 @@ def _validate_array_chunk(data: memoryview, metadata: object, *, audio: bool) ->
     if not audio:
         import numpy as np
 
-        expected_image = image_encoded_meta(data)
+        materialize = _buffer_materializer.get()
+        expected_image = (
+            cast(dict[str, object], materialize("images-meta", data))
+            if materialize is not None
+            else image_encoded_meta(data)
+        )
         shape = cast("tuple[int, ...]", expected_image["shape"])
         kind = expected_image["storage_dtype"]
         if len(shape) != 4 or min(shape) < 1 or shape[-1] not in (3, 4):

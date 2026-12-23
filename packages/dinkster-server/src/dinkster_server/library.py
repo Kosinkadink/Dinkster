@@ -138,7 +138,7 @@ from .asset_stream import open_sized, open_verified_sized, stream_verified
 from .auth import LOCAL_PRINCIPAL, principal_for, resolve_scope
 from .local_uploads import LOCAL_UPLOADS_KEY, install_local_uploads
 from .lookups import announce_asset_kinds, recorded_asset_kinds
-from .media_reads import INSPECTION_KEY, MediaRead, read_media
+from .media_reads import INSPECTION_KEY, MediaRead, media_body, read_media
 from .output_trash import OutputTrash, TrashConflict
 from .paging import decode_cursor, encode_cursor
 from .video_stream import FRAGMENTED, VideoStream, completed_video, stream_video
@@ -2211,7 +2211,9 @@ async def handle_asset_video(
         return web.Response(status=304, headers=headers)
     if frame is None:
         return await completed_video(request, rendition.data, rendition.mime, headers)
-    return web.Response(body=rendition.data, content_type=rendition.mime, headers=headers)
+    return web.Response(
+        body=media_body(request, rendition.data), content_type=rendition.mime, headers=headers
+    )
 
 
 async def handle_model_output_profile(
