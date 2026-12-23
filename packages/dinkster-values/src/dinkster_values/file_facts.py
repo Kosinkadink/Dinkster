@@ -53,6 +53,14 @@ def decoded_file_facts(
             }
             if frames > 1 and timed and duration > 0:
                 facts.update(duration=duration, fps=frames / duration)
+            if gif is not None and frames > 1:
+                elapsed = uneven = 0
+                total = sum(delay or GIF_DEFAULT_DELAY for delay in gif[2])
+                for index, delay in enumerate(gif[2]):
+                    uneven += elapsed * frames != index * total
+                    elapsed += delay or GIF_DEFAULT_DELAY
+                if uneven:
+                    facts["unevenFrames"] = uneven
             timing: dict[str, object] | None = (
                 {
                     "gifTiming": {

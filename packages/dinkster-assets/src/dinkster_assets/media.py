@@ -164,6 +164,8 @@ def classify_media_file(path: Path) -> MediaClassification:
             mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data,
         ):
             return _classify_media_buffer(data)
+    except (ConnectionAbortedError, InterruptedError):
+        raise
     except (OSError, ValueError) as error:
         failure = f"unsupported or malformed media bytes: {error}"
     raise AssetError(failure) from None
@@ -174,6 +176,8 @@ def classify_media_handle(handle: BinaryIO) -> MediaClassification:
     try:
         with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
             return _classify_media_buffer(data)
+    except (ConnectionAbortedError, InterruptedError):
+        raise
     except (OSError, ValueError) as error:
         failure = f"unsupported or malformed media bytes: {error}"
     raise AssetError(failure) from None
@@ -230,12 +234,15 @@ def _classify_media_buffer(data: Any) -> MediaClassification:
 
 
 def _validate_gif(data: bytes) -> None:
+    from dinkster_values.image_limits import check_image_decode_budget
     from dinkster_values.media_containers import gif_frames
 
-    width, height, delays = gif_frames(data)
-    # Each patch expands to a full canvas, including retained outputs and stack.
-    if width * height * len(delays) * 40 > IMAGE_WORKING_SET_LIMIT_BYTES:
-        raise ValueError("GIF exceeds the frame or decoded pixel limit")
+    width, height, _ = gif_frames(data)
+    # Admission permits bounded frame-at-a-time use; IMAGE consumers budget
+    # their retained batches separately before allocation.
+    check_image_decode_budget(
+        width, height, max_working_set_bytes=IMAGE_WORKING_SET_LIMIT_BYTES // 2
+    )
 
 
 def _validate_png(data: bytes) -> None:
