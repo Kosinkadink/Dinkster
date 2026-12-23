@@ -300,7 +300,7 @@ def video_has_constant_frame_clock(
 
 
 def probe_video(
-    source: bytes | VideoSource | BinaryIO, *, exact_frames: bool = False
+    source: bytes | VideoSource | BinaryIO, *, exact_frames: bool = False, check_first: bool = False
 ) -> dict[str, object]:
     """Probe an admitted source; edits never call this function."""
     import av
@@ -335,6 +335,8 @@ def probe_video(
                 count_kind = "decoded"
             elif frame_count is None and duration is not None and rate:
                 frame_count, count_kind = math.ceil(duration * rate), "estimated"
+            if check_first and next(container.decode(stream), None) is None:
+                raise ValueError("video has no readable frame")
             if kind == "gif":
                 _, _, delays = gif_source_frames(handle)
                 frame_count = len(delays)

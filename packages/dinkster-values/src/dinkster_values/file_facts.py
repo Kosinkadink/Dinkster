@@ -14,7 +14,7 @@ from .video_probe import probe_video
 
 
 def decoded_file_facts(
-    handle: BinaryIO, media_type: str
+    handle: BinaryIO, media_type: str, *, preview: bool = False
 ) -> tuple[dict[str, int | float], dict[str, object] | None]:
     """Read applicable facts and error metadata from a borrowed, verified source descriptor."""
     handle.seek(0)
@@ -65,10 +65,10 @@ def decoded_file_facts(
             )
             return facts, timing
     if media_type.startswith("video/"):
-        source = probe_video(handle, exact_frames=True)
+        source = probe_video(handle, exact_frames=not preview, check_first=preview)
         width, height = cast(int, source["width"]), cast(int, source["height"])
         rotation = cast(float, source["rotation"])
-        facts = {"frames": cast(int, source["frame_count"])}
+        facts = {} if preview else {"frames": cast(int, source["frame_count"])}
         reason: dict[str, object] | None = None
         if rotation % 90:
             reason = {
@@ -87,6 +87,8 @@ def decoded_file_facts(
             value = source[name]
             if value is not None:
                 facts[name] = float(cast(float | Fraction, value))
+        if preview:
+            return facts, reason
         # A run keeps the frames whose stream ticks fall in a trim's window, so
         # a picture before a run needs the ticks and where the stream starts,
         # and how many frames sit off the even spacing that picture assumes.
