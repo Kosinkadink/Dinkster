@@ -999,15 +999,19 @@ class MountTable:
             self._bump_catalog_locked()
         self.write_snapshot()
 
+    def _overlaps_private(self, path: Path) -> bool:
+        if self.private_root is None:
+            return False
+        root = path.resolve()
+        return root.is_relative_to(self.private_root) or self.private_root.is_relative_to(root)
+
     def add(self, mount: MountDef, *, source: str = "config", kind: str = "") -> None:
         """Register a mount (state "pending"; call ``scan`` to catalog it).
         A missing directory is not an add-time error - a config mount whose
         drive is unplugged should surface as a failed row, not take the
         whole server down - but a duplicate id is always a refusal."""
-        if self.private_root is not None:
-            root = mount.path.resolve()
-            if root.is_relative_to(self.private_root) or self.private_root.is_relative_to(root):
-                raise MountsError("folder overlaps private library storage")
+        if self._overlaps_private(mount.path):
+            raise MountsError("folder overlaps private library storage")
         kind = canonical_asset_kind(kind)
         if kind and mount.kind and kind != mount.kind:
             raise MountsError(f"mount {mount.id!r}: conflicting purpose kinds")
@@ -1417,6 +1421,8 @@ class MountTable:
         return count
 
     def _library_for(self, row: _MountRow) -> LocalAssetLibrary:
+        if self._overlaps_private(row.mount.path):
+            raise AssetError("folder overlaps private library storage")
         if row.library is None:
             index_path = (
                 self._index_root / f"{row.mount.id}.json" if self._index_root is not None else None

@@ -208,6 +208,12 @@ class OutputTrash:
         )
         with self.locked() as db, db:
             _check(self.original(row), proof)
+            # A replay of a cached save is not a new publication or an ownership transfer.
+            existing = db.execute(
+                "SELECT document FROM outputs WHERE location=? AND state='live'", (location,)
+            ).fetchone()
+            if existing and Output.decode(existing[0]).proof == proof:
+                return
             db.execute("BEGIN IMMEDIATE")
             db.execute("DELETE FROM outputs WHERE location=? AND state='live'", (location,))
             self._save(db, row)

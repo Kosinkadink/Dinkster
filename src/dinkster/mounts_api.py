@@ -324,6 +324,7 @@ class MountService:
         self._mounts_list_cache.clear()
 
     def output_root(self, project: str, mount: str) -> Path | None:
+        self.refresh_grants()
         if mount not in self.project_context(project).mounts:
             return None
         grant = self.settings_table.get(mount)

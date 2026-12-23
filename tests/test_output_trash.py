@@ -172,6 +172,26 @@ def test_output_custody(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
             assert not (storage.private / last_move["id"]).exists()
             assert not library.asset_available(last.digest) and not vault.has(last.digest)
 
+            interrupted = publish(b"recover")
+            target = await selection(interrupted)
+            with monkeypatch.context() as patch:
+
+                def interrupt(*_args: object) -> None:
+                    raise OSError("interrupted after rename")
+
+                patch.setattr(storage, "_finish_move", interrupt)
+                await call("move", status=409, **target)
+            assert storage.maintain()
+            (recovered,) = (await call(""))["items"]
+            assert recovered["id"] == target["id"]
+            await call("restore", id=recovered["id"])
+            assert (root / interrupted.name).read_bytes() == b"recover"
+            target = await selection(interrupted)
+            alias = root / "second-name"
+            alias.hardlink_to(root / interrupted.name)
+            await call("delete", status=409, **target)
+            assert alias.read_bytes() == (root / interrupted.name).read_bytes() == b"recover"
+
     try:
         run_scenario(scenario())
     finally:

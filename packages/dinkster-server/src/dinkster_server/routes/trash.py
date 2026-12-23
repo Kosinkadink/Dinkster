@@ -17,7 +17,7 @@ from ..library import LIBRARY_KEY, run_owned_thread
 from ..output_trash import Output, TrashConflict
 from ..projects import validate_project
 
-routes = Routes("assets", error_headers={"Cache-Control": "no-store"})
+routes = Routes("trash", error_headers={"Cache-Control": "no-store"})
 CHANGED = web.AppKey[Callable[[str | None], Awaitable[None]]]("trash_changed")
 _ERRORS = (TrashConflict, OSError, AssetError, MountsError, sqlite3.Error)
 
