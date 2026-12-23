@@ -11,6 +11,7 @@ import os
 import tempfile
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import ExitStack, closing
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from typing import TYPE_CHECKING, Any, BinaryIO, cast
@@ -580,7 +581,15 @@ def _transform(
     return np.ascontiguousarray(array)
 
 
+inspection_video_threads: ContextVar[int | None] = ContextVar(
+    "inspection_video_threads", default=None
+)
+
+
 def _video_thread_count() -> int:
+    inspection_limit = inspection_video_threads.get()
+    if inspection_limit is not None:
+        return inspection_limit
     return min(max(2, os.cpu_count() or 4), 16)
 
 

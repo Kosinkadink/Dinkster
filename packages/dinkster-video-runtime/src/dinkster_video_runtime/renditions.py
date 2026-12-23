@@ -6,6 +6,7 @@ import io
 import math
 from collections.abc import Buffer, Callable, Mapping
 from contextlib import closing
+from contextvars import ContextVar
 from fractions import Fraction
 from pathlib import Path
 from typing import cast
@@ -25,13 +26,16 @@ from dinkster_values.registry import InvalidRenditionRequest, Rendition, Renditi
 from dinkster_values.video_edits import mapping
 
 from ._temporal import has_temporal_edits, temporal_frame_timing
-from .runtime import remux_streams, save_video_stream, select_video_pixels
+from .runtime import VideoFrameCursor, remux_streams, save_video_stream, select_video_pixels
 
 FRAME_EDGE = 1024
 PREVIEW_SECONDS = 120
 PREVIEW_BYTES = 32 * 1024 * 1024
 # An empty MP4 box distinguishes a completed stream from a truncated last fragment.
 PREVIEW_END = b"\x00\x00\x00\x08free"
+frame_inspector: ContextVar[
+    Callable[[object, Mapping[str, str], bool], Rendition | None] | None
+] = ContextVar("video_frame_inspector", default=None)
 
 
 class _PreviewOutput(io.BytesIO):
@@ -167,18 +171,33 @@ def normalize_frame(
         ) from error
 
 
-def render_frame(obj: object, parameters: Mapping[str, str]) -> Rendition:
-    return _picture(obj, parameters, source=False)
+def render_frame(
+    obj: object, parameters: Mapping[str, str], *, cursor: VideoFrameCursor | None = None
+) -> Rendition:
+    return _picture(obj, parameters, source=False, cursor=cursor)
 
 
-def render_source_frame(obj: object, parameters: Mapping[str, str]) -> Rendition:
-    return _picture(obj, parameters, source=True)
+def render_source_frame(
+    obj: object, parameters: Mapping[str, str], *, cursor: VideoFrameCursor | None = None
+) -> Rendition:
+    return _picture(obj, parameters, source=True, cursor=cursor)
 
 
-def _picture(obj: object, parameters: Mapping[str, str], *, source: bool) -> Rendition:
+def _picture(
+    obj: object,
+    parameters: Mapping[str, str],
+    *,
+    source: bool,
+    cursor: VideoFrameCursor | None = None,
+) -> Rendition:
     from PIL import Image
 
     check_media_work()
+    inspector = frame_inspector.get()
+    if cursor is None and inspector is not None:
+        inspected = inspector(obj, parameters, source)
+        if inspected is not None:
+            return inspected
     selector = parameters["frame"]
     time = Fraction(selector[:-1]) if selector.endswith("s") else None
     target = int(selector) if time is None else None
@@ -209,7 +228,11 @@ def _picture(obj: object, parameters: Mapping[str, str], *, source: bool) -> Ren
                     frame_batch = reader.read(idx, 1, normalize=True)
                 selected = (idx, Fraction(idx) / rate, frame_batch[0])
         else:
-            selected = select_video_pixels(value, target, time, offset)
+            selected = (
+                cursor.select(target, time, offset)
+                if cursor is not None
+                else select_video_pixels(value, target, time, offset)
+            )
     except InvalidRenditionRequest:
         raise
     except (ImportError, OSError, ValueError) as error:

@@ -1,0 +1,424 @@
+"""Contained frame inspection preserves presentation order and source distrust."""
+
+from __future__ import annotations
+
+import io
+import json
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
+from fractions import Fraction
+from threading import Event
+
+import numpy as np
+import pytest
+from dinkster_assets import AssetRef, AssetVault, digest_bytes
+from dinkster_values import edit_video, video_from_source
+from dinkster_values.image_codec import render_image_png
+from dinkster_values.media_work import media_work
+from dinkster_values.registry import InvalidRenditionRequest, RenditionUnavailable
+from dinkster_video_runtime import assemble_video, iter_video_pixels
+from dinkster_video_runtime.inspection import FrameInspection
+from dinkster_video_runtime.inspection_buffers import ComponentBuffer
+from dinkster_video_runtime.inspection_handoff import InspectionAdmission, InspectionSnapshot
+from dinkster_video_runtime.renditions import render_frame, render_source_frame
+from PIL import Image
+
+from tests.test_video_runtime import _source
+
+pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux descriptor containment")
+
+
+@pytest.mark.parametrize("representation", ["file", "edited", "components"])
+def test_inspection_steps_keep_pixels_and_real_presentation_times(tmp_path, representation):
+    data = _source(patterned=True, timestamps=(0, 80, 310, 360, 920), container="matroska")
+    vault = AssetVault(tmp_path / "vault")
+    digest = digest_bytes(data)
+    with vault.writer(digest) as writer:
+        writer.write(data)
+        writer.commit()
+    value = video_from_source(AssetRef(digest, "clip.mkv", len(data), resolver=vault))
+    if representation == "edited":
+        value = edit_video(value, {"trim": {"start_time": Fraction(80, 1000)}})
+        value = edit_video(value, {"flip": {"horizontal": True, "vertical": False}})
+    elif representation == "components":
+        value = assemble_video(
+            np.arange(5 * 8 * 16 * 3, dtype=np.uint8).reshape(5, 8, 16, 3), fps=3
+        )
+    pictures = list(iter_video_pixels(value))
+    with closing(FrameInspection()) as inspection:
+        # Forward continuation, reversal in and behind the window, and EOF
+        # clamping must all select the same independent presentation oracle.
+        for selector, offset in (("0.30s", 1), ("2", 1), ("3", -1), ("2", -2), ("1", 99)):
+            if selector.endswith("s"):
+                time = Fraction(selector[:-1])
+                base = max((i for i, (pts, _) in enumerate(pictures) if pts <= time), default=0)
+            else:
+                base = int(selector)
+            expected = min(len(pictures) - 1, max(0, base + offset))
+            result = inspection.inspect(value, {"frame": selector, "offset": str(offset)})
+            assert result is not None
+            assert (result.frame_index, result.frame_time) == (
+                expected,
+                float(pictures[expected][0]),
+            )
+            with (
+                Image.open(io.BytesIO(result.data)) as actual,
+                Image.open(io.BytesIO(render_image_png(pictures[expected][1]))) as oracle,
+            ):
+                np.testing.assert_array_equal(np.asarray(actual), np.asarray(oracle))
+        with pytest.raises(InvalidRenditionRequest):
+            inspection.inspect(value, {"frame": str(len(pictures)), "offset": "-1"})
+
+
+def test_inspection_admission_rejects_other_snapshots_descriptors_and_replay(tmp_path, monkeypatch):
+    data = _source()
+    path = tmp_path / "source.mp4"
+    path.write_bytes(data)
+
+    class Source:
+        def open(self):
+            return path.open("rb")
+
+        def to_wire(self):
+            return {"digest": digest_bytes(data), "size": len(data)}
+
+    value = video_from_source(Source(), preview_packets=0)
+    with closing(InspectionSnapshot(value)) as snapshot:
+        from dinkster_values import video_codec
+
+        # The receiver starts without the parent's process-local cache.
+        monkeypatch.setattr(video_codec, "_VERIFIED_PROBES", {})
+
+        def must_probe(*args, **kwargs):
+            raise RuntimeError("portable VIDEO must verify its source")
+
+        monkeypatch.setattr(video_codec, "probe_video", must_probe)
+        admission = InspectionAdmission(snapshot.admission, snapshot.descriptors)
+        admission.restore(snapshot.header, snapshot.payload)
+        with pytest.raises(RuntimeError, match="portable VIDEO must verify"):
+            video_codec.video_source(
+                video_codec.bind_video_sources(
+                    video_codec.decode_video(snapshot.payload), lambda wire: Source()
+                )
+            )
+        with pytest.raises(ValueError, match="already consumed"):
+            admission.restore(snapshot.header, snapshot.payload)
+        edited = edit_video(value, {"trim": {"start_time": Fraction(1, 10)}})
+        with closing(InspectionSnapshot(edited)) as other:
+            with pytest.raises(ValueError, match="another snapshot"):
+                InspectionAdmission(snapshot.admission, snapshot.descriptors).restore(
+                    snapshot.header, other.payload
+                )
+        with pytest.raises(ValueError, match="different descriptors"):
+            InspectionAdmission(snapshot.admission, ()).restore(snapshot.header, snapshot.payload)
+        evidence = json.loads(snapshot.header)
+        evidence["sources"][0]["fingerprint"][2] += 1
+        with pytest.raises(ValueError, match="another snapshot"):
+            InspectionAdmission(snapshot.admission, snapshot.descriptors).restore(
+                json.dumps(evidence).encode(), snapshot.payload
+            )
+        path.write_bytes(data + b"changed")
+        with pytest.raises(ValueError, match="descriptor changed"):
+            InspectionAdmission(snapshot.admission, snapshot.descriptors).restore(
+                snapshot.header, snapshot.payload
+            )
+    with pytest.raises(ValueError, match="stale or closed"):
+        snapshot.check()
+
+
+def test_inspection_execution_barrier_releases_child_and_refuses_new_work():
+    value = video_from_source(_source())
+    with closing(FrameInspection()) as inspection:
+        assert inspection.inspect(value, {"frame": "0"}) is not None
+        session = inspection.session
+        assert session is not None
+        inspection.pause()
+        assert session.process.returncode is not None
+        assert session.snapshot.closed
+        with pytest.raises(RenditionUnavailable, match="execution takes priority"):
+            inspection.inspect(value, {"frame": "1"})
+        inspection.resume()
+        result = inspection.inspect(value, {"frame": "1"})
+        assert result is not None and result.frame_index == 1
+
+
+@pytest.mark.parametrize("frames", [3, 12])
+@pytest.mark.parametrize("representation", ["object", "mapped"])
+def test_inspection_large_components_keep_pixels_without_copying_the_whole_video(
+    frames, representation
+):
+    import gc
+    import mmap
+    import tracemalloc
+
+    from dinkster_values import EncodedPayload
+    from dinkster_values.builtin_types import VIDEO_TYPE
+    from dinkster_values.video_codec import decode_video, encode_video
+
+    # A strided selection must never expose the interleaved neighboring value.
+    backing = np.zeros((frames * 2, 1080, 1920, 3), dtype=np.uint8)
+    backing[1::2] = 253
+    images = backing[::2]
+    images[:, :, :, 0] = np.arange(1920, dtype=np.uint16) % 251
+    images[:, :, :, 1] = np.arange(1080, dtype=np.uint16)[:, None] % 241
+    images[:, :, :, 2] = np.arange(frames, dtype=np.uint8)[:, None, None] * 7
+    value = assemble_video(images, fps=30)
+    parameters = {"frame": "1"}
+    expected = render_frame(value, parameters)
+    mapping = None
+    if representation == "mapped":
+        if frames == 3:
+            value = assemble_video(np.asfortranarray(images), fps=30)
+        value = edit_video(value, {"flip": {"horizontal": True, "vertical": False}})
+        expected = render_frame(value, parameters)
+        data = encode_video(value)
+        mapping = mmap.mmap(-1, len(data))
+        mapping[:] = data
+        value = EncodedPayload.from_buffer(
+            VIDEO_TYPE, memoryview(mapping), decode_video, "shm", lambda: None
+        )
+        del data
+    tracemalloc.start()
+    try:
+        with closing(FrameInspection()) as inspection:
+            actual = inspection.inspect(value, parameters)
+            assert actual is not None and actual.frame_index == expected.frame_index
+            assert tracemalloc.get_traced_memory()[1] < 64 * 1024 * 1024
+            with (
+                Image.open(io.BytesIO(actual.data)) as result,
+                Image.open(io.BytesIO(expected.data)) as oracle,
+            ):
+                np.testing.assert_array_equal(np.asarray(result), np.asarray(oracle))
+    finally:
+        tracemalloc.stop()
+    del value
+    gc.collect()
+    if mapping is not None:
+        # Inspection must not retain the borrowed mapping after completion.
+        mapping.close()
+
+
+def test_inspection_concurrent_worker_reads_share_one_parent_copy_budget():
+    import asyncio
+    import mmap
+    import tracemalloc
+    from threading import Barrier
+
+    from dinkster_server.media_reads import read_video_payload
+    from dinkster_values import EncodedPayload
+    from dinkster_values.builtin_types import VIDEO_TYPE
+    from dinkster_values.video_codec import decode_video, encode_video
+
+    images = np.random.default_rng(2878).integers(0, 256, (12, 1080, 1920, 3), dtype=np.uint8)
+    value = assemble_video(images, fps=30)
+    expected = render_source_frame(value, {"frame": "7"})
+    encoded = encode_video(value)
+    mapping = mmap.mmap(-1, len(encoded))
+    mapping[:] = encoded
+    del encoded, images, value
+    active, peak, reads = 0, 0, 0
+
+    @contextmanager
+    def source_owner():
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        try:
+            yield
+        finally:
+            active -= 1
+
+    async def read(_profile):
+        nonlocal reads
+        reads += 1
+        assert active == 1
+        return mapping
+
+    async def scenario():
+        payload = EncodedPayload.from_deferred(
+            VIDEO_TYPE, "component", "worker", len(mapping), decode_video, read, lambda: None
+        )
+        loop = asyncio.get_running_loop()
+        ready = Barrier(8)
+        with closing(FrameInspection(source_owner)) as inspection:
+
+            def request():
+                ready.wait(timeout=10)
+                return inspection.inspect(
+                    payload,
+                    {"frame": "7"},
+                    source=True,
+                    resolve=lambda check: read_video_payload(payload, loop, check),
+                )
+
+            tracemalloc.start()
+            try:
+                results = await asyncio.gather(*(asyncio.to_thread(request) for _ in range(8)))
+                assert tracemalloc.get_traced_memory()[1] < 64 * 1024 * 1024
+            finally:
+                tracemalloc.stop()
+            assert active == 0 and peak == 1 and reads == 8
+            assert payload.is_deferred_unmaterialized
+            for result in results:
+                assert result is not None and result.frame_index == 7
+                assert result.data == expected.data
+        mapping.close()
+
+    asyncio.run(scenario())
+
+
+def test_inspection_rejects_encoded_extents_before_leasing_a_child():
+    import gc
+    import mmap
+
+    from dinkster_values import EncodedPayload
+    from dinkster_values.builtin_types import VIDEO_TYPE
+    from dinkster_values.video_codec import decode_video, encode_video
+
+    data = encode_video(assemble_video(np.zeros((3, 8, 16, 3), np.uint8), fps=30))
+    owners = 0
+
+    @contextmanager
+    def source_owner():
+        nonlocal owners
+        owners += 1
+        try:
+            yield
+        finally:
+            owners -= 1
+
+    with closing(FrameInspection(source_owner)) as inspection:
+        for malformed in (data[:-1], data.replace(b'"chunk":0', b'"chunk":1', 1)):
+            assert malformed != data
+            mapping = mmap.mmap(-1, len(malformed))
+            mapping[:] = malformed
+            payload = EncodedPayload.from_buffer(
+                VIDEO_TYPE, memoryview(mapping), decode_video, "shm", lambda: None
+            )
+            with pytest.raises(RenditionUnavailable):
+                inspection.inspect(payload, {"frame": "1"})
+            assert owners == 0 and inspection.session is None
+            del payload
+            gc.collect()
+            mapping.close()
+
+
+def test_inspection_audio_tree_keeps_video_preview_within_parent_budget():
+    import gc
+    import mmap
+    import tracemalloc
+
+    from dinkster_values import EncodedPayload
+    from dinkster_values.audio_lazy import append_audio_edit
+    from dinkster_values.builtin_types import VIDEO_TYPE
+    from dinkster_values.video_codec import decode_video, encode_video
+
+    chunks = [
+        {"waveform": np.full((1, 1, 65536), i / 64, dtype=np.float32), "sample_rate": 48000}
+        for i in range(64)
+    ]
+    audio = append_audio_edit(chunks[0], {"concat": chunks[1:]})
+    images = np.arange(3 * 8 * 16 * 3, dtype=np.uint8).reshape(3, 8, 16, 3)
+    value = assemble_video(images, fps=30, audio=audio)
+    expected = render_frame(value, {"frame": "1"})
+    data = encode_video(value)
+    mapping = mmap.mmap(-1, len(data))
+    mapping[:] = data
+    payload = EncodedPayload.from_buffer(
+        VIDEO_TYPE, memoryview(mapping), decode_video, "shm", lambda: None
+    )
+    tracemalloc.start()
+    try:
+        with closing(FrameInspection()) as inspection:
+            result = inspection.inspect(payload, {"frame": "1"})
+            assert result is not None and result.data == expected.data
+            assert tracemalloc.get_traced_memory()[1] < 8 * 1024 * 1024
+    finally:
+        tracemalloc.stop()
+    del payload
+    gc.collect()
+    mapping.close()
+
+
+@pytest.mark.parametrize("interrupt", ["cancel", "child-failure", "execution"])
+@pytest.mark.parametrize("representation", ["object", "mapped"])
+def test_inspection_interrupted_component_reads_release_ownership(
+    monkeypatch, interrupt, representation
+):
+    import gc
+    import mmap
+
+    from dinkster_values import EncodedPayload
+    from dinkster_values.builtin_types import VIDEO_TYPE
+    from dinkster_values.video_codec import decode_video, encode_video
+
+    entered, release, stopped = Event(), Event(), Event()
+    owners = 0
+
+    @contextmanager
+    def source_owner():
+        nonlocal owners
+        owners += 1
+        try:
+            yield
+        finally:
+            owners -= 1
+
+    inspection = FrameInspection(source_owner)
+    read = ComponentBuffer.read
+
+    def blocked_read(self, offset, size):
+        session = inspection.session
+        if session is not None and session.sequence and not entered.is_set():
+            entered.set()
+            assert release.wait(10)
+        return read(self, offset, size)
+
+    monkeypatch.setattr(ComponentBuffer, "read", blocked_read)
+    value = assemble_video(np.zeros((3, 1080, 1920, 3), dtype=np.uint8), fps=30)
+    mapping = None
+    if representation == "mapped":
+        data = encode_video(value)
+        mapping = mmap.mmap(-1, len(data))
+        mapping[:] = data
+        value = EncodedPayload.from_buffer(
+            VIDEO_TYPE, memoryview(mapping), decode_video, "shm", lambda: None
+        )
+        del data
+
+    def inspect():
+        with media_work(stopped):
+            return inspection.inspect(value, {"frame": "1"})
+
+    with closing(inspection), ThreadPoolExecutor(max_workers=2) as pool:
+        rendering = pool.submit(inspect)
+        try:
+            assert entered.wait(10)
+            session = inspection.session
+            assert session is not None and owners == 1
+            pausing = None
+            if interrupt == "cancel":
+                stopped.set()
+            elif interrupt == "child-failure":
+                session.process.kill()
+                session.process.wait(timeout=5)
+            else:
+                pausing = pool.submit(inspection.pause)
+                session.process.wait(timeout=5)
+            release.set()
+            with pytest.raises(RenditionUnavailable):
+                rendering.result(timeout=10)
+            if pausing is not None:
+                pausing.result(timeout=10)
+                inspection.resume()
+            assert session.process.returncode is not None
+            assert session.snapshot.closed and owners == 0
+            assert inspection.session is None
+        finally:
+            release.set()
+    value = None
+    del rendering
+    gc.collect()
+    if mapping is not None:
+        mapping.close()

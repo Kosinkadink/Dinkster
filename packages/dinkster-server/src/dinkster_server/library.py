@@ -138,7 +138,7 @@ from .asset_stream import open_sized, open_verified_sized, stream_verified
 from .auth import LOCAL_PRINCIPAL, principal_for, resolve_scope
 from .local_uploads import LOCAL_UPLOADS_KEY, install_local_uploads
 from .lookups import announce_asset_kinds, recorded_asset_kinds
-from .media_reads import MediaRead, read_media
+from .media_reads import INSPECTION_KEY, MediaRead, read_media
 from .output_trash import OutputTrash, TrashConflict
 from .paging import decode_cursor, encode_cursor
 from .video_stream import FRAGMENTED, VideoStream, completed_video, stream_video
@@ -2093,6 +2093,8 @@ async def handle_asset_video(
     path = await asyncio.to_thread(library.locate, digest)
     if path is None:
         return _json_error(404, "asset not held here")
+    inspection = request.app.get(INSPECTION_KEY)
+    inspection_ownership = json.dumps([query.scope, digest, edits], sort_keys=True, allow_nan=False)
     try:
         streaming = edits and frame is None and request.headers.get("Accept") == FRAGMENTED
         if query.playback is not None or (
@@ -2167,6 +2169,7 @@ async def handle_asset_video(
                 [digest, frame, offset, edits, query.quality], sort_keys=True, allow_nan=False
             ),
             render,
+            ownership=inspection_ownership,
         )
     except InvalidRenditionRequest as error:
         return _json_error(400, str(error))
@@ -2174,6 +2177,18 @@ async def handle_asset_video(
         return _json_error(409, "asset content no longer matches its digest")
     except (ImportError, OSError, ValueError, RenditionUnavailable):
         return _json_error(422, "video picture could not be decoded")
+    # Shared work supplies pixels, not a grant. A reader may lose access
+    # while another authorized reader continues waiting for those pixels.
+    try:
+        await require_asset_read(request, digest, scope=query.scope)
+    except web.HTTPException:
+        if inspection is not None:
+            await run_owned_thread(lambda: inspection.retire(inspection_ownership))
+        raise
+    if not await run_owned_thread(lambda: library.asset_available(digest)):
+        if inspection is not None:
+            await run_owned_thread(lambda: inspection.retire(inspection_ownership))
+        return _json_error(404, "video source is unavailable")
     variant = f"source-{frame}" if query.quality else frame or "preview"
     if offset:
         variant += f"-by{offset}"

@@ -2667,6 +2667,66 @@ def test_edited_video_readers_share_progress_before_encoding_finishes(
     run_scenario(scenario())
 
 
+def test_video_frame_completion_rechecks_each_readers_grant(tmp_path, monkeypatch):
+    from dinkster_library import previews
+
+    from tests.test_video_runtime import _source
+
+    completed, release = threading.Barrier(3), threading.Event()
+    render = previews.file_video_rendition
+
+    def hold_completion(*args, **kwargs):
+        result = render(*args, **kwargs)
+        completed.wait(timeout=10)
+        assert release.wait(10)
+        return result
+
+    monkeypatch.setattr(previews, "file_video_rendition", hold_completion)
+
+    async def scenario():
+        principal = Principal(
+            "both", {scope: frozenset({"assets:read", "assets:write"}) for scope in ("a", "b")}
+        )
+        client, library = await _media_client(tmp_path, authenticator=_Tokens({"both": principal}))
+        requests = []
+        try:
+            data = _source()
+            digest = digest_bytes(data)
+            for scope in ("a", "b"):
+                response = await client.post(
+                    _media_path(scope, "media/video", "movie.mp4"),
+                    data=data,
+                    headers=_media_headers("video/mp4", "both"),
+                )
+                assert response.status == 201, await response.text()
+            for scope in ("a", "b"):
+                requests.append(
+                    asyncio.ensure_future(
+                        client.get(
+                            f"/api/assets/{digest}/video",
+                            params={"scope": scope, "frame": "1"},
+                            headers={"Authorization": "Bearer both"},
+                        )
+                    )
+                )
+            await asyncio.to_thread(completed.wait, 10)
+            with sqlite3.connect(tmp_path / "library.sqlite") as connection:
+                connection.execute(
+                    "DELETE FROM media_grants WHERE scope = ? AND digest = ?", ("b", digest)
+                )
+            assert library.asset_access("b", digest) == "denied"
+            release.set()
+            allowed, refused = await asyncio.gather(*requests)
+            assert allowed.status == 200 and (await allowed.read()).startswith(b"\x89PNG")
+            assert refused.status == 404 and not (await refused.read()).startswith(b"\x89PNG")
+        finally:
+            release.set()
+            await asyncio.gather(*requests, return_exceptions=True)
+            await client.close()
+
+    run_scenario(scenario())
+
+
 def test_chosen_video_frame_timing_survives_edits_and_cached_reads(tmp_path: Path) -> None:
     import av
     import numpy as np

@@ -510,7 +510,7 @@ def _decode_edited_media(data: bytes | memoryview, *, expected_kind: str | None 
     if header["kind"] != magic_kind:
         raise ValueError("media recipe kind does not match wire magic")
 
-    tail = bytes(data[header_prefix + header_len :])
+    tail = memoryview(data)[header_prefix + header_len :]
     raw_src = header["source"]
     if not isinstance(raw_src, dict):
         raise ValueError("media recipe source must be an object")
@@ -544,7 +544,7 @@ def _decode_edited_media(data: bytes | memoryview, *, expected_kind: str | None 
             n = src_obj["inline_bytes"]
             if type(n) is not int or n < 0 or n > MEDIA_INLINE_LIMIT or len(tail) != n:
                 raise ValueError("invalid inline video payload size")
-            raw_source: object = tail
+            raw_source: object = bytes(tail)
         else:
             if tail:
                 raise ValueError("asset-backed media recipe must not carry trailing bytes")
@@ -654,7 +654,7 @@ def _decode_edited_media(data: bytes | memoryview, *, expected_kind: str | None 
                 shape=shape,
                 storage_dtype=storage_kind,
                 dtype=dtype_name,
-                inline_npy=tail,
+                inline_npy=bytes(tail),
                 data_offset=data_offset,
                 fortran_order=fortran_order,
             )
@@ -867,12 +867,21 @@ def _encoded_parts(
     return shape, fortran, dtype, offset, _canonical_semantics(metadata, shape)
 
 
-def _decode_array(data: bytes | memoryview, *, expected_kind: str | None = None) -> object:
+def _decode_array(
+    data: bytes | memoryview, *, expected_kind: str | None = None, borrow: bool = False
+) -> object:
     raw = _unwrap_compact_image_bytes(data)
     if _is_v2_recipe_bytes(raw):
         return _decode_edited_media(raw, expected_kind=expected_kind)
     shape, fortran, dtype, offset, metadata = _encoded_parts(raw)
-    array = _numpy().empty(shape, dtype=dtype, order="F" if fortran else "C")
+    np = _numpy()
+    if borrow:
+        array = np.ndarray(
+            shape, dtype=dtype, buffer=raw, offset=offset, order="F" if fortran else "C"
+        )
+        array.flags.writeable = False
+        return _annotate(array, metadata) if metadata else array
+    array = np.empty(shape, dtype=dtype, order="F" if fortran else "C")
     # Copy in storage order, excluding the trailer. No array aliases the mapping.
     if array.nbytes:
         with memoryview(raw)[offset : offset + array.nbytes] as pixels:
@@ -883,6 +892,11 @@ def _decode_array(data: bytes | memoryview, *, expected_kind: str | None = None)
 def decode_image_array(data: bytes | memoryview) -> object:
     """Validate header and semantics before allocating the array or recipe."""
     return _decode_array(data)
+
+
+def borrow_image_array(data: memoryview) -> object:
+    """Validate without copying pixels; the caller must own the input lease."""
+    return _decode_array(data, borrow=True)
 
 
 def decode_mask_array(data: bytes | memoryview) -> object:

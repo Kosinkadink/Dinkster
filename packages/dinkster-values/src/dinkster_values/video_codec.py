@@ -6,7 +6,9 @@ import json
 import struct
 import threading
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from fractions import Fraction
 from typing import Any, Protocol, cast, runtime_checkable
 
@@ -129,6 +131,43 @@ def source_video(reference: Mapping[str, object]) -> dict[str, object]:
 _VERIFIED_PROBES: OrderedDict[str, bytes] = OrderedDict()
 _VERIFIED_PROBES_LOCK = threading.Lock()
 _VERIFIED_PROBES_LIMIT = 512
+_inspection_probes: ContextVar[Mapping[str, tuple[bytes, ...]] | None] = ContextVar(
+    "inspection_video_probes", default=None
+)
+_buffer_materializer: ContextVar[Callable[[str, memoryview], object] | None] = ContextVar(
+    "video_buffer_materializer", default=None
+)
+
+
+@contextmanager
+def video_buffer_materialization(
+    materialize: Callable[[str, memoryview], object],
+) -> Generator[None]:
+    """Scope storage borrowing to an internal reader that owns the input lease.
+
+    Validation and source verification still use the ordinary decoder. The
+    callback only changes where validated component bytes are held and read.
+    """
+    token = _buffer_materializer.set(materialize)
+    try:
+        yield
+    finally:
+        _buffer_materializer.reset(token)
+
+
+@contextmanager
+def inspection_probe_evidence(probes: Mapping[str, tuple[bytes, ...]]) -> Generator[None]:
+    """Install parent-verified facts only while using its private snapshot.
+
+    This is not a VIDEO decoder option. The inspection transport owns the
+    descriptor leases, snapshot binding and single-use child admission.
+    Neither these facts nor a content identity grants permission to read.
+    """
+    token = _inspection_probes.set(probes)
+    try:
+        yield
+    finally:
+        _inspection_probes.reset(token)
 
 
 def _remember_verified_probe(identity: str, facts_json: bytes) -> None:
@@ -165,20 +204,21 @@ class _SourceProbe(dict[str, object]):
         remember: bool = True,
     ) -> None:
         super().__init__(facts)
-        self._identity = self._source_identity(source) if source is not None else None
+        self._identity = self.source_identity(source) if source is not None else None
         self._facts = _json(facts)
         if self._identity is not None and remember:
             _remember_verified_probe(self._identity, self._facts)
 
     @staticmethod
-    def _source_identity(source: bytes | VideoAssetSource) -> str:
+    def source_identity(source: bytes | VideoAssetSource) -> str:
         return _digest(source) if isinstance(source, bytes) else str(_asset_wire(source)["digest"])
 
-    def verify(self, source: bytes | VideoAssetSource) -> None:
-        identity = self._source_identity(source)
+    def known_facts(self, source: bytes | VideoAssetSource) -> bytes | None:
+        """Export existing local evidence without probing or granting source access."""
+        identity = self.source_identity(source)
         facts = _json(self)
         if self._identity == identity and self._facts == facts:
-            return
+            return facts
         with _VERIFIED_PROBES_LOCK:
             cached_facts = _VERIFIED_PROBES.get(identity)
             if cached_facts is not None:
@@ -186,6 +226,22 @@ class _SourceProbe(dict[str, object]):
         if cached_facts is not None:
             if cached_facts != facts:
                 raise ValueError("VIDEO probe does not match source bytes")
+            return facts
+        return None
+
+    def verify(self, source: bytes | VideoAssetSource) -> None:
+        identity = self.source_identity(source)
+        facts = _json(self)
+        known = self.known_facts(source)
+        if known is not None:
+            self._identity, self._facts = identity, facts
+            return
+        evidence = _inspection_probes.get()
+        transferred = evidence.get(identity) if evidence is not None else None
+        if transferred is not None:
+            if facts not in transferred:
+                raise ValueError("VIDEO probe does not match inspection snapshot")
+            # Do not seed the process-wide cache from transferred evidence.
             self._identity, self._facts = identity, facts
             return
         actual_facts = _json(probe_video(source))
@@ -193,6 +249,15 @@ class _SourceProbe(dict[str, object]):
         if actual_facts != facts:
             raise ValueError("VIDEO probe does not match source bytes")
         self._identity, self._facts = identity, facts
+
+
+def known_video_probe(
+    facts: Mapping[str, object], source: bytes | VideoAssetSource
+) -> tuple[str, bytes] | None:
+    """Export existing facts to the private inspection transport, never to VIDEO wire."""
+    candidate = facts if isinstance(facts, _SourceProbe) else _SourceProbe(facts)
+    known = candidate.known_facts(source)
+    return (candidate.source_identity(source), known) if known is not None else None
 
 
 def _probe(obj: object, *, components: bool) -> dict[str, object]:
@@ -901,16 +966,22 @@ def _unpack_video(
 
 
 def _materialize_video(wire: dict[str, object]) -> dict[str, object]:
+    materialize = _buffer_materializer.get()
     source = wire.get("source")
     if isinstance(source, memoryview):
-        wire["source"] = bytes(cast(memoryview, source))
+        data = cast(memoryview, source)
+        wire["source"] = materialize("source", data) if materialize else bytes(data)
     if "components" in wire:
         components = cast("dict[str, object]", wire["components"])
         for key, decoder in (("images", decode_image_array), ("audio", decode_audio)):
             if components[key] is not None:
-                components[key] = decoder(bytes(cast(memoryview, components[key])))
+                data = cast(memoryview, components[key])
+                components[key] = materialize(key, data) if materialize else decoder(bytes(data))
     if "complete_audio" in wire:
-        wire["complete_audio"] = decode_audio(bytes(cast(memoryview, wire["complete_audio"])))
+        data = cast(memoryview, wire["complete_audio"])
+        wire["complete_audio"] = (
+            materialize("audio", data) if materialize else decode_audio(bytes(data))
+        )
     for edit in cast("list[dict[str, object]]", wire["edits"]):
         if "concat" in edit:
             edit["concat"] = [
@@ -920,16 +991,19 @@ def _materialize_video(wire: dict[str, object]) -> dict[str, object]:
     return coerce_video(wire)
 
 
-def decode_video(data: bytes) -> dict[str, object]:
+def decode_video(data: bytes | memoryview) -> dict[str, object]:
     from .timeline_video import TIMELINE_MAGIC, TimelineVideo
     from .video_document import decode_document
 
-    if data.startswith(TIMELINE_MAGIC):
-        return TimelineVideo(decode_document(data[len(TIMELINE_MAGIC) :]))
-    if not data.startswith(b"DINKSTER-VIDEO"):
+    prefix = bytes(data[: max(len(TIMELINE_MAGIC), len(_MAGIC))])
+    if prefix.startswith(TIMELINE_MAGIC):
+        return TimelineVideo(decode_document(bytes(data[len(TIMELINE_MAGIC) :])))
+    if not prefix.startswith(b"DINKSTER-VIDEO"):
         _check_video_sizes(0, len(data))
-        return video_from_source(data)
-    if not data.startswith(_MAGIC) or len(data) < len(_MAGIC) + 8:
+        materialize = _buffer_materializer.get()
+        source = materialize("source", memoryview(data)) if materialize else bytes(data)
+        return video_from_source(cast(bytes | VideoAssetSource, source))
+    if not prefix.startswith(_MAGIC) or len(data) < len(_MAGIC) + 8:
         raise ValueError("unsupported or truncated VIDEO version")
     length = struct.unpack_from("<Q", data, len(_MAGIC))[0]
     start = len(_MAGIC) + 8
@@ -938,7 +1012,9 @@ def decode_video(data: bytes) -> dict[str, object]:
     if end > len(data):
         raise ValueError("truncated VIDEO header")
     header = mapping(
-        json.loads(data[start:end], object_pairs_hook=_pairs, parse_constant=_reject_constant),
+        json.loads(
+            bytes(data[start:end]), object_pairs_hook=_pairs, parse_constant=_reject_constant
+        ),
         "VIDEO header",
     )
     if set(header) != {"video", "chunks"} or not isinstance(header["chunks"], list):

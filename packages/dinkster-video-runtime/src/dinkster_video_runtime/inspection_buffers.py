@@ -1,0 +1,252 @@
+"""Private read-only, demand-driven views of component array extents."""
+
+from __future__ import annotations
+
+import io
+import math
+import struct
+from collections.abc import Callable, Mapping
+from dataclasses import replace
+from typing import Any, BinaryIO, cast
+
+from blake3 import blake3
+from dinkster_values.image_codec import borrow_image_array, media_semantics
+from dinkster_values.image_edits import ArrayPixelSource, EditedImage, EditedMedia
+from dinkster_values.media_work import check_media_work
+from dinkster_values.storage import storage_dtype
+
+SLICE_BYTES = 256 * 1024
+
+
+class ComponentBuffer:
+    """Pin exactly one logical array, never its exporter's adjacent allocation.
+
+    Reads use logical C-order indexing. Noncontiguous inputs copy at most one
+    bounded slice instead of normalizing the complete input allocation.
+    """
+
+    def __init__(
+        self,
+        array: Any = None,
+        check: Callable[[], None] = check_media_work,
+        *,
+        encoded: memoryview | None = None,
+        prefix: bytes = b"",
+    ) -> None:
+        import numpy as np
+
+        self.array = array
+        self.encoded = encoded
+        self.check_work = check
+        self.aliases: list[ComponentBuffer] = []
+        if encoded is not None:
+            self.header = b""
+            self.size = encoded.nbytes
+            self.digest = self.identity()
+            return
+        header = io.BytesIO()
+        np.lib.format.write_array_header_1_0(
+            header,
+            {
+                "shape": array.shape,
+                "fortran_order": False,
+                "descr": np.lib.format.dtype_to_descr(array.dtype),
+            },
+        )
+        self.header = prefix + header.getvalue()
+        self.size = len(self.header) + int(array.nbytes)
+        self.digest = self.identity()
+
+    def read(self, offset: int, size: int) -> bytes:
+        if type(offset) is not int or type(size) is not int:
+            raise ValueError("component extent requires integer bounds")
+        if offset < 0 or size < 0 or size > SLICE_BYTES or offset + size > self.size:
+            raise ValueError("component read exceeds its admitted byte extent")
+        self.check_work()
+        if self.encoded is not None:
+            return bytes(self.encoded[offset : offset + size])
+        prefix = self.header[offset : min(offset + size, len(self.header))]
+        start = max(offset, len(self.header)) - len(self.header)
+        end = max(offset + size, len(self.header)) - len(self.header)
+        if end == start:
+            return prefix
+        itemsize = self.array.dtype.itemsize
+        first, last = start // itemsize, math.ceil(end / itemsize)
+        # flat slicing owns only this slice, including for a strided view into
+        # a larger shared allocation. No descriptor for that allocation leaves.
+        data = self.array.flat[first:last].tobytes()
+        return prefix + data[start - first * itemsize : end - first * itemsize]
+
+    def identity(self) -> str:
+        digest = blake3()
+        for start in range(0, self.size, SLICE_BYTES):
+            digest.update(self.read(start, min(SLICE_BYTES, self.size - start)))
+        return "blake3:" + digest.hexdigest()
+
+    def check(self) -> None:
+        if self.identity() != self.digest:
+            raise ValueError("component buffer changed during inspection")
+        for alias in self.aliases:
+            alias.check()
+
+    def to_wire(self) -> dict[str, object]:
+        return {"digest": self.digest, "size": self.size}
+
+    def open(self) -> BinaryIO:
+        return io.BufferedReader(SliceReader(self.size, self.read))
+
+
+def _retain(buffer: ComponentBuffer, buffers: dict[str, ComponentBuffer]) -> ComponentBuffer:
+    existing = buffers.get(buffer.digest)
+    if existing is None:
+        buffers[buffer.digest] = buffer
+    else:
+        existing.aliases.append(buffer)
+    return buffer
+
+
+def materialize_component(
+    kind: str,
+    data: memoryview,
+    buffers: dict[str, ComponentBuffer],
+    check: Callable[[], None],
+) -> object:
+    """Borrow validated codec storage while the snapshot owns its input lease."""
+    if kind == "images":
+        return borrow_image_array(data)
+    if kind == "audio":
+        from dinkster_values.audio_codec import decode_audio
+
+        def audio_source(chunk: memoryview, rate: int | None) -> ComponentBuffer:
+            buffer = (
+                ComponentBuffer(check=check, encoded=chunk)
+                if rate is None
+                else ComponentBuffer(
+                    borrow_image_array(chunk), check, prefix=struct.pack("<Q", rate)
+                )
+            )
+            return _retain(buffer, buffers)
+
+        return decode_audio(data, source=audio_source)
+    return _retain(ComponentBuffer(check=check, encoded=data), buffers)
+
+
+def _prepare_audio(
+    obj: object, buffers: dict[str, ComponentBuffer], check: Callable[[], None]
+) -> object:
+    from dinkster_values.audio_lazy import coerce_audio
+
+    value = coerce_audio(obj)
+    source = value["source"]
+    if isinstance(source, Mapping) and "pcm" in source:
+        pcm = cast(Mapping[str, Any], source)
+        value["source"] = _retain(
+            ComponentBuffer(pcm["pcm"], check, prefix=struct.pack("<Q", pcm["sample_rate"])),
+            buffers,
+        )
+        value["probe"] = {**cast(Mapping[str, object], value["probe"]), "codec": "pcm_npy"}
+    elif isinstance(source, bytes):
+        value["source"] = _retain(ComponentBuffer(check=check, encoded=memoryview(source)), buffers)
+    value["edits"] = [
+        {"concat": [_prepare_audio(child, buffers, check) for child in edit["concat"]]}
+        if "concat" in edit
+        else edit
+        for edit in cast(list[dict[str, Any]], value["edits"])
+    ]
+    return coerce_audio(value)
+
+
+def prepare_components(
+    obj: object,
+    buffers: dict[str, ComponentBuffer],
+    check: Callable[[], None] = check_media_work,
+) -> object:
+    """Replace only component storage; retain the effective VIDEO and edit tree."""
+    import numpy as np
+
+    def array_source(array: Any) -> ArrayPixelSource:
+        buffer = _retain(ComponentBuffer(array, check), buffers)
+        return ArrayPixelSource(
+            shape=tuple(array.shape),
+            storage_dtype=storage_dtype(array),
+            dtype=str(array.dtype),
+            asset=buffer,
+            data_offset=len(buffer.header),
+        )
+
+    if isinstance(obj, EditedMedia):
+        source = obj.source
+        if isinstance(source, ArrayPixelSource) and source.raw_bytes is not None:
+            from dinkster_values.image_edits import storage_numpy_dtype
+
+            array = np.frombuffer(
+                source.raw_bytes, dtype=storage_numpy_dtype(source.storage_dtype)
+            ).reshape(source.shape)
+            return replace(obj, source=array_source(array))
+        return obj
+    if isinstance(obj, Mapping):
+        row = dict(cast(Mapping[str, object], obj))
+        if "timeline" in row:
+            return cast(object, obj)
+        if "components" in row:
+            components = dict(cast(Mapping[str, object], row["components"]))
+            images = components["images"]
+            components["images"] = (
+                EditedImage(
+                    source=array_source(images), semantics=media_semantics(cast(object, images))
+                )
+                if isinstance(images, np.ndarray)
+                else prepare_components(images, buffers, check)
+            )
+            if components["audio"] is not None:
+                components["audio"] = _prepare_audio(components["audio"], buffers, check)
+            row["components"] = components
+        if "complete_audio" in row:
+            row["complete_audio"] = _prepare_audio(row["complete_audio"], buffers, check)
+        if "edits" in row:
+            row["edits"] = [
+                prepare_components(edit, buffers, check)
+                for edit in cast(list[object], row["edits"])
+            ]
+        if "concat" in row:
+            row["concat"] = [
+                prepare_components(clip, buffers, check)
+                for clip in cast(list[object], row["concat"])
+            ]
+        return row
+    return obj
+
+
+class SliceReader(io.RawIOBase):
+    def __init__(self, size: int, read: Callable[[int, int], bytes]) -> None:
+        super().__init__()
+        self.size = size
+        self.fetch = read
+        self.position = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self.position
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        position = offset + (self.position if whence == 1 else self.size if whence == 2 else 0)
+        if whence not in (0, 1, 2) or not 0 <= position <= self.size:
+            raise ValueError("component seek exceeds its admitted byte extent")
+        self.position = position
+        return position
+
+    def readinto(self, target: Any) -> int:
+        size = min(len(target), SLICE_BYTES, self.size - self.position)
+        if not size:
+            return 0
+        data = self.fetch(self.position, size)
+        if len(data) != size:
+            raise ValueError("component slice response has the wrong length")
+        target[:size] = data
+        self.position += size
+        return size
