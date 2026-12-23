@@ -11,6 +11,9 @@ of two kinds to its own file:
 - backing, about every 10 seconds: each process's committed and resident bytes
   by what backs them, from a walk of its address space and working set.
 
+Given the engine's memory status address, it also writes a row whenever the
+bytes of the native pool consumers there change.
+
 It opens a process for query access only, which cannot read its memory, keeps
 no file or module name, and loads nothing into the processes it measures. What
 it cannot read is named as unavailable or inaccessible, never estimated.
@@ -21,10 +24,14 @@ from __future__ import annotations
 import argparse
 import contextlib
 import ctypes
+import http.client
 import json
 import re
 import sys
+import threading
 import time
+import urllib.error
+import urllib.request
 from array import array
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
@@ -48,6 +55,8 @@ GPU_INSTANCE = re.compile(r"pid_(\d+)_(luid_\w+_phys_\d+)")
 Instances = list[tuple[str, int | None]] | str
 
 VERIFIED = "verified"
+# The name a pack gives the consumer that accounts for its native pools.
+NATIVE_CONSUMER = "native-pools"
 # Region types of a committed address range.
 PRIVATE, MAPPED, IMAGE = 0x20000, 0x40000, 0x1000000
 # How a mapped view answers a request for its file: with a name, or with the
@@ -190,7 +199,7 @@ def owned_counters(
         adapters = gpu.get(pid, {})
         owned[pid] = {
             **{name: process.get(pid, {}).get(name) for name in PROCESS_COUNTERS},
-            # A process with no memory on any adapter has an empty list.
+            # Empty when the counters were read and list no instance for the process.
             "gpu": [
                 {"adapter": adapter, **{name: adapters[adapter].get(name) for name in GPU_COUNTERS}}
                 for adapter in sorted(adapters)
@@ -407,6 +416,88 @@ class Processes:
         return {"status": f"incomplete: {problems[0]}" if problems else "complete", **result}
 
 
+def native_consumers(status: Any) -> dict[str, dict[str, int]]:
+    """Per device, the bytes each native pool consumer holds in an engine's memory status."""
+    try:
+        found = {
+            device: {
+                name: size
+                for name, size in entry["consumers"].items()
+                if name.endswith(NATIVE_CONSUMER)
+            }
+            for device, entry in status["memoryGovernor"].items()
+        }
+    except (AttributeError, KeyError, TypeError):
+        found = None
+    if found is None or any(
+        type(size) is not int for sizes in found.values() for size in sizes.values()
+    ):
+        raise ValueError("no governor consumers")
+    return found
+
+
+class EngineMemory:
+    """Follows an engine's memory status for its native pool consumers, on its own thread.
+
+    The engine answers from what each worker reported after its latest completed
+    invocation, without asking the worker. So a reading is not current, and not
+    per pool: a consumer's bytes are the sum of its pools on that device. A row
+    is written when the reading changes.
+    """
+
+    def __init__(
+        self,
+        url: str,
+        interval: float,
+        write: Callable[[dict[str, Any]], None],
+        clock: dict[str, Any],
+        run: dict[str, Any],
+    ):
+        self.url, self.interval, self.write, self.clock, self.run = url, interval, write, clock, run
+        self.stopping = threading.Event()
+        self.thread = threading.Thread(target=self._follow, daemon=True, name="engine-memory")
+        self.thread.start()
+
+    def _read(self) -> tuple[dict[str, dict[str, int]] | None, str | None]:
+        try:
+            with urllib.request.urlopen(self.url, timeout=2) as response:
+                answer = response.read()
+        except urllib.error.HTTPError as error:
+            return None, f"HTTP status {error.code}"
+        except (OSError, http.client.HTTPException) as error:
+            return None, type(error).__name__
+        try:
+            return native_consumers(json.loads(answer)), None
+        except ValueError:
+            return None, "not a memory status with governor consumers"
+
+    def _follow(self) -> None:
+        written: object = None
+        while not self.stopping.is_set():
+            start = time.monotonic()
+            reading = self._read()
+            self.run["engine_reads"] += 1
+            if reading != written:
+                consumers, unavailable = written = reading
+                self.write(
+                    {
+                        "kind": "engine",
+                        "epoch_ns": time.time_ns(),
+                        **self.clock,
+                        "as_of": "last completed invocation",
+                        "aggregation": "per consumer and device, not per pool",
+                        "native_consumers": consumers,
+                        "unavailable": unavailable,
+                    }
+                )
+                self.run["engine_rows"] += 1
+            self.stopping.wait(max(0, self.interval - (time.monotonic() - start)))
+
+    def stop(self) -> None:
+        self.stopping.set()
+        self.thread.join(5)
+
+
 class Samples:
     """A run's samples file, read as the run appends to it."""
 
@@ -432,8 +523,12 @@ def follow(
     options: argparse.Namespace,
     deadline: float,
     availability: dict[str, dict[str, Any]],
+    clock: dict[str, Any],
 ) -> None:
-    """Write rows for one run until its samples stop, keeping its totals in `run`."""
+    """Write rows for one run until its samples stop, keeping its totals in `run`.
+
+    `clock` names the newest sample for every row, also those of another thread.
+    """
     sample: dict[str, Any] | None = None
     heard = time.monotonic()
     sweep_due = 0.0
@@ -443,6 +538,10 @@ def follow(
         newest = samples.newest()
         if newest is not None:
             sample, heard = newest, start
+            clock.update(
+                sample_epoch_ns=sample["epoch_ns"],
+                sample_monotonic_seconds=sample["monotonic_seconds"],
+            )
         # The run's last sample follows its server's exit and names no process.
         elif sample is not None and not sample["processes"] and start - heard > 1:
             run["ended"] = "server gone"
@@ -453,11 +552,6 @@ def follow(
         if start > deadline:
             raise TimeoutError
         if sample is not None and sample["processes"]:
-            clock = {
-                "samples": run["samples"],
-                "sample_epoch_ns": sample["epoch_ns"],
-                "sample_monotonic_seconds": sample["monotonic_seconds"],
-            }
             names = [
                 {"pid": process["pid"], "created": process["created"]}
                 for process in sample["processes"]
@@ -550,9 +644,11 @@ def run(options: argparse.Namespace, counters: Any, processes: Any) -> int:
         },
     }
     with options.output.open("x", buffering=1, encoding="utf-8") as output:
+        lock = threading.Lock()
 
         def write(row: dict[str, Any]) -> None:
-            output.write(json.dumps(row) + "\n")
+            with lock:
+                output.write(json.dumps(row) + "\n")
 
         waiting = dict(enumerate(options.samples))
         try:
@@ -575,18 +671,41 @@ def run(options: argparse.Namespace, counters: Any, processes: Any) -> int:
                         "maximum_gap_seconds": 0.0,
                         "maximum_query_seconds": 0.0,
                         "maximum_sweep_seconds": 0.0,
+                        "engine_reads": 0,
+                        "engine_rows": 0,
                     }
                 )
-                follow(
-                    summary["runs"][-1],
-                    Samples(path),
-                    write,
-                    counters,
-                    processes,
-                    options,
-                    deadline,
-                    summary["counters"],
+                clock = {
+                    "samples": started,
+                    "sample_epoch_ns": None,
+                    "sample_monotonic_seconds": None,
+                }
+                engine = (
+                    EngineMemory(
+                        options.status_url,
+                        options.status_interval,
+                        write,
+                        clock,
+                        summary["runs"][-1],
+                    )
+                    if options.status_url
+                    else None
                 )
+                try:
+                    follow(
+                        summary["runs"][-1],
+                        Samples(path),
+                        write,
+                        counters,
+                        processes,
+                        options,
+                        deadline,
+                        summary["counters"],
+                        clock,
+                    )
+                finally:
+                    if engine is not None:
+                        engine.stop()
         except TimeoutError:
             summary["ended"] = "timeout"
         except KeyboardInterrupt:
@@ -611,6 +730,14 @@ def parser() -> argparse.ArgumentParser:
         type=float,
         default=10.0,
         help="Least seconds between backing rows; 0 writes none.",
+    )
+    result.add_argument(
+        "--status-url",
+        help="The engine's memory status on this host, such as "
+        "http://127.0.0.1:PORT/memory/status; adds rows for its native pool consumers.",
+    )
+    result.add_argument(
+        "--status-interval", type=float, default=1.0, help="Seconds between status reads."
     )
     result.add_argument(
         "--quiet-seconds",

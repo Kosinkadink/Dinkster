@@ -278,8 +278,8 @@ output is one JSON row per line, of these kinds:
   `\Process(*)\Private Bytes`, `Working Set` and `Working Set - Private`. Under
   `gpu`, per adapter the process has memory on: `dedicated_bytes`,
   `shared_bytes` and `committed_bytes`, from `\GPU Process Memory(*)\Dedicated
-  Usage`, `Shared Usage` and `Total Committed`; the list is empty for a process
-  with memory on no adapter.
+  Usage`, `Shared Usage` and `Total Committed`; the list is empty when the
+  counters were read and have no instance for the process.
 - `backing`, at least `--snapshot-interval` (10) seconds apart, from a walk of
   each process's address space and a working-set query of every committed
   page. Per backing it gives `committed_bytes`, `resident_bytes` (pages in the
@@ -294,6 +294,17 @@ output is one JSON row per line, of these kinds:
     codes are counted in `mapping_errors`.
   - `image`: executables and libraries, split like `mapped_file`.
   - `other`: any other region type.
+- `engine`, only with `--status-url`, which names the engine's memory status
+  on the host, such as `http://127.0.0.1:PORT/memory/status` for a managed
+  installation. The companion reads it every `--status-interval` (1) seconds
+  and writes a row when the reading changes: under `native_consumers`, per
+  device, the bytes of each consumer that accounts for a pack's native pools,
+  and nothing else of the status. The engine answers from what each worker
+  reported after its latest completed invocation and does not ask the worker,
+  so the bytes are not current during an invocation, and they are a consumer's
+  sum over its pools on that device, not one pool's. Each row says so in
+  `as_of` and `aggregation`. A status that cannot be read, or has no governor
+  consumers, gives a row with `unavailable` set and no numbers.
 - `summary`, the last row: how the companion ended, each run's row counts and
   largest gap, query and sweep times, and each counter's reads and
   availability.
