@@ -896,9 +896,9 @@ def validate_workflow_files(report: dict[str, Any], directory: Path) -> tuple[st
         count, rss, private, device_used = 0, 0, None, None
         system_summary: dict[str, Any] = {}
         first_system = None
-        # Replayed under the rolling limit the run recorded.
+        # Replayed under the rule the run recorded.
         guard = PressureGuard(
-            "ram_qualified_rolling" in (report["memory"].get("pressure_guard") or {})
+            (report["memory"].get("pressure_guard") or {}).get("ram_qualified_rolling", False)
         )
         with local(report["memory"]["samples_file"]).open() as stream:
             for line in stream:
@@ -916,7 +916,10 @@ def validate_workflow_files(report: dict[str, Any], directory: Path) -> tuple[st
                     )
                 if "pressure" in sample:
                     guard.observe(
-                        sample["monotonic_seconds"], sample["epoch_ns"], sample["pressure"]
+                        sample["monotonic_seconds"],
+                        sample["epoch_ns"],
+                        sample["pressure"],
+                        sample.get("system", {}).get("available_bytes"),
                     )
         memory = report["memory"]
         if (
