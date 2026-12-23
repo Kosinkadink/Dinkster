@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import mimetypes
 import os
 import sqlite3
 import stat
@@ -49,6 +50,7 @@ class Output:
         return dict(
             id=self.id,
             location=self.location,
+            mediaType=mimetypes.guess_type(self.relative)[0] or "application/octet-stream",
             size=self.proof.size,
             removed=self.removed,
             expires=self.expires,

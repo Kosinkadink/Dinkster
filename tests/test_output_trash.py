@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,7 @@ from dinkster_server.queue import Job, JobKey
 from dinkster_server.routes import assets, trash
 from dinkster_store.http_endpoints import install_routes
 from dinkster_workers.saved_artifacts import SavedArtifactAuthority
+from PIL import Image
 
 from tests.async_scenarios import run_scenario
 
@@ -44,7 +46,7 @@ def test_output_custody(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     )
     job = Job(JobKey("client", "job"), Graph(nodes={}), (), 0, "run", "fp", project_uid="uid")
 
-    def publish(data: bytes, encoded: bool = False) -> SavedArtifact:
+    def publish(data: bytes, encoded: bool = False, suffix: str = ".txt") -> SavedArtifact:
         if encoded:
             digest = vault.publish_generated([data])
             artifact = SavedArtifact(
@@ -56,7 +58,7 @@ def test_output_custody(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
                 f"previews/{digest[7:]}/clip.txt",
             )
         else:
-            ref = writer.save_bytes(SaveTarget("output", "scene"), data, suffix=".txt")
+            ref = writer.save_bytes(SaveTarget("output", "scene"), data, suffix=suffix)
             (artifact,) = SavedArtifactAuthority(snapshot).capture_mounted(
                 (ref.to_wire(),), "save", 0
             )
@@ -196,6 +198,35 @@ def test_output_custody(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
             storage.maintain()
             assert not (storage.private / last_move["id"]).exists()
             assert not library.asset_available(last.digest) and not vault.has(last.digest)
+
+            image = BytesIO()
+            Image.new("RGB", (13, 7), "green").save(image, "PNG")
+            copies = [publish(image.getvalue(), suffix=".png") for _ in range(2)]
+            assert copies[0].digest == copies[1].digest and copies[0].name != copies[1].name
+            keys = []
+            for copy in copies:
+                receipt = (await call("move", **await selection(copy)))["item"]
+                assert receipt["mediaType"] == "image/png"
+                keys.append(f"trash:default:{receipt['id']}")
+            auth = {"Authorization": "Bearer owner"}
+            assert not library.asset_available(copies[0].digest)
+            for path in ("thumbnail", "metadata", "preview"):
+                response = await client.get(f"/api/assets/{keys[0]}/{path}", headers=auth)
+                assert response.status == 200 and response.headers["Cache-Control"] == "no-store"
+                assert str(storage.private).encode() not in await response.read()
+            await call("purge", ids=[keys[0].split(":")[-1]], confirmed=True)
+            access = await client.post(
+                "/api/assets/access", headers=auth, json={"scope": "local", "digests": keys}
+            )
+            assert [row["status"] for row in (await access.json())["assets"]] == [
+                "denied",
+                "available",
+            ]
+            for key, status in zip(keys, (404, 200), strict=True):
+                response = await client.get(f"/api/assets/{key}/thumbnail", headers=auth)
+                assert response.status == status
+            await call("restore", id=keys[1].split(":")[-1])
+            assert (root / copies[1].name).read_bytes() == image.getvalue()
 
             interrupted = publish(b"recover")
             target = await selection(interrupted)
