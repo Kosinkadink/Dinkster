@@ -253,6 +253,73 @@ Memory sampling runs until the server is gone and takes one sample after it, so
 guard readings therefore include the shutdown, and a guard limit passed there
 fails the report like one passed during a job.
 
+## Windows memory attribution
+
+`tools/workflow_benchmark_counters.py` is a standalone companion for Windows. It
+imports nothing from the benchmark, needs only the standard library, and runs
+from any checkout as its own process. The benchmark does not know about it: its
+samples, pressure guard and limits are the same with or without it. Start it
+before the runs and name each run's `memory.jsonl`, which must not exist yet:
+
+```console
+python tools/workflow_benchmark_counters.py \
+  --samples RUN-1/memory.jsonl --samples RUN-2/memory.jsonl \
+  --output attribution.jsonl
+```
+
+It waits for each samples file, follows it for the run's owned processes, and
+goes on to the next when the run's last sample, which names no process, is a
+second old. It exits 0 after the last run, and 1 at `--timeout-seconds`. The
+output is one JSON row per line, of these kinds:
+
+- `counters`, about every `--interval` (0.2) seconds, from one collection of
+  wildcard performance counters. For each process: `private_bytes`,
+  `working_set_bytes` and `private_working_set_bytes`, from
+  `\Process(*)\Private Bytes`, `Working Set` and `Working Set - Private`. Under
+  `gpu`, per adapter the process has memory on: `dedicated_bytes`,
+  `shared_bytes` and `committed_bytes`, from `\GPU Process Memory(*)\Dedicated
+  Usage`, `Shared Usage` and `Total Committed`; the list is empty for a process
+  with memory on no adapter.
+- `backing`, at least `--snapshot-interval` (10) seconds apart, from a walk of
+  each process's address space and a working-set query of every committed
+  page. Per backing it gives `committed_bytes`, `resident_bytes` (pages in the
+  process's working set) and `resident_shared_bytes` (resident pages their
+  section still backs):
+  - `private`: memory the process allocated, backed by the page file.
+  - `mapped_file`: views of files. Its shared resident bytes are backed by the
+    files; the rest of its resident bytes are copies the process wrote to,
+    backed by the page file.
+  - `mapped_section`: views of sections the page file backs.
+  - `mapped_unknown`: views the system would not say either of; the error
+    codes are counted in `mapping_errors`.
+  - `image`: executables and libraries, split like `mapped_file`.
+  - `other`: any other region type.
+- `summary`, the last row: how the companion ended, each run's row counts and
+  largest gap, query and sweep times, and each counter's reads and
+  availability.
+
+Rows join to the benchmark's samples by `sample_epoch_ns` and
+`sample_monotonic_seconds`, the `epoch_ns` and `monotonic_seconds` of the
+sample whose process list the row used, and processes carry that sample's `pid`
+and `created`. Before a reading the companion opens each process and compares
+its creation time with `created`; the open handle keeps the pid from being
+reused until the row is written. `identity` is `verified`, `exited`, `pid
+reused`, or `inaccessible` with the error.
+
+Nothing is estimated. A counter the host lacks, or one that gives no reading,
+is named under `unavailable` in every row it is missing from, with its values
+null. A process that cannot be opened has null counters, and a `status` in
+backing rows that says why instead of numbers; a sweep cut short says
+`incomplete`. The companion opens processes for query access only, which does
+not allow reading their memory, loads nothing into them, and writes no file,
+module or directory path: a run is named by the position of its `--samples`
+argument and the name of its directory.
+
+A sweep takes time in proportion to the committed pages of the processes, and
+counter rows pause while it runs. `sweep_seconds` records each one, and the
+next waits at least twenty times as long, so sweeps take at most a twentieth of
+the time. `--snapshot-interval 0` writes no backing rows.
+
 ## Limits
 
 - A server the benchmark starts is contained in a POSIX session. On Windows, and
