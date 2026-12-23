@@ -379,17 +379,31 @@ def materialize_component(
                 ),
                 semantics=semantics,
             )
+        from dinkster_values.image_codec import IMAGE_EDIT_MAGIC
+
+        if (
+            not isinstance(data, MediaExtent)
+            and bytes(data[: len(IMAGE_EDIT_MAGIC)]) == IMAGE_EDIT_MAGIC
+        ):
+            view = data
+            remaining = copy_budget
+
+            def charge(size: int) -> None:
+                nonlocal remaining
+                if size > remaining:
+                    raise ValueError("recipe exceeds the inspection copy budget")
+                remaining -= size
+
+            def read(offset: int, size: int) -> bytes:
+                check()
+                return bytes(view[offset : offset + size])
+
+            data = MediaExtent(len(view), read, charge)
         if isinstance(data, MediaExtent):
             if kind == "images-meta":
                 return _recipe_metadata(data, copy_budget)
             return read_image_recipe(data)[0]
         if kind == "images-meta":
-            from dinkster_values.image_codec import IMAGE_EDIT_MAGIC
-
-            if bytes(data[: len(IMAGE_EDIT_MAGIC)]) == IMAGE_EDIT_MAGIC:
-                if len(data) > copy_budget:
-                    raise ValueError("recipe exceeds the inspection copy budget")
-                return _recipe_metadata(data, copy_budget)
             return image_encoded_meta(data)
         return borrow_image_array(data)
     if kind == "audio":

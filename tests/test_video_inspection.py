@@ -259,7 +259,7 @@ def test_inspection_full_size_png_keeps_room_after_decoding_history(tmp_path, sc
                 np.testing.assert_array_equal(np.asarray(image), pixels[index])
 
 
-@pytest.mark.parametrize(("compact", "clips"), [(False, 1), (True, 1), (True, 96)])
+@pytest.mark.parametrize(("compact", "clips"), [(False, 1), (True, 1), (False, 96), (True, 96)])
 def test_inspection_video_image_recipe_keeps_portable_metadata_and_pixels(compact, clips):
     import struct
     import zlib
