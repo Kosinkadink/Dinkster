@@ -211,7 +211,8 @@ def assemble(inputs: Path, bases: Path, output: Path, engine: dict) -> None:
     editor = next(inputs.glob("dinkster_frontend-*.whl"))
     frontend = dict(editor_pin(editor), url=next(r["url"] for r in rows if r["name"] == FRONTEND))
     wire = (root / "packages/dinkster-schema/src/dinkster_schema/wire.py").read_text()
-    api = int(re.search(r"(?m)^SCHEMA_WIRE_VERSION = ([0-9]+)$", wire)[1])
+    [wire_version] = re.findall(r"(?m)^SCHEMA_WIRE_VERSION = ([0-9]+)$", wire)
+    api = int(wire_version)
     manifest = release.engine_manifest(root, engine["version"], api, frontend, wheels, maps)
     manifest["artifacts"] = [
         dict(name=r["filename"], sha256=r["sha256"], size=r["size"], url=r["url"], index=r["index"])
