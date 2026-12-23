@@ -21,7 +21,7 @@ def download(sources: dict, output: Path, *, staged: bool = False) -> None:
     if staged:
         version = sources["version"]
         filename = f"dinkster_frontend-{version}-py3-none-any.whl"
-        root = "https://releases.dinkster.org/dev/v1/objects"
+        root = "https://releases.dinkster.org/staging/arm64/v1/objects"
         if (
             not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+\.dev[0-9]+", version)
             or not re.fullmatch(r"[a-f0-9]{64}", sources["sha256"])

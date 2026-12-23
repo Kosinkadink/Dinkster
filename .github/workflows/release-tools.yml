@@ -160,15 +160,14 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           version: '0.13.9'
-          python-version: '3.12'
-          enable-cache: true
-          cache-dependency-glob: uv.lock
+          python-version: '3.14.10'
+          enable-cache: false
       - name: Build the native environment client
         shell: bash
         run: |
           wheels=(.release/supervisor/*.whl)
           test "${#wheels[@]}" = 1
-          uv run --no-project --python 3.12 --with packaging==26.2 -m scripts.build_native_tools \
+          uv run --no-project --python 3.14.10 --with packaging==26.2 -m scripts.build_native_tools \
             --environments .release/environments \
             --supervisor-wheel "${wheels[0]}" --output .release/tools
       - name: Verify relocation without host tools
@@ -177,7 +176,7 @@ jobs:
           TOOLS_OS: ${{ runner.os }}
           TOOLS_ARCH: ${{ runner.arch }}
         run: |
-          uv run --no-project --python 3.12 python - <<'PY'
+          uv run --no-project --python 3.14.10 python - <<'PY'
           import json, os, subprocess, tempfile, zipfile
           from pathlib import Path
           from scripts.prepare_windows_python import require_uv_version

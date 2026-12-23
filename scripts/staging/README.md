@@ -23,33 +23,7 @@ botocore 1.45.7. Run from the repository root.
    `scripts/staging/seal.json` with keys `run`, `attempt` and `commit`. Place the
    resulting `staging.pub`, `selection.signed.json` and attestation bundle
    `selection.proof.json` in `cache`. Run `python -m scripts.staging.restore
-   cache --handoff` offline. Independently confirm the printed SHA256 and
-   inspect `python -I scripts/staging/upload.py cache SHA256` before upload.
-3. **Stop until live approval.** The prefix is `dev/v1/`, not staging.
-   Only the authorized operator runs the same command with `--upload` in a
-   trusted local terminal. Supply the account, existing releases bucket and
-   R2 pair at the hidden prompts only. The helper derives separate 15-minute
-   PutObject sessions locally, creates each exact key conditionally and checks
-   its public bytes. A conflict is acceptable only for identical content.
-   Stop on any error; never grant wider permissions or overwrite a key.
-   `--check-public` needs no credential. Run `python -m unittest
-   scripts.staging.test_upload` to exercise the protocol with dummy inputs.
-4. `python -m scripts.staging.restore fresh --cold cache/transfer.json SHA256
-   --variant linux-cpu --python /absolute/path/to/new/venv/bin/python`
-   uses a new cache and disposable Python 3.14 environment. This replaces
-   its packages. Repeat with `--offline` instead of `--cold ...` to replay
-   retained proofs and verified wheels. Use only the checked `frontend.json`
-   with Desktop's `node scripts/prepare-frontend.mjs --dev-pin PATH`.
-5. Download `supervisor-tools-release` and the build attestation for its
-   `tools-manifest.json` from the same engine run. Run `python -m
-   scripts.staging.candidate cache/transfer.json SHA256 tools tools.proof.json
-   bases candidate --minimum-desktop-version 0.2.9`. This reads every object
-   back into a new cache and validates the native tools and all base pins.
-   The local Nightly document is unsigned and cannot activate anything.
-6. After verification and approval, the desk annotates the preview tag at the
-   exact landed engine artifacts commit. Use a JSON object with `transfer`
-   (the transfer array), `sha256` (its reviewed digest), `tools` (the SHA256
-   of tools-manifest.json) and `seal` (the object from step 2). The tag job
-   reads only the selection data from the later landed seal revision. It checks
-   the proofs and public bytes before publishing the engine and tools, then
-   signs Nightly last. Keep the prior sealed selection. Never tag a branch build.
+   cache --handoff` offline. Independently confirm the printed SHA256.
+3. Verify the five ZIPs against the engine run's attested tools manifest.
+   Keep all objects offline. The staging/arm64/v1 paths are logical names
+   only. Never upload, promote or tag this branch build.

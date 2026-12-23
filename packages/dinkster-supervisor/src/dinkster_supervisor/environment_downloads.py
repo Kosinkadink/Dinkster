@@ -28,7 +28,7 @@ _REMOTE_ATTEMPTS = 3
 _METADATA_BUDGET_SECONDS = 120
 _ARTIFACT_BUDGET_SECONDS = 1800
 _SOCKET_TIMEOUT_SECONDS = 30
-STAGING_ROOT = "https://releases.dinkster.org/dev/v1"
+STAGING_ROOT = "https://releases.dinkster.org/staging/arm64/v1"
 
 
 class DownloadError(ValueError):
