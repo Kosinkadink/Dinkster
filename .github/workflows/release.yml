@@ -1,22 +1,10 @@
 name: Versioned wheel release
 
 on:
-  workflow_dispatch:
-    inputs:
-      commit:
-        description: Full landed main commit SHA to publish as an extra Nightly
-        required: true
-        type: string
-      reason:
-        description: Issue URL and why someone needs to test this extra Nightly
-        required: true
-        type: string
   push:
-    branches: [main]
     tags:
       - "v*.*.*"
-      - "engine-node-declaration-preview-*"
-      - "engine-node-declaration-artifacts-*"
+      - "!v*.dev*"
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:

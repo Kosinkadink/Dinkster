@@ -15,7 +15,7 @@ from scripts.staging import upload
 
 class TransferTests(unittest.TestCase):
     def test_single_object_session(self):
-        key = "staging/dev/v1/indexes/1/simple/dinkster/"
+        key = "dev/v1/indexes/1/simple/dinkster/"
         credentials = upload.scoped("account", "bucket", "access", "secret", key, 100)
         assert credentials.token is not None
         token = base64.b64decode(credentials.token)
@@ -45,7 +45,7 @@ class TransferTests(unittest.TestCase):
                 upload.scoped("account", "bucket", "access", "secret", invalid, 100)
 
     def test_create_conflict_requires_identical_public_bytes(self):
-        key = "staging/dev/v1/objects/example"
+        key = "dev/v1/objects/example"
         row = {"size": 3, "sha256": upload.digest(b"abc"), "media": "application/json"}
         account, access, secret = "a" * 32, "b" * 32, "c" * 64
         output = StringIO()

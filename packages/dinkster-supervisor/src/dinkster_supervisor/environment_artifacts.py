@@ -170,6 +170,8 @@ def validate_manifest(
             raise EnvironmentError("engine manifest must name its full commit")
         frontend = select_frontend(document)
         staged = frontend is not None and str(frontend["url"]).startswith(STAGING_ROOT + "/")
+        if staged and not re.fullmatch("[0-9a-f]{40}", str(document.get("inferenceCommit"))):
+            raise EnvironmentError("development release requires its inference commit")
         rows = artifact_rows(document.get("artifacts"), "name")
         for row in rows:
             if staged and str(row["name"]).endswith(".whl"):

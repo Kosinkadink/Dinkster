@@ -10,7 +10,7 @@ from sigstore.verify import Verifier, policy
 
 from scripts.build_release import PUBLISHED_PROJECTS, sha256
 
-REF = "refs/heads/dev-distribution"
+REF = "refs/heads/dev-transition"
 INFERENCE = "dinkster-inference"
 FRONTEND = "dinkster-frontend"
 COMPILER = "dinkster-workflow"
@@ -31,6 +31,15 @@ def publisher(role: str, expected: dict):
     source = f"https://github.com/Kosinkadink/{repo}"
     workflow = "release" if role == "inference" else f"stage-{role}"
     ref = "refs/tags/v" + expected["version"] if role == "inference" else REF
+    if role == "runtime":
+        ref = "refs/heads/dev-distribution"
+    if role in ("editor", "engine") and "ref" in expected:
+        ref = expected["ref"]
+        prefix = "engine-" if role == "engine" else ""
+        if ref != "refs/heads/main" and not re.fullmatch(
+            f"refs/tags/{prefix}node-declaration-(?:preview|artifacts)-[a-zA-Z0-9.-]+", ref
+        ):
+            raise ValueError("unexpected development producer ref")
     if role == "selection":
         ref = REF + "-seal"
     commit = expected["commit"]
@@ -57,7 +66,7 @@ def publisher(role: str, expected: dict):
 
 def verify(path: Path, role: str, expected: dict, proof: bytes) -> None:
     identity = publisher(role, expected)
-    if role == "inference":
+    if role == "inference" and expected.get("publisher") == "pypi":
         [bundle] = Provenance.model_validate_json(proof).attestation_bundles
         [attestation] = bundle.attestations
         kind, _ = attestation.verify(identity, Distribution.from_file(path), offline=True)

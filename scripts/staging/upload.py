@@ -19,7 +19,7 @@ from botocore.auth import S3SigV4Auth
 from botocore.awsrequest import AWSRequest
 from botocore.credentials import Credentials
 
-PREFIX = "staging/dev/v1/"
+PREFIX = "dev/v1/"
 PUBLIC = "releases.dinkster.org"
 TTL = 900
 
@@ -35,7 +35,7 @@ def digest(data):
 def scoped(account, bucket, access, secret, key, now):
     # Cloudflare R2 local signing: one action, one exact object, one shared expiry.
     if not re.fullmatch(
-        r"staging/dev/v1/(?:objects|versions|indexes|snapshots)/"
+        r"dev/v1/(?:objects|versions|indexes|snapshots)/"
         r"(?:[A-Za-z0-9][A-Za-z0-9_.-]*/)*[A-Za-z0-9][A-Za-z0-9_.-]*/?",
         key,
     ):

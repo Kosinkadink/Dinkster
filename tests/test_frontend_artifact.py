@@ -51,7 +51,7 @@ def test_staging_identifies_downloader_and_refuses_redirects(tmp_path: Path) -> 
     version = "0.1.0.dev7"
     payload, pin = artifact(version=version)
     url = (
-        f"https://releases.dinkster.org/staging/dev/v1/objects/{pin['sha256']}/"
+        f"https://releases.dinkster.org/dev/v1/objects/{pin['sha256']}/"
         f"dinkster_frontend-{version}-py3-none-any.whl"
     )
     pin.update(version=version, url=url)

@@ -1,7 +1,7 @@
 name: Seal an isolated development selection
 on:
   push:
-    branches: [dev-distribution-seal]
+    branches: [dev-transition-seal]
     paths: [scripts/staging/selection.json, .github/workflows/stage-selection.yml]
 permissions:
   contents: read

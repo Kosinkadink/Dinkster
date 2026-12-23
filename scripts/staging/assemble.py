@@ -214,6 +214,7 @@ def assemble(inputs: Path, bases: Path, output: Path, engine: dict) -> None:
     [wire_version] = re.findall(r"(?m)^SCHEMA_WIRE_VERSION = ([0-9]+)$", wire)
     api = int(wire_version)
     manifest = release.engine_manifest(root, engine["version"], api, frontend, wheels, maps)
+    manifest["inferenceCommit"] = INPUTS["inference"]["commit"]
     manifest["artifacts"] = [
         dict(name=r["filename"], sha256=r["sha256"], size=r["size"], url=r["url"], index=r["index"])
         for r in rows
