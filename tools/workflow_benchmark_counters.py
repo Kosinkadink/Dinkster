@@ -444,7 +444,9 @@ def native_consumers(status: Any) -> dict[str, dict[str, int]]:
     if found is None or any(
         type(size) is not int for sizes in found.values() for size in sizes.values()
     ):
-        raise ValueError("no governor consumers")
+        raise ValueError("not a memory status with governor consumers")
+    if not any(found.values()):
+        raise ValueError("no native pool consumer in the status")
     return found
 
 
@@ -479,9 +481,13 @@ class EngineMemory:
         except (OSError, http.client.HTTPException) as error:
             return None, type(error).__name__
         try:
-            return native_consumers(json.loads(answer)), None
+            status = json.loads(answer)
         except ValueError:
-            return None, "not a memory status with governor consumers"
+            return None, "not JSON"
+        try:
+            return native_consumers(status), None
+        except ValueError as error:
+            return None, str(error)
 
     def _follow(self) -> None:
         written: object = None
@@ -640,6 +646,8 @@ def follow(
 
 def run(options: argparse.Namespace, counters: Any, processes: Any) -> int:
     """Follow each samples file from its creation to its last row; 0 when all were followed."""
+    if options.status_url and "?" in options.status_url:
+        raise SystemExit("--status-url takes the status address alone, without a query")
     present = [str(path) for path in options.samples if path.exists()]
     if present:
         raise SystemExit(f"start before the run: samples already exist: {', '.join(present)}")

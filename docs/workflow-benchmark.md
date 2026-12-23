@@ -305,8 +305,9 @@ output is one JSON row per line, of these kinds:
   reported after its latest completed invocation and does not ask the worker,
   so the bytes are not current during an invocation, and they are a consumer's
   sum over its pools on that device, not one pool's. Each row says so in
-  `as_of` and `aggregation`. A status that cannot be read, or has no governor
-  consumers, gives a row with `unavailable` set and no numbers.
+  `as_of` and `aggregation`. A status that cannot be read, or lists no such
+  consumer, gives a row with `unavailable` set and no numbers. The address
+  takes no query, so the status is never asked for its item details.
 - `summary`, the last row: how the companion ended, each run's row counts and
   largest gap, query and sweep times, and each counter's reads and
   availability.
