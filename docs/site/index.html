@@ -629,7 +629,7 @@
         <a href="#install">Install</a
         ><a
           class="extra"
-          href="https://github.com/Kosinkadink/Dinkster/blob/feature/node-declaration/docs/install.md"
+          href="https://github.com/Kosinkadink/Dinkster/blob/docs/public-launch-preview/docs/install.md"
           >Docs</a
         ><a href="https://github.com/Kosinkadink/Dinkster">GitHub</a>
       </nav>
@@ -730,22 +730,19 @@
         <div class="install-heading">
           <h2 id="install-title">Install with Python.</h2>
           <div class="notice" role="note">
-            New installs are blocked in this preview. The public Python CLI
-            currently rejects the Nightly frontend selection. The commands below
-            are the proposed walkthrough, not a working install recommendation.
-            Follow
-            <a href="https://github.com/Kosinkadink/Dinkster/issues"
-              >installation reports on GitHub</a
-            >
-            before trying a new installation.
+            Use the current native tools downloaded below for setup and launch.
+            The older <code>dinkster setup</code> command in CLI 0.0.23 cannot
+            read the current Nightly frontend selection.
           </div>
           <p>
-            Start on Linux x86-64 with Python 3.12 or newer and an internet
-            connection. Dinkster is pre-release software; this path uses the
-            Nightly channel.
+            Start on Linux x86-64 with Python 3.12 or newer, unzip, an internet
+            connection and the system CA bundle at
+            <code>/etc/ssl/certs/ca-certificates.crt</code>, as on Ubuntu.
+            Dinkster is pre-release software; this path uses the Nightly
+            channel.
           </p>
           <a
-            href="https://github.com/Kosinkadink/Dinkster/blob/feature/node-declaration/docs/install.md"
+            href="https://github.com/Kosinkadink/Dinkster/blob/docs/public-launch-preview/docs/install.md"
             >Read the installation guide on GitHub
             <span aria-hidden="true">&nearr;</span></a
           >
@@ -753,10 +750,10 @@
         <ol class="steps">
           <li>
             <div class="step-body">
-              <h3>Install the CLI in a virtual environment.</h3>
+              <h3>Download the current native tools.</h3>
               <p>
-                These commands keep the Python package separate from other
-                projects. Run them in a new terminal folder.
+                The Python package verifies and downloads the channel-selected
+                tools archive. Run every command below from the same new folder.
               </p>
               <div class="terminal">
                 <button
@@ -769,18 +766,21 @@
                 <pre id="bootstrap-code">
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install dinkster==0.0.23</pre
+python -m pip install dinkster==0.0.23
+dinkster-env --root "$PWD/cache" tools --channel nightly \
+  --mirror https://releases.dinkster.org --yes --json > tools.json</pre
                 >
               </div>
             </div>
           </li>
           <li>
             <div class="step-body">
-              <h3>Review and install the CPU runtime.</h3>
+              <h3>Extract the tools and install the CPU runtime.</h3>
               <p>
-                Setup shows what it will download and where it will write before
-                asking for confirmation. The first setup downloads the runtime
-                and node packs.
+                Extract into a new directory. Unzip preserves the executable
+                modes. These commands print and apply the installation plan;
+                omit <code>--yes</code> to inspect it first. Setup downloads the
+                runtime and node packs without changing system Python.
               </p>
               <div class="terminal">
                 <button
@@ -791,9 +791,14 @@ python -m pip install dinkster==0.0.23</pre
                   Copy
                 </button>
                 <pre id="setup-code">
-dinkster setup \
-  --variant linux-cpu \
-  --channel nightly</pre
+archive=$(python -c 'import json; print(json.load(open("tools.json"))["tools"]["archive"])')
+mkdir tools
+unzip "$archive" -d tools
+export PATH="$PWD/tools/python/bin:$PATH"
+export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+"$PWD/tools/python/bin/python3" -I -m dinkster_supervisor.environment \
+  --root "$PWD/root" setup --channel nightly \
+  --mirror https://releases.dinkster.org --variant linux-cpu --port 29435 --yes</pre
                 >
               </div>
             </div>
@@ -809,11 +814,15 @@ dinkster setup \
                 >
                   Copy
                 </button>
-                <pre id="launch-code">dinkster</pre>
+                <pre id="launch-code">
+"$PWD/tools/python/bin/python3" -I -m dinkster_supervisor.environment \
+  --root "$PWD/root" start --port 29435 --yes</pre
+                >
               </div>
               <p>
-                Dinkster opens Projects in your browser. Select Default, then
-                Open. Try the short tutorial below to make your first image.
+                Open the printed address, <code>http://127.0.0.1:29435</code>,
+                in your browser. Keep this folder for future starts and updates.
+                Try the short tutorial below to make your first image.
               </p>
               <a href="#first-workflow"
                 >Make your first image <span aria-hidden="true">&darr;</span></a
@@ -885,14 +894,14 @@ dinkster setup \
           <details>
             <summary>How do I update or get help?</summary>
             <p>
-              Use <code>dinkster update --plan</code> to review an available
-              update before applying it. Keep a copy of your projects. Read the
-              known limits and report the version, platform and error when
-              asking for help.
+              Use the same native tools and environment root for updates and
+              stopping the engine. The installation guide includes those
+              commands. Keep a copy of your projects and report the version,
+              platform and error when asking for help.
             </p>
             <p>
               <a
-                href="https://github.com/Kosinkadink/Dinkster/blob/feature/node-declaration/docs/install.md"
+                href="https://github.com/Kosinkadink/Dinkster/blob/docs/public-launch-preview/docs/install.md"
                 >Installation and update instructions</a
               >
               /
@@ -907,15 +916,18 @@ dinkster setup \
               The editor and output pictured here came from real CPU runs with
               public engine 0.0.23.dev1862, editor 0.1.1.dev2899 and image pack
               0.0.43. The four-node starter also ran after saving and reopening
-              from the editor Library. These images do not establish that a new
-              installation works with the current channel.
+              from the editor Library. The landscape capture is from that
+              earlier editor, not the newer Nightly installed by this
+              walkthrough.
             </p>
             <p>
-              A clean Python 3.12 installation on December 23, 2026 installed
-              CLI 0.0.23 but refused the newer Nightly engine
-              0.0.23.dev51300315434 and editor 0.1.1.dev2975 during setup:
-              "frontend selection requires its permanent PyPI wheel URL".
-              Installation remains a launch blocker.
+              A clean Python 3.12 bootstrap downloaded the signed native tools
+              0.0.19.dev51300315434. Those tools installed engine
+              0.0.23.dev51300315434 and editor 0.1.1.dev2975 on CPU. The starter
+              passed CLI check/run and browser file-drop, Run, Save and Library
+              reopen/run. Every pixel of the saved PNG matched the independent
+              expected two-color composite. No source checkout was substituted
+              into the installed runtime.
             </p>
             <p>
               This page describes local use. Desktop downloads and hosted access
@@ -944,7 +956,7 @@ dinkster setup \
       <div>
         <a href="https://github.com/Kosinkadink/Dinkster">Source</a
         ><a
-          href="https://github.com/Kosinkadink/Dinkster/blob/feature/node-declaration/docs/install.md"
+          href="https://github.com/Kosinkadink/Dinkster/blob/docs/public-launch-preview/docs/install.md"
           >Documentation</a
         ><a href="https://github.com/Kosinkadink/Dinkster/issues">Support</a>
       </div>

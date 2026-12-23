@@ -16,35 +16,57 @@ download; the Python walkthrough below covers the browser editor on Linux CPU.
 
 ## Install with Python
 
-**New-install hold:** public CLI 0.0.23 rejects the current Nightly frontend
-selection during setup with `no location supplied an intact expected artifact
-manifest`. The underlying validation reports `frontend selection requires its
-permanent PyPI wheel URL`. Check
-[installation reports](https://github.com/Kosinkadink/Dinkster/issues)
-before trying a new install. The commands below are the proposed walkthrough,
-not a verified working path for the current channel. Do not bypass the installer
-checks or substitute individual packages.
+This walkthrough uses Linux x86-64, Python 3.12 or newer, `unzip`, internet access
+and the system CA bundle at `/etc/ssl/certs/ca-certificates.crt` (as on Ubuntu).
+It uses the Nightly channel, which changes over time. Local use works signed out.
+Model workflows need compatible model files and hardware; this example runs on
+CPU without downloading a model. Run every command from the same new folder.
 
-The walkthrough requires Linux x86-64, Python 3.12 or newer, and internet access.
-It uses the Nightly channel, which changes over time. In a new terminal folder:
+Install the Python package in a virtual environment, then use its tools-acquisition
+command to download the current signed native tools:
 
 ```sh
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install dinkster==0.0.23
-dinkster setup --variant linux-cpu --channel nightly
+dinkster-env --root "$PWD/cache" tools --channel nightly \
+  --mirror https://releases.dinkster.org --yes --json > tools.json
 ```
 
-Setup shows its download and write plan before asking for confirmation. When
-installation succeeds, start Dinkster:
+The command verifies the channel-selected ZIP and returns its local archive path
+in `tools.json`. Extract it into a new directory. `unzip` preserves the executable
+modes required by the bundled interpreter; do not extract over an existing install.
 
 ```sh
-dinkster
+archive=$(python -c 'import json; print(json.load(open("tools.json"))["tools"]["archive"])')
+mkdir tools
+unzip "$archive" -d tools
+export PATH="$PWD/tools/python/bin:$PATH"
+export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 ```
 
-Your browser opens Projects. Select Default, then Open. Local use works signed
-out. Model workflows need their own compatible model files and hardware; the
-example below runs on CPU without model downloads.
+Use the downloaded interpreter for setup and every environment-management command.
+The older `dinkster setup` parser in public CLI 0.0.23 cannot read the current
+Nightly frontend selection. The native-tools bootstrap is the supported route;
+do not bypass its checks or substitute individual packages. See
+[native environment tools](environments-and-updates.md#environment-tools-bootstrap).
+
+Install the CPU runtime, then start its local editor:
+
+```sh
+"$PWD/tools/python/bin/python3" -I -m dinkster_supervisor.environment \
+  --root "$PWD/root" setup --channel nightly \
+  --mirror https://releases.dinkster.org --variant linux-cpu --port 29435 --yes
+"$PWD/tools/python/bin/python3" -I -m dinkster_supervisor.environment \
+  --root "$PWD/root" start --port 29435 --yes
+```
+
+These commands print and apply their plans because they include `--yes`. Omit
+`--yes` to inspect a plan before applying it. The first setup downloads the base,
+engine, node packs and their dependencies. Open the printed editor address,
+`http://127.0.0.1:29435`, in your browser. Keep this folder: it contains your tools,
+environment and software store. Your library uses the normal Dinkster home unless
+you set `DINKSTER_HOME` before setup and start.
 
 ### Make your first image
 
@@ -58,13 +80,31 @@ example below runs on CPU without model downloads.
 
 This is separate from the Dusk ridges composition in the README. The pictured
 composition combines three original image layers; the starter needs no input
-files. Both examples ran on public engine 0.0.23.dev1862 and editor
-0.1.1.dev2899 with image pack 0.0.43. A later clean install of CLI 0.0.23 against
-Nightly engine 0.0.23.dev51300315434/editor 0.1.1.dev2975 stopped at the hold
-above, before runtime installation. Earlier output is not evidence that the
-current channel installs successfully.
+files. The native-tools walkthrough installed Nightly engine
+0.0.23.dev51300315434, editor 0.1.1.dev2975 and CPU torch 2.14.1+cpu in an isolated
+home. The starter passed CLI check/run and editor file-drop/Run, Save and Library
+reopen/run. Every output pixel matched the expected two-color composition.
+The README landscape was captured on earlier public engine 0.0.23.dev1862/editor
+0.1.1.dev2899; it is not a screenshot of the newer editor.
 
-### Runtime management and other platforms
+To review an update or stop this installation, use the same tools and root:
+
+```sh
+"$PWD/tools/python/bin/python3" -I -m dinkster_supervisor.environment \
+  --root "$PWD/root" update --plan
+"$PWD/tools/python/bin/python3" -I -m dinkster_supervisor.environment \
+  --root "$PWD/root" stop --yes
+```
+
+Windows and Apple Silicon require their own native archive layout and runtime
+variant. They were not exercised by this Linux walkthrough; see
+[native environment tools](environment-tools.md#acquire-and-launch).
+
+### Python CLI reference
+
+The following commands describe the Python CLI interface for existing compatible
+installations. For the current Nightly walkthrough above, use the native tools
+and the same root for environment management instead.
 
 For an existing engine, releases with `workflowVersion` in their bundled
 frontend manifest install the matching `dinkster-workflow` compiler with

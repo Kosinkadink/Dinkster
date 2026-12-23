@@ -1,8 +1,7 @@
 # Browser editor quickstart
 
 For a published installation, start with
-[Install with Python](install.md#install-with-python) and its current new-install
-hold. With a working installation, the
+[Install with Python](install.md#install-with-python). The
 [four-node first image](install.md#make-your-first-image) runs on CPU without model
 downloads. The steps below are for contributors running from a source checkout.
 

@@ -11,15 +11,13 @@ This composition ran on CPU; it does not use a generative model.
 
 ## Install with Python
 
-**New-install hold:** the public Python CLI currently rejects the Nightly
-frontend selection. The [installation guide](docs/install.md#install-with-python)
-contains the proposed CPU walkthrough and its known blocker. Do not treat it as
-a working launch path until a clean installation has been repaired and rechecked.
-Use [GitHub issues](https://github.com/Kosinkadink/Dinkster/issues) for installation
-reports. Desktop downloads are not recommended
-by this quickstart.
+Follow [Install with Python](docs/install.md#install-with-python) for the tested
+Linux x86-64 CPU path. The Python package downloads the current signed native
+tools, which install and start the Nightly runtime. Use those tools for setup;
+the older `dinkster setup` command in CLI 0.0.23 cannot read the current Nightly
+frontend selection. Desktop downloads are not recommended by this quickstart.
 
-With a working installation, try the [four-node first image](docs/install.md#make-your-first-image).
+Then try the [four-node first image](docs/install.md#make-your-first-image).
 It creates two colors, places one over the other, and saves a 768 x 512 PNG
 without downloading a model. Local use works signed out.
 
