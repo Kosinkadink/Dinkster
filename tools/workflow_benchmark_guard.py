@@ -12,6 +12,11 @@ the sustained time, and separated bursts never do. The pages written out are
 therefore also summed over a rolling window that outlasts the gaps between
 stages and jobs; pages read in add nothing to it, so reading model files into a
 host with free RAM never counts.
+
+A guard made with `ram_qualified` judges that rolling sum by whether the host
+was short of RAM: the sum stops a run only when RAM reached the qualifying
+level within the same window, or when it reaches the larger volume that stops
+a run whatever RAM read. Every other limit is unchanged.
 """
 
 from __future__ import annotations
@@ -38,6 +43,11 @@ LIMITS: dict[str, float] = {
     "rolling_seconds": 300.0,
     "rolling_pages_out": 16384.0,
 }
+# The rolling limit of a guard made with `ram_qualified`, beside LIMITS.
+RAM_QUALIFIED: dict[str, float] = {
+    "qualifying_ram_percent": 90.0,
+    "unqualified_rolling_pages_out": 65536.0,
+}
 
 
 def _commit_fraction(pressure: dict[str, Any]) -> float | None:
@@ -50,10 +60,12 @@ def _commit_fraction(pressure: dict[str, Any]) -> float | None:
 class PressureGuard:
     """Fold pressure samples into one latched stop and the peaks that led to it."""
 
-    def __init__(self) -> None:
+    def __init__(self, ram_qualified: bool = False) -> None:
+        self.ram_qualified = ram_qualified
         self.stopped: dict[str, Any] | None = None
         self.latest: dict[str, Any] | None = None
         self.adverse_since: float | None = None
+        self.qualified_at: float | None = None
         self.window: deque[tuple[float, float]] = deque()
         self.state: dict[str, Any] = {
             "samples": 0,
@@ -77,6 +89,8 @@ class PressureGuard:
         while self.window and self.window[0][0] <= seconds - LIMITS["rolling_seconds"]:
             self.window.popleft()
         rolling = math.fsum(pages for _, pages in self.window)
+        if ram >= RAM_QUALIFIED["qualifying_ram_percent"]:
+            self.qualified_at = seconds
         adverse = (
             ram >= LIMITS["sustained_ram_percent"]
             or pages_out >= LIMITS["sustained_pages_out_per_second"]
@@ -105,9 +119,24 @@ class PressureGuard:
                 "{sustained_paging_ram_percent:g}% RAM"
             )
         elif rolling >= LIMITS["rolling_pages_out"]:
-            reason = "{rolling_pages_out:g} pages written out within {rolling_seconds:g} seconds"
+            volume = "pages written out within {rolling_seconds:g} seconds"
+            if not self.ram_qualified:
+                reason = "{rolling_pages_out:g} " + volume
+            elif rolling >= RAM_QUALIFIED["unqualified_rolling_pages_out"]:
+                reason = "{unqualified_rolling_pages_out:g} " + volume
+            elif (
+                self.qualified_at is not None
+                and self.qualified_at > seconds - LIMITS["rolling_seconds"]
+            ):
+                # The sum stays armed: RAM reaching the level later stops the run too.
+                reason = (
+                    "{rolling_pages_out:g} " + volume + " of RAM at {qualifying_ram_percent:g}%"
+                )
         if reason is not None and self.stopped is None:
-            self.stopped = {"reason": reason.format(**LIMITS), "epoch_ns": epoch_ns}
+            self.stopped = {
+                "reason": reason.format(**LIMITS, **RAM_QUALIFIED),
+                "epoch_ns": epoch_ns,
+            }
         self.latest = pressure
         self.state["samples"] += 1
         self.state["pages_out"] += written
@@ -132,7 +161,10 @@ class PressureGuard:
         return None
 
     def summary(self) -> dict[str, Any]:
-        return {"limits": LIMITS, "stopped": self.stopped, **self.state}
+        summary = {"limits": LIMITS, "stopped": self.stopped, **self.state}
+        if self.ram_qualified:
+            summary["ram_qualified_rolling"] = RAM_QUALIFIED
+        return summary
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -143,8 +175,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         nargs="+",
         help="retained memory.jsonl files of one host, replayed in order as one record",
     )
+    parser.add_argument(
+        "--ram-qualified-rolling-limit",
+        action="store_true",
+        help="replay as a guard whose rolling limit is qualified by RAM",
+    )
     args = parser.parse_args(argv)
-    guard = PressureGuard()
+    guard = PressureGuard(args.ram_qualified_rolling_limit)
     for path in args.samples:
         with path.open() as stream:
             for line in stream:
