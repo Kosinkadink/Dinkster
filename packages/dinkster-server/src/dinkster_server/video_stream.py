@@ -88,11 +88,12 @@ async def stream_video(
     path: Path,
     digest: str,
     edits: list[dict[str, object]],
+    identity: str,
 ) -> web.StreamResponse:
     from dinkster_values.registry import RenditionUnavailable
     from dinkster_video_runtime.renditions import PREVIEW_END
 
-    key = (digest, json.dumps(edits, sort_keys=True, allow_nan=False))
+    key = (identity, json.dumps(edits, sort_keys=True, allow_nan=False))
     streams = library.video_streams
     stream = streams.get(key)
     if stream is None:

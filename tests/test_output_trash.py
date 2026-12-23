@@ -15,7 +15,7 @@ from dinkster_server.auth import install_auth
 from dinkster_server.library import LIBRARY_KEY
 from dinkster_server.output_trash import OutputTrash
 from dinkster_server.queue import Job, JobKey
-from dinkster_server.routes import trash
+from dinkster_server.routes import assets, trash
 from dinkster_store.http_endpoints import install_routes
 from dinkster_workers.saved_artifacts import SavedArtifactAuthority
 
@@ -97,6 +97,7 @@ def test_output_custody(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
         ),
     )
     install_routes(app, trash.routes)
+    install_routes(app, assets.routes)
 
     async def scenario() -> None:
         nonlocal now
@@ -131,6 +132,26 @@ def test_output_custody(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
             assert original.read_bytes() == b"ordinary"
             moved = (await call("move", "delete", **args))["item"]
             assert not original.exists() and not library.asset_available(first.digest)
+
+            async def read_copy(
+                item: dict[str, Any], expected: bytes | None, token: str = "owner"
+            ) -> None:
+                key = f"trash:default:{item['id']}"
+                auth = {"Authorization": f"Bearer {token}"}
+                response = await client.get(
+                    f"/api/assets/{key}", headers={**auth, "Range": "bytes=1-3"}
+                )
+                assert response.status == (206 if expected else 404)
+                assert response.headers["Cache-Control"] == "no-store"
+                if expected:
+                    assert await response.read() == expected
+                else:
+                    assert str(storage.private) not in await response.text()
+
+            await read_copy(moved, b"rdi")
+            await read_copy(moved, None, "read")
+            await read_copy(moved, None, "other")
+            assert not original.exists() and not library.asset_available(first.digest)
             assert moved["expires"] == now + 604800
             assert (await call("", "other"))["items"] == []
             await call("purge", "delete", 403, ids=[moved["id"]], confirmed=True)
@@ -140,6 +161,7 @@ def test_output_custody(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
             assert original.read_bytes() == b"new"
             original.unlink()
             await call("restore", "restore", id=moved["id"])
+            await read_copy(moved, None)
             assert original.read_bytes() == b"ordinary" and library.asset_available(first.digest)
             await call("move", status=409, **args)
             args = await selection(first)
@@ -163,11 +185,14 @@ def test_output_custody(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
             last = publish(b"last")
             last_move = (await call("move", **await selection(last)))["item"]
             await call("purge", "purge", 400, ids=[saved["id"]], confirmed=False)
+            await read_copy(saved, b"nco")
             await call("purge", "purge", ids=[saved["id"]], confirmed=True)
+            await read_copy(saved, None)
             assert (await call(""))["items"] == [last_move]
             assert library.asset_available(clip.digest) and vault.has(clip.digest)
             assert not (storage.private / saved["id"]).exists()
             now += 5
+            await read_copy(last_move, None)
             storage.maintain()
             assert not (storage.private / last_move["id"]).exists()
             assert not library.asset_available(last.digest) and not vault.has(last.digest)
