@@ -10,6 +10,7 @@ from .audio_lazy import probe_audio_handle
 from .image_limits import check_gif_decode_budget, check_image_decode_budget
 from .media_containers import GIF_DEFAULT_DELAY, gif_source_frames
 from .media_work import check_media_work
+from .transport_stream import transport_packets
 from .video_probe import probe_video
 
 
@@ -152,10 +153,13 @@ def add_video_clock(handle: BinaryIO, facts: dict[str, int | float]) -> None:
             )
         )
         if "unevenFrames" not in facts:
+            packets = (
+                transport_packets(container, stream)
+                if container.format.name == "mpegts"
+                else container.demux(stream)
+            )
             stamps = sorted(
-                packet.pts
-                for packet in container.demux(stream)
-                if packet.size and packet.pts is not None
+                packet.pts for packet in packets if packet.size and packet.pts is not None
             )
             facts["unevenFrames"] = abs(int(facts["frames"]) - len(stamps)) + sum(
                 stamp != origin + math.floor(index / rate * ticks + Fraction(1, 2))

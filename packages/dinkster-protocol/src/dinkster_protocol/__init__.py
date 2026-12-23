@@ -156,6 +156,7 @@ _MEDIA_SOURCE_ROWS = frozenset(
         ("media/video", "video/mp4", "mp4"),
         ("media/video", "video/webm", "webm"),
         ("media/video", "video/x-matroska", "mkv"),
+        ("media/video", "video/mp2t", "ts"),
     }
 )
 
@@ -567,6 +568,8 @@ class SavedArtifact:
     media_type: str
     virtual_path: str
     preview: SavedArtifact | None = None
+    # Only the host that verified a fresh save may attest to its file identity.
+    publication: Mapping[str, object] | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.preview is not None and (
