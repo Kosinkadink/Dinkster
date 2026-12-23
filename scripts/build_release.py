@@ -307,27 +307,6 @@ def write_constraints(
     return constraints
 
 
-def wheel_platforms(platform: dict) -> list[str]:
-    from packaging.tags import mac_platforms
-
-    match platform:
-        case {"os": "windows", "arch": "x86_64"}:
-            return ["win_amd64"]
-        case {"os": "windows", "arch": "arm64"}:
-            return ["win_arm64"]
-        case {"os": "linux", "arch": "x86_64"}:
-            return LINUX_PLATFORMS
-        case {"os": "linux", "arch": "arm64"}:
-            return [f"manylinux_2_{n}_aarch64" for n in range(28, 16, -1)] + [
-                "manylinux2014_aarch64",
-                "linux_aarch64",
-            ]
-        case {"os": "macos", "arch": "arm64"}:
-            return list(mac_platforms((14, 0), "arm64"))
-        case _:
-            raise ValueError(f"unsupported published base platform: {platform!r}")
-
-
 def base_environment(manifest: dict) -> dict[str, str]:
     platform = manifest["platform"]
     windows = platform["os"] == "windows"
@@ -335,11 +314,7 @@ def base_environment(manifest: dict) -> dict[str, str]:
         "implementation_name": "cpython",
         "implementation_version": manifest["python"],
         "os_name": "nt" if windows else "posix",
-        "platform_machine": {
-            ("windows", "x86_64"): "AMD64",
-            ("windows", "arm64"): "ARM64",
-            ("linux", "arm64"): "aarch64",
-        }.get((platform["os"], platform["arch"]), platform["arch"]),
+        "platform_machine": "AMD64" if windows else platform["arch"],
         "platform_release": "",
         "platform_system": {"windows": "Windows", "linux": "Linux", "macos": "Darwin"}[
             platform["os"]
@@ -386,7 +361,7 @@ def engine_base_interfaces(lock: dict, base: dict) -> dict[str, set[str]]:
 def select_dependency_wheels(root: Path, uv: str, base_manifests: list[Path]) -> dict:
     """Record exact variant wheels without downloading or republishing third-party bytes."""
     from packaging.requirements import Requirement
-    from packaging.tags import compatible_tags, cpython_tags
+    from packaging.tags import compatible_tags, cpython_tags, mac_platforms
     from packaging.utils import canonicalize_name, parse_wheel_filename
     from packaging.version import Version
 
@@ -416,7 +391,14 @@ def select_dependency_wheels(root: Path, uv: str, base_manifests: list[Path]) ->
             raise ValueError("base wheels must belong to its replacement names")
         python = Version(manifest["python"])
         platform = manifest["platform"]
-        platforms = wheel_platforms(platform)
+        if platform == {"os": "windows", "arch": "x86_64"}:
+            platforms = ["win_amd64"]
+        elif platform == {"os": "linux", "arch": "x86_64"}:
+            platforms = LINUX_PLATFORMS
+        elif platform == {"os": "macos", "arch": "arm64"}:
+            platforms = list(mac_platforms((14, 0), "arm64"))
+        else:
+            raise ValueError(f"unsupported published base platform: {platform!r}")
         tags = list(cpython_tags((python.major, python.minor), platforms=platforms)) + list(
             compatible_tags(
                 (python.major, python.minor),
