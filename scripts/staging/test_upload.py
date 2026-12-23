@@ -44,12 +44,23 @@ class TransferTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 upload.scoped("account", "bucket", "access", "secret", invalid, 100)
 
+    def test_candidate_rejects_network_modes_before_reading_transfer(self):
+        for mode in ("--upload", "--check-public"):
+            with (
+                patch.object(sys, "argv", ["upload", "cache", "digest", mode]),
+                patch.object(sys, "stderr", StringIO()) as error,
+                self.assertRaises(SystemExit),
+            ):
+                upload.main()
+            self.assertIn("offline only", error.getvalue())
+
     def test_create_conflict_requires_identical_public_bytes(self):
         key = "dev/v1/objects/example"
         row = {"size": 3, "sha256": upload.digest(b"abc"), "media": "application/json"}
         account, access, secret = "a" * 32, "b" * 32, "c" * 64
         output = StringIO()
         with (
+            patch.object(upload, "PREFIX", "dev/v1/"),
             patch.object(sys, "argv", ["upload", "cache", "digest", "--upload"]),
             patch.object(sys.stdin, "isatty", return_value=True),
             patch.object(sys, "flags", wraps=sys.flags) as flags,

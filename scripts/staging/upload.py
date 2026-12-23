@@ -121,7 +121,7 @@ def main():
     parser.add_argument("--upload", action="store_true")
     parser.add_argument("--check-public", action="store_true")
     args = parser.parse_args()
-    if args.upload or args.check_public:
+    if PREFIX != "dev/v1/" and (args.upload or args.check_public):
         parser.error("The isolated ARM64 selection is offline only")
     items = transfer(args.directory, args.digest)
     print(f"{len(items)} exact keys under https://{PUBLIC}/{PREFIX}, PutObject only, {TTL}s")
