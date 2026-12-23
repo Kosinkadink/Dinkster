@@ -48,6 +48,7 @@ class DevelopmentHomeRuns:
         home_grants: Path,
         engine_grants: Path,
         library: LibraryClient,
+        local_model_node: str | None = None,
     ) -> None:
         self.home = home
         self.record = dict(record)
@@ -58,7 +59,9 @@ class DevelopmentHomeRuns:
         self.library = library
         self.key = Ed25519PrivateKey.generate()
         self.operations: dict[str, str] = {}
-        self.gate = DevelopmentHomeRunGate(self.key.public_key().public_bytes_raw(), self.check)
+        self.gate = DevelopmentHomeRunGate(
+            self.key.public_key().public_bytes_raw(), self.check, local_model_node
+        )
 
     def principal(self, subject: str, project: str, *, engine: bool) -> Principal:
         policy = self.engine_policy if engine else self.home_policy
