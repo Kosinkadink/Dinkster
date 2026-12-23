@@ -1,0 +1,88 @@
+{
+  "format": "dinkster-workflow",
+  "formatVersion": 1,
+  "lineage": "dinkster-first-composite",
+  "root": "g0",
+  "graphs": {
+    "g0": {
+      "id": "g0",
+      "name": "First image composite",
+      "nodes": {
+        "background": {
+          "id": "background",
+          "type": "dinkster.image.empty_image",
+          "values": {
+            "width": 768,
+            "height": 512,
+            "batch_size": 1,
+            "color": 3335877
+          }
+        },
+        "foreground": {
+          "id": "foreground",
+          "type": "dinkster.image.empty_image",
+          "values": {
+            "width": 288,
+            "height": 288,
+            "batch_size": 1,
+            "color": 16741480
+          }
+        },
+        "composite": {
+          "id": "composite",
+          "type": "dinkster.image.composite_images",
+          "values": {
+            "at.x": 96,
+            "at.y": 112,
+            "scale": 1,
+            "opacity": 1,
+            "blend_mode": "normal"
+          },
+          "dynamic": { "at": { "selected": "position" } }
+        },
+        "save": {
+          "id": "save",
+          "type": "dinkster.image.save_image",
+          "values": { "filename_prefix": "first-composite" },
+          "dynamic": {
+            "format": { "selected": "png" },
+            "images": { "selected": "one" }
+          }
+        }
+      },
+      "links": {
+        "l1": {
+          "id": "l1",
+          "from": { "node": "background", "port": "IMAGE" },
+          "to": { "node": "composite", "port": "background" }
+        },
+        "l2": {
+          "id": "l2",
+          "from": { "node": "foreground", "port": "IMAGE" },
+          "to": { "node": "composite", "port": "foreground" }
+        },
+        "l3": {
+          "id": "l3",
+          "from": { "node": "composite", "port": "image" },
+          "to": { "node": "save", "port": "images" }
+        }
+      },
+      "nets": {},
+      "reroutes": {},
+      "nextOrdinal": 8
+    }
+  },
+  "view": {
+    "graphs": {
+      "g0": {
+        "nodes": {
+          "background": { "position": { "x": 40, "y": 40 } },
+          "foreground": { "position": { "x": 40, "y": 370 } },
+          "composite": { "position": { "x": 420, "y": 120 } },
+          "save": { "position": { "x": 800, "y": 120 } }
+        }
+      }
+    }
+  },
+  "meta": { "title": "First image composite" }
+}

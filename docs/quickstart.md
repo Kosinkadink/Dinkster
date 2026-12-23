@@ -1,5 +1,11 @@
 # Browser editor quickstart
 
+For a published installation, start with
+[Install with Python](install.md#install-with-python) and its current new-install
+hold. With a working installation, the
+[four-node first image](install.md#make-your-first-image) runs on CPU without model
+downloads. The steps below are for contributors running from a source checkout.
+
 The source run script starts the engine and browser frontend on one loopback
 origin, prepares missing or stale pack catalogs, and opens the editor. These
 source-checkout steps work on Windows x64, Linux x64, and Apple Silicon with

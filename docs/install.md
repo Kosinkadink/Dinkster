@@ -11,21 +11,60 @@ the selected Dinkster-Environments bundle supplies runtime Python. The scripts
 prepare execution environments, build the pinned frontend, and launch the UI
 and backend on one loopback origin. Rerun after `git pull` to update them.
 
-The Desktop app installs an exact backend release through the environment
-client. See the
-[Desktop guide](https://github.com/Kosinkadink/Dinkster-Desktop#readme)
-for platform artifacts and the unsigned Apple Silicon installation procedure.
+Desktop distribution is under review. This guide does not recommend a Desktop
+download; the Python walkthrough below covers the browser editor on Linux CPU.
 
-## Install from pip
+## Install with Python
 
-Install `dinkster` into a Python 3.12 or newer environment, then select the
-published runtime variant for your machine:
+**New-install hold:** public CLI 0.0.23 rejects the current Nightly frontend
+selection during setup with `no location supplied an intact expected artifact
+manifest`. The underlying validation reports `frontend selection requires its
+permanent PyPI wheel URL`. Check
+[installation reports](https://github.com/Kosinkadink/Dinkster/issues)
+before trying a new install. The commands below are the proposed walkthrough,
+not a verified working path for the current channel. Do not bypass the installer
+checks or substitute individual packages.
+
+The walkthrough requires Linux x86-64, Python 3.12 or newer, and internet access.
+It uses the Nightly channel, which changes over time. In a new terminal folder:
 
 ```sh
-python -m pip install dinkster
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install dinkster==0.0.23
 dinkster setup --variant linux-cpu --channel nightly
+```
+
+Setup shows its download and write plan before asking for confirmation. When
+installation succeeds, start Dinkster:
+
+```sh
 dinkster
 ```
+
+Your browser opens Projects. Select Default, then Open. Local use works signed
+out. Model workflows need their own compatible model files and hardware; the
+example below runs on CPU without model downloads.
+
+### Make your first image
+
+1. Open [first-workflow.json](first-workflow.json) on GitHub and select Download
+   raw file. Keep the `.json` extension.
+2. Drag the downloaded file onto the editor canvas and select Run.
+3. Expand Preview on Save Image. The result is a coral square on cyan, saved as
+   a 768 x 512 PNG. The graph uses two Empty Image nodes, Composite Images and
+   Save Image.
+4. Press Ctrl+S to save the workflow. Use Library inside the editor to reopen it.
+
+This is separate from the Dusk ridges composition in the README. The pictured
+composition combines three original image layers; the starter needs no input
+files. Both examples ran on public engine 0.0.23.dev1862 and editor
+0.1.1.dev2899 with image pack 0.0.43. A later clean install of CLI 0.0.23 against
+Nightly engine 0.0.23.dev51300315434/editor 0.1.1.dev2975 stopped at the hold
+above, before runtime installation. Earlier output is not evidence that the
+current channel installs successfully.
+
+### Runtime management and other platforms
 
 For an existing engine, releases with `workflowVersion` in their bundled
 frontend manifest install the matching `dinkster-workflow` compiler with
