@@ -16,6 +16,9 @@ from .auth import Principal
 class DevelopmentHomeRunGate:
     public_key: bytes
     check: Callable[[str, str, str, str, str, Graph, Sequence[str]], Awaitable[None]]
+    # The offline host supplies a trusted, input-free fixture with local weights
+    # and data. A remote caller cannot select files, parameters or other nodes.
+    local_model_node: str | None = None
 
     async def admit(
         self,
@@ -31,7 +34,12 @@ class DevelopmentHomeRunGate:
             raise EndpointError(403, "home-caller-required", "An account caller is required")
         if not principal.allows_in(scope, "jobs:submit"):
             raise EndpointError(403, "home-project-denied", "Project execution is not allowed")
-        if (
+        local_model = (
+            self.local_model_node is not None
+            and graph == Graph(nodes={"model": GraphNode(self.local_model_node)})
+            and tuple(targets) == ("model",)
+        )
+        if not local_model and (
             not graph.nodes
             or graph.seed_fields
             or len(graph.nodes) > 16
@@ -41,7 +49,7 @@ class DevelopmentHomeRunGate:
             )
         ):
             raise EndpointError(
-                403, "home-free-only", "Only built-in scalar conversions are allowed"
+                403, "home-free-only", "Expected scalar conversions or the approved local fixture"
             )
         await self.check(principal.principal_id, client, request_id, project, scope, graph, targets)
 

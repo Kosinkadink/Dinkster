@@ -4,7 +4,9 @@ import asyncio
 from collections.abc import Sequence
 from dataclasses import fields
 from pathlib import Path
+from unittest.mock import AsyncMock
 
+import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from dinkster_assets import AssetVault, LibraryStore
@@ -20,6 +22,32 @@ from dinkster_values import CORE_FLOAT
 
 from tests.async_scenarios import run_scenario
 from tests.test_history import SCHEMAS, make_engine
+
+
+def test_local_model_requires_exact_host_approval_and_live_authority() -> None:
+    async def scenario() -> None:
+        check = AsyncMock()
+        gate = DevelopmentHomeRunGate(b"", check, local_model_node="test.classify")
+        principal = Principal("alice", {"project:p": frozenset({"jobs:submit"})})
+        args = (principal, "home", "request", "private", "project:p")
+        node = GraphNode("test.classify")
+        graph = Graph(nodes={"model": node})
+        with pytest.raises(EndpointError):
+            await DevelopmentHomeRunGate(b"", check).admit(*args, graph, ["model"])
+        for changed, targets in (
+            (Graph(nodes={"model": GraphNode("test.classify", {"path": "other"})}), ["model"]),
+            (Graph(nodes={"model": node, "extra": node}), ["model"]),
+            (graph, ["other"]),
+        ):
+            with pytest.raises(EndpointError):
+                await gate.admit(*args, changed, targets)
+        check.assert_not_awaited()
+        await gate.admit(*args, graph, ["model"])
+        check.assert_awaited_once_with(
+            "alice", "home", "request", "private", "project:p", graph, ["model"]
+        )
+
+    run_scenario(scenario())
 
 
 def test_private_home_run_replay_restart_and_dispatch_revocation(tmp_path: Path) -> None:
