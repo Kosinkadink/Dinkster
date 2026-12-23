@@ -1,24 +1,64 @@
-# Dinkster-Environments aca248250946c10388898b0b987b7e48c6b7a451 variants.toml.
-# Runtime selection fields only; Windows uses the existing verified SQLite preparer.
+[source]
+repository = "Kosinkadink/Dinkster"
+commit = "16846a9eedbab0dd21ca04960d7d6aa11857312f"
+
 [base]
 python = "3.14.10"
 release = "20261026"
 packages = ["torch", "torchvision", "numpy", "opencv-contrib-python-headless"]
+torch = "2.14.1"
+torchvision = "0.29.1"
+numpy = "2.5.1"
+opencv-contrib-python-headless = "5.0.0.93"
 
 [interpreters.windows]
+filename = "cpython-3.14.10+20261026-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
+sha256 = "c1876a9795d3a94ee49a1499a69cd91e26ca3e2829593f93fa6e4db90d05402b"
+size = 23294761
 executable = "python/python.exe"
 
+[interpreters.windows.sqlite]
+version = "3.53.1"
+filename = "sqlite3.dll"
+path = "python/DLLs/sqlite3.dll"
+size = 1628672
+sha256 = "f0be78934dbbb0b07aa646014084132732405e30d620bb4eff6e3f0794149f92"
+compiler = "zig 0.14.1"
+fix = "https://sqlite.org/src/info/7c103a0b7d509dce58aa87518e13213451e5f70938ff08aa55accd645e3b2ff3"
+patchSha256 = "af2ab5db2e6038a8364f0f1842d338fbd77da66ac134802b94287772ba5b6346"
+patchedSourceSha256 = "5ca30157b7a9bbe7ea794d60f288096eeea3652cd13e1b3f51f010c9b0b3c4e8"
+flags = [
+  "-target", "x86_64-windows-gnu", "-shared", "-O2", "-s",
+  "-DSQLITE_API=__declspec(dllexport)",
+  "-DSQLITE_DEFAULT_AUTOVACUUM=1", "-DSQLITE_DEFAULT_RECURSIVE_TRIGGERS=1",
+  "-DSQLITE_ENABLE_DBSTAT_VTAB", "-DSQLITE_ENABLE_GEOPOLY",
+  "-DSQLITE_ENABLE_FTS3", "-DSQLITE_ENABLE_FTS3_PARENTHESIS",
+  "-DSQLITE_ENABLE_FTS4", "-DSQLITE_ENABLE_FTS5",
+  "-DSQLITE_ENABLE_MATH_FUNCTIONS", "-DSQLITE_ENABLE_RTREE",
+  "-DSQLITE_OMIT_AUTOINIT", "-DSQLITE_THREADSAFE=1",
+]
+
+[interpreters.windows.sqlite.source]
+url = "https://www.sqlite.org/2026/sqlite-amalgamation-3530100.zip"
+size = 2938639
+sha256 = "36ad6e7f38540a3b21a2ac36340833f0a9e426bc1c752751c3ba669466827eae"
+
+[interpreters.windows.sqlite.toolchain]
+url = "https://files.pythonhosted.org/packages/9d/53/b15661c6f4442c0e1ec1223c17f7a47e5cc108cb171bbdadbc675479582d/ziglang-0.14.1-py3-none-win_amd64.whl"
+size = 83574233
+sha256 = "e4f7e089a44d5ce34181853a90cdb8456e63c6640f5d44b844a117055326c375"
+
 [interpreters.linux]
-executable = "python/bin/python3"
 filename = "cpython-3.14.10+20261026-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
 sha256 = "4d3c16c59ed0802a3d1d34d8bce504b15ceeaff39d62dadecc6a9fa803412aed"
 size = 36776589
+executable = "python/bin/python3"
 
 [interpreters.macos]
-executable = "python/bin/python3"
 filename = "cpython-3.14.10+20261026-aarch64-apple-darwin-install_only_stripped.tar.gz"
 sha256 = "95eb8c87d16af37c54e9765e31d8c56c0d8ffa9968ea0f704f73a9b83f84e9f9"
 size = 26753457
+executable = "python/bin/python3"
 
 [variants.win-nvidia]
 os = "windows"
@@ -40,13 +80,131 @@ os = "windows"
 torch-index = "https://download.pytorch.org/whl/cpu"
 cuda = ""
 
+[variants.win-amd]
+os = "windows"
+torch-index = "https://stable.repo.amd.com/rocm/whl-next"
+torch-extras = ["device-all"]
+cuda = ""
+displayName = "AMD graphics"
+
+[variants.win-amd.amd]
+minimumDriver = "32.0.32029.2010"
+
+[variants.win-amd.base]
+torch = "2.14.0+rocm10.2.0"
+torchvision = "0.29.0+rocm10.2.0"
+
+[variants.win-amd.source-wheels.rocm]
+url = "https://stable.repo.amd.com/rocm/core/whl-next/rocm/rocm-10.2.0.tar.gz"
+filename = "rocm-10.2.0.tar.gz"
+size = 29416
+sha256 = "1ed367cf6fcaeb183ac2cb930605320c6486888881b7d523c998f521f328f027"
+build-constraints = ["setuptools==82.0.0"]
+environment = { SOURCE_DATE_EPOCH = "315532800", ROCM_SDK_TARGET_FAMILY = "gfx1010" }
+
+[variants.win-intel]
+os = "windows"
+torch-index = "https://download.pytorch.org/whl/xpu"
+torch-backend = "xpu"
+cuda = ""
+displayName = "Intel graphics"
+intel = { minimumDriver = "32.0.101.8801" }
+
 [variants.linux-cpu]
 os = "linux"
 torch-index = "https://download.pytorch.org/whl/cpu"
 cuda = ""
+
+[variants.linux-amd]
+os = "linux"
+torch-index = "https://stable.repo.amd.com/rocm/whl-next"
+torch-extras = ["device-all"]
+cuda = ""
+displayName = "AMD graphics"
+# ROCm 10.2 Radeon: RHEL 9.9 kernel 5.14.0-741; dotted kernel comparison.
+# https://rocm.docs.amd.com/en/latest/compatibility/compatibility-matrix.html (2026-12-01)
+amd = { minimumDriver = "5.14.0" }
+
+[variants.linux-amd.base]
+torch = "2.14.0+rocm10.2.0"
+torchvision = "0.29.0+rocm10.2.0"
+
+[variants.linux-amd.source-wheels.rocm]
+url = "https://stable.repo.amd.com/rocm/core/whl-next/rocm/rocm-10.2.0.tar.gz"
+filename = "rocm-10.2.0.tar.gz"
+size = 29416
+sha256 = "1ed367cf6fcaeb183ac2cb930605320c6486888881b7d523c998f521f328f027"
+build-constraints = ["setuptools==82.0.0"]
+environment = { SOURCE_DATE_EPOCH = "315532800", ROCM_SDK_TARGET_FAMILY = "gfx1010" }
+
+[variants.linux-intel]
+os = "linux"
+torch-index = "https://download.pytorch.org/whl/xpu"
+torch-backend = "xpu"
+cuda = ""
+displayName = "Intel graphics"
+intel = { minimumDriver = "1.18.40196" }
+
+[variants.linux-nvidia]
+os = "linux"
+torch-index = "https://download.pytorch.org/whl/cu132"
+cuda = "cu132"
+minimumDriver = "580"
+minimumComputeCapability = "7.5"
 
 [variants.mac-arm64]
 os = "macos"
 arch = "arm64"
 torch-index = "https://pypi.org/simple"
 cuda = ""
+
+[interpreters.linux-arm64]
+filename = "cpython-3.14.10+20261026-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz"
+sha256 = "90f48337bc3dd4ae6eda81e001e4c981236d403b6b5a07778bbdf94ee423dc00"
+size = 30635900
+executable = "python/bin/python3"
+
+[interpreters.windows-arm64]
+filename = "cpython-3.14.10+20261026-aarch64-pc-windows-msvc-install_only_stripped.tar.gz"
+sha256 = "2b6cf82a67cb99ef0db0932dd69ee24080077add6f98435cea5de850c144327d"
+size = 22285335
+executable = "python/python.exe"
+
+[interpreters.windows-arm64.sqlite]
+size = 1521152
+sha256 = "12e5843d95fe061a523e1bf4f271fa3e711a67ee9afb9bb2b1739343a493f7e8"
+
+[interpreters.windows-arm64.sqlite.toolchain]
+url = "https://files.pythonhosted.org/packages/83/55/ba6235dfcaf5c64524615786031b69af2323ac55242433fc01089badf7bf/ziglang-0.14.1-py3-none-win_arm64.whl"
+size = 79290101
+sha256 = "f9e13d3e3778a850acf20115b0193a9ae0569c5ca2f71c8e690c4110746b6993"
+
+# Qualification only. Publication requires native workflow and update checks.
+[variants.linux-arm64-cpu]
+os = "linux"
+arch = "arm64"
+torch-index = "https://download.pytorch.org/whl/cpu"
+cuda = ""
+
+[variants.linux-arm64-nvidia]
+os = "linux"
+arch = "arm64"
+torch-index = "https://download.pytorch.org/whl/cu132"
+cuda = "cu132"
+minimumDriver = "580"
+minimumComputeCapability = "12.1"
+
+[variants.win-arm64-nvidia]
+os = "windows"
+arch = "arm64"
+torch-index = "https://pypi.nvidia.com/nvtorch_oot"
+cuda = "cu135"
+minimumDriver = "580"
+minimumComputeCapability = "12.1"
+
+[variants.win-arm64-nvidia.base]
+packages = ["torch", "torchvision", "torchaudio", "numpy", "opencv-contrib-python-headless"]
+torch = "2.15.0+cu135"
+torchvision = "0.29.2+cu135"
+torchaudio = "2.11.1+cu135"
+opencv-contrib-python-headless = "5.1.0.95"

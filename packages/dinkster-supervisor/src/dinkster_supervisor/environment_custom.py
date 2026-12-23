@@ -116,7 +116,9 @@ def base_details(base: dict[str, Any]) -> dict[str, object]:
 def native_template(bases: dict[str, dict[str, Any]]) -> dict[str, Any]:
     """Select an interpreter donor by OS/architecture, not accelerator support."""
     host = {"win32": "windows", "darwin": "macos"}.get(sys.platform, "linux")
-    arch = {"amd64": "x86_64", "aarch64": "arm64"}.get(machine().lower(), machine().lower())
+    from .environment_platform import native_arch
+
+    arch = native_arch(machine())
     candidates = [base for base in bases.values() if base["platform"] == {"os": host, "arch": arch}]
     if not candidates:
         raise EnvironmentError(f"channel has no native interpreter donor for {host}/{arch}")
@@ -148,7 +150,9 @@ def build_custom_base(
             requirements.append("torchvision")
         host_platform = template["platform"]
         host_os = {"windows": "win32", "macos": "darwin"}.get(host_platform["os"], "linux")
-        host_arch = "AMD64" if host_platform["os"] == "windows" else host_platform["arch"]
+        from .environment_platform import marker_machine
+
+        host_arch = marker_machine(host_platform["os"], host_platform["arch"])
         environment = f"sys_platform == '{host_os}' and platform_machine == '{host_arch}'"
         project = work / "pyproject.toml"
         project.write_text(

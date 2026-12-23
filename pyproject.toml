@@ -14,7 +14,8 @@ dependencies = [
     "dinkster-engine==0.0.22",
     "dinkster-token-verifier==0.1.2",
     "dinkster-supervisor",
-    "opencv-contrib-python-headless>=5.0,<5.1",
+    "opencv-contrib-python-headless>=5.0,<5.1; sys_platform != 'win32' or platform_machine != 'ARM64'",
+    "opencv-contrib-python-headless>=5.1,<5.2; sys_platform == 'win32' and platform_machine == 'ARM64'",
     "PyOpenGL>=3.1.8,<4",
     "pyobjc-framework-Network>=12.2.2; sys_platform == 'darwin'",
     "pyobjc-framework-libdispatch>=12.2.2; sys_platform == 'darwin'",
@@ -47,7 +48,8 @@ supervisor = ["dinkster-supervisor"]
 engine-base = [
     "dinkster-workflow==0.1.1.dev2959",
     "numpy==2.5.1",
-    "opencv-contrib-python-headless==5.0.0.93",
+    "opencv-contrib-python-headless==5.0.0.93; sys_platform != 'win32' or platform_machine != 'ARM64'",
+    "opencv-contrib-python-headless==5.1.0.95; sys_platform == 'win32' and platform_machine == 'ARM64'",
 ]
 angle = [
     "comfy-angle==0.1.1",
@@ -77,6 +79,9 @@ dev = [
 [tool.uv]
 # Model validation and pack manifests use this tokenizer/transformer combination.
 constraint-dependencies = [
+    "blake3==1.0.12; sys_platform == 'win32' and platform_machine == 'ARM64'",
+    "cryptography==51.0.1; sys_platform == 'win32' and platform_machine == 'ARM64'",
+    "zeroconf==0.154.1; sys_platform == 'win32' and platform_machine == 'ARM64'",
     "sentencepiece==0.2.1",
     "tokenizers==0.23.1",
     "transformers==5.16.1",

@@ -18,10 +18,13 @@ from packaging.version import Version
 
 VARIANTS = {
     "linux-cpu": "cpu",
+    "linux-arm64-cpu": "cpu",
+    "linux-arm64-nvidia": "cuda",
     "linux-nvidia": "cuda",
     "mac-arm64": "mps",
     "win-cpu": "cpu",
     "win-nvidia": "cuda",
+    "win-arm64-nvidia": "cuda",
     "win-nvidia-cu126": "cuda",
 }
 

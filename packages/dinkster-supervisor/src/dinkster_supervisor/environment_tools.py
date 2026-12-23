@@ -33,10 +33,14 @@ from .environment_state import (
     write_document,
 )
 
-TOOLS_ARCHIVES = frozenset(
+REQUIRED_ARCHIVES = frozenset(
     f"dinkster-tools-{platform}.zip"
     for platform in ("linux-x86_64", "windows-x86_64", "macos-arm64")
 )
+TOOLS_ARCHIVES = REQUIRED_ARCHIVES | {
+    "dinkster-tools-linux-arm64.zip",
+    "dinkster-tools-windows-arm64.zip",
+}
 
 
 def describe_library_helper(command: list[str]) -> tuple[int, int, frozenset[str]]:
@@ -181,7 +185,7 @@ def library_command(
 
 
 def validate_tools_manifest(data: bytes, sha256: str) -> dict[str, object]:
-    """Admit only a complete three-platform publication by its exact byte hash."""
+    """Verify required platforms and independently qualified native archives."""
     if re.fullmatch(r"[0-9a-f]{64}", sha256) is None or hashlib.sha256(data).hexdigest() != sha256:
         raise EnvironmentError("tools manifest SHA256 mismatch")
     manifest = parse_metadata(data)
@@ -202,10 +206,11 @@ def validate_tools_manifest(data: bytes, sha256: str) -> dict[str, object]:
     if manifest.get("label") != f"{built_at.date().isoformat()}-{version.public}":
         raise EnvironmentError("tools label differs from version or build date")
     rows = artifact_rows(manifest.get("artifacts"), "name")
-    if {cast("str", row["name"]) for row in rows} != set(TOOLS_ARCHIVES) or any(
-        row["size"] == 0 for row in rows
-    ):
-        raise EnvironmentError("tools manifest must contain all three native archives")
+    names = {cast("str", row["name"]) for row in rows}
+    if not REQUIRED_ARCHIVES <= names <= TOOLS_ARCHIVES or any(row["size"] == 0 for row in rows):
+        raise EnvironmentError(
+            "tools manifest must contain all three native archives and only known targets"
+        )
     return manifest
 
 
@@ -266,8 +271,9 @@ def acquire_tools(
     """Resolve native tools independently of engine/base payloads, then verify transport."""
     if channel_name not in {"nightly", "stable"}:
         raise EnvironmentError("channel must be stable or nightly")
-    architecture = machine().lower()
-    architecture = {"amd64": "x86_64", "aarch64": "arm64"}.get(architecture, architecture)
+    from .environment_platform import native_arch
+
+    architecture = native_arch(machine())
     system = {"win32": "windows", "darwin": "macos", "linux": "linux"}.get(sys.platform)
     name = f"dinkster-tools-{system}-{architecture}.zip"
     if name not in TOOLS_ARCHIVES:

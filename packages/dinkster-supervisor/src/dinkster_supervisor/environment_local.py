@@ -107,11 +107,14 @@ def local_selection(
             "use --from-scratch --python PATH for an explicit host interpreter override"
         )
     host = {"Windows": "windows", "Linux": "linux", "Darwin": "macos"}[platform.system()]
-    arch = {"AMD64": "x86_64", "aarch64": "arm64"}.get(platform.machine(), platform.machine())
+    from .environment_platform import native_arch
+
+    arch = native_arch(platform.machine())
     matches = row["os"] == host and row.get("arch", "x86_64") == arch
     if not matches:
         raise EnvironmentError(f"variant {variant} does not match host {host}/{arch}")
-    if python is None and host not in config.get("interpreters", {}):
+    key = f"{host}-arm64" if arch == "arm64" and host != "macos" else host
+    if python is None and key not in config.get("interpreters", {}):
         raise EnvironmentError(
             f"missing variants.toml interpreter row for {host}/{arch} ({variant}); "
             "use --python PATH with --from-scratch to select a host interpreter explicitly"
@@ -127,10 +130,11 @@ def local_selection(
         "platform": {"os": host, "arch": arch},
         "python": str(python) if python is not None else config["base"]["python"],
         "override": python is not None,
-        "interpreter": config.get("interpreters", {}).get(host),
+        "interpreter": config.get("interpreters", {}).get(key),
         "release": config["base"].get("release"),
         "index": row["torch-index"],
-        "packages": config["base"]["packages"],
+        "packages": row.get("base", {}).get("packages", config["base"]["packages"]),
+        "basePins": row.get("base", {}),
         "lock": lock,
         "lockDigest": content_digest(source / "uv.lock"),
         "version": project["project"]["version"],
@@ -354,13 +358,16 @@ def prepare_local(
             "\n".join(
                 re.sub(r"\s+--hash=sha256:[0-9a-f]{64}", "", line)
                 for line in read_text(exported).replace("\\\n", "").splitlines()
-                if line.strip()
+                if line.strip() and re.split(r"[= ;]", line)[0] not in selection["basePins"]
             )
             + "\n"
         )
         base_requirements = work / "base.in"
         base_requirements.write_text(
-            "\n".join(f"{name}=={packages[name][0]['version']}" for name in selection["packages"])
+            "\n".join(
+                f"{name}=={selection['basePins'].get(name) or packages[name][0]['version']}"
+                for name in selection["packages"]
+            )
             + "\n"
         )
         resolved = resolve_wheels(
