@@ -4055,6 +4055,8 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Respon
     async def sources_available() -> bool:
         available = True
         try:
+            if not principal_for(request).allows_in(job.scope, "jobs:read"):
+                _value_unavailable(404, "unknown-job", "no such job")
             for digest in value_asset_references({output_id: value}):
                 await require_asset_read(request, digest, scope=job.scope)
                 if library is not None and not await run_owned_thread(
@@ -4070,7 +4072,7 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Respon
                         resolver=library.local_resolver,
                     )
                 )
-        except web.HTTPException:
+        except (web.HTTPException, EndpointError):
             if value.type_id == VIDEO_TYPE:
                 await run_owned_thread(lambda: state.inspection.retire(inspection_ownership))
             raise
@@ -4192,6 +4194,7 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Respon
                         await asyncio.wait({rendering})
                     except asyncio.CancelledError:
                         cancelled = True
+                        rendering.cancel()
                 if cancelled:
                     if not rendering.cancelled():
                         rendering.exception()
@@ -4222,10 +4225,11 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Respon
                     cancelled = False
                     while not rendering.done():
                         try:
-                            # Request cancellation must not interrupt a worker's source read.
+                            # Shared producers and offloaded source reads own their cleanup.
                             await asyncio.wait({rendering})
                         except asyncio.CancelledError:
                             cancelled = True
+                            rendering.cancel()
                     if cancelled:
                         if not rendering.cancelled():
                             rendering.exception()

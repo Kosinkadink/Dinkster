@@ -81,6 +81,7 @@ class ComponentBuffer:
                 if isinstance(self.encoded, MediaExtent)
                 else bytes(self.encoded[offset : offset + size])
             )
+        assert self.array is not None
         prefix = self.header[offset : min(offset + size, len(self.header))]
         start = max(offset, len(self.header)) - len(self.header)
         end = max(offset + size, len(self.header)) - len(self.header)
@@ -110,6 +111,13 @@ class ComponentBuffer:
 
     def open(self) -> BinaryIO:
         return io.BufferedReader(SliceReader(self.size, self.read))
+
+    def close(self) -> None:
+        self.array = None
+        self.encoded = None
+        for alias in self.aliases:
+            alias.close()
+        self.aliases.clear()
 
 
 class CompactComponentBuffer(ComponentBuffer):
@@ -188,6 +196,15 @@ class CompactComponentBuffer(ComponentBuffer):
         self.cursor = None
         self.chunk = b""
         self.position = self.chunk_offset = 0
+
+    def close(self) -> None:
+        self.reset()
+        # Recipe extents call back into this buffer. Break that cycle before
+        # the enclosing encoded-payload borrow releases its mapped storage.
+        self.recipe = None
+        self.parts = None
+        self.buffers = {}
+        super().close()
 
     def chunks(self) -> Generator[bytes]:
         assert self.encoded is not None
@@ -431,13 +448,15 @@ def prepare_components(
     import numpy as np
 
     def array_source(array: Any) -> ArrayPixelSource:
-        buffer = _retain(ComponentBuffer(array, check), buffers)
+        created = ComponentBuffer(array, check)
+        data_offset = len(created.header)
+        buffer = _retain(created, buffers)
         return ArrayPixelSource(
             shape=tuple(array.shape),
             storage_dtype=storage_dtype(array),
             dtype=str(array.dtype),
             asset=buffer,
-            data_offset=len(buffer.header),
+            data_offset=data_offset,
         )
 
     if isinstance(obj, EditedMedia):

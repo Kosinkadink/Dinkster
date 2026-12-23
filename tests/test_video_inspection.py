@@ -320,6 +320,76 @@ def test_inspection_video_image_recipe_keeps_portable_metadata_and_pixels(compac
         assert inspection.credits.used == 0
 
 
+def test_inspection_compact_recipe_releases_mapping_without_cyclic_collection():
+    import gc
+    import mmap
+    import struct
+    import zlib
+
+    from dinkster_values import EncodedPayload
+    from dinkster_values.builtin_types import VIDEO_TYPE
+    from dinkster_values.image_codec import IMAGE_COMPACT_MAGIC, encode_image_array
+    from dinkster_values.image_edits import EditedImage, VideoRecipeSource
+    from dinkster_values.video_codec import decode_video, encode_video
+
+    source = video_from_source(_source(patterned=True))
+    images = EditedImage(VideoRecipeSource(source, source["probe"]["frame_count"]))
+    data = encode_video(assemble_video(images, fps=30))
+    prefix = len(b"DINKSTER-VIDEO\x02")
+    size = struct.unpack_from("<Q", data, prefix)[0]
+    header = json.loads(data[prefix + 8 : prefix + 8 + size])
+    chunk = encode_image_array(images)
+    chunk = IMAGE_COMPACT_MAGIC + struct.pack("<Q", len(chunk)) + zlib.compress(chunk, 1)
+    header["chunks"] = [len(chunk)]
+    wire = json.dumps(header, separators=(",", ":")).encode()
+    data = data[:prefix] + struct.pack("<Q", len(wire)) + wire + chunk
+    mapping = mmap.mmap(-1, len(data))
+    mapping[:] = data
+    collected = gc.isenabled()
+    gc.disable()
+    try:
+        value = EncodedPayload.from_buffer(
+            VIDEO_TYPE, memoryview(mapping), decode_video, "shm", lambda: None
+        )
+        with closing(FrameInspection()) as inspection:
+            result = inspection.inspect(value, {"frame": "1"})
+            assert result is not None and result.data.startswith(b"\x89PNG")
+        del result, value
+        assert inspection.credits.used == 0
+        mapping.close()
+    finally:
+        if collected:
+            gc.enable()
+        gc.collect()
+        mapping.close()
+
+
+def test_inspection_mixed_compact_plain_aliases_keep_pixel_offsets():
+    import struct
+
+    from dinkster_values import EncodedPayload
+    from dinkster_values.builtin_types import VIDEO_TYPE
+    from dinkster_values.image_codec import encode_image_array_compact
+    from dinkster_values.video_codec import decode_video, encode_video
+
+    images = np.full((1, 32, 64, 3), 173, np.uint8)
+    source = assemble_video(images, fps=30)
+    data = encode_video(edit_video(source, {"concat": [source]}))
+    prefix = len(b"DINKSTER-VIDEO\x02")
+    size = struct.unpack_from("<Q", data, prefix)[0]
+    header = json.loads(data[prefix + 8 : prefix + 8 + size])
+    first, second = header["chunks"]
+    assert first == second
+    compact = encode_image_array_compact(images)
+    header["chunks"][0] = len(compact)
+    wire = json.dumps(header, separators=(",", ":")).encode()
+    mixed = data[:prefix] + struct.pack("<Q", len(wire)) + wire + compact + data[-second:]
+    expected = render_frame(decode_video(mixed), {"frame": "1"})
+    with closing(FrameInspection()) as inspection:
+        result = inspection.inspect(EncodedPayload(VIDEO_TYPE, mixed, decode_video), {"frame": "1"})
+        assert result is not None and result.data == expected.data
+
+
 def test_inspection_concurrent_worker_reads_share_one_parent_copy_budget():
     import asyncio
     import gc

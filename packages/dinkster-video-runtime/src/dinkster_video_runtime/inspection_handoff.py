@@ -230,6 +230,8 @@ class InspectionSnapshot:
 
     def close(self) -> None:
         self.closed = True
+        for buffer in self.buffers.values():
+            buffer.close()
         self.buffers.clear()
         self.resources.close()
 
