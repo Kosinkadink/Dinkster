@@ -33,11 +33,11 @@ from .environment_state import (
     write_document,
 )
 
-REQUIRED_ARCHIVES = frozenset(
+TOOLS_ARCHIVES = frozenset(
     f"dinkster-tools-{platform}.zip"
     for platform in ("linux-x86_64", "windows-x86_64", "macos-arm64")
 )
-TOOLS_ARCHIVES = REQUIRED_ARCHIVES | {
+EXTENDED_ARCHIVES = TOOLS_ARCHIVES | {
     "dinkster-tools-linux-arm64.zip",
     "dinkster-tools-windows-arm64.zip",
 }
@@ -206,11 +206,9 @@ def validate_tools_manifest(data: bytes, sha256: str) -> dict[str, object]:
     if manifest.get("label") != f"{built_at.date().isoformat()}-{version.public}":
         raise EnvironmentError("tools label differs from version or build date")
     rows = artifact_rows(manifest.get("artifacts"), "name")
-    names = {cast("str", row["name"]) for row in rows}
-    if not REQUIRED_ARCHIVES <= names <= TOOLS_ARCHIVES or any(row["size"] == 0 for row in rows):
-        raise EnvironmentError(
-            "tools manifest must contain all three native archives and only known targets"
-        )
+    names = frozenset(cast("str", row["name"]) for row in rows)
+    if names not in (TOOLS_ARCHIVES, EXTENDED_ARCHIVES) or any(row["size"] == 0 for row in rows):
+        raise EnvironmentError("tools manifest requires the core or full five-platform set")
     return manifest
 
 
@@ -276,7 +274,7 @@ def acquire_tools(
     architecture = native_arch(machine())
     system = {"win32": "windows", "darwin": "macos", "linux": "linux"}.get(sys.platform)
     name = f"dinkster-tools-{system}-{architecture}.zip"
-    if name not in TOOLS_ARCHIVES:
+    if name not in EXTENDED_ARCHIVES:
         raise EnvironmentError(f"unsupported native tools host: {sys.platform}/{architecture}")
     channel = None
     document: dict[str, object] = {}
