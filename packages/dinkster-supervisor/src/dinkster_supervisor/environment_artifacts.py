@@ -214,7 +214,9 @@ def validate_manifest(
             for target, selection in cast("dict[str, object]", dependencies).items():
                 locked = dependency_wheels(selection)
                 if staged and frontend is not None:
-                    validate_staged_wheels(target, locked, frontend)
+                    validate_staged_wheels(
+                        target, locked, frontend, cast("str", document["version"])
+                    )
     else:
         if document.get("format") != "dinkster.base/1" or document.get("variant") != variant:
             raise EnvironmentError("base manifest format or variant mismatch")
@@ -594,11 +596,11 @@ def acquire_base(
 
 
 def validate_staged_wheels(
-    target: str, locked: tuple[dict[str, object], ...], frontend: dict[str, object]
+    target: str, locked: tuple[dict[str, object], ...], frontend: dict[str, object], version: str
 ) -> None:
     tags = {"linux": "manylinux_2_28_x86_64", "win": "win_amd64", "mac": "macosx_13_0_arm64"}
     tag = tags.get(target.partition("-")[0])
-    index = f"{STAGING_ROOT}/indexes/{frontend['version']}/simple"
+    index = f"{STAGING_ROOT}/indexes/{version}/simple"
     rows = {row["name"]: row for row in locked}
     for project in ("dinkster-workflow", "dinkster-workflow-runtime", "dinkster-inference"):
         row = rows.get(project)

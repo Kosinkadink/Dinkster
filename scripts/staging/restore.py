@@ -64,6 +64,7 @@ def checked(cache: Path) -> dict:
     editor["url"] = next(r["url"] for r in rows if r["name"] == FRONTEND)
     if (
         manifest["commit"] != engine["commit"]
+        or manifest["inferenceCommit"] != INPUTS["inference"]["commit"]
         or manifest["frontend"] != editor
         or canonical(editor) != read(PREFIX + "frontend.json")
     ):

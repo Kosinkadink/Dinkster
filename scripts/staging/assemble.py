@@ -23,7 +23,6 @@ from scripts.staging.engine import INPUTS, ROOT, editor_pin
 from scripts.staging.provenance import COMPILER, FRONTEND, INFERENCE, ROLES, RUNTIME, verify
 
 PLATFORMS = {"manylinux_2_28_x86_64", "win_amd64", "macosx_13_0_arm64"}
-INDEX = f"indexes/{INPUTS['editor']['version']}/simple"
 MEDIA = "application/vnd.pypi.simple.v1+json"
 
 
@@ -46,7 +45,7 @@ def identify(inputs: Path, engine: dict) -> list[dict]:
                 filename=wheel.name,
                 size=wheel.stat().st_size,
                 sha256=digest,
-                index=f"{STAGING_ROOT}/{INDEX}",
+                index=f"{STAGING_ROOT}/indexes/{engine['version']}/simple",
                 url=f"{STAGING_ROOT}/objects/{digest}/{wheel.name}",
             )
         )
@@ -105,6 +104,7 @@ def identify(inputs: Path, engine: dict) -> list[dict]:
 
 def pages(rows: list[dict]) -> dict[str, bytes]:
     result = {}
+    index = rows[0]["index"].removeprefix(STAGING_ROOT + "/")
     for project in sorted(ROLES):
         files = [
             dict(
@@ -113,7 +113,7 @@ def pages(rows: list[dict]) -> dict[str, bytes]:
             for r in rows
             if r["name"] == project
         ]
-        result[f"{INDEX}/{project}/"] = canonical(
+        result[f"{index}/{project}/"] = canonical(
             {"meta": {"api-version": "1.1"}, "name": project, "files": files}
         )
     return result
@@ -124,6 +124,7 @@ def lock(root: Path, inputs: Path, rows: list[dict]) -> None:
     # exported lock against the approved origin and every producer digest below.
     files = {"/objects/" + r["sha256"] + "/" + r["filename"]: inputs / r["filename"] for r in rows}
     index = pages(rows)
+    registry = rows[0]["index"]
 
     class Preview(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -161,7 +162,9 @@ def lock(root: Path, inputs: Path, rows: list[dict]) -> None:
         )
         text = text.replace("[tool.uv.sources]\n", "[tool.uv.sources]\n" + sources)
         project.write_text(
-            text + f'\n[[tool.uv.index]]\nname = "dev"\nexplicit = true\nurl = "{local}/{INDEX}"\n'
+            text
+            + '\n[[tool.uv.index]]\nname = "dev"\nexplicit = true\n'
+            + f'url = "{registry.replace(STAGING_ROOT, local)}"\n'
         )
         try:
             subprocess.run(["uv", "lock", "--no-cache"], cwd=root, check=True)
@@ -173,7 +176,7 @@ def lock(root: Path, inputs: Path, rows: list[dict]) -> None:
     for name in (FRONTEND, COMPILER, RUNTIME, INFERENCE):
         [pkg] = [p for p in packages if p["name"] == name]
         if (
-            pkg["source"] != {"registry": f"{STAGING_ROOT}/{INDEX}"}
+            pkg["source"] != {"registry": registry}
             or "sdist" in pkg
             or sorted((w["url"], w["hash"], w["size"]) for w in pkg["wheels"])
             != sorted(
