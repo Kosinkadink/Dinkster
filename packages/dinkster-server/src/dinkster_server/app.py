@@ -377,6 +377,7 @@ from .events import (
 )
 from .execution_journal import ExecutionJournal, add_execution_journal_routes
 from .history import HistoryStore, add_history_routes
+from .home_runs import HOME_RUN_GATE, DevelopmentHomeRunGate, private_home_requests
 from .library import (
     ASSET_GRANTS_KEY,
     LIBRARY_KEY,
@@ -3341,6 +3342,17 @@ async def handle_submit(
     from .projects import validate_project
 
     project_uid = await validate_project(request, project)
+    home_gate = request.app.get(HOME_RUN_GATE)
+    if home_gate is not None:
+        if set(body) != {"clientId", "jobId", "graph", "targets", "scope", "project"}:
+            raise invalid_request("development Home runs accept only graph, targets and project")
+        if project_uid is None:
+            raise EndpointError(403, "home-project-required", "A durable project is required")
+        if scope != "project:" + project_uid:
+            raise EndpointError(
+                403, "home-project-mismatch", "Scope must name this engine's project"
+            )
+        await home_gate.admit(principal, client_id, job_id, project, scope, graph, targets)
     asset_folders = _project_asset_folders(library, project)
     parsed = parse_asset_consent(body)
     if isinstance(parsed, str):
@@ -3451,6 +3463,21 @@ async def handle_submit(
     ).hexdigest()
     async with state.job_admission(client_id, job_id):
         existing = state.queue.get(client_id, job_id)
+        if home_gate is not None and not check_only:
+            assert state.history is not None and project_uid is not None
+            run_id = state.history.request_run(
+                client_id, job_id, principal.authority_id, fingerprint, project_uid, scope
+            )
+            if run_id is not None:
+                record = state.history.get(scope, run_id)
+                wire = (
+                    job_to_wire(existing, None, state.engine.registry)
+                    if existing is not None and existing.run_id == run_id
+                    else record.to_wire()
+                    if record is not None
+                    else {"runId": run_id, "jobRef": run_id, "state": "not-retained"}
+                )
+                return web.json_response({**wire, "duplicate": True}, status=202)
         if not check_only and existing is not None and existing.state not in TERMINAL_STATES:
             if (
                 existing.authority_id != principal.authority_id
@@ -3784,6 +3811,8 @@ async def handle_submit(
         )
         if await validate_project(request, project) != project_uid:
             raise invalid_request("project is unavailable")
+        if home_gate is not None:
+            await home_gate.admit(principal, client_id, job_id, project, scope, graph, targets)
         try:
             job = state.queue.submit(
                 client_id,
@@ -3796,6 +3825,7 @@ async def handle_submit(
                 project_uid=project_uid,
                 principal_id=principal.principal_id,
                 principal_kind=principal.kind,
+                durable_request=home_gate is not None,
                 owner_id=principal.owner_id,
                 source_document=source_document,
                 workflow_name=workflow_name,
@@ -4535,6 +4565,7 @@ def create_app(
     response_compression: bool = False,
     runtime_offline: bool = False,
     authenticator: Authenticator | None = None,
+    development_home_runs: DevelopmentHomeRunGate | None = None,
     principal_permissions: PrincipalPermissionStore | None = None,
     library: ServerLibrary | None = None,
     make_library: Callable[[Engine], ServerLibrary] | None = None,
@@ -4977,6 +5008,18 @@ def create_app(
             await prepare_remote_run(job.run_id, link)
         if prepare_project_run is not None or prepare_remote_run is not None:
             await project_for_run(app, job.project, project_uid=job.project_uid)
+        if development_home_runs is not None:
+            # Recheck after every asynchronous preparation step, immediately
+            # before the queue enters the engine. Admission is not a lease.
+            await development_home_runs.check(
+                job.principal_id,
+                job.key.client_id,
+                job.key.job_id,
+                job.project,
+                job.scope,
+                job.graph,
+                job.targets,
+            )
 
     def prepare_engine(on_event: EventListener) -> Engine:
         nonlocal library
@@ -5061,6 +5104,11 @@ def create_app(
 
         app.middlewares.append(restrict_move_health)
     app[STATE_KEY] = state
+    if development_home_runs is not None:
+        if history is None or not runtime_offline or secret_execution_available:
+            raise ValueError("development Home runs require history, offline mode and no secrets")
+        app[HOME_RUN_GATE] = development_home_runs
+        app.middlewares.append(private_home_requests)
     app[PACK_SETTINGS_KEY] = PackSettingsStore(pack_settings_root)
     app[CALL_BUDGETS_KEY] = call_budgets()
     permission_store = principal_permissions or PrincipalPermissionStore()
@@ -5112,6 +5160,7 @@ def create_app(
         federated_asset_paths=federated_paths,
         permission_store=permission_store,
         agent_presence_seconds=lambda: state.settings.agent_presence_seconds,
+        forwarded_by=development_home_runs.public_key if development_home_runs else None,
     )
     set_body_limits(app, {WORKFLOW_BODY_LIMIT.name: workflow_body_limit})
     install_routes(app, health_routes.routes)

@@ -124,6 +124,7 @@ class Job:
     project_uid: str | None = field(default=None, kw_only=True)
     principal_id: str = "local"
     principal_kind: str = "human"
+    durable_request: bool = field(default=False, kw_only=True)
     owner_id: str | None = field(default=None, kw_only=True)
     """The human an agent submitted for; their secrets run the job and their
     other submissions share its job keys."""
@@ -318,6 +319,7 @@ class JobQueue:
         project_uid: str | None = None,
         principal_id: str = "local",
         principal_kind: str = "human",
+        durable_request: bool = False,
         owner_id: str | None = None,
         source_document: str = "",
         workflow_name: str = "",
@@ -429,6 +431,7 @@ class JobQueue:
             project_uid=project_uid,
             principal_id=principal_id,
             principal_kind=principal_kind,
+            durable_request=durable_request,
             owner_id=owner_id,
             source_document=source_document,
             workflow_name=workflow_name,
