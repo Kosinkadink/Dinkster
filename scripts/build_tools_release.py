@@ -10,7 +10,11 @@ import tomllib
 from datetime import UTC, datetime
 from pathlib import Path
 
-from dinkster_supervisor.environment_tools import TOOLS_ARCHIVES, validate_tools_manifest
+from dinkster_supervisor.environment_tools import (
+    REQUIRED_ARCHIVES,
+    TOOLS_ARCHIVES,
+    validate_tools_manifest,
+)
 from packaging.version import Version
 
 from scripts.build_release import (
@@ -98,8 +102,8 @@ def build(
 ) -> dict[str, object]:
     """Hash native ZIPs without deriving the tools version from an engine release."""
     actual = {path.name for path in output.iterdir()}
-    if actual != TOOLS_ARCHIVES:
-        raise ValueError("tools finalization requires exactly the three native ZIPs")
+    if actual != (TOOLS_ARCHIVES if paired_run is not None else REQUIRED_ARCHIVES):
+        raise ValueError("tools finalization requires the exact native ZIPs for this release")
     if stable and preview_tag:
         raise ValueError("stable and preview tags are mutually exclusive")
     version = (
@@ -125,7 +129,7 @@ def build(
         "label": f"{built_at.date().isoformat()}-{Version(version).public}",
         "artifacts": [
             {"name": name, "size": (output / name).stat().st_size, "sha256": sha256(output / name)}
-            for name in sorted(TOOLS_ARCHIVES)
+            for name in sorted(actual)
         ],
     }
     data = (json.dumps(manifest, indent=2) + "\n").encode("ascii")
@@ -134,7 +138,7 @@ def build(
     (output / "SHA256SUMS").write_text(
         "".join(
             f"{sha256(output / name)}  {name}\n"
-            for name in sorted([*TOOLS_ARCHIVES, "tools-manifest.json"])
+            for name in sorted([*actual, "tools-manifest.json"])
         ),
         encoding="ascii",
     )

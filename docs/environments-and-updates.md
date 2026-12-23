@@ -165,7 +165,7 @@ bootstrap container and does not change the base bundle's tar+zstd format.
 
 The supervisor package version supplies the tools version. The manifest records
 `repository`, source `commit`, `version`, UTC `builtAt`, the dated `label`, and
-the three native `artifacts` rows (`name`, `size`, `sha256`). Publication uses
+one `artifacts` row per native target (`name`, `size`, `sha256`). Publication uses
 `tools/YYYY-MM-DD-<public-supervisor-version>-<manifest-hash8>/`,
 `tools/index.json`, and a GitHub prerelease tagged `tools-<publication-label>`.
 `SHA256SUMS` covers all ZIPs and `tools-manifest.json`.

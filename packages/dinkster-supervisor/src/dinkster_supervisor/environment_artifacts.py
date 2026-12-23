@@ -33,6 +33,7 @@ from .environment_frontend import (
     select_frontend,
     verify_frontend_wheel,
 )
+from .environment_platform import runtime_targets
 from .environment_state import (
     ArtifactLocation,
     Channel,
@@ -280,10 +281,7 @@ def validate_manifest(
         platform = cast("dict[str, object]", platform)
         if platform.get("os") not in ("windows", "linux", "macos"):
             raise EnvironmentError("base manifest platform is invalid")
-        if platform.get("arch") != "x86_64" and (platform["os"], platform.get("arch")) != (
-            "macos",
-            "arm64",
-        ):
+        if platform.get("arch") not in ("x86_64", "arm64"):
             raise EnvironmentError("unsupported base architecture")
         python = document.get("interpreter")
         if not isinstance(python, dict):
@@ -536,8 +534,9 @@ def acquire_base(
     host = {"win32": "windows", "darwin": "macos"}.get(sys.platform, "linux")
     if platform["os"] != host:
         raise EnvironmentError("selected variant does not run on this operating system")
-    architecture = machine().lower()
-    architecture = {"amd64": "x86_64", "aarch64": "arm64"}.get(architecture, architecture)
+    from .environment_platform import native_arch
+
+    architecture = native_arch(machine())
     if platform["arch"] != architecture:
         raise EnvironmentError("selected variant does not run on this architecture")
     label = base_label(base)
@@ -598,8 +597,7 @@ def acquire_base(
 def validate_staged_wheels(
     target: str, locked: tuple[dict[str, object], ...], frontend: dict[str, object], version: str
 ) -> None:
-    tags = {"linux": "manylinux_2_28_x86_64", "win": "win_amd64", "mac": "macosx_13_0_arm64"}
-    tag = tags.get(target.partition("-")[0])
+    tag = runtime_targets().get(target)
     index = f"{STAGING_ROOT}/indexes/{version}/simple"
     rows = {row["name"]: row for row in locked}
     for project in ("dinkster-workflow", "dinkster-workflow-runtime", "dinkster-inference"):

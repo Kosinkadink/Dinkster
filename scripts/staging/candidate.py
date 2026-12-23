@@ -6,7 +6,11 @@ from pathlib import Path
 
 from dinkster_supervisor.environment_channels import write_channel
 from dinkster_supervisor.environment_state import Channel, write_document
-from dinkster_supervisor.environment_tools import tools_reference, validate_tools_manifest
+from dinkster_supervisor.environment_tools import (
+    TOOLS_ARCHIVES,
+    tools_reference,
+    validate_tools_manifest,
+)
 from dinkster_supervisor.security.signatures import canonical
 
 from scripts.build_release import sha256
@@ -23,6 +27,8 @@ def prepare(cache: Path, tools: Path, proof: Path, bases: Path, output: Path, mi
     native: dict = validate_tools_manifest(path.read_bytes(), digest)
     if native["commit"] != producer["commit"] or native["version"] != producer["supervisor"]:
         raise ValueError("tools differ from the selected supervisor")
+    if {row["name"] for row in native["artifacts"]} != TOOLS_ARCHIVES:
+        raise ValueError("paired tools require all five native archives")
     for row in native["artifacts"]:
         archive = tools / row["name"]
         if archive.stat().st_size != row["size"] or sha256(archive) != row["sha256"]:

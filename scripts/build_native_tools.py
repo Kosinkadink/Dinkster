@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import platform
 import subprocess
 import sys
 import tarfile
@@ -20,7 +21,9 @@ def build(environments: Path, supervisor_wheel: Path, output: Path, uv: str = "u
     system = {"win32": "windows", "linux": "linux", "darwin": "macos"}.get(sys.platform)
     if system is None:
         raise ValueError(f"unsupported native tools platform: {sys.platform}")
-    interpreter = config["interpreters"][system]
+    arm = platform.machine().lower() in ("arm64", "aarch64")
+    key = f"{system}-arm64" if arm and system != "macos" else system
+    interpreter = config["interpreters"][key]
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="native-tools-", dir=output.parent) as directory:
         work = Path(directory)
@@ -34,7 +37,7 @@ def build(environments: Path, supervisor_wheel: Path, output: Path, uv: str = "u
                     "--locked",
                     "--project",
                     str(environments),
-                    "--group",
+                    "--only-group",
                     "sqlite-build",
                     "python",
                     str(environments / "windows_sqlite.py"),

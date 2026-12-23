@@ -27,6 +27,8 @@ REGISTRY = "https://registry.dinkster.org"
 
 
 def target_markers(base: Mapping[str, object]) -> dict[str, str]:
+    from .environment_platform import marker_machine
+
     platform = cast("dict[str, str]", base["platform"])
     system, arch = platform["os"], platform["arch"]
     python = cast("str", base["python"])
@@ -40,7 +42,7 @@ def target_markers(base: Mapping[str, object]) -> dict[str, str]:
         "sys_platform": {"windows": "win32", "macos": "darwin"}.get(system, "linux"),
         "os_name": "nt" if system == "windows" else "posix",
         "platform_system": {"windows": "Windows", "macos": "Darwin"}.get(system, "Linux"),
-        "platform_machine": "AMD64" if system == "windows" and arch == "x86_64" else arch,
+        "platform_machine": marker_machine(system, arch),
     }
 
 

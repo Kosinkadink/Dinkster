@@ -2,7 +2,12 @@
 
 Nothing here updates a channel or uses release signing keys. The reviewed
 `inputs.json` names the editor, private runtime and inference publishers.
-The paired engine job consumes the attested editor. Collect the ten wheels
+Keep these candidate branches separate from the three-platform release branches.
+Review the editor and runtime proofs from one `arm64-staging` source.
+Pin runtime 26.15.1.post2 and its matching compiler.
+Do not reuse a previous engine run, index, seal or runtime version record.
+Pin all 13 verified bases in `scripts/base_bundles.json` before assembly.
+The paired engine job consumes the attested editor. Collect the twelve wheels
 and four publisher bundles (`editor.json`, `runtime.json`, `engine.json`,
 and `inference.json`) in `inputs`. The retained inference pin uses its PyPI
 publish proof; new dev tags use the release workflow's build attestation.
@@ -13,7 +18,7 @@ botocore 1.45.7. Run from the repository root.
 1. `python -m scripts.staging.assemble inputs bases cache --engine engine.json`
    checks the independent producer identities, resolves the scoped lock and
    validates all pinned base manifests. Review `cache/selection.json` before
-   landing it as `scripts/staging/selection.json` on `feature/node-declaration`.
+   sealing it as `scripts/staging/selection.json` on `arm64-staging-seal`.
 2. Put the reviewed seal run, attempt and commit in a local JSON object at
    `scripts/staging/seal.json` with keys `run`, `attempt` and `commit`. Place the
    resulting `staging.pub`, `selection.signed.json` and attestation bundle

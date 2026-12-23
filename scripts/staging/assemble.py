@@ -14,6 +14,7 @@ from pathlib import Path
 
 from dinkster_supervisor.environment_artifacts import validate_dependency_base, validate_manifest
 from dinkster_supervisor.environment_downloads import STAGING_ROOT
+from dinkster_supervisor.environment_platform import RUNTIME_TAGS, runtime_targets
 from dinkster_supervisor.security.signatures import canonical
 from packaging.requirements import Requirement
 from packaging.utils import parse_wheel_filename
@@ -22,8 +23,31 @@ from scripts import build_release as release
 from scripts.staging.engine import INPUTS, ROOT, editor_pin
 from scripts.staging.provenance import COMPILER, FRONTEND, INFERENCE, ROLES, RUNTIME, verify
 
-PLATFORMS = {"manylinux_2_28_x86_64", "win_amd64", "macosx_13_0_arm64"}
 MEDIA = "application/vnd.pypi.simple.v1+json"
+
+
+def validate_maps(maps: dict, pinned: dict, rows: list[dict]) -> None:
+    targets = runtime_targets()
+    if maps.keys() != targets.keys() or pinned.keys() != targets.keys():
+        raise ValueError("incomplete platform coverage")
+    for variant, tag in targets.items():
+        selection = maps[variant]
+        if selection["base"] != "sha256:" + pinned[variant]:
+            raise ValueError("wrong base digest")
+        for name in (COMPILER, RUNTIME, INFERENCE):
+            expected = [
+                r
+                for r in rows
+                if r["name"] == name and (name != RUNTIME or r["filename"].endswith(f"-{tag}.whl"))
+            ]
+            if (
+                len(expected) != 1
+                or [w for w in selection["wheels"] if w["name"] == name] != expected
+            ):
+                raise ValueError(f"wrong {name} selection in {variant}")
+        for wheel in selection["wheels"]:
+            if wheel["name"] in ROLES and wheel not in rows:
+                raise ValueError(f"unverified dependency in {variant}")
 
 
 def identify(inputs: Path, engine: dict) -> list[dict]:
@@ -53,7 +77,7 @@ def identify(inputs: Path, engine: dict) -> list[dict]:
     if versions.keys() != ROLES.keys():
         raise ValueError("incomplete first-party selection")
     for name, version in versions.items():
-        tags = PLATFORMS if name == RUNTIME else {"any"}
+        tags = RUNTIME_TAGS.values() if name == RUNTIME else {"any"}
         if {r["filename"] for r in rows if r["name"] == name} != {
             f"{name.replace('-', '_')}-{version}-py3-none-{tag}.whl" for tag in tags
         }:
@@ -197,17 +221,11 @@ def assemble(inputs: Path, bases: Path, output: Path, engine: dict) -> None:
     lock(root, inputs, rows)
     pinned = json.loads((root / "scripts/base_bundles.json").read_bytes())
     maps = release.select_dependency_wheels(root, "uv", sorted(bases.glob("*/manifest.json")))
-    if maps.keys() != pinned.keys():
-        raise ValueError("incomplete platform coverage")
+    validate_maps(maps, pinned, rows)
     for variant, selection in maps.items():
         validate_dependency_base(
             selection, json.loads((bases / variant / "manifest.json").read_bytes())
         )
-        if selection["base"] != "sha256:" + pinned[variant]:
-            raise ValueError("wrong base digest")
-        for row in selection["wheels"]:
-            if row["name"] in ROLES and row not in rows:
-                raise ValueError(f"unverified dependency in {variant}")
     wheels = [inputs / r["filename"] for r in rows if r["name"] in release.PUBLISHED_PROJECTS]
     release.validate_engine_wheels(wheels)
     constraints = release.write_constraints(root, output, wheels, "uv")

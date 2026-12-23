@@ -25,7 +25,8 @@ a latest alias. The builder selects compatible locked supervisor/tools wheels;
 no engine or torch is installed. The supervisor's `environment-tools` dependency
 group pins uv. Inspect the offline dependency-closure check before packaging.
 
-Use `scripts/build_tools_release.py` to finalize the three native platform ZIPs
+Use `scripts/build_tools_release.py` to finalize the required Linux and Windows
+x64 and Apple Silicon ZIPs, plus any qualified Linux or Windows ARM64 ZIPs,
 into the tools manifest and checksums. The independent Supervisor tools publication
 workflow publishes the immutable tools release and moves the Nightly tools
 pointer; an engine release does not supply these ZIPs.

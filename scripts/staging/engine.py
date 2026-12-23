@@ -15,6 +15,13 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def editor_pin(path: Path) -> dict:
     expected = INPUTS["editor"]
+    if (
+        INPUTS["runtime"]["version"] != "26.15.1.post2"
+        or INPUTS["runtime"]["commit"] != expected["commit"]
+    ):
+        raise ValueError(
+            "five-platform staging requires the new runtime and editor from one source"
+        )
     verify(path, "editor", expected, (path.parent / "editor.json").read_bytes())
     with zipfile.ZipFile(path) as archive:
         manifest = json.loads(archive.read("dinkster_frontend/manifest.json"))

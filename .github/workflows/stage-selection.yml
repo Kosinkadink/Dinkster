@@ -1,7 +1,7 @@
 name: Seal an isolated development selection
 on:
   push:
-    branches: [feature/node-declaration]
+    branches: [arm64-staging-seal]
     paths: [scripts/staging/selection.json]
 permissions:
   contents: read

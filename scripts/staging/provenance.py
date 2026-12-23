@@ -10,7 +10,7 @@ from sigstore.verify import Verifier, policy
 
 from scripts.build_release import PUBLISHED_PROJECTS, sha256
 
-REF = "refs/heads/feature/node-declaration"
+REF = "refs/heads/arm64-staging"
 INFERENCE = "dinkster-inference"
 FRONTEND = "dinkster-frontend"
 COMPILER = "dinkster-workflow"
@@ -34,10 +34,8 @@ def publisher(role: str, expected: dict):
     ref = REF
     if role == "inference":
         ref = "refs/tags/v" + expected["version"]
-    elif role == "editor":
-        ref = "refs/tags/node-declaration-preview-" + expected["version"]
-    elif role == "engine":
-        ref = "refs/tags/engine-node-declaration-artifacts-" + commit
+    elif role == "selection":
+        ref = REF + "-seal"
     if not re.fullmatch("[0-9a-f]{40}", commit):
         raise ValueError("producer requires a reviewed full commit")
     return policy.AllOf(

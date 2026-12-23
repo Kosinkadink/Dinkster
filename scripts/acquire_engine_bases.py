@@ -15,22 +15,23 @@ from urllib.parse import unquote, urlsplit
 from urllib.request import Request, urlopen
 
 from packaging.requirements import Requirement
-from packaging.tags import compatible_tags, cpython_tags, mac_platforms
+from packaging.tags import compatible_tags, cpython_tags
 from packaging.utils import canonicalize_name, parse_wheel_filename
 from packaging.version import Version
 
-from scripts.build_release import LINUX_PLATFORMS, engine_base_interfaces, read_base_manifest
+from scripts.build_release import (
+    base_environment,
+    engine_base_interfaces,
+    read_base_manifest,
+    wheel_platforms,
+)
 
 REPOSITORY = "Kosinkadink/Dinkster-Environments"
 TORCH_PACKAGES = {"torch", "torchvision"}
-BASE_PACKAGE_INDEXES = {
-    "win-amd": "https://stable.repo.amd.com/rocm/whl-next",
-    "linux-amd": "https://stable.repo.amd.com/rocm/whl-next",
-}
-BASE_TORCH_VERSIONS = {
-    "win-amd": {"torch": "2.14.0+rocm10.2.0", "torchvision": "0.29.0+rocm10.2.0"},
-    "linux-amd": {"torch": "2.14.0+rocm10.2.0", "torchvision": "0.29.0+rocm10.2.0"},
-}
+VARIANTS = (
+    Path(__file__).resolve().parents[1]
+    / "packages/dinkster-supervisor/src/dinkster_supervisor/local_variants.toml"
+)
 BASE_LABEL = (
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}-py[0-9][A-Za-z0-9.]*"
     r"-torch[0-9][A-Za-z0-9.]*(?:-cu[0-9]+)?-[0-9a-f]{8}"
@@ -73,12 +74,13 @@ def qualify(root: Path, path: Path, tag: str) -> dict:
     ):
         raise ValueError("base tag does not match its variant and canonical id")
     platform = manifest["platform"]
-    if platform not in (
-        {"arch": "x86_64", "os": "windows"},
-        {"arch": "x86_64", "os": "linux"},
-        {"arch": "arm64", "os": "macos"},
-    ):
+    config = tomllib.loads(VARIANTS.read_text())
+    target = config["variants"][variant]
+    if platform != {"os": target["os"], "arch": target.get("arch", "x86_64")}:
         raise ValueError("base platform is incompatible with engine")
+    required = TORCH_PACKAGES | (
+        {"torchaudio"} if "torchaudio" in target.get("base", {}) else set()
+    )
     python = Version(manifest["python"])
     project = tomllib.loads((root / "pyproject.toml").read_text())
     project_python = Requirement(f"dinkster{project['project']['requires-python']}").specifier
@@ -91,11 +93,15 @@ def qualify(root: Path, path: Path, tag: str) -> dict:
     ).get("base-worker-protocols", [int(protocol[1])]):
         raise ValueError("base worker protocol is incompatible with engine")
     interpreter = manifest["interpreter"]
-    triple = {
-        "windows": "x86_64-pc-windows-msvc",
-        "linux": "x86_64-unknown-linux-gnu",
-        "macos": "aarch64-apple-darwin",
-    }[platform["os"]]
+    cpu = "aarch64" if platform["arch"] == "arm64" else "x86_64"
+    triple = (
+        cpu
+        + {
+            "windows": "-pc-windows-msvc",
+            "linux": "-unknown-linux-gnu",
+            "macos": "-apple-darwin",
+        }[platform["os"]]
+    )
     filename = (
         f"cpython-{manifest['python']}+{interpreter['release']}-{triple}"
         "-install_only_stripped.tar.gz"
@@ -111,11 +117,7 @@ def qualify(root: Path, path: Path, tag: str) -> dict:
         != ("python/python.exe" if platform["os"] == "windows" else "python/bin/python3")
     ):
         raise ValueError("base interpreter does not match its target or source identity")
-    platforms = {
-        "windows": ["win_amd64"],
-        "linux": LINUX_PLATFORMS,
-        "macos": list(mac_platforms((14, 0), "arm64")),
-    }[platform["os"]]
+    platforms = wheel_platforms(platform)
     compatible = set(cpython_tags((python.major, python.minor), platforms=platforms)) | set(
         compatible_tags(
             (python.major, python.minor),
@@ -153,7 +155,7 @@ def qualify(root: Path, path: Path, tag: str) -> dict:
             wheel["verification"] == "lock" and declared != str(version)
         ):
             raise ValueError(f"base wheel falsely claims artifact verification: {name}")
-        selected_version = BASE_TORCH_VERSIONS.get(variant, {}).get(name)
+        selected_version = target.get("base", {}).get(name)
         if selected_version is not None:
             if version != Version(selected_version):
                 raise ValueError(f"base torch version disagrees with variant pin: {name}")
@@ -169,24 +171,24 @@ def qualify(root: Path, path: Path, tag: str) -> dict:
             if unquote(urlsplit(row["url"]).path).rsplit("/", 1)[-1] == wheel["filename"]
         ]
         exact = any((row.get("size"), row.get("hash")) == identity for row in artifacts)
-        if name in TORCH_PACKAGES and platform["os"] != "macos":
-            index = BASE_PACKAGE_INDEXES.get(
-                variant, f"https://download.pytorch.org/whl/{version.local}"
-            )
+        if name in required and platform["os"] != "macos":
+            index = target["torch-index"]
             if not version.local or wheel["index"] != index or wheel["verification"] != "index":
                 raise ValueError(f"base torch source disagrees with variant index: {name}")
         else:
             if wheel["index"] not in (
                 "https://pypi.org/simple",
-                BASE_PACKAGE_INDEXES.get(variant, "https://pypi.org/simple"),
+                target["torch-index"],
             ):
                 raise ValueError(f"base wheel does not use the producer package index: {name}")
             if name in interfaces and artifacts and not exact:
                 raise ValueError(f"base interface artifact differs from engine lock: {name}")
-    if not TORCH_PACKAGES.issubset(members):
+    if not required.issubset(members):
         raise ValueError("base is missing a required torch wheel")
     for text in project["dependency-groups"]["engine-base"]:
         requirement = Requirement(text)
+        if requirement.marker and not requirement.marker.evaluate(base_environment(manifest)):
+            continue
         name = canonicalize_name(requirement.name)
         # The compiler follows the editor and ships in the engine overlay.
         if name == "dinkster-workflow":

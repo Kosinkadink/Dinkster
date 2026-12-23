@@ -1,7 +1,7 @@
 name: Attest paired development engine wheels
 on:
   push:
-    tags: ['engine-node-declaration-artifacts-*']
+    branches: [arm64-staging]
 permissions:
   contents: read
 jobs:
@@ -13,10 +13,6 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Require a landed declaration source
-        run: |
-          test "$GITHUB_REF" = "refs/tags/engine-node-declaration-artifacts-$GITHUB_SHA"
-          git merge-base --is-ancestor HEAD origin/feature/node-declaration
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'

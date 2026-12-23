@@ -14,8 +14,8 @@ from dinkster_supervisor.environment_frontend import frontend_requirements
 from dinkster_supervisor.security.signatures import canonical, verify_envelope
 
 from scripts.staging import upload
-from scripts.staging.assemble import identify, pages
-from scripts.staging.engine import INPUTS, editor_pin
+from scripts.staging.assemble import identify, pages, validate_maps
+from scripts.staging.engine import INPUTS, ROOT, editor_pin
 from scripts.staging.provenance import FRONTEND, ROLES, verify
 
 SEAL = json.loads(Path(__file__).with_name("seal.json").read_bytes())
@@ -69,10 +69,11 @@ def checked(cache: Path) -> dict:
         or canonical(editor) != read(PREFIX + "frontend.json")
     ):
         raise ValueError("staged engine or frontend identity changed")
-    for selection in manifest["dependencies"].values():
-        for wheel in selection["wheels"]:
-            if wheel["name"] in ROLES and wheel not in rows:
-                raise ValueError("unauthenticated managed dependency")
+    validate_maps(
+        manifest["dependencies"],
+        json.loads((ROOT / "scripts/base_bundles.json").read_bytes()),
+        rows,
+    )
     expected = [
         dict(name=r["filename"], sha256=r["sha256"], size=r["size"], url=r["url"], index=r["index"])
         for r in rows
