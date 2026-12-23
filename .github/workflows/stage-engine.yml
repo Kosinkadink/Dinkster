@@ -1,9 +1,7 @@
 name: Attest paired development engine wheels
 on:
   push:
-    branches: [dev-transition, main]
-    tags: ['engine-node-declaration-preview-*', 'engine-node-declaration-artifacts-*']
-    paths-ignore: ['scripts/staging/selection.json', '.github/workflows/stage-selection.yml']
+    tags: ['engine-node-declaration-artifacts-*']
 permissions:
   contents: read
 jobs:
@@ -16,8 +14,9 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Require a landed declaration source
-        if: github.ref_type == 'tag'
-        run: git merge-base --is-ancestor HEAD origin/feature/node-declaration
+        run: |
+          test "$GITHUB_REF" = "refs/tags/engine-node-declaration-artifacts-$GITHUB_SHA"
+          git merge-base --is-ancestor HEAD origin/feature/node-declaration
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'

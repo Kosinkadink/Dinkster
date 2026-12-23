@@ -18,7 +18,7 @@ from scripts.staging.assemble import identify, pages
 from scripts.staging.engine import INPUTS, editor_pin
 from scripts.staging.provenance import FRONTEND, ROLES, verify
 
-SEAL = {"commit": "549ff994d01aa1be6bd74a88c06f56d1022cf2af", "run": 51250728956, "attempt": 1}
+SEAL = json.loads(Path(__file__).with_name("seal.json").read_bytes())
 PLAN = Path(__file__).with_name("selection.json").read_bytes()
 PREFIX = "snapshots/" + json.loads(PLAN)["producers"]["engine"]["version"] + "/"
 SEAL_FILES = ("staging.pub", "selection.proof.json", "selection.signed.json")
@@ -111,8 +111,15 @@ def cold(cache: Path, transfer: Path, digest: str) -> None:
     if upload.digest(data) != digest:
         raise ValueError("unreviewed transfer")
     (cache / "objects").mkdir(parents=True)
-    for row in json.loads(data):
+    transfer_rows = json.loads(data)
+    reviewed = json.loads(PLAN)["objects"]
+    keys = set(reviewed) | {PREFIX + name for name in SEAL_FILES}
+    if len(transfer_rows) != len(keys) or {r["key"] for r in transfer_rows} != keys:
+        raise ValueError("transfer does not cover the sealed selection")
+    for row in transfer_rows:
         key = row["key"]
+        if key in reviewed and row != dict(key=key, **reviewed[key]):
+            raise ValueError("transfer differs from selection")
         body = upload.readback(upload.PREFIX + key, row)
         if key in {PREFIX + name for name in SEAL_FILES}:
             (cache / Path(key).name).write_bytes(body)

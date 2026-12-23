@@ -13,8 +13,9 @@ botocore 1.45.7. Run from the repository root.
 1. `python -m scripts.staging.assemble inputs bases cache --engine engine.json`
    checks the independent producer identities, resolves the scoped lock and
    validates all pinned base manifests. Review `cache/selection.json` before
-   committing it to `scripts/staging/selection.json` on `dev-transition-seal`.
-2. Pin the reviewed seal run, attempt and commit in `restore.py`. Place the
+   landing it as `scripts/staging/selection.json` on `feature/node-declaration`.
+2. Put the reviewed seal run, attempt and commit in a local JSON object at
+   `scripts/staging/seal.json` with keys `run`, `attempt` and `commit`. Place the
    resulting `staging.pub`, `selection.signed.json` and attestation bundle
    `selection.proof.json` in `cache`. Run `python -m scripts.staging.restore
    cache --handoff` offline. Independently confirm the printed SHA256 and
@@ -40,9 +41,10 @@ botocore 1.45.7. Run from the repository root.
    bases candidate --minimum-desktop-version 0.2.9`. This reads every object
    back into a new cache and validates the native tools and all base pins.
    The local Nightly document is unsigned and cannot activate anything.
-6. Only after separate approval, use the trusted engine preview publication
-   path at the exact landed producer commit. Mirror `candidate/release` and
-   the paired tools first. Pass `--frontend candidate/frontend.json` and
-   `--tools tools` to `scripts.publish_environment_channel` for Nightly last.
-   Never promote a branch build as a landed tag. Rebuild and repeat verification
-   if the producer commit or ref changes. Keep the prior sealed selection.
+6. After verification and approval, the desk annotates the preview tag at the
+   exact landed engine artifacts commit. Use a JSON object with `transfer`
+   (the transfer array), `sha256` (its reviewed digest), `tools` (the SHA256
+   of tools-manifest.json) and `seal` (the object from step 2). The tag job
+   reads only the selection data from the later landed seal revision. It checks
+   the proofs and public bytes before publishing the engine and tools, then
+   signs Nightly last. Keep the prior sealed selection. Never tag a branch build.

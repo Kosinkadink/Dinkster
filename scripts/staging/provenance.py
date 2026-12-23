@@ -10,7 +10,7 @@ from sigstore.verify import Verifier, policy
 
 from scripts.build_release import PUBLISHED_PROJECTS, sha256
 
-REF = "refs/heads/dev-transition"
+REF = "refs/heads/feature/node-declaration"
 INFERENCE = "dinkster-inference"
 FRONTEND = "dinkster-frontend"
 COMPILER = "dinkster-workflow"
@@ -30,19 +30,14 @@ def publisher(role: str, expected: dict):
     )
     source = f"https://github.com/Kosinkadink/{repo}"
     workflow = "release" if role == "inference" else f"stage-{role}"
-    ref = "refs/tags/v" + expected["version"] if role == "inference" else REF
-    if role == "runtime":
-        ref = "refs/heads/dev-distribution"
-    if role in ("editor", "engine") and "ref" in expected:
-        ref = expected["ref"]
-        prefix = "engine-" if role == "engine" else ""
-        if ref != "refs/heads/main" and not re.fullmatch(
-            f"refs/tags/{prefix}node-declaration-(?:preview|artifacts)-[a-zA-Z0-9.-]+", ref
-        ):
-            raise ValueError("unexpected development producer ref")
-    if role == "selection":
-        ref = REF + "-seal"
     commit = expected["commit"]
+    ref = REF
+    if role == "inference":
+        ref = "refs/tags/v" + expected["version"]
+    elif role == "editor":
+        ref = "refs/tags/node-declaration-preview-" + expected["version"]
+    elif role == "engine":
+        ref = "refs/tags/engine-node-declaration-artifacts-" + commit
     if not re.fullmatch("[0-9a-f]{40}", commit):
         raise ValueError("producer requires a reviewed full commit")
     return policy.AllOf(

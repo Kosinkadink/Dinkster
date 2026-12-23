@@ -54,7 +54,7 @@ concurrency:
 
 jobs:
   changes:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    if: ${{ !startsWith(github.ref, 'refs/tags/engine-node-declaration-preview-') && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     runs-on: ubuntu-latest
     outputs:
       changed: ${{ steps.inputs.outputs.changed }}
@@ -289,7 +289,7 @@ jobs:
 
   publish:
     needs: finalize
-    if: ${{ !inputs.paired && github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/tools-node-declaration-preview-') || startsWith(github.ref, 'refs/tags/engine-node-declaration-preview-')) }}
+    if: ${{ !cancelled() && !inputs.paired && github.event_name == 'push' && ((needs.finalize.result == 'success' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/tools-node-declaration-preview-'))) || (needs.finalize.result == 'skipped' && startsWith(github.ref, 'refs/tags/engine-node-declaration-preview-'))) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
