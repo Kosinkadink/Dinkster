@@ -734,8 +734,8 @@ class AudioWindowReader:
                 self._pcm_stop is not None
                 and probe["frames"] is not None
                 and batch_index == 0
-                and os.name == "posix"
                 and not isinstance(source, bytes)
+                and os.name == "posix"
             ):
                 return self._pcm_window(
                     source, probe, start, count, min(probe["frames"], self._pcm_stop)
