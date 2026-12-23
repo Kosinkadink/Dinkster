@@ -161,9 +161,16 @@ class SavedArtifactAuthority:
                 attach_saved_artifact(claim)
         artifacts: dict[str, SavedArtifact] = {}
         for claim in validated:
-            with self._open_mounted(claim, started_at_ns) as (ref, _handle):
+            with self._open_mounted(claim, started_at_ns) as (ref, handle):
+                proof = verification_record(ref.digest, os.fstat(handle.fileno()))
                 artifacts[ref.virtual_path] = SavedArtifact(
-                    node_id, ref.digest, ref.name, ref.size, ref.media_type, ref.virtual_path
+                    node_id,
+                    ref.digest,
+                    ref.name,
+                    ref.size,
+                    ref.media_type,
+                    ref.virtual_path,
+                    publication=proof.to_json() if proof else None,
                 )
         return tuple(artifacts.values())
 

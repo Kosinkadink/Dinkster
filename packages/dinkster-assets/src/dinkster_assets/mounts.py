@@ -877,7 +877,9 @@ class MountTable:
         *,
         index_root: Path | str | None = None,
         output_mount: str | None = None,
+        private_root: Path | None = None,
     ) -> None:
+        self.private_root = private_root
         self._rows: dict[str, _MountRow] = {}
         self._lock = threading.RLock()
         self._snapshot_path = Path(snapshot_path) if snapshot_path is not None else None
@@ -1002,6 +1004,10 @@ class MountTable:
         A missing directory is not an add-time error - a config mount whose
         drive is unplugged should surface as a failed row, not take the
         whole server down - but a duplicate id is always a refusal."""
+        if self.private_root is not None:
+            root = mount.path.resolve()
+            if root.is_relative_to(self.private_root) or self.private_root.is_relative_to(root):
+                raise MountsError("folder overlaps private library storage")
         kind = canonical_asset_kind(kind)
         if kind and mount.kind and kind != mount.kind:
             raise MountsError(f"mount {mount.id!r}: conflicting purpose kinds")
@@ -1040,7 +1046,7 @@ class MountTable:
     def apply_configuration(self, mounts: Sequence[MountDef], *, output_mount: str | None) -> None:
         """Replace config grants together, retaining unchanged scans and derived mounts."""
         with self._lock:
-            candidate = MountTable()
+            candidate = MountTable(private_root=self.private_root)
             for row in self._rows.values():
                 if row.source != "config":
                     candidate.add(row.mount, source=row.source, kind=row.kind)
