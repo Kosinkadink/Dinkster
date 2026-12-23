@@ -92,7 +92,9 @@ class InspectionSnapshot:
                     raise UnresolvablePayload("VIDEO inspection requires the registered decoder")
                 view = self.resources.enter_context(obj.borrow_data())
                 with video_buffer_materialization(
-                    lambda kind, data: materialize_component(kind, data, self.buffers, check)
+                    lambda kind, data: materialize_component(
+                        kind, data, self.buffers, check, SNAPSHOT_BYTES // 2
+                    )
                 ):
                     obj = cast(Callable[[memoryview], object], obj.decoder)(view)
             obj = prepare_components(obj, self.buffers, check)
@@ -149,7 +151,7 @@ class InspectionSnapshot:
                 elif isinstance(value, VideoFileSource):
                     visit(value.source)
                 elif isinstance(value, VideoRecipeSource):
-                    visit(value.video)
+                    visit(value.plain_video())
                 elif isinstance(value, ArrayPixelSource):
                     visit(value.asset)
                     visit(value.shards)
@@ -268,12 +270,12 @@ class _DescriptorSource(_WireSource):
 
 @dataclass
 class _SliceSource(_WireSource):
-    read: Callable[[str, int, int], bytes]
+    fetch: Callable[[str, int, int], bytes]
 
     def open(self) -> BinaryIO:
         digest, size = str(self.wire["digest"]), cast(int, self.wire["size"])
         return io.BufferedReader(
-            SliceReader(size, lambda start, count: self.read(digest, start, count))
+            SliceReader(size, lambda start, count: self.fetch(digest, start, count))
         )
 
 

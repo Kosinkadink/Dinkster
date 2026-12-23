@@ -73,6 +73,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, field, replace
+from functools import partial
 from http import HTTPStatus
 from pathlib import Path
 from types import MappingProxyType
@@ -2150,16 +2151,20 @@ async def handle_asset_video(
         async def render() -> Rendition:
             # Leave capacity for status reads, even across multiple players.
             async with library.video_rendition_slots:
+                produce = partial(
+                    file_video_rendition,
+                    path,
+                    digest,
+                    library.vault.root / "video-renditions",
+                    frame,
+                    edits,
+                    offset=offset,
+                    source_frame=query.quality == "source",
+                )
                 return await run_owned_thread(
-                    lambda: file_video_rendition(
-                        path,
-                        digest,
-                        library.vault.root / "video-renditions",
-                        frame,
-                        edits,
-                        offset=offset,
-                        source_frame=query.quality == "source",
-                    )
+                    partial(inspection.produce, produce)
+                    if frame is not None and inspection is not None and inspection.supported
+                    else produce
                 )
 
         rendition = await read_media(

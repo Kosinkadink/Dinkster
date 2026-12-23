@@ -212,6 +212,51 @@ def test_inspection_large_components_keep_pixels_without_copying_the_whole_video
         mapping.close()
 
 
+@pytest.mark.parametrize("compact", [False, True])
+def test_inspection_video_image_recipe_keeps_portable_metadata_and_pixels(compact):
+    import struct
+    import zlib
+
+    from dinkster_values import EncodedPayload
+    from dinkster_values.builtin_types import VIDEO_TYPE
+    from dinkster_values.image_codec import IMAGE_COMPACT_MAGIC, encode_image_array
+    from dinkster_values.image_edits import EditedImage, VideoRecipeSource
+    from dinkster_values.video_codec import decode_video, encode_video
+
+    source = video_from_source(_source(patterned=True))
+    source = edit_video(source, {"flip": {"horizontal": True, "vertical": False}})
+    images = EditedImage(VideoRecipeSource(source, source["probe"]["frame_count"]))
+    value = assemble_video(images, fps=30)
+    expected = render_frame(value, {"frame": "1"})
+    data = encode_video(value)
+    prefix = len(b"DINKSTER-VIDEO\x02")
+    size = struct.unpack_from("<Q", data, prefix)[0]
+    header = json.loads(data[prefix + 8 : prefix + 8 + size])
+    chunk = encode_image_array(images)
+    if compact:
+        chunk = IMAGE_COMPACT_MAGIC + struct.pack("<Q", len(chunk)) + zlib.compress(chunk, 1)
+    header["chunks"] = [len(chunk)]
+
+    def payload():
+        encoded = json.dumps(header, separators=(",", ":")).encode()
+        return EncodedPayload(
+            VIDEO_TYPE,
+            data[:prefix] + struct.pack("<Q", len(encoded)) + encoded + chunk,
+            decode_video,
+        )
+
+    with closing(FrameInspection()) as inspection:
+        result = inspection.inspect(payload(), {"frame": "1"})
+        assert result is not None and result.data == expected.data
+        del result
+        # Private source identities must neither reject valid portable facts
+        # nor allow a forged declaration to bypass ordinary validation.
+        header["video"]["components"]["images"]["meta"]["shape"][2] += 1
+        with pytest.raises(RenditionUnavailable):
+            inspection.inspect(payload(), {"frame": "1"})
+        assert inspection.credits.used == 0
+
+
 def test_inspection_concurrent_worker_reads_share_one_parent_copy_budget():
     import asyncio
     import gc

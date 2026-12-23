@@ -146,7 +146,8 @@ def video_buffer_materialization(
     """Scope storage borrowing to an internal reader that owns the input lease.
 
     Validation and source verification still use the ordinary decoder. The
-    callback only changes where validated component bytes are held and read.
+    callback supplies validated image metadata and changes where component
+    bytes are held and read.
     """
     token = _buffer_materializer.set(materialize)
     try:

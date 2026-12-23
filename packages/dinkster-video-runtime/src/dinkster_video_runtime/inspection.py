@@ -10,10 +10,11 @@ import subprocess
 import sys
 from collections.abc import Callable, Generator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from threading import Condition, Lock, Timer
+from contextvars import ContextVar
+from threading import Condition, Event, Lock, Timer
 from typing import Any, BinaryIO
 
-from dinkster_values.media_work import check_media_work
+from dinkster_values.media_work import check_media_work, media_work
 from dinkster_values.registry import InvalidRenditionRequest, Rendition, RenditionUnavailable
 
 from .inspection_handoff import InspectionSnapshot, InspectionTooLarge
@@ -130,9 +131,13 @@ class FrameInspection:
         self.serial = Lock()
         self.state = Lock()
         self.credits = _Credits()
+        self.admitted: ContextVar[_Reservation | None] = ContextVar(
+            "frame_inspection_reservation", default=None
+        )
         self.session: _Session | None = None
         self.waiters = 0
         self.paused = 0
+        self.preempted = Event()
         self.closed = False
         self.idle: Timer | None = None
         self.activity = 0
@@ -202,6 +207,10 @@ class FrameInspection:
     @contextmanager
     def _admit(self) -> Generator[_Reservation]:
         self._check()
+        active = self.admitted.get()
+        if active is not None:
+            yield active
+            return
         with self.state:
             if self.waiters >= 8:
                 raise RenditionUnavailable("frame inspection is busy")
@@ -233,7 +242,11 @@ class FrameInspection:
                 if self.idle is not None:
                     self.idle.cancel()
                     self.idle = None
-            yield work
+            token = self.admitted.set(work)
+            try:
+                yield work
+            finally:
+                self.admitted.reset(token)
         finally:
             if work is not None:
                 work.close()
@@ -250,6 +263,13 @@ class FrameInspection:
                 self.serial.release()
             with self.state:
                 self.waiters -= 1
+
+    def produce(self, read: Callable[[], Rendition]) -> Rendition:
+        """Admit source preparation and nested cache/decoder reads together."""
+        with self._admit(), media_work(self.preempted):
+            result = read()
+            self._check()
+            return result
 
     def read_png(self, handle: BinaryIO) -> bytes:
         """Charge cached pictures through the same gate as decoded pictures."""
@@ -380,6 +400,7 @@ class FrameInspection:
         """Refuse new work and confirm exit before execution or shutdown starts."""
         with self.state:
             self.paused += 1
+            self.preempted.set()
             if self.idle is not None:
                 self.idle.cancel()
             session = self.session
@@ -405,6 +426,8 @@ class FrameInspection:
     def resume(self) -> None:
         with self.state:
             self.paused -= 1
+            if not self.paused and not self.closed:
+                self.preempted.clear()
 
     def close(self) -> None:
         with self.state:

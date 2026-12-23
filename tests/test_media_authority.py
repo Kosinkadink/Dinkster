@@ -2668,20 +2668,22 @@ def test_edited_video_readers_share_progress_before_encoding_finishes(
 
 
 def test_video_frame_completion_rechecks_each_readers_grant(tmp_path, monkeypatch):
-    from dinkster_library import previews
+    from dinkster_server import library as server_library
+    from dinkster_values.registry import Rendition
 
     from tests.test_video_runtime import _source
 
     completed, release = threading.Barrier(3), threading.Event()
-    render = previews.file_video_rendition
+    read = server_library.read_media
 
-    def hold_completion(*args, **kwargs):
-        result = render(*args, **kwargs)
-        completed.wait(timeout=10)
-        assert release.wait(10)
+    async def hold_completion(*args, **kwargs):
+        result = await read(*args, **kwargs)
+        if isinstance(result, Rendition) and result.kind == "frame":
+            await asyncio.to_thread(completed.wait, 10)
+            assert await asyncio.to_thread(release.wait, 10)
         return result
 
-    monkeypatch.setattr(previews, "file_video_rendition", hold_completion)
+    monkeypatch.setattr(server_library, "read_media", hold_completion)
 
     async def scenario():
         principal = Principal(

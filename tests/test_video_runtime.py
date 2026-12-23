@@ -441,7 +441,11 @@ def test_cancelled_frame_read_closes_source_and_does_not_poison_next_read() -> N
     source = Source()
     value = video_from_source(source)
     source.cancel_on_open = True
-    with media_work(stopped), pytest.raises((ConnectionAbortedError, RenditionUnavailable)):
+    with (
+        media_work(stopped),
+        media_work(Event()),
+        pytest.raises((ConnectionAbortedError, RenditionUnavailable)),
+    ):
         render_frame(value, {"frame": "17"})
     assert stopped.is_set()
     assert handles and all(handle.closed for handle in handles)
