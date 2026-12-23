@@ -206,7 +206,7 @@ def validate_tools_manifest(data: bytes, sha256: str) -> dict[str, object]:
     if manifest.get("label") != f"{built_at.date().isoformat()}-{version.public}":
         raise EnvironmentError("tools label differs from version or build date")
     rows = artifact_rows(manifest.get("artifacts"), "name")
-    names = {cast("str", row["name"]) for row in rows}
+    names = frozenset(cast("str", row["name"]) for row in rows)
     if names not in (REQUIRED_ARCHIVES, TOOLS_ARCHIVES) or any(row["size"] == 0 for row in rows):
         raise EnvironmentError(
             "tools manifest must contain all three native archives or the full five-platform set"
