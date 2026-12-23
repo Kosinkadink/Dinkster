@@ -456,13 +456,14 @@ class MemorySampler:
         path: Path,
         gpu_uuid: str | None,
         job_outstanding: Callable[[], bool],
+        ram_qualified: bool = False,
         interval: float = 0.1,
     ):
         self.server, self.path, self.gpu_uuid, self.interval = server, path, gpu_uuid, interval
         self.job_outstanding = job_outstanding
         self.stopping, self.ready = threading.Event(), threading.Event()
         self.errors: list[str] = []
-        self.guard = PressureGuard()
+        self.guard = PressureGuard(ram_qualified)
         self.state: dict[str, Any] = {
             "samples_file": path.name,
             "requested_interval_seconds": interval,

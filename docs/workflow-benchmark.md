@@ -190,6 +190,17 @@ second request timeout when the server no longer answers.
   unbroken rule, across stages and across the jobs of one run. Pages read in do
   not count, so loading model files into free RAM never stops a run.
 
+`--ram-qualified-rolling-limit` is a diagnostic form of the last limit, for
+finding out what follows pages written out while RAM is free. With it the
+16384 pages stop a run only when RAM reached 90% within the same 300 seconds,
+whether before the pages or after them while they still count; 65536 pages
+(256 MiB) within 300 seconds stop it whatever RAM read. The other limits and
+the admission rule are the same. The report records the rule under
+`memory.pressure_guard.ram_qualified_rolling` and never validates, so such a
+run cannot enter a comparison. The replay below takes the same flag. A monitor
+outside the benchmark that enforces the plain limit still stops such a run at
+16384 pages; give it the same rule with `PressureGuard(ram_qualified=True)`.
+
 The limits are constants in `tools/workflow_benchmark_guard.py`, not options.
 Reports record them with the pages written out, the peak rolling volume and the
 peak RAM and commit charge under `memory.pressure_guard`, and every sample keeps
