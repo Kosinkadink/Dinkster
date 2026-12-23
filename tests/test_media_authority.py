@@ -2398,6 +2398,19 @@ def test_chosen_video_has_facts_and_browser_pictures_without_execution(
                     pixel = cast(tuple[int, int, int], image.convert("RGB").getpixel((48, 32)))
                     assert pixel[channel] > 180
                     assert all(value < 60 for at, value in enumerate(pixel) if at != channel)
+            for selector, offset, expected in (("0", 1, 1), ("2", 1, 2), ("0.2s", -1, 0)):
+                picture = await client.get(
+                    f"/api/assets/{digest}/video", params={"frame": selector, "offset": offset}
+                )
+                assert picture.status == 200, await picture.text() if picture.status != 200 else ""
+                assert int(picture.headers["X-Dinkster-Frame-Index"]) == expected
+                with Image.open(BytesIO(await picture.read())) as image:
+                    pixel = cast(tuple[int, int, int], image.convert("RGB").getpixel((48, 32)))
+                    assert pixel[expected] > 180
+                    assert all(value < 60 for at, value in enumerate(pixel) if at != expected)
+            for parameters in ({"offset": "1"}, {"frame": "3", "offset": "-1"}):
+                invalid = await client.get(f"/api/assets/{digest}/video", params=parameters)
+                assert invalid.status == 400
             playback = await client.get(f"/api/assets/{digest}/video")
             assert playback.status == 200
             assert playback.content_type == "video/mp4"

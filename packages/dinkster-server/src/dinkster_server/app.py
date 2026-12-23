@@ -3986,6 +3986,9 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Respon
         if values:
             raw_parameters[name] = values[0]
 
+    if "offset" in raw_parameters and "frame" not in raw_parameters:
+        return _rendition_problem(400, "invalid_rendition_request", "offset requires a video frame")
+
     def unavailable(error: RenditionUnavailable) -> web.Response:
         if value.type_id == VIDEO_TYPE and spec.kind == "preview":
             state.on_engine_event(
@@ -4074,6 +4077,19 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Respon
         if value.type_id != VIDEO_TYPE:
             return await _produce_value()
 
+        if spec.kind == "frame":
+            from dinkster_video_runtime.renditions import cached_frame_offset
+
+            cached = cached_frame_offset(
+                normalized_parameters["frame"],
+                int(normalized_parameters["offset"]),
+                lambda index: state.cached_rendition(
+                    spec.cache_key(value.fingerprint, {"frame": str(index), "offset": "0"})
+                ),
+            )
+            if cached is not None:
+                return cached
+
         async def produce() -> Rendition:
             if library is None:
                 return await _produce_value()
@@ -4084,7 +4100,15 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Respon
                 async with library.video_rendition_slots:
                     return await _produce_value()
 
-        return await read_media(request, state.media_reads, etag_value, produce)
+        result = await read_media(request, state.media_reads, etag_value, produce)
+        if spec.kind == "frame" and result.frame_index is not None:
+            state.store_rendition(
+                spec.cache_key(
+                    value.fingerprint, {"frame": str(result.frame_index), "offset": "0"}
+                ),
+                result,
+            )
+        return result
 
     try:
         if library is None:

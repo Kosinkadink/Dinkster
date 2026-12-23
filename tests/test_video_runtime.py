@@ -513,6 +513,7 @@ def test_gif_holds_disposal_and_alpha_survive_scrubbing_and_sampling() -> None:
 
 
 def test_frame_rendition_selects_real_vfr_pictures_and_presentation_times() -> None:
+    from dinkster_values.registry import InvalidRenditionRequest
     from PIL import Image
 
     encoded = io.BytesIO()
@@ -539,25 +540,47 @@ def test_frame_rendition_selects_real_vfr_pictures_and_presentation_times() -> N
     value = registry.wrap(VIDEO_TYPE, video_from_source(encoded.getvalue()))
     spec = next(item for item in registry.renditions_of(VIDEO_TYPE) if item.kind == "frame")
     # These fall on both sides of irregular frame boundaries; average FPS is not an oracle.
-    for selector, expected in (
-        ("0s", 0),
-        ("0.079s", 0),
-        ("0.08s", 1),
-        ("0.30s", 1),
-        ("0.31s", 2),
-        ("0.7s", 3),
-        ("4", 4),
-        ("5", 4),
-        ("5s", 4),
+    for selector, offset, expected in (
+        ("0s", 0, 0),
+        ("0.079s", 0, 0),
+        ("0.08s", 0, 1),
+        ("0.30s", 0, 1),
+        ("0.31s", 0, 2),
+        ("0.7s", 0, 3),
+        ("4", 0, 4),
+        ("5s", 0, 4),
+        ("0.30s", 1, 2),
+        ("0.31s", -1, 1),
+        ("0.31s", 2, 4),
+        ("0.7s", -3, 0),
+        ("5s", -1, 3),
+        ("0", -1, 0),
+        ("4", 1, 4),
+        ("1", 2, 3),
+        ("4", -2, 2),
     ):
         rendition = registry.render(
-            value, "frame", spec.normalize_parameters({"frame": selector}, value.meta.entries)
+            value,
+            "frame",
+            spec.normalize_parameters(
+                {"frame": selector, "offset": str(offset)}, value.meta.entries
+            ),
         )
         assert rendition.frame_index == expected
         assert rendition.frame_time == ticks[expected] / 1000
         with Image.open(io.BytesIO(rendition.data)) as image:
             assert image.size == (1024, 31)
             assert image.getpixel((512, 15)) == colors[expected]
+
+    for selector, offset in (("5", "0"), ("5", "-1"), ("-1", "1"), ("0", "1.5")):
+        with pytest.raises(InvalidRenditionRequest):
+            registry.render(
+                value,
+                "frame",
+                spec.normalize_parameters(
+                    {"frame": selector, "offset": offset}, value.meta.entries
+                ),
+            )
 
     edited = registry.wrap(
         VIDEO_TYPE,

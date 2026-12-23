@@ -125,10 +125,30 @@ def index_preview(data: bytes, target: Path) -> None:
         raise RenditionUnavailable("indexed preview exceeds 32 MiB")
 
 
+def cached_frame_offset(
+    frame: str, offset: int, read: Callable[[int], Rendition | None]
+) -> Rendition | None:
+    """Reuse a destination only when cached evidence proves its ordinal base exists."""
+    if not offset or not frame.isdecimal():
+        return None
+    base = int(frame)
+    known = read(base)
+    if known is None or known.frame_index != base:
+        return None
+    return read(max(0, base + offset))
+
+
 def normalize_frame(
     parameters: Mapping[str, str], _metadata: Mapping[str, object]
 ) -> Mapping[str, str]:
     selector = parameters.get("frame", "0")
+    shift = parameters.get("offset", "0")
+    try:
+        offset = int(shift)
+        if str(offset) != shift or not -(2**31) <= offset < 2**31:
+            raise ValueError
+    except (ValueError, OverflowError) as error:
+        raise InvalidRenditionRequest("offset must be a signed 32-bit integer") from error
     try:
         if len(selector) > 64:
             raise ValueError
@@ -136,11 +156,11 @@ def normalize_frame(
             time = Fraction(selector[:-1])
             if not 0 <= time <= 2**53 - 1:
                 raise ValueError
-            return {"frame": f"{float(time)}s"}
+            return {"frame": f"{float(time)}s", "offset": str(offset)}
         index = int(selector)
         if str(index) != selector or not 0 <= index <= 2**53 - 1:
             raise ValueError
-        return {"frame": str(index)}
+        return {"frame": str(index), "offset": str(offset)}
     except (ValueError, ZeroDivisionError, OverflowError) as error:
         raise InvalidRenditionRequest(
             "frame must be a non-negative index or time in seconds"
@@ -162,6 +182,7 @@ def _picture(obj: object, parameters: Mapping[str, str], *, source: bool) -> Ren
     selector = parameters["frame"]
     time = Fraction(selector[:-1]) if selector.endswith("s") else None
     target = int(selector) if time is None else None
+    offset = int(parameters.get("offset", "0"))
     selected = None
     try:
         value = coerce_video(obj)
@@ -179,13 +200,18 @@ def _picture(obj: object, parameters: Mapping[str, str], *, source: bool) -> Ren
                     idx = min(batch - 1, max(0, math.floor(time * rate)))
                 else:
                     assert target is not None
-                    idx = min(batch - 1, target)
+                    if target >= batch:
+                        raise InvalidRenditionRequest("frame is outside the video's source frames")
+                    idx = target
+                idx = min(batch - 1, max(0, idx + offset))
                 window_bytes = max(MEDIA_DEFAULT_WINDOW_BYTES, images.max_stage_frame_bytes)
                 with open_media_window(images, max_window_bytes=window_bytes) as reader:
                     frame_batch = reader.read(idx, 1, normalize=True)
                 selected = (idx, Fraction(idx) / rate, frame_batch[0])
         else:
-            selected = select_video_pixels(value, target, time)
+            selected = select_video_pixels(value, target, time, offset)
+    except InvalidRenditionRequest:
+        raise
     except (ImportError, OSError, ValueError) as error:
         raise RenditionUnavailable(f"video frame could not be decoded: {error}") from error
     if selected is None:

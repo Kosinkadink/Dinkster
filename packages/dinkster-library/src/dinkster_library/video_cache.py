@@ -24,7 +24,7 @@ MAX_BYTES = 1024**3
 MAX_FILES = 4096
 FREE_RESERVE = 512 * 1024**2
 _ENTRY = re.compile(
-    r"(?:preview|fragmented|indexed|frame-[0-9.e+\-]+s?)(?:-[0-9a-f]{64})?(?:\.json)?"
+    r"(?:preview|fragmented|indexed|frame-[0-9.e+\-]+s?(?:-by-?[0-9]+)?)(?:-[0-9a-f]{64})?(?:\.json)?"
 )
 
 
@@ -72,6 +72,10 @@ class VideoCache:
                     return None
                 timing = json.loads(read_text(sidecar))
                 index = int(timing["index"])
+                selector = key.removeprefix("frame-")
+                if selector.isdecimal() and index != int(selector):
+                    # Old renderers aliased invalid ordinals to the last frame.
+                    return None
                 if not target.exists():
                     target = self.path(f"frame-{index}")
                     if target.is_symlink():

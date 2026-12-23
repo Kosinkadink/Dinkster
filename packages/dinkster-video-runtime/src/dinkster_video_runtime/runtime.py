@@ -47,6 +47,7 @@ from dinkster_values.media_edits import (
     validate_rotate_90,
 )
 from dinkster_values.media_work import check_media_work
+from dinkster_values.registry import InvalidRenditionRequest
 from dinkster_values.storage import image_input
 from dinkster_values.transport_stream import transport_frames
 from dinkster_values.video_edits import (
@@ -1160,7 +1161,7 @@ def iter_video_pixels(obj: object) -> Generator[tuple[Fraction, Any]]:
 
 
 def select_video_pixels(
-    value: Mapping[str, object], target: int | None, time: Fraction | None
+    value: Mapping[str, object], target: int | None, time: Fraction | None, offset: int = 0
 ) -> tuple[int, Fraction, Any] | None:
     """Keep the selected decoded picture until its presentation interval is known."""
     import numpy as np
@@ -1175,16 +1176,38 @@ def select_video_pixels(
         stream = _video_frames(plan, transform_pixels=False)
     else:
         stream = iter_video_pixels(value)
-    selected = None
+    selected = previous = None
+    base = None
+    destination = None
     with closing(stream) as frames:
         for index, (timestamp, item) in enumerate(frames):
             check_media_work()
-            if time is not None and float(timestamp) > float(time) and selected is not None:
-                break
+            if base is None:
+                if time is not None and float(timestamp) > float(time) and selected is not None:
+                    base = selected[0]
+                elif target is not None and index == target:
+                    base = target
+                if base is not None:
+                    destination = max(0, base + offset)
+                    if selected is not None and destination <= selected[0]:
+                        break
+            previous = selected
             selected = (index, timestamp, item if encoded or convert is not None else item.copy())
-            if target is not None and index >= target:
+            if destination is not None and index >= destination:
                 break
     check_media_work()
+    if selected is not None:
+        if target is not None and base is None:
+            raise InvalidRenditionRequest("frame is outside the video's source frames")
+        destination = max(0, (selected[0] if base is None else base) + offset)
+        if destination < selected[0]:
+            if previous is not None and previous[0] == destination:
+                selected = previous
+            else:
+                # Large reverse shifts need another bounded scan, not an
+                # offset-sized array of native frames. Adjacent steps use the
+                # previous picture retained by this request only.
+                return select_video_pixels(value, destination, None)
     if (not encoded and convert is None) or selected is None:
         return selected
     index, timestamp, frame = selected

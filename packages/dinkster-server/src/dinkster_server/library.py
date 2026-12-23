@@ -2057,8 +2057,18 @@ async def handle_asset_video(
     selector = query.frame
     if query.quality is not None and (selector is None or query.quality != "source"):
         return _json_error(400, "source quality requires a video frame")
+    if query.offset is not None and selector is None:
+        return _json_error(400, "offset requires a video frame")
     try:
-        frame = None if selector is None else normalize_frame({"frame": selector}, {})["frame"]
+        parameters: Mapping[str, str] = (
+            normalize_frame(
+                {"frame": selector, "offset": query.offset if query.offset is not None else "0"}, {}
+            )
+            if selector is not None
+            else {}
+        )
+        frame = parameters.get("frame")
+        offset = int(parameters.get("offset", "0"))
     except InvalidRenditionRequest as error:
         return _json_error(400, str(error))
     edits: list[dict[str, object]] = []
@@ -2084,14 +2094,6 @@ async def handle_asset_video(
     if path is None:
         return _json_error(404, "asset not held here")
     try:
-        if frame is not None and not frame.endswith("s") and not edits:
-            metadata = await asyncio.to_thread(library.metadata, digest)
-            facts = metadata.get("facts") if metadata is not None else None
-            count = (
-                cast(dict[str, object], facts).get("frames") if isinstance(facts, dict) else None
-            )
-            if not isinstance(count, int) or int(frame) >= count:
-                return _json_error(400, "frame is outside the video's source frames")
         streaming = edits and frame is None and request.headers.get("Accept") == FRAGMENTED
         if query.playback is not None or (
             streaming and request.headers.get("Prefer") == "indexed-video"
@@ -2153,6 +2155,7 @@ async def handle_asset_video(
                         library.vault.root / "video-renditions",
                         frame,
                         edits,
+                        offset=offset,
                         source_frame=query.quality == "source",
                     )
                 )
@@ -2160,14 +2163,20 @@ async def handle_asset_video(
         rendition = await read_media(
             request,
             library.video_reads,
-            json.dumps([digest, frame, edits, query.quality], sort_keys=True, allow_nan=False),
+            json.dumps(
+                [digest, frame, offset, edits, query.quality], sort_keys=True, allow_nan=False
+            ),
             render,
         )
+    except InvalidRenditionRequest as error:
+        return _json_error(400, str(error))
     except (AssetIntegrityError, ContentMismatch):
         return _json_error(409, "asset content no longer matches its digest")
     except (ImportError, OSError, ValueError, RenditionUnavailable):
         return _json_error(422, "video picture could not be decoded")
     variant = f"source-{frame}" if query.quality else frame or "preview"
+    if offset:
+        variant += f"-by{offset}"
     etag = f'"{digest}-video-v2-{variant}"'
     if edits:
         hasher = new_hasher()
