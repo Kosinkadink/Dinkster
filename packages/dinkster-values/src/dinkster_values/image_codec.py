@@ -1435,21 +1435,6 @@ def _png_chunk(tag: bytes, data: bytes) -> bytes:
     return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
 
 
-def _stored_zlib(data: bytes) -> bytes:
-    result = bytearray(b"\x78\x01")
-    if not data:
-        result.extend(b"\x01\x00\x00\xff\xff")
-    for offset in range(0, len(data), 65_535):
-        block = data[offset : offset + 65_535]
-        final = offset + len(block) == len(data)
-        length = len(block)
-        result.append(1 if final else 0)
-        result.extend(struct.pack("<HH", length, length ^ 0xFFFF))
-        result.extend(block)
-    result.extend(struct.pack(">I", zlib.adler32(data)))
-    return bytes(result)
-
-
 def encode_canonical_png(pixels: bytes, *, width: int, height: int, color_type: int) -> bytes:
     """Encode packed 8-bit pixels in the canonical dependency-free PNG container."""
     channels = {0: 1, 2: 3, 4: 2, 6: 4}.get(color_type)
@@ -1458,16 +1443,48 @@ def encode_canonical_png(pixels: bytes, *, width: int, height: int, color_type: 
     row_size = width * channels
     if len(pixels) != row_size * height:
         raise ValueError("canonical PNG pixel payload has the wrong size")
-    scanlines = b"".join(
-        b"\0" + pixels[offset : offset + row_size] for offset in range(0, len(pixels), row_size)
-    )
+    scanline_size = (row_size + 1) * height
     header = struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0)
-    return (
-        b"\x89PNG\r\n\x1a\n"
-        + _png_chunk(b"IHDR", header)
-        + _png_chunk(b"IDAT", _stored_zlib(scanlines))
-        + _png_chunk(b"IEND", b"")
-    )
+    output = io.BytesIO()
+    output.write(b"\x89PNG\r\n\x1a\n")
+    output.write(_png_chunk(b"IHDR", header))
+    blocks = (scanline_size + 65_534) // 65_535
+    output.write(struct.pack(">I", 2 + scanline_size + 5 * blocks + 4))
+    output.write(b"IDAT")
+    checksum = zlib.crc32(b"IDAT")
+
+    def write(data: bytes | bytearray | memoryview) -> None:
+        nonlocal checksum
+        output.write(data)
+        checksum = zlib.crc32(data, checksum)
+
+    # Insert filter bytes within each bounded stored block, preserving canonical
+    # boundaries without complete scanline, zlib and PNG-chunk intermediates.
+    write(b"\x78\x01")
+    view = memoryview(pixels)
+    adler = 1
+    for offset in range(0, scanline_size, 65_535):
+        end = min(offset + 65_535, scanline_size)
+        position = offset
+        block = bytearray()
+        while position < end:
+            row, column = divmod(position, row_size + 1)
+            if column == 0:
+                block.append(0)
+                position += 1
+            else:
+                count = min(end - position, row_size + 1 - column)
+                start = row * row_size + column - 1
+                block.extend(view[start : start + count])
+                position += count
+        length = end - offset
+        write(struct.pack("<BHH", int(end == scanline_size), length, length ^ 0xFFFF))
+        write(block)
+        adler = zlib.adler32(block, adler)
+    write(struct.pack(">I", adler))
+    output.write(struct.pack(">I", checksum))
+    output.write(_png_chunk(b"IEND", b""))
+    return output.getvalue()
 
 
 def normalize_image_png_request(
