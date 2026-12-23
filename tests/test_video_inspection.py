@@ -222,7 +222,8 @@ def test_inspection_large_components_keep_pixels_without_copying_the_whole_video
         mapping.close()
 
 
-def test_inspection_full_size_png_keeps_room_after_decoding_history(tmp_path):
+@pytest.mark.parametrize("scaled", [False, True])
+def test_inspection_full_size_png_keeps_room_after_decoding_history(tmp_path, scaled):
     import av
 
     pixels = np.random.default_rng(2878).integers(0, 256, (4, 1280, 2048, 3), dtype=np.uint8)
@@ -243,10 +244,12 @@ def test_inspection_full_size_png_keeps_room_after_decoding_history(tmp_path):
         writer.write(data)
         writer.commit()
     value = video_from_source(AssetRef(digest, "noise.mkv", len(data), resolver=vault))
+    if scaled:
+        value = edit_video(value, {"scale": {"width": 2048, "height": 1280}})
     with closing(FrameInspection()) as inspection:
         # Native look-behind pictures must leave room for a near-limit PNG in
         # the same contained child, including after continuation and reversal.
-        for index in (2, 3, 2):
+        for index in (0, 1, 2, 3, 2):
             result = inspection.inspect(value, {"frame": str(index)}, source=True)
             assert result is not None and result.frame_index == index
             with Image.open(io.BytesIO(result.data)) as image:

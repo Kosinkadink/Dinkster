@@ -41,6 +41,7 @@ from .media_edits import (
     MEDIA_INTERPRETER_VERSION,
     MEDIA_RECIPE_VERSION,
 )
+from .media_work import check_media_work
 from .model import stable_hash
 from .registry import BufferEncoding, InvalidRenditionRequest
 from .resources import COST_META_KEY
@@ -1533,14 +1534,17 @@ def render_image_png(obj: object, parameters: Mapping[str, str] | None = None) -
         color_type = 6  # RGBA
     else:
         raise ValueError(f"cannot render shape {array.shape} as PNG")
-    scaled = np.clip(array, 0.0, 1.0)
-    np.multiply(scaled, 255.0, out=scaled)
-    np.rint(scaled, out=scaled)
-    pixels = scaled.astype(np.uint8)
-    del scaled
-    height, width = pixels.shape[0], pixels.shape[1]
+    height, width = array.shape[0], array.shape[1]
     if height < 1 or width < 1:
         raise ValueError(f"cannot render shape {array.shape} as PNG")
+    pixels = np.empty(array.shape, dtype=np.uint8)
+    rows = max(1, 256 * 1024 // array[0].nbytes)
+    for start in range(0, height, rows):
+        check_media_work()
+        scaled = np.clip(array[start : start + rows], 0.0, 1.0)
+        np.multiply(scaled, 255.0, out=scaled)
+        np.rint(scaled, out=scaled)
+        pixels[start : start + rows] = scaled
     return encode_canonical_png(pixels.tobytes(), width=width, height=height, color_type=color_type)
 
 
