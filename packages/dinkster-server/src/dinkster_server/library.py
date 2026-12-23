@@ -2197,11 +2197,11 @@ async def handle_asset_video(
     variant = f"source-{frame}" if query.quality else frame or "preview"
     if offset:
         variant += f"-by{offset}"
-    etag = f'"{digest}-video-v2-{variant}"'
+    etag = f'"{digest}-video-v3-{variant}"'
     if edits:
         hasher = new_hasher()
         hasher.update(json.dumps(edits, sort_keys=True, allow_nan=False).encode())
-        etag = f'"{digest}-video-v2-{variant}-edited-{hasher.hexdigest()}"'
+        etag = f'"{digest}-video-v3-{variant}-edited-{hasher.hexdigest()}"'
     headers = {
         "ETag": etag,
         "Cache-Control": "private, max-age=31536000, immutable",
