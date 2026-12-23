@@ -191,7 +191,10 @@ def test_inspection_large_components_keep_pixels_without_copying_the_whole_video
             prefix = len(b"DINKSTER-VIDEO\x02")
             size = struct.unpack_from("<Q", data, prefix)[0]
             header = json.loads(data[prefix + 8 : prefix + 8 + size])
-            compact = encode_image_array_compact(value["components"]["images"])
+            assert isinstance(value, dict)
+            components = value["components"]
+            assert isinstance(components, dict)
+            compact = encode_image_array_compact(components["images"])
             assert len(header["chunks"]) == 1
             header["chunks"] = [len(compact)]
             wire = json.dumps(header, separators=(",", ":")).encode()
@@ -289,7 +292,10 @@ def test_inspection_video_image_recipe_keeps_portable_metadata_and_pixels(compac
         source = video_from_source(output.getvalue())
         source = edit_video(source, {"concat": [source] * (clips - 1)})
     source = edit_video(source, {"flip": {"horizontal": True, "vertical": False}})
-    count = source["probe"]["frame_count"] * clips
+    assert isinstance(source, dict)
+    probe = source["probe"]
+    assert isinstance(probe, dict)
+    count = probe["frame_count"] * clips
     images = EditedImage(VideoRecipeSource(source, count))
     value = assemble_video(images, fps=30)
     parameters = {"frame": str(count - 2)}
@@ -336,7 +342,10 @@ def test_inspection_compact_recipe_releases_mapping_without_cyclic_collection():
     from dinkster_values.video_codec import decode_video, encode_video
 
     source = video_from_source(_source(patterned=True))
-    images = EditedImage(VideoRecipeSource(source, source["probe"]["frame_count"]))
+    assert isinstance(source, dict)
+    probe = source["probe"]
+    assert isinstance(probe, dict)
+    images = EditedImage(VideoRecipeSource(source, probe["frame_count"]))
     data = encode_video(assemble_video(images, fps=30))
     prefix = len(b"DINKSTER-VIDEO\x02")
     size = struct.unpack_from("<Q", data, prefix)[0]

@@ -45,6 +45,7 @@ from dinkster_server.library import (
     handle_media_upload,
     require_asset_read,
 )
+from dinkster_server.media_reads import read_media
 from dinkster_server.routes.assets import UploadQuery
 from dinkster_store.http_endpoints import EndpointError, StreamBody
 from dinkster_values import TypeRegistry, register_core_types
@@ -2682,10 +2683,9 @@ def test_video_frame_completion_rechecks_each_readers_grant(tmp_path, monkeypatc
     from tests.test_video_runtime import _source
 
     completed, release = threading.Barrier(3), threading.Event()
-    read = server_library.read_media
 
     async def hold_completion(*args, **kwargs):
-        result = await read(*args, **kwargs)
+        result = await read_media(*args, **kwargs)
         if isinstance(result, Rendition) and result.kind == "frame":
             await asyncio.to_thread(completed.wait, 10)
             assert await asyncio.to_thread(release.wait, 10)
@@ -2753,7 +2753,6 @@ def test_pending_video_readers_share_asset_value_admission(tmp_path, monkeypatch
         release, full, departed = asyncio.Event(), asyncio.Event(), asyncio.Event()
         replaced = asyncio.Event()
         entered = 0
-        original_read = server_app.read_media
 
         async def held_read(request, pending, key, render, **kwargs):
             nonlocal entered
@@ -2768,7 +2767,7 @@ def test_pending_video_readers_share_asset_value_admission(tmp_path, monkeypatch
                 return await render()
 
             try:
-                return await original_read(request, pending, key, held_render, **kwargs)
+                return await read_media(request, pending, key, held_render, **kwargs)
             finally:
                 departed.set()
 
@@ -2783,7 +2782,7 @@ def test_pending_video_readers_share_asset_value_admission(tmp_path, monkeypatch
             )
             assert response.status == 201, await response.text()
             digest = (await response.json())["asset"]["digest"]
-            state = client.server.app[server_app.STATE_KEY]
+            state = cast(TestServer, client.server).app[server_app.STATE_KEY]
             register_video_value_type(state.engine.registry, VIDEO_TYPE)
             value = state.engine.registry.wrap(
                 VIDEO_TYPE, assemble_video(np.full((2, 16, 32, 3), 173, np.uint8), fps=30)
@@ -2873,7 +2872,7 @@ def test_video_value_completion_rechecks_job_permission(
             )
             await client.start_server()
         try:
-            app = client.server.app
+            app = cast(TestServer, client.server).app
             state = app[server_app.STATE_KEY]
             register_video_value_type(state.engine.registry, VIDEO_TYPE)
             value = state.engine.registry.wrap(
@@ -2908,10 +2907,9 @@ def test_video_value_completion_rechecks_job_permission(
 
                 monkeypatch.setattr(state, "cached_rendition", revoke_after_lookup)
             else:
-                original_read = server_app.read_media
 
                 async def revoke_after_render(*args, **kwargs):
-                    result = await original_read(*args, **kwargs)
+                    result = await read_media(*args, **kwargs)
                     app[PRINCIPAL_PERMISSIONS_KEY].update("reader", {"read": False})
                     return result
 
@@ -2949,12 +2947,8 @@ def test_video_value_handler_cancellation_settles_shared_source_reads(
             cleaning.set()
             assert release.wait(10)
 
-    original_read = server_app.read_media
-
     async def slow_read(request, pending, key, _produce, **kwargs):
-        return await original_read(
-            request, pending, key, lambda: run_owned_thread(render), **kwargs
-        )
+        return await read_media(request, pending, key, lambda: run_owned_thread(render), **kwargs)
 
     monkeypatch.setattr(server_app, "read_media", slow_read)
 
@@ -2966,7 +2960,7 @@ def test_video_value_handler_cancellation_settles_shared_source_reads(
             await client.start_server()
         handlers = []
         requests = []
-        original_handler = execution.handle_value
+        original_handler = server_app.handle_value
 
         async def capture(request, **kwargs):
             handlers.append(asyncio.current_task())
@@ -2974,7 +2968,7 @@ def test_video_value_handler_cancellation_settles_shared_source_reads(
 
         monkeypatch.setattr(execution, "handle_value", capture)
         try:
-            state = client.server.app[server_app.STATE_KEY]
+            state = cast(TestServer, client.server).app[server_app.STATE_KEY]
             register_video_value_type(state.engine.registry, VIDEO_TYPE)
             value = state.engine.registry.wrap(
                 VIDEO_TYPE, assemble_video(np.full((2, 16, 32, 3), 173, np.uint8), fps=30)
