@@ -950,6 +950,12 @@ def parse_arguments(system: str, argv: Sequence[str] | None = None) -> argparse.
         metavar="NODE_ID=TOTAL",
         help="time steps from this node's progress ticks that count to TOTAL",
     )
+    parser.add_argument(
+        "--ram-qualified-rolling-limit",
+        action="store_true",
+        help="diagnostic: stop on pages written out by whether RAM was short; "
+        "the report does not validate",
+    )
     parser.add_argument("--offline-check", action="store_true")
     args = parser.parse_args(argv)
     args.system = system
@@ -1154,6 +1160,7 @@ def main(system: str, argv: Sequence[str] | None = None) -> int:
             args.output / "memory.jsonl",
             args.gpu_uuid,
             functools.partial(job_outstanding, report),
+            args.ram_qualified_rolling_limit,
         )
         sampler.start()
         mounts = wait_ready(args, server, base)
