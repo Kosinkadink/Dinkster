@@ -1318,9 +1318,13 @@ def main(system: str, argv: Sequence[str] | None = None) -> int:
                     if not report["memory"]["cleanup_verified"]:
                         report["errors"].append("memory sampler still running; retain GPU claim")
             finally:
-                if observer is not None:
-                    observer.close()
-                save(args.output / "report.json", report)
+                try:
+                    if observer is not None:
+                        observer.close()
+                except Exception as error:
+                    report["errors"].append(f"observer cleanup: {type(error).__name__}: {error}")
+                finally:
+                    save(args.output / "report.json", report)
     if not report["errors"] and report["cleanup_verified"]:
         # Reading the inputs again fills RAM the server would have to give up, so it
         # waits until the server is gone and the sampler has stopped; a sampler still
