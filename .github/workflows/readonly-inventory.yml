@@ -1,20 +1,20 @@
-name: Read-only publication inventory
+name: Read-only publication candidate export
 on:
   push:
-    branches: [readonly-inventory-2864]
+    branches: [readonly-candidates-2864]
 permissions:
   contents: read
 jobs:
   inventory:
     if: >-
       github.repository == 'Kosinkadink/Dinkster' && github.event.created &&
-      github.ref == 'refs/heads/readonly-inventory-2864' && github.run_attempt == '1'
+      github.ref == 'refs/heads/readonly-candidates-2864' && github.run_attempt == '1'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: d34f1225dbbf7d1b6f608c59542b5f3980cd3c79
+          ref: cad39888dcab79966c0c944907b2682b1ddddafd
           persist-credentials: false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -28,15 +28,24 @@ jobs:
           python-version: '3.12.12'
           enable-cache: false
       - run: |
-          test "$(git rev-parse HEAD)" = d34f1225dbbf7d1b6f608c59542b5f3980cd3c79
+          test "$(git rev-parse HEAD)" = cad39888dcab79966c0c944907b2682b1ddddafd
           test "$(git -C .release/retention rev-parse HEAD)" = a1410777f3c586265648cf5f2f744c1728b7e30c
           uv sync --locked --only-group release-publication
-      - name: Count objects and evaluate retention without acquiring a lock
+      - name: Export exact candidates and evidence without acquiring a lock
         env:
+          INVENTORY_SOURCE_SHA: cad39888dcab79966c0c944907b2682b1ddddafd
           GH_TOKEN: ${{ github.token }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
           R2_BUCKET: ${{ vars.R2_BUCKET }}
           R2_PUBLIC_BASE_URL: https://releases.dinkster.org
-        run: .venv/bin/python -IBu scripts/readonly_inventory.py
+        run: .venv/bin/python -IBu scripts/readonly_inventory.py --output readonly-candidates.json
+      - name: Upload review evidence even when drift blocks candidates
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: readonly-candidates-${{ github.run_id }}
+          path: readonly-candidates.json
+          if-no-files-found: error
+          retention-days: 14
