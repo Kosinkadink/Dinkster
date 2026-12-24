@@ -1,7 +1,7 @@
 name: Prune the reviewed obsolete mirror objects
 on:
   push:
-    branches: [obsolete-mirrors-2687639cfd9bfa00]
+    branches: [obsolete-mirrors-2687639cfd9bfa00-256e4843]
 permissions:
   contents: read
   pull-requests: read
@@ -9,13 +9,13 @@ jobs:
   inventory:
     if: >-
       github.repository == 'Kosinkadink/Dinkster' && github.event.created &&
-      github.ref == 'refs/heads/obsolete-mirrors-2687639cfd9bfa00' && github.run_attempt == '1'
+      github.ref == 'refs/heads/obsolete-mirrors-2687639cfd9bfa00-256e4843' && github.run_attempt == '1'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: 33bc1370a81a07357451815fc9c2ab3ac174c78f
+          ref: 256e4843bcfdf0c15229bef32135e627ff42619f
           persist-credentials: false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -29,12 +29,12 @@ jobs:
           python-version: '3.12.12'
           enable-cache: false
       - run: |
-          test "$(git rev-parse HEAD)" = 33bc1370a81a07357451815fc9c2ab3ac174c78f
+          test "$(git rev-parse HEAD)" = 256e4843bcfdf0c15229bef32135e627ff42619f
           test "$(git -C .release/retention rev-parse HEAD)" = 3e505bfcef03fa8b263ff92dd06a920ac028f6ed
           uv sync --locked --only-group release-publication
       - name: Revalidate and remove reviewed mirror objects under the publisher lock
         env:
-          INVENTORY_SOURCE_SHA: 33bc1370a81a07357451815fc9c2ab3ac174c78f
+          INVENTORY_SOURCE_SHA: 256e4843bcfdf0c15229bef32135e627ff42619f
           GH_TOKEN: ${{ github.token }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
