@@ -4560,6 +4560,75 @@ def test_named_engine_requires_port_and_invalid_assignment_does_not_mutate(tmp_p
     assert not (tmp_path / ".lock").exists()
 
 
+@pytest.mark.parametrize("channel", ["stable", "nightly"])
+def test_channel_install_and_forward_update_refuse_the_other_signer_without_activation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, channel: str
+):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from dinkster_supervisor import environment_channel_signatures as signatures
+
+    from tests.fixtures.environments.build import KEY, KEYS, build
+
+    fixture = build(tmp_path / "fixture", "fixture-cpu", free_port())
+    mirror, root, store = (Path(fixture[name]) for name in ("mirror", "root", "store"))
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("DINKSTER_LIBRARY_ROOT", str(tmp_path / "library"))
+    other = Ed25519PrivateKey.generate()
+    public = other.public_key().public_bytes_raw()
+    other_keys = {"sha256:" + hashlib.sha256(public).hexdigest(): public}
+    monkeypatch.setattr(signatures, "CHANNEL_KEYS", KEYS if channel == "stable" else other_keys)
+    monkeypatch.setattr(
+        signatures, "NIGHTLY_CHANNEL_KEYS", KEYS if channel == "nightly" else other_keys
+    )
+    path = mirror / "channels" / f"{channel}.json"
+    initial = read_channel(path)
+    arguments = (
+        "setup",
+        "--channel",
+        channel,
+        "--mirror",
+        str(mirror),
+        "--variant",
+        "fixture-cpu",
+        "--data",
+        str(store),
+        "--port",
+        str(fixture["port"]),
+        "--yes",
+    )
+    path.write_bytes(signatures.sign_channel(initial, channel, other))
+    code, denied = _run(root, *arguments)
+    assert code == 1 and "valid trusted channel" in denied["error"]
+    assert not root.exists() and not store.exists()
+    path.write_bytes(signatures.sign_channel(initial, channel, KEY))
+    try:
+        code, installed = _run(root, *arguments)
+        assert code == 0 and installed["current"] == 1, installed
+        previous = (root / "current").read_bytes(), (root / "environment.json").read_bytes()
+        updated = read_channel(Path(fixture["updatedChannel"]), "nightly")
+        updated["channel"] = channel
+        path.write_bytes(signatures.sign_channel(updated, channel, other))
+        code, denied = _run(root, "update", "--yes")
+        assert code == 1 and "valid trusted channel" in denied["error"]
+        assert (
+            (root / "current").read_bytes(),
+            (root / "environment.json").read_bytes(),
+        ) == previous
+        assert not (root / "builds/2").exists()
+        path.write_bytes(signatures.sign_channel(updated, channel, KEY))
+        code, advanced = _run(root, "update", "--yes")
+        assert code == 0 and advanced["current"] == 2, advanced
+        python = root / "builds/2/python" / ("python.exe" if os.name == "nt" else "bin/python3")
+        value = subprocess.check_output(
+            [str(python), "-I", "-c", "import fixture_engine; print(fixture_engine.VALUE)"],
+            text=True,
+        )
+        assert value.strip() == "59"
+    finally:
+        _run(root, "stop", "--yes")
+
+
 def test_confirmed_offline_setup_update_rollback_and_busy_refusal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

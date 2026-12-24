@@ -316,6 +316,41 @@ def test_rejects_redirect_to_non_tls_external_origin(tmp_path: Path) -> None:
     assert not (tmp_path / "artifact.bin").exists()
 
 
+@pytest.mark.parametrize(
+    "origin", ["https://releases.dinkster.org", "https://nightly.dinkster.org"]
+)
+@pytest.mark.parametrize("metadata", [False, True])
+def test_channel_mirrors_refuse_redirects_before_contacting_another_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, origin: str, metadata: bool
+) -> None:
+    import io
+    from email.message import Message
+    from urllib.request import HTTPSHandler
+    from urllib.response import addinfourl
+
+    class Response(addinfourl):
+        msg: str
+
+    requests = []
+
+    def redirected(_handler, request):
+        requests.append(request.full_url)
+        headers = Message()
+        headers["Location"] = "https://other.example/artifact.bin"
+        response = Response(io.BytesIO(), headers, request.full_url, 302)
+        response.msg = "Found"
+        return response
+
+    monkeypatch.setattr(HTTPSHandler, "https_open", redirected)
+    with pytest.raises(DownloadError, match="channel mirrors cannot redirect"):
+        if metadata:
+            read_metadata(origin, "channels/stable.json")
+        else:
+            fetch_artifact((origin,), "artifact.bin", tmp_path / "artifact.bin", digest(b"data"), 4)
+    assert len(requests) == 1
+    assert not (tmp_path / "artifact.bin").exists()
+
+
 def test_accepts_integrity_checked_signed_query_redirect(tmp_path: Path) -> None:
     data = b"artifact bytes remain authoritative after a signed redirect"
     destination = tmp_path / "artifact.bin"

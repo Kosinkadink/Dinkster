@@ -59,6 +59,27 @@ def test_channel_signatures_cover_received_fields_and_do_not_mutate_selection():
         verify_channel(independent, "nightly")
 
 
+def test_channel_pins_are_independent_and_missing_nightly_pin_fails_closed(monkeypatch):
+    from dinkster_supervisor import environment_channel_signatures as signatures
+
+    stable, nightly = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
+    _, stable_keys = _signed(_payload(), stable)
+    _, nightly_keys = _signed(_payload(), nightly)
+    monkeypatch.setattr(signatures, "CHANNEL_KEYS", stable_keys)
+    monkeypatch.setattr(signatures, "NIGHTLY_CHANNEL_KEYS", nightly_keys)
+    for channel, authorized, other in (("stable", stable, nightly), ("nightly", nightly, stable)):
+        payload = {**_payload(), "channel": channel}
+        accepted = sign_channel(payload, channel, authorized)
+        assert verify_channel(accepted, channel) == payload
+        with pytest.raises(EnvironmentError):
+            verify_channel(sign_channel(payload, channel, other), channel)
+    monkeypatch.setattr(signatures, "NIGHTLY_CHANNEL_KEYS", {})
+    for name in ("DINKSTER_CHANNEL_PUBLIC_KEY", "DINKSTER_TEST_CHANNEL_PUBLIC_KEY"):
+        monkeypatch.setenv(name, nightly.public_key().public_bytes_raw().hex())
+    with pytest.raises(EnvironmentError):
+        verify_channel(sign_channel(_payload(), "nightly", nightly), "nightly")
+
+
 @pytest.mark.parametrize(
     "attack",
     [

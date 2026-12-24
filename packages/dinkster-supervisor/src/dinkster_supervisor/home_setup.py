@@ -21,6 +21,7 @@ from dinkster_store.http_endpoints import EndpointError
 from packaging.version import Version
 
 from .environment_artifacts import discover
+from .environment_channel_signatures import CHANNEL_ORIGINS
 from .environment_hardware import (
     detect_graphics_cards,
     hardware_selection,
@@ -42,7 +43,7 @@ from .home_context import installation_context, resolve_installation_root
 from .home_sources import development_arguments, move_facts, refusal
 from .routes.setup import Operation, SetupQuery
 
-RELEASE_MIRROR = "https://releases.dinkster.org"
+RELEASE_MIRROR = CHANNEL_ORIGINS["stable"]
 
 
 class SetupRefused(ValueError):
@@ -78,10 +79,12 @@ async def environment_command(root: Path, *arguments: str) -> dict[str, object]:
     ]
     if context is not None:
         command = context.environment_command("--root", str(root), *arguments)
+    if arguments[0] in {"setup", "update"} and "--channel" in arguments:
+        channel = arguments[arguments.index("--channel") + 1]
+        command.extend(("--mirror", CHANNEL_ORIGINS[channel]))
     launching = asyncio.create_task(
         asyncio.create_subprocess_exec(
             *command,
-            *(("--mirror", RELEASE_MIRROR) if arguments[0] in {"setup", "update"} else ()),
             "--json",
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
@@ -204,7 +207,7 @@ def setup_facts(
     if refusal is not None and refusal["code"] != "library-held":
         return facts
     try:
-        catalog = discover((RELEASE_MIRROR,), channel)
+        catalog = discover((CHANNEL_ORIGINS[channel],), channel)
     except (OSError, ValueError) as exc:
         facts["refusal"] = refusal or {
             "code": "build-unavailable",
@@ -281,7 +284,7 @@ def update_facts(root: Path) -> dict[str, object]:
         or not isinstance(variant, str)
     ):
         raise SetupRefused("update-unavailable", "The installation selection is unreadable.")
-    catalog = discover((RELEASE_MIRROR,), channel)
+    catalog = discover((CHANNEL_ORIGINS[channel],), channel)
     if variant not in catalog.bases:
         raise SetupRefused("update-unavailable", "The channel does not offer this build.")
     if identity != update_selection_identity(root):

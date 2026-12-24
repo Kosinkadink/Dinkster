@@ -24,7 +24,7 @@ from packaging.utils import InvalidWheelFilename, canonicalize_name, parse_wheel
 from packaging.version import Version
 
 from .environment_archives import extract_base
-from .environment_channel_signatures import verify_channel
+from .environment_channel_signatures import CHANNEL_ORIGINS, channel_mirrors, verify_channel
 from .environment_constraints import effective_constraints, validate_base_requirements
 from .environment_downloads import STAGING_ROOT, fetch_artifact, read_metadata
 from .environment_frontend import (
@@ -410,16 +410,15 @@ def _channel_cache(store: Path, mirrors: tuple[str, ...], channel_name: str) -> 
     return store / "metadata" / "channels" / identity / f"{channel_name}.json"
 
 
-def discover(
+def discover_channel(
     mirrors: tuple[str, ...],
     channel_name: str,
     *,
     store: Path | None = None,
     offline: bool = False,
-) -> EnvironmentCatalog:
-    """Read channel and exact manifests without creating project or store files."""
-    if channel_name not in {"stable", "nightly"}:
-        raise EnvironmentError("channel must be stable or nightly")
+) -> tuple[dict[str, object], Channel, bytes, bool]:
+    """Authenticate a channel without acquiring its engine, bases or native tools."""
+    mirrors = channel_mirrors(mirrors, channel_name)
     document: dict[str, object] | None = None
     channel: Channel | None = None
     cached_channel = False
@@ -427,11 +426,14 @@ def discover(
     for mirror in () if offline else mirrors:
         try:
             envelope = read_metadata(mirror, f"channels/{channel_name}.json")
+        except (OSError, ValueError, HTTPException):
+            continue
+        try:
             document = verify_channel(envelope, channel_name)
             channel = Channel.parse(document)
             break
-        except (OSError, ValueError, HTTPException):
-            continue
+        except ValueError as exc:
+            raise EnvironmentError("no mirror supplied a valid trusted channel") from exc
     if channel is None and store is not None:
         cached = _channel_cache(store, mirrors, channel_name)
         try:
@@ -447,6 +449,30 @@ def discover(
             if offline
             else "no mirror supplied a valid trusted channel"
         )
+    assert envelope is not None
+    return document, channel, envelope, cached_channel
+
+
+def discover(
+    mirrors: tuple[str, ...],
+    channel_name: str,
+    *,
+    store: Path | None = None,
+    offline: bool = False,
+) -> EnvironmentCatalog:
+    """Read channel and exact manifests without creating project or store files."""
+    mirrors = channel_mirrors(mirrors, channel_name)
+    document, channel, envelope, cached_channel = discover_channel(
+        mirrors, channel_name, store=store, offline=offline
+    )
+    if any(location.kind != "mirror" for location in channel.engine_locations):
+        raise EnvironmentError("channel engines require mirror-only locations")
+    if any(
+        location.kind != "mirror"
+        for _, locations in channel.base_locations
+        for location in locations
+    ):
+        raise EnvironmentError("channel bases require mirror-only locations")
     errors: list[str] = []
     engine = None
     engine_sources: tuple[str, ...] = ()
@@ -462,13 +488,37 @@ def discover(
     if engine is not None:
         if engine["version"] != channel.engine_version:
             raise EnvironmentError("engine manifest version disagrees with channel")
-        select_frontend(engine, document)
+        frontend = select_frontend(engine, document)
+        if channel_name == "stable" and (
+            any(
+                str(row.get("url", "")).startswith(STAGING_ROOT + "/")
+                for row in artifact_rows(engine["artifacts"], "name")
+            )
+            or (frontend is not None and str(frontend["url"]).startswith(STAGING_ROOT + "/"))
+        ):
+            raise EnvironmentError("Stable cannot consume Nightly development content")
+        if channel_name == "nightly":
+            if frontend is not None and not str(frontend["url"]).startswith(STAGING_ROOT + "/"):
+                raise EnvironmentError("Nightly frontend content must use its mirror")
+            for row in artifact_rows(engine["artifacts"], "name"):
+                if "url" in row and row["url"] != (
+                    f"{STAGING_ROOT}/objects/{row['sha256']}/{row['name']}"
+                ):
+                    raise EnvironmentError("Nightly engine content must use its mirror")
     bases: dict[str, dict[str, object]] = {}
     sources: dict[str, tuple[str, ...]] = {}
     for variant, locations in channel.base_locations:
         try:
             base, roots, _ = discover_manifest(
-                locations, mirrors, channel.base_for(variant), variant, store=store, offline=offline
+                locations,
+                tuple(
+                    mirror if Path(mirror).is_absolute() else CHANNEL_ORIGINS["stable"]
+                    for mirror in mirrors
+                ),
+                channel.base_for(variant),
+                variant,
+                store=store,
+                offline=offline,
             )
         except EnvironmentError as exc:
             if not offline:
@@ -952,7 +1002,8 @@ def acquire(
         sources = catalog.engine_sources
         if "url" in row:
             origin = cast("str", row["url"]).rsplit("/", 1)[0]
-            sources = (origin,) if origin.startswith(STAGING_ROOT + "/") else (origin, *sources)
+            if origin.startswith(STAGING_ROOT + "/"):
+                sources = (origin,)
         fetch_artifact(
             (str(destination.parent),) if offline else sources,
             name,

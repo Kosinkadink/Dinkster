@@ -32,6 +32,7 @@ from .environment_artifacts import (
     runtime_inputs,
     validate_manifest,
 )
+from .environment_channel_signatures import channel_mirrors
 from .environment_collection import (
     automatic_generation_collection,
     cleanup_collection,
@@ -566,7 +567,24 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
     variant = args.variant or (cast("str", settings["variant"]) if settings else None)
     if variant is None and sys.platform == "darwin" and machine().lower() == "arm64":
         variant = "mac-arm64"
-    mirrors = tuple(args.mirror or (cast("list[str]", settings["mirrors"]) if settings else ()))
+    mirrors = channel_mirrors(
+        tuple(
+            args.mirror
+            or (
+                cast("list[str]", settings["mirrors"])
+                if settings
+                and (
+                    channel == settings["channel"]
+                    or all(
+                        Path(mirror).is_absolute()
+                        for mirror in cast("list[str]", settings["mirrors"])
+                    )
+                )
+                else ()
+            )
+        ),
+        channel,
+    )
     package_index = args.package_index or (settings.get("packageIndex") if settings else None)
     port = (
         args.port
@@ -2572,7 +2590,7 @@ def argument_parser(operation: str | None = None) -> argparse.ArgumentParser:
     )
     catalog.add_argument("--gpu", action="append", default=[])
     tools = commands.add_parser("tools", help="acquire the channel's verified native tools ZIP")
-    tools.add_argument("--mirror", action="append", required=True)
+    tools.add_argument("--mirror", action="append", default=[])
     tools.add_argument("--channel", choices=("stable", "nightly"), default="nightly")
     status = commands.add_parser(
         "status", help="read configured environment and observed engine status"

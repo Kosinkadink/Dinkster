@@ -39,6 +39,9 @@ ROOT = Path(__file__).resolve().parents[1]
             "unsigned-channel",
             "tampered-channel",
             "wrong-channel",
+            "stable-signer",
+            "unprovisioned",
+            "foreign-tools",
         )
     ],
 )
@@ -57,7 +60,7 @@ def test_tools_cli_acquires_channel_publication_without_engine_payloads(
     public = key.public_key().public_bytes_raw()
     monkeypatch.setattr(
         environment_channel_signatures,
-        "CHANNEL_KEYS",
+        "NIGHTLY_CHANNEL_KEYS",
         {"sha256:" + hashlib.sha256(public).hexdigest(): public},
     )
     output, payloads = tools_publication
@@ -118,6 +121,27 @@ def test_tools_cli_acquires_channel_publication_without_engine_payloads(
         assert not destination.exists()
     if damage == "missing-pointer":
         del channel["tools"]
+        (mirror / "channels/nightly.json").write_bytes(
+            environment_channel_signatures.sign_channel(channel, "nightly", key)
+        )
+    elif damage == "unprovisioned":
+        monkeypatch.setattr(environment_channel_signatures, "NIGHTLY_CHANNEL_KEYS", {})
+    elif damage == "stable-signer":
+        stable = Ed25519PrivateKey.generate()
+        public = stable.public_key().public_bytes_raw()
+        monkeypatch.setattr(
+            environment_channel_signatures,
+            "CHANNEL_KEYS",
+            {"sha256:" + hashlib.sha256(public).hexdigest(): public},
+        )
+        (mirror / "channels/nightly.json").write_bytes(
+            environment_channel_signatures.sign_channel(channel, "nightly", stable)
+        )
+    elif damage == "foreign-tools":
+        channel["tools"].update(
+            release=f"https://releases.dinkster.org/tools/{label}",
+            manifest=f"https://releases.dinkster.org/tools/{label}/tools-manifest.json",
+        )
         (mirror / "channels/nightly.json").write_bytes(
             environment_channel_signatures.sign_channel(channel, "nightly", key)
         )
@@ -185,7 +209,7 @@ def test_tools_publication_authenticates_and_preserves_channel_selections(
     elif damage == "tampered":
         channel.write_bytes(channel.read_bytes().replace(b'"0.7.3"', b'"0.7.4"'))
     before = channel.read_bytes()
-    monkeypatch.setattr(environment_channel_signatures, "CHANNEL_KEYS", KEYS)
+    monkeypatch.setattr(environment_channel_signatures, "NIGHTLY_CHANNEL_KEYS", KEYS)
     for name, value in {
         "GITHUB_REPOSITORY": "Kosinkadink/Dinkster",
         "GITHUB_EVENT_NAME": "push",
@@ -495,6 +519,33 @@ def test_tools_archive_runs_from_relocated_path_without_host_tools(
         )
     )
     root = Path(fixture["root"])
+    refused = subprocess.run(
+        [
+            str(python),
+            "-I",
+            "-m",
+            "dinkster_supervisor.environment",
+            "--root",
+            str(root),
+            "catalog",
+            "--channel",
+            "nightly",
+            "--mirror",
+            fixture["mirror"],
+            "--json",
+        ],
+        env={
+            **environment,
+            "DINKSTER_TEST_CHANNEL_PUBLIC_KEY": next(iter(fixture["channelKeys"].values())),
+        },
+        cwd=tmp_path,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert refused.returncode == 1
+    assert "no mirror supplied a valid trusted channel" in json.loads(refused.stdout)["error"]
+    assert not root.exists()
     try:
         for operation, current, value in (("setup", 1, 41), ("update", 2, 59), ("rollback", 3, 41)):
             if operation == "update":
@@ -548,7 +599,7 @@ def test_tools_archive_runs_from_relocated_path_without_host_tools(
 
     from tests.fixtures.environments.build import KEYS, channel_json
 
-    monkeypatch.setattr(environment_channel_signatures, "CHANNEL_KEYS", KEYS)
+    monkeypatch.setattr(environment_channel_signatures, "NIGHTLY_CHANNEL_KEYS", KEYS)
     mirror = tmp_path / "tools mirror"
     _, _, channel = _mirror(mirror)
     publication = tmp_path / "new-tools"

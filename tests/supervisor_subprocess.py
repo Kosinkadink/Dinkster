@@ -513,6 +513,9 @@ def _main() -> None:
         environment_channel_signatures.CHANNEL_KEYS = {
             "sha256:" + hashlib.sha256(public).hexdigest(): public
         }
+        environment_channel_signatures.NIGHTLY_CHANNEL_KEYS = (
+            environment_channel_signatures.CHANNEL_KEYS
+        )
     if mode == "supervisor":
         trace_path = Path(location) / "child.stack"
         _trace_nested_commands(Path(location))

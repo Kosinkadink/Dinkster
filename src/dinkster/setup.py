@@ -20,6 +20,7 @@ from dinkster_assets import MountDef, dump_mounts, load_mounts, load_output_moun
 from dinkster_library import LibraryClient
 from dinkster_registry import InstallError
 from dinkster_store.primitives import replace_file
+from dinkster_supervisor.environment_channel_signatures import channel_mirrors
 from dinkster_workers.provision import ProvisionError
 
 from .project_folders import ProjectFolders
@@ -119,7 +120,7 @@ def _plan(args: argparse.Namespace) -> dict[str, object]:
         raise state.EnvironmentError("setup requires an explicit --variant")
     store = stores.select_store(root, args.data)
     channel = args.channel or "stable"
-    mirrors = tuple(args.mirror or ("https://releases.dinkster.org",))
+    mirrors = channel_mirrors(tuple(args.mirror or ()), channel)
     if args.frontend_version and args.offline:
         raise state.EnvironmentError("--frontend-version requires online release metadata")
     catalog = artifacts.discover(mirrors, channel, store=store, offline=args.offline)
@@ -395,7 +396,7 @@ def _apply(args: argparse.Namespace, approved: dict[str, object]) -> int:
             path = staging / (lock.execution_id + ".pack-lock.json")
             lock.write(path)
             command.extend(("--pack-lock", str(path)))
-        for mirror in args.mirror or ("https://releases.dinkster.org",):
+        for mirror in channel_mirrors(tuple(args.mirror or ()), cast("str", approved["channel"])):
             command.extend(("--mirror", mirror))
         for gpu in args.gpu:
             command.extend(("--gpu", gpu))

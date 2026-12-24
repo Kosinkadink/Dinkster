@@ -16,6 +16,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from dinkster_store.primitives import open_read, replace_file
 
+from .environment_channel_signatures import CHANNEL_ORIGINS
 from .environment_progress import preparation_progress
 from .limits import ENVIRONMENT_METADATA_LIMIT_BYTES, ENVIRONMENT_STREAM_CHUNK_BYTES
 
@@ -28,7 +29,7 @@ _REMOTE_ATTEMPTS = 3
 _METADATA_BUDGET_SECONDS = 120
 _ARTIFACT_BUDGET_SECONDS = 1800
 _SOCKET_TIMEOUT_SECONDS = 30
-STAGING_ROOT = "https://releases.dinkster.org/dev/v1"
+STAGING_ROOT = CHANNEL_ORIGINS["nightly"] + "/dev/v1"
 
 
 class DownloadError(ValueError):
@@ -49,8 +50,8 @@ class _SafeRedirects(HTTPRedirectHandler):
         headers: HTTPMessage,
         newurl: str,
     ) -> Request | None:
-        if req.full_url.startswith(STAGING_ROOT + "/"):
-            raise DownloadError("staged artifacts cannot redirect")
+        if any(req.full_url.startswith(origin + "/") for origin in CHANNEL_ORIGINS.values()):
+            raise DownloadError("channel mirrors cannot redirect")
         _validate_remote_url(newurl, allow_query=True)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 

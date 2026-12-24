@@ -79,6 +79,7 @@ def signed_channels(monkeypatch: pytest.MonkeyPatch) -> None:
     from tests.fixtures.environments.build import KEY, KEYS, PUBLIC
 
     monkeypatch.setattr(environment_channel_signatures, "CHANNEL_KEYS", KEYS)
+    monkeypatch.setattr(environment_channel_signatures, "NIGHTLY_CHANNEL_KEYS", KEYS)
     monkeypatch.setenv("DINKSTER_TEST_CHANNEL_PUBLIC_KEY", PUBLIC.hex())
     monkeypatch.setenv("DINKSTER_TEST_CHANNEL_SEED", KEY.private_bytes_raw().hex())
 
@@ -87,7 +88,8 @@ def signed_channels(monkeypatch: pytest.MonkeyPatch) -> None:
     run = subprocess.run
     client = (
         "from dinkster_supervisor import environment, environment_channel_signatures; "
-        f"environment_channel_signatures.CHANNEL_KEYS = {KEYS!r}; environment.main()"
+        f"environment_channel_signatures.CHANNEL_KEYS = {KEYS!r}; "
+        f"environment_channel_signatures.NIGHTLY_CHANNEL_KEYS = {KEYS!r}; environment.main()"
     )
 
     def signed_run(command, *args, **kwargs):

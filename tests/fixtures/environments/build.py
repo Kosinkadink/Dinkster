@@ -325,6 +325,7 @@ def build(output: Path, variant: str, port: int) -> dict:
     client = (
         "from dinkster_supervisor import environment, environment_channel_signatures; "
         f"environment_channel_signatures.CHANNEL_KEYS = {KEYS!r}; "
+        f"environment_channel_signatures.NIGHTLY_CHANNEL_KEYS = {KEYS!r}; "
         "environment.main()"
     )
     command = [sys.executable, "-c", client, "--root", str(root)]

@@ -69,6 +69,8 @@ def test_library_initialization_creates_default_mounts(tmp_path: Path) -> None:
         "decline",
         "nonterminal",
         "changed-lock",
+        "stable-signer",
+        "unprovisioned",
     ],
 )
 def test_setup_plan_uses_target_defaults_and_bound_locks_without_acquiring_payloads(
@@ -114,6 +116,21 @@ def test_setup_plan_uses_target_defaults_and_bound_locks_without_acquiring_paylo
         {"type": "mirror", "path": f"engine/{release}/release-manifest.json"}
     ]
     (mirror / "channels/nightly.json").write_bytes(channel_json(channel))
+    if mode in {"stable-signer", "unprovisioned"}:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from dinkster_supervisor import environment_channel_signatures as signatures
+
+        if mode == "unprovisioned":
+            monkeypatch.setattr(signatures, "NIGHTLY_CHANNEL_KEYS", {})
+        else:
+            stable = Ed25519PrivateKey.generate()
+            public = stable.public_key().public_bytes_raw()
+            monkeypatch.setattr(
+                signatures, "CHANNEL_KEYS", {"sha256:" + hashlib.sha256(public).hexdigest(): public}
+            )
+            (mirror / "channels/nightly.json").write_bytes(
+                signatures.sign_channel(channel, "nightly", stable)
+            )
     files: dict[str, bytes] = {}
     releases = []
     for name in defaults:
@@ -260,7 +277,11 @@ def test_setup_plan_uses_target_defaults_and_bound_locks_without_acquiring_paylo
             arguments.append("--offline")
         code = cli_main(arguments)
         captured = capsys.readouterr()
-        if mode == "offline-metadata":
+        if mode in {"stable-signer", "unprovisioned"}:
+            assert code == 1
+            assert "valid trusted channel" in captured.err
+            assert requests == []
+        elif mode == "offline-metadata":
             assert code == 1
             assert base["id"] in captured.err
             assert channel["engine"]["release"] in captured.err

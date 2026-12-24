@@ -9,7 +9,6 @@ import subprocess
 import sys
 import tempfile
 from datetime import datetime
-from http.client import HTTPException
 from pathlib import Path
 from platform import machine
 from typing import cast
@@ -22,11 +21,10 @@ from filelock import FileLock
 from packaging.version import InvalidVersion, Version
 
 from .environment_archives import extract_tools
-from .environment_artifacts import artifact_rows, parse_metadata
-from .environment_channel_signatures import verify_channel
+from .environment_artifacts import artifact_rows, discover_channel, parse_metadata
+from .environment_channel_signatures import CHANNEL_ORIGINS, channel_mirrors
 from .environment_downloads import fetch_artifact, read_metadata
 from .environment_state import (
-    Channel,
     EnvironmentError,
     interpreter,
     read_document,
@@ -264,28 +262,25 @@ def acquire_tools(
     mirrors: tuple[str, ...], channel_name: str, destination: Path, *, download: bool
 ) -> dict[str, object]:
     """Resolve native tools independently of engine/base payloads, then verify transport."""
-    if channel_name not in {"nightly", "stable"}:
-        raise EnvironmentError("channel must be stable or nightly")
+    mirrors = channel_mirrors(mirrors, channel_name)
     architecture = machine().lower()
     architecture = {"amd64": "x86_64", "aarch64": "arm64"}.get(architecture, architecture)
     system = {"win32": "windows", "darwin": "macos", "linux": "linux"}.get(sys.platform)
     name = f"dinkster-tools-{system}-{architecture}.zip"
     if name not in TOOLS_ARCHIVES:
         raise EnvironmentError(f"unsupported native tools host: {sys.platform}/{architecture}")
-    channel = None
-    document: dict[str, object] = {}
-    for mirror in mirrors:
-        try:
-            document = verify_channel(
-                read_metadata(mirror, f"channels/{channel_name}.json"), channel_name
-            )
-            channel = Channel.parse(document)
-            break
-        except (OSError, ValueError, HTTPException):
-            continue
-    if channel is None:
-        raise EnvironmentError("no mirror supplied a valid trusted channel")
+    document, _, _, _ = discover_channel(mirrors, channel_name)
     reference = tools_reference(document.get("tools"))
+    release = reference["release"]
+    if Path(release).is_absolute():
+        if not any(
+            Path(mirror).is_absolute()
+            and Path(release).resolve() == Path(mirror).resolve() / "tools" / reference["label"]
+            for mirror in mirrors
+        ):
+            raise EnvironmentError("tools release differs from its channel mirror")
+    elif release != f"{CHANNEL_ORIGINS[channel_name]}/tools/{reference['label']}":
+        raise EnvironmentError("tools release differs from its channel mirror")
     data = read_metadata(reference["release"], "tools-manifest.json")
     manifest = validate_tools_manifest(data, reference["sha256"])
     label = f"{manifest['label']}-{reference['sha256'][:8]}"

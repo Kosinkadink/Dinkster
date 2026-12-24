@@ -401,7 +401,9 @@ def test_home_move_checks_rechecks_cancels_and_moves_real_installation(
     from dinkster_supervisor.environment_state import Generation, read_current
 
     fixture = build(tmp_path / "fixture", "fixture-cpu", free_port())
-    monkeypatch.setattr(home_setup, "RELEASE_MIRROR", fixture["mirror"])
+    monkeypatch.setattr(
+        home_setup, "CHANNEL_ORIGINS", dict.fromkeys(("stable", "nightly"), fixture["mirror"])
+    )
     monkeypatch.setenv("DINKSTER_LIBRARY_ROOT", str(tmp_path / "library"))
     for variable in ("XDG_DATA_HOME", "LOCALAPPDATA"):
         monkeypatch.setenv(variable, str(tmp_path / "user-data"))
@@ -415,6 +417,7 @@ def test_home_move_checks_rechecks_cancels_and_moves_real_installation(
             script = (
                 "from dinkster_supervisor import environment, environment_channel_signatures; "
                 f"environment_channel_signatures.CHANNEL_KEYS = {KEYS!r}\n"
+                f"environment_channel_signatures.NIGHTLY_CHANNEL_KEYS = {KEYS!r}\n"
             )
             if failure.startswith("source-cleanup"):
                 script += f"cleanup_failure = {failure!r}\n"
@@ -1339,7 +1342,9 @@ def test_installation_check_reports_drift_and_cancels_without_changing_engine(
     from dinkster_supervisor.environment_runtime import engine_status, stop_engine
 
     fixture = build(tmp_path / "fixture", "fixture-cpu", free_port())
-    monkeypatch.setattr(home_setup, "RELEASE_MIRROR", fixture["mirror"])
+    monkeypatch.setattr(
+        home_setup, "CHANNEL_ORIGINS", dict.fromkeys(("stable", "nightly"), fixture["mirror"])
+    )
     monkeypatch.setenv("DINKSTER_LIBRARY_ROOT", str(tmp_path / "library"))
     for variable in ("XDG_DATA_HOME", "LOCALAPPDATA"):
         monkeypatch.setenv(variable, str(tmp_path / "user-data"))
@@ -1353,6 +1358,7 @@ def test_installation_check_reports_drift_and_cancels_without_changing_engine(
             script = (
                 "from dinkster_supervisor import environment, environment_channel_signatures; "
                 f"environment_channel_signatures.CHANNEL_KEYS = {KEYS!r}\n"
+                f"environment_channel_signatures.NIGHTLY_CHANNEL_KEYS = {KEYS!r}\n"
             )
             if cancel and "doctor" in arguments:
                 script += """
@@ -1505,7 +1511,9 @@ def test_installation_job_binds_review_and_cancels_real_cli_without_opening_stop
     )
 
     fixture = build(tmp_path / "fixture", "fixture-cpu", free_port())
-    monkeypatch.setattr(home_setup, "RELEASE_MIRROR", fixture["mirror"])
+    monkeypatch.setattr(
+        home_setup, "CHANNEL_ORIGINS", dict.fromkeys(("stable", "nightly"), fixture["mirror"])
+    )
     monkeypatch.setenv("DINKSTER_LIBRARY_ROOT", str(tmp_path / "library"))
     for variable in ("XDG_DATA_HOME", "LOCALAPPDATA"):
         monkeypatch.setenv(variable, str(tmp_path / "user-data"))
@@ -1524,6 +1532,7 @@ def test_installation_job_binds_review_and_cancels_real_cli_without_opening_stop
             script = (
                 "from dinkster_supervisor import environment, environment_channel_signatures; "
                 f"environment_channel_signatures.CHANNEL_KEYS = {KEYS!r}\n"
+                f"environment_channel_signatures.NIGHTLY_CHANNEL_KEYS = {KEYS!r}\n"
             )
             if cancel and operation in arguments and "--yes" in arguments:
                 module = "environment_restore" if operation == "restore" else "environment"
@@ -1988,7 +1997,9 @@ def test_setup_route_runs_real_cli_completion_or_cancellation_cleanup(
     from dinkster_supervisor.home import known_installations
 
     fixture = build(tmp_path / "fixture", "fixture-cpu", free_port())
-    monkeypatch.setattr(home_setup, "RELEASE_MIRROR", fixture["mirror"])
+    monkeypatch.setattr(
+        home_setup, "CHANNEL_ORIGINS", dict.fromkeys(("stable", "nightly"), fixture["mirror"])
+    )
     monkeypatch.setattr(home_setup, "detect_graphics_cards", list)
     for variable in ("XDG_DATA_HOME", "LOCALAPPDATA"):
         monkeypatch.setenv(variable, str(tmp_path / "user-data"))
@@ -2001,6 +2012,7 @@ def test_setup_route_runs_real_cli_completion_or_cancellation_cleanup(
             script = (
                 "from dinkster_supervisor import environment, environment_channel_signatures; "
                 f"environment_channel_signatures.CHANNEL_KEYS = {KEYS!r}\n"
+                f"environment_channel_signatures.NIGHTLY_CHANNEL_KEYS = {KEYS!r}\n"
             )
             if "--yes" in arguments:
                 script += """
@@ -2287,7 +2299,9 @@ def test_held_library_preserves_read_only_facts_and_refuses_start_without_acquis
 
     mirror = tmp_path / "mirror"
     _mirror(mirror)
-    monkeypatch.setattr(home_setup, "RELEASE_MIRROR", str(mirror))
+    monkeypatch.setattr(
+        home_setup, "CHANNEL_ORIGINS", dict.fromkeys(("stable", "nightly"), str(mirror))
+    )
     monkeypatch.setattr(
         home_setup, "detect_graphics_cards", lambda: None if unavailable == "hardware" else []
     )

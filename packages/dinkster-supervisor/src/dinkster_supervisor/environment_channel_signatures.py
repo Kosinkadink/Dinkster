@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import cast
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -15,6 +16,23 @@ CHANNEL_KEYS: dict[str, bytes] = {
         "9baae6ed763cd3a23a7a27d48221256da2b89d89164250d4f968ddb07f046fd4"
     ),
 }
+# Provision this build-time pin independently; an unprovisioned build refuses Nightly.
+NIGHTLY_CHANNEL_KEYS: dict[str, bytes] = {}
+CHANNEL_ORIGINS = {
+    "stable": "https://releases.dinkster.org",
+    "nightly": "https://nightly.dinkster.org",
+}
+
+
+def channel_mirrors(mirrors: tuple[str, ...], channel: str) -> tuple[str, ...]:
+    """Select a fixed channel origin; absolute local mirrors support offline media."""
+    if channel not in CHANNEL_ORIGINS:
+        raise EnvironmentError("channel must be stable or nightly")
+    origin = CHANNEL_ORIGINS[channel]
+    for mirror in mirrors:
+        if mirror != origin and not Path(mirror).is_absolute():
+            raise EnvironmentError("mirror differs from the selected channel origin")
+    return mirrors or (origin,)
 
 
 def _portable_json(value: object) -> None:
@@ -66,7 +84,8 @@ def verify_channel(
         # without a second JSON parser that could disagree about signed values.
         if canonical(envelope) != data:
             raise EnvironmentError("channel envelope must use canonical ASCII JSON")
-        document = verify_envelope(data, CHANNEL_KEYS if keys is None else keys)
+        pinned = NIGHTLY_CHANNEL_KEYS if channel == "nightly" else CHANNEL_KEYS
+        document = verify_envelope(data, pinned if keys is None else keys)
         _channel_payload(document, channel)
         return document
     except (ValueError, TypeError, UnicodeError) as exc:

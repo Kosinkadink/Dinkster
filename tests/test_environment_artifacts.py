@@ -322,16 +322,22 @@ def test_signed_discovery_authenticates_mirrors_and_preserves_original_cache(
     key = Ed25519PrivateKey.generate()
     public = key.public_key().public_bytes_raw()
     keys = {"sha256:" + hashlib.sha256(public).hexdigest(): public}
-    monkeypatch.setattr(signatures, "CHANNEL_KEYS", keys)
+    monkeypatch.setattr(
+        signatures, "NIGHTLY_CHANNEL_KEYS" if channel_name == "nightly" else "CHANNEL_KEYS", keys
+    )
     path = mirror / f"channels/{channel_name}.json"
     envelope = signatures.sign_channel(document, channel_name, key)
     path.write_bytes(envelope)
-    origin = "https://independent-mirror.example"
+    origin = signatures.CHANNEL_ORIGINS[channel_name]
     read = environment_artifacts.read_metadata
+    reads: list[tuple[str, str]] = []
 
     def independent(root: str, name: str) -> bytes:
-        if root == origin or root.startswith(origin + "/"):
-            root = str(mirror) + root[len(origin) :]
+        reads.append((root, name))
+        for source in signatures.CHANNEL_ORIGINS.values():
+            if root == source or root.startswith(source + "/"):
+                root = str(mirror) + root[len(source) :]
+                break
         return read(root, name)
 
     with monkeypatch.context() as patch:
@@ -340,6 +346,19 @@ def test_signed_discovery_authenticates_mirrors_and_preserves_original_cache(
         assert catalog.engine == engine
         assert catalog.channel_envelope == envelope
         assert catalog.engine_sources[0].startswith(origin + "/engine/")
+        assert catalog.base_sources["fixture-cpu"][0].startswith(
+            signatures.CHANNEL_ORIGINS["stable"] + "/base/"
+        )
+        for refused in (
+            "https://independent-mirror.example",
+            signatures.CHANNEL_ORIGINS["stable" if channel_name == "nightly" else "nightly"],
+            origin + "/dev/v1",
+            origin + ":443",
+        ):
+            before = list(reads)
+            with pytest.raises(EnvironmentError, match="channel origin"):
+                discover((refused,), channel_name)
+            assert reads == before
         for invalid in (
             _json(document),
             envelope.replace(
@@ -453,21 +472,21 @@ def test_frontend_only_channel_update_keeps_engine_and_checks_api_before_acquisi
     (release / "release-manifest.json").write_bytes(data)
     channel["engine"]["release"] = "sha256:" + identity
     channel["engine"]["locations"][0]["path"] = f"engine/{identity}/release-manifest.json"
-    path = mirror / "channels/nightly.json"
-    path.write_bytes(_channel_json(channel))
-    initial = discover((str(mirror),), "nightly")
+    path = mirror / "channels/stable.json"
+    path.write_bytes(_channel_json(channel, "stable"))
+    initial = discover((str(mirror),), "stable")
     initial_constraints = acquire(initial, "fixture-cpu", store)
     requirements = initial_constraints.read_text()
     assert f"dinkster-frontend==0.1.0 --hash=sha256:{original['sha256']}" in requirements
     channel["frontend"] = updated
-    path.write_bytes(_channel_json(channel))
+    path.write_bytes(_channel_json(channel, "stable"))
     before = {p: p.read_bytes() for p in store.rglob("*") if p.is_file()}
     if api in {1, 5}:
         with pytest.raises(EnvironmentError, match="supports engine schema API 2 through 4"):
-            discover((str(mirror),), "nightly")
+            discover((str(mirror),), "stable")
         assert {p: p.read_bytes() for p in store.rglob("*") if p.is_file()} == before
         return
-    selected = discover((str(mirror),), "nightly")
+    selected = discover((str(mirror),), "stable")
     assert selected.engine_bytes == initial.engine_bytes
     assert selected.channel.engine_release == initial.channel.engine_release
     requirements = acquire(selected, "fixture-cpu", store).read_text()
@@ -1175,19 +1194,15 @@ def test_acquisition_requires_manifest_os_and_architecture_to_match_host(
 
 
 @pytest.mark.parametrize("corrupt", [False, True])
-def test_engine_pypi_wheels_are_acquired_by_manifest_hash_without_a_release_copy(
+def test_engine_wheels_use_only_channel_mirror_bytes_even_with_pypi_metadata(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, corrupt: bool
 ):
     mirror, store = tmp_path / "mirror", tmp_path / "store"
     _, engine, channel = _mirror(mirror)
     release = mirror / "engine" / channel["engine"]["release"][7:]
     [wheel] = release.glob("*.whl")
-    published = tmp_path / "pypi"
-    published.mkdir()
-    (published / wheel.name).write_bytes(
-        b"X" * wheel.stat().st_size if corrupt else wheel.read_bytes()
-    )
-    wheel.unlink()
+    if corrupt:
+        wheel.write_bytes(b"X" * wheel.stat().st_size)
     [row] = [row for row in engine["artifacts"] if row["name"].endswith(".whl")]
     row["url"] = f"https://files.pythonhosted.org/packages/fixture/{wheel.name}"
     data = _json(engine)
@@ -1199,14 +1214,14 @@ def test_engine_pypi_wheels_are_acquired_by_manifest_hash_without_a_release_copy
         {"type": "mirror", "path": f"engine/{identity}/release-manifest.json"}
     ]
     (mirror / "channels/nightly.json").write_bytes(_channel_json(channel))
-    catalog = discover((str(mirror),), "nightly")
+    with pytest.raises(EnvironmentError, match="Nightly engine content"):
+        discover((str(mirror),), "nightly")
+    (mirror / "channels/stable.json").write_bytes(_channel_json(channel, "stable"))
+    catalog = discover((str(mirror),), "stable")
     fetch = environment_artifacts.fetch_artifact
 
     def local_transport(sources, *args, **kwargs):
-        sources = tuple(
-            str(published) if source.startswith("https://files.pythonhosted.org/") else source
-            for source in sources
-        )
+        assert all(Path(source).is_absolute() for source in sources)
         return fetch(sources, *args, **kwargs)
 
     monkeypatch.setattr(environment_artifacts, "fetch_artifact", local_transport)
@@ -1220,7 +1235,7 @@ def test_engine_pypi_wheels_are_acquired_by_manifest_hash_without_a_release_copy
         assert (
             next(store.glob("wheels/*/fixture_engine*.whl")).read_bytes() == b"engine wheel bytes"
         )
-        (published / wheel.name).unlink()
+        (release.with_name(identity) / wheel.name).unlink()
         assert acquire(catalog, "fixture-cpu", store, offline=True) == constraints
 
 
@@ -1293,9 +1308,9 @@ def test_unsigned_external_channel_is_refused_before_manifest_reads(
         return _json({"format": "dinkster.channel/1", "channel": "stable"})
 
     monkeypatch.setattr("dinkster_supervisor.environment_artifacts.read_metadata", unsigned)
-    with pytest.raises(EnvironmentError, match="valid trusted channel"):
+    with pytest.raises(EnvironmentError, match="channel origin"):
         discover(("https://not-dinkster.example",), "stable")
-    assert reads == ["channels/stable.json"]
+    assert reads == []
 
 
 def test_part_hashes_do_not_substitute_for_verifying_extracted_wheel_hashes(tmp_path: Path):
