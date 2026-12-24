@@ -170,6 +170,11 @@ and the ComfyUI spread, `(max - min) / median`, for wall time, sampled tree RSS
 and, with `--step-progress`, step medians. Host RAM, swap and page-out readings
 are listed per report. It states no verdict.
 
+The harness revision is one of the revisions that must match. What a memory
+record covers belongs to the harness revision that wrote it, so memory readings
+of reports from different harness revisions are not to be set side by side
+either.
+
 ## Memory pressure guard
 
 Every run reads host paging pressure with each memory sample and stops itself
@@ -253,6 +258,16 @@ Memory sampling runs until the server is gone and takes one sample after it, so
 guard readings therefore include the shutdown, and a guard limit passed there
 fails the report like one passed during a job.
 
+The inputs are hashed a second time only after that: once the server is
+verified gone and the sampler has stopped, and only when nothing has failed.
+The read is in no sample and competes with no server for RAM. Until it passes
+the report on disk says `all_ok: false`, so an input that changed or went
+missing at any time up to then, the shutdown included, a read error, an
+interrupt and a killed benchmark all leave a failed report. The run ends when
+the benchmark process exits, not when its server does: keep every file the
+manifest names, and every hard link to it, in place until then, and start
+fixture cleanup only afterward.
+
 ## Limits
 
 - A server the benchmark starts is contained in a POSIX session. On Windows, and
@@ -279,6 +294,7 @@ fails the report like one passed during a job.
   and record it beside the reports.
 - Artifacts are hashed before every server start, which reads them into the
   page cache when RAM allows; a cold run is a fresh server, not a cold disk.
+  The second hash after the server is gone reads them again.
 - Output files are retained and hashed, not decoded or compared. Digests can
   differ between systems through container metadata alone.
 
