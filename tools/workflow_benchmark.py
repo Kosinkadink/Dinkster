@@ -1270,8 +1270,6 @@ def main(system: str, argv: Sequence[str] | None = None) -> int:
             ("comfyui", args.reference_root),
         ):
             source_identity(root, report["sources"][name]["commit"])
-        if authenticate_artifacts(args.artifacts) != report["artifacts"]:
-            raise ValueError("artifacts changed during execution")
         if managed and report["installation"] != installation_identity(
             args.installation, report["sources"]["dinkster"]
         ):
@@ -1323,6 +1321,15 @@ def main(system: str, argv: Sequence[str] | None = None) -> int:
                 if observer is not None:
                     observer.close()
                 save(args.output / "report.json", report)
+    if not report["errors"] and report["cleanup_verified"]:
+        # Reading the inputs again fills RAM the server would have to give up, so it
+        # waits until the server is gone and the sampler has stopped; a sampler still
+        # running is an error above. The report saved above fails until this passes.
+        try:
+            if authenticate_artifacts(args.artifacts) != report["artifacts"]:
+                raise ValueError("artifacts changed during execution")
+        except (Exception, KeyboardInterrupt) as error:
+            report["errors"].append(f"{type(error).__name__}: {error}")
     report["all_ok"] = not report["errors"] and report["cleanup_verified"]
     report["validation_errors"] = list(validate_workflow_report(report))
     if not report["validation_errors"]:
