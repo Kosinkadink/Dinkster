@@ -1,4 +1,4 @@
-"""Stable CLI resumes exact publication inventories without performing provider writes."""
+"""Exercise Stable publication and recovery through simulated providers only."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import json
 import zipfile
 from email.message import Message
 from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -19,10 +20,14 @@ class Providers:
     def __init__(self):
         self.documents = {}
         self.calls = []
+        self.writes = []
+        self.interrupt = None
 
     def open(self, request, *, timeout):
-        assert request.get_method() == "GET"
-        assert not request.has_header("Authorization")
+        if request.get_method() != "GET":
+            return self.write(request)
+        if urlsplit(request.full_url).netloc == "pypi.org":
+            assert not request.has_header("Authorization")
         assert timeout > 0
         url = request.full_url
         self.calls.append(url)
@@ -32,6 +37,57 @@ class Providers:
         if isinstance(value, Exception):
             raise value
         return io.BytesIO(json.dumps(value).encode())
+
+    def write(self, request):
+        assert request.get_method() == "POST"
+        assert request.get_header("Authorization") == "Bearer fake-test-token"
+        url = request.full_url
+        self.writes.append(url)
+        base, _, endpoint = url.partition("/repos/")
+        repository = "/".join(endpoint.split("/")[:2])
+        api = f"https://api.github.com/repos/{repository}"
+        payload = request.data
+        assert isinstance(payload, bytes)
+        if base == "https://uploads.github.com":
+            name = parse_qs(urlsplit(url).query)["name"][0]
+            key = f"{api}/releases/10/assets?per_page=100&page=1"
+            if any(a["name"] == name for a in self.documents[key]):
+                raise HTTPError(url, 422, "already exists", Message(), None)
+            result = {
+                "name": name,
+                "size": len(payload),
+                "state": "uploaded",
+                "digest": "sha256:" + hashlib.sha256(payload).hexdigest(),
+            }
+            self.documents[key].append(result)
+        else:
+            data = json.loads(payload)
+            if url.endswith("/git/tags"):
+                sha = hashlib.sha256(payload).hexdigest()[:40]
+                result = {
+                    "sha": sha,
+                    "tag": data["tag"],
+                    "message": data["message"],
+                    "object": {"sha": data["object"], "type": data["type"]},
+                }
+                self.documents[f"{api}/git/tags/{sha}"] = result
+            elif url.endswith("/git/refs"):
+                key = f"{api}/git/ref/{data['ref'].removeprefix('refs/')}"
+                if key in self.documents:
+                    raise HTTPError(url, 422, "already exists", Message(), None)
+                result = {"ref": data["ref"], "object": {"sha": data["sha"], "type": "tag"}}
+                self.documents[key] = result
+            else:
+                assert url.endswith("/releases")
+                key = f"{api}/releases/tags/{data['tag_name']}"
+                assert key not in self.documents
+                result = {**data, "id": 10}
+                self.documents[key] = result
+                self.documents[f"{api}/releases/10/assets?per_page=100&page=1"] = []
+        if self.interrupt and self.interrupt in url:
+            self.interrupt = None
+            raise OSError("simulated lost response after successful write")
+        return io.BytesIO(json.dumps(result).encode())
 
 
 def identity(path):
@@ -112,7 +168,18 @@ def release(tmp_path, monkeypatch):
     request_path = tmp_path / "request.json"
     request_path.write_text(json.dumps(request))
     providers = Providers()
+    for project in (
+        "dinkster",
+        "dinkster-api",
+        "dinkster-engine",
+        "dinkster-supervisor",
+        "dinkster-frontend",
+        "dinkster-workflow",
+    ):
+        providers.documents[f"https://pypi.org/pypi/{project}/json"] = {"releases": {}}
     monkeypatch.setattr(stable, "urlopen", providers.open)
+    monkeypatch.setattr(stable, "build_opener", lambda *args: providers)
+    monkeypatch.setenv("GH_TOKEN", "fake-test-token")
     return request, request_path, engine, frontend, providers
 
 
@@ -154,15 +221,16 @@ def publish_tags(release, plan):
 def publish_file(providers, repository, file, *, pypi=True, github=True):
     if pypi and "project" in file:
         url = f"https://pypi.org/pypi/{file['project']}/{file['version']}/json"
-        providers.documents.setdefault(url, {"urls": []})["urls"].append(
-            {
-                "filename": file["name"],
-                "size": file["size"],
-                "digests": {"sha256": file["sha256"]},
-                "yanked": False,
-                "url": f"https://files.pythonhosted.org/packages/{file['name']}",
-            }
-        )
+        row = {
+            "filename": file["name"],
+            "size": file["size"],
+            "digests": {"sha256": file["sha256"]},
+            "yanked": False,
+            "url": f"https://files.pythonhosted.org/packages/{file['name']}",
+        }
+        providers.documents.setdefault(url, {"urls": []})["urls"].append(row)
+        project = providers.documents[f"https://pypi.org/pypi/{file['project']}/json"]
+        project["releases"].setdefault(file["version"], []).append(copy.deepcopy(row))
     if github:
         url = f"https://api.github.com/repos/{repository}/releases/10/assets?per_page=100&page=1"
         providers.documents[url].append(
@@ -186,6 +254,7 @@ def test_cli_prepares_pair_and_resumes_only_missing_exact_files(release, capsys)
     )
     code, fresh = invoke(release, capsys, "check")
     assert code == 1 and fresh["complete"] is False
+    assert fresh["scope"] == "pair" and set(fresh["repositories"]) == {"engine", "frontend"}
     assert sum(len(r["pypiUpload"]) for r in fresh["repositories"].values()) == 8
     publish_tags(release, plan)
     providers = release[-1]
@@ -261,6 +330,8 @@ def test_conflicting_partial_publication_never_yields_an_upload_plan(release, ca
         asset["digest"] = None if conflict == "no-digest" else "sha256:" + "f" * 64
     code, error = invoke(release, capsys, "preflight")
     assert code == 2 and "refused" in error
+    assert invoke(release, capsys, "publish-github")[0] == 2
+    assert not providers.writes
 
 
 @pytest.mark.parametrize("mutation", ["source", "version", "bytes", "missing-wheel", "extra-file"])
@@ -348,3 +419,155 @@ def test_resume_after_first_tag_without_either_release(release, capsys):
     assert plan["repositories"]["engine"]["tagStatus"] == "reuse"
     assert plan["repositories"]["frontend"]["tagStatus"] == "create"
     assert all(r["releaseStatus"] == "create" for r in plan["repositories"].values())
+
+
+@pytest.mark.parametrize(
+    "role,project", [("frontend", "dinkster-workflow"), ("engine", "dinkster-engine")]
+)
+def test_total_project_budget_counts_all_releases_and_only_missing_bytes(
+    release, capsys, role, project
+):
+    plan = invoke(release, capsys, "preflight")[1]
+    providers = release[-1]
+    files = [f for f in plan["repositories"][role]["files"] if f.get("project") == project]
+    total = sum(f["size"] for f in files)
+    # A yanked historical release still consumes storage; empty deleted releases do not.
+    historical = {"filename": "old.whl", "size": 10_000_000_000 - total, "yanked": True}
+    versions = providers.documents[f"https://pypi.org/pypi/{project}/json"]["releases"]
+    versions.update({"0.0.1": [historical], "0.0.2": []})
+    publish_file(providers, plan["repositories"][role]["repository"], files[0], github=False)
+    code, plan = invoke(release, capsys, "preflight")
+    assert code == 0
+    budget = plan["repositories"][role]["pypiProjectBudgets"][project]
+    assert budget == {
+        "usedBytes": 10_000_000_000 - total + files[0]["size"],
+        "additionalBytes": total - files[0]["size"],
+        "remainingBytes": 0,
+        "maxBytes": 10_000_000_000,
+    }
+    current = versions[files[0]["version"]][0]
+    current["digests"]["sha256"] = "0" * 64
+    code, error = invoke(release, capsys, "preflight")
+    assert code == 2 and "project/version metadata disagrees" in error
+    current["digests"]["sha256"] = files[0]["sha256"]
+    historical["size"] += 1
+    code, error = invoke(release, capsys, "publish-github")
+    assert code == 2 and "PyPI project size cap" in error
+    assert not providers.writes
+
+
+def oidc_upload(release, plan):
+    for repo in plan["repositories"].values():
+        for file in repo["files"]:
+            if file.get("pypiStatus") == "upload":
+                publish_file(release[-1], repo["repository"], file, github=False)
+
+
+def test_github_write_modes_publish_exact_pair_and_rerun_without_writes(release, capsys):
+    providers = release[-1]
+    code, tags = invoke(release, capsys, "publish-tags")
+    assert code == 0 and all(r["tagStatus"] == "reuse" for r in tags["repositories"].values())
+    assert len(providers.writes) == 4
+    assert invoke(release, capsys, "publish-tags")[0] == 0
+    assert len(providers.writes) == 4
+    plan = invoke(release, capsys, "preflight")[1]
+    assert invoke(release, capsys, "publish-github")[0] == 2
+    assert len(providers.writes) == 4
+    oidc_upload(release, plan)
+    code, published = invoke(release, capsys, "publish-github")
+    assert code == 0 and published["complete"] is True
+    expected_assets = sum(len(r["files"]) for r in plan["repositories"].values())
+    assert len(providers.writes) == 4 + 2 + expected_assets
+    previous = list(providers.writes)
+    assert invoke(release, capsys, "publish-github")[1] == published
+    assert providers.writes == previous
+
+
+@pytest.mark.parametrize("endpoint", ["/git/refs", "/releases", "/assets?"])
+def test_lost_write_response_stops_and_resume_reads_success_without_retry(
+    release, capsys, endpoint
+):
+    providers = release[-1]
+    operation = "publish-tags"
+    if endpoint != "/git/refs":
+        assert invoke(release, capsys, operation)[0] == 0
+        oidc_upload(release, invoke(release, capsys, "preflight")[1])
+        operation = "publish-github"
+    providers.interrupt = endpoint
+    code, error = invoke(release, capsys, operation)
+    assert code == 2 and "lost response" in error
+    interrupted_url = providers.writes[-1]
+    assert providers.writes.count(interrupted_url) == 1
+    code, plan = invoke(release, capsys, operation)
+    assert code == 0
+    assert providers.writes.count(interrupted_url) == 1
+    if operation == "publish-github":
+        assert plan["complete"] is True
+
+
+def test_conflict_in_second_repository_prevents_all_tag_writes(release, capsys):
+    plan = invoke(release, capsys, "prepare")[1]
+    publish_tags(release, plan)
+    providers = release[-1]
+    for url in list(providers.documents):
+        if "/repos/Kosinkadink/Dinkster/" in url:
+            del providers.documents[url]
+    base = "https://api.github.com/repos/Kosinkadink/Dinkster-Frontend"
+    providers.documents[f"{base}/git/tags/{'b' * 40}"]["message"] = "conflicting approval"
+    assert invoke(release, capsys, "publish-tags")[0] == 2
+    assert not providers.writes
+
+
+def test_write_mode_requires_token_without_contacting_providers(release, capsys, monkeypatch):
+    monkeypatch.delenv("GH_TOKEN")
+    code, error = invoke(release, capsys, "publish-tags")
+    assert code == 2 and "requires GH_TOKEN" in error
+    assert not release[-1].calls and not release[-1].writes
+
+
+@pytest.mark.parametrize("conflict", ["budget", "wheel", "source"])
+def test_frontend_only_preflight_checks_budget_and_drift_without_engine(release, capsys, conflict):
+    _, request_path, engine, frontend, providers = release
+    # An unusable engine build must not prevent the earlier frontend publication step.
+    (engine / "release-manifest.json").write_text("not built yet")
+    arguments = ["preflight", "--request", str(request_path), "--frontend-dist", str(frontend)]
+    assert stable.main(arguments) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["scope"] == "frontend" and set(plan["repositories"]) == {"frontend"}
+    repo = plan["repositories"]["frontend"]
+    assert len(repo["pypiUpload"]) == 4
+    files = [f for f in repo["files"] if f.get("project") == "dinkster-workflow"]
+    assert repo["pypiProjectBudgets"]["dinkster-workflow"]["additionalBytes"] == sum(
+        f["size"] for f in files
+    )
+    if conflict == "budget":
+        providers.documents["https://pypi.org/pypi/dinkster-workflow/json"]["releases"] = {
+            "0.0.1": [{"filename": "old.whl", "size": 10_000_000_000}]
+        }
+    elif conflict == "wheel":
+        publish_file(providers, repo["repository"], files[0], github=False)
+        providers.documents["https://pypi.org/pypi/dinkster-workflow/2.4.6/json"]["urls"][0][
+            "digests"
+        ]["sha256"] = "0" * 64
+    else:
+        path = frontend / "frontend-manifest.json"
+        manifest = json.loads(path.read_bytes())
+        manifest["commit"] = "f" * 40
+        path.write_text(json.dumps(manifest))
+    assert stable.main(arguments) == 2
+    captured = capsys.readouterr()
+    assert not captured.out and "refused" in captured.err
+    assert not providers.writes
+    assert not any("/repos/Kosinkadink/Dinkster/" in url for url in providers.calls)
+    pypi_calls = [url for url in providers.calls if url.startswith("https://pypi.org/")]
+    assert all("/dinkster-frontend/" in url or "/dinkster-workflow/" in url for url in pypi_calls)
+
+
+@pytest.mark.parametrize("operation", ["check", "publish-github"])
+def test_pair_completion_and_publication_require_engine_files(release, capsys, operation):
+    _, request_path, _, frontend, providers = release
+    with pytest.raises(SystemExit) as error:
+        stable.main([operation, "--request", str(request_path), "--frontend-dist", str(frontend)])
+    assert error.value.code == 2
+    assert "requires --engine-dist and --frontend-dist" in capsys.readouterr().err
+    assert not providers.calls and not providers.writes

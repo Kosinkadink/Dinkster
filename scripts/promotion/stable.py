@@ -1,29 +1,35 @@
-"""Read-only preparation and resumable publication checks for one approved Stable pair.
+"""Prepare, check and publish GitHub objects for one approved Stable pair.
 
-Actions owns approval, landed-source verification, builds and all provider writes.
+Actions owns approval, landed-source verification, builds and PyPI OIDC uploads.
 Use prepare before building; preflight lists only missing writes from exact built
 files; check exits nonzero until every publication is present. After any uncertain
-write outcome, rerun preflight rather than retrying an upload blindly.
+write outcome, rerun preflight rather than retrying an upload blindly. Explicit
+publish-tags and publish-github modes require GH_TOKEN and never replace objects.
+Preflight accepts frontend files alone before the engine is built; check and
+publish-github always require both distributions.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 import re
 import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError
-from urllib.parse import unquote, urlsplit
-from urllib.request import Request, urlopen
+from urllib.parse import quote, unquote, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 from zipfile import BadZipFile
 
 from scripts.build_release import PUBLISHED_PROJECTS, sha256, wheel_metadata
 
 # Warehouse's conservative default is 100 MiB per file, not 100 decimal MB.
 PYPI_MAX_BYTES = 100 * 1024 * 1024
+PYPI_PROJECT_MAX_BYTES = 10_000_000_000
 REPOSITORIES = {"engine": "Kosinkadink/Dinkster", "frontend": "Kosinkadink/Dinkster-Frontend"}
 FRONTEND_PLATFORMS = ("manylinux_2_28_x86_64", "win_amd64", "macosx_13_0_arm64")
 ReadJSON = Callable[[str], Any]
@@ -62,7 +68,9 @@ def approved_request(value: dict) -> dict:
     return value
 
 
-def prepare(request: dict, read: ReadJSON = read_json) -> dict:
+def prepare(
+    request: dict, read: ReadJSON = read_json, *, roles: tuple[str, ...] = ("engine", "frontend")
+) -> dict:
     """Return create payloads or verified reusable objects, without mutating either repo."""
     request = approved_request(request)
     message = json.dumps(request, sort_keys=True, separators=(",", ":"))
@@ -74,7 +82,8 @@ def prepare(request: dict, read: ReadJSON = read_json) -> dict:
         f"Supervisor: {request['engine']['supervisorVersion']}\n"
     )
     result = {}
-    for role, repository in REPOSITORIES.items():
+    for role in roles:
+        repository = REPOSITORIES[role]
         row = request[role]
         tag = f"v{row['version']}"
         base = f"https://api.github.com/repos/{repository}"
@@ -202,13 +211,17 @@ def built_files(request: dict, role: str, directory: Path) -> list[dict]:
     return files
 
 
-def preflight(request: dict, engine: Path, frontend: Path, read: ReadJSON = read_json) -> dict:
+def preflight(
+    request: dict, engine: Path | None, frontend: Path, read: ReadJSON = read_json
+) -> dict:
     request = approved_request(request)
     inventories = {
         role: built_files(request, role, path)
         for role, path in (("engine", engine), ("frontend", frontend))
+        if path is not None
     }
-    plan = prepare(request, read)
+    plan = prepare(request, read, roles=tuple(inventories))
+    plan["scope"] = "frontend" if engine is None else "pair"
     complete = True
     for role, files in inventories.items():
         repo = plan["repositories"][role]
@@ -242,6 +255,40 @@ def preflight(request: dict, engine: Path, frontend: Path, read: ReadJSON = read
                 ):
                     raise ValueError(f"conflicting PyPI wheel: {file['name']}")
             file["pypiStatus"] = "reuse" if matches else "upload"
+        budgets = {}
+        for project in sorted({f["project"] for f in files if "project" in f}):
+            publication = read(f"https://pypi.org/pypi/{project}/json")
+            releases = publication["releases"] if publication is not None else {}
+            sizes = [item["size"] for rows in releases.values() for item in rows]
+            if any(type(size) is not int or size < 0 for size in sizes):
+                raise ValueError(f"invalid PyPI project sizes: {project}")
+            used = sum(sizes)
+            additional = 0
+            for file in (f for f in files if f.get("project") == project):
+                matches = [
+                    p for p in releases.get(file["version"], []) if p["filename"] == file["name"]
+                ]
+                identical = len(matches) == 1 and (
+                    matches[0]["size"] == file["size"]
+                    and matches[0]["digests"]["sha256"] == file["sha256"]
+                    and not matches[0].get("yanked")
+                )
+                if bool(matches) != (file["pypiStatus"] == "reuse") or (matches and not identical):
+                    raise ValueError(f"PyPI project/version metadata disagrees: {file['name']}")
+                additional += 0 if identical else file["size"]
+            remaining = PYPI_PROJECT_MAX_BYTES - used - additional
+            if remaining < 0:
+                raise ValueError(
+                    f"PyPI project size cap: {project}: {used} + {additional} "
+                    f"> {PYPI_PROJECT_MAX_BYTES} bytes"
+                )
+            budgets[project] = {
+                "usedBytes": used,
+                "additionalBytes": additional,
+                "remainingBytes": remaining,
+                "maxBytes": PYPI_PROJECT_MAX_BYTES,
+            }
+        repo["pypiProjectBudgets"] = budgets
         assets = []
         if repo["releaseID"] is not None:
             page = 1
@@ -283,21 +330,122 @@ def preflight(request: dict, engine: Path, frontend: Path, read: ReadJSON = read
     return plan
 
 
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ValueError("refusing authenticated GitHub redirect")
+
+
+def github_json(url: str, token: str, payload: dict | bytes | None = None) -> Any:
+    """One authenticated request, with no redirect, retry, overwrite or deletion path."""
+    target = urlsplit(url)
+    if target.scheme != "https" or target.netloc not in {"api.github.com", "uploads.github.com"}:
+        raise ValueError("refusing credentials outside GitHub")
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "User-Agent": "dinkster-stable",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    if isinstance(payload, dict):
+        data = json.dumps(payload).encode()
+        headers["Content-Type"] = "application/json"
+    else:
+        data = payload
+        headers["Content-Type"] = "application/octet-stream"
+    try:
+        with build_opener(NoRedirect()).open(
+            Request(url, data=data, headers=headers), timeout=60
+        ) as response:
+            return json.load(response)
+    except HTTPError as error:
+        if payload is None and error.code == 404:
+            return None
+        raise
+
+
+def publish(request: dict, operation: str, engine: Path | None, frontend: Path | None) -> dict:
+    token = os.environ.get("GH_TOKEN")
+    if not token:
+        raise ValueError("GitHub publication requires GH_TOKEN")
+
+    def read(url: str) -> Any:
+        return (
+            github_json(url, token) if urlsplit(url).netloc == "api.github.com" else read_json(url)
+        )
+
+    if operation == "publish-tags":
+        plan = prepare(request, read)
+        for repo in plan["repositories"].values():
+            if repo["tagStatus"] == "create":
+                base = f"https://api.github.com/repos/{repo['repository']}"
+                annotation = github_json(f"{base}/git/tags", token, repo["annotation"])
+                github_json(
+                    f"{base}/git/refs", token, {"ref": repo["ref"]["ref"], "sha": annotation["sha"]}
+                )
+        return prepare(request, read)
+    if engine is None or frontend is None:
+        raise ValueError("GitHub assets require both built directories")
+    plan = preflight(request, engine, frontend, read)
+    if any(
+        repo["pypiUpload"] or repo["tagStatus"] != "reuse" for repo in plan["repositories"].values()
+    ):
+        raise ValueError("publish tags and complete PyPI OIDC uploads before GitHub assets")
+    for repo in plan["repositories"].values():
+        if repo["releaseStatus"] == "create":
+            github_json(
+                f"https://api.github.com/repos/{repo['repository']}/releases",
+                token,
+                repo["release"],
+            )
+    plan = preflight(request, engine, frontend, read)
+    for role in REPOSITORIES:
+        current = plan["repositories"][role]
+        for file in current["files"]:
+            if file["githubStatus"] != "upload":
+                continue
+            path = Path(file["path"])
+            data = path.read_bytes()
+            if (
+                path.is_symlink()
+                or len(data) != file["size"]
+                or hashlib.sha256(data).hexdigest() != file["sha256"]
+            ):
+                raise ValueError(f"built artifact changed before upload: {file['name']}")
+            # A racing upload fails at GitHub's unique asset name; never use a replacement API.
+            github_json(
+                f"https://uploads.github.com/repos/{current['repository']}/releases/"
+                f"{current['releaseID']}/assets?name={quote(file['name'], safe='')}",
+                token,
+                data,
+            )
+    return preflight(request, engine, frontend, read)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("operation", choices=("prepare", "preflight", "check"))
+    parser.add_argument(
+        "operation", choices=("prepare", "preflight", "check", "publish-tags", "publish-github")
+    )
     parser.add_argument("--request", required=True, type=Path)
     parser.add_argument("--engine-dist", type=Path)
     parser.add_argument("--frontend-dist", type=Path)
     args = parser.parse_args(argv)
-    if args.operation != "prepare" and (args.engine_dist is None or args.frontend_dist is None):
-        parser.error("preflight and check require --engine-dist and --frontend-dist")
+    if args.operation in {"check", "publish-github"} and (
+        args.engine_dist is None or args.frontend_dist is None
+    ):
+        parser.error("this operation requires --engine-dist and --frontend-dist")
+    if args.operation == "preflight" and args.frontend_dist is None:
+        parser.error("preflight requires --frontend-dist; add --engine-dist for the full pair")
     try:
         request = json.loads(args.request.read_bytes())
         plan = (
-            prepare(request)
-            if args.operation == "prepare"
-            else preflight(request, args.engine_dist, args.frontend_dist)
+            publish(request, args.operation, args.engine_dist, args.frontend_dist)
+            if (args.operation.startswith("publish-"))
+            else (
+                prepare(request)
+                if args.operation == "prepare"
+                else preflight(request, args.engine_dist, args.frontend_dist)
+            )
         )
         print(json.dumps(plan, indent=2, sort_keys=True))
         return 1 if args.operation == "check" and not plan["complete"] else 0
