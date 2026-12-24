@@ -47,7 +47,9 @@ concurrency:
 
 jobs:
   changes:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    if: >-
+      (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
+      !(startsWith(github.ref, 'refs/tags/v') && vars.PROTECTED_STABLE == 'enabled')
     runs-on: ubuntu-latest
     outputs:
       engine: ${{ steps.inputs.outputs.engine }}

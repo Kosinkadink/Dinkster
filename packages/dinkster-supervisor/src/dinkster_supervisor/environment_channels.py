@@ -37,7 +37,10 @@ def engine_publication_names(
     """Derive external names only after the engine manifest bytes are final."""
     label = engine.get("label")
     if label is None:
-        return identity[7:], relative_file(engine.get("tag"))
+        tag = relative_file(engine.get("tag"))
+        if tag in {"latest", "stable", "main"}:
+            raise EnvironmentError("engine releases must not use alias tags")
+        return identity[7:], tag
     if (
         not isinstance(label, str)
         or re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9][A-Za-z0-9._+\-]*", label) is None
@@ -104,12 +107,6 @@ def write_channel(
             "tag": tag,
             "locations": [
                 {"type": "mirror", "path": f"engine/{engine_name}/release-manifest.json"},
-                {
-                    "type": "github",
-                    "repository": "Kosinkadink/Dinkster",
-                    "tag": tag,
-                    "asset": "release-manifest.json",
-                },
             ],
         },
         "base": selected,

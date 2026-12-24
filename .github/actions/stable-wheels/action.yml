@@ -1,0 +1,43 @@
+name: Select missing Stable wheels
+description: Reconcile original run artifacts against PyPI before each project upload
+inputs:
+  project:
+    required: true
+    description: Approved project
+  role:
+    required: true
+    description: Distribution role
+  request:
+    required: true
+    description: Approved release pair
+outputs:
+  pending:
+    description: Missing wheels for this project
+    value: ${{ steps.plan.outputs.pending }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      with:
+        name: frontend
+        path: frontend
+    - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      if: inputs.role == 'engine'
+      with:
+        name: engine
+        path: engine
+    - id: plan
+      shell: bash
+      env:
+        REQUEST: ${{ inputs.request }}
+        ROLE: ${{ inputs.role }}
+        PROJECT: ${{ inputs.project }}
+      run: |
+        printf '%s' "$REQUEST" > request.json
+        args=()
+        if [ "$ROLE" = engine ]; then args+=(--engine-dist engine); fi
+        python -m scripts.promotion.stable preflight --request request.json --frontend-dist frontend "${args[@]}" > plan.json
+        mkdir pending
+        jq -r --arg role "$ROLE" --arg project "$PROJECT" '.repositories[$role].files[] | select(.project==$project and .pypiStatus=="upload") | .path' plan.json |
+        while read -r path; do cp "$path" pending/; done
+        echo "pending=$(find pending -name '*.whl' | wc -l)" >> "$GITHUB_OUTPUT"

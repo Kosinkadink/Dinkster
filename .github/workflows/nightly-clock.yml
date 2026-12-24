@@ -1,0 +1,14 @@
+name: Request the protected Nightly build
+on:
+  schedule:
+    - cron: '17 3 * * *'
+permissions:
+  actions: write
+jobs:
+  request:
+    if: github.repository == 'Kosinkadink/Dinkster' && vars.PROTECTED_NIGHTLY == 'enabled'
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run nightly.yml -R Kosinkadink/Dinkster --ref release/nightly

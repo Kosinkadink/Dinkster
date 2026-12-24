@@ -1,0 +1,336 @@
+name: Approved Stable pair
+on:
+  workflow_dispatch:
+    inputs:
+      request:
+        description: Exact dinkster.stable-request/1 JSON with landed commits and final versions
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: protected-stable
+  cancel-in-progress: false
+env:
+  REQUEST: ${{ inputs.request }}
+jobs:
+  approve:
+    if: >-
+      github.repository == 'Kosinkadink/Dinkster' && github.ref == 'refs/heads/release/stable' &&
+      vars.PROTECTED_STABLE == 'enabled' && github.actor_id == vars.STABLE_OWNER_ID
+    runs-on: ubuntu-latest
+    outputs:
+      engine: ${{ steps.select.outputs.engine }}
+      frontend: ${{ steps.select.outputs.frontend }}
+      version: ${{ steps.select.outputs.version }}
+      previous: ${{ steps.select.outputs.previous }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: '0.13.9'
+          python-version: '3.12'
+      - run: uv sync --locked --only-group release-publication
+      - id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          printf '%s' "$REQUEST" > request.json
+          python -m scripts.promotion.stable prepare --request request.json
+          for repo in Dinkster Dinkster-Frontend; do
+            role=engine
+            if [ "$repo" = Dinkster-Frontend ]; then role=frontend; fi
+            commit=$(jq -er --arg role "$role" '.[$role].commit' request.json)
+            head=$(gh api "repos/Kosinkadink/$repo/commits/feature%2Fnode-declaration" --jq .sha)
+            test "$commit" = "$head"
+            echo "$role=$commit" >> "$GITHUB_OUTPUT"
+          done
+          echo "version=$(jq -r .frontend.version request.json)" >> "$GITHUB_OUTPUT"
+          .venv/bin/python - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          from scripts.promotion.prepare import stable_predecessor
+          print('previous=' + stable_predecessor(json.loads(os.environ['REQUEST'])))
+          PY
+  editor:
+    needs: approve
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Kosinkadink/Dinkster-Frontend
+          ref: ${{ needs.approve.outputs.frontend }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.28.8
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - shell: bash
+        env:
+          VERSION: ${{ needs.approve.outputs.version }}
+        run: |
+          node -e 'const p = require("./package.json"); p.version = process.env.VERSION; require("fs").writeFileSync("package.json", JSON.stringify(p, null, 2)+"\n")'
+          pnpm install --frozen-lockfile
+          if [ "$RUNNER_OS" = Linux ]; then
+            pnpm --filter @dinkster/app build
+            pnpm --filter @dinkster/site build
+            python scripts/build_release.py --tag "v$VERSION"
+          fi
+          python scripts/build_workflow.py
+          python -m pip install --no-index dist/dinkster_workflow-*.whl
+          python - <<'PY'
+          import json, os, subprocess
+          from importlib.metadata import distribution
+          from pathlib import Path
+          exe = 'workflow.exe' if os.name == 'nt' else 'workflow'
+          path = distribution('dinkster-workflow').locate_file('dinkster_workflow/' + exe)
+          Path('invalid.json').write_text('{}')
+          result = subprocess.run([path, 'check', 'invalid.json', 'http://127.0.0.1', 'default'],
+                                  env={**os.environ, 'PATH': ''}, capture_output=True)
+          assert result.returncode == 1 and json.loads(result.stdout)['diagnostics'][0]['code'] == 'workflow.format'
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: editor-${{ matrix.runner }}
+          path: dist/
+          if-no-files-found: error
+  collect:
+    needs: editor
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: editor-*
+          merge-multiple: true
+          path: frontend
+      - working-directory: frontend
+        run: |
+          sha256sum dinkster_workflow-*.whl >> SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontend
+          path: frontend/
+          if-no-files-found: error
+  publish-editor:
+    needs: collect
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [dinkster-frontend, dinkster-workflow]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    environment: pypi-${{ matrix.project }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - id: plan
+        uses: ./.github/actions/stable-wheels
+        with:
+          role: frontend
+          request: ${{ inputs.request }}
+          project: ${{ matrix.project }}
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086
+        if: steps.plan.outputs.pending != '0'
+        with:
+          packages-dir: pending/
+  build:
+    needs: [approve, publish-editor]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.approve.outputs.engine }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: source
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: '0.13.9'
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: frontend
+          path: frontend
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          uv sync --locked --only-group release-publication
+          .venv/bin/python -m scripts.promotion.prepare bases source bases
+      - run: |
+          printf '%s' "$REQUEST" > request.json
+          .venv/bin/python -m scripts.promotion.build request.json source frontend bases engine
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine
+          path: engine/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bases
+          path: bases/
+          if-no-files-found: error
+  native:
+    needs: [approve, build]
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release-tools.yml
+    with:
+      paired: true
+      final: true
+      source: ${{ needs.approve.outputs.engine }}
+  install:
+    needs: [approve, build]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.approve.outputs.engine }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: engine
+          path: dist
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: '0.13.9'
+          python-version: ${{ runner.os == 'macOS' && '3.12' || '3.14.10' }}
+      - shell: bash
+        run: |
+          uv venv --seed .installed
+          python="$GITHUB_WORKSPACE/.installed/bin/python"
+          if [ "$RUNNER_OS" = Windows ]; then python="$GITHUB_WORKSPACE/.installed/Scripts/python.exe"; fi
+          uv pip install --python "$python" --require-hashes --find-links dist -r dist/constraints.txt
+          "$python" -m pip check
+          "$python" scripts/verify_release_launch.py "$GITHUB_WORKSPACE" --python "$python" --require-frontend
+  publish-engine:
+    needs: [install, native]
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [dinkster, dinkster-engine, dinkster-api, dinkster-supervisor]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    environment: ${{ matrix.project == 'dinkster' && 'pypi' || format('pypi-{0}', matrix.project) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - id: plan
+        uses: ./.github/actions/stable-wheels
+        with:
+          role: engine
+          request: ${{ inputs.request }}
+          project: ${{ matrix.project }}
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086
+        if: steps.plan.outputs.pending != '0'
+        with:
+          packages-dir: pending/
+  verify:
+    needs: [approve, publish-engine]
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.receipt.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: engine
+          path: work/release
+      - uses: actions/download-artifact@v4
+        with:
+          name: supervisor-tools-release
+          path: work/tools
+      - uses: actions/download-artifact@v4
+        with:
+          name: bases
+          path: work/bases
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: '0.13.9'
+          python-version: '3.12'
+      - id: receipt
+        env:
+          COMMIT: ${{ needs.approve.outputs.engine }}
+          PREVIOUS: ${{ needs.approve.outputs.previous }}
+        run: |
+          uv sync --locked --only-group release-publication
+          .venv/bin/python -m scripts.build_release --output work/release --bind-pypi
+          digest=$(.venv/bin/python -m scripts.promotion.prepare stable work candidate --commit "$COMMIT" --predecessor "$PREVIOUS")
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: candidate
+          path: candidate/
+          compression-level: 0
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: finalized
+          path: work/release/
+          if-no-files-found: error
+  github-release:
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: release-stable-github
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: frontend
+          path: frontend
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: finalized
+          path: engine
+      - uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        id: token
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: Kosinkadink
+          repositories: |
+            Dinkster
+            Dinkster-Frontend
+          permission-contents: write
+      - env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+        run: |
+          printf '%s' "$REQUEST" > request.json
+          for operation in publish-tags publish-github check; do
+            python -m scripts.promotion.stable "$operation" --request request.json --frontend-dist frontend --engine-dist engine
+          done
+  publish:
+    needs: [verify, github-release]
+    uses: ./.github/workflows/promote.yml
+    with:
+      channel: stable
+      digest: ${{ needs.verify.outputs.digest }}

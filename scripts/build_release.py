@@ -158,6 +158,8 @@ def versioned_sources(
             versions["dinkster-supervisor"] = supervisor_version or development_version(
                 root, "dinkster-supervisor"
             )
+        elif supervisor_version is not None:
+            versions["dinkster-supervisor"] = supervisor_version
         for name, path in projects.items():
             text = path.read_text(encoding="utf-8")
             text += (
@@ -579,7 +581,10 @@ def build(
     if output.exists() and any(output.iterdir()):
         raise ValueError("release output directory must be empty")
     output.mkdir(parents=True, exist_ok=True)
-    with versioned_sources(root, version) as staged:
+    final_supervisor = (
+        project_metadata(workspace_projects(root)["dinkster-supervisor"])[1] if tag else None
+    )
+    with versioned_sources(root, version, supervisor_version=final_supervisor) as staged:
         frontend = verify_and_extract(
             frontend_artifact.read_bytes(), sources, staged / "src/dinkster/frontend_bundle/static"
         )

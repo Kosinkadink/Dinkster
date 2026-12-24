@@ -193,6 +193,8 @@ def candidate(root: Path, channel: str, approved: str) -> tuple[dict, dict]:
             referenced(manifest_key.rsplit("/", 1)[0] + "/" + cast("str", row["name"]), row)
 
     development = {k: v for k, v in records.items() if k.startswith("dev/v1/")}
+    if bool(development) != (channel == "nightly"):
+        raise ValueError("development objects belong only to Nightly and are required there")
     if development:
         selection_key = f"dev/v1/snapshots/{plan['engineVersion']}/selection.json"
         selection = metadata(selection_key)
@@ -272,7 +274,11 @@ def settings(channel: str) -> tuple[dict, Ed25519PrivateKey, dict[str, bytes]]:
         if channel == "stable"
         else getattr(channel_signatures, "NIGHTLY_CHANNEL_KEYS", {})
     )
-    if config["CHANNEL_KEY_ID"] != key_id or key_id not in pinned:
+    if (
+        config["CHANNEL_KEY_ID"] != key_id
+        or key_id not in pinned
+        or channel_signatures.CHANNEL_KEYS.keys() & channel_signatures.NIGHTLY_CHANNEL_KEYS.keys()
+    ):
         raise ValueError("publication signing identity is not independently pinned")
     keys = {key_id: pinned[key_id]}
     if keys[key_id] != key.public_key().public_bytes_raw():

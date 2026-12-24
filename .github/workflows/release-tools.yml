@@ -6,6 +6,12 @@ on:
       paired:
         type: boolean
         default: false
+      source:
+        type: string
+        default: ''
+      final:
+        type: boolean
+        default: false
   push:
     branches: [main]
     # Preview rules and version identity: release-tools.md.
@@ -61,7 +67,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.source || github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Require declaration preview source on the feature branch
@@ -92,7 +98,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.source || github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: astral-sh/setup-uv@v5
@@ -151,7 +157,7 @@ jobs:
           $bashDirectory >> $env:GITHUB_PATH
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.source || github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
@@ -231,7 +237,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.source || github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: astral-sh/setup-uv@v5
@@ -243,15 +249,37 @@ jobs:
           pattern: independent-tools-*
           merge-multiple: true
           path: .release/tools
+      - uses: actions/download-artifact@v4
+        if: inputs.paired && inputs.source != ''
+        with:
+          name: independent-supervisor-wheel
+          path: .release/supervisor
+      - run: uv sync --locked --no-dev --package dinkster-supervisor
+      - name: Bind the native version to the installed wheel
+        if: inputs.paired && inputs.source != ''
+        env:
+          FINAL: ${{ inputs.final }}
+        run: |
+          .venv/bin/python - <<'PY'
+          import os, re
+          from pathlib import Path
+          from scripts.build_release import wheel_metadata
+          [wheel] = Path('.release/supervisor').glob('*.whl')
+          project, version = wheel_metadata(wheel)
+          suffix = '' if os.environ['FINAL'] == 'true' else r'\.dev' + os.environ['GITHUB_RUN_ID']
+          if project != 'dinkster-supervisor' or not re.fullmatch(r'\d+\.\d+\.\d+' + suffix, version):
+              raise ValueError('Expected the paired supervisor wheel')
+          path = Path('packages/dinkster-supervisor/pyproject.toml')
+          path.write_text(re.sub(r'(?m)^version = "[^"]+"$', f'version = "{version}"', path.read_text(), count=1))
+          PY
       - name: Finalize the independent tools manifest and checksums
         env:
-          STABLE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          USE_PROJECT_VERSION: ${{ (inputs.paired && inputs.source != '') || startsWith(github.ref, 'refs/tags/v') }}
           PREVIEW_TAG: ${{ startsWith(github.ref, 'refs/tags/tools-node-declaration-preview-') && github.ref_name || '' }}
         run: |
-          uv sync --locked --no-dev --package dinkster-supervisor
           arguments=()
-          if [ "$STABLE_TAG" = true ]; then arguments+=(--stable); fi
-          if [ '${{ inputs.paired }}' = true ]; then arguments+=(--paired-run "$GITHUB_RUN_ID"); fi
+          if [ "$USE_PROJECT_VERSION" = true ]; then arguments+=(--stable); fi
+          if [ '${{ inputs.paired }}' = true ] && [ "$USE_PROJECT_VERSION" != true ]; then arguments+=(--paired-run "$GITHUB_RUN_ID"); fi
           if [ -n "$PREVIEW_TAG" ]; then arguments+=(--preview-tag "$PREVIEW_TAG"); fi
           uv run --no-project --python .venv python -m scripts.build_tools_release --output .release/tools "${arguments[@]}"
           (cd .release/tools && sha256sum -c SHA256SUMS)

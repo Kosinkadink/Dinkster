@@ -67,39 +67,41 @@ def prepare(root: Path, channel: str, predecessor: str | None = None) -> dict:
     public = (
         "https://releases.dinkster.org" if channel == "stable" else "https://nightly.dinkster.org"
     )
-    wheel = b"offline wheel bytes"
-    wheel_hash = hashlib.sha256(wheel).hexdigest()
-    wheel_key = f"dev/v1/objects/{wheel_hash}/dinkster-0.0.24-py3-none-any.whl"
-    put(wheel_key, wheel)
-    page = canonical(
-        {
-            "files": [
-                {
-                    "filename": "dinkster-0.0.24-py3-none-any.whl",
-                    "url": public + "/" + wheel_key,
-                    "size": len(wheel),
-                    "hashes": {"sha256": wheel_hash},
-                }
-            ]
-        }
-    )
-    put("dev/v1/indexes/0.0.24/simple/dinkster/", page, "application/vnd.pypi.simple.v1+json")
-    for number in range(33):
-        put(f"dev/v1/snapshots/0.0.24/evidence-{number}.json", {"evidence": number})
-    put(
-        "dev/v1/snapshots/0.0.24/selection.json",
-        {
-            "format": "dinkster.staging/1",
-            "producers": {
-                "engine": {"commit": commit, "version": "0.0.24", "supervisor": "0.0.19"}
+    if channel == "nightly":
+        wheel = b"offline wheel bytes"
+        wheel_hash = hashlib.sha256(wheel).hexdigest()
+        filename = "dinkster-0.0.24-py3-none-any.whl"
+        wheel_key = f"dev/v1/objects/{wheel_hash}/{filename}"
+        put(wheel_key, wheel)
+        page = canonical(
+            {
+                "files": [
+                    dict(
+                        filename=filename,
+                        url=public + "/" + wheel_key,
+                        size=len(wheel),
+                        hashes={"sha256": wheel_hash},
+                    )
+                ]
+            }
+        )
+        put("dev/v1/indexes/0.0.24/simple/dinkster/", page, "application/vnd.pypi.simple.v1+json")
+        for number in range(33):
+            put(f"dev/v1/snapshots/0.0.24/evidence-{number}.json", {"evidence": number})
+        put(
+            "dev/v1/snapshots/0.0.24/selection.json",
+            {
+                "format": "dinkster.staging/1",
+                "producers": {
+                    "engine": {"commit": commit, "version": "0.0.24", "supervisor": "0.0.19"}
+                },
+                "objects": {
+                    key.removeprefix("dev/v1/"): row
+                    for key, row in records.items()
+                    if key.startswith("dev/v1/")
+                },
             },
-            "objects": {
-                key.removeprefix("dev/v1/"): row
-                for key, row in records.items()
-                if key.startswith("dev/v1/")
-            },
-        },
-    )
+        )
     channel_doc = {
         "format": "dinkster.channel/1",
         "channel": channel,
@@ -276,10 +278,13 @@ def test_publication_and_rerun_preserve_bytes_and_publish_only_authorized_channe
     assert store.writes[-1] == channel_key
     assert set(store.writes) == set(plan["objects"])
     index_key = "dev/v1/indexes/0.0.24/simple/dinkster/"
-    assert store.objects[index_key] == (
-        (root / index_key / "index.json").read_bytes(),
-        "application/vnd.pypi.simple.v1+json",
-    )
+    if channel == "nightly":
+        assert store.objects[index_key] == (
+            (root / index_key / "index.json").read_bytes(),
+            "application/vnd.pypi.simple.v1+json",
+        )
+    else:
+        assert not any(key.startswith("dev/") for key in store.objects)
     assert index_key + "index.json" not in store.objects
     expected_host = "releases.dinkster.org" if channel == "stable" else "nightly.dinkster.org"
     assert {host for host, _ in store.reads} == {expected_host}
@@ -291,6 +296,28 @@ def test_publication_and_rerun_preserve_bytes_and_publish_only_authorized_channe
     assert run(root, channel) == identity
     assert store.objects == published
     assert store.writes.count(channel_key) == 1
+
+
+def test_shared_channel_trust_is_refused_before_storage_access(publication, monkeypatch):
+    root, store, _, keys = publication
+    prepare(root, "nightly")
+    monkeypatch.setattr(mirror.channel_signatures, "CHANNEL_KEYS", keys)
+    with pytest.raises(ValueError, match="independently pinned"):
+        run(root, "nightly")
+    assert not store.writes and not store.reads
+
+
+def test_stable_receipt_cannot_write_a_development_object(publication):
+    root, store, _, _ = publication
+    plan = prepare(root, "stable")
+    key = "dev/v1/objects/extra"
+    (root / key).parent.mkdir(parents=True)
+    (root / key).write_bytes(b"extra")
+    plan["objects"][key] = record(b"extra")
+    (root / "publication.json").write_bytes(canonical(plan))
+    with pytest.raises(ValueError, match="development objects"):
+        run(root, "stable")
+    assert not store.writes and not store.reads
 
 
 @pytest.mark.parametrize("point", ["immutable", "channel", "readback"])

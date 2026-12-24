@@ -206,6 +206,29 @@ def test_dispatch_requires_the_exact_protected_workflow_invocation(monkeypatch):
         row[field] = original
 
 
+def test_next_pair_advances_past_disposable_stable_stamps(tmp_path, monkeypatch):
+    for directory, name, version in (
+        (tmp_path, "dinkster", "0.0.9"),
+        (tmp_path / "packages/dinkster-supervisor", "dinkster-supervisor", "0.0.5"),
+    ):
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "pyproject.toml").write_text(
+            f'[project]\nname = "{name}"\nversion = "{version}"\n'
+        )
+    request = {
+        "format": "dinkster.stable-request/1",
+        "engine": dict(commit="a" * 40, version="0.0.10", supervisorVersion="0.1.2"),
+        "frontend": dict(commit="b" * 40, version="0.2.1"),
+    }
+    monkeypatch.setattr(
+        subprocess, "check_output", lambda *a, **kw: f"v0.0.10 {'a' * 40} {json.dumps(request)}"
+    )
+    assert nightly.versions(tmp_path, 47) == ("0.0.11.dev47", "0.1.3.dev47")
+    request["engine"]["commit"] = "c" * 40
+    with pytest.raises(ValueError, match="inconsistent Stable"):
+        nightly.versions(tmp_path, 47)
+
+
 def test_resolve_uses_latest_landed_compatible_attested_pair(tmp_path, monkeypatch, local_signing):
     output = tmp_path / "inputs"
     output.mkdir()

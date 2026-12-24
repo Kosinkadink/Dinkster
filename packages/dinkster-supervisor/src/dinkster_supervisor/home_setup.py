@@ -43,8 +43,6 @@ from .home_context import installation_context, resolve_installation_root
 from .home_sources import development_arguments, move_facts, refusal
 from .routes.setup import Operation, SetupQuery
 
-RELEASE_MIRROR = CHANNEL_ORIGINS["stable"]
-
 
 class SetupRefused(ValueError):
     def __init__(self, code: str, message: str, *, plan: dict[str, object] | None = None) -> None:

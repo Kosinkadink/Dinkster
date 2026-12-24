@@ -478,6 +478,8 @@ environment_move.preparation_progress = progress
         installed = await home_setup.environment_command(
             root,
             "setup",
+            "--channel",
+            "stable",
             "--variant",
             "fixture-cpu",
             "--data",

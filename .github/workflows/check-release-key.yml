@@ -1,0 +1,33 @@
+name: Check a protected signing identity
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  identity:
+    if: github.repository == 'Kosinkadink/Dinkster' && (github.ref == 'refs/heads/release/stable' || github.ref == 'refs/heads/release/nightly')
+    environment: ${{ github.ref == 'refs/heads/release/stable' && 'release-stable' || 'release-nightly' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
+        with:
+          version: '0.13.9'
+          python-version: '3.12'
+          enable-cache: false
+      - run: uv sync --locked --only-group release-publication
+      - name: Compare the public identity with the client pin
+        env:
+          PRIVATE_KEY: ${{ secrets.PUBLICATION_SIGNING_KEY }}
+          EXPECTED: ${{ vars.PUBLICATION_KEY_ID }}
+        run: |
+          .venv/bin/python - <<'PY'
+          import os
+          from scripts.promotion.provision_key import verify_key
+          channel = os.environ['GITHUB_REF_NAME'].split('/')[1]
+          identity = verify_key(channel, os.environ.pop('PRIVATE_KEY').encode())
+          if identity != os.environ['EXPECTED']:
+              raise ValueError('Protected identity does not match channel configuration')
+          print(channel, identity)
+          PY

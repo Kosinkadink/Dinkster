@@ -1,0 +1,52 @@
+name: Sign one verified channel
+on:
+  workflow_call:
+    inputs:
+      channel:
+        required: true
+        type: string
+      digest:
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+jobs:
+  mirror:
+    if: >-
+      github.repository == 'Kosinkadink/Dinkster' && github.event_name == 'workflow_dispatch' &&
+      ((inputs.channel == 'nightly' && github.ref == 'refs/heads/release/nightly' && vars.PROTECTED_NIGHTLY == 'enabled') ||
+       (inputs.channel == 'stable' && github.ref == 'refs/heads/release/stable' && vars.PROTECTED_STABLE == 'enabled'))
+    runs-on: ubuntu-latest
+    environment: release-${{ inputs.channel }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
+        with:
+          version: '0.13.9'
+          python-version: '3.12'
+          enable-cache: false
+      - run: uv sync --locked --only-group release-publication
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: candidate
+          path: candidate
+      - name: Verify inventory, upload immutable bytes and advance the authenticated pointer last
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          DIGEST: ${{ inputs.digest }}
+          R2_ACCOUNT_ID: ${{ vars.PUBLICATION_ACCOUNT_ID }}
+          R2_BUCKET: ${{ vars.PUBLICATION_BUCKET }}
+          CHANNEL_KEY_ID: ${{ vars.PUBLICATION_KEY_ID }}
+          CHANNEL_SIGNING_KEY: ${{ secrets.PUBLICATION_SIGNING_KEY }}
+          R2_ACCESS_KEY_ID: ${{ secrets.PUBLICATION_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.PUBLICATION_SECRET_ACCESS_KEY }}
+        run: |
+          for name in R2_ACCOUNT_ID R2_BUCKET CHANNEL_KEY_ID CHANNEL_SIGNING_KEY R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY; do
+            export "DINKSTER_${CHANNEL^^}_${name}=${!name:?}"
+            unset "$name"
+          done
+          .venv/bin/python -m scripts.promotion.mirror candidate --channel "$CHANNEL" --candidate-sha256 "$DIGEST"

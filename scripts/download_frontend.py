@@ -17,11 +17,11 @@ REPOSITORY = "Kosinkadink/Dinkster-Frontend"
 
 def download(sources: dict, output: Path, *, staged: bool = False) -> None:
     url = urllib.parse.urlsplit(sources.get("url", ""))
-    staged = staged or url.hostname == "releases.dinkster.org"
+    staged = staged or url.hostname == "nightly.dinkster.org"
     if staged:
         version = sources["version"]
         filename = f"dinkster_frontend-{version}-py3-none-any.whl"
-        root = "https://releases.dinkster.org/dev/v1/objects"
+        root = "https://nightly.dinkster.org/dev/v1/objects"
         if (
             not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+\.dev[0-9]+", version)
             or not re.fullmatch(r"[a-f0-9]{64}", sources["sha256"])

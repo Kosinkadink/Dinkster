@@ -1,0 +1,169 @@
+name: Verified Nightly
+on: workflow_dispatch
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: protected-nightly
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.repository == 'Kosinkadink/Dinkster' && github.ref == 'refs/heads/release/nightly' && vars.PROTECTED_NIGHTLY == 'enabled'
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+      previous: ${{ steps.source.outputs.previous }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: feature/node-declaration
+          fetch-depth: 0
+          path: source
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: '0.13.9'
+          python-version: '3.12'
+      - id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BOOTSTRAP: ${{ vars.NIGHTLY_BOOTSTRAP }}
+        run: |
+          echo "commit=$(git -C source rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          code=$(curl -sS --max-time 60 -o previous -w '%{http_code}' https://nightly.dinkster.org/channels/nightly.json)
+          case "$code" in
+            200) echo "previous=$(sha256sum previous | cut -d' ' -f1)" >> "$GITHUB_OUTPUT" ;;
+            404) test "$BOOTSTRAP" = 'enabled' ;;
+            *) exit 1 ;;
+          esac
+          uv sync --locked --only-group release-publication
+          uv run --no-project --python .venv --with pypi-attestations==0.0.32 --with sigstore==4.6.0 \
+            python -m scripts.promotion.nightly resolve source inputs --workflow-commit "$GITHUB_SHA" \
+              --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
+      - run: |
+          uv run --no-project --python .venv --with pypi-attestations==0.0.32 --with sigstore==4.6.0 \
+            python -m scripts.staging.engine inputs engine "$GITHUB_RUN_ID" --source source --producers inputs/producers.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine
+          path: engine/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: producers
+          path: |
+            inputs/*.whl
+            inputs/*.json
+          if-no-files-found: error
+  native:
+    needs: build
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release-tools.yml
+    with:
+      source: ${{ needs.build.outputs.commit }}
+      paired: true
+  attest:
+    needs: native
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: engine
+          path: engine
+      - uses: actions/download-artifact@v4
+        with:
+          name: supervisor-tools-release
+          path: tools
+      - uses: actions/attest-build-provenance@v3
+        id: proof
+        with:
+          subject-path: |
+            engine/*.whl
+            engine/nightly-source.json
+            tools/tools-manifest.json
+      - run: cp "$BUNDLE" engine.json
+        env:
+          BUNDLE: ${{ steps.proof.outputs.bundle-path }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: proof
+          path: engine.json
+          if-no-files-found: error
+  verify:
+    needs: [build, attest]
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.receipt.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.build.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: source
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: '0.13.9'
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '{producers,engine,proof}'
+          path: inputs
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: supervisor-tools-release
+          path: work/tools
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          uv sync --locked --only-group release-publication
+          .venv/bin/python -m scripts.promotion.prepare bases source work/bases
+      - id: receipt
+        env:
+          COMMIT: ${{ needs.build.outputs.commit }}
+          PREVIOUS: ${{ needs.build.outputs.previous }}
+        run: |
+          python=(uv run --no-project --python .venv --with pypi-attestations==0.0.32 --with sigstore==4.6.0 python)
+          "${python[@]}" -m scripts.staging.assemble inputs work/bases work/cache --engine inputs/engine-producer.json \
+            --producers inputs/producers.json --source source --nightly
+          "${python[@]}" -m scripts.promotion.nightly verify work/cache --source source \
+            --workflow-commit "$GITHUB_SHA" --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
+          "${python[@]}" - <<'PY'
+          import json, os
+          from pathlib import Path
+          from scripts.staging.provenance import verify
+          producer = json.loads(Path('inputs/engine-producer.json').read_bytes())
+          if (producer['commit'], producer['workflow_commit'], producer['run'], producer['attempt']) != (
+              os.environ['COMMIT'], os.environ['GITHUB_SHA'], int(os.environ['GITHUB_RUN_ID']), int(os.environ['GITHUB_RUN_ATTEMPT'])
+          ):
+              raise ValueError('candidate differs from this protected build')
+          verify(Path('work/tools/tools-manifest.json'), 'engine', producer, Path('inputs/engine.json').read_bytes())
+          PY
+          args=()
+          if [ -n "$PREVIOUS" ]; then args+=(--predecessor "$PREVIOUS"); fi
+          digest=$(.venv/bin/python -m scripts.promotion.prepare nightly work candidate --commit "$COMMIT" "${args[@]}")
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: candidate
+          path: candidate/
+          if-no-files-found: error
+          compression-level: 0
+  publish:
+    needs: verify
+    uses: ./.github/workflows/promote.yml
+    with:
+      channel: nightly
+      digest: ${{ needs.verify.outputs.digest }}

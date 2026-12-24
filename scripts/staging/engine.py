@@ -40,23 +40,24 @@ def build(
     pin = editor_pin(editor, producers["editor"] if producers else None)
 
     if producers:
-        from scripts.promotion.nightly import validate_source
+        from scripts.promotion.nightly import validate_source, versions
 
         validate_source(source, producers["engine"]["commit"])
         if producers["engine"]["run"] != revision:
             raise ValueError("build revision differs from workflow run")
-
-    def stamp(project=None):
-        return release.development_version(source, project).split(".dev")[0] + f".dev{revision}"
-
-    if producers and (stamp(), stamp("dinkster-supervisor")) != (
-        producers["engine"]["version"],
-        producers["engine"]["supervisor"],
-    ):
-        raise ValueError("build versions differ from selected source")
-    with release.versioned_sources(
-        source, stamp(), supervisor_version=stamp("dinkster-supervisor")
-    ) as staged:
+        version, supervisor = versions(source, revision)
+        if (version, supervisor) != (
+            producers["engine"]["version"],
+            producers["engine"]["supervisor"],
+        ):
+            raise ValueError("build versions differ from selected source")
+    else:
+        version = release.development_version(source).split(".dev")[0] + f".dev{revision}"
+        supervisor = (
+            release.development_version(source, "dinkster-supervisor").split(".dev")[0]
+            + f".dev{revision}"
+        )
+    with release.versioned_sources(source, version, supervisor_version=supervisor) as staged:
         if producers:
             project = staged / "pyproject.toml"
             project.write_text(

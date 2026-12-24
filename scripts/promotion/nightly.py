@@ -11,8 +11,10 @@ from email.parser import BytesParser
 from pathlib import Path
 
 from packaging.requirements import Requirement
+from packaging.version import Version
 
 from scripts import build_release as release
+from scripts.promotion.stable import approved_request
 from scripts.staging.engine import INPUTS, editor_pin
 from scripts.staging.provenance import (
     COMPILER,
@@ -43,7 +45,8 @@ def validate_source(source: Path, commit: str) -> None:
         ["git", "remote", "get-url", "origin"], cwd=source, text=True
     ).strip()
     if (
-        origin not in (f"https://github.com/{REPOSITORY}.git", f"git@github.com:{REPOSITORY}.git")
+        origin.removesuffix(".git")
+        not in (f"https://github.com/{REPOSITORY}", f"git@github.com:{REPOSITORY}")
         or release.git_head(source) != commit
     ):
         raise ValueError("Nightly source checkout identity differs")
@@ -232,19 +235,51 @@ def inference(source: Path, output: Path) -> dict:
     return expected
 
 
+def versions(source: Path, run: int) -> tuple[str, str]:
+    """Advance past Stable stamps even when the checkout still names older versions."""
+    projects = release.workspace_projects(source)
+    engine = Version(release.project_metadata(projects["dinkster"])[1])
+    tools = Version(release.project_metadata(projects["dinkster-supervisor"])[1])
+    rows = subprocess.check_output(
+        [
+            "git",
+            "for-each-ref",
+            "--merged=HEAD",
+            "--format=%(refname:short) %(*objectname) %(subject)",
+            "refs/tags/v*",
+        ],
+        cwd=source,
+        text=True,
+    )
+    for line in rows.splitlines():
+        tag, commit, subject = line.split(" ", 2)
+        if not re.fullmatch(r"v\d+\.\d+\.\d+", tag) or "dinkster.stable-request/1" not in subject:
+            continue
+        row = approved_request(json.loads(subject))["engine"]
+        if row["commit"] != commit or tag != "v" + row["version"]:
+            raise ValueError("inconsistent Stable release annotation")
+        engine = max(engine, Version(row["version"]))
+        tools = max(tools, Version(row["supervisorVersion"]))
+
+    def stamp(base: Version) -> str:
+        return f"{base.major}.{base.minor}.{base.micro + 1}.dev{run}"
+
+    return stamp(engine), stamp(tools)
+
+
 def resolve(source: Path, output: Path, workflow_commit: str, run: int, attempt: int) -> dict:
     commit = release.git_head(source)
     validate_source(source, commit)
     workflow_run(workflow_commit, run, attempt)
     output.mkdir()
+    version, supervisor = versions(source, run)
     engine = dict(
         commit=commit,
         run=run,
         attempt=attempt,
         workflow_commit=workflow_commit,
-        version=release.development_version(source).split(".dev")[0] + f".dev{run}",
-        supervisor=release.development_version(source, "dinkster-supervisor").split(".dev")[0]
-        + f".dev{run}",
+        version=version,
+        supervisor=supervisor,
     )
     head = api(f"repos/{FRONTEND_REPOSITORY}/branches/{BRANCH}")["commit"]["sha"]
     schema = (source / "packages/dinkster-schema/src/dinkster_schema/wire.py").read_text()
