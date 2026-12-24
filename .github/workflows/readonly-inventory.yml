@@ -1,0 +1,42 @@
+name: Read-only publication inventory
+on:
+  push:
+    branches: [readonly-inventory-2864]
+permissions:
+  contents: read
+jobs:
+  inventory:
+    if: >-
+      github.repository == 'Kosinkadink/Dinkster' && github.event.created &&
+      github.ref == 'refs/heads/readonly-inventory-2864' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: d34f1225dbbf7d1b6f608c59542b5f3980cd3c79
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: Kosinkadink/Dinkster-Environments
+          ref: a1410777f3c586265648cf5f2f744c1728b7e30c
+          path: .release/retention
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
+        with:
+          version: '0.13.9'
+          python-version: '3.12.12'
+          enable-cache: false
+      - run: |
+          test "$(git rev-parse HEAD)" = d34f1225dbbf7d1b6f608c59542b5f3980cd3c79
+          test "$(git -C .release/retention rev-parse HEAD)" = a1410777f3c586265648cf5f2f744c1728b7e30c
+          uv sync --locked --only-group release-publication
+      - name: Count objects and evaluate retention without acquiring a lock
+        env:
+          GH_TOKEN: ${{ github.token }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+          R2_PUBLIC_BASE_URL: https://releases.dinkster.org
+        run: .venv/bin/python -IBu scripts/readonly_inventory.py
