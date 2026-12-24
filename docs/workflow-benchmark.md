@@ -274,9 +274,16 @@ fixture cleanup only afterward.
   for a managed installation's supervisor on any system, it owns the process
   tree instead: every descendant seen while the root runs. A process that
   detaches before the first sample is not seen.
-- On Windows the ComfyUI route hard-links artifacts into the output directory
-  and copies them when the output is on another volume; keep both on one volume
-  for large models. The `dinkster.serve` checkout route is not exercised there.
+- The ComfyUI route hard-links artifacts into the output directory and copies
+  them when the output is on another volume; keep both on one volume for large
+  models. A link that is the very file that was hashed, by volume, file index,
+  size and modification time, is not read again; a copy, and a link whose
+  identity differs or cannot be read, is hashed in full before the server
+  starts. `staged-inputs.json` in the output directory lists each input as
+  `link` or `copy`, verified by `identity` or `digest`. A copy leaves the
+  server loading a second file that the file cache holds beside the original,
+  which the other system does not have. The `dinkster.serve` checkout route is
+  not exercised on Windows.
 - Timings are client wall intervals of whole jobs, resolved to the polling
   interval and including output saving. Steps are timed only with
   `--step-progress`, from two different clocks: see Step timing.
@@ -294,7 +301,10 @@ fixture cleanup only afterward.
   and record it beside the reports.
 - Artifacts are hashed before every server start, which reads them into the
   page cache when RAM allows; a cold run is a fresh server, not a cold disk.
-  The second hash after the server is gone reads them again.
+  Both systems read each input once there when the staged inputs are verified
+  by identity. The second hash after the server is gone reads them again, and
+  is what catches an input rewritten in place with its size and modification
+  time kept after it was first hashed.
 - Output files are retained and hashed, not decoded or compared. Digests can
   differ between systems through container metadata alone.
 
