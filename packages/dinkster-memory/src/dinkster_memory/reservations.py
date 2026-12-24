@@ -105,6 +105,15 @@ def device_reclaimer() -> Callable[[str, int], int] | None:
     return _reclaimer.get()
 
 
+def has_grant() -> bool:
+    """Return whether this invocation currently holds any resource grant.
+
+    An explicit zero permits reuse. Before admission and while suspended,
+    the worker has no entries, even though its managed context is open.
+    """
+    return bool(_grants.get())
+
+
 @overload
 def granted_bytes(residency: str, *, default: int = 0) -> int: ...
 
