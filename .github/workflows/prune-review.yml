@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: 32f8349dbc80a3cd30d592a18e631e7b23715f75
+          ref: b56e03afc7efe7650228b4b18018f3558b0ebc7f
           persist-credentials: false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -29,12 +29,12 @@ jobs:
           python-version: '3.12.12'
           enable-cache: false
       - run: |
-          test "$(git rev-parse HEAD)" = 32f8349dbc80a3cd30d592a18e631e7b23715f75
+          test "$(git rev-parse HEAD)" = b56e03afc7efe7650228b4b18018f3558b0ebc7f
           test "$(git -C .release/retention rev-parse HEAD)" = a1410777f3c586265648cf5f2f744c1728b7e30c
           uv sync --locked --only-group release-publication
       - name: Revalidate and remove reviewed mirror objects under the publisher lock
         env:
-          INVENTORY_SOURCE_SHA: 32f8349dbc80a3cd30d592a18e631e7b23715f75
+          INVENTORY_SOURCE_SHA: b56e03afc7efe7650228b4b18018f3558b0ebc7f
           GH_TOKEN: ${{ github.token }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
