@@ -145,6 +145,23 @@ def prune(client, bucket, selected):
     fresh = audit.inventory(client, bucket)
     objects, updates = prepare(fresh, selected)
     before = {row["Key"]: row for row in fresh["objects"]}
+    expected = json.loads(Path("expected.json").read_bytes())
+    unchanged = {k: v for k, v in before.items() if k != LOCK and k not in expected["published"]}
+    digest = hashlib.sha256(json.dumps(unchanged, sort_keys=True).encode()).hexdigest()
+    check(digest == expected["baseline"], "unexpected bucket drift outside Nightly")
+    for key, sha in expected["published"].items():
+        result = client.get_object(Bucket=bucket, Key=key, IfMatch=before[key]["ETag"])
+        with result["Body"] as body:
+            actual = hashlib.file_digest(body, "sha256").hexdigest()
+        check(actual == sha, f"unexpected Nightly drift: {key}")
+    lock = client.get_object(Bucket=bucket, Key=LOCK, IfMatch=before[LOCK]["ETag"])
+    owner = json.loads(lock["Body"].read())
+    check(
+        owner["run"] == os.environ["GITHUB_RUN_ID"]
+        and owner["repository"] == "Kosinkadink/Dinkster"
+        and owner["owner"],
+        "publication lock lost",
+    )
     for obj in objects.values():
         head(client, bucket, obj)
     current_heads()
@@ -157,8 +174,10 @@ def prune(client, bucket, selected):
 
     check(before == listing(), "late bucket drift")
     for key, (original, keep) in updates.items():
+        head(client, bucket, before[LOCK])
         rewrite(client, bucket, key, original, keep)
     for key, obj in objects.items():
+        head(client, bucket, before[LOCK])
         head(client, bucket, obj)
         client.delete_object(Bucket=bucket, Key=key)
         print("deleted", key, obj["Size"], flush=True)
