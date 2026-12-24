@@ -1,0 +1,44 @@
+name: Prune the reviewed obsolete mirror objects
+on:
+  push:
+    branches: [obsolete-mirrors-45b0e5dd1faae5aa]
+permissions:
+  contents: read
+  pull-requests: read
+jobs:
+  inventory:
+    if: >-
+      github.repository == 'Kosinkadink/Dinkster' && github.event.created &&
+      github.ref == 'refs/heads/obsolete-mirrors-45b0e5dd1faae5aa' && github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 32f8349dbc80a3cd30d592a18e631e7b23715f75
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: Kosinkadink/Dinkster-Environments
+          ref: a1410777f3c586265648cf5f2f744c1728b7e30c
+          path: .release/retention
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
+        with:
+          version: '0.13.9'
+          python-version: '3.12.12'
+          enable-cache: false
+      - run: |
+          test "$(git rev-parse HEAD)" = 32f8349dbc80a3cd30d592a18e631e7b23715f75
+          test "$(git -C .release/retention rev-parse HEAD)" = a1410777f3c586265648cf5f2f744c1728b7e30c
+          uv sync --locked --only-group release-publication
+      - name: Revalidate and remove reviewed mirror objects under the publisher lock
+        env:
+          INVENTORY_SOURCE_SHA: 32f8349dbc80a3cd30d592a18e631e7b23715f75
+          GH_TOKEN: ${{ github.token }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+          R2_PUBLIC_BASE_URL: https://releases.dinkster.org
+        run: .venv/bin/python -IBu scripts/prune_reviewed.py
