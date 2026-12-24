@@ -26,8 +26,10 @@ PLATFORMS = {"manylinux_2_28_x86_64", "win_amd64", "macosx_13_0_arm64"}
 MEDIA = "application/vnd.pypi.simple.v1+json"
 
 
-def identify(inputs: Path, engine: dict) -> list[dict]:
-    producers = {**INPUTS, "engine": engine}
+def identify(
+    inputs: Path, engine: dict, *, producers: dict | None = None, origin: str = STAGING_ROOT
+) -> list[dict]:
+    producers = {**(INPUTS if producers is None else producers), "engine": engine}
     rows = []
     for wheel in sorted(inputs.glob("*.whl")):
         name, version, _, _ = parse_wheel_filename(wheel.name)
@@ -45,8 +47,8 @@ def identify(inputs: Path, engine: dict) -> list[dict]:
                 filename=wheel.name,
                 size=wheel.stat().st_size,
                 sha256=digest,
-                index=f"{STAGING_ROOT}/indexes/{engine['version']}/simple",
-                url=f"{STAGING_ROOT}/objects/{digest}/{wheel.name}",
+                index=f"{origin}/indexes/{engine['version']}/simple",
+                url=f"{origin}/objects/{digest}/{wheel.name}",
             )
         )
     versions = {r["name"]: r["version"] for r in rows}
@@ -102,9 +104,9 @@ def identify(inputs: Path, engine: dict) -> list[dict]:
     return rows
 
 
-def pages(rows: list[dict]) -> dict[str, bytes]:
+def pages(rows: list[dict], *, origin: str = STAGING_ROOT) -> dict[str, bytes]:
     result = {}
-    index = rows[0]["index"].removeprefix(STAGING_ROOT + "/")
+    index = rows[0]["index"].removeprefix(origin + "/")
     for project in sorted(ROLES):
         files = [
             dict(
@@ -119,18 +121,26 @@ def pages(rows: list[dict]) -> dict[str, bytes]:
     return result
 
 
-def lock(root: Path, inputs: Path, rows: list[dict]) -> None:
+def lock(
+    root: Path,
+    inputs: Path,
+    rows: list[dict],
+    *,
+    producers: dict | None = None,
+    origin: str = STAGING_ROOT,
+) -> None:
+    producers = INPUTS if producers is None else producers
     # Resolve against the same immutable pages before any public write. Recheck the
     # exported lock against the approved origin and every producer digest below.
     files = {"/objects/" + r["sha256"] + "/" + r["filename"]: inputs / r["filename"] for r in rows}
-    index = pages(rows)
+    index = pages(rows, origin=origin)
     registry = rows[0]["index"]
 
     class Preview(BaseHTTPRequestHandler):
         def do_GET(self):
             page = index.get(self.path.lstrip("/"))
             if page:
-                body = page.replace(STAGING_ROOT.encode(), local.encode())
+                body = page.replace(origin.encode(), local.encode())
             elif self.path in files:
                 body = files[self.path].read_bytes()
             else:
@@ -154,24 +164,24 @@ def lock(root: Path, inputs: Path, rows: list[dict]) -> None:
             f'{n} = {{ index = "dev" }}\n' for n in (FRONTEND, COMPILER, RUNTIME, INFERENCE)
         )
         for n in (FRONTEND, COMPILER):
-            text = re.sub(rf"{n}==[0-9.dev]+", f"{n}=={INPUTS['editor']['version']}", text)
+            text = re.sub(rf"{n}==[0-9.dev]+", f"{n}=={producers['editor']['version']}", text)
         text = text.replace(
             "engine-base = [",
-            f'''engine-base = [\n    "{RUNTIME}=={INPUTS["runtime"]["version"]}",''',
+            f'''engine-base = [\n    "{RUNTIME}=={producers["runtime"]["version"]}",''',
             1,
         )
         text = text.replace("[tool.uv.sources]\n", "[tool.uv.sources]\n" + sources)
         project.write_text(
             text
             + '\n[[tool.uv.index]]\nname = "dev"\nexplicit = true\n'
-            + f'url = "{registry.replace(STAGING_ROOT, local)}"\n'
+            + f'url = "{registry.replace(origin, local)}"\n'
         )
         try:
             subprocess.run(["uv", "lock", "--no-cache"], cwd=root, check=True)
         finally:
             server.shutdown()
     for path in [project, root / "uv.lock"]:
-        path.write_text(path.read_text().replace(local, STAGING_ROOT))
+        path.write_text(path.read_text().replace(local, origin))
     packages = tomllib.loads((root / "uv.lock").read_text())["package"]
     for name in (FRONTEND, COMPILER, RUNTIME, INFERENCE):
         [pkg] = [p for p in packages if p["name"] == name]
@@ -186,15 +196,33 @@ def lock(root: Path, inputs: Path, rows: list[dict]) -> None:
             raise ValueError(f"unverified lock source for {name}")
 
 
-def assemble(inputs: Path, bases: Path, output: Path, engine: dict) -> None:
-    rows = identify(inputs, engine)
+def assemble(
+    inputs: Path,
+    bases: Path,
+    output: Path,
+    engine: dict,
+    *,
+    producers: dict | None = None,
+    source: Path = ROOT,
+    nightly: bool = False,
+) -> None:
+    producers = INPUTS if producers is None else producers
+    origin = STAGING_ROOT
+    if nightly:
+        from scripts.promotion.nightly import NIGHTLY_ROOT, validate_source
+
+        validate_source(source, engine["commit"])
+        if "workflow_commit" not in engine:
+            raise ValueError("Nightly requires a protected workflow identity")
+        origin = NIGHTLY_ROOT
+    rows = identify(inputs, engine, producers=producers, origin=origin)
     output.mkdir()
     root = output / "project"
-    subprocess.run(["git", "clone", "--quiet", "--no-local", str(ROOT), str(root)], check=True)
+    subprocess.run(["git", "clone", "--quiet", "--no-local", str(source), str(root)], check=True)
     subprocess.run(
         ["git", "checkout", "--quiet", "--detach", engine["commit"]], cwd=root, check=True
     )
-    lock(root, inputs, rows)
+    lock(root, inputs, rows, producers=producers, origin=origin)
     pinned = json.loads((root / "scripts/base_bundles.json").read_bytes())
     maps = release.select_dependency_wheels(root, "uv", sorted(bases.glob("*/manifest.json")))
     if maps.keys() != pinned.keys():
@@ -212,12 +240,15 @@ def assemble(inputs: Path, bases: Path, output: Path, engine: dict) -> None:
     release.validate_engine_wheels(wheels)
     constraints = release.write_constraints(root, output, wheels, "uv")
     editor = next(inputs.glob("dinkster_frontend-*.whl"))
-    frontend = dict(editor_pin(editor), url=next(r["url"] for r in rows if r["name"] == FRONTEND))
+    frontend = dict(
+        editor_pin(editor, producers["editor"]),
+        url=next(r["url"] for r in rows if r["name"] == FRONTEND),
+    )
     wire = (root / "packages/dinkster-schema/src/dinkster_schema/wire.py").read_text()
     [wire_version] = re.findall(r"(?m)^SCHEMA_WIRE_VERSION = ([0-9]+)$", wire)
     api = int(wire_version)
     manifest = release.engine_manifest(root, engine["version"], api, frontend, wheels, maps)
-    manifest["inferenceCommit"] = INPUTS["inference"]["commit"]
+    manifest["inferenceCommit"] = producers["inference"]["commit"]
     manifest["artifacts"] = [
         dict(name=r["filename"], sha256=r["sha256"], size=r["size"], url=r["url"], index=r["index"])
         for r in rows
@@ -241,14 +272,14 @@ def assemble(inputs: Path, bases: Path, output: Path, engine: dict) -> None:
         records[key] = dict(sha256=sha, size=len(body), media=media)
 
     for r in rows:
-        add(r["url"].removeprefix(STAGING_ROOT + "/"), (inputs / r["filename"]).read_bytes())
-    for key, page in pages(rows).items():
+        add(r["url"].removeprefix(origin + "/"), (inputs / r["filename"]).read_bytes())
+    for key, page in pages(rows, origin=origin).items():
         add(key, page, MEDIA)
         project = json.loads(page)["name"]
         version = next(r["version"] for r in rows if r["name"] == project)
         add(f"versions/{project}/{version}.json", page, "application/json")
     prefix = "snapshots/" + engine["version"] + "/"
-    for role in [*INPUTS, "engine"]:
+    for role in ["editor", "runtime", "inference", "engine"]:
         add(
             prefix + role + ".proof.json",
             (inputs / f"{role}.json").read_bytes(),
@@ -259,7 +290,7 @@ def assemble(inputs: Path, bases: Path, output: Path, engine: dict) -> None:
     add(prefix + "frontend.json", canonical(frontend), "application/json")
     add(prefix + "manifest.json", data, "application/json")
     plan = dict(
-        format="dinkster.staging/1", producers={**INPUTS, "engine": engine}, objects=records
+        format="dinkster.staging/1", producers={**producers, "engine": engine}, objects=records
     )
     (output / "selection.json").write_bytes(canonical(plan))
 
@@ -270,10 +301,16 @@ if __name__ == "__main__":
     parser.add_argument("bases", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--engine", type=Path, required=True)
+    parser.add_argument("--producers", type=Path)
+    parser.add_argument("--source", type=Path, default=ROOT)
+    parser.add_argument("--nightly", action="store_true")
     args = parser.parse_args()
     assemble(
         args.inputs.resolve(),
         args.bases.resolve(),
         args.output.resolve(),
         json.loads(args.engine.read_bytes()),
+        producers=json.loads(args.producers.read_bytes()) if args.producers else None,
+        source=args.source.resolve(),
+        nightly=args.nightly,
     )

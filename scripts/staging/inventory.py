@@ -1,5 +1,6 @@
 """Distinguish canonical release evidence from configuration that can select a checkout."""
 
+import hashlib
 import re
 import subprocess
 from pathlib import Path
@@ -13,8 +14,9 @@ BINARY = "application/octet-stream"
 JSON = "application/json"
 
 
-def inventory(root: Path) -> dict:
-    data = (root / SELECTION).read_bytes()
+def inventory(root: Path, *, selection: Path | None = None, nightly: bool = False) -> dict:
+    selection = root / SELECTION if selection is None else selection
+    data = selection.read_bytes()
     plan: dict = parse_signed_json(data)
     producers, records = plan["producers"], plan["objects"]
     if (
@@ -34,6 +36,15 @@ def inventory(root: Path) -> dict:
             fields.add("supervisor")
         if role == "inference" and producer.get("publisher") == "pypi":
             fields.add("publisher")
+        if nightly:
+            if role == "engine":
+                fields.add("workflow_commit")
+                if not re.fullmatch("[a-f0-9]{40}", producer.get("workflow_commit", "")):
+                    raise ValueError("invalid protected workflow commit")
+            elif role in ("editor", "runtime"):
+                fields.add("ref")
+                if producer.get("ref") != "refs/heads/feature/node-declaration":
+                    raise ValueError("expected landed frontend producer branch")
         if (
             set(producer) != fields
             or not re.fullmatch("[a-f0-9]{40}", producer["commit"])
@@ -45,9 +56,12 @@ def inventory(root: Path) -> dict:
     inputs = subprocess.check_output(
         ["git", "show", f"{engine['commit']}:{INPUTS.as_posix()}"], cwd=root
     )
-    if canonical(parse_signed_json(inputs)) != canonical(
-        {k: v for k, v in producers.items() if k != "engine"}
-    ):
+    pinned_inputs = parse_signed_json(inputs)
+    selected_inputs = {k: v for k, v in producers.items() if k != "engine"}
+    if nightly:
+        pinned_inputs = pinned_inputs["inference"]
+        selected_inputs = producers["inference"]
+    if canonical(pinned_inputs) != canonical(selected_inputs):
         raise ValueError("producer identities differ from engine inputs")
     version = engine["version"]
     if not all(
@@ -100,6 +114,39 @@ def inventory(root: Path) -> dict:
             raise ValueError("unexpected release object")
     if expected:
         raise ValueError("incomplete release inventory")
+    if nightly:
+        from scripts.promotion.nightly import NIGHTLY_ROOT, validate_source
+        from scripts.staging.assemble import identify, pages
+
+        validate_source(root, engine["commit"])
+        cache = selection.parent
+        # Materialize only the exact inventory bytes, never paths from an archive.
+        checked = cache / "checked-inputs"
+        checked.mkdir(exist_ok=True)
+        prefix = f"snapshots/{version}/"
+        bodies = {}
+        for key, row in records.items():
+            body = (cache / "objects" / row["sha256"]).read_bytes()
+            if len(body) != row["size"] or hashlib.sha256(body).hexdigest() != row["sha256"]:
+                raise ValueError(f"corrupt Nightly object: {key}")
+            bodies[key] = body
+            if key.endswith(".whl"):
+                (checked / Path(key).name).write_bytes(body)
+        for role in producers:
+            (checked / f"{role}.json").write_bytes(bodies[prefix + role + ".proof.json"])
+        rows = identify(checked, engine, producers=producers, origin=NIGHTLY_ROOT)
+        for key, page in pages(rows, origin=NIGHTLY_ROOT).items():
+            if bodies[key] != page:
+                raise ValueError("Nightly index differs from producer evidence")
+            project = str(parse_signed_json(page)["name"])
+            if bodies[f"versions/{project}/{projects[project]}.json"] != page:
+                raise ValueError("Nightly version differs from producer evidence")
+        manifest = parse_signed_json(bodies[prefix + "manifest.json"])
+        if (
+            manifest["commit"] != engine["commit"]
+            or manifest["inferenceCommit"] != producers["inference"]["commit"]
+        ):
+            raise ValueError("Nightly manifest source differs from producer evidence")
     return plan
 
 

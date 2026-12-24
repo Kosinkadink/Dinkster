@@ -1,5 +1,6 @@
 """Check retained publisher proofs against independently reviewed workflow identities."""
 
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -15,6 +16,8 @@ INFERENCE = "dinkster-inference"
 FRONTEND = "dinkster-frontend"
 COMPILER = "dinkster-workflow"
 RUNTIME = "dinkster-workflow-runtime"
+NIGHTLY_REF = "refs/heads/release/nightly"
+NIGHTLY_SOURCE = "nightly-source.json"
 ROLES = {
     **dict.fromkeys(PUBLISHED_PROJECTS, "engine"),
     FRONTEND: "editor",
@@ -32,12 +35,20 @@ def publisher(role: str, expected: dict):
     workflow = "release" if role == "inference" else f"stage-{role}"
     commit = expected["commit"]
     ref = REF
+    trigger = "push"
     if role == "inference":
         ref = "refs/tags/v" + expected["version"]
     elif role == "editor":
         ref = "refs/tags/node-declaration-preview-" + expected["version"]
     elif role == "engine":
         ref = "refs/tags/engine-node-declaration-artifacts-" + commit
+    if role in ("editor", "runtime") and "ref" in expected:
+        ref = expected["ref"]
+        if ref != REF:
+            raise ValueError("untrusted frontend producer branch")
+    if role == "engine" and "workflow_commit" in expected:
+        workflow, ref, trigger = "nightly", NIGHTLY_REF, "workflow_dispatch"
+        commit = expected["workflow_commit"]
     if not re.fullmatch("[0-9a-f]{40}", commit):
         raise ValueError("producer requires a reviewed full commit")
     return policy.AllOf(
@@ -51,7 +62,7 @@ def publisher(role: str, expected: dict):
             policy.OIDCSourceRepositoryRef(ref),
             policy.OIDCBuildSignerDigest(commit),
             policy.OIDCRunnerEnvironment("github-hosted"),
-            policy.OIDCBuildTrigger("push"),
+            policy.OIDCBuildTrigger(trigger),
             policy.OIDCRunInvocationURI(
                 f"{source}/actions/runs/{expected['run']}/attempts/{expected['attempt']}"
             ),
@@ -59,7 +70,21 @@ def publisher(role: str, expected: dict):
     )
 
 
+def source_identity(expected: dict) -> bytes:
+    """Bind the detached source to the protected workflow's attested subjects."""
+    return json.dumps(expected, sort_keys=True, separators=(",", ":")).encode()
+
+
 def verify(path: Path, role: str, expected: dict, proof: bytes) -> None:
+    bundles = json.loads(proof)
+    if isinstance(bundles, list):
+        for bundle in bundles:
+            try:
+                verify(path, role, expected, json.dumps(bundle).encode())
+                return
+            except Exception:
+                continue
+        raise ValueError(f"no matching publisher proof: {path.name}")
     identity = publisher(role, expected)
     if role == "inference" and expected.get("publisher") == "pypi":
         [bundle] = Provenance.model_validate_json(proof).attestation_bundles
@@ -80,3 +105,8 @@ def verify(path: Path, role: str, expected: dict, proof: bytes) -> None:
         != [{"sha256": sha256(path)}]
     ):
         raise ValueError(f"unverified build subject: {path.name}")
+    if role == "engine" and "workflow_commit" in expected:
+        if [s["digest"] for s in statement["subject"] if s["name"] == NIGHTLY_SOURCE] != [
+            {"sha256": hashlib.sha256(source_identity(expected)).hexdigest()}
+        ]:
+            raise ValueError("Nightly proof does not bind the selected source")
