@@ -58,7 +58,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Iterator, Sequence
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import IO, Any
 
 from tools.workflow_benchmark_observer import (
     ObserverInstallation,
@@ -112,11 +112,28 @@ def source_identity(root: Path, expected: str | None = None) -> dict[str, Any]:
     }
 
 
-def authenticate_artifacts(manifest: Path) -> list[dict[str, Any]]:
+# A file's volume, file index, size and modification time.
+FileIdentity = tuple[int, int, int, int]
+
+
+def _identity(stream: IO[bytes]) -> FileIdentity | None:
+    """Which file is open and its state; None where the system gives files no index."""
+    stat = os.fstat(stream.fileno())
+    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns) if stat.st_ino else None
+
+
+def authenticate_artifacts(
+    manifest: Path,
+) -> tuple[list[dict[str, Any]], list[FileIdentity | None]]:
+    """Hash every file the manifest names.
+
+    Each entry comes with the identity of the file that was hashed, or None when
+    that file changed while it was read or cannot be identified.
+    """
     entries = json.loads(manifest.read_text())
     if not isinstance(entries, list) or not entries:
         raise ValueError("artifact manifest must be a nonempty list")
-    result, seen = [], set()
+    result, identities, seen = [], [], set()
     for entry in entries:
         path = Path(entry["path"])
         name, category = entry["name"], entry["category"]
@@ -138,7 +155,10 @@ def authenticate_artifacts(manifest: Path) -> list[dict[str, Any]]:
         seen.add(key)
         if not path.is_absolute() or not path.is_file():
             raise ValueError("artifact path must name an absolute local file")
-        digest = file_digest(path)
+        with path.open("rb") as stream:
+            before = _identity(stream)
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            identities.append(before if before == _identity(stream) else None)
         if digest != entry["sha256"]:
             raise ValueError(f"artifact digest differs: {category}/{name}")
         size = path.stat().st_size
@@ -153,10 +173,21 @@ def authenticate_artifacts(manifest: Path) -> list[dict[str, Any]]:
                 "bytes": size,
             }
         )
-    return result
+    return result, identities
 
 
-def server_command(args: argparse.Namespace, artifacts: list[dict[str, Any]]) -> list[str]:
+def server_command(
+    args: argparse.Namespace,
+    artifacts: list[dict[str, Any]],
+    identities: list[FileIdentity | None],
+) -> list[str]:
+    """Stage the authenticated inputs under the output directory and name the server's command.
+
+    A staged hard link that is the very file that was hashed, in the state it was
+    hashed in, has the hashed content and is not read again. A copy, and a link
+    whose identity differs or is unknown, is hashed in full. How each input was
+    staged and verified is retained in staged-inputs.json.
+    """
     output = args.output
     for name in (
         "images",
@@ -207,11 +238,13 @@ def server_command(args: argparse.Namespace, artifacts: list[dict[str, Any]]) ->
         model_paths["custom_nodes"] = str(
             Path(__file__).resolve().parents[1] / "scripts/comfyui_benchmark_nodes"
         )
-    for artifact in artifacts:
+    staging = []
+    for artifact, identity in zip(artifacts, identities, strict=True):
         category = artifact["category"]
         directory = output / "base" / ("input" if category == "input" else "models/" + category)
         target = directory / artifact["name"]
         target.parent.mkdir(parents=True, exist_ok=True)
+        staged = "link"
         try:
             os.link(artifact["path"], target)
         except OSError as error:
@@ -222,10 +255,22 @@ def server_command(args: argparse.Namespace, artifacts: list[dict[str, Any]]) ->
                     "insufficient space to stage an input on another filesystem"
                 ) from error
             shutil.copyfile(artifact["path"], target)
-        if file_digest(target) != artifact["sha256"]:
-            raise ValueError("staged artifact changed during authentication")
+            staged = "copy"
+        with target.open("rb") as stream:
+            same = staged == "link" and identity is not None and _identity(stream) == identity
+            if not same and hashlib.file_digest(stream, "sha256").hexdigest() != artifact["sha256"]:
+                raise ValueError("staged artifact changed during authentication")
+        staging.append(
+            {
+                "category": category,
+                "name": artifact["name"],
+                "staged": staged,
+                "verified_by": "identity" if same else "digest",
+            }
+        )
         if category != "input":
             model_paths[category] = str(directory)
+    save(output / "staged-inputs.json", staging)
     save(output / "models.yaml", {"benchmark": model_paths})
     common = [
         "--base-directory",
@@ -1072,7 +1117,7 @@ def main(system: str, argv: Sequence[str] | None = None) -> int:
             (args.output / "native-jobs.json").write_bytes(native_bytes)
         else:
             validate_workload(report["workload"])
-        report["artifacts"] = authenticate_artifacts(args.artifacts)
+        report["artifacts"], identities = authenticate_artifacts(args.artifacts)
         if managed:
             report["installation"] = installation_identity(
                 args.installation, report["sources"]["dinkster"]
@@ -1081,7 +1126,7 @@ def main(system: str, argv: Sequence[str] | None = None) -> int:
             gpu = ("--gpu", args.gpu_uuid) if args.gpu_uuid else ()
             command = supervisor_command(args, "start", *gpu)
         else:
-            command = server_command(args, report["artifacts"])
+            command = server_command(args, report["artifacts"], identities)
         report["command"] = command
         report["device"] = {"kind": "cpu"} if args.cpu else {"kind": "cuda", "uuid": args.gpu_uuid}
         save(args.output / "report.json", report)
@@ -1330,7 +1375,7 @@ def main(system: str, argv: Sequence[str] | None = None) -> int:
         # waits until the server is gone and the sampler has stopped; a sampler still
         # running is an error above. The report saved above fails until this passes.
         try:
-            if authenticate_artifacts(args.artifacts) != report["artifacts"]:
+            if authenticate_artifacts(args.artifacts)[0] != report["artifacts"]:
                 raise ValueError("artifacts changed during execution")
         except (Exception, KeyboardInterrupt) as error:
             report["errors"].append(f"{type(error).__name__}: {error}")
