@@ -12,6 +12,8 @@ and DINKSTER_{STABLE,NIGHTLY}_CHANNEL_{SIGNING_KEY,KEY_ID} for the selected chan
 are read. The PEM private key must match that channel's supervisor trust map;
 KEY_ID confirms the pin and cannot introduce a trusted key. Missing pins refuse
 publication. The unsigned channel must include channel and omit signature.
+Development objects require snapshots/<engineVersion>/selection.json under
+dev/v1/. Its staging inventory must exactly cover the other development objects.
 """
 
 from __future__ import annotations
@@ -189,6 +191,31 @@ def candidate(root: Path, channel: str, approved: str) -> tuple[dict, dict]:
     for manifest_key, manifest in ((engine_key, engine), (tools_key, tools)):
         for row in artifact_rows(manifest["artifacts"], "name"):
             referenced(manifest_key.rsplit("/", 1)[0] + "/" + cast("str", row["name"]), row)
+
+    development = {k: v for k, v in records.items() if k.startswith("dev/v1/")}
+    if development:
+        selection_key = f"dev/v1/snapshots/{plan['engineVersion']}/selection.json"
+        selection = metadata(selection_key)
+        if (
+            set(selection) != {"format", "producers", "objects"}
+            or selection["format"] != "dinkster.staging/1"
+            or not isinstance(selection["objects"], dict)
+            or not isinstance(selection["producers"], dict)
+        ):
+            raise ValueError("invalid development selection metadata")
+        expected = {"dev/v1/" + k: v for k, v in selection["objects"].items()}
+        if expected != {k: v for k, v in development.items() if k != selection_key}:
+            raise ValueError("development selection differs from complete publication inventory")
+        producer = selection["producers"].get("engine")
+        if not isinstance(producer, dict) or any(
+            producer.get(field) != plan[target]
+            for field, target in (
+                ("commit", "commit"),
+                ("version", "engineVersion"),
+                ("supervisor", "toolsVersion"),
+            )
+        ):
+            raise ValueError("development selection differs from the approved engine/tools pair")
 
     # All mirror-local references, including dev wheels and metadata pages, are
     # bound to this inventory. Other mirror environments cannot fill its holes.

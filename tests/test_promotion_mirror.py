@@ -84,6 +84,22 @@ def prepare(root: Path, channel: str, predecessor: str | None = None) -> dict:
         }
     )
     put("dev/v1/indexes/0.0.24/simple/dinkster/", page, "application/vnd.pypi.simple.v1+json")
+    for number in range(33):
+        put(f"dev/v1/snapshots/0.0.24/evidence-{number}.json", {"evidence": number})
+    put(
+        "dev/v1/snapshots/0.0.24/selection.json",
+        {
+            "format": "dinkster.staging/1",
+            "producers": {
+                "engine": {"commit": commit, "version": "0.0.24", "supervisor": "0.0.19"}
+            },
+            "objects": {
+                key.removeprefix("dev/v1/"): row
+                for key, row in records.items()
+                if key.startswith("dev/v1/")
+            },
+        },
+    )
     channel_doc = {
         "format": "dinkster.channel/1",
         "channel": channel,
@@ -259,6 +275,12 @@ def test_publication_and_rerun_preserve_bytes_and_publish_only_authorized_channe
     published = store.objects.copy()
     assert store.writes[-1] == channel_key
     assert set(store.writes) == set(plan["objects"])
+    index_key = "dev/v1/indexes/0.0.24/simple/dinkster/"
+    assert store.objects[index_key] == (
+        (root / index_key / "index.json").read_bytes(),
+        "application/vnd.pypi.simple.v1+json",
+    )
+    assert index_key + "index.json" not in store.objects
     expected_host = "releases.dinkster.org" if channel == "stable" else "nightly.dinkster.org"
     assert {host for host, _ in store.reads} == {expected_host}
     envelope = store.objects[channel_key][0]
@@ -369,11 +391,15 @@ def test_bad_public_objects_never_expose_a_channel(publication, monkeypatch, fau
         "environment",
         "cross-channel-key",
         "unprovisioned-key",
+        "selection-record",
+        "selection-pair",
+        "selection-missing",
     ],
 )
 def test_invalid_candidate_or_authorization_writes_nothing(publication, monkeypatch, fault):
     root, store, _, _ = publication
     plan = prepare(root, "nightly")
+    page_key = "dev/v1/indexes/0.0.24/simple/dinkster/"
     if fault == "approval":
         with pytest.raises(ValueError, match="digest"):
             mirror.publish(root, "nightly", "0" * 64)
@@ -402,7 +428,6 @@ def test_invalid_candidate_or_authorization_writes_nothing(publication, monkeypa
     elif fault == "channel":
         plan["channel"] = "stable"
     elif fault in {"page-hash", "environment"}:
-        page_key = "dev/v1/indexes/0.0.24/simple/dinkster/"
         path = root / page_key / "index.json"
         page = json.loads(path.read_bytes())
         if fault == "page-hash":
@@ -415,6 +440,26 @@ def test_invalid_candidate_or_authorization_writes_nothing(publication, monkeypa
         plan["objects"][page_key].update(
             record(path.read_bytes(), "application/vnd.pypi.simple.v1+json")
         )
+    if fault in {
+        "page-hash",
+        "environment",
+        "selection-record",
+        "selection-pair",
+        "selection-missing",
+    }:
+        selection_key = "dev/v1/snapshots/0.0.24/selection.json"
+        path = root / selection_key
+        selection = json.loads(path.read_bytes())
+        if fault == "selection-record":
+            selection["objects"]["snapshots/0.0.24/evidence-32.json"]["media"] = "text/plain"
+        elif fault == "selection-pair":
+            selection["producers"]["engine"]["supervisor"] = "0.0.18"
+        elif fault == "selection-missing":
+            selection["objects"].pop("snapshots/0.0.24/evidence-32.json")
+        else:
+            selection["objects"][page_key.removeprefix("dev/v1/")] = plan["objects"][page_key]
+        path.write_bytes(canonical(selection))
+        plan["objects"][selection_key] = record(path.read_bytes(), "application/json")
     (root / "publication.json").write_bytes(canonical(plan))
     with pytest.raises((ValueError, KeyError)):
         run(root, "nightly")
