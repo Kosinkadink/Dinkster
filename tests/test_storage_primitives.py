@@ -13,6 +13,7 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
+from dinkster_assets import AssetVault, digest_bytes
 from dinkster_library.produced_scratch import (
     ProducedScratchState,
     claim_inactive_produced_job,
@@ -38,6 +39,25 @@ def test_deep_install_reads_and_job_ownership(tmp_path: Path) -> None:
     native.write_bytes(b"license")
     with open_read(member, "rb") as stream:
         assert stream.read() == b"license"
+
+    # A short staging name can publish to a much longer digest name.
+    staged = tmp_path / "audio"
+    staged.write_bytes(b"audio")
+    digest = member.with_name("a" * 64)
+    replace_file(staged, digest, durable=False)
+    assert filesystem_path(digest).read_bytes() == b"audio"
+    replace_file(digest, staged)
+    assert staged.read_bytes() == b"audio"
+
+    vault = AssetVault(member.parent / "vault")
+    key = digest_bytes(b"audio")
+    with vault.writer(key) as writer:
+        writer.write(b"audio")
+        published = writer.commit()
+    assert published.read_bytes() == b"audio"
+    assert vault.has(key) and vault.resolve(key) == published
+    assert vault.digests() == [key]
+    assert vault.delete(key) and not vault.has(key)
 
     scratch = root / "engine-state" / "main" / ("working-" + "a" * 32) / "scratch"
     with closing(hold_produced_job(scratch, "job")):
