@@ -920,6 +920,12 @@
 - Connected event clients do not need to close their browser before an installed
   snapshot can stop or be replaced. Authenticated supervisor shutdown closes
   their event connections so clients can reconnect to the active snapshot.
+- Home and the CLI treat a managed launch from an earlier OS boot on the same
+  machine as stopped. A missing supervisor alone does not prove its children
+  exited. For an older launch without boot identity, run `stop --yes`. If it
+  reports that it recorded this boot, restart the computer once and retry.
+  Recovery requires the same machine and unchanged lifecycle receipt. Status
+  and planning never record a boot observation.
 - `dinkster-env move` plans before confirmation, preserves project assets and
   named engine assignments, and checks destination health before committing.
   Folder grants inside the environment follow their moved directories; external
