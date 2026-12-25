@@ -72,7 +72,7 @@ def _request(url: str, body: dict[str, Any] | None = None) -> tuple[int, Any]:
 
 def _mark(path: Path, name: str, **detail: object) -> None:
     record = {
-        "t": time.monotonic_ns(),
+        "t": time.perf_counter_ns(),
         "dur": 0,
         "wall": time.time_ns(),
         "pid": os.getpid(),

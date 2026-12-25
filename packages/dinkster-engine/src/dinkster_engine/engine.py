@@ -2590,7 +2590,7 @@ class Engine:
                         warnings.append({k: v for k, v in event.data.items() if k != "ts"})
                     self._emit_node_event(run_id, label, event, selection)
 
-                admission_asked = time.monotonic_ns()
+                admission_asked = dispatch_timing.now()
                 async with InvocationLease(
                     lambda: self._admission(schema, inputs, selection)
                 ) as lease:

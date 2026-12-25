@@ -1379,7 +1379,7 @@ async def serve_connection(
         with contextlib.suppress(Exception):
             await send({"type": "memoryReport", **await memory_snapshot()})
 
-    hello_began = time.monotonic_ns()
+    hello_began = dispatch_timing.now()
     hello: dict[str, object] = {
         "type": "hello",
         "protocol": PROTOCOL_VERSION,
