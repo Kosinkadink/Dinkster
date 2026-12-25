@@ -19,7 +19,12 @@ from packaging.tags import compatible_tags, cpython_tags, mac_platforms
 from packaging.utils import canonicalize_name, parse_wheel_filename
 from packaging.version import Version
 
-from scripts.build_release import LINUX_PLATFORMS, engine_base_interfaces, read_base_manifest
+from scripts.build_release import (
+    LINUX_PLATFORMS,
+    base_environment,
+    engine_base_interfaces,
+    read_base_manifest,
+)
 
 REPOSITORY = "Kosinkadink/Dinkster-Environments"
 TORCH_PACKAGES = {"torch", "torchvision"}
@@ -187,6 +192,8 @@ def qualify(root: Path, path: Path, tag: str) -> dict:
         raise ValueError("base is missing a required torch wheel")
     for text in project["dependency-groups"]["engine-base"]:
         requirement = Requirement(text)
+        if requirement.marker and not requirement.marker.evaluate(base_environment(manifest)):
+            continue
         name = canonicalize_name(requirement.name)
         # The compiler follows the editor and ships in the engine overlay.
         if name == "dinkster-workflow":

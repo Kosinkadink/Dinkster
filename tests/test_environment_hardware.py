@@ -19,6 +19,9 @@ from dinkster_supervisor import environment_hardware as hardware
         ("linux", "x86_64", "580.82", "12.0", ["linux-nvidia", "linux-cpu"]),
         ("linux", "x86_64", "580.81", "12.0", ["linux-cpu"]),
         ("linux", "x86_64", None, None, ["linux-cpu"]),
+        ("linux", "aarch64", "590", "12.1", ["linux-arm64-nvidia", "linux-arm64-cpu"]),
+        ("win32", "ARM64", "590", "12.1", ["win-arm64-nvidia"]),
+        ("win32", "ARM64", "570", "12.1", []),
         ("darwin", "arm64", None, None, ["mac-arm64"]),
         ("darwin", "x86_64", None, None, []),
     ],
@@ -37,6 +40,9 @@ def test_build_selection_recommends_supported_graphics_and_offers_cpu_last(
     for name, os_name, architecture, limits in [
         ("win-cpu", "windows", "x86_64", None),
         ("linux-cpu", "linux", "x86_64", None),
+        ("linux-arm64-cpu", "linux", "arm64", None),
+        ("linux-arm64-nvidia", "linux", "arm64", ("580.82", "12.1", None)),
+        ("win-arm64-nvidia", "windows", "arm64", ("580.82", "12.1", None)),
         ("mac-arm64", "macos", "arm64", None),
         ("win-nvidia-cu126", "windows", "x86_64", ("560.76", "7.5", "12.0")),
         ("win-nvidia", "windows", "x86_64", ("580.82.0", "8.0.0", None)),
@@ -95,6 +101,7 @@ def test_build_selection_recommends_supported_graphics_and_offers_cpu_last(
     empty_expected = {
         ("win32", "AMD64"): ["win-cpu"],
         ("linux", "x86_64"): ["linux-cpu"],
+        ("linux", "aarch64"): ["linux-arm64-cpu"],
         ("darwin", "arm64"): ["mac-arm64"],
     }.get((system, arch), [])
     empty_choices = empty["choices"]
@@ -128,11 +135,11 @@ def test_build_selection_recommends_supported_graphics_and_offers_cpu_last(
         missing = hardware.hardware_selection(manifests, cards, assigned=("missing",))
         assert missing["variant"] is None and missing["choices"] == []
         assert missing["gpus"] == [] and missing["refusal"] is not None
-        cpu = hardware.hardware_selection(manifests, cards, requested=expected[-1])
-        assert cpu["variant"] == expected[-1] and cpu["gpus"] == []
-        assert cpu["choices"] == choices and cpu["refusal"] is None
-        assert cpu["buildLabel"] == choices[-1]["label"]
-        assert cpu["buildReason"] == choices[-1]["reason"]
+        explicit = hardware.hardware_selection(manifests, cards, requested=expected[-1])
+        assert explicit["variant"] == expected[-1] and explicit["gpus"] == choices[-1]["gpus"]
+        assert explicit["choices"] == choices and explicit["refusal"] is None
+        assert explicit["buildLabel"] == choices[-1]["label"]
+        assert explicit["buildReason"] == choices[-1]["reason"]
         if expected == ["win-nvidia", "win-nvidia-cu126", "win-cpu"]:
             mixed = hardware.hardware_selection(
                 manifests, [{**cards[0], "computeCapability": "12.0"}, cards[1]]

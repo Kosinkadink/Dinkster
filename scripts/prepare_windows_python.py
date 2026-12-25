@@ -16,10 +16,10 @@ import urllib.request
 from pathlib import Path
 
 # This source pin moves with the Windows base's SQLite override, not with uv's catalog.
-ENVIRONMENTS_COMMIT = "f0d10799dff79d92fab2d6b45da9c91e2f35b4e9"
+ENVIRONMENTS_COMMIT = "ccd583a1e8b25be69d45dd0cbab3cda51c609a96"
 INPUTS = {
-    "windows_sqlite.py": "8b8b02d2a86f22f06bbb10424076ad06aac5c3f27f7caf3916a42cfc55f5aa6d",
-    "variants.toml": "884515be492964f2a1c5bcde70fc0e7e6ee95ad77c205ea8917ed6f9a121e02e",
+    "windows_sqlite.py": "853e676092976abc4f0693ae3b17b1eb87c7c0b1faf08aa27dd2ea375b14dd29",
+    "variants.toml": "a1d62b3fbc6d9379831cf5a47b95a79cfa9eb9dbc6e0c2c8b598f281660a0e43",
 }
 MINIMUM_UV_VERSION = (0, 13, 6)
 PINNED_PYTHON_VERSION = "3.14.10"

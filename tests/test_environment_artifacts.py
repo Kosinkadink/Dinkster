@@ -1129,6 +1129,10 @@ def test_locked_dependencies_use_exact_remote_bytes_and_reuse_the_shared_store(
     [
         (("macos", "arm64"), "darwin", "arm64", True),
         (("macos", "arm64"), "darwin", "aarch64", True),
+        (("windows", "arm64"), "win32", "ARM64", True),
+        (("linux", "arm64"), "linux", "aarch64", True),
+        (("windows", "x86_64"), "win32", "ARM64", False),
+        (("linux", "x86_64"), "linux", "aarch64", False),
         (("macos", "arm64"), "darwin", "x86_64", False),
         (("macos", "arm64"), "win32", "AMD64", False),
         (("macos", "arm64"), "win32", "ARM64", False),

@@ -506,7 +506,9 @@ def supported_cards(base: dict[str, object], cards: list[GraphicsCard]) -> list[
 
 def native_bases(manifests: dict[str, dict[str, object]]) -> dict[str, dict[str, object]]:
     os_name = {"win32": "windows", "linux": "linux", "darwin": "macos"}.get(sys.platform)
-    arch = {"amd64": "x86_64", "x86_64": "x86_64", "arm64": "arm64"}.get(platform.machine().lower())
+    from .environment_platform import native_arch
+
+    arch = native_arch(platform.machine())
     return {
         name: base
         for name, base in manifests.items()
@@ -664,6 +666,8 @@ def build_reason(base: dict[str, object], cards: list[GraphicsCard]) -> str:
 def build_label(variant: str) -> str:
     return {
         "win-nvidia": "NVIDIA graphics",
+        "win-arm64-nvidia": "NVIDIA graphics",
+        "linux-arm64-nvidia": "NVIDIA graphics",
         "win-nvidia-cu126": "NVIDIA graphics, older drivers",
         "win-intel": "Intel graphics",
         "win-amd": "AMD graphics",
@@ -673,6 +677,7 @@ def build_label(variant: str) -> str:
         "mac-arm64": "Mac with Apple Silicon",
         "win-cpu": "CPU only",
         "linux-cpu": "CPU only",
+        "linux-arm64-cpu": "CPU only",
     }.get(variant, variant)
 
 

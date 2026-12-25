@@ -532,6 +532,25 @@ def test_independent_tools_versions_keep_the_supervisor_release_line(
     assert stable["commit"] == development["commit"]
 
 
+def test_extended_tools_require_both_arm64_archives(
+    tools_publication: tuple[Path, dict[str, bytes]],
+) -> None:
+    from dinkster_supervisor.environment_state import EnvironmentError
+    from dinkster_supervisor.environment_tools import validate_tools_manifest
+
+    output, _ = tools_publication
+    manifest = json.loads((output / "tools-manifest.json").read_bytes())
+    rows = manifest["artifacts"]
+    for system in ("linux", "windows"):
+        rows.append(dict(rows[0], name=f"dinkster-tools-{system}-arm64.zip"))
+    data = json.dumps(manifest).encode()
+    validate_tools_manifest(data, hashlib.sha256(data).hexdigest())
+    for row in rows:
+        data = json.dumps(dict(manifest, artifacts=[r for r in rows if r != row])).encode()
+        with pytest.raises(EnvironmentError, match="five-platform"):
+            validate_tools_manifest(data, hashlib.sha256(data).hexdigest())
+
+
 @pytest.mark.network("pypi.org", "files.pythonhosted.org")
 @pytest.mark.parametrize("invalid_input", [None, "abi", "dependency"])
 def test_tools_archive_runs_from_relocated_path_without_host_tools(

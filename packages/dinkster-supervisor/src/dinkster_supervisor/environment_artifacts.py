@@ -280,10 +280,7 @@ def validate_manifest(
         platform = cast("dict[str, object]", platform)
         if platform.get("os") not in ("windows", "linux", "macos"):
             raise EnvironmentError("base manifest platform is invalid")
-        if platform.get("arch") != "x86_64" and (platform["os"], platform.get("arch")) != (
-            "macos",
-            "arm64",
-        ):
+        if platform.get("arch") not in ("x86_64", "arm64"):
             raise EnvironmentError("unsupported base architecture")
         python = document.get("interpreter")
         if not isinstance(python, dict):
@@ -536,8 +533,9 @@ def acquire_base(
     host = {"win32": "windows", "darwin": "macos"}.get(sys.platform, "linux")
     if platform["os"] != host:
         raise EnvironmentError("selected variant does not run on this operating system")
-    architecture = machine().lower()
-    architecture = {"amd64": "x86_64", "aarch64": "arm64"}.get(architecture, architecture)
+    from .environment_platform import native_arch
+
+    architecture = native_arch(machine())
     if platform["arch"] != architecture:
         raise EnvironmentError("selected variant does not run on this architecture")
     label = base_label(base)
