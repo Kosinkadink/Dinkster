@@ -14,6 +14,8 @@ from dinkster_shared_routes.identity import routes as principal_list_routes
 from dinkster_shared_routes.library import availability_routes
 from dinkster_shared_routes.library import routes as library_browse_routes
 from dinkster_shared_routes.projects import routes as project_routes
+from dinkster_shared_routes.records import routes as record_routes
+from dinkster_shared_routes.records import upload_routes
 from dinkster_store.http_endpoints import Routes
 
 from . import (
@@ -42,6 +44,8 @@ from . import (
 
 ENGINE_ROUTES: tuple[Routes, ...] = (
     availability_routes,
+    upload_routes,
+    record_routes,
     assets.routes,
     assets.record_routes,
     assets.selection_routes,
