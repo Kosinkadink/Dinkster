@@ -64,6 +64,7 @@ from dinkster_protocol import (
     attention_route_token_from_wire,
     canonical_attention_route_token_bytes,
     derive_attention_route_token,
+    dispatch_timing,
 )
 from dinkster_protocol.lookups import LOOKUP_ERRORS, LookupCallError, lookup_marks_from_wire
 from dinkster_protocol.pack_functions import (
@@ -986,7 +987,10 @@ class BoundarySession:
         self._worker_protocol = None
         self._reader = reader
         self._writer = writer
-        frame = await asyncio.wait_for(read_frame(reader), timeout)
+        with dispatch_timing.wait("session.read_hello", pack=self._pack, role=self._role):
+            frame = await asyncio.wait_for(read_frame(reader), timeout)
+        # Everything from here to the end of the handshake is synchronous.
+        hello_read = time.monotonic_ns()
         if frame is not None and frame[0].get("type") == "error":
             # The peer refused us and said why (busy, protocol mismatch):
             # surface its words, not a generic handshake failure.
@@ -1139,6 +1143,13 @@ class BoundarySession:
         # dispatch enrollment requires a real token and refuses without one.
         instance = header.get("workerInstance")
         self._instance_token = instance if isinstance(instance, str) and instance else None
+        dispatch_timing.finish_work(
+            "session.parse_hello",
+            hello_read,
+            pack=self._pack,
+            role=self._role,
+            schemas=len(self._schemas),
+        )
         self._loop = asyncio.get_running_loop()
         self._codec.set_transport_profile(
             TRANSPORT_LOCAL_SHM if self._codec.uses_shm else TRANSPORT_NETWORK_COMPACT

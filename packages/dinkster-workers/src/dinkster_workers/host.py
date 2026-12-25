@@ -87,6 +87,7 @@ from dinkster_protocol import (
     NodeError,
     attention_capability_evidence_to_wire,
     attention_route_token_to_wire,
+    dispatch_timing,
 )
 from dinkster_protocol.lookups import (
     LOOKUP_TIME_LIMIT,
@@ -496,9 +497,12 @@ def load_pack(
 ]:
     validate_registration_claims(manifest)
     has_native_arm = any(arm == "native" for arm, _node_types in manifest.arms)
-    attention_runtime, attention_capabilities, attention_route_token = (
-        _discover_attention_runtime() if has_native_arm else (None, None, None)
-    )
+    with dispatch_timing.work(
+        "worker.attention_discovery", pack=manifest.name, native_arm=has_native_arm
+    ):
+        attention_runtime, attention_capabilities, attention_route_token = (
+            _discover_attention_runtime() if has_native_arm else (None, None, None)
+        )
     # Declared assets install BEFORE any pack entry runs, so schema-time
     # and execute-time code both reach the pack's own [[pack.assets]]
     # through dinkster_api.v1.declared_asset. The active context keeps tables
@@ -575,12 +579,18 @@ def load_pack(
             uses=manifest.uses_types,
         ):
             if manifest.types_entry is not None:
-                register = resolve_pack_entry(manifest.types_entry)
-                if not callable(register):
-                    raise ManifestError(f"entry '{manifest.types_entry}' is not callable")
-                register(registry)
-        node_classes = _node_classes(manifest.nodes_entry, resolve_pack_entry(manifest.nodes_entry))
-        default_schemas = build_schemas(node_classes)
+                with dispatch_timing.work("worker.pack.types", pack=manifest.name):
+                    register = resolve_pack_entry(manifest.types_entry)
+                    if not callable(register):
+                        raise ManifestError(f"entry '{manifest.types_entry}' is not callable")
+                    register(registry)
+        with dispatch_timing.work("worker.pack.import_nodes", pack=manifest.name) as imported:
+            node_classes = _node_classes(
+                manifest.nodes_entry, resolve_pack_entry(manifest.nodes_entry)
+            )
+            imported["nodes"] = len(node_classes)
+        with dispatch_timing.work("worker.pack.schemas", pack=manifest.name):
+            default_schemas = build_schemas(node_classes)
         if manifest.publisher != "dinkster":
             for node_type in default_schemas:
                 if node_type not in manifest.executes and not claim_covers(
@@ -592,8 +602,12 @@ def load_pack(
         # The same startup enumeration as the isolated worker path: static
         # lists are validated now, lazy providers are held uninvoked and
         # served per fetch by the in-process worker itself.
-        choices = load_choices(manifest, resolve=resolve_pack_entry)
-        consumers = load_consumers(manifest, resolve=resolve_pack_entry)
+        with dispatch_timing.work("worker.pack.choices", pack=manifest.name) as chosen:
+            choices = load_choices(manifest, resolve=resolve_pack_entry)
+            chosen["static"] = len(choices.static)
+            chosen["lazy"] = len(choices.lazy)
+        with dispatch_timing.work("worker.pack.consumers", pack=manifest.name):
+            consumers = load_consumers(manifest, resolve=resolve_pack_entry)
         # Boundary workers acquire their lease in serve_connection instead.
         planner = (
             load_planner(manifest, resolve=resolve_pack_entry) if reservations is not None else None
@@ -939,9 +953,11 @@ async def serve(
 ) -> None:
     manifest = load_manifest(Path(manifest_path), part=part)
     add_pack_root_to_import_path(manifest, sys.path)
-    worker, registry, _node_classes, arm_workers = load_pack(
-        manifest, type_providers=type_providers_from_env(os.environ.get(TYPE_PROVIDERS_ENV))
-    )
+    dispatch_timing.watch_loop()
+    with dispatch_timing.work("worker.load_pack", pack=manifest.name):
+        worker, registry, _node_classes, arm_workers = load_pack(
+            manifest, type_providers=type_providers_from_env(os.environ.get(TYPE_PROVIDERS_ENV))
+        )
     with use_declared_asset_pack(manifest.name):
         planner = load_planner(manifest)
         consumers = worker.memory_consumers
@@ -1005,11 +1021,17 @@ async def serve_many(
     loaded: list[tuple[Any, ...]] = []
     selectors = tuple(parts) if parts else (None,) * len(manifest_paths)
     type_providers = type_providers_from_env(os.environ.get(TYPE_PROVIDERS_ENV))
+    dispatch_timing.watch_loop()
+    dispatch_timing.mark("worker.serve_many", packs=len(manifest_paths))
     for path, part in zip(manifest_paths, selectors, strict=True):
         manifest = load_manifest(Path(path), part=part)
         add_pack_root_to_import_path(manifest, sys.path)
-        pack_load = load_pack(manifest, type_providers=type_providers)
-        with use_declared_asset_pack(manifest.name):
+        with dispatch_timing.work("worker.load_pack", pack=manifest.name):
+            pack_load = load_pack(manifest, type_providers=type_providers)
+        with (
+            dispatch_timing.work("worker.pack.other_entries", pack=manifest.name),
+            use_declared_asset_pack(manifest.name),
+        ):
             loaded.append(
                 (
                     manifest,
@@ -1029,10 +1051,12 @@ async def serve_many(
             )
 
     registries = [item[1][1] for item in loaded]
-    for registry in registries:
-        for peer_registry in registries:
-            if peer_registry is not registry:
-                registry.inherit_types(peer_registry)
+    with dispatch_timing.work("worker.inherit_types", registries=len(registries)):
+        for registry in registries:
+            for peer_registry in registries:
+                if peer_registry is not registry:
+                    registry.inherit_types(peer_registry)
+    dispatch_timing.mark("worker.packs_loaded", packs=len(loaded))
 
     connected = asyncio.Barrier(len(loaded))
     # Handle descriptors name this process, so every pack conversation shares one store.
@@ -1059,7 +1083,8 @@ async def serve_many(
             extensions,
             schemas,
         ) = item
-        reader, writer = await connect_endpoint(endpoint)
+        with dispatch_timing.wait("worker.connect", pack=manifest.name):
+            reader, writer = await connect_endpoint(endpoint)
         try:
             # Capability imports must not delay another peer's authentication.
             await connected.wait()
@@ -1354,6 +1379,7 @@ async def serve_connection(
         with contextlib.suppress(Exception):
             await send({"type": "memoryReport", **await memory_snapshot()})
 
+    hello_began = time.monotonic_ns()
     hello: dict[str, object] = {
         "type": "hello",
         "protocol": PROTOCOL_VERSION,
@@ -1464,11 +1490,17 @@ async def serve_connection(
         # ground truth before the first invocation; refreshed by every
         # memoryReport/memoryReleaseResult. GPU workers without a pack
         # probe report physical capacity without creating a CUDA context.
-        hello["measured"] = measure()
+        with dispatch_timing.work("worker.hello.telemetry", pack=pack_name):
+            hello["measured"] = measure()
     if schema_reload is not None:
         hello["schemaReload"] = True
-    await send(hello)
-    await send_report()
+    dispatch_timing.finish_work(
+        "worker.build_hello", hello_began, pack=pack_name, schemas=len(schemas)
+    )
+    with dispatch_timing.wait("worker.hello.send", pack=pack_name):
+        await send(hello)
+    with dispatch_timing.wait("worker.first_memory_report", pack=pack_name):
+        await send_report()
 
     async def notify_schema_reload() -> None:
         assert schema_reload is not None
@@ -3595,6 +3627,7 @@ async def serve_connection(
 
 
 def main() -> None:
+    dispatch_timing.mark("worker.main")
     parser = argparse.ArgumentParser(description="Dinkster isolated worker host")
     parser.add_argument(
         "--endpoint", required=True, action="append", help="boundary endpoint to connect back to"
@@ -3683,10 +3716,11 @@ def main() -> None:
         simple_vram_headroom = AcceleratorMemoryPolicy(
             physical_headroom_bytes=_accelerator_headroom_base
         ).minimum_free_bytes
-    initialized = _bootstrap_aimdo(
-        args.aimdo_init or aimdo_armed,
-        simple_vram_headroom=simple_vram_headroom,
-    )
+    with dispatch_timing.work("worker.bootstrap_aimdo", armed=args.aimdo_init or aimdo_armed):
+        initialized = _bootstrap_aimdo(
+            args.aimdo_init or aimdo_armed,
+            simple_vram_headroom=simple_vram_headroom,
+        )
     os.environ.pop(_ACCELERATOR_BUDGETS_ENV, None)
     if vram_budgets:
         os.environ[_ACCELERATOR_BUDGETS_ENV] = ",".join(

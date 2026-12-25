@@ -137,6 +137,7 @@ from dinkster_protocol import (
     SavedArtifact,
     attention_policy_config_to_wire,
     derive_attention_route_token,
+    dispatch_timing,
     extension_behavior_hash,
     resolve_role_policy,
 )
@@ -2584,20 +2585,27 @@ class ServingComposer:
                 for record in self._records.values()
                 if record.spec.worker_group == group_name and isinstance(record.worker, LazyWorker)
             ]
-            for member in members:
-                self._check_worker_execution(member.worker)
-                member.worker.validate_source()
+            with dispatch_timing.work(
+                "group.validate_sources", group=group_name, members=len(members)
+            ):
+                for member in members:
+                    self._check_worker_execution(member.worker)
+                    member.worker.validate_source()
             # Group processes are single-use: a group that died after starting
             # is replaced by a fresh one whose sessions every member adopts.
             target = self._group_worker(members[0].spec) if replace_dead else current
             try:
-                await target.start()
+                with dispatch_timing.wait("group.start", group=group_name, members=len(members)):
+                    await target.start()
                 if replace_dead:
                     check_replaceable(current)
-                for member in members:
-                    live = target.members[member.manifest.execution_id]
-                    self._validate_body_arms(member.manifest, live)
-                    member.worker.adopt(live)
+                with dispatch_timing.work(
+                    "group.adopt_members", group=group_name, members=len(members)
+                ):
+                    for member in members:
+                        live = target.members[member.manifest.execution_id]
+                        self._validate_body_arms(member.manifest, live)
+                        member.worker.adopt(live)
             except BaseException:
                 await target.close()
                 raise
@@ -2626,7 +2634,18 @@ class ServingComposer:
                         check_replaceable(current)
                     task = asyncio.create_task(activate_group(current, replace_dead))
                     self._group_activations[current] = task
-                await asyncio.shield(task)
+                    began = True
+                else:
+                    began = False
+                # `began` tells the member that started the group from one that joined it.
+                with dispatch_timing.wait(
+                    "group.join_activation",
+                    group=group_name,
+                    pack=manifest.name,
+                    began=began,
+                    awaits=dispatch_timing.task_of(task),
+                ):
+                    await asyncio.shield(task)
                 worker = current_owner().members[manifest.execution_id]
             self._validate_body_arms(manifest, worker)
             return worker
@@ -3632,7 +3651,14 @@ class ServingComposer:
         died = isinstance(arm.execution_worker, LazyWorker) and arm.execution_worker.died
         if arm.name in cold_arms or (died and not live and not started):
             # A worker whose process died starts again here, once per planning call.
-            await arm.execution_worker.ensure_started()
+            with dispatch_timing.wait(
+                "plan.start_cold_arm",
+                run=run_id,
+                node_type=node_type,
+                arm=arm.name,
+                cold=arm.name in cold_arms,
+            ):
+                await arm.execution_worker.ensure_started()
             # Re-select with live capability evidence so policy cache identities
             # and fallback decisions never use a catalog as runtime authority.
             return await self._plan_execution(
@@ -3721,7 +3747,8 @@ class ServingComposer:
         async def prepare_host_types(atoms: set[str]) -> None:
             for host_worker, used_types in host_type_workers:
                 if atoms.intersection((*host_worker.catalog.types.atoms, *used_types)):
-                    await host_worker.ensure_started()
+                    with dispatch_timing.wait("host_types.start", pack=host_worker.pack):
+                        await host_worker.ensure_started()
 
         def resolve_providers(graph: Graph) -> Graph:
             return self._resolve_providers(
@@ -8060,11 +8087,13 @@ class ServingComposer:
             if isinstance(record.worker, LazyWorker) and record.worker.cold:
                 seen_groups.add(group)
                 targets.append(record.worker)
+        dispatch_timing.watch_loop()
         if targets:
-            await asyncio.gather(
-                *(worker.ensure_started() for worker in targets),
-                return_exceptions=True,
-            )
+            with dispatch_timing.wait("prewarm.worker_groups", groups=sorted(seen_groups)):
+                await asyncio.gather(
+                    *(worker.ensure_started() for worker in targets),
+                    return_exceptions=True,
+                )
 
     async def close(self) -> None:
         for task in tuple(self._group_activations.values()):
