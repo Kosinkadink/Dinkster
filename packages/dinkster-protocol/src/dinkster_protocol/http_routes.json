@@ -318,7 +318,10 @@
       "socketTicket": false,
       "personOnly": false,
       "bodyLimit": null,
-      "bodyFormat": "stream"
+      "bodyFormat": "stream",
+      "otherListeners": [
+        "supervisor"
+      ]
     },
     {
       "listener": "engine",
@@ -2365,7 +2368,10 @@
       "operator": false,
       "socketTicket": false,
       "personOnly": false,
-      "bodyLimit": 1048576
+      "bodyLimit": 1048576,
+      "otherListeners": [
+        "supervisor"
+      ]
     },
     {
       "listener": "engine",
@@ -2401,7 +2407,10 @@
       "operator": false,
       "socketTicket": false,
       "personOnly": false,
-      "bodyLimit": null
+      "bodyLimit": null,
+      "otherListeners": [
+        "supervisor"
+      ]
     },
     {
       "listener": "engine",
@@ -2455,7 +2464,10 @@
       "operator": false,
       "socketTicket": false,
       "personOnly": false,
-      "bodyLimit": 1048576
+      "bodyLimit": 1048576,
+      "otherListeners": [
+        "supervisor"
+      ]
     },
     {
       "listener": "local-upload",

@@ -32,6 +32,10 @@ Routing, in order:
   and so do the bytes of a listed project's saved workflow
   (``GET /api/assets/{digest}``) and the shared thumbnail of its output
   (``GET /api/assets/{digest}/thumbnail``, or its fixed-size ``/preview`` image);
+- the loopback machine owner can also upload editor workflow bytes
+  (``POST /api/assets``) and create, read or revision-check local workflow
+  records (``POST /api/library``, ``GET/PATCH /api/library/{id}``) without
+  granting general asset, scope or engine authority;
 - everything else passes to the open engine when it is ready, else 503
   ``engine-not-ready``. The events socket is refused the same way, and every
   proxied socket closes with 1012 when the open engine changes or stops, so
@@ -164,7 +168,7 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import Awaitable, Callable, Coroutine, Generator, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Generator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, cast
@@ -192,6 +196,7 @@ from dinkster_library.previews import (
 )
 from dinkster_shared_routes.library import AVAILABLE_ASSETS_KEY, LIBRARY_LIST_KEY, LibraryQuery
 from dinkster_shared_routes.projects import PROJECT_CALL_KEY
+from dinkster_shared_routes.records import RECORD_CONTROLS_KEY, RecordControls
 from dinkster_store.http_endpoints import (
     EndpointError,
     Handler,
@@ -236,6 +241,7 @@ from .home_setup import (
     start,
 )
 from .home_sources import destination_space, git_refs
+from .home_workflows import HomeWorkflows
 from .routes import HOME_LIBRARY_ROUTES
 from .routes.folders import FOLDER_CONTROLS_KEY
 from .routes.folders import routes as folder_routes
@@ -1268,6 +1274,12 @@ class HomeLibrary:
 
     async def call(self, operation: str, **arguments: object) -> dict[str, object]:
         """Raises _EngineOpening when an engine is starting or running."""
+        async with self.borrow() as client:
+            return await client.call(operation, **arguments)
+
+    @contextlib.asynccontextmanager
+    async def borrow(self) -> AsyncGenerator[AsyncLibraryClient]:
+        """Keep a compound saved-work operation on one admitted library binding."""
         async with self._lock:
             if not self._usable():
                 raise _EngineOpening
@@ -1291,7 +1303,7 @@ class HomeLibrary:
                 self._client = await AsyncLibraryClient.start(self.root, command=command)
                 self._binding = binding
             try:
-                return await self._client.call(operation, **arguments)
+                yield self._client
             except LibraryError as error:
                 if error.code in {"disconnected", "timeout", "binding", "message"}:
                     failed, self._client = self._client, None
@@ -2721,6 +2733,13 @@ def create_home_app(
     app[PROJECT_CALL_KEY] = _library_project_call
     app[LIBRARY_LIST_KEY] = _library_list
     app[AVAILABLE_ASSETS_KEY] = _available_assets
+    workflows = HomeWorkflows(app[LIBRARY_KEY])
+    app[RECORD_CONTROLS_KEY] = RecordControls(
+        upload=workflows.upload,
+        create=workflows.create,
+        get=workflows.get,
+        update=workflows.update,
+    )
     for routes in HOME_LIBRARY_ROUTES:
         install_routes(app, routes, guard=_library_guard)
     install_gates(

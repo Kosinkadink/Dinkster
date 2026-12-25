@@ -192,7 +192,13 @@
   updates return their owner; project-filtered library browsing selects only
   that owner's workflows, and its cursor binds the project and media type.
 - Saved workflows can belong to a project; putting one in another project
-  requires a copy. New and Default projects enable every installed pack unless
+  requires a copy. With no engine running, Home lets the loopback machine owner
+  upload bounded editor workflow documents and create, read or revision-check
+  their local saved records through the same asset and library routes. Other
+  scopes, bearer authority, non-workflow records and general file/media imports
+  remain unavailable on this stopped-Home path. Unknown node and extension data
+  stays in the exact uploaded bytes; Home does not interpret installed schemas.
+  New and Default projects enable every installed pack unless
   the user explicitly selects a narrower set. Project pack needs combine packs
   actually used by saved workflows with the selected packs. Engines recompute needs from verified
   workflow bytes, using saved node attribution or installed host attribution for
