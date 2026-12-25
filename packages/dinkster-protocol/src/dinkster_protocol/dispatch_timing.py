@@ -17,6 +17,8 @@ engine and of a worker order against each other. ``kind`` says what a line measu
   waited for the result.
 - ``mark``: an instant, such as the emission of an event.
 - ``blocked``: the event loop of this process woke later than it asked to, by ``dur``.
+- ``collect``: the cyclic garbage collector ran for ``dur``, a millisecond or more, inside
+  whatever this process was doing; ``generation`` 2 is a collection of the whole heap.
 
 ``task`` numbers the asyncio task that ran the measured code, within its process. A
 wait that is for another task's result names that task as ``awaits``, so a reader can
@@ -30,6 +32,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import json
 import os
 import sys
@@ -43,6 +46,7 @@ ENV = "DINKSTER_DISPATCH_TIMING"
 # The event loop is reported as blocked when a wake-up is this late.
 _LAG_THRESHOLD_NS = 20_000_000
 _PROBE_INTERVAL_SECONDS = 0.01
+_COLLECTION_THRESHOLD_NS = 1_000_000
 
 _path = os.environ.get(ENV) or None
 _lock = threading.Lock()
@@ -51,6 +55,8 @@ _to_stderr = False
 _probes: dict[int, asyncio.Task[None]] = {}
 _tasks: weakref.WeakKeyDictionary[asyncio.Future[Any], int] = weakref.WeakKeyDictionary()
 _task_count = 0
+_collection_began = 0
+_collections: list[tuple[int, int, int, int, int, str]] = []
 
 
 def enabled() -> bool:
@@ -103,6 +109,44 @@ def _write(record: dict[str, object]) -> None:
                 sys.stderr.write(f"{ENV} {line.decode()}")
 
 
+def _on_collection(phase: str, info: dict[str, int]) -> None:
+    """Note a collection for the next record to carry out.
+
+    A collection can begin while this module holds its lock, so nothing here takes it or
+    writes: the facts wait in a list until ``_record`` runs outside a collection."""
+    global _collection_began  # noqa: PLW0603 - one collection runs at a time
+    if phase == "start":
+        _collection_began = now()
+        return
+    began = _collection_began
+    took = now() - began
+    if took >= _COLLECTION_THRESHOLD_NS:
+        name = threading.current_thread().name
+        wall = time.time_ns() - took
+        _collections.append((began, took, wall, info["generation"], info["collected"], name))
+
+
+def _record_collections() -> None:
+    while _collections:
+        try:
+            began, took, wall, generation, collected, thread = _collections.pop(0)
+        except IndexError:  # another thread carried the last one out
+            return
+        _write(
+            {
+                "t": began,
+                "dur": took,
+                "wall": wall,
+                "pid": os.getpid(),
+                "thread": thread,
+                "kind": "collect",
+                "name": "gc.collect",
+                "generation": generation,
+                "collected": collected,
+            }
+        )
+
+
 def _record(
     kind: Literal["work", "wait", "mark", "blocked"],
     name: str,
@@ -126,6 +170,8 @@ def _record(
             **detail,
         }
     )
+    if _collections:
+        _record_collections()
 
 
 def now() -> int:
@@ -204,10 +250,16 @@ def watch_loop() -> None:
             asked = now()
             await asyncio.sleep(_PROBE_INTERVAL_SECONDS)
             late = now() - asked - interval_ns
+            if _collections:
+                _record_collections()
             if late >= _LAG_THRESHOLD_NS:
                 _record("blocked", "event_loop", asked + interval_ns, late, {}, loop=True)
 
     _probes[id(loop)] = loop.create_task(probe(), name="dinkster-dispatch-timing-loop-watch")
+
+
+if _path is not None:
+    gc.callbacks.append(_on_collection)
 
 
 __all__ = [
