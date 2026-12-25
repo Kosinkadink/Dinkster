@@ -27,7 +27,7 @@ runs:
       id: evidence-revision
       shell: bash
       run: echo "revision=$(cat tools/evidence-revision.txt)" >> "$GITHUB_OUTPUT"
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v5
       with:
         repository: Kosinkadink/dinkster-evidence
         ref: ${{ steps.evidence-revision.outputs.revision }}

@@ -52,12 +52,12 @@ jobs:
     outputs:
       engine: ${{ steps.inputs.outputs.engine }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha || env.DINKSTER_RELEASE_COMMIT }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 26.15.1
       - run: node --test scripts/test-release-provenance.mjs
@@ -66,9 +66,10 @@ jobs:
         run: |
           test "$GITHUB_REF" = "refs/tags/engine-node-declaration-preview-$GITHUB_SHA"
           git merge-base --is-ancestor HEAD origin/feature/node-declaration
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.12"
+          activate-environment: true
       - name: Select engine publication inputs
         id: inputs
         env:
@@ -98,15 +99,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           clean: true
           ref: ${{ github.event.pull_request.head.sha || env.DINKSTER_RELEASE_COMMIT }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.12"
+          activate-environment: true
           enable-cache: true
           cache-dependency-glob: uv.lock
       - name: Download the pinned frontend wheel
@@ -141,12 +143,12 @@ jobs:
           (cd dist && sha256sum -c SHA256SUMS)
       - name: Test the public pack helper from built wheels without torch
         run: uv run --no-project --python 3.12 scripts/verify_pack_testing.py dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: wheel-release
           path: dist/
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: selected-base-manifests
           path: .release/base-manifests/
@@ -157,18 +159,19 @@ jobs:
     if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha || env.DINKSTER_RELEASE_COMMIT }}
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.12"
-      - uses: actions/download-artifact@v4
+          activate-environment: true
+      - uses: actions/download-artifact@v7
         with:
           name: wheel-release
           path: dist
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: selected-base-manifests
           path: .release/bases
@@ -177,7 +180,7 @@ jobs:
           uv sync --locked --no-dev --package dinkster-supervisor
           uv run --no-project --python .venv python -m scripts.build_release --check --max-bytes 100000000
           (cd dist && sha256sum -c SHA256SUMS)
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: engine-release
           path: dist/
@@ -191,7 +194,7 @@ jobs:
           uv run --no-project --python .venv python -m dinkster_supervisor.environment_channels \
             --release dist "${arguments[@]}" --channel "$CHANNEL" \
             --output-root .release/channel --minimum-desktop-version "$DINKSTER_MINIMUM_DESKTOP_VERSION"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: environment-channel
           path: .release/channel/channels/*.json
@@ -225,18 +228,19 @@ jobs:
             throw 'Git Bash is required for the release install check'
           }
           $bashDirectory >> $env:GITHUB_PATH
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           clean: true
           ref: ${{ github.event.pull_request.head.sha || env.DINKSTER_RELEASE_COMMIT }}
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: engine-release
           path: ${{ runner.temp }}/dinkster-release
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: ${{ matrix.python }}
+          activate-environment: true
           enable-cache: true
           cache-dependency-glob: uv.lock
       - uses: ./.github/actions/windows-python
@@ -276,14 +280,15 @@ jobs:
     if: ${{ !cancelled() && needs.publish.result == 'success' && needs.publish-api.result == 'success' && needs.publish-engine.result == 'success' && needs.publish-supervisor.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha || env.DINKSTER_RELEASE_COMMIT }}
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.12"
-      - uses: actions/download-artifact@v4
+          activate-environment: true
+      - uses: actions/download-artifact@v7
         with:
           name: engine-release
           path: dist
@@ -291,7 +296,7 @@ jobs:
         run: |
           uv run --no-project --python 3.12 --with packaging==26.2 -m scripts.build_release --bind-pypi
           (cd dist && sha256sum -c SHA256SUMS)
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: published-engine-release
           path: dist/
@@ -306,32 +311,33 @@ jobs:
       actions: read
       attestations: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           # Checking out the event ref rewrites annotated tags to their peeled commit.
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: '3.12'
+          activate-environment: true
       - name: Verify landed selection, public bytes and paired native tools
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           uv sync --locked --only-group release-publication
           uv run --no-project --python .venv --with pypi-attestations==0.0.32 --with sigstore==4.6.0 python -m scripts.staging.preview
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: published-engine-release
           path: candidate/release/
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: supervisor-tools-release
           path: candidate/tools/
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: selected-base-manifests
           path: candidate/bases/*/manifest.json
@@ -347,17 +353,18 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha || env.DINKSTER_RELEASE_COMMIT }}
           persist-credentials: true
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: published-engine-release
           path: dist
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.12"
+          activate-environment: true
       - name: Refuse engine hash8 collisions before uploading release assets
         env:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -367,7 +374,7 @@ jobs:
         run: |
           uv sync --locked --only-group release-publication
           uv run --no-project --python .venv python -m scripts.publish_environment_channel --release dist --preflight
-      - uses: actions/github-script@v7
+      - uses: actions/github-script@v8
         id: identity
         with:
           script: |
@@ -435,7 +442,7 @@ jobs:
               throw new Error('Existing release tag targets a different commit');
             }
             // An existing tag makes target_commitish unnecessary, avoiding its workflow permission check.
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.identity.outputs.tag }}
           prerelease: ${{ !startsWith(github.ref, 'refs/tags/v') }}
@@ -462,31 +469,32 @@ jobs:
       group: environment-channel-publication
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha || env.DINKSTER_RELEASE_COMMIT }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           repository: Kosinkadink/Dinkster-Environments
           ref: 3e505bfcef03fa8b263ff92dd06a920ac028f6ed
           path: .release/retention
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: published-engine-release
           path: dist
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: selected-base-manifests
           path: .release/bases
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.12"
+          activate-environment: true
           enable-cache: true
           cache-dependency-glob: uv.lock
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/engine-node-declaration-preview-')
         with:
           name: supervisor-tools-release
@@ -581,7 +589,7 @@ jobs:
           uv run --no-project --python .venv python .release/retention/pypi_cleanup.py \
             --inventory pypi-cleanup-inventory.json --output pypi-cleanup-report.json \
             --markdown-output pypi-cleanup-report.md
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always() && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         with:
           name: release-retention
@@ -598,19 +606,20 @@ jobs:
     if: ${{ !cancelled() && needs.supervisor-wheel.result == 'success' && (needs.finalize.result == 'success' || needs.changes.outputs.engine == 'false') }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha || env.DINKSTER_RELEASE_COMMIT }}
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.12"
-      - uses: actions/download-artifact@v4
+          activate-environment: true
+      - uses: actions/download-artifact@v7
         if: needs.finalize.result == 'success'
         with:
           name: engine-release
           path: .release/engine
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: supervisor-pypi-wheel
           path: .release/supervisor
@@ -642,7 +651,7 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: engine-release
           path: dist
@@ -666,7 +675,7 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: engine-release
           path: dist
@@ -690,7 +699,7 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: engine-release
           path: dist
@@ -709,15 +718,16 @@ jobs:
     if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/v')) }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha || env.DINKSTER_RELEASE_COMMIT }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           version: '0.11.29'
           python-version: '3.12'
+          activate-environment: true
       - name: Build the independent supervisor wheel with exact source metadata
         env:
           RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
@@ -727,7 +737,7 @@ jobs:
           uv run --no-project --python 3.12 --with packaging==26.2 -m scripts.build_release \
             --supervisor-only --output .release/supervisor "${arguments[@]}"
           uvx twine check --strict .release/supervisor/*.whl
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: supervisor-pypi-wheel
           path: |
@@ -746,7 +756,7 @@ jobs:
       id-token: write
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: supervisor-pypi-wheel
           path: dist
@@ -756,7 +766,7 @@ jobs:
           cp dist/dinkster_supervisor-[0-9]*.whl publish/
       - name: Record independent supervisor development provenance
         if: github.ref == 'refs/heads/main'
-        uses: actions/github-script@v7
+        uses: actions/github-script@v8
         with:
           script: |
             const fs = require('fs');

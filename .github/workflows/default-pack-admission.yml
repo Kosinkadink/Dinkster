@@ -57,17 +57,18 @@ jobs:
       CUDA_VISIBLE_DEVICES: ""
       DINKSTER_ACCELERATOR: cpu
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.12"
+          activate-environment: true
       - name: Read the pinned sibling revisions
         run: jq -r 'to_entries[] | "\(.key)=\(.value)"' .github/ci-siblings.json >> "$GITHUB_ENV"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         if: github.base_ref == 'feature/node-declaration' || github.ref_name == 'feature/node-declaration'
         with:
           repository: Kosinkadink/dinkster-nodes
@@ -119,7 +120,7 @@ jobs:
           ]
           print("groups=" + json.dumps(groups))
           PY
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: default-admission-sources
           path: admission-sources
@@ -144,20 +145,21 @@ jobs:
       CUDA_VISIBLE_DEVICES: ""
       DINKSTER_ACCELERATOR: cpu
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: default-admission-sources
           path: admission-sources
       - name: Configure the same full Linux jail used by registry admission
         run: bash scripts/setup_probe_jail.sh
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.12"
+          activate-environment: true
       - name: Prepare contributor admission tooling
         run: |
           uv run --no-project python scripts/develop.py setup --variant linux-cpu --yes
