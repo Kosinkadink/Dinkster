@@ -125,6 +125,8 @@ def review_update(
     component("tools", "tools", None, None, tools_version, tools.get("sha256"))
     components[-1]["application"] = "launcher"
     components[-1]["currentVerified"] = False
+    components[-1]["inScope"] = False
+    components[-1]["changed"] = False
     selected = source / "dinkster.lock"
     installed = (
         {
@@ -205,6 +207,7 @@ def review_update(
         "baseId": base_id,
         "version": catalog.engine["version"],
         "components": components,
+        "downloadBytes": None,
         "downgrade": any(row["downgrade"] for row in components),
         "stale": catalog.cached_channel,
         "impact": impact,

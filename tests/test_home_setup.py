@@ -1578,6 +1578,8 @@ observed.preparation_progress = progress
         home = Home(watch_interval=0.01)
         path = "/supervisor/installations/" + operation
         params = {"root": str(root), **({"entry": "1"} if operation == "restore" else {})}
+        if operation == "update":
+            params["channel"] = "nightly"
         async with TestClient(TestServer(create_home_app(home, frontend=None))) as client:
             if opened:
                 await home.open(root, "main")
@@ -1608,6 +1610,8 @@ observed.preparation_progress = progress
                     "1.0" if operation == "repair" else "2.0"
                 )
                 plan_id = plan["id"]
+                if operation == "update":
+                    assert plan["channel"] == "nightly" and plan["downloadBytes"] is None
             assert (root / "environment.json").read_bytes() == settings
             assert (root / "builds" / str(current) / "build.json").read_bytes() == previous
             expected_state = "ready" if opened else "stopped"

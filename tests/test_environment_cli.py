@@ -3927,6 +3927,15 @@ def test_channel_switch_requires_exact_review_and_preserves_selection_on_changed
     fixture = build(tmp_path / "fixture", "fixture-cpu", free_port())
     mirror = Path(fixture["mirror"])
     nightly = read_channel(mirror / "channels/nightly.json")
+    label = "2026-12-25-0.0.19-" + "a" * 8
+    release = "https://example.invalid/tools/" + label
+    nightly["tools"] = {
+        "manifest": release + "/tools-manifest.json",
+        "release": release,
+        "label": label,
+        "sha256": "a" * 64,
+    }
+    (mirror / "channels/nightly.json").write_bytes(_channel_json(nightly))
     stable = {**nightly, "channel": "stable"}
     (mirror / "channels/stable.json").write_bytes(_channel_json(stable, "stable"))
     root = tmp_path / "installation"
@@ -3957,6 +3966,10 @@ def test_channel_switch_requires_exact_review_and_preserves_selection_on_changed
         assert code == 0, preview
         assert preview["sourceChannel"] == "stable" and preview["channelChanged"]
         assert not preview["stale"]
+        assert preview["downloadBytes"] is None
+        tools_offer = next(row for row in preview["components"] if row["kind"] == "tools")
+        assert tools_offer["target"]["digest"] == "a" * 64
+        assert not tools_offer["changed"] and not tools_offer["inScope"]
         assert [(p["id"], p["fallback"]) for p in preview["impact"]["projects"]] == [
             ("default", True)
         ]

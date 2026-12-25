@@ -829,6 +829,10 @@ Home forwards `DINKSTER_DESKTOP_VERSION` when supplied by its launcher.
 The component preview distinguishes native tools offers (`application: launcher`)
 from installation software. An unknown running tools identity is not a verified
 upgrade, and applying an installation update does not replace an adopted Home.
+Launcher tools are marked `inScope: false` and `changed: false`; their offer
+alone never makes an installation update available. Total `downloadBytes` is
+null until every required payload can be counted; `runtimeDownloadBytes` only
+counts known missing runtime inputs, excluding pack and helper acquisition.
 Retained Git editor and pack sources stay selected unless explicitly replaced.
 Home's repair job uses the CLI's offline `doctor --repair` plan and binds its
 approval to the current selection. Repair and history restore report
