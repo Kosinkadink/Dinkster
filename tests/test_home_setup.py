@@ -21,7 +21,7 @@ from test_environment_runtime import free_port
 
 from tests.account_model_settings import save_model_settings
 from tests.async_scenarios import run_scenario
-from tests.fixtures.environments.build import KEYS, build, wheel
+from tests.fixtures.environments.build import KEYS, build, channel_json, read_channel, wheel
 
 
 @pytest.mark.parametrize(
@@ -1498,6 +1498,7 @@ environment_state.preparation_progress = progress
 def test_installation_job_binds_review_and_cancels_real_cli_without_opening_stopped_installation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, opened: bool, operation: str
 ) -> None:
+    from dinkster_library import LibraryClient
     from dinkster_supervisor.environment_runtime import (
         engine_assignments,
         engine_status,
@@ -1509,6 +1510,9 @@ def test_installation_job_binds_review_and_cancels_real_cli_without_opening_stop
     monkeypatch.setenv("DINKSTER_LIBRARY_ROOT", str(tmp_path / "library"))
     for variable in ("XDG_DATA_HOME", "LOCALAPPDATA"):
         monkeypatch.setenv(variable, str(tmp_path / "user-data"))
+    if operation == "update":
+        with LibraryClient(tmp_path / "library") as helper:
+            helper.call("projects.list")
     root = tmp_path / "installation"
     cancel = True
     change_before_launch = False
@@ -1569,6 +1573,9 @@ observed.preparation_progress = progress
         channel = Path(fixture["mirror"]) / "channels/nightly.json"
         original_channel = channel.read_bytes()
         channel.write_bytes(Path(fixture["updatedChannel"]).read_bytes())
+        if operation == "update":
+            stable = {**read_channel(channel), "channel": "stable"}
+            channel.with_name("stable.json").write_bytes(channel_json(stable, "stable"))
         if operation == "restore":
             assert (await home_setup.environment_command(root, "update", "--yes"))["current"] == 2
         await asyncio.to_thread(stop_engine, root, "main")
@@ -1599,6 +1606,17 @@ observed.preparation_progress = progress
                     assert (
                         await client.get(path, params={"root": str(root), "entry": entry})
                     ).status == 400
+            if operation == "update":
+                response = await client.get(path, params={"root": str(root), "channel": "stable"})
+                assert response.status == 200, await response.text()
+                switch = (await response.json())["plan"]
+                assert switch["sourceChannel"] == "nightly" and switch["channel"] == "stable"
+                assert switch["channelChanged"] and switch["impact"] is not None
+                assert (root / "environment.json").read_bytes() == settings
+                response = await client.get(path, params={"root": str(root)})
+                assert response.status == 200, await response.text()
+                saved = (await response.json())["plan"]
+                assert saved["channel"] == "nightly" and not saved["channelChanged"]
             response = await client.get(path, params=params)
             assert response.status == 200, await response.text()
             plan = (await response.json())["plan"]
