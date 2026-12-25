@@ -45,7 +45,7 @@ class DesktopUpdate:
     def authorized(self, request: web.Request) -> bool:
         return bool(
             self.owner
-            and "Origin" not in request
+            and "Origin" not in request.headers
             and secrets.compare_digest(
                 request.headers.get("X-Dinkster-Desktop-Owner", "").encode(), self.owner.encode()
             )

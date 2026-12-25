@@ -1019,6 +1019,8 @@ def test_desktop_restart_requires_owner_and_freezes_both_listeners(
         }
         async with TestClient(TestServer(app)) as client, TestClient(TestServer(other)) as second:
             assert (await client.post(prefix + "prepare", json=body)).status == 403
+            browser = headers | {"Origin": str(client.make_url("/").origin())}
+            assert (await client.post(prefix + "prepare", headers=browser, json=body)).status == 403
             for attempt, action in (("a", "abort"), ("b", "commit")):
                 body["attempt"] = attempt
                 prepared = await (
