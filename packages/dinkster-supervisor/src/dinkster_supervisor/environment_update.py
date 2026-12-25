@@ -47,6 +47,14 @@ def review_update(
     source_channel = settings["channel"]
     channel = catalog.channel_name
     switching = channel != source_channel
+    channel_reference = {
+        "channel": channel,
+        "mirrors": list(mirrors),
+        "path": f"channels/{channel}.json",
+        "sha256": hashlib.sha256(catalog.channel_envelope).hexdigest()
+        if catalog.channel_envelope is not None
+        else None,
+    }
     manifest = source / "engine-manifest.json"
     old_engine = read_document(manifest) if manifest.is_file() else {}
     frontend = select_frontend(catalog.engine, catalog.document)
@@ -117,6 +125,7 @@ def review_update(
     )
     tools = cast("dict[str, object]", catalog.document.get("tools", {}))
     tools_version = None
+    reference = None
     if tools:
         from .environment_tools import tools_reference
 
@@ -127,6 +136,7 @@ def review_update(
     components[-1]["currentVerified"] = False
     components[-1]["inScope"] = False
     components[-1]["changed"] = False
+    components[-1]["reference"] = reference
     selected = source / "dinkster.lock"
     installed = (
         {
@@ -176,6 +186,7 @@ def review_update(
         "channel": channel,
         "variant": variant,
         "mirrors": list(mirrors),
+        "channelReference": channel_reference,
         "channelManifest": catalog.document,
         "engineManifest": catalog.engine,
         "baseManifest": base,
@@ -202,6 +213,7 @@ def review_update(
         "sourceChannel": source_channel,
         "channel": channel,
         "channelChanged": switching,
+        "channelReference": channel_reference,
         "variant": variant,
         "engineRelease": catalog.channel.engine_release,
         "baseId": base_id,

@@ -830,7 +830,17 @@ The component preview distinguishes native tools offers (`application: launcher`
 from installation software. An unknown running tools identity is not a verified
 upgrade, and applying an installation update does not replace an adopted Home.
 Launcher tools are marked `inScope: false` and `changed: false`; their offer
-alone never makes an installation update available. Total `downloadBytes` is
+alone never makes an installation update available. Their `reference` retains
+the signed channel's exact `manifest`, `release`, `label` and manifest `sha256`.
+`channelReference` binds the requested channel, mirrors, relative channel path
+and SHA256 of the signed envelope. Desktop must verify that envelope with its
+existing channel trust roots and require the approved hash and tools reference
+before fetching the immutable manifest. Verify the manifest hash before using
+its platform archive size and digest. A changed or unavailable channel requires
+a fresh review; a null envelope hash is not a trusted Desktop handoff.
+The running Home identity remains unknown here (`current: null`,
+`currentVerified: false`); Desktop must obtain it from the actual process.
+Total `downloadBytes` is
 null until every required payload can be counted; `runtimeDownloadBytes` only
 counts known missing runtime inputs, excluding pack and helper acquisition.
 Retained Git editor and pack sources stay selected unless explicitly replaced.
