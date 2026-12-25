@@ -89,6 +89,9 @@ class AssetVault:
             pass
         else:
             record = AssetVerificationRecord.from_json(digest, loaded)
+            # Copies carry the original machine's sidecar. Verify their bytes on open.
+            if record is not None and not record.matches(path):
+                record = None
         return AssetResolution(path, record)
 
     def digests(self) -> list[str]:
