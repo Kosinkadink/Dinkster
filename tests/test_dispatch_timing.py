@@ -10,7 +10,7 @@ from pathlib import Path
 from tools.dispatch_timing_report import analyze, read
 
 _RECORDS = """
-import asyncio, sys
+import asyncio, gc, sys
 from dinkster_protocol import dispatch_timing
 
 async def main():
@@ -21,6 +21,9 @@ async def main():
         facts["learned"] = 7
     with dispatch_timing.work("inner", size=3):
         pass
+    # A whole-heap collection that takes over a millisecond: many live containers.
+    live = [[index] for index in range(400_000)]
+    gc.collect()
     dispatch_timing.mark("instant")
 
 asyncio.run(main())
@@ -56,6 +59,9 @@ def test_each_kind_of_record_carries_its_clock_reading_task_and_facts(tmp_path: 
     assert instant["kind"] == "mark" and instant["dur"] == 0
     assert outer["t"] <= inner["t"] <= instant["t"]
     assert inner["task"] == outer["task"] == instant["task"]
+    collection = records["gc.collect"]
+    assert collection["kind"] == "collect" and collection["generation"] == 2
+    assert collection["dur"] >= 1_000_000 and collection["t"] <= instant["t"]
 
 
 def _record(kind: str, name: str, start: int, length: int, pid: int, task: int, **more: object):
@@ -93,6 +99,10 @@ def test_the_report_divides_the_gap_among_the_work_the_first_node_waited_on(
         _record("wait", "group.join_activation", 100, 400, engine, 1, began=False, awaits=2),
         _record("mark", "engine.node_started", 500, 0, engine, 1, run="r", node="n"),
         _record("blocked", "event_loop", 400, 100, engine, 9),
+        # Collections inside the parse, one of the whole heap, and one in the other worker.
+        _record("collect", "gc.collect", 410, 60, engine, 5, generation=2),
+        _record("collect", "gc.collect", 480, 30, engine, 5, generation=1),
+        _record("collect", "gc.collect", 300, 50, other, 1, generation=2),
         # Unrelated: another group's worker, and the task that waits for it.
         _record("wait", "group.await_connections", 0, 900, engine, 7),
         _record("work", "worker.load_pack", 50, 800, other, 1, pack="elsewhere"),
@@ -116,6 +126,9 @@ def test_the_report_divides_the_gap_among_the_work_the_first_node_waited_on(
         "group.join_activation"
     ]
     assert summary["engine_loop_blocked_ms"] == 100
+    # The collector's time is inside the parse, not added to it; the last one is cut by the gap.
+    assert summary["engine_collector_ms"] == 80
+    assert summary["engine_whole_heap_collections"] == 1
     assert {(item["process"], item["name"]) for item in summary["beside"]} == {
         ("engine", "group.await_connections"),
         (f"worker {other}", "worker.load_pack"),

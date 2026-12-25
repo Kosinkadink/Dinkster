@@ -7,7 +7,8 @@ Reads the file named by ``DINKSTER_DISPATCH_TIMING`` (see
 - the steps of that first node before it started, in order, with how long each took;
 - what the node was waiting for, moment by moment: the gap divided among the work on
   the path the node waited on, so the parts add up to the gap;
-- how long the engine's event loop served nothing during the gap;
+- how long the engine's event loop served nothing during the gap, and how much of the
+  gap the engine's cyclic garbage collector took, which is part of the work it ran inside;
 - measured work that overlapped the gap and was not on that path.
 
 The path is followed, not guessed: it is the task that ran the node, every task one of
@@ -206,6 +207,7 @@ def analyze(records: list[dict[str, Any]], run: str | None = None) -> list[dict[
             for r in records
             if r["kind"] == "blocked" and r["pid"] == engine
         )
+        collections = [r for r in records if r["kind"] == "collect" and r["pid"] == engine]
         beside = sorted(
             (
                 {
@@ -237,6 +239,14 @@ def analyze(records: list[dict[str, Any]], run: str | None = None) -> list[dict[
                 "delayed_by": delayed,
                 "joined_work_already_running": [{"name": r["name"], **_detail(r)} for r in joined],
                 "engine_loop_blocked_ms": _ms(blocked),
+                "engine_collector_ms": _ms(
+                    sum(max(0, _overlap(r, begin, end)) for r in collections)
+                ),
+                "engine_whole_heap_collections": sum(
+                    1
+                    for r in collections
+                    if r.get("generation") == 2 and _overlap(r, begin, end) > 0
+                ),
                 "beside": beside,
             }
         )
@@ -267,6 +277,10 @@ def render(summary: dict[str, Any], limit: int) -> str:
         )
     lines.append(
         f"  engine event loop served nothing for {summary['engine_loop_blocked_ms']} ms of the gap"
+    )
+    lines.append(
+        f"  engine garbage collector ran for {summary['engine_collector_ms']} ms of the gap, "
+        f"inside the work above ({summary['engine_whole_heap_collections']} whole-heap collections)"
     )
     lines.append("  overlapped the gap without being waited for (inside gap / whole):")
     for item in summary["beside"][:limit]:
