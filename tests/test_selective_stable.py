@@ -486,6 +486,60 @@ def test_editor_companions_then_pack_and_independent_pair_refusals(fixture):
     assert len(list((fixture.root / "selections").glob("*.json"))) == 2
 
 
+def test_signed_compatibility_promotes_editor_then_pack_tools_and_engine_independently(fixture):
+    editor = fixture.editor("0.1.2", "e" * 40)
+    path = next(iter(editor["workflow"].values()))
+    editor["compiler"] = {
+        **editor["objects"][path],
+        "version": editor["version"],
+        "url": "https://files.pythonhosted.org/packages/" + Path(path).name,
+    }
+    initial_engine = fixture.groups["engine"]
+    initial_tools = fixture.groups["tools"]
+    changes = [
+        {"editor": editor},
+        {"pack:fixture-pack": fixture.pack("0.1.1", "f" * 40)},
+        {"tools": fixture.tools("0.0.20", "1" * 40)},
+        {"engine": fixture.engine("0.0.25", "2" * 40, editor=editor)},
+    ]
+    for change in changes:
+        baseline, selection = fixture.request(change)
+        groups = {**fixture.groups, **change}
+        receipt = selection["compatibility"]["signed"]
+        receipt["componentCompatibility"] = {
+            "engineRelease": groups["engine"]["reference"]["release"],
+            "engineVersions": ">=0.0.24,<0.1",
+            "toolsVersions": ">=0.0.19,<0.1",
+            "bases": {variant: row["id"] for variant, row in fixture.bases.items()},
+            "frontend": editor["reference"]["sha256"],
+            "compiler": editor["compiler"]["sha256"],
+            "tools": groups["tools"]["reference"]["sha256"],
+        }
+        selection["compatibility"] = json.loads(sign_envelope(receipt, fixture.key))
+        previous = fixture.channel
+        result = stable.rehearse(
+            fixture.root,
+            baseline,
+            selection,
+            fixture.objects,
+            key=fixture.key,
+            keys=fixture.keys,
+            approval_sha256=stable.sha256(canonical(selection)),
+        )
+        fixture.groups = result["groups"]
+        fixture.channel = (fixture.root / "channels/stable.json").read_bytes()
+        if "engine" not in change:
+            assert fixture.groups["engine"] == initial_engine
+        if "editor" in change:
+            assert fixture.groups["tools"] == initial_tools
+        if "pack:fixture-pack" in change:
+            assert fixture.channel == previous
+        assert (fixture.root / "channels/nightly.json").read_bytes() == fixture.nightly
+    assert fixture.groups["engine"]["commit"] == "2" * 40
+    assert fixture.groups["tools"]["commit"] == "1" * 40
+    assert fixture.groups["editor"] == editor
+
+
 @pytest.mark.parametrize(
     "fault",
     [
@@ -847,12 +901,10 @@ def test_editor_without_production_compiler_lock_companion_is_refused(fixture):
 
     editor = fixture.editor("0.1.2", "e" * 40)
     manifest = json.loads(fixture.objects[fixture.groups["engine"]["manifest"]])
-    requirements = frontend_requirements(
-        engine_constraints(manifest, "linux-cpu"), manifest, {"frontend": editor["reference"]}
-    )
-    # This is what the unchanged installer would receive for an editor-only update.
-    assert "dinkster-workflow==0.1.1 --hash=" in requirements
-    assert "dinkster-frontend==0.1.2 --hash=" in requirements
+    with pytest.raises(ValueError, match="engine compiler lock companion"):
+        frontend_requirements(
+            engine_constraints(manifest, "linux-cpu"), manifest, {"frontend": editor["reference"]}
+        )
     baseline, selection = fixture.request({"editor": editor})
     with pytest.raises(ValueError, match="engine compiler lock companion"):
         stable.rehearse(

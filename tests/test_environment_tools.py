@@ -64,8 +64,11 @@ def test_tools_cli_acquires_channel_publication_without_engine_payloads(
     )
     output, payloads = tools_publication
     mirror = tmp_path / "mirror"
-    _, _, channel = _mirror(mirror)
-    data = (output / "tools-manifest.json").read_bytes()
+    _, engine, channel = _mirror(mirror)
+    manifest = json.loads((output / "tools-manifest.json").read_bytes())
+    manifest["commit"] = engine["commit"]
+    data = json.dumps(manifest).encode("ascii")
+    (output / "tools-manifest.json").write_bytes(data)
     sha = hashlib.sha256(data).hexdigest()
     label = f"{json.loads(data)['label']}-{sha[:8]}"
     release = mirror / "tools" / label
@@ -79,7 +82,9 @@ def test_tools_cli_acquires_channel_publication_without_engine_payloads(
     (mirror / "channels/nightly.json").write_bytes(
         environment_channel_signatures.sign_channel(channel, "nightly", key)
     )
-    shutil.rmtree(mirror / "engine")
+    for path in (mirror / "engine").rglob("*"):
+        if path.is_file() and path.name != "release-manifest.json":
+            path.unlink()
     shutil.rmtree(mirror / "base")
     destination = tmp_path / "acquired"
     local_label = json.loads(data)["label"]
@@ -725,7 +730,7 @@ def test_tools_archive_runs_from_relocated_path_without_host_tools(
 
     monkeypatch.setattr(environment_channel_signatures, "CHANNEL_KEYS", KEYS)
     mirror = tmp_path / "tools mirror"
-    _, _, channel = _mirror(mirror)
+    _, engine, channel = _mirror(mirror)
     publication = tmp_path / "new-tools"
     publication.mkdir()
     for name in TOOLS_ARCHIVES:
@@ -746,6 +751,8 @@ def test_tools_archive_runs_from_relocated_path_without_host_tools(
                     )
                 archive.writestr(member, data)
     manifest = build_tools_release.build(ROOT, publication)
+    manifest["commit"] = engine["commit"]
+    (publication / "tools-manifest.json").write_text(json.dumps(manifest), encoding="ascii")
     identity = sha256(publication / "tools-manifest.json")
     label = f"{manifest['label']}-{identity[:8]}"
     release = mirror / "tools" / label

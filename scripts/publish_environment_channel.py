@@ -43,12 +43,18 @@ from dinkster_supervisor.environment_frontend import (
     verify_frontend_wheel,
 )
 from dinkster_supervisor.environment_state import Channel, content_digest, write_document
-from dinkster_supervisor.environment_tools import tools_reference, validate_tools_manifest
+from dinkster_supervisor.environment_tools import (
+    tools_reference,
+    validate_tools_manifest,
+    validate_tools_selection,
+)
 from packaging.specifiers import SpecifierSet
 
 
-def validate_channel_tools(engine: dict, tools_data: bytes) -> dict:
+def validate_channel_tools(engine: dict, tools_data: bytes, channel: dict | None = None) -> dict:
     """Keep channel producers and offline selection on the same source contract."""
+    if channel is not None:
+        return validate_tools_selection(engine, tools_data, channel)
     manifest = validate_tools_manifest(tools_data, hashlib.sha256(tools_data).hexdigest())
     if manifest["commit"] != engine["commit"]:
         raise ValueError("Channel tools and engine must come from the same commit")

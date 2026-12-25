@@ -55,8 +55,11 @@ from dinkster_supervisor.environment_constraints import (
     validate_base_requirements,
 )
 from dinkster_supervisor.environment_frontend import (
+    compiler_filename,
     frontend_requirements,
+    select_compiler,
     select_frontend,
+    verify_compiler_wheel,
     verify_frontend_wheel,
 )
 from dinkster_supervisor.environment_pack_metadata import REGISTRY, target_markers
@@ -362,7 +365,12 @@ def _validate_set(
         raise ValueError("all platforms must select the same universal compiler wheel")
     for variant in channel["base"]:
         locked = dependency_wheels(engine["dependencies"][variant])
-        compiler = next((row for row in locked if row["name"] == "dinkster-workflow"), None)
+        independent = select_compiler(engine, channel)
+        compiler = (
+            {**independent, "filename": compiler_filename(independent)}
+            if independent is not None
+            else next((row for row in locked if row["name"] == "dinkster-workflow"), None)
+        )
         if compiler is None or compiler["version"] != editor["version"]:
             raise ValueError("editor selection requires its engine compiler lock companion")
         paths = set(editor["workflow"].values())
@@ -395,6 +403,17 @@ def _validate_set(
         verify_frontend_wheel(
             Path(directory) / PurePosixPath(editor["wheel"]).name, editor["reference"]
         )
+        independent = select_compiler(engine, channel)
+        if independent is not None:
+            verify_compiler_wheel(
+                Path(directory) / compiler_filename(independent),
+                engine,
+                channel,
+                {
+                    variant: parse_metadata(objects[path])
+                    for variant, path in engine_group["bases"].items()
+                },
+            )
         for path in engine_group["bases"].values():
             validate_base_requirements(tuple(wheel_paths), parse_metadata(objects[path]))
     tools = groups["tools"]
@@ -404,7 +423,7 @@ def _validate_set(
     tools_data = objects[tools["manifest"]]
     _artifact(tools, tools["manifest"], {"sha256": tools_ref["sha256"], "size": len(tools_data)})
     manifest = validate_tools_manifest(tools_data, tools_ref["sha256"])
-    validate_channel_tools(engine, tools_data)
+    validate_channel_tools(engine, tools_data, channel)
     if (
         manifest["commit"] != tools["commit"]
         or manifest["version"] != tools["version"]
@@ -486,6 +505,13 @@ def plan(
     for name, field in (("engine", "engine"), ("editor", "frontend"), ("tools", "tools")):
         if name in changes:
             candidate[field] = groups[name]["reference"]
+    if "editor" in changes:
+        candidate.pop("compiler", None)
+        if "compiler" in groups["editor"]:
+            candidate["compiler"] = groups["editor"]["compiler"]
+    receipt = _proof(canonical(selection["compatibility"]), keys, "dinkster.stable-compatibility/1")
+    if "componentCompatibility" in receipt:
+        candidate["componentCompatibility"] = receipt["componentCompatibility"]
     minimum = selection["minimumDesktopVersion"]
     if Version(minimum) < Version(original["minimumDesktopVersion"]):
         raise ValueError("minimum Desktop cannot decrease")
@@ -507,7 +533,6 @@ def plan(
         for variant in candidate["base"]
     ):
         raise ValueError("inference pin changes require a separately approved release")
-    receipt = _proof(canonical(selection["compatibility"]), keys, "dinkster.stable-compatibility/1")
     if (
         receipt["groups"] != {name: sha256(canonical(group)) for name, group in groups.items()}
         or receipt["minimumDesktopVersion"] != minimum
