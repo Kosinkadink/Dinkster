@@ -10,7 +10,11 @@ Stable must be available on demand at any hour, independently of Nightly. The pa
 2. Show the owner which packages change, which companions must ship with them and why, and which Stable artifacts will be reused by digest. Include model inference pins and any separately published node packs. Stop if a required companion is outside the approved set. Keep the engine/API version constraints and engine/tools source checks until replacement compatibility checks are verified.
 3. Use one owner approval for that exact selection. Publish only changed artifacts, preserve unchanged identities and advance Stable last. Stop on predecessor drift. Recovery must reuse the same selection.
 
-Before enabling selective releases, rehearse a model fix with an unrelated development change in the same repository. Verify the fix on clean install and upgrade, prove the unrelated change is absent, and compare all unchanged artifact digests and the Nightly pointer. Reject an incompatible omitted companion, a stale approval and an unselected dependency change before any upload.
+Plan the Python launcher/API/engine together, the editor with matching workflow wheels, and the supervisor with native tools. Track inference separately and include the engine repin when required. Select registry packs and helpers independently. Compare dependencies with the signed Stable baseline before the first upload, including editor publication. Comparing only against the selected checkout during engine stamping misses drift already present there. Preserve existing tag annotations for reused releases.
+
+Tools reuse requires a separately authenticated tools source commit and manifest digest plus proof that the selected engine works with those tools. Check both identities in candidate preparation, mirror verification, retained publishing paths and Desktop acceptance, including bootstrap pins. Do not drop the same-commit checks to permit reuse.
+
+Before enabling selective releases, rehearse a model fix with an unrelated development change in the same repository. Verify the fix on clean install and upgrade, prove the unrelated change is absent, and compare all unchanged artifact digests and the Nightly pointer. Offer a newer unrelated official pack during the engine upgrade and verify the installed version and digest stay pinned. Reject an incompatible omitted companion, a stale approval and an unselected dependency change before any upload.
 
 ## One-time configuration
 
