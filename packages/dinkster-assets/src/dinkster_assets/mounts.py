@@ -877,7 +877,10 @@ class MountTable:
         *,
         index_root: Path | str | None = None,
         output_mount: str | None = None,
+        private_root: Path | None = None,
     ) -> None:
+        self.private_root = private_root
+        self.exclusions: Callable[[MountDef], frozenset[str]] | None = None
         self._rows: dict[str, _MountRow] = {}
         self._lock = threading.RLock()
         self._snapshot_path = Path(snapshot_path) if snapshot_path is not None else None
@@ -997,11 +1000,19 @@ class MountTable:
             self._bump_catalog_locked()
         self.write_snapshot()
 
+    def _overlaps_private(self, path: Path) -> bool:
+        if self.private_root is None:
+            return False
+        root = path.resolve()
+        return root.is_relative_to(self.private_root) or self.private_root.is_relative_to(root)
+
     def add(self, mount: MountDef, *, source: str = "config", kind: str = "") -> None:
         """Register a mount (state "pending"; call ``scan`` to catalog it).
         A missing directory is not an add-time error - a config mount whose
         drive is unplugged should surface as a failed row, not take the
         whole server down - but a duplicate id is always a refusal."""
+        if self._overlaps_private(mount.path):
+            raise MountsError("folder overlaps private library storage")
         kind = canonical_asset_kind(kind)
         if kind and mount.kind and kind != mount.kind:
             raise MountsError(f"mount {mount.id!r}: conflicting purpose kinds")
@@ -1040,7 +1051,7 @@ class MountTable:
     def apply_configuration(self, mounts: Sequence[MountDef], *, output_mount: str | None) -> None:
         """Replace config grants together, retaining unchanged scans and derived mounts."""
         with self._lock:
-            candidate = MountTable()
+            candidate = MountTable(private_root=self.private_root)
             for row in self._rows.values():
                 if row.source != "config":
                     candidate.add(row.mount, source=row.source, kind=row.kind)
@@ -1366,7 +1377,7 @@ class MountTable:
                 if on_progress is not None:
                     on_progress(update)
 
-            if scan_index is None or not library.can_persist_index:
+            if scan_index is None or not library.can_persist_index or library.excluded:
                 count = library.scan(
                     on_progress=progress,
                     progress_interval=progress_interval,
@@ -1411,6 +1422,8 @@ class MountTable:
         return count
 
     def _library_for(self, row: _MountRow) -> LocalAssetLibrary:
+        if self._overlaps_private(row.mount.path):
+            raise AssetError("folder overlaps private library storage")
         if row.library is None:
             index_path = (
                 self._index_root / f"{row.mount.id}.json" if self._index_root is not None else None
@@ -1421,7 +1434,17 @@ class MountTable:
                 index_path=index_path,
                 root_writable=row.mount.mode == "readwrite",
             )
+        if self.exclusions is not None:
+            row.library.excluded = self.exclusions(row.mount)
         return row.library
+
+    def location_proof(
+        self, mount: str, relative: str, digest: str
+    ) -> AssetVerificationRecord | None:
+        with self._lock:
+            row = self._rows.get(mount)
+            library = row.library if row is not None else None
+        return library.location_proof(relative, digest) if library else None
 
     def restore_indexes(self) -> None:
         """Restore verified, unchanged files without waiting for queued scans.

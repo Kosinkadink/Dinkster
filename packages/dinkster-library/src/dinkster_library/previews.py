@@ -171,9 +171,15 @@ def _webp(image: bytes | Image.Image, size: int) -> bytes:
 
 def _render(source: _VerifiedSource, size: int) -> Thumbnail:
     from dinkster_values.image_codec import decode_image_file, render_image_png
+    from dinkster_values.image_limits import check_gif_decode_budget
     from dinkster_values.registry import RenditionUnavailable
     from PIL import Image
 
+    try:
+        with source.open() as handle:
+            check_gif_decode_budget(handle)
+    except ValueError as error:
+        raise ThumbnailUnavailable(str(error)) from error
     try:
         with source.open() as handle, Image.open(handle):
             pass
@@ -209,7 +215,7 @@ def _render(source: _VerifiedSource, size: int) -> Thumbnail:
     from dinkster_values.video_codec import video_from_source
 
     try:
-        video = video_from_source(source)
+        video = video_from_source(source, preview_packets=0)
     except ImportError as error:
         raise ThumbnailUnavailable("the media thumbnail decoder is unavailable") from error
     except (OSError, ValueError):
@@ -221,13 +227,11 @@ def _render(source: _VerifiedSource, size: int) -> Thumbnail:
 
             facts = effective_video_facts(video)
             duration = facts["duration"]
-            if duration is None:
-                raise ThumbnailUnavailable("this video's duration is unavailable")
             with closing(iter_video_pixels(video)) as frames:
                 _, frame = next(frames)
                 return Thumbnail(
                     _webp(render_image_png(frame), size),
-                    float(cast(Fraction, duration)),
+                    float(cast(Fraction, duration)) if duration is not None else None,
                     source_size=(cast(int, facts["width"]), cast(int, facts["height"])),
                 )
         except ImportError as error:
@@ -281,32 +285,40 @@ def file_video_rendition(
     frame: str | None = None,
     edits: Sequence[Mapping[str, object]] = (),
     *,
+    offset: int = 0,
     source_frame: bool = False,
     emit: Callable[[bytes], None] | None = None,
 ) -> Rendition:
     """Retain browser pictures without executing a graph or changing source bytes."""
-    from dinkster_values import edit_video
+    from dinkster_values import MEDIA_MAX_BATCH, edit_video
     from dinkster_values.media_work import check_media_work
     from dinkster_values.registry import Rendition
     from dinkster_values.video_codec import video_from_source
     from dinkster_video_runtime.renditions import (
         PREVIEW_SECONDS,
+        cached_frame_offset,
         render_frame,
         render_preview,
         render_source_frame,
     )
 
     key = "preview" if frame is None else f"frame-{frame}"
+    if offset:
+        key += f"-by{offset}"
     if emit is not None:
         key = "fragmented"
     cache = VideoCache(cache_root, digest, edits)
     with cache.producer(key):
         cached = None if source_frame else cache.read(key)
+        if cached is None and frame is not None and not source_frame:
+            cached = cached_frame_offset(frame, offset, lambda index: cache.read(f"frame-{index}"))
         if cached is not None:
             _verify_file_identity(path, digest, check_media_work)
             return cached
         with _verified_snapshot(path, digest, check_media_work) as source:
-            value = video_from_source(source)
+            # Only ordinal sampling needs a count before decoding starts.
+            budget = MEDIA_MAX_BATCH if any("frames" in edit for edit in edits) else 0
+            value = video_from_source(source, preview_packets=budget)
             for edit in edits:
                 value = edit_video(value, edit)
             if frame is None:
@@ -316,9 +328,9 @@ def file_video_rendition(
                 result = Rendition("preview", "video/mp4", render_preview(value, emit=emit))
             elif source_frame:
                 # Inspection reads must neither consume nor replace bounded strip pictures.
-                return render_source_frame(value, {"frame": frame})
+                return render_source_frame(value, {"frame": frame, "offset": str(offset)})
             else:
-                result = render_frame(value, {"frame": frame})
+                result = render_frame(value, {"frame": frame, "offset": str(offset)})
         check_media_work()
         cache.store(key, result)
         return result
