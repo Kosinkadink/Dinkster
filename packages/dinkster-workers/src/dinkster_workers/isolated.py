@@ -54,6 +54,7 @@ from dinkster_protocol import (
     LazyStatusResult,
     NodeError,
     OnInvocationEvent,
+    dispatch_timing,
 )
 from dinkster_protocol.pack_functions import PackFunctionAnswer, PackFunctionRequest
 from dinkster_schema import NodeSchema
@@ -299,28 +300,33 @@ class IsolatedWorker(SessionWorker):
                 command.extend(("--vram-budget", f"{index}={nbytes}"))
             if not self._use_shm:
                 command.append("--no-shm")
-            self._proc = await self._launcher.launch(
-                LaunchSpec(
-                    command=tuple(command),
-                    env={**self._extra_env, **self._listener.child_env},
-                    endpoint_dir=self._tmpdir,
-                    temporary_directory=self._scratch_directory,
-                    pack_root=self._manifest.root,
-                    python=self._python,
-                    use_shm=self._use_shm,
-                    on_network_denied=self._session.report_network_denied,
+            with dispatch_timing.wait(
+                "worker.launch", pack=self.pack, launcher=type(self._launcher).__name__
+            ) as launched:
+                self._proc = await self._launcher.launch(
+                    LaunchSpec(
+                        command=tuple(command),
+                        env={**self._extra_env, **self._listener.child_env},
+                        endpoint_dir=self._tmpdir,
+                        temporary_directory=self._scratch_directory,
+                        pack_root=self._manifest.root,
+                        python=self._python,
+                        use_shm=self._use_shm,
+                        on_network_denied=self._session.report_network_denied,
+                    )
                 )
-            )
+                launched["worker_pid"] = getattr(self._proc, "pid", None)
         except BaseException:
             await self.close()
             raise
         exited = asyncio.ensure_future(self._proc.wait())
         try:
-            done, _ = await asyncio.wait(
-                {connected, exited},
-                timeout=self._start_timeout,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
+            with dispatch_timing.wait("worker.await_connection", pack=self.pack):
+                done, _ = await asyncio.wait(
+                    {connected, exited},
+                    timeout=self._start_timeout,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
             if connected not in done:
                 detail = (
                     f"exited with code {self._proc.returncode}"
@@ -685,7 +691,8 @@ class GroupIsolatedWorker:
         if self._proc is not None:
             raise RuntimeError(f"worker group {self.name!r} already started")
         try:
-            preflight_interpreter(self._python)
+            with dispatch_timing.work("group.preflight_interpreter", group=self.name):
+                preflight_interpreter(self._python)
         except InterpreterPreflightError as exc:
             raise RuntimeError(f"worker group {self.name!r} interpreter refused: {exc}") from exc
         self._tmpdir = Path(tempfile.mkdtemp(prefix="dinkster-group-"))
@@ -735,26 +742,34 @@ class GroupIsolatedWorker:
             env = dict(self._extra_env)
             for listener in self._listeners:
                 env.update(listener.child_env)
-            self._proc = await self._launcher.launch(
-                LaunchSpec(
-                    command=tuple(command),
-                    env=env,
-                    endpoint_dir=self._tmpdir,
-                    temporary_directory=self._scratch_directory,
-                    pack_root=self._manifests[0].root,
-                    python=self._python,
-                    use_shm=self._use_shm,
-                    on_network_denied=self._report_network_denied,
+            with dispatch_timing.wait(
+                "group.launch", group=self.name, launcher=type(self._launcher).__name__
+            ) as launched:
+                self._proc = await self._launcher.launch(
+                    LaunchSpec(
+                        command=tuple(command),
+                        env=env,
+                        endpoint_dir=self._tmpdir,
+                        temporary_directory=self._scratch_directory,
+                        pack_root=self._manifests[0].root,
+                        python=self._python,
+                        use_shm=self._use_shm,
+                        on_network_denied=self._report_network_denied,
+                    )
                 )
-            )
+                launched["worker_pid"] = getattr(self._proc, "pid", None)
             connecting = asyncio.gather(*(listener.connected for listener in self._listeners))
             exited = asyncio.ensure_future(self._proc.wait())
             try:
-                done, _ = await asyncio.wait(
-                    {connecting, exited},
-                    timeout=self._start_timeout,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
+                # The worker connects after it has loaded every pack of the group.
+                with dispatch_timing.wait(
+                    "group.await_connections", group=self.name, members=len(self._listeners)
+                ):
+                    done, _ = await asyncio.wait(
+                        {connecting, exited},
+                        timeout=self._start_timeout,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
             finally:
                 for waiter in (connecting, exited):
                     if not waiter.done():
@@ -767,15 +782,18 @@ class GroupIsolatedWorker:
                 )
                 raise RuntimeError(f"worker group {self.name!r} failed to start: {detail}")
             pairs = connecting.result()
-            await asyncio.wait_for(
-                asyncio.gather(
-                    *(
-                        session.begin(reader, writer, timeout=self._start_timeout)
-                        for session, (reader, writer) in zip(self._sessions, pairs, strict=True)
-                    )
-                ),
-                self._start_timeout,
-            )
+            with dispatch_timing.wait(
+                "group.handshakes", group=self.name, members=len(self._sessions)
+            ):
+                await asyncio.wait_for(
+                    asyncio.gather(
+                        *(
+                            session.begin(reader, writer, timeout=self._start_timeout)
+                            for session, (reader, writer) in zip(self._sessions, pairs, strict=True)
+                        )
+                    ),
+                    self._start_timeout,
+                )
             process = self._proc
 
             async def watch_process() -> None:
@@ -787,8 +805,9 @@ class GroupIsolatedWorker:
             if self._headroom_mirror is not None and (
                 self._reserve_vram is not None or self._aimdo_arm != "off"
             ):
-                for session in self._sessions:
-                    await self._headroom_mirror.register(session, self._device_map)
+                with dispatch_timing.wait("group.register_headroom", group=self.name):
+                    for session in self._sessions:
+                        await self._headroom_mirror.register(session, self._device_map)
         except BaseException:
             await self.close()
             raise

@@ -92,6 +92,7 @@ from dinkster_protocol import (
     SavedArtifact,
     Worker,
     canonical_attention_route_token_bytes,
+    dispatch_timing,
     extension_behavior_hash,
     resolve_attention_runtime_status,
     use_transient_cache_writes,
@@ -2143,7 +2144,8 @@ class Engine:
                     )
                 )
         else:
-            inputs = await self._resolve_inputs_lazy(graph, node_id, schema, produced, demanded)
+            with dispatch_timing.wait("engine.node.resolve_inputs", run=run_id, node=label):
+                inputs = await self._resolve_inputs_lazy(graph, node_id, schema, produced, demanded)
             skip = self._apply_absent_policies(label, node.node_type, schema, inputs)
         if skip is not None:
             # Skips are pure graph logic: no invocation, no cache entry (they
@@ -2213,7 +2215,8 @@ class Engine:
                 )
         if validate_inputs := self._runtime().validate_inputs:
             try:
-                await validate_inputs(label, schema, inputs)
+                with dispatch_timing.wait("engine.node.validate_inputs", run=run_id, node=label):
+                    await validate_inputs(label, schema, inputs)
             except Exception as exc:
                 self._emit(EngineEvent("node_failed", run_id, label, {"message": str(exc)}))
                 raise ExecutionError(
@@ -2222,11 +2225,15 @@ class Engine:
         # Selectors are engine-owned graph control and never enter a worker
         # residency domain. Other nodes select an implementation before the
         # cache lookup so that identity participates in the key.
-        selection = (
-            None
-            if schema.selector is not None
-            else await self._plan(run_id, label, node.node_type, schema, inputs)
-        )
+        with dispatch_timing.wait(
+            "engine.node.plan", run=run_id, node=label, node_type=node.node_type
+        ) as planned:
+            selection = (
+                None
+                if schema.selector is not None
+                else await self._plan(run_id, label, node.node_type, schema, inputs)
+            )
+            planned["target"] = selection.target if selection is not None else None
         lazy_consumer = bool(lazy_inputs)
         connected_undemanded_inputs = (
             tuple(
@@ -2249,17 +2256,18 @@ class Engine:
             or any(atom in ("IMAGE", "MASK") for atom in atoms)
             for output in schema.outputs
         )
-        key = self._cache_key(
-            schema,
-            signatures[node_id],
-            inputs,
-            selection,
-            connected_undemanded_inputs,
-            cache_scope,
-            input_types,
-            preserve_image_precision,
-            image_storage_float16,
-        )
+        with dispatch_timing.work("engine.node.cache_key", run=run_id, node=label):
+            key = self._cache_key(
+                schema,
+                signatures[node_id],
+                inputs,
+                selection,
+                connected_undemanded_inputs,
+                cache_scope,
+                input_types,
+                preserve_image_precision,
+                image_storage_float16,
+            )
         previous_components = (
             self._remember_key_components(
                 label,
@@ -2286,7 +2294,8 @@ class Engine:
             try:
                 # shield: cancelling THIS run must not cancel the owner's
                 # computation, which other runs may be waiting on.
-                outputs = await asyncio.shield(inflight)
+                with dispatch_timing.wait("engine.node.coalesce", run=run_id, node=label):
+                    outputs = await asyncio.shield(inflight)
             except asyncio.CancelledError:
                 # Both "owner died" and "this run is being cancelled" surface
                 # here as CancelledError, and both can be true at once. Our
@@ -2358,7 +2367,11 @@ class Engine:
         if use_cache:
             self._inflight[key] = future
         try:
-            hit = await self._cache.get(key) if use_cache else None
+            with dispatch_timing.wait(
+                "engine.node.cache_get", run=run_id, node=label, used=use_cache
+            ) as looked:
+                hit = await self._cache.get(key) if use_cache else None
+                looked["hit"] = hit is not None
             cache_layer: str | None = None
             if hit is not None:
                 take_hit_layer = getattr(self._cache, "take_hit_layer", None)
@@ -2455,6 +2468,9 @@ class Engine:
                 self._emit(EngineEvent("cache_miss", run_id, label, detail))
 
             def start_execution() -> tuple[float, int]:
+                dispatch_timing.mark(
+                    "engine.node_started", run=run_id, node=label, node_type=node.node_type
+                )
                 self._emit(
                     EngineEvent(
                         "node_started", run_id, label, self._execution_detail(label, selection)
@@ -2547,15 +2563,25 @@ class Engine:
                         warnings.append({k: v for k, v in event.data.items() if k != "ts"})
                     self._emit_node_event(run_id, label, event, selection)
 
+                admission_asked = time.monotonic_ns()
                 async with InvocationLease(
                     lambda: self._admission(schema, inputs, selection)
                 ) as lease:
+                    if dispatch_timing.enabled():
+                        dispatch_timing.finish_wait(
+                            "engine.node.admission",
+                            admission_asked,
+                            run=run_id,
+                            node=label,
+                            lanes=list(self._occupancy(schema, inputs, selection)),
+                        )
                     if schema.execution_context and control_context is not None:
                         invocation = replace(
                             invocation, run_control=lease.bind(control_context(node_id, inputs))
                         )
                     started, started_at_ns = start_execution()
-                    result = await self._runtime().worker.invoke(invocation, on_event=on_event)
+                    with dispatch_timing.wait("engine.node.invoke", run=run_id, node=label):
+                        result = await self._runtime().worker.invoke(invocation, on_event=on_event)
             duration_ms = (time.perf_counter() - started) * 1000.0
 
             if result.error is not None:
@@ -2860,8 +2886,11 @@ class Engine:
             }
         )
         if planned_types:
-            await self._prepare_node_types(run_id, planned_types)
+            with dispatch_timing.wait("engine.prepare_node_types", run=run_id, prefix=prefix):
+                await self._prepare_node_types(run_id, planned_types)
         if not prefix:
+            dispatch_timing.watch_loop()
+            dispatch_timing.mark("engine.run_started", run=run_id, planned=len(order))
             self._emit(EngineEvent("run_started", run_id, detail={"planned": list(order)}))
         has_connected_lazy = any(
             isinstance((node := graph.nodes[node_id]), GraphNode)
