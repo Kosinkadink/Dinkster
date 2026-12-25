@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from hashlib import sha256
 from pathlib import Path
 from typing import cast
 
@@ -18,10 +19,12 @@ from packaging.version import InvalidVersion, Version
 from .environment_history import history
 from .environment_state import (
     EnvironmentError,
+    dinkster_home,
     interpreter,
     library_root,
     read_current,
     read_document,
+    write_document,
 )
 
 _PASSTHROUGH_LIBRARY_CODES = frozenset(
@@ -103,11 +106,28 @@ def library_list(
         ) from error
 
 
+def project_preference(project: dict[str, object], *, remember: str | None = None) -> str | None:
+    """A local choice follows a project UID, never a reused name or its last run."""
+    uid = str(project["uid"])
+    path = dinkster_home() / "project-installations" / (sha256(uid.encode()).hexdigest() + ".json")
+    if remember is not None:
+        write_document(path, {"uid": uid, "environment": remember})
+        return remember
+    if not path.exists():
+        return None
+    saved = read_document(path)
+    identity = saved.get("environment")
+    if saved.get("uid") != uid or not isinstance(identity, str) or not identity:
+        raise EnvironmentError("invalid local project installation preference")
+    return identity
+
+
 def project_software_review(root: Path, identifier: str, revision: int) -> dict[str, object]:
     """Read project consent inputs through the selected helper, including every shared project."""
     from dinkster_library import LibraryClient, LibraryError
 
     from .environment_state import read_environment_identity
+    from .environment_stores import installation_environment_ids
     from .environment_tools import library_command
 
     if type(revision) is not int or revision < 1:
@@ -135,21 +155,22 @@ def project_software_review(root: Path, identifier: str, revision: int) -> dict[
                 raise EnvironmentError("project is unavailable")
             if selected["revision"] != revision:
                 raise EnvironmentError("project changed; request a new pack review")
-            environment = cast("dict[str, object] | None", selected["environment"])
-            if environment is None or environment["id"] != identity:
+            identities = installation_environment_ids(root)
+            if project_preference(selected) not in identities:
                 raise EnvironmentError(
-                    "select this project's environment before reviewing software"
+                    "choose this installation locally before changing its software"
                 )
             projects: list[dict[str, object]] = []
             cursor: str | None = None
             while True:
                 page = helper.call(
                     "projects.list",
-                    environment=identity,
                     limit=200,
                     **({"cursor": cursor} if cursor else {}),
                 )
                 for project in cast("list[dict[str, object]]", page["items"]):
+                    if project_preference(project) not in identities:
+                        continue
                     projects.append(
                         {
                             "project": project,
@@ -182,7 +203,7 @@ def project_environment(
     apply: bool = False,
     wait_notice: bool = True,
 ) -> dict[str, object]:
-    """Read authoritative project ownership or select a preflighted local environment."""
+    """Read project history or remember a preflighted installation on this machine."""
     from dinkster_library import LibraryClient, LibraryError
 
     from .environment_runtime import check_library_compatibility
@@ -242,9 +263,6 @@ def project_environment(
                 raise EnvironmentError(
                     "project changed; read it again before selecting an environment"
                 )
-            previous = cast("dict[str, object] | None", project["environment"])
-            if preflight and previous is not None and previous["id"] != identity:
-                raise EnvironmentError("open this project's own environment")
             if preflight or selecting:
                 assert current is not None
                 check_library_compatibility(root, current)
@@ -255,32 +273,13 @@ def project_environment(
                     or helper.call("projects.get", id=identifier)["project"] != project
                 ):
                     raise EnvironmentError("project or candidate environment changed; check again")
-            if selecting:
-                if "projects.environment-selection" not in cast(
-                    "list[str]", helper.hello["capabilities"]
-                ):
-                    raise EnvironmentError(
-                        "update library tools before selecting a project environment"
-                    )
-                if apply and (previous is None or previous["id"] != identity):
-                    try:
-                        project = cast(
-                            "dict[str, object]",
-                            helper.call(
-                                "projects.patch",
-                                id=identifier,
-                                revision=revision,
-                                patch={"environment": {"id": identity}},
-                            )["project"],
-                        )
-                    except LibraryError as error:
-                        if error.code in {"disconnected", "timeout"}:
-                            raise EnvironmentError(
-                                "Lost the library connection. Your last change may have saved; "
-                                "check it before trying again."
-                            ) from error
-                        raise
-            return {"project": project, "environment": candidate}
+            return {
+                "project": project,
+                "environment": candidate,
+                "preferredEnvironmentId": project_preference(
+                    project, remember=identity if apply else None
+                ),
+            }
     except LibraryError as error:
         raise EnvironmentError(str(error)) from error
 

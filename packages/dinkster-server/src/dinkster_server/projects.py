@@ -21,16 +21,11 @@ from dinkster_store.http_endpoints import EndpointError, install_routes
 PROJECTS_KEY: web.AppKey[AsyncLibraryClient] = web.AppKey("library_helper", AsyncLibraryClient)
 STARTUP_GRANTS_KEY: web.AppKey[set[str]] = web.AppKey("startup_grants")
 ACTIVE_ENVIRONMENT_KEY: web.AppKey[dict[str, str] | None] = web.AppKey("active_environment")
-INSTALLATION_ENVIRONMENTS_KEY: web.AppKey[frozenset[str]] = web.AppKey("installation_environments")
 _DELETING_PROJECTS_KEY: web.AppKey[set[str]] = web.AppKey("deleting_projects")
 
 
 def project_is_deleting(app: web.Application, identifier: object) -> bool:
     return isinstance(identifier, str) and identifier in app.get(_DELETING_PROJECTS_KEY, set[str]())
-
-
-class ProjectEnvironmentError(ValueError):
-    """The project must be opened on its assigned installation before running."""
 
 
 async def project_for_run(
@@ -48,21 +43,6 @@ async def project_for_run(
         or project_is_deleting(app, identifier)
     ):
         raise ValueError("project is unavailable")
-    previous = cast("dict[str, object] | None", project["environment"])
-    environment = app.get(ACTIVE_ENVIRONMENT_KEY)
-    if environment is None:
-        if previous is not None:
-            raise ValueError("this engine cannot identify the project's environment")
-        return project
-    if (
-        previous is not None
-        and previous["id"] != environment["id"]
-        and previous["id"] not in app.get(INSTALLATION_ENVIRONMENTS_KEY, frozenset[str]())
-    ):
-        raise ProjectEnvironmentError(
-            f'Project "{project["name"]}" runs on another installation. '
-            "Open it from Projects to run it there."
-        )
     return project
 
 
@@ -416,13 +396,6 @@ def add_project_routes(app: web.Application, helper: LibraryClient, *, engine_ve
                     ):
                         raise ValueError("invalid managed environment identity")
                     environment = {"id": identifier, "snapshot": snapshot}
-                    retained = supplied.get("installationEnvironments", [])
-                    if not isinstance(retained, list) or any(
-                        not isinstance(item, str) or re.fullmatch(r"[0-9a-f]{32}", item) is None
-                        for item in cast("list[object]", retained)
-                    ):
-                        raise ValueError("invalid installation environment identities")
-                    app[INSTALLATION_ENVIRONMENTS_KEY] = frozenset(cast("list[str]", retained))
                 await client.call(
                     "engines.seen",
                     environment=supplied.get("environment"),

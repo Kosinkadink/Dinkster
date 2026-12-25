@@ -170,23 +170,18 @@
   engine restarts, software changes and environment moves; separate environments
   do not share an identity merely because their engines are both named `main`.
   A job that enters execution records its project's managed environment,
-  running snapshot and execution-start time when it settles. Unbound projects
-  share the running environment by default;
-  a project assigned elsewhere refuses execution rather than being reassigned.
-  A project may select an environment before any run: both last snapshot and
-  last-run time are null until an actual attempt settles. Selecting another
-  environment clears the previous environment's run metadata; selecting the same
-  one retains it. Revision conflicts and half-filled run metadata are refused.
-  Engine-free project queries return the authoritative library record and the
-  candidate environment's existing identity and active snapshot. Compatibility
-  checks refuse a project assigned elsewhere, unreadable candidates and
-  interrupted environment operations without starting or stopping an engine.
-  Explicit revision-reviewed selection assigns only that project; a plan leaves
-  its association unchanged. Neither queries nor selection create a managed
-  identity, download tools or record a run.
-  Queued work cancelled before starting does not change that record. Engines
-  without a managed identity leave unbound projects unchanged and refuse to run
-  projects assigned to a managed environment.
+  running snapshot and execution-start time when it settles. This history does
+  not select an installation or restrict where the next run can execute.
+  Queued work cancelled before starting and engines without a managed identity
+  leave history unchanged. Jobs still check the project UID and deletion state.
+  Home and the CLI remember an explicitly selected installation by project UID
+  in the local Dinkster home. Selection leaves the shared record, revision and
+  other machines' choices intact. Queries report `preferredEnvironmentId`
+  separately from history. A missing or unavailable choice has no resolved
+  root; the active installation does not silently replace it. A candidate
+  check still refuses unreadable snapshots, incompatible library access and
+  interrupted environment operations. Neither checking nor selecting starts
+  an engine, downloads tools or records a run.
   Helper-backed engines reject unknown or deleted projects in job, upload,
   catalog, selection, library-write, mount, model-setting, asset-guess and
   workflow-planning requests. Workflow creates, reads and

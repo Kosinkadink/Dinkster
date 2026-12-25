@@ -2519,60 +2519,18 @@ def test_active_environment_is_explicit_and_does_not_bind_projects(
     run_scenario(scenario())
 
 
-@pytest.mark.parametrize("managed,selected", [(False, False), (True, False), (True, True)])
-@pytest.mark.parametrize("installation", [False, True, "other-library", "unknown"])
-def test_project_runs_record_managed_snapshot_without_reassigning(
+def test_project_runs_across_installations_and_records_only_managed_history(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    managed: bool,
-    selected: bool,
-    installation: bool | str,
 ) -> None:
     from datetime import UTC, datetime
 
-    from dinkster_supervisor.environment_stores import (
-        installation_environment_ids,
-        register_installation,
-    )
-
-    old, new, foreign = (tmp_path / name for name in ("old", "new", "foreign"))
-    store = tmp_path / "store"
-    store.mkdir()
-    for root, identity in ((old, "a" * 32), (new, "b" * 32), (foreign, "c" * 32)):
-        root.mkdir()
-        (root / "environment-id").write_text(identity)
-        (root / "environment.json").write_text(json.dumps({"libraryRoot": str(tmp_path)}))
-        (root / "store").write_text(str(store))
-    (store / "projects.json").write_text(
-        json.dumps(
-            {
-                "format": "dinkster.store/1",
-                "projects": list(map(str, (old, new, foreign))),
-            }
-        )
-    )
-    if installation == "other-library":
-        (old / "environment.json").write_text(
-            json.dumps({"libraryRoot": str(tmp_path / "other-library")})
-        )
-    register_installation(
-        store, tmp_path / "current", [new] if installation == "unknown" else [old, new]
-    )
-    # A pruned release still belongs to its installation; an independent one does not.
-    for child in old.iterdir():
-        child.unlink()
-    old.rmdir()
-
     async def scenario() -> None:
-        for index, (identifier, snapshot) in enumerate(
-            (
-                ("a" * 32, "2"),
-                ("a" * 32, "9"),
-                ("b" * 32, "2"),
-                ("a" * 32, "9"),
-                ("c" * 32, "2"),
-                ("a" * 32, "9"),
-            )
+        for identifier, snapshot, managed in (
+            ("a" * 32, "2", True),
+            ("b" * 32, "9", True),
+            ("local", "1", False),
+            ("a" * 32, "2", True),
         ):
             monkeypatch.setenv(
                 "DINKSTER_ENGINE_IDENTITY",
@@ -2580,12 +2538,7 @@ def test_project_runs_record_managed_snapshot_without_reassigning(
                     {
                         "environment": identifier,
                         "snapshot": snapshot,
-                        **({"identityVersion": 1} if managed and index != 5 else {}),
-                        **(
-                            {"installationEnvironments": sorted(installation_environment_ids(new))}
-                            if installation and identifier != "c" * 32
-                            else {}
-                        ),
+                        **({"identityVersion": 1} if managed else {}),
                     }
                 ),
             )
@@ -2593,21 +2546,6 @@ def test_project_runs_record_managed_snapshot_without_reassigning(
             add_library_project_routes(app, tmp_path, engine_version="0.0.17")
             async with TestClient(TestServer(app)) as client:
                 before = (await (await client.get("/api/projects/default")).json())["project"]
-                if selected and index == 0:
-                    selection = await client.patch(
-                        "/api/projects/default",
-                        json={
-                            "revision": before["revision"],
-                            "patch": {"environment": {"id": identifier}},
-                        },
-                    )
-                    assert selection.status == 200, await selection.text()
-                    before = (await selection.json())["project"]
-                    assert before["environment"] == {
-                        "id": identifier,
-                        "lastSnapshot": None,
-                        "lastRunAt": None,
-                    }
                 other = await client.post("/api/projects", json={"id": "other"})
                 assert other.status == 200
                 other_project = (await other.json())["project"]
@@ -2632,31 +2570,19 @@ def test_project_runs_record_managed_snapshot_without_reassigning(
                             break
                         await asyncio.sleep(0.01)
                 after = (await (await client.get("/api/projects/default")).json())["project"]
-                if managed and (index >= 4 or (index == 2 and installation is not True)):
-                    assert job["state"] == "failed"
-                    assert ("another installation" if index != 5 else "cannot identify") in (
-                        job["error"]["message"]
+                assert job["state"] == "completed", job
+                assert job["outputs"]["echo"]["out"]["value"] == "x"
+                if managed:
+                    assert after["environment"]["id"] == identifier
+                    assert after["environment"]["lastSnapshot"] == snapshot
+                    assert (
+                        started
+                        <= datetime.fromisoformat(after["environment"]["lastRunAt"])
+                        <= datetime.now(UTC)
                     )
-                    if index != 5:
-                        assert job["error"]["kind"] == "project-environment"
-                        assert "Open it from Projects to run it there." in job["error"]["message"]
-                    assert job["nodeStates"] == {}
-                    assert "outputs" not in job
-                    assert after == before
+                    assert after["revision"] == before["revision"] + 1
                 else:
-                    assert job["state"] == "completed", job
-                    assert job["outputs"]["echo"]["out"]["value"] == "x"
-                    if managed:
-                        assert after["environment"]["id"] == identifier
-                        assert after["environment"]["lastSnapshot"] == snapshot
-                        assert (
-                            started
-                            <= datetime.fromisoformat(after["environment"]["lastRunAt"])
-                            <= datetime.now(UTC)
-                        )
-                        assert after["revision"] == before["revision"] + 1
-                    else:
-                        assert after == before
+                    assert after == before
                 assert (await (await client.get("/api/projects/other")).json())["project"] == (
                     other_project
                 )

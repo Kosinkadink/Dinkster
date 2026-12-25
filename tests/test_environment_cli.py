@@ -4103,6 +4103,7 @@ def test_project_selection_preflights_without_running_or_inventing_a_run(
         (root / "environment.json").write_text(json.dumps(settings))
         (root / "environment-id").write_text(identity + "\n")
     source, target = roots
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "machine-a"))
     for operation in ("project-get", "project-check"):
         code, read = _run(source, operation, "film")
         assert code == 0, read
@@ -4112,35 +4113,41 @@ def test_project_selection_preflights_without_running_or_inventing_a_run(
     assert code == 0 and plan["project"] == original and plan["status"] == "planned", plan
     code, selected = _run(source, "project-select", "film", "--revision", "1", "--yes")
     assert code == 0 and selected["status"] == "applied", selected
-    project = selected["project"]
-    assert project["environment"] == {"id": "a" * 32, "lastSnapshot": None, "lastRunAt": None}
+    assert selected["project"] == original
+    assert selected["preferredEnvironmentId"] == "a" * 32
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "machine-b"))
+    assert _run(target, "project-get", "film")[1]["preferredEnvironmentId"] is None
     with LibraryClient(library) as helper:
         project = helper.call(
             "projects.patch",
             id="film",
-            revision=2,
-            patch={"environment": {"lastSnapshot": "7", "lastRunAt": "2026-11-19T20:00:00Z"}},
+            revision=1,
+            patch={
+                "name": "Edited on B",
+                "environment": {
+                    "id": "a" * 32,
+                    "lastSnapshot": "7",
+                    "lastRunAt": "2026-11-19T20:00:00Z",
+                },
+            },
         )["project"]
-    assert (
-        _run(source, "project-select", "film", "--revision", "3", "--yes")[1]["project"] == project
-    )
-    assert _run(target, "project-check", "film")[0] == 1
-    assert _run(target, "project-select", "film", "--revision", "1", "--yes")[0] == 1
-    code, planned = _run(target, "project-select", "film", "--revision", "3", "--plan")
-    assert code == 0 and planned["project"] == project, planned
-    code, moved = _run(target, "project-select", "film", "--revision", "3", "--yes")
-    assert code == 0, moved
-    assert moved["project"]["environment"] == {
-        "id": "b" * 32,
-        "lastSnapshot": None,
-        "lastRunAt": None,
-    }
-    assert _run(source, "project-check", "film")[0] == 1
     assert _run(target, "project-check", "film")[0] == 0
+    assert _run(target, "project-select", "film", "--revision", "1", "--yes")[0] == 1
+    code, planned = _run(target, "project-select", "film", "--revision", "2", "--plan")
+    assert code == 0 and planned["project"] == project, planned
+    assert planned["preferredEnvironmentId"] is None
+    code, moved = _run(target, "project-select", "film", "--revision", "2", "--yes")
+    assert code == 0, moved
+    assert moved["project"] == project
+    for machine, root in (("a", source), ("b", target)):
+        monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / f"machine-{machine}"))
+        code, checked = _run(root, "project-check", "film")
+        assert code == 0 and checked["project"] == project
+        assert checked["preferredEnvironmentId"] == machine * 32
     assert _run(target, "project-get", "missing")[0] == 1
     with LibraryClient(library) as helper:
         assert helper.call("projects.get", id="other")["project"] == other
-        helper.call("projects.delete", id="film", revision=4)
+        helper.call("projects.delete", id="film", revision=2)
     assert _run(target, "project-get", "film")[0] == 1
     settings = target / "environment.json"
     settings_before = settings.read_bytes()

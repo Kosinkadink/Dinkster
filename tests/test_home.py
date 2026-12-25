@@ -1916,9 +1916,11 @@ def test_execution_binding_tracks_managed_target_and_host_changes(
                 helper.call(
                     "projects.patch", id="film", revision=2, patch={"environment": {"id": "b" * 32}}
                 )
-            assert (await (await client.get("/supervisor/status?project=film")).json())[
+            foreign = (await (await client.get("/supervisor/status?project=film")).json())[
                 "execution"
-            ] is None
+            ]
+            assert foreign["installation"] == revised["execution"]["installation"]
+            assert foreign["filesystem"] != revised["execution"]["filesystem"]
             with LibraryClient(roots[0] / "library") as helper:
                 helper.call("projects.patch", id="film", revision=3, patch={"environment": None})
             settings_path = roots[0] / "environment.json"
@@ -3369,6 +3371,7 @@ def test_project_installation_choice_and_usage_share_saved_and_unbound_projects(
     from contextlib import closing
 
     from dinkster_library import LibraryClient
+    from dinkster_supervisor.environment_library import project_preference
 
     monkeypatch.delenv("DINKSTER_LIBRARY_ROOT", raising=False)
     libraries = [tmp_path / "library-a", tmp_path / "library-b"]
@@ -3396,13 +3399,8 @@ def test_project_installation_choice_and_usage_share_saved_and_unbound_projects(
                 )
             helper.call("projects.delete", id=f"project-{count:04}", revision=2)
             helper.call("projects.register", id="unassigned-decoy")
-            helper.call("projects.register", id="other-environment-decoy")
-            helper.call(
-                "projects.patch",
-                id="other-environment-decoy",
-                revision=1,
-                patch={"environment": {"id": "f" * 32}},
-            )
+            decoy = helper.call("projects.register", id="other-environment-decoy")["project"]
+            project_preference(cast(dict[str, object], decoy), remember="f" * 32)
 
     async def scenario() -> None:
         home = Home(installations=lambda: frozenset(roots))
@@ -3423,14 +3421,14 @@ def test_project_installation_choice_and_usage_share_saved_and_unbound_projects(
                 assert response.status == 200
                 assert await response.json() == {"root": str(root), "projects": expected}
             choice = "/supervisor/projects/unassigned-decoy/installation"
-            assert (await (await client.get(choice)).json())["root"] == str(roots[0])
+            assert (await (await client.get(choice)).json())["root"] is None
             ownership = {
                 name: (libraries[0] / name).stat().st_ino
                 for name in ("records-format.lock", "records-lifetime.lock")
             }
             for response in await asyncio.gather(*(client.get(choice) for _ in range(5))):
                 assert response.status == 200
-                assert (await response.json())["root"] == str(roots[0])
+                assert (await response.json())["root"] is None
             assert {
                 name: (libraries[0] / name).stat().st_ino
                 for name in ("records-format.lock", "records-lifetime.lock")
@@ -3440,13 +3438,15 @@ def test_project_installation_choice_and_usage_share_saved_and_unbound_projects(
             changed = await client.put(choice, json={"root": str(roots[2]), "revision": 1})
             assert changed.status == 200
             saved = await changed.json()
-            assert saved["project"]["environment"] == {
-                "id": "c" * 32,
-                "lastSnapshot": None,
-                "lastRunAt": None,
-            }
+            assert saved["project"]["environment"] is None
+            assert saved["project"]["revision"] == 1
+            assert saved["preferredEnvironmentId"] == "c" * 32
             assert saved["root"] == str(roots[2])
             assert (await (await client.get(choice)).json())["root"] == str(roots[2])
+            with LibraryClient(libraries[0]) as helper:
+                helper.call(
+                    "projects.patch", id="unassigned-decoy", revision=1, patch={"name": "Edited"}
+                )
             assert (
                 await client.put(choice, json={"root": str(roots[0]), "revision": 1})
             ).status == 409
@@ -3489,6 +3489,7 @@ def test_saved_projects_follow_their_installation_through_update_and_rollback(
     import shutil
 
     from dinkster_library import LibraryClient
+    from dinkster_supervisor.environment_library import project_preference
     from dinkster_supervisor.environment_stores import (
         installation_roots,
         register_installation,
@@ -3521,7 +3522,10 @@ def test_saved_projects_follow_their_installation_through_update_and_rollback(
             ("independent-project", "c" * 32),
             ("missing-project", "d" * 32),
         ):
-            helper.call("projects.register", id=project)
+            project_preference(
+                cast(dict[str, object], helper.call("projects.register", id=project)["project"]),
+                remember=identity,
+            )
             helper.call(
                 "projects.patch", id=project, revision=1, patch={"environment": {"id": identity}}
             )
@@ -3598,7 +3602,13 @@ def test_saved_projects_follow_their_installation_through_update_and_rollback(
                 )
             )
             with LibraryClient(library) as helper:
-                helper.call("projects.register", id="reused-project")
+                project_preference(
+                    cast(
+                        dict[str, object],
+                        helper.call("projects.register", id="reused-project")["project"],
+                    ),
+                    remember="e" * 32,
+                )
                 helper.call(
                     "projects.patch",
                     id="reused-project",
@@ -3967,6 +3977,7 @@ def test_provisional_nodes_read_the_current_snapshots_catalogs_in_its_interprete
 
 def test_provisional_nodes_for_a_project_come_from_its_installation(tmp_path: Path) -> None:
     from dinkster_library import LibraryClient
+    from dinkster_supervisor.environment_library import project_preference
 
     library = tmp_path / "z-local-library"
     library.mkdir()
@@ -3992,7 +4003,10 @@ def test_provisional_nodes_for_a_project_come_from_its_installation(tmp_path: Pa
             ("film", "b" * 32),
             ("foreign", "c" * 32),
         ):
-            helper.call("projects.register", id=project)
+            project_preference(
+                cast(dict[str, object], helper.call("projects.register", id=project)["project"]),
+                remember=identity,
+            )
             helper.call(
                 "projects.patch", id=project, revision=1, patch={"environment": {"id": identity}}
             )

@@ -97,9 +97,9 @@ allocation as null; a report that cannot be read answers 503.
 ``GET /supervisor/installations/usage`` returns ``{root, projects}`` for the
 installation's effective project bindings in its library, excluding deleted projects.
 No recorded identity means ``projects: null``; unreadable usage answers 503.
-``GET /supervisor/projects/{id}/installation`` returns ``{root, project}`` using
-the saved environment, or the open/first installation in that library when unbound.
-``PUT`` accepts ``{root, revision}`` and saves the project's environment selection.
+``GET /supervisor/projects/{id}/installation`` returns the project, local
+preferredEnvironmentId and its available root. A missing choice has no root.
+``PUT`` accepts ``{root, revision}`` and remembers the choice only on this machine.
 ``internetAddresses`` lists effective exact HTTPS origins with ``source`` of
 ``pack`` or ``user``; ``graphicsCard`` reports nullable ``requested`` and
 ``granted`` booleans. These describe next-start sandbox policy, not live devices.
@@ -595,7 +595,8 @@ class LibraryReaders:
 def project_installation(
     project: str, known: frozenset[Path], readers: LibraryReaders | None = None
 ) -> Path | None:
-    """The installation whose environment the library names for ``project``."""
+    """Resolve the local choice for provisional editor metadata."""
+    from .environment_library import project_preference
     from .environment_state import EnvironmentError
 
     libraries: dict[str, tuple[dict[str, Path], Path]] = {}
@@ -629,9 +630,8 @@ def project_installation(
                 selected = cast(
                     "dict[str, object] | None", helper.call("projects.get", id=project)["project"]
                 )
-            environment = selected.get("environment") if selected is not None else None
-            if isinstance(environment, dict):
-                found = identities.get(str(cast("dict[str, object]", environment).get("id")))
+            if selected is not None and not selected["deleted"]:
+                found = identities.get(project_preference(selected) or "")
                 if found is not None:
                     return found
     return None
@@ -1560,12 +1560,6 @@ async def _execution_status(request: web.Request, project: str | None) -> dict[s
         ):
             return None
         installation = cast("dict[str, object]", before["installation"])
-        environment = record.get("environment")
-        if environment is not None and (
-            not isinstance(environment, dict)
-            or cast("dict[str, object]", environment).get("id") != installation["id"]
-        ):
-            return None
         after = await asyncio.to_thread(engine_provenance, target.root, target.engine)
         if (
             before != after
@@ -1578,7 +1572,7 @@ async def _execution_status(request: web.Request, project: str | None) -> dict[s
             return None
         binding = digest_bytes(
             json.dumps(
-                [home.home_id, epoch, host, before, project, record["revision"], environment],
+                [home.home_id, epoch, host, before, project, record["revision"], record.get("uid")],
                 sort_keys=True,
             ).encode()
         )
@@ -1998,21 +1992,13 @@ def project_installation_roots(
     return identities, fallback
 
 
-def effective_project_installation(
-    project: dict[str, object], identities: dict[str, Path], fallback: Path | None
-) -> Path | None:
-    environment = project.get("environment")
-    if environment is None:
-        return fallback
-    return identities.get(str(cast("dict[str, object]", environment)["id"]))
-
-
 def installation_project_usage(
     root: Path,
     known: frozenset[Path] | None = None,
     preferred: Path | None = None,
     readers: LibraryReaders | None = None,
 ) -> dict[str, object]:
+    from .environment_library import project_preference
     from .environment_state import EnvironmentError, read_environment_identity
 
     context = installation_context(root)
@@ -2059,10 +2045,10 @@ def installation_project_usage(
     ) as helper:
         while True:
             page = helper.call("projects.list", cursor=cursor, limit=1000)
-            count += sum(
-                effective_project_installation(project, identities, fallback) == root
-                for project in cast("list[dict[str, object]]", page["items"])
-            )
+            for project in cast("list[dict[str, object]]", page["items"]):
+                preference = project_preference(project)
+                if (identities.get(preference) if preference else fallback) == root:
+                    count += 1
             if page["cursor"] is None:
                 break
             cursor = cast("str", page["cursor"])
@@ -2096,7 +2082,8 @@ def project_installation_choice(
     revision: int | None = None,
     readers: LibraryReaders | None = None,
 ) -> dict[str, object]:
-    """Read a project's effective installation, or save an observed-revision selection."""
+    """Resolve a machine-local preference without selecting a fallback for execution."""
+    from .environment_library import project_preference
     from .environment_state import read_environment_identity
 
     context = installation_context(root)
@@ -2132,7 +2119,7 @@ def project_installation_choice(
                 pass
         if not (library / "records.sqlite").is_file():
             raise FileNotFoundError("the installation's project library is missing")
-    identities, fallback = project_installation_roots(root, known, preferred)
+    identities, _ = project_installation_roots(root, known, preferred)
     with (
         readers.borrow(library, root)
         if readers is not None
@@ -2143,21 +2130,20 @@ def project_installation_choice(
         )
         if selected is None or selected["deleted"]:
             raise LibraryError("missing", "project is unavailable")
+        identity = None
         if revision is not None:
+            if revision != selected["revision"]:
+                raise LibraryError("stale", "project changed; review the installation again")
             identity = read_environment_identity(root)
-            if identity is None:
+            if identity is None or identities.get(identity) != root:
                 raise ValueError("the installation has no recorded identity")
-            selected = cast(
-                "dict[str, object]",
-                helper.call(
-                    "projects.patch",
-                    id=project,
-                    revision=revision,
-                    patch={"environment": {"id": identity}},
-                )["project"],
-            )
-    resolved = effective_project_installation(selected, identities, fallback)
-    return {"project": selected, "root": str(resolved) if resolved is not None else None}
+        preference = project_preference(selected, remember=identity)
+    resolved = identities.get(preference) if preference else None
+    return {
+        "project": selected,
+        "preferredEnvironmentId": preference,
+        "root": str(resolved) if resolved is not None else None,
+    }
 
 
 def installation_library(root: Path) -> Path:
