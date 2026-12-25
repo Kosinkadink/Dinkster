@@ -1609,6 +1609,8 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
                     workflow_applied = True
                 if args.operation in {"setup", "update", "develop"}:
                     preparation_progress("starting-engine")
+                if update_review is not None:
+                    revalidate()
                 activate(root, journal, revalidate=revalidate)
             except Exception as exc:
                 replace(Journal.read(journal), error=str(exc)).write(journal)

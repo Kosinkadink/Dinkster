@@ -199,7 +199,6 @@ def activate(root: Path, path: Path, *, revalidate: Callable[[], None]) -> None:
         target_manifest = read_document(manifest) if manifest.is_file() else {}
         provenance = target_root / "artifact-sources.json"
         channel: object = read_document(provenance).get("channel") if provenance.is_file() else None
-        revalidate()
         library_command(
             root,
             target_manifest,

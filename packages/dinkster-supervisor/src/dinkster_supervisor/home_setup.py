@@ -830,7 +830,7 @@ class SetupJobs:
                 if operation == "move" and self._moved is not None:
                     await self._moved(Path(cast("str", job["root"])), root)
                 if (
-                    job["operation"] in {"update", "restore", "development"}
+                    job["operation"] in {"update", "restore", "repair", "development"}
                     and self._updated is not None
                 ):
                     await self._updated(root)
