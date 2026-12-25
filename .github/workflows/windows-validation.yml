@@ -19,7 +19,7 @@ jobs:
     outputs:
       run: ${{ steps.plan.outputs.run }}
     steps:
-      - uses: actions/github-script@v7
+      - uses: actions/github-script@v8
         id: plan
         with:
           script: |

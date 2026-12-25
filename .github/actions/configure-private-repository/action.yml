@@ -8,7 +8,7 @@ inputs:
     description: Repository the deploy key can read
     required: true
 runs:
-  using: node20
+  using: node24
   main: agent.cjs
   post: agent.cjs
   post-if: always()

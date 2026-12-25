@@ -38,7 +38,7 @@ jobs:
     steps:
       - name: Select platform lanes and skip completed daily commits
         id: plan
-        uses: actions/github-script@v7
+        uses: actions/github-script@v8
         env:
           PLATFORM: ${{ inputs.platform || 'linux' }}
         with:
@@ -76,7 +76,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.validation-plan.outputs.test-matrix) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           clean: true
           fetch-depth: 0
@@ -91,9 +91,10 @@ jobs:
       - uses: ./.github/actions/prepare-validation-inputs
         with:
           evidence-deploy-key: ${{ secrets.DINKSTER_EVIDENCE_READ_KEY }}
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: ${{ matrix.python-version }}
+          activate-environment: true
           enable-cache: true
           cache-dependency-glob: uv.lock
       - uses: ./.github/actions/prepare-contributor-generation
@@ -155,7 +156,7 @@ jobs:
         env:
           DINKSTER_SLOW_TESTS: "1"
           COVERAGE_FILE: .coverage.${{ matrix.shard }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: runner.os == 'Linux'
         with:
           name: coverage-shard-${{ matrix.shard }}
@@ -163,14 +164,14 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
       - name: Retain Linux test timings
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         if: always() && runner.os == 'Linux'
         with:
           name: test-timings-linux-${{ matrix.shard }}
           path: test-results/linux-${{ matrix.shard }}.xml
           if-no-files-found: error
       - name: Retain Windows test timings
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         if: always() && runner.os == 'Windows'
         with:
           name: test-timings-windows-${{ matrix.shard }}
@@ -183,7 +184,7 @@ jobs:
       - name: Read the pinned sibling revisions
         if: matrix.os == 'linux' && matrix.run_checks
         run: jq -r 'to_entries[] | "\(.key)=\(.value)"' .github/ci-siblings.json >> "$GITHUB_ENV"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         if: matrix.os == 'linux' && matrix.run_checks
         with:
           repository: Kosinkadink/dinkster-nodes
@@ -195,7 +196,7 @@ jobs:
         run: python scripts/develop.py run -- python scripts/export_default_catalog.py "$RUNNER_TEMP/default-catalog.json" --pack-sources .run/catalog-packs
         env:
           GITHUB_TOKEN: ${{ github.token }}
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         if: matrix.os == 'linux' && matrix.run_checks
         with:
           clean: true
@@ -203,12 +204,12 @@ jobs:
           ref: ${{ env.FRONTEND_REF }}
           path: .frontend-validation
           persist-credentials: false
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v5
         if: matrix.os == 'linux' && matrix.run_checks
         with:
           package_json_file: .frontend-validation/package.json
           dest: ${{ runner.tool_cache }}/setup-pnpm
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         if: matrix.os == 'linux' && matrix.run_checks
         with:
           node-version: 26.15.1
@@ -234,7 +235,7 @@ jobs:
         # Case-split expensive environment modules without adding jobs.
         shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           clean: true
           fetch-depth: 0
@@ -242,9 +243,10 @@ jobs:
       - uses: ./.github/actions/prepare-validation-inputs
         with:
           evidence-deploy-key: ${{ secrets.DINKSTER_EVIDENCE_READ_KEY }}
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.14.10"
+          activate-environment: true
           enable-cache: true
           cache-dependency-glob: uv.lock
       - uses: ./.github/actions/prepare-contributor-generation
@@ -301,7 +303,7 @@ jobs:
             --cov=dinkster_schema --cov=dinkster_server --cov=dinkster_values `
             --cov=dinkster_workers --cov-branch --cov-report=
           exit $LASTEXITCODE
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: coverage-shard-windows-runtime-${{ matrix.shard }}
@@ -323,17 +325,18 @@ jobs:
           else
             test '${{ needs.windows-runtime.result }}' = skipped
           fi
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           clean: true
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.12"
+          activate-environment: true
           enable-cache: true
           cache-dependency-glob: uv.lock
       - run: uv sync --locked --only-group dev
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           pattern: coverage-shard-*
           path: coverage-data
@@ -378,7 +381,7 @@ jobs:
             "$RUNTIME_RESULT" "$COVERAGE_RESULT" "$PROBE_JAIL_RESULT" \
             > main-validation-status.json
           cat main-validation-status.json >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: main-validation-status
@@ -411,15 +414,16 @@ jobs:
     runs-on: ${{ fromJSON(vars.CI_RUNNERS).linux }}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: Configure and verify the Linux probe jail
         run: bash scripts/setup_probe_jail.sh
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.12"
+          activate-environment: true
       - run: |
           uv run --no-project python scripts/develop.py setup --variant linux-cpu --yes
           python scripts/develop.py stop --yes

@@ -33,13 +33,14 @@ jobs:
       CUDA_VISIBLE_DEVICES: ""
       DINKSTER_ACCELERATOR: cpu
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.12"
+          activate-environment: true
       - name: Verify held-reader publication and cross-process native locks
         shell: bash
         run: |
@@ -111,7 +112,7 @@ jobs:
       library_links: ${{ steps.paths.outputs.library_links }}
       catalog: ${{ steps.paths.outputs.catalog }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -120,10 +121,11 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
         run: python tools/ci_selection.py --base "$BASE"
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         if: steps.paths.outputs.docs != 'true'
         with:
           python-version: "3.12"
+          activate-environment: true
           enable-cache: true
           cache-dependency-glob: uv.lock
       - run: |
@@ -153,13 +155,14 @@ jobs:
       LOCALAPPDATA: ${{ github.workspace }}/.lock-test-local
       APPDATA: ${{ github.workspace }}/.lock-test-appdata
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.12"
+          activate-environment: true
       - name: Check permanent helper ownership, crash recovery and format exclusion
         shell: bash
         run: |
@@ -184,7 +187,7 @@ jobs:
       CUDA_VISIBLE_DEVICES: ""
       DINKSTER_ACCELERATOR: cpu
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
@@ -193,9 +196,10 @@ jobs:
         with:
           evidence-deploy-key: ${{ secrets.DINKSTER_EVIDENCE_READ_KEY }}
           coverage: "false"
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.12"
+          activate-environment: true
       - uses: ./.github/actions/prepare-contributor-generation
         with:
           python: ${{ matrix.python }}
@@ -239,14 +243,15 @@ jobs:
       CUDA_VISIBLE_DEVICES: ""
       DINKSTER_ACCELERATOR: cpu
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.14.10"
+          activate-environment: true
           enable-cache: true
           cache-dependency-glob: uv.lock
       - uses: ./.github/actions/prepare-contributor-generation
@@ -282,7 +287,7 @@ jobs:
           PY
       - name: Retain named link-refusal results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: windows-library-link-safety
           path: library-link-safety.xml
@@ -310,16 +315,17 @@ jobs:
       - name: Require successful path selection and checks
         run: |
           test '${{ needs.checks.result }}' = success
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         if: needs.checks.outputs.docs != 'true'
         with:
           clean: true
           fetch-depth: 0
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         if: needs.checks.outputs.docs != 'true'
         with:
           python-version: "3.12"
+          activate-environment: true
           enable-cache: true
           cache-dependency-glob: uv.lock
       - run: |
@@ -390,7 +396,7 @@ jobs:
       - name: Read the pinned catalog revisions
         if: matrix.shard == 'catalog'
         run: jq -r 'to_entries[] | "\(.key)=\(.value)"' .github/ci-siblings.json >> "$GITHUB_ENV"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         if: matrix.shard == 'catalog'
         with:
           repository: Kosinkadink/dinkster-nodes
@@ -403,18 +409,18 @@ jobs:
         env:
           CUDA_VISIBLE_DEVICES: ""
           GITHUB_TOKEN: ${{ github.token }}
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         if: matrix.shard == 'catalog'
         with:
           repository: Kosinkadink/Dinkster-Frontend
           ref: ${{ env.FRONTEND_REF }}
           path: .frontend-validation
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         if: matrix.shard == 'catalog'
         with:
           node-version: 26.15.1
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v5
         if: matrix.shard == 'catalog'
         with:
           package_json_file: .frontend-validation/package.json

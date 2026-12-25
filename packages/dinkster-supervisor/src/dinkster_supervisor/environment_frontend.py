@@ -11,11 +11,12 @@ from pathlib import Path
 from typing import cast
 from urllib.parse import urlsplit
 
+from .environment_components import validate_component_compatibility
 from .environment_downloads import STAGING_ROOT, fetch_artifact, read_metadata
 from .environment_state import EnvironmentError, interpreter
 
 
-def frontend_reference(value: object) -> dict[str, object]:
+def _wheel_reference(value: object, distribution: str) -> dict[str, object]:
     if not isinstance(value, dict):
         raise EnvironmentError("frontend selection must be an object")
     row = cast("dict[str, object]", value)
@@ -29,7 +30,7 @@ def frontend_reference(value: object) -> dict[str, object]:
         or size <= 0
     ):
         raise EnvironmentError("frontend selection requires a version, SHA256 and positive size")
-    filename = f"dinkster_frontend-{version}-py3-none-any.whl"
+    filename = f"{distribution}-{version}-py3-none-any.whl"
     url = row.get("url")
     if not isinstance(url, str):
         raise EnvironmentError("frontend selection requires its permanent PyPI wheel URL")
@@ -45,6 +46,11 @@ def frontend_reference(value: object) -> dict[str, object]:
         or parsed.path.rsplit("/", 1)[-1] != filename
     ):
         raise EnvironmentError("frontend selection requires its permanent PyPI wheel URL")
+    return row
+
+
+def frontend_reference(value: object) -> dict[str, object]:
+    row = _wheel_reference(value, "dinkster_frontend")
     api = row.get("engineApi")
     if not isinstance(api, dict):
         raise EnvironmentError("frontend selection requires its engine API range")
@@ -106,6 +112,8 @@ def select_frontend(
 ) -> dict[str, object] | None:
     selected = (channel or {}).get("frontend", engine.get("frontend"))
     if selected is None and "frontend" not in engine and "frontend" not in (channel or {}):
+        if "compiler" in (channel or {}):
+            raise EnvironmentError("compiler selection requires a matching editor")
         return None
     row = frontend_reference(selected)
     embedded = engine.get("frontend")
@@ -113,6 +121,7 @@ def select_frontend(
         isinstance(embedded, dict)
         and str(cast("dict[str, object]", embedded).get("url")).startswith(STAGING_ROOT + "/")
         and row != embedded
+        and "compiler" not in (channel or {})
     ):
         raise EnvironmentError("staged editor and compiler must change together")
     api = engine.get("schemaApi")
@@ -123,7 +132,71 @@ def select_frontend(
             f"{supported['min']} through {supported['max']}; selected engine declares {api}. "
             "Select a compatible engine or frontend release."
         )
+    if channel is not None:
+        select_compiler(engine, channel, frontend=row)
     return row
+
+
+def select_compiler(
+    engine: dict[str, object],
+    channel: dict[str, object],
+    *,
+    frontend: dict[str, object] | None = None,
+) -> dict[str, object] | None:
+    """Only an authenticated channel may replace the engine's compiler lock."""
+    selected = channel.get("compiler")
+    if selected is None:
+        if frontend is not None:
+            for lock in cast(
+                "dict[str, dict[str, object]]", engine.get("dependencies", {})
+            ).values():
+                for wheel in cast("list[dict[str, object]]", lock.get("wheels", [])):
+                    if (
+                        wheel.get("name") == "dinkster-workflow"
+                        and wheel.get("version") != frontend["version"]
+                    ):
+                        raise EnvironmentError(
+                            "editor selection requires its engine compiler lock companion"
+                        )
+        return None
+    row = _wheel_reference(selected, "dinkster_workflow")
+    editor = frontend or cast(
+        "dict[str, object]", channel.get("frontend", engine.get("frontend", {}))
+    )
+    if row["version"] != editor.get("version"):
+        raise EnvironmentError("editor and compiler versions differ")
+    validate_component_compatibility(engine, channel, "compiler", cast("str", row["sha256"]))
+    validate_component_compatibility(engine, channel, "frontend", cast("str", editor["sha256"]))
+    return row
+
+
+def compiler_filename(row: dict[str, object]) -> str:
+    return f"dinkster_workflow-{row['version']}-py3-none-any.whl"
+
+
+def verify_compiler_wheel(
+    path: Path,
+    engine: dict[str, object],
+    channel: dict[str, object],
+    bases: dict[str, dict[str, object]],
+) -> None:
+    """Verify the selected companion's bytes and dependencies for every supported lock."""
+    from .environment_artifacts import engine_package_versions
+    from .environment_constraints import validate_base_requirements
+    from .environment_state import content_digest
+
+    row = select_compiler(engine, channel)
+    if (
+        row is None
+        or path.name != compiler_filename(row)
+        or path.stat().st_size != row["size"]
+        or content_digest(path) != "sha256:" + cast("str", row["sha256"])
+    ):
+        raise EnvironmentError("compiler wheel differs from signed selection")
+    for variant, base in bases.items():
+        packages = engine_package_versions(engine, variant, base)
+        packages["dinkster-frontend"] = cast("str", row["version"])
+        validate_base_requirements((path,), base, packages=packages)
 
 
 def frontend_requirements(
@@ -132,6 +205,22 @@ def frontend_requirements(
     row = select_frontend(engine, channel)
     if row is None:
         return requirements
+    compiler = select_compiler(engine, channel or {}, frontend=row)
+    if compiler is not None:
+        from packaging.requirements import Requirement
+        from packaging.utils import canonicalize_name
+
+        requirements = "\n".join(
+            line
+            for line in requirements.replace("\\\n", "").splitlines()
+            if not line.strip()
+            or line.lstrip().startswith("#")
+            or canonicalize_name(Requirement(line.split("--hash=", 1)[0].strip()).name)
+            != "dinkster-workflow"
+        )
+        requirements += (
+            f"\ndinkster-workflow=={compiler['version']} --hash=sha256:{compiler['sha256']}\n"
+        )
     return requirements + f"\ndinkster-frontend=={row['version']} --hash=sha256:{row['sha256']}\n"
 
 

@@ -39,7 +39,7 @@ jobs:
     outputs:
       changed: ${{ steps.inputs.outputs.changed }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
@@ -47,11 +47,12 @@ jobs:
       - name: Require declaration preview source on the feature branch
         if: startsWith(github.ref, 'refs/tags/tools-node-declaration-preview-')
         run: git merge-base --is-ancestor HEAD origin/feature/node-declaration
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         if: ${{ !inputs.paired && !startsWith(github.ref, 'refs/tags/tools-node-declaration-preview-') }}
         with:
           version: '0.11.29'
           python-version: '3.12'
+          activate-environment: true
       - name: Select only changed tools build inputs
         id: inputs
         env:
@@ -70,17 +71,18 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         if: ${{ !inputs.paired }}
         with:
           version: '0.11.29'
           python-version: '3.12'
-      - uses: actions/download-artifact@v4
+          activate-environment: true
+      - uses: actions/download-artifact@v7
         if: inputs.paired
         with:
           name: engine
@@ -99,7 +101,7 @@ jobs:
           if [ -n "$PREVIEW_TAG" ]; then arguments+=(--tools-preview-tag "$PREVIEW_TAG"); fi
           uv run --no-project --python 3.12 --with packaging==26.2 -m scripts.build_release \
             --supervisor-only --output .release/supervisor "${arguments[@]}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: independent-supervisor-wheel
           path: .release/supervisor/*.whl
@@ -129,24 +131,25 @@ jobs:
             throw 'Git Bash is required for the native tools build'
           }
           $bashDirectory >> $env:GITHUB_PATH
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           repository: Kosinkadink/Dinkster-Environments
           ref: aca248250946c10388898b0b987b7e48c6b7a451
           path: .release/environments
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: independent-supervisor-wheel
           path: .release/supervisor
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           version: '0.11.29'
           python-version: '3.12'
+          activate-environment: true
           enable-cache: true
           cache-dependency-glob: uv.lock
       - name: Build the native environment client
@@ -199,7 +202,7 @@ jobs:
                               "import importlib.util; assert all(importlib.util.find_spec(n) is None for n in ('dinkster', 'torch'))"],
                              cwd=root, env=env, check=True)
           PY
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: independent-tools-${{ matrix.os }}
           path: .release/tools/*.zip
@@ -209,16 +212,17 @@ jobs:
     needs: native
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           version: '0.11.29'
           python-version: '3.12'
-      - uses: actions/download-artifact@v4
+          activate-environment: true
+      - uses: actions/download-artifact@v7
         with:
           pattern: independent-tools-*
           merge-multiple: true
@@ -235,7 +239,7 @@ jobs:
           if [ -n "$PREVIEW_TAG" ]; then arguments+=(--preview-tag "$PREVIEW_TAG"); fi
           uv run --no-project --python .venv python -m scripts.build_tools_release --output .release/tools "${arguments[@]}"
           (cd .release/tools && sha256sum -c SHA256SUMS)
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: supervisor-tools-release
           path: .release/tools/
