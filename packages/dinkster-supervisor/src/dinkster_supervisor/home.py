@@ -1992,11 +1992,34 @@ def project_installation_roots(
     return identities, fallback
 
 
+def installation_project_impact(root: Path) -> dict[str, object]:
+    """Snapshot the local users of a proposed shared software change."""
+    from .environment_state import EnvironmentError
+
+    running = running_status()
+    if running is None and (dinkster_home() / "home.json").exists():
+        raise EnvironmentError("cannot confirm the active installation; reopen Home and retry")
+    opened = running[1].get("open") if running else None
+    preferred = (
+        Path(str(cast("dict[str, object]", opened)["root"]))
+        if isinstance(opened, dict)
+        else (dinkster_home() / "project").resolve()
+    )
+    usage = installation_project_usage(
+        root, known_installations() | {root}, preferred, details=True
+    )
+    if usage["projects"] is None:
+        raise EnvironmentError("cannot review projects without an installation identity")
+    return {"projects": usage["items"], "preferredRoot": str(preferred)}
+
+
 def installation_project_usage(
     root: Path,
     known: frozenset[Path] | None = None,
     preferred: Path | None = None,
     readers: LibraryReaders | None = None,
+    *,
+    details: bool = False,
 ) -> dict[str, object]:
     from .environment_library import project_preference
     from .environment_state import EnvironmentError, read_environment_identity
@@ -2016,6 +2039,7 @@ def installation_project_usage(
                 context.guest_path(str(preferred))
                 if preferred is not None and installation_context(preferred) == context
                 else None,
+                details,
             ),
         )
         if "errorCode" in result:
@@ -2037,6 +2061,7 @@ def installation_project_usage(
             raise FileNotFoundError("the installation's project library is missing")
     identities, fallback = project_installation_roots(root, known or frozenset({root}), preferred)
     count = 0
+    items: list[dict[str, object]] = []
     cursor = ""
     with (
         readers.borrow(library, root)
@@ -2049,12 +2074,22 @@ def installation_project_usage(
                 preference = project_preference(project)
                 if (identities.get(preference) if preference else fallback) == root:
                     count += 1
+                    if details:
+                        items.append(
+                            {
+                                "id": project["id"],
+                                "uid": project["uid"],
+                                "name": project["name"],
+                                "revision": project["revision"],
+                                "fallback": preference is None,
+                            }
+                        )
             if page["cursor"] is None:
                 break
             cursor = cast("str", page["cursor"])
     if read_environment_identity(root) != identity or installation_library(root) != library:
         raise EnvironmentError("the installation's project library binding changed while reading")
-    return {"root": str(root), "projects": count}
+    return {"root": str(root), "projects": count, **({"items": items} if details else {})}
 
 
 async def _installation_usage(request: web.Request, value: str) -> web.Response:

@@ -224,12 +224,13 @@ def _dispatch(root: Path, operation: str, arguments: list[object]) -> object:
     if operation == "project-usage":
         from dinkster_library import LibraryError
 
-        roots, preferred = arguments
+        roots, preferred, details = arguments
         try:
             return home.installation_project_usage(
                 root,
                 frozenset(Path(value) for value in cast("list[str]", roots)),
                 Path(preferred) if isinstance(preferred, str) else None,
+                details=bool(details),
             )
         except LibraryError as error:
             return {"errorCode": error.code, "message": str(error)}

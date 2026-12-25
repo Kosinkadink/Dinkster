@@ -3002,10 +3002,18 @@ def test_queued_project_run_rechecks_association_before_execution(
                     if job["state"] in ("completed", "failed", "cancelled"):
                         break
                     await asyncio.sleep(0.01)
-            assert job["state"] == ("cancelled" if change == "cancel" else "failed")
-            assert job["nodeStates"] == {}
-            assert "outputs" not in job
-            assert (await (await client.get("/api/projects/film")).json())["project"] == project
+            settled = (await (await client.get("/api/projects/film")).json())["project"]
+            if change == "cancel":
+                assert job["state"] == "cancelled"
+                assert job["nodeStates"] == {}
+                assert "outputs" not in job
+                assert settled == project
+            else:
+                assert job["state"] == "completed"
+                assert job["outputs"]["echo"]["out"]["value"] == "x"
+                assert settled["uid"] == project["uid"]
+                assert settled["environment"]["id"] == "a" * 32
+                assert settled["environment"]["lastSnapshot"] == "3"
 
     run_scenario(scenario())
 

@@ -3371,6 +3371,7 @@ def test_project_installation_choice_and_usage_share_saved_and_unbound_projects(
     from contextlib import closing
 
     from dinkster_library import LibraryClient
+    from dinkster_supervisor import home as home_module
     from dinkster_supervisor.environment_library import project_preference
 
     monkeypatch.delenv("DINKSTER_LIBRARY_ROOT", raising=False)
@@ -3401,6 +3402,19 @@ def test_project_installation_choice_and_usage_share_saved_and_unbound_projects(
             helper.call("projects.register", id="unassigned-decoy")
             decoy = helper.call("projects.register", id="other-environment-decoy")["project"]
             project_preference(cast(dict[str, object], decoy), remember="f" * 32)
+
+    monkeypatch.setattr(home_module, "known_installations", lambda: frozenset(roots))
+    monkeypatch.setattr(
+        home_module, "running_status", lambda: ("local", {"open": {"root": str(roots[2])}})
+    )
+    impact = home_module.installation_project_impact(roots[2])
+    affected = cast(list[dict[str, object]], impact["projects"])
+    assert len(affected) == 1003 and all(row["fallback"] for row in affected)
+    assert {row["id"] for row in affected} == {
+        "default",
+        "unassigned-decoy",
+        *(f"project-{i:04}" for i in range(1001)),
+    }
 
     async def scenario() -> None:
         home = Home(installations=lambda: frozenset(roots))
@@ -3459,6 +3473,17 @@ def test_project_installation_choice_and_usage_share_saved_and_unbound_projects(
             for root, expected in ((roots[0], 1002), (roots[2], 1)):
                 response = await client.get(endpoint, params={"root": str(root)})
                 assert await response.json() == {"root": str(root), "projects": expected}
+            monkeypatch.setattr(home_module, "running_status", lambda: None)
+            reviewed = await asyncio.to_thread(home_module.installation_project_impact, roots[2])
+            assert reviewed["projects"] == [
+                {
+                    "uid": saved["project"]["uid"],
+                    "id": "unassigned-decoy",
+                    "name": "Edited",
+                    "revision": 2,
+                    "fallback": False,
+                }
+            ]
             assert not (roots[3] / "environment-id").exists()
             missing = await client.get(endpoint, params={"root": str(roots[4])})
             assert missing.status == 503
