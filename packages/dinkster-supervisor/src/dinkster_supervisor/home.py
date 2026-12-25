@@ -1884,7 +1884,13 @@ async def _plan_restore(request: web.Request, query: RestoreQuery) -> web.Respon
 def installation_facts(root: Path) -> dict[str, object]:
     from .environment_hardware import build_label
     from .environment_runtime import engine_status
-    from .environment_state import EnvironmentError, Generation, read_current, read_document
+    from .environment_state import (
+        EnvironmentError,
+        Generation,
+        read_current,
+        read_document,
+        read_environment_identity,
+    )
 
     context = installation_context(root)
     if context is not None:
@@ -1915,10 +1921,12 @@ def installation_facts(root: Path) -> dict[str, object]:
             if channel in ("stable", "nightly"):
                 build["channel"] = str(channel)
     engines = list(engine_status(root))
+    identity = read_environment_identity(root)
     if read_current(root) != current:
         raise EnvironmentError("the selected snapshot changed while reading installation facts")
     return {
         "root": str(root),
+        **({"environmentId": identity} if identity else {}),
         "host": {"kind": "local"},
         "current": current,
         "build": build,

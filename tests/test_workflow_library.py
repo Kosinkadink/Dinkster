@@ -2955,17 +2955,21 @@ def test_queued_project_run_rechecks_association_before_execution(
                 "project"
             ]
             assert (await client.post("/api/queue/pause")).status == 200
+            payload = {
+                "clientId": "client",
+                "jobId": "run",
+                "project": "film",
+                "graph": {"nodes": {"echo": {"nodeType": "test.echo", "inputs": {"text": "x"}}}},
+                "targets": ["echo"],
+            }
+            if change == "environment":
+                refused = await client.post(
+                    "/api/jobs", json={**payload, "expectedEnvironmentId": "b" * 32}
+                )
+                assert refused.status == 409
+                assert (await refused.json())["error"] == "environment-changed"
             submitted = await client.post(
-                "/api/jobs",
-                json={
-                    "clientId": "client",
-                    "jobId": "run",
-                    "project": "film",
-                    "graph": {
-                        "nodes": {"echo": {"nodeType": "test.echo", "inputs": {"text": "x"}}}
-                    },
-                    "targets": ["echo"],
-                },
+                "/api/jobs", json={**payload, "expectedEnvironmentId": "a" * 32}
             )
             assert submitted.status == 202
             assert (await (await client.get("/api/projects/film")).json())["project"] == project

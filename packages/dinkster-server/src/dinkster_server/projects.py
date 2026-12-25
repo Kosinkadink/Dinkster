@@ -88,7 +88,14 @@ async def record_project_run(
                 raise
 
 
-async def validate_project(request: web.Request, project: object) -> str | None:
+async def validate_project(
+    request: web.Request, project: object, *, expected: object = None
+) -> str | None:
+    # The process and its queue keep the same managed identity for their lifetime.
+    if expected is not None:
+        active = request.app.get(ACTIVE_ENVIRONMENT_KEY)
+        if active is None or active["id"] != expected:
+            raise EndpointError(409, "environment-changed", "Choose the installation again.")
     client = request.app.get(PROJECTS_KEY)
     if client is None:
         return

@@ -174,6 +174,10 @@
   not select an installation or restrict where the next run can execute.
   Queued work cancelled before starting and engines without a managed identity
   leave history unchanged. Jobs still check the project UID and deletion state.
+  Clients can send the selected installation's `environmentId` from Home facts
+  as `expectedEnvironmentId` on a job. A different or unmanaged engine rejects
+  that request with 409 `environment-changed` before acquiring assets. Keep the
+  same target on retries and consent resubmissions until the user chooses again.
   Home and the CLI remember an explicitly selected installation by project UID
   in the local Dinkster home. Selection leaves the shared record, revision and
   other machines' choices intact. Queries report `preferredEnvironmentId`

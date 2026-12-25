@@ -3352,7 +3352,9 @@ async def handle_submit(
     project = body.get("project", "default")
     from .projects import validate_project
 
-    project_uid = await validate_project(request, project)
+    project_uid = await validate_project(
+        request, project, expected=body.get("expectedEnvironmentId")
+    )
     asset_folders = _project_asset_folders(library, project)
     parsed = parse_asset_consent(body)
     if isinstance(parsed, str):
