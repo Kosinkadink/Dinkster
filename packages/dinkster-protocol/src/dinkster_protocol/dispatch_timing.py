@@ -5,7 +5,7 @@ variable appends one JSON object per line to that file: the engine process, and 
 worker process it launches. A process that cannot open the file writes the same lines
 to its standard error, prefixed with the variable's name.
 
-Each line has ``t``, the reading of the system-wide monotonic clock in nanoseconds when
+Each line has ``t``, the reading of the system-wide performance counter in nanoseconds when
 the measured work began, and ``dur``, how long it took (zero for an instant). Readings
 from different processes on one machine are on the same clock, so the lines of the
 engine and of a worker order against each other. ``kind`` says what a line measures:
@@ -128,10 +128,19 @@ def _record(
     )
 
 
+def now() -> int:
+    """The clock every record uses, in nanoseconds.
+
+    The performance counter counts from one origin for every process on a machine, and
+    on Windows before Python 3.13 it is the only such clock finer than a timer tick.
+    """
+    return time.perf_counter_ns()
+
+
 def mark(name: str, **detail: object) -> None:
     """Record an instant."""
     if _path is not None:
-        _record("mark", name, time.monotonic_ns(), 0, detail, loop=_on_loop())
+        _record("mark", name, now(), 0, detail, loop=_on_loop())
 
 
 @contextlib.contextmanager
@@ -140,11 +149,11 @@ def work(name: str, **detail: object) -> Generator[dict[str, object]]:
     if _path is None:
         yield detail
         return
-    started = time.monotonic_ns()
+    started = now()
     try:
         yield detail
     finally:
-        _record("work", name, started, time.monotonic_ns() - started, detail, loop=_on_loop())
+        _record("work", name, started, now() - started, detail, loop=_on_loop())
 
 
 @contextlib.contextmanager
@@ -153,24 +162,24 @@ def wait(name: str, **detail: object) -> Generator[dict[str, object]]:
     if _path is None:
         yield detail
         return
-    started = time.monotonic_ns()
+    started = now()
     try:
         yield detail
     finally:
-        _record("wait", name, started, time.monotonic_ns() - started, detail, loop=True)
+        _record("wait", name, started, now() - started, detail, loop=True)
 
 
 def finish_work(name: str, started_ns: int, **detail: object) -> None:
     """Record synchronous code that began at ``started_ns`` and has just ended."""
     if _path is not None:
-        elapsed = time.monotonic_ns() - started_ns
+        elapsed = now() - started_ns
         _record("work", name, started_ns, elapsed, detail, loop=_on_loop())
 
 
 def finish_wait(name: str, started_ns: int, **detail: object) -> None:
     """Record awaiting code that began at ``started_ns`` and has just ended."""
     if _path is not None:
-        _record("wait", name, started_ns, time.monotonic_ns() - started_ns, detail, loop=True)
+        _record("wait", name, started_ns, now() - started_ns, detail, loop=True)
 
 
 def watch_loop() -> None:
@@ -192,9 +201,9 @@ def watch_loop() -> None:
     async def probe() -> None:
         interval_ns = int(_PROBE_INTERVAL_SECONDS * 1e9)
         while True:
-            asked = time.monotonic_ns()
+            asked = now()
             await asyncio.sleep(_PROBE_INTERVAL_SECONDS)
-            late = time.monotonic_ns() - asked - interval_ns
+            late = now() - asked - interval_ns
             if late >= _LAG_THRESHOLD_NS:
                 _record("blocked", "event_loop", asked + interval_ns, late, {}, loop=True)
 
@@ -207,6 +216,7 @@ __all__ = [
     "finish_wait",
     "finish_work",
     "mark",
+    "now",
     "task_of",
     "wait",
     "watch_loop",

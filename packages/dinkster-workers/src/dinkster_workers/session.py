@@ -987,7 +987,7 @@ class BoundarySession:
         with dispatch_timing.wait("session.read_hello", pack=self._pack, role=self._role):
             frame = await asyncio.wait_for(read_frame(reader), timeout)
         # Everything from here to the end of the handshake is synchronous.
-        hello_read = time.monotonic_ns()
+        hello_read = dispatch_timing.now()
         if frame is not None and frame[0].get("type") == "error":
             # The peer refused us and said why (busy, protocol mismatch):
             # surface its words, not a generic handshake failure.
