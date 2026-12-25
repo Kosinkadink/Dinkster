@@ -33,6 +33,7 @@ from dinkster_store.primitives import open_read, read_text
 from .environment_listener import PublicListener, read_response_compression, read_runtime_offline
 from .environment_process import (
     cancel_pending_process,
+    observe_legacy_process,
     prepare_process,
     process_document,
     process_state,
@@ -713,6 +714,17 @@ def stop_engine(root: Path, name: str, *, generation: int | None = None) -> None
         if _identity_matches(inspected):
             break
         if not claimed or time.monotonic() >= deadline:
+            if (
+                not claimed
+                and lifecycle.is_dir()
+                and observe_legacy_process(
+                    lifecycle, cast("str", record["instance"]), cast("int", record["pid"])
+                )
+            ):
+                raise EnvironmentError(
+                    "Cannot prove the old supervisor's children exited. Recorded this boot; "
+                    "restart the computer once, then try again."
+                )
             raise EnvironmentError(
                 "engine identity is unreachable or mismatched; refusing to stop it"
             )
@@ -834,7 +846,7 @@ def engine_assignments(root: Path, generation: int) -> list[dict[str, object]]:
     for path in sorted((root / "runtime" / str(generation)).glob("*.json")):
         record = _inspect(_parse_record(path))
         if record["state"] not in {"ready", "stopped"}:
-            raise EnvironmentError("cannot preserve an ambiguous engine assignment")
+            raise EnvironmentError("cannot preserve an ambiguous engine assignment; try stop first")
         rows.append(
             {key: record[key] for key in ("name", "port", "gpus")}
             | {
@@ -877,7 +889,7 @@ def generation_runtime_reason(
             ):
                 raise EnvironmentError("lifecycle directory and instance disagree")
             state = process_state(lifecycle, instance)
-            if state not in {"stopped", "cancelled"}:
+            if state not in {"stopped", "cancelled", "previous-boot"}:
                 return "managed supervisor is live or its child cleanup is unproven"
             if (
                 state == "stopped"
@@ -983,7 +995,7 @@ def require_idle(root: Path) -> None:
         if inspected["state"] == "stopped":
             continue
         if not _identity_matches(inspected) or inspected["state"] != "ready":
-            raise EnvironmentError("cannot verify an engine is idle")
+            raise EnvironmentError("cannot verify an engine is idle; try stop first")
         try:
             queue = _request(
                 cast("str", inspected["url"]) + "/api/queue/idle",
@@ -1203,7 +1215,7 @@ def _inspect(record: dict[str, object]) -> dict[str, object]:
         state = process_state(
             lifecycle, cast("str", record["instance"]), pid=cast("int", record["pid"])
         )
-        if state in {"stopped", "cancelled"}:
+        if state in {"stopped", "cancelled", "previous-boot"}:
             inspected.update(state="stopped", pid=0)
             return inspected
     if inspected["state"] == "stopped":
