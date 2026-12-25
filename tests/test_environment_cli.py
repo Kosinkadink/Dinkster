@@ -3535,6 +3535,7 @@ def test_incompatible_published_dependency_refuses_before_project_mutation(
     if operation == "update":
         _generation(root, 1)
         (root / "current").write_bytes(b"1\n")
+        (root / "store").write_text(str(store) + "\n")
         (root / "environment.json").write_bytes(
             _json(
                 {
@@ -3569,7 +3570,7 @@ def test_incompatible_published_dependency_refuses_before_project_mutation(
         for path in root.rglob("*")
         if path.is_file() and path.name != ".lock"
     } == before
-    assert not (root / "store").exists()
+    assert (root / "store").exists() == (operation == "update")
     assert not list((root / "journal").glob("*.json"))
     assert not (store / "projects.json").exists()
     assert not (tmp_path / "user-data/dinkster/stores.json").exists()
@@ -3909,6 +3910,91 @@ def test_channel_update_refuses_local_generation_before_reading_channel(tmp_path
     assert "cannot channel-update a locally resolved snapshot" in result["error"]
     assert "fresh published snapshot" in result["error"]
     assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == before
+
+
+def test_channel_switch_requires_exact_review_and_preserves_selection_on_changed_feed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster_library import LibraryClient
+    from dinkster_supervisor.environment_runtime import stop_engine
+
+    from tests.fixtures.environments.build import build
+
+    for variable in ("XDG_DATA_HOME", "LOCALAPPDATA"):
+        monkeypatch.setenv(variable, str(tmp_path / "account"))
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("DINKSTER_LIBRARY_ROOT", str(tmp_path / "library"))
+    fixture = build(tmp_path / "fixture", "fixture-cpu", free_port())
+    mirror = Path(fixture["mirror"])
+    nightly = read_channel(mirror / "channels/nightly.json")
+    stable = {**nightly, "channel": "stable"}
+    (mirror / "channels/stable.json").write_bytes(_channel_json(stable, "stable"))
+    root = tmp_path / "installation"
+    code, installed = _run(
+        root,
+        "setup",
+        "--channel",
+        "stable",
+        "--mirror",
+        str(mirror),
+        "--variant",
+        "fixture-cpu",
+        "--data",
+        str(tmp_path / "store"),
+        "--port",
+        str(free_port()),
+        "--yes",
+    )
+    assert code == 0, installed
+    try:
+        stop_engine(root, "main")
+        with LibraryClient(tmp_path / "library") as helper:
+            helper.call("projects.list")
+        before = (root / "environment.json").read_bytes()
+        code, refused = _run(root, "update", "--channel", "nightly", "--yes")
+        assert code == 1 and "--approve" in refused["error"], refused
+        code, preview = _run(root, "update", "--channel", "nightly", "--plan")
+        assert code == 0, preview
+        assert preview["sourceChannel"] == "stable" and preview["channelChanged"]
+        assert not preview["stale"]
+        assert [(p["id"], p["fallback"]) for p in preview["impact"]["projects"]] == [
+            ("default", True)
+        ]
+        with LibraryClient(tmp_path / "library") as helper:
+            helper.call("projects.patch", id="default", revision=1, patch={"name": "Film"})
+        code, refused = _run(
+            root, "update", "--channel", "nightly", "--approve", preview["approval"], "--yes"
+        )
+        assert code == 1 and refused["errorCode"] == "plan-changed", refused
+        code, preview = _run(root, "update", "--channel", "nightly", "--plan")
+        assert code == 0 and preview["impact"]["projects"][0]["name"] == "Film", preview
+        changed = {**nightly, "minimumDesktopVersion": "99.0.0"}
+        (mirror / "channels/nightly.json").write_bytes(_channel_json(changed))
+        code, refused_desktop = _run(
+            root, "update", "--channel", "nightly", "--desktop-version", "0.2.9", "--plan"
+        )
+        assert code == 1 and "Desktop 99.0.0" in refused_desktop["error"], refused_desktop
+        code, refused = _run(
+            root, "update", "--channel", "nightly", "--approve", preview["approval"], "--yes"
+        )
+        assert code == 1 and refused["errorCode"] == "plan-changed", refused
+        assert (root / "current").read_text().strip() == "1"
+        assert (root / "environment.json").read_bytes() == before
+        (mirror / "channels/nightly.json").write_bytes(_channel_json(nightly))
+        code, applied = _run(
+            root, "update", "--channel", "nightly", "--approve", preview["approval"], "--yes"
+        )
+        assert code == 0 and applied["status"] == "applied", applied
+        assert json.loads((root / "environment.json").read_bytes())["channel"] == "nightly"
+        code, reverse = _run(root, "update", "--channel", "stable", "--plan")
+        assert code == 0 and reverse["sourceChannel"] == "nightly", reverse
+        code, restored = _run(
+            root, "update", "--channel", "stable", "--approve", reverse["approval"], "--yes"
+        )
+        assert code == 0 and restored["status"] == "applied", restored
+        assert json.loads((root / "environment.json").read_bytes())["channel"] == "stable"
+    finally:
+        stop_engine(root, "main")
 
 
 def test_from_scratch_plan_never_reads_release_hosts_or_creates_root(tmp_path: Path):
@@ -4615,6 +4701,10 @@ def test_confirmed_offline_setup_update_rollback_and_busy_refusal(
     # Software-state comparisons must not read the live library's Windows byte lock.
     library = tmp_path / "library"
     monkeypatch.setenv("DINKSTER_LIBRARY_ROOT", str(library))
+    from dinkster_library import LibraryClient
+
+    with LibraryClient(library) as helper:
+        helper.call("projects.list")
     base = json.loads(Path(fixture["baseManifest"]).read_bytes())
     base_id = base["id"][7:]
     port = free_port()
@@ -4843,6 +4933,8 @@ environment.main()
                     reviewed.channel.engine_release,
                     "--base-id",
                     base["id"],
+                    "--approve",
+                    selection_plan["approval"],
                     "--yes",
                 )
                 with pytest.raises(TimeoutError):
@@ -5713,6 +5805,7 @@ def test_inference_requests_report_oldest_containing_release(
         if operation == "update":
             _generation(root, 1)
             (root / "current").write_text("1\n")
+            (root / "store").write_text(str(tmp_path / "dinkster-data") + "\n")
             (root / "environment.json").write_text(
                 json.dumps(
                     {

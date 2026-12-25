@@ -181,7 +181,8 @@ the channel and returns its verified archive path. Without `--yes`, it only
 plans and creates no cache. A channel tools pointer requires neither engine
 nor base payloads; an invalid tools manifest or ZIP fails without falling back
 to engine assets. Extraction and launching use the verified ZIP, not a host
-package resolver.
+package resolver. New managed installations and tools acquisition default to
+Stable; Nightly requires an explicit choice.
 
 Desktop verifies the archive bytes before safe extraction into a new owned
 directory, preserving Unix executable mode bits. Internal interpreter aliases
@@ -815,7 +816,25 @@ or null), `target` (positive integer), and `stage`. Stages are `planned`,
 an `error` string, retained after recovery. A malformed record is an error,
 not permission to ignore a possibly interrupted operation.
 
-`update --channel <name>` and `update --variant <name>` use the same confirmed
+Home and the terminal review updates through `update --plan --json`, preserving
+the installation's channel and mirrors unless explicitly changed. A channel
+switch requires `--approve` with the returned digest and `--yes`; Home retains
+that digest under its plan ID. Approval binds the root, current generation and
+settings, source and target channels, variant, mirrors, component metadata,
+explicit inputs and named affected projects. Both paths recheck those inputs
+under the writer lock and after candidate health. Changed inputs require a new
+review. Cached channel metadata is labeled stale and cannot be applied.
+`--desktop-version` checks the channel's minimum Desktop version before staging;
+Home forwards `DINKSTER_DESKTOP_VERSION` when supplied by its launcher.
+The component preview distinguishes native tools offers (`application: launcher`)
+from installation software. An unknown running tools identity is not a verified
+upgrade, and applying an installation update does not replace an adopted Home.
+Retained Git editor and pack sources stay selected unless explicitly replaced.
+Home's repair job uses the CLI's offline `doctor --repair` plan and binds its
+approval to the current selection. Repair and history restore report
+`nextUpdateChannel`; restoring software preserves the saved update channel.
+
+`update --channel <name>` and `update --variant <name>` use the same journaled
 snapshot construction and target-variant workflow replan. Selection updates and
 their recovery records carry optional `projectSettings`, with `previous` and `target`
 environment.json text strings. Other environment fields, workflow references and additions are

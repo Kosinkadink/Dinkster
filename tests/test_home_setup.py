@@ -1494,7 +1494,7 @@ environment_state.preparation_progress = progress
 
 @pytest.mark.usefixtures("signed_channels")
 @pytest.mark.parametrize("opened", [False, True])
-@pytest.mark.parametrize("operation", ["update", "restore"])
+@pytest.mark.parametrize("operation", ["update", "restore", "repair"])
 def test_installation_job_binds_review_and_cancels_real_cli_without_opening_stopped_installation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, opened: bool, operation: str
 ) -> None:
@@ -1513,9 +1513,10 @@ def test_installation_job_binds_review_and_cancels_real_cli_without_opening_stop
     cancel = True
     change_before_launch = False
     launch = asyncio.create_subprocess_exec
+    command_operation = "doctor" if operation == "repair" else operation
 
     async def signed_process(executable: str, *arguments: str, **kwargs: Any):
-        if change_before_launch and operation in arguments and "--yes" in arguments:
+        if change_before_launch and command_operation in arguments and "--yes" in arguments:
             settings_path = root / "environment.json"
             changed = json.loads(settings_path.read_text())
             changed["responseCompression"] = True
@@ -1525,7 +1526,7 @@ def test_installation_job_binds_review_and_cancels_real_cli_without_opening_stop
                 "from dinkster_supervisor import environment, environment_channel_signatures; "
                 f"environment_channel_signatures.CHANNEL_KEYS = {KEYS!r}\n"
             )
-            if cancel and operation in arguments and "--yes" in arguments:
+            if cancel and command_operation in arguments and "--yes" in arguments:
                 module = "environment_restore" if operation == "restore" else "environment"
                 script += f"from dinkster_supervisor import {module} as observed\n"
                 script += """
@@ -1603,7 +1604,9 @@ observed.preparation_progress = progress
                 assert plan["observed"]["current"] == current and plan["exact"] is True
                 plan_id = plan["alternatives"][0]["planId"]
             else:
-                assert plan["current"] == 1 and plan["version"] == "2.0"
+                assert plan["current"] == 1 and plan["version"] == (
+                    "1.0" if operation == "repair" else "2.0"
+                )
                 plan_id = plan["id"]
             assert (root / "environment.json").read_bytes() == settings
             assert (root / "builds" / str(current) / "build.json").read_bytes() == previous
@@ -1692,7 +1695,7 @@ observed.preparation_progress = progress
                     assert (root / "current").read_text() == f"{current + 1}\n"
                     assert json.loads(
                         (root / "builds" / str(current + 1) / "build.json").read_text()
-                    )["engine"]["version"] == ("1.0" if operation == "restore" else "2.0")
+                    )["engine"]["version"] == ("2.0" if operation == "update" else "1.0")
                 engines = engine_status(root)
                 assert len(engines) == 1 and engines[0]["state"] == expected_state
                 assignments = engine_assignments(root, current if cancelling else current + 1)
@@ -2119,7 +2122,7 @@ environment.preparation_progress = progress
                     (unrelated / "keep.txt").write_text("not setup state")
                     for params in (
                         {"root": str(root), "variant": "different-build"},
-                        {"root": str(root), "channel": "stable"},
+                        {"root": str(root), "channel": "nightly"},
                         {"root": str(unrelated)},
                     ):
                         other = await (await client.get("/supervisor/setup", params=params)).json()

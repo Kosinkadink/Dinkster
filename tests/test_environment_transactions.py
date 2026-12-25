@@ -736,6 +736,33 @@ def test_confirmed_workflow_update_checks_inputs_after_candidate_health(
 
     monkeypatch.setattr(environment_transactions, "start_engine", candidate_start)
     try:
+        approval: list[str] = []
+        if migration:
+            monkeypatch.setattr(
+                sys,
+                "argv",
+                [
+                    "dinkster-env",
+                    "--root",
+                    str(root),
+                    "update",
+                    "--plan",
+                    "--json",
+                    "--catalog-lock",
+                    str(catalog),
+                    "--artifacts",
+                    str(archives),
+                    "--channel",
+                    "stable",
+                    "--variant",
+                    "win-cpu",
+                ],
+            )
+            with pytest.raises(SystemExit) as planned:
+                environment.main()
+            review = json.loads(capsys.readouterr().out)
+            assert planned.value.code == 0, review
+            approval = ["--approve", review["approval"]]
         monkeypatch.setattr(
             sys,
             "argv",
@@ -751,6 +778,7 @@ def test_confirmed_workflow_update_checks_inputs_after_candidate_health(
                 "--artifacts",
                 str(archives),
                 *(["--channel", "stable", "--variant", "win-cpu"] if migration else []),
+                *approval,
             ],
         )
         with pytest.raises(SystemExit) as exited:

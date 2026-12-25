@@ -53,6 +53,7 @@ from .environment_state import (
     digest,
     interpreter,
     read_current,
+    read_document,
     relative_file,
 )
 
@@ -1199,6 +1200,7 @@ def plan_restore(
     return {
         "format": "dinkster.restore-plan/1",
         "entry": entry_id,
+        "nextUpdateChannel": read_document(root / "environment.json")["channel"],
         "observed": observed,
         "missing": missing,
         "alternatives": alternatives,

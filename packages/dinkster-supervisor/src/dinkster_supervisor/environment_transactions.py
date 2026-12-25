@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import socket
 import time
@@ -196,7 +197,21 @@ def activate(root: Path, path: Path, *, revalidate: Callable[[], None]) -> None:
 
         manifest = target_root / "engine-manifest.json"
         target_manifest = read_document(manifest) if manifest.is_file() else {}
-        library_command(root, target_manifest)
+        provenance = target_root / "artifact-sources.json"
+        channel: object = read_document(provenance).get("channel") if provenance.is_file() else None
+        revalidate()
+        library_command(
+            root,
+            target_manifest,
+            sources=json.loads(journal.project_settings["target"])
+            if journal.project_settings is not None
+            else None,
+            expected_tools=cast(
+                "dict[str, object] | None", cast("dict[str, object]", channel).get("tools")
+            )
+            if isinstance(channel, dict)
+            else None,
+        )
         previous_manifest = root / "builds" / str(journal.previous) / "engine-manifest.json"
         target_capabilities = target_manifest.get("capabilities", [])
         previous_capabilities: object = (

@@ -105,6 +105,8 @@ def test_tools_cli_acquires_channel_publication_without_engine_payloads(
         "tools",
         "--mirror",
         str(mirror),
+        "--channel",
+        "nightly",
         "--json",
     ]
     monkeypatch.setattr(sys, "argv", [*arguments, "--plan"])
@@ -754,6 +756,16 @@ def test_tools_archive_runs_from_relocated_path_without_host_tools(
         "libraryApi": 1,
         "libraryCapabilities": ["fixture.scan", "index.scan.selected"],
     }
+    with pytest.raises(EnvironmentError, match="Tools proposal changed"):
+        library_command(
+            capability_project,
+            needed,
+            sources=sources,
+            expected_tools={
+                key: value.replace(identity[:8], "0" * 8) for key, value in channel["tools"].items()
+            },
+        )
+    assert not (capability_project / "library-tools.json").exists()
     capable = library_command(capability_project, needed, sources=sources)
     assert Path(capable[0]).is_relative_to(capability_project / "tools")
     with LibraryClient(capability_project / "library", command=capable) as helper:

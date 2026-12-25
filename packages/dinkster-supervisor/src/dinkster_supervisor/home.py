@@ -1849,18 +1849,20 @@ def _plan_refusal(error: OSError | ValueError, unavailable: str) -> EndpointErro
     )
 
 
-async def _plan_update(request: web.Request, value: str) -> web.Response:
+async def _plan_update(
+    request: web.Request, value: str, channel: str | None = None
+) -> web.Response:
     root = await _known_root(request, value)
     try:
         jobs = request.app[SETUP_KEY]
-        plan = await jobs.plan_update(root)
+        plan = await jobs.plan_update(root, channel)
         return web.json_response({"plan": plan, "activeJob": jobs.active_job})
     except (OSError, ValueError) as error:
         raise _plan_refusal(error, "update-unavailable") from error
 
 
 async def _plan_maintenance(
-    request: web.Request, value: str, operation: Literal["check", "cleanup"]
+    request: web.Request, value: str, operation: Literal["check", "cleanup", "repair"]
 ) -> web.Response:
     root = await _known_root(request, value)
     try:
