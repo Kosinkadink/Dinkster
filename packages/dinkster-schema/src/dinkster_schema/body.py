@@ -1929,6 +1929,11 @@ ON_EDIT_STEPS: Final = (Set, Reset, Swap, SetEach, Keep)
 """The steps a field's change may apply: set fields or explain kept values."""
 
 
+_HOLDS_NO_FORMULA: Final = frozenset({str, bool, int, float, type(None)})
+"""Exact types that are neither a formula nor a holder of one. Most of a row's fields
+are of these, so the search passes them by without asking what else they might be."""
+
+
 def _formulas_in(value: object, *, text: bool = False) -> Iterator[Formula | Lookup | _Steps]:
     """Formulas, lookups and step lists in a row's own fields, not in the rows it holds."""
     if isinstance(value, (Formula, Lookup)):
@@ -1937,10 +1942,12 @@ def _formulas_in(value: object, *, text: bool = False) -> Iterator[Formula | Loo
         yield value
     elif isinstance(value, (tuple, list)):
         for item in cast("tuple[object, ...]", value):
-            yield from _formulas_in(item)
+            if type(item) not in _HOLDS_NO_FORMULA:
+                yield from _formulas_in(item)
     elif isinstance(value, Mapping):
         for item in cast("Mapping[object, object]", value).values():
-            yield from _formulas_in(item)
+            if type(item) not in _HOLDS_NO_FORMULA:
+                yield from _formulas_in(item)
     elif dataclasses.is_dataclass(value) and not isinstance(value, type):
         yield from _own_fields(value, rows_apart=False)
 
@@ -1949,24 +1956,26 @@ def _own_fields(
     row: object, skip: frozenset[str] = frozenset(), *, rows_apart: bool = True
 ) -> Iterator[Formula | Lookup | _Steps]:
     """With ``rows_apart``, the fields holding rows are left to the scope those rows open."""
+    is_output = isinstance(row, Output)
     for item in dataclasses.fields(cast("Any", row)):
-        if (rows_apart and item.name in _CHILD_FIELDS) or item.name in skip:
+        name = item.name
+        if (rows_apart and name in _CHILD_FIELDS) or name in skip:
             continue
-        if isinstance(row, Output) and item.name == "mirror":
+        if is_output and name == "mirror":
             continue
-        inner = getattr(row, item.name)
-        if item.name in _STEP_FIELDS:
+        inner = getattr(row, name)
+        if name in _STEP_FIELDS:
             if inner is UNSET:
                 continue
             yield _Steps(
                 cast("tuple[Step, ...]", inner),
-                on_edit=item.name == "on_edit",
+                on_edit=name == "on_edit",
                 owner=cast("str", getattr(row, "id", "")),
             )
-        else:
+        elif type(inner) not in _HOLDS_NO_FORMULA:
             yield from _formulas_in(
                 inner,
-                text=item.name
+                text=name
                 in {
                     "label",
                     "tooltip",
@@ -2354,6 +2363,9 @@ class _FormulaCheck:
 
         ``on_edit`` names the field whose change applies the steps: they only
         set fields or explain kept values; formulas may read ``previous()``."""
+        if type(steps) is tuple and not steps:
+            # Most fields declare no steps, and without one there is nothing to check.
+            return
         if on_edit is not None:
             for step in steps:
                 if not isinstance(cast("object", step), ON_EDIT_STEPS):
