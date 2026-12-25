@@ -3967,8 +3967,16 @@ def test_channel_switch_requires_exact_review_and_preserves_selection_on_changed
         assert preview["sourceChannel"] == "stable" and preview["channelChanged"]
         assert not preview["stale"]
         assert preview["downloadBytes"] is None
+        assert preview["channelReference"] == {
+            "channel": "nightly",
+            "mirrors": [str(mirror)],
+            "path": "channels/nightly.json",
+            "sha256": hashlib.sha256((mirror / "channels/nightly.json").read_bytes()).hexdigest(),
+        }
         tools_offer = next(row for row in preview["components"] if row["kind"] == "tools")
         assert tools_offer["target"]["digest"] == "a" * 64
+        assert tools_offer["reference"] == nightly["tools"]
+        assert tools_offer["current"] is None and not tools_offer["currentVerified"]
         assert not tools_offer["changed"] and not tools_offer["inScope"]
         assert [(p["id"], p["fallback"]) for p in preview["impact"]["projects"]] == [
             ("default", True)
