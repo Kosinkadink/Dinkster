@@ -11,7 +11,7 @@ runs:
         echo "cache-key=$RUNNER_OS-$(dpkg --print-architecture)-$ID-$VERSION_ID-${ImageVersion:?hosted image version is required}-renderer-apt-v2" >> "$GITHUB_OUTPUT"
     - name: Restore CPU software shader renderer packages
       id: renderer-apt-cache
-      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+      uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
       with:
         path: |
           ${{ runner.temp }}/renderer-apt-cache/archives

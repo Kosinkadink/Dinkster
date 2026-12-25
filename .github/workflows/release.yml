@@ -46,14 +46,15 @@ jobs:
     outputs:
       engine: ${{ steps.inputs.outputs.engine }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.12"
+          activate-environment: true
       - name: Select engine build inputs
         id: inputs
         env:
@@ -76,15 +77,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           clean: true
           ref: ${{ github.event.pull_request.head.sha || env.DINKSTER_RELEASE_COMMIT }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.12"
+          activate-environment: true
           enable-cache: true
           cache-dependency-glob: uv.lock
       - name: Download the pinned frontend wheel
@@ -116,12 +118,12 @@ jobs:
           (cd dist && sha256sum -c SHA256SUMS)
       - name: Test the public pack helper from built wheels without torch
         run: uv run --no-project --python 3.12 scripts/verify_pack_testing.py dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: wheel-release
           path: dist/
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: selected-base-manifests
           path: .release/base-manifests/
@@ -132,18 +134,19 @@ jobs:
     if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha || env.DINKSTER_RELEASE_COMMIT }}
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.12"
-      - uses: actions/download-artifact@v4
+          activate-environment: true
+      - uses: actions/download-artifact@v7
         with:
           name: wheel-release
           path: dist
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: selected-base-manifests
           path: .release/bases
@@ -152,7 +155,7 @@ jobs:
           uv sync --locked --no-dev --package dinkster-supervisor
           uv run --no-project --python .venv python -m scripts.build_release --check --max-bytes 100000000
           (cd dist && sha256sum -c SHA256SUMS)
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: engine-release
           path: dist/
@@ -166,7 +169,7 @@ jobs:
           uv run --no-project --python .venv python -m dinkster_supervisor.environment_channels \
             --release dist "${arguments[@]}" --channel "$CHANNEL" \
             --output-root .release/channel --minimum-desktop-version "$DINKSTER_MINIMUM_DESKTOP_VERSION"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: environment-channel
           path: .release/channel/channels/*.json
@@ -200,18 +203,19 @@ jobs:
             throw 'Git Bash is required for the release install check'
           }
           $bashDirectory >> $env:GITHUB_PATH
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           clean: true
           ref: ${{ github.event.pull_request.head.sha || env.DINKSTER_RELEASE_COMMIT }}
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: engine-release
           path: ${{ runner.temp }}/dinkster-release
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: ${{ matrix.python }}
+          activate-environment: true
           enable-cache: true
           cache-dependency-glob: uv.lock
       - uses: ./.github/actions/windows-python
@@ -251,19 +255,20 @@ jobs:
     if: ${{ !cancelled() && needs.supervisor-wheel.result == 'success' && (needs.finalize.result == 'success' || needs.changes.outputs.engine == 'false') }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha || env.DINKSTER_RELEASE_COMMIT }}
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.12"
-      - uses: actions/download-artifact@v4
+          activate-environment: true
+      - uses: actions/download-artifact@v7
         if: needs.finalize.result == 'success'
         with:
           name: engine-release
           path: .release/engine
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: supervisor-pypi-wheel
           path: .release/supervisor
@@ -289,21 +294,22 @@ jobs:
     needs: changes
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha || env.DINKSTER_RELEASE_COMMIT }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           version: '0.11.29'
           python-version: '3.12'
+          activate-environment: true
       - name: Build the independent supervisor wheel with exact source metadata
         run: |
           uv run --no-project --python 3.12 --with packaging==26.2 -m scripts.build_release \
             --supervisor-only --output .release/supervisor
           uvx twine check --strict .release/supervisor/*.whl
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: supervisor-pypi-wheel
           path: |

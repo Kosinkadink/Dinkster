@@ -35,26 +35,27 @@ jobs:
       CUDA_VISIBLE_DEVICES: ""
       DINKSTER_ACCELERATOR: cpu
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: ${{ matrix.python }}
+          activate-environment: true
           enable-cache: true
           cache-dependency-glob: uv.lock
       - uses: ./.github/actions/prepare-contributor-generation
         with:
           python: ${{ matrix.python }}
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           repository: Kosinkadink/Dinkster-Desktop
           ref: 083b112a8c8210e35fb58d12b00533d92be8a3be
           path: .run/mxc-desktop
           sparse-checkout: packages/desktop/scripts
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
       - uses: dtolnay/rust-toolchain@master
