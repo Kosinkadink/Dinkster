@@ -248,8 +248,6 @@ def _dispatch(root: Path, operation: str, arguments: list[object]) -> object:
             )
         except LibraryError as error:
             return {"errorCode": error.code, "message": str(error)}
-    if operation == "update-facts":
-        return home_setup.update_facts(root)
     if operation == "restore-plan":
         return home_setup.restore_facts(root, cast("int", arguments[0]))
     if operation == "current":

@@ -971,7 +971,6 @@ def test_managed_pack_install_requires_exact_security_approval(
     repair_action: str,
 ):
     import tomllib
-    from importlib.metadata import version
     from uuid import UUID
 
     import test_installer
@@ -979,11 +978,11 @@ def test_managed_pack_install_requires_exact_security_approval(
     from dinkster_registry import LockedPack, Lockfile, artifact_digest
     from dinkster_security.store import SecurityStore
     from dinkster_workers.pack_lock import LockedDistribution, LockedWheel, PackLock
+    from packaging.utils import parse_wheel_filename
     from test_security_notices import NOTICE, _feed, _signed, _trust
 
     from dinkster.pack_archive import build_pack_archive
 
-    engine_range = f">={version('dinkster-api')},<3"
     original_run = _run
     original_server = test_installer._serve_artifacts
     registry_files: dict[str, bytes] = {}
@@ -999,6 +998,8 @@ def test_managed_pack_install_requires_exact_security_approval(
     def run(root: Path, *arguments, **kwargs):
         if not arguments or arguments[0] != "packs-apply":
             return original_run(root, *arguments, **kwargs)
+        api_wheel = next((tmp_path / "api-wheels").glob("*.whl"))
+        engine_range = f">={parse_wheel_filename(api_wheel.name)[1]},<3"
         registry = tomllib.loads((root / "registries.toml").read_text())["registries"]["official"][
             "endpoint"
         ]
@@ -2062,8 +2063,11 @@ def test_fresh_install_engine_update_pack_install_and_exact_restore(
                 "members": ["healthy"],
                 "environment": "inference/shared-inference",
                 "parentVersions": {
-                    name: version(name)
-                    for name in ("torch", "dinkster-inference", "comfy-aimdo", "dinkster-api")
+                    **{
+                        name: version(name)
+                        for name in ("torch", "dinkster-inference", "comfy-aimdo")
+                    },
+                    "dinkster-api": api_version,
                 },
             }
             if pack_route == "command"

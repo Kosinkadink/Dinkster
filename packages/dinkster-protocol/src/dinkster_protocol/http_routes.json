@@ -4209,6 +4209,22 @@
     {
       "listener": "supervisor",
       "area": "setup",
+      "name": "planRepair",
+      "method": "GET",
+      "path": "/supervisor/installations/repair",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
       "name": "planRestore",
       "method": "GET",
       "path": "/supervisor/installations/restore",
@@ -4342,6 +4358,22 @@
       "name": "startRemove",
       "method": "POST",
       "path": "/supervisor/installations/remove",
+      "params": [],
+      "audience": [
+        "frontend"
+      ],
+      "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "supervisor",
+      "area": "setup",
+      "name": "startRepair",
+      "method": "POST",
+      "path": "/supervisor/installations/repair",
       "params": [],
       "audience": [
         "frontend"

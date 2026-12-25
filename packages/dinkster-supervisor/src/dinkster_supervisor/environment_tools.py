@@ -91,6 +91,7 @@ def library_command(
     manifest: dict[str, object],
     *,
     sources: dict[str, object] | None = None,
+    expected_tools: dict[str, object] | None = None,
     acquire: bool = True,
 ) -> list[str]:
     """Admit tools before engine installation or shutdown, without opening the library."""
@@ -138,7 +139,11 @@ def library_command(
         if low <= required <= high and needed <= capabilities:
             return command
         row = acquire_tools(
-            tuple(cast("list[str]", mirrors)), cast("str", channel), tools, download=True
+            tuple(cast("list[str]", mirrors)),
+            cast("str", channel),
+            tools,
+            download=True,
+            expected=expected_tools,
         )
         directory = Path(cast("str", row["archive"])).parent
         runtime = directory / "runtime"
@@ -261,7 +266,12 @@ def tools_reference(value: object) -> dict[str, str]:
 
 
 def acquire_tools(
-    mirrors: tuple[str, ...], channel_name: str, destination: Path, *, download: bool
+    mirrors: tuple[str, ...],
+    channel_name: str,
+    destination: Path,
+    *,
+    download: bool,
+    expected: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Resolve native tools independently of engine/base payloads, then verify transport."""
     if channel_name not in {"nightly", "stable"}:
@@ -286,6 +296,8 @@ def acquire_tools(
     if channel is None:
         raise EnvironmentError("no mirror supplied a valid trusted channel")
     reference = tools_reference(document.get("tools"))
+    if expected is not None and reference != tools_reference(expected):
+        raise EnvironmentError("Tools proposal changed; review a new update plan")
     data = read_metadata(reference["release"], "tools-manifest.json")
     manifest = validate_tools_manifest(data, reference["sha256"])
     label = f"{manifest['label']}-{reference['sha256'][:8]}"

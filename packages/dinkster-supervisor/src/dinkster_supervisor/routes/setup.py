@@ -22,19 +22,30 @@ from .installations import InstallationRoot
 routes = Routes("setup")
 
 Operation = Literal[
-    "setup", "update", "check", "cleanup", "restore", "move", "remove", "development"
+    "setup", "update", "check", "cleanup", "repair", "restore", "move", "remove", "development"
 ]
 
 
 @dataclass(frozen=True)
 class SetupQuery:
     root: str | None = None
-    channel: str = "nightly"
+    channel: str = "stable"
     variant: str | None = None
     name: str | None = None
 
     def __post_init__(self) -> None:
         if self.channel not in {"stable", "nightly"}:
+            raise ValueError("Choose the stable or nightly channel.")
+
+
+@dataclass(frozen=True)
+class UpdateQuery:
+    root: str
+    channel: str | None = None
+
+    def __post_init__(self) -> None:
+        InstallationRoot(self.root)
+        if self.channel is not None and self.channel not in {"stable", "nightly"}:
             raise ValueError("Choose the stable or nightly channel.")
 
 
@@ -70,9 +81,9 @@ class SetupControls:
     """Home's answers to its job routes."""
 
     plan_setup: Callable[[web.Request, SetupQuery], Awaitable[web.Response]]
-    plan_update: Callable[[web.Request, str], Awaitable[web.Response]]
+    plan_update: Callable[[web.Request, str, str | None], Awaitable[web.Response]]
     plan_maintenance: Callable[
-        [web.Request, str, Literal["check", "cleanup"]], Awaitable[web.Response]
+        [web.Request, str, Literal["check", "cleanup", "repair"]], Awaitable[web.Response]
     ]
     plan_restore: Callable[[web.Request, RestoreQuery], Awaitable[web.Response]]
     plan_sources: Callable[
@@ -102,11 +113,11 @@ async def plan_setup(request: web.Request, *, query: SetupQuery) -> web.Response
     "/supervisor/installations/update",
     audience={"frontend"},
     capability=None,
-    query=InstallationRoot,
+    query=UpdateQuery,
     strict=True,
 )
-async def plan_update(request: web.Request, *, query: InstallationRoot) -> web.Response:
-    return await _controls(request).plan_update(request, query.root)
+async def plan_update(request: web.Request, *, query: UpdateQuery) -> web.Response:
+    return await _controls(request).plan_update(request, query.root, query.channel)
 
 
 @routes.get(
@@ -118,6 +129,17 @@ async def plan_update(request: web.Request, *, query: InstallationRoot) -> web.R
 )
 async def plan_check(request: web.Request, *, query: InstallationRoot) -> web.Response:
     return await _controls(request).plan_maintenance(request, query.root, "check")
+
+
+@routes.get(
+    "/supervisor/installations/repair",
+    audience={"frontend"},
+    capability=None,
+    query=InstallationRoot,
+    strict=True,
+)
+async def plan_repair(request: web.Request, *, query: InstallationRoot) -> web.Response:
+    return await _controls(request).plan_maintenance(request, query.root, "repair")
 
 
 @routes.get(
@@ -209,6 +231,17 @@ async def start_update(request: web.Request, *, body: StartBody) -> web.Response
 )
 async def start_check(request: web.Request, *, body: StartBody) -> web.Response:
     return await _controls(request).start(request, "check", body.plan_id)
+
+
+@routes.post(
+    "/supervisor/installations/repair",
+    audience={"frontend"},
+    capability=None,
+    body=StartBody,
+    strict=True,
+)
+async def start_repair(request: web.Request, *, body: StartBody) -> web.Response:
+    return await _controls(request).start(request, "repair", body.plan_id)
 
 
 @routes.post(
