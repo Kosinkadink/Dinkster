@@ -3267,6 +3267,7 @@ def test_installation_facts_read_selected_records_without_starting_or_migrating(
     (nightly / "current").write_text("2\n")
     _generation(stable, 1)
     (stable / "current").write_text("1\n")
+    (stable / "environment.json").write_text(json.dumps({"channel": "stable"}))
     runtime = nightly / "runtime" / "2"
     runtime.mkdir(parents=True)
     (runtime / "main.json").write_text(
@@ -3333,6 +3334,7 @@ def test_installation_facts_read_selected_records_without_starting_or_migrating(
             assert other["current"] == 1 and other["build"]["version"] == "0.3.1"
             assert other["build"]["variant"] == "linux-cpu" and other["engines"] == []
             assert other["build"]["label"] == "CPU only"
+            assert other["build"]["channel"] == "stable"
             assert await (await client.get(endpoint, params={"root": str(empty)})).json() == {
                 "root": str(empty),
                 "host": {"kind": "local"},
