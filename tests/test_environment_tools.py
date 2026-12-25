@@ -406,11 +406,13 @@ def tools_publication(tmp_path: Path) -> tuple[Path, dict[str, bytes]]:
 
 @pytest.mark.usefixtures("signed_channels")
 @pytest.mark.parametrize("nightly_exists", [True, False])
+@pytest.mark.parametrize("matching_source", [True, False])
 def test_stable_publication_only_writes_stable(
     tools_publication: tuple[Path, dict[str, bytes]],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     nightly_exists: bool,
+    matching_source: bool,
 ):
     from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
     from dinkster_supervisor.environment_channel_signatures import verify_channel
@@ -426,12 +428,13 @@ def test_stable_publication_only_writes_stable(
     base_path = mirror / "base/fixture-cpu" / base["id"][7:] / "manifest.json"
     nightly = mirror / "channels/nightly.json"
     before = nightly.read_bytes()
+    stable_before = (mirror / "channels/stable.json").read_bytes()
     if not nightly_exists:
         nightly.unlink()
     output, _ = tools_publication
     path = output / "tools-manifest.json"
     manifest = json.loads(path.read_bytes())
-    manifest["commit"] = engine["commit"]
+    manifest["commit"] = engine["commit"] if matching_source else "f" * 40
     path.write_text(json.dumps(manifest), encoding="ascii")
     label = f"{manifest['label']}-{sha256(path)[:8]}"
     shutil.copytree(output, mirror / "tools" / label)
@@ -464,6 +467,12 @@ def test_stable_publication_only_writes_stable(
         "urlopen",
         lambda *a, **kw: io.BytesIO((release / "release-manifest.json").read_bytes()),
     )
+    if not matching_source:
+        with pytest.raises(ValueError, match="must come from the same commit"):
+            publisher.publish(release, [base_path], "stable", "0.7.1", tools_release=output)
+        assert (mirror / "channels/stable.json").read_bytes() == stable_before
+        assert nightly.read_bytes() == before if nightly_exists else not nightly.exists()
+        return
     publisher.publish(release, [base_path], "stable", "0.7.1", tools_release=output)
     stable = verify_channel((mirror / "channels/stable.json").read_bytes(), "stable")
     assert stable["minimumDesktopVersion"] == "0.7.1"

@@ -1,9 +1,9 @@
 """Plan selective Stable sets and rehearse them in disposable local storage only.
 
-This module has no network, workflow, Registry or production signing adapter.
-Component proofs and compatibility receipts describe reviewed inputs, not a
-substitute for testing the actual consumers. Live engine/tools pairing remains
-enforced by the existing publisher.
+This module has no network, workflow or production signing adapter. Planning
+uses production editor install-lock, engine/tools pairing and offline Registry
+consumers. Compatibility receipts do not replace native startup/update/restore
+tests. Missing consumer companions are refused, never reported as ready.
 
 The selection names an exact predecessor envelope digest, signed baseline
 digest, explicit signed component changes, minimum Desktop and signed
@@ -13,7 +13,9 @@ Receipts bind every resulting component digest and startup/update/restore plus
 editor/compiler checks on Linux x64, Windows x64 and Apple Silicon. All trust
 roots are caller-pinned disposable public keys, never keys supplied by a proof.
 The returned channel remains dinkster.channel/1; packs and approval records
-stay outside it. A pack-only rehearsal writes its receipt, never Stable.
+stay outside it. Pack proofs bind the exact active-version API response, static
+catalog, release and canonical lock bytes at the approved Registry identity.
+A pack-only rehearsal writes its receipt, never Stable or Registry state.
 """
 
 from __future__ import annotations
@@ -22,16 +24,21 @@ import argparse
 import copy
 import hashlib
 import io
+import json
 import re
+import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Any, cast
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from dinkster_registry import Lockfile, artifact_digest
 from dinkster_store.primitives import atomic_write, lock_file, read_bytes
 from dinkster_supervisor.environment_artifacts import (
     artifact_rows,
+    dependency_wheels,
     engine_constraints,
+    engine_package_versions,
     parse_metadata,
     supports_base_protocol,
     validate_dependency_base,
@@ -42,14 +49,33 @@ from dinkster_supervisor.environment_channel_signatures import (
     sign_channel,
     verify_channel,
 )
-from dinkster_supervisor.environment_constraints import effective_constraints
-from dinkster_supervisor.environment_frontend import select_frontend, verify_frontend_wheel
+from dinkster_supervisor.environment_constraints import (
+    effective_constraints,
+    selected_wheel_rows,
+    validate_base_requirements,
+)
+from dinkster_supervisor.environment_frontend import (
+    frontend_requirements,
+    select_frontend,
+    verify_frontend_wheel,
+)
+from dinkster_supervisor.environment_pack_metadata import REGISTRY, target_markers
 from dinkster_supervisor.environment_state import Channel, relative_file
 from dinkster_supervisor.environment_tools import tools_reference, validate_tools_manifest
 from dinkster_supervisor.security.signatures import canonical, sign_envelope, verify_envelope
+from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
-from packaging.utils import parse_wheel_filename
+from packaging.utils import canonicalize_name, parse_wheel_filename
 from packaging.version import Version
+
+from dinkster.registries import (
+    NamedRegistry,
+    RegistryConfig,
+    StaticPackIndex,
+    read_registry_pack_locks,
+    resolve_release,
+)
+from scripts.publish_environment_channel import validate_channel_tools
 
 PLATFORMS = {"linux-x86_64", "windows-x86_64", "macos-arm64"}
 CHECKS = {"startup", "update", "restore", "editor-compiler"}
@@ -111,6 +137,135 @@ def _artifact(group: dict[str, Any], path: str, row: dict[str, Any]) -> None:
     expected = {"sha256": row["sha256"], "size": row["size"]}
     if group["objects"].get(path) != expected:
         raise ValueError(f"manifest artifact is absent from component inventory: {path}")
+
+
+def _validate_registry(
+    group: dict[str, Any], engine: dict[str, Any], bases: dict[str, Any], objects: dict[str, bytes]
+) -> None:
+    """Consume exact active API and static snapshots, without Registry transport."""
+    if "activation" not in group:
+        raise ValueError("pack selection requires exact Registry activation snapshots")
+    proof = group["activation"]
+    registry = NamedRegistry("", proof["registry"])
+    if registry.endpoint != REGISTRY:
+        raise ValueError("activation proof requires the approved official Registry identity")
+    pack = group["name"].removeprefix("pack:")
+    archive = objects[group["archive"]]
+    digest = artifact_digest(archive)
+    active = cast("dict[str, Any]", parse_metadata(objects[proof["active"]]))
+    if (
+        active.get("state") != "active"
+        or active.get("packName") != pack
+        or active.get("version") != group["version"]
+        or active.get("artifact", {}).get("digest") != digest
+        or proof["activePath"] != f"/v1/packs/{pack}/versions/{group['version']}"
+    ):
+        raise ValueError("exact active Registry version response differs")
+    if any(
+        re.fullmatch(r"/static/locks/blake3/[0-9a-f]{64}\.json", path) is None
+        for path in proof["locks"]
+    ):
+        raise ValueError("activation snapshot must bind exact static lock paths")
+    snapshots = {
+        "/static/packs/index.json": proof["catalog"],
+        f"/static/packs/{pack}/index.json": proof["releases"],
+        **proof["locks"],
+    }
+    if not {proof["active"], *snapshots.values()} <= group["objects"].keys():
+        raise ValueError("activation snapshot absent from signed immutable inventory")
+    with tempfile.TemporaryDirectory(prefix="stable-registry-") as directory:
+        root = Path(directory)
+        for path, object_path in snapshots.items():
+            suffix = ".json" if path.endswith("index.json") else ".lock"
+            cache_key = sha256(json.dumps((registry.endpoint, "", path)).encode())
+            atomic_write(root / (cache_key + suffix), objects[object_path])
+        index = StaticPackIndex(root, offline=True, read_only=True)
+        entry = resolve_release(
+            registry, pack, group["version"], engine_version=engine["version"], index=index
+        )
+        catalog = next(row for row in index.catalog(registry) if row["name"] == pack)
+        release = cast(
+            "dict[str, Any]",
+            next(
+                row for row in index.releases(registry, pack) if row["version"] == group["version"]
+            ),
+        )
+        (wheel,) = release["wheels"]
+        if (
+            entry.artifact_digest != digest
+            or entry.publisher != "dinkster"
+            or catalog["publisher"] != "dinkster"
+            or catalog["latestVersion"] != group["version"]
+            or wheel["filename"] != PurePosixPath(group["archive"]).name
+            or wheel["sha256"] != sha256(archive)
+            or wheel["size"] != len(archive)
+            or release["installLocks"].keys() != bases.keys()
+        ):
+            raise ValueError("active API and static Registry selection disagree")
+        for variant, base in bases.items():
+            markers = target_markers(base)
+            packages = engine_package_versions(engine, variant, base)
+            resolve_release(
+                registry,
+                pack,
+                group["version"],
+                engine_version=engine["version"],
+                engine_packages=packages,
+                markers=markers,
+                index=index,
+            )
+            binding = release["installLocks"][variant]
+            path = "/static/" + binding["url"]
+            if path not in snapshots:
+                raise ValueError("Registry activation lock snapshot missing")
+            raw = objects[snapshots[path]]
+            if raw != canonical(parse_metadata(raw)) or binding != {
+                "baseId": base["id"],
+                "artifactDigest": digest,
+                "digest": artifact_digest(raw),
+                "size": len(raw),
+                "url": "locks/" + artifact_digest(raw).replace(":", "/") + ".json",
+            }:
+                raise ValueError("Registry activation lock binding differs")
+            (lock,) = read_registry_pack_locks(
+                RegistryConfig((registry,)),
+                Lockfile((entry,)),
+                variant=variant,
+                base_id=base["id"],
+                index=index,
+                engine_packages=packages,
+                markers=markers,
+            )
+            selected = group["locks"][variant]
+            if {package.name for package in lock.packages} != {pack, *group["helpers"]} or not {
+                pack,
+                *group["helpers"],
+            } <= selected.keys():
+                raise ValueError("Registry helper closure differs from selection")
+            requirements = [Requirement(text) for text in lock.requirements]
+            required = {
+                canonicalize_name(requirement.name)
+                for requirement in requirements
+                if requirement.marker is None or requirement.marker.evaluate(markers)
+            }
+            if required & set(group["helpers"]) != set(group["helpers"]):
+                raise ValueError("Registry helper requirements omit selected helpers")
+            for requirement in requirements:
+                name = canonicalize_name(requirement.name)
+                if name in group["helpers"] and (
+                    requirement.url or selected[name]["version"] not in requirement.specifier
+                ):
+                    raise ValueError("Registry helper requirement differs from selected version")
+            for package in lock.packages:
+                (locked,) = package.wheels
+                row = selected[package.name]
+                if (package.version, locked.sha256, locked.size, locked.filename) != (
+                    row["version"],
+                    row["sha256"],
+                    row["size"],
+                    PurePosixPath(row["path"]).name,
+                ):
+                    raise ValueError("Registry helper wheel differs from selection")
 
 
 def _validate_set(
@@ -193,31 +348,55 @@ def _validate_set(
         metadata = parse_metadata(wheel.read("dinkster_frontend/manifest.json"))
     if metadata.get("commit") != editor["commit"]:
         raise ValueError("editor source commit differs")
-    # The reusable validator accepts a filesystem path; metadata and transport
-    # are also checked during the on-disk rehearsal below.
-    if (
-        "dinkster_frontend/static/index.html" not in wheel.namelist()
-        or metadata.get("format") != "dinkster.frontend/1"
-        or metadata.get("repository") != "Kosinkadink/Dinkster-Frontend"
-        or metadata.get("version") != editor["version"]
-        or metadata.get("engineApi") != editor["reference"]["engineApi"]
-    ):
-        raise ValueError("editor wheel metadata differs")
     if editor["workflow"].keys() != PLATFORMS:
         raise ValueError("editor requires three platform compiler wheels")
-    for platform, path in editor["workflow"].items():
+    for path in editor["workflow"].values():
         if path not in editor["objects"]:
             raise ValueError("compiler wheel missing from editor inventory")
         name, version, _, tags = parse_wheel_filename(PurePosixPath(path).name)
         if name != "dinkster-workflow" or str(version) != editor["version"]:
             raise ValueError("editor and compiler versions differ")
-        expected_platform = {
-            "linux-x86_64": r"(?:manylinux|linux).*x86_64",
-            "windows-x86_64": r"win_amd64",
-            "macos-arm64": r"macosx_.*_arm64",
-        }[platform]
-        if not tags or any(re.fullmatch(expected_platform, tag.platform) is None for tag in tags):
+        if {str(tag) for tag in tags} != {"py3-none-any"}:
             raise ValueError("compiler wheel platform differs")
+    if len(set(editor["workflow"].values())) != 1:
+        raise ValueError("all platforms must select the same universal compiler wheel")
+    for variant in channel["base"]:
+        locked = dependency_wheels(engine["dependencies"][variant])
+        compiler = next((row for row in locked if row["name"] == "dinkster-workflow"), None)
+        if compiler is None or compiler["version"] != editor["version"]:
+            raise ValueError("editor selection requires its engine compiler lock companion")
+        paths = set(editor["workflow"].values())
+        if not any(
+            PurePosixPath(path).name == compiler["filename"]
+            and editor["objects"][path] == {"sha256": compiler["sha256"], "size": compiler["size"]}
+            for path in paths
+        ):
+            raise ValueError("compiler lock differs from selected editor wheel inventory")
+        requirements = frontend_requirements(engine_constraints(engine, variant), engine, channel)
+        editor_requirements = "\n".join(
+            line
+            for line in requirements.splitlines()
+            if line.startswith(("dinkster-workflow==", "dinkster-frontend=="))
+        )
+        selected_wheel_rows(
+            editor_requirements,
+            [
+                {**editor["reference"], "filename": PurePosixPath(editor["wheel"]).name},
+                {**compiler, "filename": compiler["filename"]},
+            ],
+            {"tags": ["py3-none-any"], "markers": {}},
+        )
+    with tempfile.TemporaryDirectory(prefix="stable-editor-") as directory:
+        wheel_paths = []
+        for path in {editor["wheel"], *editor["workflow"].values()}:
+            target = Path(directory) / PurePosixPath(path).name
+            atomic_write(target, objects[path])
+            wheel_paths.append(target)
+        verify_frontend_wheel(
+            Path(directory) / PurePosixPath(editor["wheel"]).name, editor["reference"]
+        )
+        for path in engine_group["bases"].values():
+            validate_base_requirements(tuple(wheel_paths), parse_metadata(objects[path]))
     tools = groups["tools"]
     tools_ref = tools_reference(channel["tools"])
     if tools_ref != tools["reference"]:
@@ -225,6 +404,7 @@ def _validate_set(
     tools_data = objects[tools["manifest"]]
     _artifact(tools, tools["manifest"], {"sha256": tools_ref["sha256"], "size": len(tools_data)})
     manifest = validate_tools_manifest(tools_data, tools_ref["sha256"])
+    validate_channel_tools(engine, tools_data)
     if (
         manifest["commit"] != tools["commit"]
         or manifest["version"] != tools["version"]
@@ -237,6 +417,16 @@ def _validate_set(
         _artifact(tools, f"{prefix}/{row['name']}", row)
     identities = {name: sha256(canonical(group)) for name, group in groups.items()}
     for group in groups.values():
+        if group["name"].startswith("pack:"):
+            _validate_registry(
+                group,
+                engine,
+                {
+                    variant: parse_metadata(objects[path])
+                    for variant, path in engine_group["bases"].items()
+                },
+                objects,
+            )
         for name, expected in group["requires"].items():
             if identities.get(name) != expected:
                 raise ValueError(f"missing or incompatible companion: {name}")
@@ -369,24 +559,6 @@ def plan(
         "channelChanged": candidate != original,
         "liveBlockers": [
             "Offline rehearsal only; no live publication adapter or release approval.",
-            *(
-                [
-                    "Independent engine/tools require compatible live consumers; "
-                    "existing pairing checks remain."
-                ]
-                if groups["engine"]["commit"] != groups["tools"]["commit"]
-                else []
-            ),
-            *(
-                ["Editor override does not replace compiler locks in existing consumers."]
-                if groups["editor"]["reference"] != engine.get("frontend")
-                else []
-            ),
-            *(
-                ["Pack receipt requires separate Registry activation; no channel rewrite."]
-                if any(name.startswith("pack:") for name in changes)
-                else []
-            ),
         ],
     }
 

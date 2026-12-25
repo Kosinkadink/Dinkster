@@ -14,6 +14,7 @@ from typing import Any, cast
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from dinkster_registry import artifact_digest
 from dinkster_supervisor.environment_channel_signatures import sign_channel, verify_channel
 from dinkster_supervisor.security.signatures import canonical, sign_envelope
 
@@ -110,6 +111,15 @@ class Fixture:
         group["objects"][path] = {"sha256": stable.sha256(data), "size": len(data)}
         return path
 
+    def wheel(self, name, version):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr(
+                zipfile.ZipInfo(f"{name}-{version}.dist-info/METADATA"),
+                f"Name: {name.replace('_', '-')}\nVersion: {version}\n",
+            )
+        return buffer.getvalue()
+
     def editor(self, version, commit):
         group = self.group("editor", version, commit)
         metadata = {
@@ -121,8 +131,16 @@ class Fixture:
         }
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, "w") as archive:
-            archive.writestr("dinkster_frontend/manifest.json", canonical(metadata))
-            archive.writestr("dinkster_frontend/static/index.html", f"editor {version}")
+            archive.writestr(
+                zipfile.ZipInfo("dinkster_frontend/manifest.json"), canonical(metadata)
+            )
+            archive.writestr(
+                zipfile.ZipInfo("dinkster_frontend/static/index.html"), f"editor {version}"
+            )
+            archive.writestr(
+                zipfile.ZipInfo(f"dinkster_frontend-{version}.dist-info/METADATA"),
+                f"Name: dinkster-frontend\nVersion: {version}\n",
+            )
         filename = f"dinkster_frontend-{version}-py3-none-any.whl"
         path = self.add(group, filename, buffer.getvalue())
         group["wheel"] = path
@@ -132,24 +150,25 @@ class Fixture:
             "url": f"https://files.pythonhosted.org/packages/{stable.sha256(buffer.getvalue())}/{filename}",
             "engineApi": metadata["engineApi"],
         }
-        tags = {
-            "linux-x86_64": "manylinux_2_17_x86_64",
-            "windows-x86_64": "win_amd64",
-            "macos-arm64": "macosx_14_0_arm64",
-        }
         group["workflow"] = {}
-        for platform, tag in tags.items():
-            filename = f"dinkster_workflow-{version}-cp312-cp312-{tag}.whl"
-            buffer = io.BytesIO()
-            with zipfile.ZipFile(buffer, "w") as archive:
-                archive.writestr(
-                    f"dinkster_workflow-{version}.dist-info/METADATA",
-                    f"Name: dinkster-workflow\nVersion: {version}\n",
-                )
-            group["workflow"][platform] = self.add(group, filename, buffer.getvalue())
+        for platform in stable.PLATFORMS:
+            filename = f"dinkster_workflow-{version}-py3-none-any.whl"
+            group["workflow"][platform] = self.add(
+                group, filename, self.wheel("dinkster_workflow", version)
+            )
         return group
 
-    def engine(self, version, commit, *, protocol=7, inference="d" * 40):
+    def engine(self, version, commit, *, protocol=7, inference="d" * 40, editor=None):
+        editor = editor or self.groups["editor"]
+        compiler = next(iter(editor["workflow"].values()))
+        compiler_row = {
+            **editor["objects"][compiler],
+            "name": "dinkster-workflow",
+            "version": editor["version"],
+            "filename": Path(compiler).name,
+            "url": "https://files.pythonhosted.org/packages/" + Path(compiler).name,
+            "index": "https://pypi.org/simple",
+        }
         group = self.group("engine", version, commit)
         artifacts = []
         for filename in [
@@ -172,11 +191,14 @@ class Fixture:
             "schemaApi": 3,
             "inferenceCommit": inference,
             "artifacts": artifacts,
-            "frontend": self.groups["editor"]["reference"],
+            "frontend": editor["reference"],
             "dependencies": {
                 variant: {
                     "base": row["id"],
-                    "wheels": json.loads(self.objects[self.base_paths[variant]])["wheels"],
+                    "wheels": [
+                        *json.loads(self.objects[self.base_paths[variant]])["wheels"],
+                        compiler_row,
+                    ],
                 }
                 for variant, row in self.bases.items()
             },
@@ -251,8 +273,12 @@ class Fixture:
 
     def pack(self, version, commit):
         group = self.group("pack:fixture-pack", version, commit)
-        path = self.add(group, f"fixture-pack-{version}.tar.gz", f"pack {version}".encode())
-        helper = self.add(group, "fixture_helper-1.0-py3-none-any.whl", b"retained helper")
+        path = self.add(
+            group, f"fixture_pack-{version}-py3-none-any.whl", self.wheel("fixture_pack", version)
+        )
+        helper = self.add(
+            group, "fixture_helper-1.0-py3-none-any.whl", self.wheel("fixture_helper", "1.0")
+        )
         unrelated = self.add(group, "unrelated-1.0-py3-none-any.whl", b"user source pin")
         group.update(
             archive=path,
@@ -277,7 +303,96 @@ class Fixture:
                 for variant in self.bases
             },
         )
+        active = {
+            "state": "active",
+            "packName": "fixture-pack",
+            "version": version,
+            "artifact": {"digest": artifact_digest(self.objects[path])},
+        }
+        catalog = {
+            "schemaVersion": 2,
+            "items": [
+                {
+                    "name": "fixture-pack",
+                    "latestVersion": version,
+                    "publisher": "dinkster",
+                    "library": False,
+                    "url": "packs/fixture-pack/index.json",
+                }
+            ],
+        }
+        wheel = {
+            **group["objects"][path],
+            "filename": Path(path).name,
+            "url": f"wheels/{stable.sha256(self.objects[path])}/{Path(path).name}",
+            "digest": active["artifact"]["digest"],
+            "tags": ["py3-none-any"],
+        }
+        release = {
+            "name": "fixture-pack",
+            "version": version,
+            "publisher": "dinkster",
+            "library": False,
+            "engine": group["engineVersions"],
+            "requires": ["fixture-helper==1.0"],
+            "wheels": [wheel],
+            "installLocks": {},
+        }
+        activation = {
+            "registry": "https://registry.dinkster.org",
+            "activePath": f"/v1/packs/fixture-pack/versions/{version}",
+            "locks": {},
+        }
+        for variant, base in self.bases.items():
+            lock = {
+                "format": "dinkster.pack-lock/2",
+                "pack": "fixture-pack",
+                "variant": variant,
+                "requiresPython": ">=3.12,<3.13",
+                "requirements": ["fixture-helper==1.0"],
+                "indexes": [],
+                "engine": group["engineVersions"],
+                "packages": [
+                    {
+                        "name": "fixture-helper",
+                        "version": "1.0",
+                        "wheels": [
+                            {
+                                **group["objects"][helper],
+                                "filename": Path(helper).name,
+                                "url": "https://registry.dinkster.org/static/" + helper,
+                            }
+                        ],
+                    }
+                ],
+            }
+            raw = canonical(lock)
+            digest = artifact_digest(raw)
+            url = "locks/" + digest.replace(":", "/") + ".json"
+            activation["locks"]["/static/" + url] = self.add(group, "lock.json", raw)
+            release["installLocks"][variant] = {
+                "baseId": base["id"],
+                "artifactDigest": active["artifact"]["digest"],
+                "digest": digest,
+                "size": len(raw),
+                "url": url,
+            }
+        activation["active"] = self.add(group, "active.json", canonical(active))
+        activation["catalog"] = self.add(group, "catalog.json", canonical(catalog))
+        activation["releases"] = self.add(
+            group,
+            "releases.json",
+            canonical({"schemaVersion": 2, "name": "fixture-pack", "items": [release]}),
+        )
+        group["activation"] = activation
         return group
+
+    def editor_changes(self, editor):
+        return {
+            "editor": editor,
+            "engine": self.engine("0.0.25", "e" * 40, editor=editor),
+            "tools": self.tools("0.0.20", "e" * 40),
+        }
 
     def request(self, changes):
         groups = {**self.groups, **changes}
@@ -334,15 +449,12 @@ def fixture(tmp_path, monkeypatch):
     return Fixture(tmp_path)
 
 
-def test_editor_then_pack_then_independent_tools_and_engine_same_day(fixture):
+def test_editor_companions_then_pack_and_independent_pair_refusals(fixture):
     original = copy.deepcopy(fixture.groups)
     editor = fixture.editor("0.1.2", "e" * 40)
-    first = fixture.apply({"editor": editor})
-    assert first["groups"]["engine"] == original["engine"]
-    assert first["groups"]["tools"] == original["tools"]
+    first = fixture.apply(fixture.editor_changes(editor))
     assert first["groups"]["pack:fixture-pack"] == original["pack:fixture-pack"]
     assert first["channel"]["frontend"] == editor["reference"]
-    assert any("compiler locks" in message for message in first["liveBlockers"])
     channel_after_editor = fixture.channel
     pack = fixture.pack("0.1.1", "f" * 40)
     second = fixture.apply({"pack:fixture-pack": pack})
@@ -353,21 +465,25 @@ def test_editor_then_pack_then_independent_tools_and_engine_same_day(fixture):
             pack["locks"][variant]["unrelated"]
             == original["pack:fixture-pack"]["locks"][variant]["unrelated"]
         )
-    tools = fixture.tools("0.0.20", "1" * 40)
-    third = fixture.apply({"tools": tools})
-    assert third["groups"]["engine"] == original["engine"]
-    assert third["groups"]["editor"] == editor
-    assert any("compatible live consumers" in message for message in third["liveBlockers"])
-    engine = fixture.engine("0.0.25", "2" * 40)
-    fourth = fixture.apply({"engine": engine})
-    assert fourth["groups"]["tools"] == tools
-    assert fourth["groups"]["editor"] == editor
-    assert fourth["channel"]["base"] == fixture.bases
-    assert fourth["groups"]["pack:fixture-pack"] == pack
+    tools = fixture.tools("0.0.21", "1" * 40)
+    engine = fixture.engine("0.0.26", "2" * 40)
+    for changes in ({"tools": tools}, {"engine": engine}):
+        baseline, selection = fixture.request(changes)
+        with pytest.raises(ValueError, match="same commit"):
+            stable.rehearse(
+                fixture.root,
+                baseline,
+                selection,
+                fixture.objects,
+                key=fixture.key,
+                keys=fixture.keys,
+                approval_sha256=stable.sha256(canonical(selection)),
+            )
+        assert fixture.channel == channel_after_editor
     verified = cast("dict[str, Any]", verify_channel(fixture.channel, "stable", keys=fixture.keys))
     assert verified["engine"]["version"] == "0.0.25"
     assert verified["frontend"]["version"] == "0.1.2"
-    assert len(list((fixture.root / "selections").glob("*.json"))) == 4
+    assert len(list((fixture.root / "selections").glob("*.json"))) == 2
 
 
 @pytest.mark.parametrize(
@@ -394,7 +510,7 @@ def test_editor_then_pack_then_independent_tools_and_engine_same_day(fixture):
 )
 def test_incompatible_or_changed_selection_never_moves_stable(fixture, fault):
     editor = fixture.editor("0.1.2", "e" * 40)
-    changes = {"editor": editor}
+    changes = fixture.editor_changes(editor)
     if fault == "api":
         editor["reference"]["engineApi"] = {"min": 4, "max": 5}
     elif fault == "companion":
@@ -404,11 +520,16 @@ def test_incompatible_or_changed_selection_never_moves_stable(fixture, fault):
     elif fault == "compiler":
         editor["workflow"]["windows-x86_64"] = next(iter(editor["objects"]))
     elif fault == "compiler-platform":
-        editor["workflow"]["windows-x86_64"] = editor["workflow"]["linux-x86_64"]
+        editor["workflow"]["windows-x86_64"] = fixture.add(
+            editor, "dinkster_workflow-0.1.2-cp312-cp312-win_amd64.whl", b"wrong tag"
+        )
     elif fault == "protocol":
         changes = {"engine": fixture.engine("0.0.25", "2" * 40, protocol=8)}
     elif fault == "inference":
-        changes = {"engine": fixture.engine("0.0.25", "2" * 40, inference="3" * 40)}
+        changes = {
+            "engine": fixture.engine("0.0.25", "2" * 40, inference="3" * 40),
+            "tools": fixture.tools("0.0.20", "2" * 40),
+        }
     elif fault == "helper":
         pack = fixture.pack("0.1.1", "f" * 40)
         del pack["locks"]["linux-cpu"]["fixture-helper"]
@@ -478,9 +599,38 @@ def test_incompatible_or_changed_selection_never_moves_stable(fixture, fault):
     assert not (fixture.root / "selections").exists()
 
 
+@pytest.mark.parametrize("fault", ["lock-bytes", "wheel-metadata"])
+def test_compiler_requires_exact_install_lock_and_valid_distribution_bytes(fixture, fault):
+    editor = fixture.editor("0.1.2", "e" * 40)
+    other = copy.deepcopy(editor)
+    alternate = fixture.add(
+        other, "dinkster_workflow-0.1.2-py3-none-any.whl", fixture.wheel("different", "0.1.2")
+    )
+    other["workflow"] = {platform: alternate for platform in stable.PLATFORMS}
+    changes = fixture.editor_changes(other)
+    changes["editor"] = editor if fault == "lock-bytes" else other
+    baseline, selection = fixture.request(changes)
+    expected = (
+        "compiler lock differs" if fault == "lock-bytes" else "invalid wheel dependency metadata"
+    )
+    with pytest.raises(ValueError, match=expected):
+        stable.rehearse(
+            fixture.root,
+            baseline,
+            selection,
+            fixture.objects,
+            key=fixture.key,
+            keys=fixture.keys,
+            approval_sha256=stable.sha256(canonical(selection)),
+        )
+    assert (fixture.root / "channels/stable.json").read_bytes() == fixture.channel
+    assert (fixture.root / "channels/nightly.json").read_bytes() == fixture.nightly
+    assert not (fixture.root / "selections").exists()
+
+
 def test_only_identical_replay_is_accepted(fixture):
     editor = fixture.editor("0.1.2", "e" * 40)
-    baseline, selection = fixture.request({"editor": editor})
+    baseline, selection = fixture.request(fixture.editor_changes(editor))
     kwargs: dict[str, Any] = dict(
         key=fixture.key, keys=fixture.keys, approval_sha256=stable.sha256(canonical(selection))
     )
@@ -503,7 +653,7 @@ def test_only_identical_replay_is_accepted(fixture):
 @pytest.mark.parametrize("fault", ["collision", "readback", "pointer-race", "record-pointer-race"])
 def test_storage_failure_leaves_prior_channel_and_nightly(fixture, monkeypatch, fault):
     editor = fixture.editor("0.1.2", "e" * 40)
-    baseline, selection = fixture.request({"editor": editor})
+    baseline, selection = fixture.request(fixture.editor_changes(editor))
     target = fixture.root / editor["wheel"]
     if fault == "collision":
         target.parent.mkdir(parents=True)
@@ -540,7 +690,7 @@ def test_interrupted_replacement_recovers_only_identical_selection(
     fixture, monkeypatch, after_pointer
 ):
     editor = fixture.editor("0.1.2", "e" * 40)
-    baseline, selection = fixture.request({"editor": editor})
+    baseline, selection = fixture.request(fixture.editor_changes(editor))
     write = stable.atomic_write
     pointer = fixture.root / "channels/stable.json"
 
@@ -639,7 +789,8 @@ def test_rehearsal_cannot_target_live_trust_or_ordinary_storage(fixture, fault):
 
 
 def test_cli_plans_exact_offline_inputs_without_mutating_channel(fixture):
-    baseline, selection = fixture.request({"editor": fixture.editor("0.1.2", "e" * 40)})
+    changes = fixture.editor_changes(fixture.editor("0.1.2", "e" * 40))
+    baseline, selection = fixture.request(changes)
     root = fixture.root
     for name, data in {
         "baseline.json": baseline,
@@ -685,6 +836,138 @@ runpy.run_module('scripts.selective_stable', run_name='__main__')
     proposal = json.loads(result.stdout)
     assert proposal["selectionSha256"] == stable.sha256(canonical(selection))
     assert proposal["channel"]["frontend"]["version"] == "0.1.2"
-    assert proposal["groups"]["engine"] == fixture.groups["engine"]
+    assert proposal["groups"]["engine"] == changes["engine"]
     assert (root / "channels/stable.json").read_bytes() == fixture.channel
     assert (root / "channels/nightly.json").read_bytes() == fixture.nightly
+
+
+def test_editor_without_production_compiler_lock_companion_is_refused(fixture):
+    from dinkster_supervisor.environment_artifacts import engine_constraints
+    from dinkster_supervisor.environment_frontend import frontend_requirements
+
+    editor = fixture.editor("0.1.2", "e" * 40)
+    manifest = json.loads(fixture.objects[fixture.groups["engine"]["manifest"]])
+    requirements = frontend_requirements(
+        engine_constraints(manifest, "linux-cpu"), manifest, {"frontend": editor["reference"]}
+    )
+    # This is what the unchanged installer would receive for an editor-only update.
+    assert "dinkster-workflow==0.1.1 --hash=" in requirements
+    assert "dinkster-frontend==0.1.2 --hash=" in requirements
+    baseline, selection = fixture.request({"editor": editor})
+    with pytest.raises(ValueError, match="engine compiler lock companion"):
+        stable.rehearse(
+            fixture.root,
+            baseline,
+            selection,
+            fixture.objects,
+            key=fixture.key,
+            keys=fixture.keys,
+            approval_sha256=stable.sha256(canonical(selection)),
+        )
+    assert (fixture.root / "channels/stable.json").read_bytes() == fixture.channel
+    assert (fixture.root / "channels/nightly.json").read_bytes() == fixture.nightly
+
+
+@pytest.mark.parametrize(
+    "fault, expected",
+    [
+        ("missing-proof", "activation snapshots"),
+        ("registry", "Registry identity"),
+        ("candidate", "active Registry version"),
+        ("listing", "active Registry version"),
+        ("active-version", "active Registry version"),
+        ("active-digest", "active Registry version"),
+        ("publisher", "Registry selection disagree"),
+        ("wheel-hash", "Registry selection disagree"),
+        ("wheel-size", "Registry selection disagree"),
+        ("wheel-digest", "Registry selection disagree"),
+        ("engine", "engine 0.0.24 is incompatible"),
+        ("base", "lock binding differs"),
+        ("missing-lock", "lock snapshot missing"),
+        ("lock-digest", "lock binding differs"),
+        ("lock-noncanonical", "lock binding differs"),
+        ("helper-hash", "helper wheel differs"),
+        ("helper-range", "helper requirement differs"),
+        ("helper-omitted", "helper closure differs"),
+        ("lock-engine", "requires dinkster-api"),
+    ],
+)
+def test_pack_activation_requires_agreeing_production_api_and_static_bytes(
+    fixture, fault, expected
+):
+    from dinkster_registry import InstallError
+
+    pack = fixture.pack("0.1.1", "f" * 40)
+    proof = pack["activation"]
+    active = json.loads(fixture.objects[proof["active"]])
+    releases = json.loads(fixture.objects[proof["releases"]])
+    release = releases["items"][0]
+    if fault == "registry":
+        proof["registry"] = "https://different.invalid"
+    elif fault == "candidate":
+        active["state"] = "candidate"
+    elif fault == "listing":
+        active = {"items": [active]}
+    elif fault == "active-version":
+        active["version"] = "0.1.0"
+    elif fault == "active-digest":
+        active["artifact"]["digest"] = "blake3:" + "0" * 64
+    elif fault == "publisher":
+        release["publisher"] = "different"
+    elif fault == "wheel-hash":
+        release["wheels"][0]["sha256"] = "0" * 64
+        release["wheels"][0]["url"] = "wheels/" + "0" * 64 + "/" + Path(pack["archive"]).name
+    elif fault == "wheel-size":
+        release["wheels"][0]["size"] += 1
+    elif fault == "wheel-digest":
+        release["wheels"][0]["digest"] = "blake3:" + "0" * 64
+    elif fault == "engine":
+        release["engine"] = ">=9"
+    else:
+        binding = release["installLocks"]["win-cpu"]
+        path = "/static/" + binding["url"]
+        lock = json.loads(fixture.objects[proof["locks"][path]])
+        if fault == "base":
+            binding["baseId"] = "sha256:" + "0" * 64
+        elif fault == "lock-digest":
+            binding["digest"] = "blake3:" + "0" * 64
+        elif fault == "missing-lock":
+            del proof["locks"][path]
+        elif fault in {
+            "lock-noncanonical",
+            "helper-hash",
+            "helper-range",
+            "helper-omitted",
+            "lock-engine",
+        }:
+            if fault == "helper-hash":
+                lock["packages"][0]["wheels"][0]["sha256"] = "0" * 64
+            elif fault == "helper-range":
+                lock["requirements"] = ["fixture-helper>=2"]
+            elif fault == "helper-omitted":
+                lock["packages"] = []
+            elif fault == "lock-engine":
+                lock["engine"] = ">=9"
+            raw = canonical(lock) + (b"\n" if fault == "lock-noncanonical" else b"")
+            digest = artifact_digest(raw)
+            url = "locks/" + digest.replace(":", "/") + ".json"
+            binding.update(digest=digest, size=len(raw), url=url)
+            del proof["locks"][path]
+            proof["locks"]["/static/" + url] = fixture.add(pack, "lock.json", raw)
+    proof["active"] = fixture.add(pack, "active.json", canonical(active))
+    proof["releases"] = fixture.add(pack, "releases.json", canonical(releases))
+    if fault == "missing-proof":
+        del pack["activation"]
+    baseline, selection = fixture.request({"pack:fixture-pack": pack})
+    with pytest.raises((ValueError, InstallError), match=expected):
+        stable.rehearse(
+            fixture.root,
+            baseline,
+            selection,
+            fixture.objects,
+            key=fixture.key,
+            keys=fixture.keys,
+            approval_sha256=stable.sha256(canonical(selection)),
+        )
+    assert (fixture.root / "channels/stable.json").read_bytes() == fixture.channel
+    assert (fixture.root / "channels/nightly.json").read_bytes() == fixture.nightly

@@ -47,6 +47,14 @@ from dinkster_supervisor.environment_tools import tools_reference, validate_tool
 from packaging.specifiers import SpecifierSet
 
 
+def validate_channel_tools(engine: dict, tools_data: bytes) -> dict:
+    """Keep channel producers and offline selection on the same source contract."""
+    manifest = validate_tools_manifest(tools_data, hashlib.sha256(tools_data).hexdigest())
+    if manifest["commit"] != engine["commit"]:
+        raise ValueError("Channel tools and engine must come from the same commit")
+    return manifest
+
+
 def sign_channel_file(path: Path, channel: str) -> None:
     """Sign final selections and refuse an unpinned workflow key before upload."""
     started = time.perf_counter()
@@ -499,9 +507,7 @@ def publish(
         if tools_release is not None:
             tools_data = (tools_release / "tools-manifest.json").read_bytes()
             tools_digest = hashlib.sha256(tools_data).hexdigest()
-            tools_manifest = validate_tools_manifest(tools_data, tools_digest)
-            if tools_manifest["commit"] != engine["commit"]:
-                raise ValueError("Channel tools and engine must come from the same commit")
+            tools_manifest = validate_channel_tools(engine, tools_data)
             label = f"{tools_manifest['label']}-{tools_digest[:8]}"
             tools_url = f"{public}/tools/{label}"
             if read_metadata(tools_url, "tools-manifest.json") != tools_data:
