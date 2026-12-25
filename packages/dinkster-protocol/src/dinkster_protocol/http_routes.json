@@ -1242,6 +1242,22 @@
     {
       "listener": "engine",
       "area": "execution",
+      "name": "updateLease",
+      "method": "POST",
+      "path": "/api/queue/update",
+      "params": [],
+      "audience": [
+        "supervisor"
+      ],
+      "capability": "queue:control",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "engine",
+      "area": "execution",
       "name": "value",
       "method": "GET",
       "path": "/api/values",
@@ -1507,6 +1523,38 @@
     {
       "listener": "supervisor",
       "area": "home",
+      "name": "abort",
+      "method": "POST",
+      "path": "/supervisor/desktop-update/abort",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "loopback",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "supervisor",
+      "area": "home",
+      "name": "commit",
+      "method": "POST",
+      "path": "/supervisor/desktop-update/commit",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "loopback",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "supervisor",
+      "area": "home",
       "name": "engineLog",
       "method": "GET",
       "path": "/supervisor/engine/log",
@@ -1553,6 +1601,22 @@
       "socketTicket": false,
       "personOnly": false,
       "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "home",
+      "name": "prepare",
+      "method": "POST",
+      "path": "/supervisor/desktop-update/prepare",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "loopback",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
     },
     {
       "listener": "supervisor",
@@ -1633,6 +1697,22 @@
         "frontend"
       ],
       "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "home",
+      "name": "updateStatus",
+      "method": "GET",
+      "path": "/supervisor/desktop-update/status",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "loopback",
       "operator": false,
       "socketTicket": false,
       "personOnly": false,

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import gzip
 import json
+import os
 import subprocess
 import sys
 from collections.abc import Callable
@@ -995,6 +996,57 @@ def test_start_with_nothing_open_opens_the_default_installation_or_says_why(
             await engine.close()
 
     run_scenario(scenario())
+
+
+def test_desktop_restart_requires_owner_and_freezes_both_listeners(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path))
+    monkeypatch.setenv("DINKSTER_DESKTOP_UPDATE_OWNER", "private")
+
+    async def scenario() -> None:
+        home = Home(installations=frozenset)
+        app = create_home_app(home, frontend=None, instance="owned")
+        other = create_home_app(home, frontend=None, instance="owned", installation=True)
+        prefix = "/supervisor/desktop-update/"
+        headers = {"X-Dinkster-Desktop-Owner": "private"}
+        body = {
+            "attempt": "a",
+            "protocol": 1,
+            "homeInstance": "owned",
+            "desktopPid": os.getppid(),
+            "offerSha256": "b" * 64,
+        }
+        async with TestClient(TestServer(app)) as client, TestClient(TestServer(other)) as second:
+            assert (await client.post(prefix + "prepare", json=body)).status == 403
+            for attempt, action in (("a", "abort"), ("b", "commit")):
+                body["attempt"] = attempt
+                prepared = await (
+                    await client.post(prefix + "prepare", headers=headers, json=body)
+                ).json()
+                assert prepared["state"] == "prepared"
+                assert (await second.post("/supervisor/shutdown")).status == 409
+                assert (await second.post("/api/jobs", json={})).status == 409
+                finish = {key: prepared[key] for key in ("protocol", "attempt", "epoch", "token")}
+                assert (
+                    await second.post(prefix + action, headers=headers, json=finish)
+                ).status == 409
+                response = await client.post(prefix + action, headers=headers, json=finish)
+                assert (await response.json())["state"] == (
+                    "aborted" if action == "abort" else "stopped"
+                )
+                status = await (
+                    await client.get(
+                        prefix + "status", headers=headers, params={"attempt": attempt}
+                    )
+                ).json()
+                assert "token" not in status
+            assert (
+                await client.post(prefix + "commit", headers=headers, json=finish)
+            ).status == 409
+            assert (await client.post("/supervisor/shutdown", headers=headers)).status == 200
+
+    asyncio.run(scenario())
 
 
 def test_shutdown_stops_every_engine_it_opened_then_exits(tmp_path: Path) -> None:

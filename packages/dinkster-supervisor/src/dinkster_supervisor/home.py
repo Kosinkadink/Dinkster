@@ -204,6 +204,7 @@ from dinkster_store.primitives import read_text, replace_file
 from filelock import FileLock
 from yarl import URL
 
+from .desktop_update import DesktopUpdate
 from .environment_state import dinkster_home, shared_library, write_document
 from .home_context import (
     WslContext,
@@ -654,7 +655,9 @@ def managed_engine_stopped(target: OpenTarget) -> bool:
     return any(row["name"] == target.engine and row["state"] == "stopped" for row in rows)
 
 
-async def start_managed_engine(target: OpenTarget, found: Callable[[str], None]) -> str:
+async def start_managed_engine(
+    target: OpenTarget, found: Callable[[str], None], *, owner: str | None = None
+) -> str:
     """Start (or adopt) the installation's engine; return its supervisor address.
 
     ``found`` receives the supervisor address as soon as the engine's record
@@ -715,6 +718,7 @@ async def start_managed_engine(target: OpenTarget, found: Callable[[str], None])
             *command,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
+            env={**os.environ, "DINKSTER_LAUNCHING_HOME": owner} if owner else None,
         )
     )
     output = None
@@ -770,6 +774,7 @@ class Home:
     ) -> None:
         self.link = EngineLink(state="stopped")
         self.home_id = uuid4().hex
+        self.desktop_update = DesktopUpdate(self)
         self.updating = False
         self.selection_epoch = 0
         self.target: OpenTarget | None = None
@@ -778,7 +783,11 @@ class Home:
         self._installations = installations
         self._discovering: asyncio.Task[frozenset[Path]] | None = None
         self.default_root = (default_root or dinkster_home() / "project").resolve()
-        self._start = start
+        self._start: StartEngine = (
+            (lambda target, found: start_managed_engine(target, found, owner=self.home_id))
+            if start is start_managed_engine
+            else start
+        )
         self._stop = stop
         self._stopped = stopped
         self._watch_interval = watch_interval
@@ -1029,6 +1038,8 @@ class Home:
             return stopped, failed
 
     async def close(self) -> None:
+        if self.desktop_update.state == "prepared":
+            await self.desktop_update.release("aborted")
         await self.setup.close()
         await self._cancel()
         await asyncio.to_thread(self.readers.close)
@@ -2565,7 +2576,30 @@ def create_home_app(
             or origins[0] not in {*app[CORS_KEY], f"{request.scheme}://{request.host}"}
         ):
             return web.json_response({"error": "origin-not-allowed"}, status=403)
-        return await handler(request)
+        update = home.desktop_update
+        if request.method in {"GET", "HEAD", "OPTIONS"} or request.path.startswith(
+            "/supervisor/desktop-update/"
+        ):
+            return await handler(request)
+        if update.frozen:
+            if (
+                update.state == "stopped"
+                and request.path == "/supervisor/shutdown"
+                and update.authorized(request)
+                and request.transport is update.connection
+            ):
+                return await handler(request)
+            if (
+                update.state != "prepared"
+                or request.path.startswith("/supervisor/")
+                or request.path == "/api/jobs"
+            ):
+                return web.json_response({"error": "update-pending"}, status=409)
+        update.writers += 1
+        try:
+            return await handler(request)
+        finally:
+            update.writers -= 1
 
     app.middlewares.append(browser_boundary)
     install_cors(app, app[CORS_KEY])
@@ -2642,6 +2676,9 @@ def create_home_app(
         stop_engine=_stop_engine,
         engine_log=_engine_log,
         shutdown=_shutdown,
+        desktop_update=lambda request, action, body: home.desktop_update.answer(
+            request, action, body, instance
+        ),
         mark_updating=_mark_updating,
         open_project_folder=_open_project_folder,
         project_installation=_project_installation,
