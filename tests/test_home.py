@@ -2352,6 +2352,10 @@ def test_projects_page_data_answers_from_the_library_with_no_engine(tmp_path: Pa
             TestClient(TestServer(engine_app)) as engine,
             TestClient(TestServer(home_app)) as process,
         ):
+            people = await (await process.get("/api/principals")).json()
+            assert [row["principalId"] for row in people if row["self"]] == ["local"]
+            remote = await process.get("/api/principals", headers={"Authorization": "Bearer other"})
+            assert remote.status == 403
             # Each content film's outputs, imports and workflows refer to counts once;
             # four outputs, not its uploads, another project's output or a model.
             for client in (engine, process):

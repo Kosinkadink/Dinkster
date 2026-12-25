@@ -10,6 +10,7 @@ engine; the generator lists them with these.
 
 from __future__ import annotations
 
+from dinkster_shared_routes.identity import routes as principal_list_routes
 from dinkster_shared_routes.library import availability_routes
 from dinkster_shared_routes.library import routes as library_browse_routes
 from dinkster_shared_routes.projects import routes as project_routes
@@ -58,6 +59,7 @@ ENGINE_ROUTES: tuple[Routes, ...] = (
     generation.routes,
     health.routes,
     identity.auth_routes,
+    principal_list_routes,
     identity.principal_routes,
     identity.secret_routes,
     identity.machine_routes,

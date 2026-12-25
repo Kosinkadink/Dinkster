@@ -190,6 +190,7 @@ from dinkster_library.previews import (
     file_thumbnail,
     thumbnail_etag,
 )
+from dinkster_shared_routes.identity import PRINCIPALS_KEY
 from dinkster_shared_routes.library import AVAILABLE_ASSETS_KEY, LIBRARY_LIST_KEY, LibraryQuery
 from dinkster_shared_routes.projects import PROJECT_CALL_KEY
 from dinkster_store.http_endpoints import (
@@ -1421,6 +1422,24 @@ async def _library_guard(request: web.Request, handler: Handler) -> web.StreamRe
     except _EngineOpening:
         # No helper operation ran. Forward the same request, including its cached body.
         return await _route(request)
+
+
+async def _local_person(request: web.Request) -> web.Response:
+    if not is_loopback(request) or "Authorization" in request.headers:
+        raise EndpointError(403, "not-local", "An engine is required for remote identities.")
+    return web.json_response(
+        [
+            {
+                "principalId": "local",
+                "kind": "human",
+                "local": True,
+                "categories": {},
+                "scopes": ["local"],
+                "self": True,
+            }
+        ],
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 async def _library_project_call(
@@ -2718,6 +2737,7 @@ def create_home_app(
         setup_routes,
     ):
         install_routes(app, routes)
+    app[PRINCIPALS_KEY] = _local_person
     app[PROJECT_CALL_KEY] = _library_project_call
     app[LIBRARY_LIST_KEY] = _library_list
     app[AVAILABLE_ASSETS_KEY] = _available_assets

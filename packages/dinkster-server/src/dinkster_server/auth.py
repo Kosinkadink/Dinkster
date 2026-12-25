@@ -755,10 +755,13 @@ def add_principal_routes(
             (principal.principal_id, principal)
             for principal in static_authenticator.known_principals()
         )
+    from dinkster_shared_routes.identity import PRINCIPALS_KEY, routes
     from dinkster_store.http_endpoints import install_routes
 
-    from .routes.identity import principal_routes
+    from .routes.identity import principal_routes, principals
 
+    app[PRINCIPALS_KEY] = principals
+    install_routes(app, routes)
     install_routes(app, principal_routes)
 
 
