@@ -22,7 +22,7 @@ import threading
 import time
 from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
 
@@ -33,6 +33,7 @@ from dinkster_library.index_format import WRITES_SIDECAR_NAME as WRITES_SIDECAR_
 from dinkster_library.index_format import IgnoreRules, retain_missing_versions
 from dinkster_library.reading import wait_for_workflows
 from dinkster_store.primitives import lock_file, open_read, replace_file
+from dinkster_values.media_containers import transport_packet_size
 
 from .catalog import AssetCatalog, AssetEntry, FolderListing, validate_virtual_path
 from .identity import AssetError, is_digest
@@ -164,7 +165,17 @@ def _resolve_asset_from_sidecar(root: Path, digest: str) -> AssetResolution | No
     return None
 
 
-def _guess_media_type(path: Path) -> str:
+def _guess_media_type(path: Path, *, indexed: bool = False) -> str:
+    if path.suffix.lower() in {".ts", ".mts", ".m2ts"}:
+        # Index keys are not authorized paths until ref() verifies containment.
+        if not indexed:
+            try:
+                with open_read(path, "rb") as handle:
+                    if transport_packet_size(handle.read(65536)):
+                        return "video/mp2t"
+            except OSError:
+                pass
+        return "application/octet-stream"
     guessed, _ = mimetypes.guess_type(path.name)
     return guessed or "application/octet-stream"
 
@@ -193,6 +204,7 @@ class LocalAssetLibrary:
         if not self._root.is_dir():
             raise AssetError(f"asset library root is not a directory: {self._root}")
         self._root_writable = root_writable
+        self.excluded: frozenset[str] = frozenset()
         self._namespace = namespace
         self._index_path = Path(index_path) if index_path is not None else self._root / INDEX_NAME
         self._ignore = IgnoreRules(ignore)
@@ -207,6 +219,17 @@ class LocalAssetLibrary:
             for relative, row in self._load_index().items()
             if isinstance(row, Mapping)
         }
+        self._known_digests: set[str] = set()
+
+    def knows_digest(self, digest: str) -> bool:
+        """Recognize indexed identities without requiring live or matching bytes."""
+        with self._lock:
+            return digest in self._known_digests
+
+    def known_digests(self) -> frozenset[str]:
+        """Retain authority evidence when a host must discard byte resolution."""
+        with self._lock:
+            return frozenset(self._known_digests)
 
     @property
     def catalog(self) -> AssetCatalog:
@@ -372,6 +395,7 @@ class LocalAssetLibrary:
                 continue
         with self._lock:
             self._current_index = index
+            self._known_digests.update(paths)
             self._catalog = catalog
             self._paths_by_digest = paths
             self._resolutions_by_digest = resolutions
@@ -431,7 +455,7 @@ class LocalAssetLibrary:
             if path.suffix.lower() in PARTIAL_DOWNLOAD_EXTENSIONS:
                 continue
             relative = path.relative_to(self._root).as_posix()
-            if self._ignore.matches(relative, path.name):
+            if relative in self.excluded or self._ignore.matches(relative, path.name):
                 continue
             try:
                 stat = path.stat()
@@ -533,6 +557,7 @@ class LocalAssetLibrary:
             self._paths_by_digest = fresh_paths_by_digest
             self._resolutions_by_digest = fresh_resolutions_by_digest
             self._current_index = fresh_index
+            self._known_digests.update(fresh_paths_by_digest)
         report(force=True)
         for path, relative, stat in pending:
             wait_for_workflows(waiting_progress)
@@ -572,6 +597,7 @@ class LocalAssetLibrary:
         modified_at: float,
     ) -> None:
         with self._lock:
+            self._known_digests.add(digest)
             self._catalog.add(
                 AssetEntry(
                     virtual_path=f"{self._namespace}/{relative}",
@@ -599,6 +625,8 @@ class LocalAssetLibrary:
         """Verify and catalog one selected file without rescanning its directory."""
         if not self.can_persist_index:
             publish_index = None
+        if relative in self.excluded:
+            return None
         try:
             validate_virtual_path(relative)
             if any(part.startswith(".") for part in Path(relative).parts) or self._ignore.matches(
@@ -700,14 +728,20 @@ class LocalAssetLibrary:
             path = self._paths_by_digest.get(digest)
         if path is not None:
             return path
-        return _resolve_from_sidecar(self._root, digest)
+        path = _resolve_from_sidecar(self._root, digest)
+        return None if path and path.relative_to(self._root).as_posix() in self.excluded else path
 
     def resolve_asset(self, digest: str) -> AssetResolution | None:
         with self._lock:
             resolution = self._resolutions_by_digest.get(digest)
         if resolution is not None:
             return resolution
-        return _resolve_asset_from_sidecar(self._root, digest)
+        result = _resolve_asset_from_sidecar(self._root, digest)
+        return (
+            None
+            if result and result.path.relative_to(self._root).as_posix() in self.excluded
+            else result
+        )
 
     def digests(self) -> list[str]:
         """Every distinct identity this library holds (announcements)."""
@@ -729,11 +763,22 @@ class LocalAssetLibrary:
             raise AssetError(f"no asset cataloged at virtual path: {virtual_path!r}")
         return entry.ref(resolver=self)
 
+    def location_proof(self, relative: str, digest: str) -> AssetVerificationRecord | None:
+        if relative in self.excluded:
+            return None
+        with self._lock:
+            row = self._current_index.get(relative, {})
+        for candidate in (row, load_write_records(self._root).get(relative, {})):
+            proof = AssetVerificationRecord.from_json(digest, candidate.get("verification"))
+            if proof and not candidate.get("missing") and proof.matches(self._root / relative):
+                return proof
+        return None
+
     def refresh_writes(self) -> None:
         """Publish valid writer-sidecar rows into the live catalog."""
         for relative, row in load_write_records(self._root).items():
             path = self._root / relative
-            if self._ignore.matches(relative, path.name):
+            if relative in self.excluded or self._ignore.matches(relative, path.name):
                 continue
             try:
                 stat = path.stat()
@@ -805,7 +850,7 @@ class LocalAssetLibrary:
         return {
             str(key): val
             for key, val in cast("dict[object, object]", loaded).items()
-            if not self._ignore.matches(str(key), Path(str(key)).name)
+            if key not in self.excluded and not self._ignore.matches(str(key), Path(str(key)).name)
         }
 
     def _save_index(
@@ -897,7 +942,7 @@ class IndexedAssetResolver:
                         virtual_path=str(relative),
                         digest=digest,
                         size=size,
-                        media_type=_guess_media_type(Path(str(relative))),
+                        media_type=_guess_media_type(Path(str(relative)), indexed=True),
                         modified_at=mtime / 1_000_000_000,
                     )
 
@@ -919,6 +964,8 @@ class IndexedAssetResolver:
                 raise AssetError("indexed file changed; scan the mount before selection")
         except OSError as error:
             raise AssetError("indexed file is unavailable") from error
+        if entry.media_type == "application/octet-stream":
+            entry = replace(entry, media_type=_guess_media_type(path))
         return entry.ref(resolver=self)
 
     def refs(self) -> Iterable[AssetRef]:

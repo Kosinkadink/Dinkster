@@ -53,11 +53,13 @@ def probe_file(path: Path) -> dict[str, object]:
     try:
         with open_read(path, "rb") as handle:
             return probe_handle(handle)
+    except (ConnectionAbortedError, InterruptedError):
+        raise
     except OSError:
         return {"format": "unknown"}
 
 
-def probe_handle(handle: BinaryIO) -> dict[str, object]:
+def probe_handle(handle: BinaryIO, *, video_preview: bool = False) -> dict[str, object]:
     """Probe an already-open, seekable handle. The point of taking a handle:
     callers that verified a descriptor against a digest (integrity.py) can
     probe the PROVEN bytes instead of reopening a reboundable path. Same
@@ -91,10 +93,17 @@ def probe_handle(handle: BinaryIO) -> dict[str, object]:
 
     result: dict[str, object] = {"format": "media", "mediaType": media_type}
     try:
-        facts, reason = decoded_file_facts(handle, media_type)
+        if video_preview and media_type.startswith("video/"):
+            facts, reason = decoded_file_facts(handle, media_type, preview=True)
+            result["previewOnly"] = True
+        else:
+            facts, reason = decoded_file_facts(handle, media_type)
         result["facts"] = facts
         if reason is not None:
             result.update(reason)
+    except (ConnectionAbortedError, InterruptedError):
+        # A cancelled reader must never poison the immutable digest cache.
+        raise
     except Exception as error:  # noqa: BLE001 - codec failures are author diagnostics, not metadata failures
         result["facts"] = {}
         result["factsError"] = f"Cannot read file facts: {error}"
@@ -119,6 +128,7 @@ def probe_cached(
     with FileLock(root / f"{hex_digest}.lock"):
         effective_record = record if record is not None and record.matches(path) else None
         with open_verified(path, digest, effective_record) as handle:
+            metadata = None
             try:
                 with open_read(target, encoding="utf-8") as cached:
                     stored: object = json.load(cached)
@@ -127,16 +137,32 @@ def probe_cached(
             else:
                 if isinstance(stored, dict):
                     stored = cast(dict[str, object], stored)
-                    # Only unsupported rotation retains partial facts with an
-                    # error. Refresh old diagnostics without decoding successes
-                    # or ordinary codec failures, whose facts are empty.
-                    if not (
-                        stored.get("factsError")
-                        and stored.get("facts")
-                        and "factsErrorCode" not in stored
+                    facts = stored.get("facts")
+                    stale_gif = (
+                        stored.get("mediaType") == "image/gif"
+                        and isinstance(facts, dict)
+                        and cast(dict[str, object], facts).get("frames") not in (None, 0, 1)
+                        and "gifTiming" not in stored
+                    )
+                    if not stale_gif and not (
+                        stored.get("factsError") and facts and "factsErrorCode" not in stored
                     ):
-                        return stored
-            metadata = probe_handle(handle)
+                        if (
+                            not isinstance(facts, dict)
+                            or stored.get("mediaType") == "image/gif"
+                            or "unevenFrames" not in facts
+                            or "nativeClock" in facts
+                        ):
+                            return stored
+                        from dinkster_values.file_facts import add_video_clock
+
+                        try:
+                            add_video_clock(handle, cast(dict[str, int | float], facts))
+                        except (ValueError, OSError, ArithmeticError, KeyError, TypeError):
+                            return stored
+                        metadata = stored
+            if metadata is None:
+                metadata = probe_handle(handle)
         with NamedTemporaryFile(mode="w", encoding="utf-8", dir=root, delete=False) as pending:
             temporary = Path(pending.name)
             try:

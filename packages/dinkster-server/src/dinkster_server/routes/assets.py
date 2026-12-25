@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 from aiohttp import web
+from dinkster_assets import is_digest
 from dinkster_image_document import RENDER_PROFILE
 from dinkster_store.http_endpoints import Routes, StreamBody
 
@@ -12,6 +14,10 @@ routes = Routes("assets")
 record_routes = Routes("libraryRecords")
 selection_routes = Routes("assets")
 export_routes = Routes("assetExport")
+
+
+def trash_key(value: str) -> bool:
+    return re.fullmatch(r"trash:[a-z0-9][a-z0-9-]{0,63}:[0-9a-f]{32}", value) is not None
 
 
 @dataclass(frozen=True)
@@ -92,7 +98,10 @@ class ThumbnailQuery(ScopeQuery):
 @dataclass(frozen=True)
 class VideoQuery(ScopeQuery):
     frame: str | None = None
+    offset: str | None = None
+    quality: str | None = None
     edits: str | None = None
+    playback: str | None = None
 
 
 @dataclass(frozen=True)
@@ -118,6 +127,18 @@ class ImageScopeQuery:
 class RenderBody:
     selector: str = field(default="composite", metadata={"reject_null": True})
     profile: str = field(default=RENDER_PROFILE, metadata={"reject_null": True})
+
+
+@dataclass(frozen=True)
+class AccessBody:
+    scope: str
+    digests: list[str]
+
+    def __post_init__(self) -> None:
+        if len(self.digests) > 256 or len(set(self.digests)) != len(self.digests):
+            raise ValueError("digests must contain at most 256 unique digests")
+        if any(not trash_key(d) and (len(d) != 71 or not is_digest(d)) for d in self.digests):
+            raise ValueError("expected canonical blake3 digests or Trash media keys")
 
 
 @dataclass(frozen=True)
@@ -303,6 +324,19 @@ async def catalog(request: web.Request, *, query: CatalogQuery) -> web.Response:
     from ..library import handle_asset_catalog
 
     return await handle_asset_catalog(request, query)
+
+
+@routes.post(
+    "/api/assets/access",
+    audience={"frontend"},
+    capability="assets:read",
+    body=AccessBody,
+    strict=True,
+)
+async def access(request: web.Request, *, body: AccessBody) -> web.Response:
+    from ..library import handle_asset_access
+
+    return await handle_asset_access(request, body)
 
 
 @routes.get(

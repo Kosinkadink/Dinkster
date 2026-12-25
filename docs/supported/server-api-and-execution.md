@@ -1,5 +1,19 @@
 ## Server API and execution
 
+- People can move a verified current file in writable output or imports to
+  private, same-filesystem Trash without confirming. This includes uploads,
+  pasted frames and manually placed files. Remove from library hides a linked
+  path across scans without modifying the original. Operators can opt a writable
+  linked folder on the same filesystem into physical Trash. Undo uses Restore.
+  Agent grants remain limited to verified generated publications.
+  Restore requires an unoccupied original path. Removing a location does not
+  remove other copies or vault content, so disk use and workflow availability
+  depend on what remains.
+- Trash requires current asset read access and separate `assets:delete`,
+  `assets:restore` and `assets:purge` permissions for moving, restoring and
+  permanent deletion respectively. All three default off for agents. Empty
+  Trash deletes only confirmed item IDs. Operators set retention for new moves
+  (seven days by default, or Never); the running engine expires due items.
 - Supervisor, station and fleet ingress listeners reject unlisted, malformed,
   missing or duplicate HTTP Host headers with `421 host-not-allowed`, including
   WebSocket upgrades. Loopback IP literals and the configured listen hostname
@@ -122,6 +136,15 @@
 - String outputs have a lossless UTF-8 `text` rendition through `/api/values`.
   Long paths and documents can be read in full without the status descriptor's
   256-character inline preview limit. Retrieval retains job/scope authority.
+- VIDEO discovery can advertise `playback: original-or-preview-v1`. A result read
+  with that playback mode, `rendition=preview/pts-v1` and its exact `fingerprint`
+  streams an already-proven unchanged asset original, or renders the existing
+  bounded preview. Edits, composite values and missing private proof retain the
+  bounded path. Every range checks current result and source access, verifies the
+  opened source and uses no-store delivery. Discovery grants no source authority.
+  Ordinary preview limits remain 120 seconds, 1024-pixel edge and 32 MiB. Native
+  same-origin cookie playback and credential-preserving streaming bridges avoid
+  buffering originals; transports without either keep bounded preview/poster.
 - Library-backed completed-value renditions retain vault read ownership until
   rendering settles, including after request cancellation and before a source
   descriptor opens. Independent readers keep their own lifetime. This does not

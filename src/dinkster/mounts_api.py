@@ -32,9 +32,9 @@ shell survives a restart. Derived mounts (a ComfyUI
 install's own directories) are re-derived each boot: they never persist
 and cannot be deleted here - re-point the config instead.
 
-Every mutation and every finished scan publishes {"type":
-"mounts_changed"} non-droppable, the schema_changed pattern: a ping to
-refetch GET /api/mounts, never a diff.
+Every mutation and every finished scan publishes a non-droppable
+mounts_changed ping. Unchanged catalogs and startup discoveries advance
+progress without revoking access to already displayed files.
 
 folderSize is {status: "available", bytes: N, folder: "opaque identity"} or
 {status: "unavailable"}. It observes logical regular-file bytes in finished
@@ -88,13 +88,14 @@ from dinkster_assets.mounts import folder_failure_code
 from dinkster_assets.places import check_place_folder, count_place_files, place_mount_fits
 from dinkster_assets.resolution import MountMaterialization, ResolutionStore
 from dinkster_library import LibraryClient, LibraryError
+from dinkster_library.media import grant_change_id
 from dinkster_protocol import AssetFolderContext
 from dinkster_schema import core_logger
 from dinkster_server import STATE_KEY, decode_cursor, encode_cursor
 from dinkster_server.auth import principal_for, resolve_scope
 from dinkster_server.library import ASSET_GRANTS_KEY, LIBRARY_KEY, import_file, run_owned_thread
 from dinkster_server.lookups import announce_asset_kinds
-from dinkster_server.projects import PROJECTS_KEY, validate_project
+from dinkster_server.projects import PROJECTS_KEY, STARTUP_GRANTS_KEY, validate_project
 from dinkster_server.routes.mounts import (
     MOUNT_CONTROLS_KEY,
     AccessBody,
@@ -209,6 +210,7 @@ class MountService:
         self._tasks: set[asyncio.Task[None]] = set()
         self._queued_scans: set[str] = set()
         self._scan_retries: set[str] = set()
+        self._startup_pending: set[str] = set()
         self._resolution_store: ResolutionStore | None = None
         self._resolution_scopes: tuple[str, ...] = ()
         self.projects = ProjectFolders(
@@ -260,7 +262,9 @@ class MountService:
     def copy_settings(self, *, refresh: bool = True) -> MountTable:
         if refresh:
             self.refresh_grants()
-        table = MountTable(output_mount=self.settings_table.output_mount)
+        table = MountTable(
+            output_mount=self.settings_table.output_mount, private_root=self.table.private_root
+        )
         for row in self.settings_table.descriptors():
             mount_id = str(row["id"])
             mount = self.settings_table.get(mount_id)
@@ -318,6 +322,20 @@ class MountService:
 
     def invalidate_mounts_cache(self) -> None:
         self._mounts_list_cache.clear()
+
+    def trash_grant(self, project: str, mount: str) -> MountDef | None:
+        self.refresh_grants()
+        if mount not in self.project_context(project).mounts:
+            return None
+        grant = self.settings_table.get(mount)
+        if (
+            grant is None
+            or grant != self.table.get(mount)
+            or self.table.source(mount) != "config"
+            or self.table.kind(mount).startswith("model/")
+        ):
+            return None
+        return grant
 
     def has_active_scans(self) -> bool:
         return any(row["state"] in ("pending", "scanning") for row in self.table.descriptors())
@@ -674,6 +692,8 @@ class MountService:
             announced_progress = (0, False)
             mount = self.table.get(mount_id)
             store = app.get(ASSET_GRANTS_KEY)
+            startup = pending_only and mount_id in self._startup_pending
+            startup_grants = app.get(STARTUP_GRANTS_KEY) if startup else None
             granted: set[str] = set()
 
             def publish_progress(progress: AssetScanProgress) -> None:
@@ -702,10 +722,27 @@ class MountService:
                     pass  # the hashing thread may outlive server shutdown
 
             def admit_progress(progress: AssetScanProgress) -> None:
-                if progress.files_done and store is not None and self.table.get(mount_id) is mount:
+                if (
+                    progress.files_done
+                    and store is not None
+                    and mount is not None
+                    and self.table.get(mount_id) is mount
+                ):
                     for entry in self.table.entries(mount_id):
                         if entry.digest not in granted:
-                            store.grant_asset("local", entry.digest, entry.ref(resolver=self.table))
+                            # The relay may see the commit before grant_asset returns.
+                            change = grant_change_id("local", entry.digest, "asset/file")
+                            tracked = startup_grants is not None and change in startup_grants
+                            if startup_grants is not None and not tracked:
+                                startup_grants.add(change)
+                            created = store.grant_asset(
+                                "local",
+                                entry.digest,
+                                entry.ref(resolver=self.table),
+                                mount=(mount_id, str(mount.path.absolute())),
+                            )
+                            if startup_grants is not None and not tracked and not created:
+                                startup_grants.discard(change)
                             granted.add(entry.digest)
                 publish_progress(progress)
 
@@ -717,24 +754,41 @@ class MountService:
                 assert helper is not None
                 self._scan_index(helper.sync, root, output, report)
 
-            scan_task: asyncio.Task[int] | None = None
-            try:
-                scan_task = asyncio.create_task(
-                    asyncio.to_thread(
-                        self.table.scan,
-                        mount_id,
-                        on_progress=admit_progress,
-                        progress_interval=_SCAN_PROGRESS_INTERVAL,
-                        scan_index=scan_index if helper is not None else None,
-                    )
+            def scan_catalog() -> tuple[int, bool]:
+                # Compare before the first progress update replaces the live index.
+                # A count alone misses replacements, renames and new missing records.
+                entries = self.table.entries(mount_id)
+                missing = () if startup else self.table.missing_entries(mount_id)
+                count = self.table.scan(
+                    mount_id,
+                    on_progress=admit_progress,
+                    progress_interval=_SCAN_PROGRESS_INTERVAL,
+                    scan_index=scan_index if helper is not None else None,
                 )
+                current = self.table.entries(mount_id)
+                if startup:
+                    # A partial index can also grant reads before the final refresh.
+                    if granted and not granted.issubset(e.digest for e in current):
+                        return count, True
+                    # Restore excludes files changed offline. Only losing a live
+                    # path/digest can revoke a read made since reconnect. The
+                    # final observation covers new files and missing history.
+                    if not entries or entries == current:
+                        return count, False
+                    live = {entry.virtual_path: entry.digest for entry in current}
+                    return count, any(live.get(e.virtual_path) != e.digest for e in entries)
+                return count, entries != current or missing != self.table.missing_entries(mount_id)
+
+            scan_task: asyncio.Task[tuple[int, bool]] | None = None
+            try:
+                scan_task = asyncio.create_task(asyncio.to_thread(scan_catalog))
                 while not scan_task.done():
                     done, _ = await asyncio.wait({scan_task}, timeout=_SCAN_PROGRESS_INTERVAL)
                     if not done:
                         progress = self.table.scan_progress(mount_id)
                         if progress is not None:
                             publish_progress(progress)
-                count = await scan_task
+                count, invalidate = await scan_task
             except asyncio.CancelledError:
                 if scan_task is not None:
                     scan_task.add_done_callback(
@@ -746,7 +800,7 @@ class MountService:
             except Exception as exc:  # noqa: BLE001 - recorded on the row
                 _log.warning("mount %s scan failed: %s", mount_id, exc)
                 self.refresh_resolution_store()
-                self.publish(app, mount_ids=(mount_id,))
+                self.publish(app, mount_ids=(mount_id,), catalog_only=True)
                 return
             _log.info(
                 "mount %s: %d entr%s cataloged",
@@ -755,7 +809,10 @@ class MountService:
                 "y" if count == 1 else "ies",
             )
             self.refresh_resolution_store()
-            self.publish(app, mount_ids=(mount_id,))
+            if invalidate:
+                self.publish(app, mount_ids=(mount_id,), catalog_only=True)
+            else:
+                self.publish(app, progress_only=True)
 
     def scan_soon(self, app: web.Application, mount_id: str, *, pending_only: bool = False) -> None:
         """Queue a scan behind whatever is already scanning (POST path)."""
@@ -786,9 +843,28 @@ class MountService:
         async with self._scan_lock:
             await asyncio.to_thread(self.table.restore_indexes)
             self.refresh_resolution_store()
-            self.publish(app, progress_only=True)
-        for mount_id in self.table.pending():
-            await self.scan(app, mount_id, pending_only=True)
+            pending = self.table.pending()
+            # Lookups may have read the empty catalog before index restoration.
+            restored = (str(row["id"]) for row in self.table.descriptors() if row.get("entryCount"))
+            self.publish(app, mount_ids=restored, progress_only=True)
+            # A mounts listing can queue the same pending scans ahead of this loop.
+            self._startup_pending = set(pending)
+        try:
+            for mount_id in pending:
+                await self.scan(app, mount_id, pending_only=True)
+        finally:
+            self._startup_pending.clear()
+            if STARTUP_GRANTS_KEY in app:
+                app[STARTUP_GRANTS_KEY].clear()
+        if pending:
+            self.publish(app, mount_ids=pending, progress_only=True)
+            # Locations require ready mounts even for restored entries. Discover
+            # them once without retiring positive availability or in-flight bytes.
+            app[STATE_KEY].hub.publish(
+                {"type": "library_changed", "kinds": ["observation"]},
+                client_id=None,
+                droppable=False,
+            )
 
     async def close(self) -> None:
         """Cancel and await queued POST-path scans so shutdown never
@@ -812,6 +888,7 @@ class MountService:
         mount_ids: Iterable[str] = (),
         kinds: Iterable[str] = (),
         progress_only: bool = False,
+        catalog_only: bool = False,
     ) -> None:
         """Announce that GET /api/mounts changed - a ping, never a diff.
 
@@ -820,6 +897,8 @@ class MountService:
         Progress does not revoke authority or retire pending file reads."""
         self.invalidate_mounts_cache()
         event = {"type": "mounts_changed", **({"progressOnly": True} if progress_only else {})}
+        if catalog_only:
+            event["catalogOnly"] = True
         app[STATE_KEY].hub.publish(event, client_id=None, droppable=False)
         changed = set(kinds)
         for mount_id in mount_ids:
@@ -1208,7 +1287,13 @@ async def handle_mount_resolve_path(request: web.Request, body: ResolvePathBody)
                 return respond(refused)
             store = request.app.get(ASSET_GRANTS_KEY)
             if store is not None and body.scope == "local":
-                await run_owned_thread(lambda: store.grant_asset("local", ref.digest, ref))
+                mount = grants[mount_id]
+                assert mount is not None
+                await run_owned_thread(
+                    lambda: store.grant_asset(
+                        "local", ref.digest, ref, mount=(mount_id, str(mount.path.absolute()))
+                    )
+                )
             service.refresh_resolution_store()
             service.publish(request.app, mount_ids=(mount_id,))
             return respond({"status": "resolved", "asset": ref.to_wire()})
@@ -1908,8 +1993,20 @@ async def handle_mount_retry(request: web.Request, params: MountParams) -> web.R
 
 
 def add_mount_routes(app: web.Application, service: MountService) -> None:
+    from dinkster_server.routes import trash
+
     app[MOUNTS_KEY] = service
     add_model_settings_routes(app, service)
+    if LIBRARY_KEY in app and app[LIBRARY_KEY].trash is not None:
+
+        async def changed(mount: str | None) -> None:
+            if mount is not None:
+                await service.scan(app, mount)
+            service.publish(app, mount_ids=(mount,) if mount else ())
+
+        app[trash.CHANGED] = changed
+        app.cleanup_ctx.append(trash.lifetime)
+        install_routes(app, trash.routes)
     app[MOUNT_CONTROLS_KEY] = MountControls(
         list=handle_mounts_list,
         locations=handle_mount_locations,
