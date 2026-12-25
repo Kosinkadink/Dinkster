@@ -162,6 +162,7 @@ def components(tmp_path, monkeypatch):
 def test_editor_compiler_only_installs_and_rebuilds_without_engine_change(components, tmp_path):
     from dinkster_supervisor.environment_history import capture_software
     from dinkster_supervisor.environment_restore_plan import missing_inputs
+    from dinkster_supervisor.environment_update import review_update
 
     mirror, store, release, base, base_path, engine, initial, updated, proof = components
     before = {path.name: path.read_bytes() for path in release.iterdir()}
@@ -227,6 +228,29 @@ def test_editor_compiler_only_installs_and_rebuilds_without_engine_change(compon
         assert compiler["registry"] == updated[1]["url"]
         snapshot = capture_software(installed, inspect_wheel_tags=False)
         assert missing_inputs(snapshot, store, offline=True) == []
+    root = tmp_path / "project"
+    (root / "current").write_text("2\n", encoding="ascii")
+    (root / "store").write_text(str(store))
+    (root / "environment.json").write_bytes(canonical_json({"channel": "stable"}))
+    approvals = []
+    for catalog in (selected, first):
+        review = review_update(
+            root,
+            catalog,
+            base["variant"],
+            (str(mirror),),
+            inputs={"retainedLibraries": {}},
+            base=base,
+            base_id=base["id"],
+        )
+        rows = {row["kind"]: row for row in cast("list[dict[str, Any]]", review["components"])}
+        assert not rows["engine"]["changed"]
+        for kind in ("editor", "compiler"):
+            assert rows[kind]["current"]["version"] == "0.1.2"
+            assert rows[kind]["target"]["version"] == ("0.1.2" if catalog is selected else "0.1.1")
+            assert rows[kind]["downgrade"] is (catalog is first)
+        approvals.append(review["approval"])
+    assert approvals[0] != approvals[1]
     assert {path.name: path.read_bytes() for path in release.iterdir()} == before
     assert (mirror / "channels/nightly.json").read_bytes() == channel_json(initial, "nightly")
 

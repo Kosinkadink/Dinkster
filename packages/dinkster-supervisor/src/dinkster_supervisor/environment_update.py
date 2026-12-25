@@ -11,7 +11,7 @@ from packaging.utils import parse_wheel_filename
 from packaging.version import InvalidVersion, Version
 
 from .environment_artifacts import EnvironmentCatalog
-from .environment_frontend import select_frontend
+from .environment_frontend import select_compiler, select_frontend
 from .environment_history import is_software_metadata
 from .environment_state import (
     EnvironmentError,
@@ -62,6 +62,14 @@ def review_update(
     if "dinkster-frontend" in retained_libraries:
         frontend = cast("dict[str, object]", retained_libraries["dinkster-frontend"]["wheel"])
     previous_frontend = select_frontend(old_engine)
+    previous_compiler: dict[str, object] = {}
+    compiler = select_compiler(catalog.engine, catalog.document)
+    if compiler is None:
+        locks = cast("dict[str, dict[str, object]]", catalog.engine.get("dependencies", {}))
+        locked = cast("list[dict[str, object]]", locks.get(variant, {}).get("wheels", []))
+        compiler = next((row for row in locked if row.get("name") == "dinkster-workflow"), None)
+    if "dinkster-workflow" in retained_libraries:
+        compiler = cast("dict[str, object]", retained_libraries["dinkster-workflow"]["wheel"])
     retained: dict[str, str] = {}
     for name, _expected in generation.files:
         if is_software_metadata(name):
@@ -73,6 +81,8 @@ def review_update(
             name, version, _, _ = parse_wheel_filename(cast("str", wheel["filename"]))
             if name == "dinkster-frontend":
                 previous_frontend = {"version": str(version), "sha256": wheel["sha256"]}
+            elif name == "dinkster-workflow":
+                previous_compiler = {"version": str(version), "sha256": wheel["sha256"]}
     components: list[dict[str, object]] = []
 
     def component(
@@ -123,6 +133,15 @@ def review_update(
         (frontend or {}).get("version"),
         (frontend or {}).get("sha256"),
     )
+    if compiler or previous_compiler:
+        component(
+            "compiler",
+            "dinkster-workflow",
+            previous_compiler.get("version"),
+            previous_compiler.get("sha256"),
+            (compiler or {}).get("version"),
+            (compiler or {}).get("sha256"),
+        )
     tools = cast("dict[str, object]", catalog.document.get("tools", {}))
     tools_version = None
     reference = None
