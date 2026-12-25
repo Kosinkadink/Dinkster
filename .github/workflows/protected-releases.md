@@ -2,6 +2,8 @@
 
 Keep `PROTECTED_STABLE` and `PROTECTED_NIGHTLY` unset until the trust migration is complete. A workflow file on the default branch enables discovery; only the matching protected branch can publish. The scheduler on the default branch dispatches `nightly.yml` on `release/nightly`. It has no signing or storage access.
 
+The engine and editor release checks on `main` are build-only. Their artifacts do not authorize promotion. Before enabling either protected path, migrate the source checks and producer identities together, verify fresh attestations from the intended sources, and rehearse the signed selection and rollback. Do not restore push publishers or treat historical workflow reruns as current approvals.
+
 ## Selective Stable release requirements
 
 Stable must be available on demand at any hour, independently of Nightly. The paired workflow below supports full releases only: it requires both development heads and three increasing versions. Do not use it to ship a selected model fix when those heads contain unrelated work.
@@ -36,7 +38,7 @@ Promise no early disclosure, not visibility everywhere at the target second. Sch
 5. Restrict `release-stable-github` to `release/stable`. Set `RELEASE_APP_ID` and secret `RELEASE_APP_PRIVATE_KEY` for an app installed only on Dinkster and Dinkster-Frontend with contents write and permission to create protected final tags. Set repository variable `STABLE_OWNER_ID` to the numeric release owner's GitHub ID. Use no tag-triggered publication for these releases.
 6. Configure PyPI trusted publishers for `Kosinkadink/Dinkster`, workflow `stable.yml`, on `release/stable` only. Use environment `pypi` for dinkster and `pypi-PROJECT` for dinkster-api, dinkster-engine, dinkster-supervisor, dinkster-frontend and dinkster-workflow. Restrict those environments before granting OIDC trust. Retire the previous publisher identities during the approved switchover. Nightly requires no PyPI upload permissions.
 7. After the last current-path publication, disable old publishers in both repositories. Remove the Dinkster repository secrets `DINKSTER_CHANNEL_SIGNING_KEY`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` used by `release.yml` and `release-tools.yml`. Independently restrict and rotate the R2 pair used by Dinkster-Environments `bases.yml`; matching names do not prove matching credentials. Revoke obsolete access at the provider after testing the replacement. Never disable a dependency base publisher without arranging its replacement.
-8. Qualify signed clean installs, forward updates and wrong-channel rejection with the new native tools and matching Desktop pin before advertising the new origin. Enable `PROTECTED_STABLE=enabled` on Frontend before Dinkster. Enable `PROTECTED_NIGHTLY=enabled` only after the new origin is ready. `NIGHTLY_BOOTSTRAP=enabled` permits an absent initial pointer only; clear it immediately after first readback.
+8. Qualify signed clean installs, forward updates and wrong-channel rejection with the new native tools and matching Desktop pin before advertising the new origin. Only Dinkster consumes `PROTECTED_STABLE` and `PROTECTED_NIGHTLY`. Enable each separately after approval. `NIGHTLY_BOOTSTRAP=enabled` permits an absent initial pointer only; clear it immediately after first readback.
 
 ## Release and recovery
 

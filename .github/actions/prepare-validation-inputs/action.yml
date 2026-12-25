@@ -5,7 +5,7 @@ inputs:
     description: Read-only dinkster-evidence deploy key
     required: true
   coverage:
-    description: Fetch pinned upstream inputs and historical report for coverage tests
+    description: Fetch pinned upstream inputs for coverage tests
     default: "true"
 runs:
   using: composite
@@ -41,14 +41,7 @@ runs:
         echo "DINKSTER_ROOT=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
     - if: inputs.coverage == 'true'
       shell: bash
-      env:
-        GIT_CONFIG_COUNT: "2"
-        GIT_CONFIG_KEY_0: url.https://x-access-token:${{ github.token }}@github.com/Kosinkadink/Dinkster.insteadOf
-        GIT_CONFIG_VALUE_0: https://github.com/Kosinkadink/Dinkster
-        GIT_CONFIG_KEY_1: credential.helper
-        GIT_CONFIG_VALUE_1: ""
       run: |
-        git fetch --quiet --depth=1 origin fd02ae351d2ba3eb84f5a68cb89fe208a7365ae3
         git init --quiet .coverage-inputs/workflow_templates
         git -C .coverage-inputs/workflow_templates remote add origin https://github.com/Comfy-Org/workflow_templates.git
         git -C .coverage-inputs/workflow_templates config core.sparseCheckout true
