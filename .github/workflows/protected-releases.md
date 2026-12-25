@@ -2,6 +2,16 @@
 
 Keep `PROTECTED_STABLE` and `PROTECTED_NIGHTLY` unset until the trust migration is complete. A workflow file on the default branch enables discovery; only the matching protected branch can publish. The scheduler on the default branch dispatches `nightly.yml` on `release/nightly`. It has no signing or storage access.
 
+## Selective Stable release requirements
+
+Stable must be available on demand at any hour, independently of Nightly. The paired workflow below supports full releases only: it requires both development heads and three increasing versions. Do not use it to ship a selected model fix when those heads contain unrelated work.
+
+1. Prepare the selected changes against the authenticated Stable source and dependency pins. Bind the reviewed source trees, changes, exact artifacts and predecessor digest before approval. Never fill a missing dependency from Nightly or a moving branch.
+2. Show the owner which packages change, which companions must ship with them and why, and which Stable artifacts will be reused by digest. Include model inference pins and any separately published node packs. Stop if a required companion is outside the approved set. Keep the engine/API version constraints and engine/tools source checks until replacement compatibility checks are verified.
+3. Use one owner approval for that exact selection. Publish only changed artifacts, preserve unchanged identities and advance Stable last. Stop on predecessor drift. Recovery must reuse the same selection.
+
+Before enabling selective releases, rehearse a model fix with an unrelated development change in the same repository. Verify the fix on clean install and upgrade, prove the unrelated change is absent, and compare all unchanged artifact digests and the Nightly pointer. Reject an incompatible omitted companion, a stale approval and an unselected dependency change before any upload.
+
 ## One-time configuration
 
 1. Protect `release/stable` and `release/nightly` independently. Require reviewed changes and passing checks, block deletion, force-push and bypass, and restrict updates to release maintainers. Restrict each GitHub environment below to its one branch, excluding all tags. Never place a credential in a main-only or unrestricted environment.
