@@ -1046,7 +1046,22 @@ def test_desktop_restart_requires_owner_and_freezes_both_listeners(
             assert (
                 await client.post(prefix + "commit", headers=headers, json=finish)
             ).status == 409
-            assert (await client.post("/supervisor/shutdown", headers=headers)).status == 200
+            assert (await second.post("/supervisor/shutdown", headers=headers)).status == 409
+            await client.session.close()
+            async with asyncio.timeout(3):
+                while home.desktop_update.frozen:
+                    await asyncio.sleep(0.01)
+            assert (
+                await second.post(prefix + "commit", headers=headers, json=finish)
+            ).status == 409
+            body["attempt"] = "c"
+            retry = await (await second.post(prefix + "prepare", headers=headers, json=body)).json()
+            assert retry["state"] == "prepared" and retry["epoch"] > finish["epoch"]
+            finish = {key: retry[key] for key in ("protocol", "attempt", "epoch", "token")}
+            assert (
+                await second.post(prefix + "commit", headers=headers, json=finish)
+            ).status == 200
+            assert (await second.post("/supervisor/shutdown", headers=headers)).status == 200
 
     asyncio.run(scenario())
 

@@ -53,7 +53,11 @@ class DesktopUpdate:
 
     @property
     def frozen(self) -> bool:
-        return self.state in {"preparing", "prepared", "committing", "stopped", "aborting"}
+        if self.state == "stopped":
+            # Only the original connection can finish the handoff. Once lost,
+            # keep the stop receipt readable but allow a fresh preparation.
+            return self.connection is not None and not self.connection.is_closing()
+        return self.state in {"preparing", "prepared", "committing", "aborting"}
 
     def status(self) -> dict[str, object]:
         return {

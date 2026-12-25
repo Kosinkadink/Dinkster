@@ -2614,14 +2614,15 @@ def create_home_app(
             "/supervisor/desktop-update/"
         ):
             return await handler(request)
-        if update.frozen:
+        if request.path == "/supervisor/shutdown" and "X-Dinkster-Desktop-Owner" in request.headers:
             if (
-                update.state == "stopped"
-                and request.path == "/supervisor/shutdown"
-                and update.authorized(request)
-                and request.transport is update.connection
+                update.state != "stopped"
+                or not update.authorized(request)
+                or request.transport is not update.connection
             ):
-                return await handler(request)
+                return web.json_response({"error": "invalid-attempt"}, status=409)
+            return await handler(request)
+        if update.frozen:
             if (
                 update.state != "prepared"
                 or request.path.startswith("/supervisor/")
