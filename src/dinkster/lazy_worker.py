@@ -6,7 +6,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
-from dinkster_protocol import Invocation, InvocationResult, OnInvocationEvent
+from dinkster_protocol import Invocation, InvocationResult, OnInvocationEvent, dispatch_timing
 from dinkster_values import TypeRegistry
 from dinkster_workers.catalog import (
     CatalogTypes,
@@ -192,9 +192,18 @@ class LazyWorker:
             return self._worker
         # A failed first start stays failed. A worker that died after adoption
         # gets one replacement attempt per call; concurrent callers share it.
-        if self._activation is None or (self.died and self._activation.done()):
+        began = self._activation is None or (self.died and self._activation.done())
+        if began:
             self._activation = asyncio.create_task(self._activate())
-        return await asyncio.shield(self._activation)
+        assert self._activation is not None
+        # `began` tells the caller that started the activation from one that joined it.
+        with dispatch_timing.wait(
+            "lazy_worker.ensure_started",
+            pack=self.pack,
+            began=began,
+            awaits=dispatch_timing.task_of(self._activation),
+        ):
+            return await asyncio.shield(self._activation)
 
     def validate_source(self) -> None:
         if source_digest(self._manifest) != self.catalog.source:
@@ -220,9 +229,12 @@ class LazyWorker:
         try:
             if self._check_execution is not None:
                 self._check_execution()
-            self.validate_source()
-            worker = await self._start()
-            self.adopt(worker)
+            with dispatch_timing.work("lazy_worker.validate_source", pack=self.pack):
+                self.validate_source()
+            with dispatch_timing.wait("lazy_worker.start", pack=self.pack):
+                worker = await self._start()
+            with dispatch_timing.work("lazy_worker.adopt", pack=self.pack):
+                self.adopt(worker)
             return worker
         except BaseException as error:
             if isinstance(error, WorkerProtocolMismatch) and type(error.protocol) is int:
