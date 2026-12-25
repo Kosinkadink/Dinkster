@@ -4100,15 +4100,13 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Stream
         return _rendition_problem(404, "rendition_unavailable", "rendition source is unavailable")
     document_rendition = library is not None and _mime == IMAGE_DOCUMENT_MEDIA_TYPE
     not_modified = any(tag.value in (etag_value, "*") for tag in (request.if_none_match or ()))
+    cache_headers = {
+        "ETag": f'"{etag_value}"',
+        "Cache-Control": cache_control,
+        "Vary": "Authorization",
+    }
     if not_modified and not document_rendition and not playback:
-        return web.Response(
-            status=304,
-            headers={
-                "ETag": f'"{etag_value}"',
-                "Cache-Control": cache_control,
-                "Vary": "Authorization",
-            },
-        )
+        return web.Response(status=304, headers=cache_headers)
     image_thumbnail = value.type_id == IMAGE_TYPE and spec.kind == "thumbnail"
     cacheable_thumbnail = not document_rendition and (
         image_thumbnail or spec.kind in ("png", "frame", "poster")
@@ -4328,21 +4326,12 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Stream
             },
         )
     if not_modified:
-        return web.Response(
-            status=304,
-            headers={
-                "ETag": f'"{etag_value}"',
-                "Cache-Control": cache_control,
-                "Vary": "Authorization",
-            },
-        )
+        return web.Response(status=304, headers=cache_headers)
     return web.Response(
         body=media_body(request, rendition.data),
         content_type=rendition.mime,
         headers={
-            "ETag": f'"{etag_value}"',
-            "Cache-Control": cache_control,
-            "Vary": "Authorization",
+            **cache_headers,
             "X-Dinkster-Type-Id": value.type_id,
             "X-Dinkster-Fingerprint": value.fingerprint,
             "X-Dinkster-Rendition": rendition.kind,
