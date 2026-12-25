@@ -2500,6 +2500,70 @@ def test_unverified_supervisor_exit_does_not_prove_idle(tmp_path: Path, live: bo
         start_engine(tmp_path, 1, "main", record["port"])
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_abandoned_supervisor_requires_a_different_boot_on_the_same_machine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy: bool
+) -> None:
+    from uuid import uuid4
+
+    from dinkster_supervisor import environment_process
+    from dinkster_supervisor.environment_runtime import generation_runtime_reason
+
+    make_generation(tmp_path)
+    runtime = tmp_path / "runtime/1"
+    lifecycle = runtime / "main.process" / hashlib.sha256(b"original").hexdigest()
+    port = free_port()
+    prepare_process(lifecycle, "original")
+    with environment_process.process_lifetime(lifecycle, "original"):
+        # Exit without publishing child cleanup. The PID may have been reused.
+        (runtime / "main.json").write_text(
+            json.dumps(
+                {
+                    "name": "main",
+                    "generation": 1,
+                    "port": port,
+                    "gpus": ["2"],
+                    "instance": "original",
+                    "shutdownToken": "private",
+                    "pid": os.getpid(),
+                    "state": "starting",
+                    "url": f"http://127.0.0.1:{port}",
+                }
+            )
+        )
+    receipt = lifecycle / "state.json"
+    if legacy:
+        document = json.loads(receipt.read_text())
+        del document["bootId"], document["machineDigest"]
+        document["updatedAt"] = 1
+        receipt.write_text(json.dumps(document))
+    original = receipt.read_bytes()
+    with pytest.raises(EnvironmentError, match="Recorded this boot" if legacy else "refusing"):
+        stop_engine(tmp_path, "main")
+    with pytest.raises(EnvironmentError, match="cannot verify"):
+        require_idle(tmp_path)
+    with pytest.raises(EnvironmentError, match="ambiguous"):
+        engine_assignments(tmp_path, 1)
+    current = environment_process._boot_identity()
+    reboot = current | {"bootId": str(uuid4())}
+    monkeypatch.setattr(environment_process, "_boot_identity", lambda: reboot)
+    reboot["machineDigest"] = "0" * 64
+    assert engine_status(tmp_path)[0]["state"] == "failed"
+    reboot["machineDigest"] = current["machineDigest"]
+    if legacy:
+        receipt.write_bytes(original + b"\n")
+        assert engine_status(tmp_path)[0]["state"] == "failed"
+        receipt.write_bytes(original)
+    assert engine_status(tmp_path)[0]["state"] == "stopped"
+    assert engine_assignments(tmp_path, 1) == [
+        {"name": "main", "port": port, "gpus": ["2"], "running": False, "sandboxPacks": False}
+    ]
+    require_idle(tmp_path)
+    stop_engine(tmp_path, "main")
+    assert generation_runtime_reason(tmp_path, 1) is None
+    assert receipt.read_bytes() == original
+
+
 def test_status_reports_failed_when_supervisor_disconnects_before_response(tmp_path: Path) -> None:
     make_generation(tmp_path)
     runtime = tmp_path / "runtime/1"

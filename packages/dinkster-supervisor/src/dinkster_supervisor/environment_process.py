@@ -2,15 +2,67 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
+import sys
 import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
+from uuid import UUID
 
+from dinkster_store.primitives import lock_file, read_text
 from filelock import FileLock
 
-from .environment_state import EnvironmentError, read_document, write_document, writer_lock
+from .environment_state import (
+    EnvironmentError,
+    content_digest,
+    read_document,
+    write_document,
+    writer_lock,
+)
+
+
+def _boot_identity() -> dict[str, str]:
+    """Use the kernel's boot session, independent of wall-clock adjustments."""
+    try:
+        if sys.platform == "linux":
+            boot = UUID(read_text(Path("/proc/sys/kernel/random/boot_id"), "ascii").strip())
+            machine = UUID(read_text(Path("/etc/machine-id"), "ascii").strip())
+        elif sys.platform == "darwin":
+            import ctypes
+
+            value = ctypes.create_string_buffer(37)
+            size = ctypes.c_size_t(len(value))
+            libc = ctypes.CDLL(None)
+            if libc.sysctlbyname(b"kern.bootsessionuuid", value, ctypes.byref(size), None, 0):
+                return {}
+            boot = UUID(value.value.decode("ascii"))
+            host = ctypes.create_string_buffer(16)
+            if libc.gethostuuid(host, (ctypes.c_long * 2)(1, 0)):
+                return {}
+            machine = UUID(bytes=host.raw)
+        elif sys.platform == "win32":
+            import ctypes
+            import winreg
+
+            # SystemBootEnvironmentInformation starts with the BootIdentifier GUID.
+            info = ctypes.create_string_buffer(32)
+            if ctypes.WinDLL("ntdll").NtQuerySystemInformation(90, info, len(info), None):
+                return {}
+            boot = UUID(bytes_le=info.raw[:16])
+            with winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography"
+            ) as key:
+                machine = UUID(winreg.QueryValueEx(key, "MachineGuid")[0])
+        else:
+            return {}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {}
+    if not boot.int or not machine.int:
+        return {}
+    host_id = hashlib.sha256(b"dinkster.supervisor\0" + machine.bytes).hexdigest()
+    return {"bootId": str(boot), "machineDigest": host_id}
 
 
 def prepare_process(directory: Path, instance: str) -> None:
@@ -39,7 +91,67 @@ def process_state(directory: Path, instance: str, *, pid: int = 0) -> str:
         or (state == "stopped" and pid not in {0, recorded_pid})
     ):
         raise EnvironmentError("invalid supervisor lifecycle record")
-    return str(document["state"])
+    if state not in {"running", "pending"} or pid not in {0, recorded_pid}:
+        return state
+    evidence = document
+    if "bootId" not in document and "machineDigest" not in document:
+        observation = directory / "boot-observation.json"
+        if not observation.is_file() or observation.is_symlink():
+            return state
+        evidence = read_document(observation)
+        if evidence.get("receiptDigest") != content_digest(directory / "state.json"):
+            return state
+    recorded = evidence.get("bootId")
+    if not isinstance(recorded, str):
+        return state
+    try:
+        boot = UUID(recorded)
+    except ValueError:
+        return state
+    current = _boot_identity()
+    if (
+        not current
+        or not boot.int
+        or str(boot) != recorded
+        or current["machineDigest"] != evidence.get("machineDigest")
+        or current["bootId"] == recorded
+    ):
+        return state
+    # A pending launch has no children and process_lifetime refuses to claim it.
+    if state == "pending":
+        return "previous-boot"
+    # A held lifetime lock contradicts restart evidence.
+    try:
+        with lock_file(directory / ".lock", existing=True, timeout=0):
+            return "previous-boot" if process_document(directory) == document else state
+    except OSError:
+        return state
+
+
+def observe_legacy_process(directory: Path, instance: str, pid: int) -> bool:
+    """Only a confirmed stop may establish a baseline for an older launch."""
+    with writer_lock(directory):
+        document = process_document(directory)
+        if (
+            document.get("instance") != instance
+            or document.get("state") != "running"
+            or pid not in (0, document.get("pid"))
+            or "bootId" in document
+            or "machineDigest" in document
+            or not (identity := _boot_identity())
+        ):
+            return False
+        observation = directory / "boot-observation.json"
+        if observation.is_symlink() or observation.is_junction():
+            raise EnvironmentError("boot observation must not be linked")
+        expected: dict[str, object] = {
+            **identity,
+            "receiptDigest": content_digest(directory / "state.json"),
+        }
+        if observation.exists():
+            return read_document(observation) == expected
+        write_document(observation, expected)
+        return True
 
 
 def _write(
@@ -52,6 +164,7 @@ def _write(
                 "instance": instance,
                 "state": state,
                 "pid": pid,
+                **_boot_identity(),
                 "descendantsStopped": descendants,
                 "updatedAt": time.time(),
             },
