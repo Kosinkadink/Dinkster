@@ -42,6 +42,78 @@ from dinkster_video_runtime import (
 from tests.async_scenarios import run_scenario
 
 
+@pytest.mark.parametrize(
+    "delays", [(None, None, None, None), (0, 0, 0, 0), (200, None, 40, None), (10, 40, 200, 500)]
+)
+def test_gif_effective_timing_agrees_for_facts_trim_execution_and_preview(
+    delays: tuple[int | None, ...],
+    tmp_path: Path,
+) -> None:
+    import re
+
+    from dinkster_api.v1 import open_image_components
+    from dinkster_values.file_facts import decoded_file_facts
+    from dinkster_values.video_probe import probe_video
+    from dinkster_video_runtime.renditions import render_preview
+    from PIL import Image
+
+    frames = [Image.new("RGB", (32, 16), color) for color in ("red", "green", "blue", "yellow")]
+    encoded = io.BytesIO()
+    frames[0].save(
+        encoded,
+        format="GIF",
+        save_all=True,
+        append_images=frames[1:],
+        duration=[delay or 100 for delay in delays],
+    )
+    extensions = iter(delays)
+
+    def keep_control(match: re.Match[bytes]) -> bytes:
+        delay = next(extensions)
+        if delay is None:
+            return b""
+        control = bytearray(match.group())
+        struct.pack_into("<H", control, 4, delay // 10)
+        return bytes(control)
+
+    data = re.sub(rb"\x21\xf9\x04.{4}\x00", keep_control, encoded.getvalue(), flags=re.DOTALL)
+    effective = [Fraction(delay if delay else 100, 1000) for delay in delays]
+    times = [sum(effective[:index], Fraction(0)) for index in range(4)]
+    duration = sum(effective, Fraction(0))
+    facts, metadata = decoded_file_facts(io.BytesIO(data), "image/gif")
+    assert facts["duration"] == float(duration)
+    assert facts["fps"] == float(4 / duration)
+    assert metadata == {
+        "gifTiming": {"fallbackFrames": sum(not delay for delay in delays), "fallbackDelayMs": 100}
+    }
+    value = video_from_source(data)
+    assert effective_video_facts(value)["duration"] == duration
+    decoded = list(iter_video_pixels(value))
+    assert [time for time, _ in decoded] == times
+    for (_, pixels), channel in zip(decoded[:3], (0, 1, 2), strict=True):
+        assert pixels[0, 0, channel] > pixels[0, 0, (channel + 1) % 3]
+    expected_pixels = np.stack([pixels for _, pixels in decoded])
+    for deferred in (False, True):
+        np.testing.assert_array_equal(
+            image_input(disassemble_video(value, deferred=deferred)["images"]), expected_pixels
+        )
+    vault = AssetVault(tmp_path / "assets")
+    digest = digest_bytes(data)
+    with vault.writer(digest) as writer:
+        writer.write(data)
+        writer.commit()
+    asset = AssetRef(digest, "animation.gif", len(data), resolver=vault)
+    with open_image_components(asset) as components:
+        assert len(list(components)) == 4
+    trimmed = edit_video(value, {"trim": {"start_time": times[1], "duration": sum(effective[1:3])}})
+    selected = list(iter_video_pixels(trimmed))
+    assert [time for time, _ in selected] == [Fraction(0), effective[1]]
+    np.testing.assert_array_equal(selected[0][1], decoded[1][1])
+    np.testing.assert_array_equal(selected[1][1], decoded[2][1])
+    preview = render_preview(value)
+    assert probe_video(preview)["duration"] == duration
+
+
 def _source(
     *,
     depth: int = 8,
@@ -91,6 +163,43 @@ def _packets(data: bytes) -> list[bytes]:
     with av.open(io.BytesIO(data), mode="r") as source:
         packets = [bytes(p) for p in source.demux(video=0) if p.size]
     return packets
+
+
+@pytest.mark.parametrize("fit", ["stretch", "crop", "pad"])
+def test_selected_temporal_crop_keeps_spatial_order_and_pixels(fit: str) -> None:
+    from dinkster_video_runtime.runtime import select_video_pixels
+
+    source = video_from_source(_source(patterned=True))
+    reference = assemble_video(
+        np.stack([pixels for _, pixels in iter_video_pixels(source)]), fps=10
+    )
+    crop = {"crop": {"x": 3, "y": 5, "width": 41, "height": 21}}
+    scale = {"scale": {"width": 28, "height": 26, "fit": fit}}
+    for spatial in ([crop], [crop, scale], [scale, crop]):
+        values = [source, reference]
+        for edit in (
+            {"frames": {"start_frame": 2, "frame_count": 15}},
+            *spatial,
+            {"frames": {"start_frame": 1, "pick": {"kind": "every-nth", "nth": 3}}},
+            {"trim": {"start_time": Fraction(1, 10)}},
+        ):
+            values = [edit_video(value, edit) for value in values]
+        value, reference_value = values
+        expected = list(iter_video_pixels(reference_value))
+        actual = list(iter_video_pixels(value))
+        assert [t for t, _ in actual] == [t for t, _ in expected]
+        np.testing.assert_array_equal(
+            np.stack([pixels for _, pixels in actual]), np.stack([pixels for _, pixels in expected])
+        )
+        for index in (0, len(expected) // 2, len(expected) - 1):
+            selected = select_video_pixels(value, index, None)
+            assert selected is not None
+            assert selected[:2] == (index, expected[index][0])
+            np.testing.assert_array_equal(selected[2], expected[index][1])
+            by_time = select_video_pixels(value, None, expected[index][0])
+            assert by_time is not None
+            assert by_time[:2] == selected[:2]
+            np.testing.assert_array_equal(by_time[2], expected[index][1])
 
 
 def test_edited_source_extraction_reads_bounded_windows(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -404,7 +513,11 @@ def test_cancelled_frame_read_closes_source_and_does_not_poison_next_read() -> N
     source = Source()
     value = video_from_source(source)
     source.cancel_on_open = True
-    with media_work(stopped), pytest.raises((ConnectionAbortedError, RenditionUnavailable)):
+    with (
+        media_work(stopped),
+        media_work(Event()),
+        pytest.raises((ConnectionAbortedError, RenditionUnavailable)),
+    ):
         render_frame(value, {"frame": "17"})
     assert stopped.is_set()
     assert handles and all(handle.closed for handle in handles)
@@ -476,6 +589,7 @@ def test_gif_holds_disposal_and_alpha_survive_scrubbing_and_sampling() -> None:
 
 
 def test_frame_rendition_selects_real_vfr_pictures_and_presentation_times() -> None:
+    from dinkster_values.registry import InvalidRenditionRequest
     from PIL import Image
 
     encoded = io.BytesIO()
@@ -502,25 +616,48 @@ def test_frame_rendition_selects_real_vfr_pictures_and_presentation_times() -> N
     value = registry.wrap(VIDEO_TYPE, video_from_source(encoded.getvalue()))
     spec = next(item for item in registry.renditions_of(VIDEO_TYPE) if item.kind == "frame")
     # These fall on both sides of irregular frame boundaries; average FPS is not an oracle.
-    for selector, expected in (
-        ("0s", 0),
-        ("0.079s", 0),
-        ("0.08s", 1),
-        ("0.30s", 1),
-        ("0.31s", 2),
-        ("0.7s", 3),
-        ("4", 4),
-        ("5", 4),
-        ("5s", 4),
+    for selector, offset, expected in (
+        ("0s", 0, 0),
+        ("0.079s", 0, 0),
+        ("0.08s", 0, 1),
+        ("0.30s", 0, 1),
+        ("0.31s", 0, 2),
+        ("0.7s", 0, 3),
+        ("4", 0, 4),
+        ("5s", 0, 4),
+        ("0.30s", 1, 2),
+        ("0.31s", -1, 1),
+        ("0.31s", 2, 4),
+        ("0.7s", -3, 0),
+        ("5s", -1, 3),
+        ("0", -1, 0),
+        ("4", 1, 4),
+        ("1", 2, 3),
+        ("4", -2, 2),
     ):
         rendition = registry.render(
-            value, "frame", spec.normalize_parameters({"frame": selector}, value.meta.entries)
+            value,
+            "frame",
+            spec.normalize_parameters(
+                {"frame": selector, "offset": str(offset)}, value.meta.entries
+            ),
         )
-        assert rendition.frame_index == expected
+        # A timestamp seek proves a picture and PTS, not an absolute ordinal.
+        assert rendition.frame_index == (None if selector == "5s" else expected)
         assert rendition.frame_time == ticks[expected] / 1000
         with Image.open(io.BytesIO(rendition.data)) as image:
             assert image.size == (1024, 31)
             assert image.getpixel((512, 15)) == colors[expected]
+
+    for selector, offset in (("5", "0"), ("5", "-1"), ("-1", "1"), ("0", "1.5")):
+        with pytest.raises(InvalidRenditionRequest):
+            registry.render(
+                value,
+                "frame",
+                spec.normalize_parameters(
+                    {"frame": selector, "offset": offset}, value.meta.entries
+                ),
+            )
 
     edited = registry.wrap(
         VIDEO_TYPE,
@@ -530,6 +667,11 @@ def test_frame_rendition_selects_real_vfr_pictures_and_presentation_times() -> N
     assert (selected.frame_index, selected.frame_time) == (1, 0.23)
     with Image.open(io.BytesIO(selected.data)) as image:
         assert image.getpixel((512, 15)) == colors[2]
+    inspected = registry.render(edited, "source-frame", {"frame": "1"})
+    assert (inspected.frame_index, inspected.frame_time) == (1, 0.23)
+    with Image.open(io.BytesIO(inspected.data)) as image:
+        assert image.size == (1056, 32)
+        assert image.getpixel((1055, 31)) == colors[2]
 
     between_frames = registry.wrap(
         VIDEO_TYPE,
@@ -1048,10 +1190,43 @@ def test_non_packet_aligned_trim_transcodes_without_snapping() -> None:
     assert np.max(np.abs(images[:, 0, 0, 0] - np.arange(2, 6) * 10 / 255)) < 0.02
 
 
+def test_fractional_float_trim_frame_origin_preserves_real_offsets() -> None:
+    from dinkster_video_runtime.renditions import render_frame
+
+    pixels = np.zeros((43, 4, 32, 3), dtype=np.uint8)
+    pixels[40, :, :, 0] = 255
+    encoded = io.BytesIO()
+    with av.open(encoded, "w", format="mp4") as opened:
+        output = cast(Any, opened)
+        stream = output.add_stream("libx264", rate=12)
+        stream.width, stream.height, stream.pix_fmt = 32, 4, "yuv420p"
+        stream.codec_context.thread_count = 1
+        for index, array in enumerate(pixels):
+            frame = av.VideoFrame.from_ndarray(array, format="rgb24")
+            frame.pts, frame.time_base = index, Fraction(1, 12)
+            for packet in stream.encode(frame):
+                output.mux(packet)
+        for packet in stream.encode():
+            output.mux(packet)
+    source = video_from_source(encoded.getvalue())
+    boundary = Fraction(40, 12)
+    for start in (40 / 12, 40 / 12 - 1e-6, 40 / 12 + 1e-6):
+        trimmed = edit_video(source, {"trim": {"start_time": start}})
+        expected = Fraction(0) if start == float(boundary) else boundary - Fraction(str(start))
+        rendition = render_frame(trimmed, {"frame": "0"})
+        assert rendition.frame_index == 0
+        assert rendition.frame_time == float(max(0, expected))
+        frames = list(iter_video_pixels(trimmed))
+        assert frames[0][0] == expected
+        assert frames[0][1][0, 0, 0] > 0.9
+        assert frames[1][0] == Fraction(41, 12) - Fraction(str(start))
+
+
 @pytest.mark.parametrize("first", [0, 4])
 @pytest.mark.parametrize("origin", [0, 2])
 def test_fractional_encoded_trim_uses_half_open_stream_ticks(first: int, origin: int) -> None:
     from dinkster_video_runtime import iter_video_pixels
+    from dinkster_video_runtime.renditions import render_frame, render_source_frame
 
     rate = Fraction(30000, 1001)
     pixels = (np.arange(7 * 4 * 32 * 3).reshape(7, 4, 32, 3) % 251).astype(np.uint8)
@@ -1086,6 +1261,12 @@ def test_fractional_encoded_trim_uses_half_open_stream_ticks(first: int, origin:
     np.testing.assert_array_equal(np.stack([array for _, array in frames]), expected)
     source_ticks = [0, 33, 67] if first == 0 else [133, 167, 200]
     assert [time for time, _ in frames] == [Fraction(tick, 1000) - start for tick in source_ticks]
+    # The opening picture can straddle the cut. Public clip time begins at
+    # zero while execution retains its negative PTS and exact later offsets.
+    for render in (render_frame, render_source_frame):
+        for selector in ("0", "0s"):
+            picture = render(trimmed, {"frame": selector})
+            assert (picture.frame_index, picture.frame_time) == (0, 0.0)
     decoded = disassemble_video(trimmed)
     np.testing.assert_array_equal(image_input(decoded["images"]), expected)
     assert decoded["duration"] == float(selected_duration)

@@ -45,7 +45,19 @@ def test_upright_image_and_animation(tmp_path: Path) -> None:
         "frames": 3,
         "duration": pytest.approx(0.6),
         "fps": pytest.approx(5),
+        "unevenFrames": 2,
     }
+    digest = digest_bytes(path.read_bytes())
+    cache = tmp_path / "metadata"
+    probe_cached(path, digest, cache)
+    (entry,) = cache.rglob("*.json")
+    entry.write_text(
+        json.dumps({"format": "media", "mediaType": "image/gif", "facts": {"frames": 3}})
+    )
+    refreshed = probe_cached(path, digest, cache)
+    assert refreshed["facts"] == probe_file(path)["facts"]
+    assert refreshed["gifTiming"] == {"fallbackFrames": 0, "fallbackDelayMs": 100}
+    assert probe_cached(path, digest, cache) == refreshed
 
 
 def test_video_exact_frames_and_audio_duration(
@@ -69,6 +81,7 @@ def test_video_exact_frames_and_audio_duration(
     facts, _ = decoded_file_facts(io.BytesIO(uneven.getvalue()), "video/x-matroska")
     assert facts["frames"] == 5 and facts["tickRate"] == 1000.0
     assert cast(int, facts["unevenFrames"]) > 0
+    assert facts["nativeClock"] == 0
     # Evenly timed at 24000/1001 fps on millisecond ticks counts as even: the
     # rate is recovered from its decimal before frames are placed.
     even = io.BytesIO()
@@ -137,6 +150,7 @@ def test_video_exact_frames_and_audio_duration(
         "tickRate": 12800.0,
         "startTime": 0.0,
         "unevenFrames": 0,
+        "nativeClock": 1,
     }
     assert matrix_start is not None
     for a, b, c, d in ((0, 65536, -65536, 0), (-65536, 0, 0, -65536)):
@@ -154,6 +168,7 @@ def test_video_exact_frames_and_audio_duration(
             "tickRate": 12800.0,
             "startTime": 0.0,
             "unevenFrames": 0,
+            "nativeClock": 1,
         }
     struct.pack_into(">9i", data, matrix_start, 46341, -46341, 0, 46341, 46341, 0, 0, 0, 1 << 30)
     path.write_bytes(data)
@@ -183,6 +198,7 @@ def test_video_exact_frames_and_audio_duration(
         "tickRate": 12800.0,
         "startTime": 0.0,
         "unevenFrames": 0,
+        "nativeClock": 1,
     }
     assert metadata["factsErrorCode"] == "unsupported_rotation"
     assert metadata["factsErrorParams"] == {"degrees": 45.0}
@@ -206,6 +222,26 @@ def test_video_exact_frames_and_audio_duration(
     assert probe_file(path)["facts"] == {"duration": pytest.approx(0.3)}
     path.write_text("not media", encoding="ascii")
     assert probe_file(path) == {"format": "unknown"}
+
+
+@pytest.mark.parametrize(("samples", "eligible"), [(4800, 1), (9600, 0)])
+def test_native_clock_requires_matching_audio_span(samples: int, eligible: int) -> None:
+    buffer = io.BytesIO()
+    with av.open(buffer, "w", format="mp4") as opened:
+        output = cast(Any, opened)
+        video = output.add_stream("libx264", rate=10)
+        video.width, video.height = 32, 16
+        audio = output.add_stream("aac", rate=48000)
+        audio.layout = "mono"
+        image = av.VideoFrame.from_ndarray(np.zeros((16, 32, 3), np.uint8), format="rgb24")
+        sound = av.AudioFrame.from_ndarray(np.zeros((1, samples), np.int16), "s16", "mono")
+        sound.sample_rate = 48000
+        sound.pts = image.pts = 0
+        for stream, frame in ((video, image), (audio, sound)):
+            for packet in (*stream.encode(frame), *stream.encode()):
+                output.mux(packet)
+    facts, _ = decoded_file_facts(io.BytesIO(buffer.getvalue()), "video/mp4")
+    assert facts["nativeClock"] == eligible
 
 
 def test_concurrent_and_later_reads_share_decoded_answer(
@@ -265,3 +301,31 @@ def test_damaged_probe_cache_is_recomputed(tmp_path: Path, damaged: bytes) -> No
 
     assert metadata["facts"] == {"width": 19, "height": 11, "frames": 1}
     assert json.loads(entry.read_text("utf-8")) == metadata
+
+
+def test_cancelled_gif_classification_does_not_cache_unknown_facts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster_values import media_work
+
+    path = tmp_path / "animation.gif"
+    Image.new("RGB", (19, 11), "blue").save(path, format="GIF")
+    digest = digest_bytes(path.read_bytes())
+    cache = tmp_path / "metadata"
+    stopped = threading.Event()
+    original = media_work.check_media_work
+    calls = 0
+
+    def cancel_during_classification() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            stopped.set()
+        original()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(media_work, "check_media_work", cancel_during_classification)
+        with media_work.media_work(stopped), pytest.raises(ConnectionAbortedError):
+            probe_cached(path, digest, cache)
+    assert not list(cache.rglob("*.json"))
+    assert probe_cached(path, digest, cache)["facts"] == {"width": 19, "height": 11, "frames": 1}
