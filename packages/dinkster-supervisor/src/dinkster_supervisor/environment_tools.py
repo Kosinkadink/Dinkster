@@ -23,8 +23,9 @@ from filelock import FileLock
 from packaging.version import InvalidVersion, Version
 
 from .environment_archives import extract_tools
-from .environment_artifacts import artifact_rows, parse_metadata
+from .environment_artifacts import artifact_rows, discover_manifest, parse_metadata
 from .environment_channel_signatures import verify_channel
+from .environment_components import validate_component_compatibility
 from .environment_downloads import fetch_artifact, read_metadata
 from .environment_state import (
     Channel,
@@ -122,6 +123,7 @@ def library_command(
     manifest: dict[str, object],
     *,
     sources: dict[str, object] | None = None,
+    expected_tools: dict[str, object] | None = None,
     acquire: bool = True,
     library: str | None = None,
 ) -> list[str]:
@@ -142,8 +144,34 @@ def library_command(
     if library is None:
         assert root is not None
         library = library_root(root)
+    selected_channel = (sources or {}).get("channel")
+    explicit: dict[str, object] | None = (
+        {**tools_reference(cast("dict[str, object]", selected_channel)["tools"])}
+        if isinstance(selected_channel, dict) and "tools" in selected_channel
+        else None
+    )
+    if (
+        explicit is not None
+        and expected_tools is not None
+        and explicit != tools_reference(expected_tools)
+    ):
+        raise EnvironmentError("Tools proposal changed; review a new update plan")
+
+    def selected(helper: _Helper) -> bool:
+        if not helper.supports(required, needed):
+            return False
+        if explicit is None:
+            return True
+        assert root is not None
+        pointer = root / "library-tools.json"
+        return (
+            Path(helper.command[0]).is_relative_to(root / "tools")
+            and pointer.is_file()
+            and read_document(pointer).get("sha256") == explicit["sha256"]
+        )
+
     installed = _installed_helper(root, library)
-    if installed.supports(required, needed):
+    if selected(installed):
         return installed.command
     if not acquire or root is None:
         if installed.code < installed.minimum:
@@ -177,11 +205,15 @@ def library_command(
     tools.mkdir(parents=True, exist_ok=True)
     with FileLock(tools / ".update.lock"):
         installed = _installed_helper(root, library)
-        if installed.supports(required, needed):
+        if selected(installed):
             return installed.command
         try:
             row = acquire_tools(
-                tuple(cast("list[str]", mirrors)), cast("str", channel), tools, download=True
+                tuple(cast("list[str]", mirrors)),
+                cast("str", channel),
+                tools,
+                download=True,
+                expected=explicit if explicit is not None else expected_tools,
             )
         except (OSError, ValueError, HTTPException) as error:
             raise EnvironmentError(
@@ -215,7 +247,10 @@ def library_command(
             )
         if candidate.code < max(1, candidate.minimum, installed.minimum, installed.code):
             raise EnvironmentError("New library helper cannot preserve the required library code")
-        write_document(root / "library-tools.json", {"directory": directory.name})
+        write_document(
+            root / "library-tools.json",
+            {"directory": directory.name, "sha256": row["manifestSha256"]},
+        )
         return candidate.command
 
 
@@ -245,6 +280,23 @@ def validate_tools_manifest(data: bytes, sha256: str) -> dict[str, object]:
         row["size"] == 0 for row in rows
     ):
         raise EnvironmentError("tools manifest must contain all three native archives")
+    return manifest
+
+
+def validate_tools_selection(
+    engine: dict[str, object], data: bytes, channel: dict[str, object]
+) -> dict[str, object]:
+    """Keep same-source tools unless the signed selection authorizes compatibility."""
+    reference = tools_reference(channel.get("tools"))
+    manifest = validate_tools_manifest(data, reference["sha256"])
+    if reference["label"] != f"{manifest['label']}-{reference['sha256'][:8]}":
+        raise EnvironmentError("tools manifest identity differs from channel")
+    if manifest["commit"] != engine["commit"]:
+        if "componentCompatibility" not in channel:
+            raise EnvironmentError("Channel tools and engine must come from the same commit")
+        validate_component_compatibility(
+            engine, channel, "tools", reference["sha256"], version=cast("str", manifest["version"])
+        )
     return manifest
 
 
@@ -300,7 +352,12 @@ def tools_reference(value: object) -> dict[str, str]:
 
 
 def acquire_tools(
-    mirrors: tuple[str, ...], channel_name: str, destination: Path, *, download: bool
+    mirrors: tuple[str, ...],
+    channel_name: str,
+    destination: Path,
+    *,
+    download: bool,
+    expected: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Resolve native tools independently of engine/base payloads, then verify transport."""
     if channel_name not in {"nightly", "stable"}:
@@ -325,11 +382,12 @@ def acquire_tools(
     if channel is None:
         raise EnvironmentError("no mirror supplied a valid trusted channel")
     reference = tools_reference(document.get("tools"))
+    if expected is not None and reference != tools_reference(expected):
+        raise EnvironmentError("Tools proposal changed; review a new update plan")
     data = read_metadata(reference["release"], "tools-manifest.json")
-    manifest = validate_tools_manifest(data, reference["sha256"])
-    label = f"{manifest['label']}-{reference['sha256'][:8]}"
-    if label != reference["label"]:
-        raise EnvironmentError("tools manifest identity differs from channel")
+    engine, _, _ = discover_manifest(channel.engine_locations, mirrors, channel.engine_release)
+    manifest = validate_tools_selection(engine, data, document)
+    label = reference["label"]
     sources = (reference["release"],)
     row = next(
         (row for row in artifact_rows(manifest.get("artifacts"), "name") if row["name"] == name),
@@ -347,4 +405,10 @@ def acquire_tools(
     archive = directory / name
     if download:
         fetch_artifact(sources, name, archive, cast("str", row["sha256"]), cast("int", row["size"]))
-    return {"label": directory.name, "release": sources[0], "archive": str(archive), **row}
+    return {
+        "label": directory.name,
+        "release": sources[0],
+        "archive": str(archive),
+        "manifestSha256": reference["sha256"],
+        **row,
+    }

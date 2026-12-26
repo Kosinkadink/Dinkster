@@ -455,6 +455,7 @@ def _start_engine(
         "gpus": list(gpus),
         "instance": instance,
         "shutdownToken": token,
+        "homeOwner": os.environ.pop("DINKSTER_LAUNCHING_HOME", None),
         "pid": 0,
         "url": url,
         "state": "starting",
@@ -492,14 +493,11 @@ def _start_engine(
         environment["DINKSTER_LIBRARY_MOVE"] = json.dumps(library_move)
         with LibraryClient(library_path, command=helper, environment=environment):
             pass
-    from .environment_stores import installation_environment_ids
-
     environment["DINKSTER_ENGINE_IDENTITY"] = json.dumps(
         {
             "environment": identity,
             "snapshot": str(generation),
             "identityVersion": 1,
-            "installationEnvironments": sorted(installation_environment_ids(root)),
         }
     )
     manifest = target / "engine-manifest.json"
@@ -685,7 +683,9 @@ def _startup_failure(
     )
 
 
-def stop_engine(root: Path, name: str, *, generation: int | None = None) -> None:
+def stop_engine(
+    root: Path, name: str, *, generation: int | None = None, collect: bool = True
+) -> None:
     """Stop only the supervisor whose live status proves its recorded identity."""
     if (context := installation_context(root)) is not None:
         context.call(root, "stop", name, generation)
@@ -761,7 +761,8 @@ def stop_engine(root: Path, name: str, *, generation: int | None = None) -> None
             _write_record(root, name, inspected)
             from .environment_collection import automatic_generation_collection
 
-            automatic_generation_collection(root)
+            if collect:
+                automatic_generation_collection(root)
             return
         time.sleep(_POLL_INTERVAL)
     raise EnvironmentError("authenticated supervisor did not stop")
@@ -982,6 +983,44 @@ def record_stopped_engine(
                 "sandboxPacks": sandbox_packs,
             },
         )
+
+
+def desktop_engines(root: Path, owner: str) -> list[dict[str, object]]:
+    """Identify only this Home's verified, live assignments under the writer lock."""
+    if installation_context(root) is not None:
+        raise EnvironmentError("Stop the WSL engine before restarting Desktop.")
+    engines: list[dict[str, object]] = []
+    for path in sorted((root / "runtime").glob("*/*.json")):
+        record = _inspect(_parse_record(path))
+        if record["state"] == "stopped":
+            continue
+        if (
+            record.get("homeOwner") != owner
+            or record["state"] != "ready"
+            or not _identity_matches(record)
+            or not record.get("_engineInstance")
+            or record["generation"] != read_current(root)
+        ):
+            raise EnvironmentError("Cannot prove ownership of every running engine.")
+        engines.append(record)
+    return engines
+
+
+def desktop_admission(record: dict[str, object], lease: str, *, reserve: bool) -> None:
+    result = _request(
+        cast("str", record["url"]) + "/api/queue/update",
+        method="POST",
+        headers={
+            "X-Dinkster-Instance": cast("str", record["instance"]),
+            "X-Dinkster-Shutdown-Token": cast("str", record["shutdownToken"]),
+            "X-Dinkster-Update-Lease": lease,
+            "X-Dinkster-Update-Action": "reserve" if reserve else "release",
+            "X-Dinkster-Update-Engine": cast("str", record["_engineInstance"]),
+        },
+        listener=record.get("publicListener"),
+    )
+    if result != {"reserved": reserve}:
+        raise EnvironmentError("The engine did not confirm update admission.")
 
 
 def require_idle(root: Path) -> None:
@@ -1405,11 +1444,12 @@ def _request(
     for handler in (
         HTTPHandler(),
         HTTPDefaultErrorHandler(),
-        HTTPRedirectHandler(),
         HTTPErrorProcessor(),
         UnknownHandler(),
     ):
         opener.add_handler(handler)
+    if not headers:
+        opener.add_handler(HTTPRedirectHandler())
     try:
         with opener.open(request, timeout=2) as response:
             return json.loads(response.read().decode("utf-8"))

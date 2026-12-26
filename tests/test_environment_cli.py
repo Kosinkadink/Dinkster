@@ -3535,6 +3535,7 @@ def test_incompatible_published_dependency_refuses_before_project_mutation(
     if operation == "update":
         _generation(root, 1)
         (root / "current").write_bytes(b"1\n")
+        (root / "store").write_text(str(store) + "\n")
         (root / "environment.json").write_bytes(
             _json(
                 {
@@ -3569,7 +3570,7 @@ def test_incompatible_published_dependency_refuses_before_project_mutation(
         for path in root.rglob("*")
         if path.is_file() and path.name != ".lock"
     } == before
-    assert not (root / "store").exists()
+    assert (root / "store").exists() == (operation == "update")
     assert not list((root / "journal").glob("*.json"))
     assert not (store / "projects.json").exists()
     assert not (tmp_path / "user-data/dinkster/stores.json").exists()
@@ -3911,6 +3912,112 @@ def test_channel_update_refuses_local_generation_before_reading_channel(tmp_path
     assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == before
 
 
+def test_channel_switch_requires_exact_review_and_preserves_selection_on_changed_feed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster_library import LibraryClient
+    from dinkster_supervisor.environment_runtime import stop_engine
+
+    from tests.fixtures.environments.build import build
+
+    for variable in ("XDG_DATA_HOME", "LOCALAPPDATA"):
+        monkeypatch.setenv(variable, str(tmp_path / "account"))
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("DINKSTER_LIBRARY_ROOT", str(tmp_path / "library"))
+    fixture = build(tmp_path / "fixture", "fixture-cpu", free_port())
+    mirror = Path(fixture["mirror"])
+    nightly = read_channel(mirror / "channels/nightly.json")
+    label = "2026-12-25-0.0.19-" + "a" * 8
+    release = "https://example.invalid/tools/" + label
+    nightly["tools"] = {
+        "manifest": release + "/tools-manifest.json",
+        "release": release,
+        "label": label,
+        "sha256": "a" * 64,
+    }
+    (mirror / "channels/nightly.json").write_bytes(_channel_json(nightly))
+    stable = {**nightly, "channel": "stable"}
+    (mirror / "channels/stable.json").write_bytes(_channel_json(stable, "stable"))
+    root = tmp_path / "installation"
+    code, installed = _run(
+        root,
+        "setup",
+        "--channel",
+        "stable",
+        "--mirror",
+        str(mirror),
+        "--variant",
+        "fixture-cpu",
+        "--data",
+        str(tmp_path / "store"),
+        "--port",
+        str(free_port()),
+        "--yes",
+    )
+    assert code == 0, installed
+    try:
+        stop_engine(root, "main")
+        with LibraryClient(tmp_path / "library") as helper:
+            helper.call("projects.list")
+        before = (root / "environment.json").read_bytes()
+        code, refused = _run(root, "update", "--channel", "nightly", "--yes")
+        assert code == 1 and "--approve" in refused["error"], refused
+        code, preview = _run(root, "update", "--channel", "nightly", "--plan")
+        assert code == 0, preview
+        assert preview["sourceChannel"] == "stable" and preview["channelChanged"]
+        assert not preview["stale"]
+        assert preview["downloadBytes"] is None
+        assert preview["channelReference"] == {
+            "channel": "nightly",
+            "mirrors": [str(mirror)],
+            "path": "channels/nightly.json",
+            "sha256": hashlib.sha256((mirror / "channels/nightly.json").read_bytes()).hexdigest(),
+        }
+        tools_offer = next(row for row in preview["components"] if row["kind"] == "tools")
+        assert tools_offer["target"]["digest"] == "a" * 64
+        assert tools_offer["reference"] == nightly["tools"]
+        assert tools_offer["current"] is None and not tools_offer["currentVerified"]
+        assert not tools_offer["changed"] and not tools_offer["inScope"]
+        assert [(p["id"], p["fallback"]) for p in preview["impact"]["projects"]] == [
+            ("default", True)
+        ]
+        with LibraryClient(tmp_path / "library") as helper:
+            helper.call("projects.patch", id="default", revision=1, patch={"name": "Film"})
+        code, refused = _run(
+            root, "update", "--channel", "nightly", "--approve", preview["approval"], "--yes"
+        )
+        assert code == 1 and refused["errorCode"] == "plan-changed", refused
+        code, preview = _run(root, "update", "--channel", "nightly", "--plan")
+        assert code == 0 and preview["impact"]["projects"][0]["name"] == "Film", preview
+        changed = {**nightly, "minimumDesktopVersion": "99.0.0"}
+        (mirror / "channels/nightly.json").write_bytes(_channel_json(changed))
+        code, refused_desktop = _run(
+            root, "update", "--channel", "nightly", "--desktop-version", "0.2.9", "--plan"
+        )
+        assert code == 1 and "Desktop 99.0.0" in refused_desktop["error"], refused_desktop
+        code, refused = _run(
+            root, "update", "--channel", "nightly", "--approve", preview["approval"], "--yes"
+        )
+        assert code == 1 and refused["errorCode"] == "plan-changed", refused
+        assert (root / "current").read_text().strip() == "1"
+        assert (root / "environment.json").read_bytes() == before
+        (mirror / "channels/nightly.json").write_bytes(_channel_json(nightly))
+        code, applied = _run(
+            root, "update", "--channel", "nightly", "--approve", preview["approval"], "--yes"
+        )
+        assert code == 0 and applied["status"] == "applied", applied
+        assert json.loads((root / "environment.json").read_bytes())["channel"] == "nightly"
+        code, reverse = _run(root, "update", "--channel", "stable", "--plan")
+        assert code == 0 and reverse["sourceChannel"] == "nightly", reverse
+        code, restored = _run(
+            root, "update", "--channel", "stable", "--approve", reverse["approval"], "--yes"
+        )
+        assert code == 0 and restored["status"] == "applied", restored
+        assert json.loads((root / "environment.json").read_bytes())["channel"] == "stable"
+    finally:
+        stop_engine(root, "main")
+
+
 def test_from_scratch_plan_never_reads_release_hosts_or_creates_root(tmp_path: Path):
     root = tmp_path / "prospective"
     source = Path(__file__).resolve().parents[1]
@@ -4103,6 +4210,7 @@ def test_project_selection_preflights_without_running_or_inventing_a_run(
         (root / "environment.json").write_text(json.dumps(settings))
         (root / "environment-id").write_text(identity + "\n")
     source, target = roots
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "machine-a"))
     for operation in ("project-get", "project-check"):
         code, read = _run(source, operation, "film")
         assert code == 0, read
@@ -4112,35 +4220,41 @@ def test_project_selection_preflights_without_running_or_inventing_a_run(
     assert code == 0 and plan["project"] == original and plan["status"] == "planned", plan
     code, selected = _run(source, "project-select", "film", "--revision", "1", "--yes")
     assert code == 0 and selected["status"] == "applied", selected
-    project = selected["project"]
-    assert project["environment"] == {"id": "a" * 32, "lastSnapshot": None, "lastRunAt": None}
+    assert selected["project"] == original
+    assert selected["preferredEnvironmentId"] == "a" * 32
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "machine-b"))
+    assert _run(target, "project-get", "film")[1]["preferredEnvironmentId"] is None
     with LibraryClient(library) as helper:
         project = helper.call(
             "projects.patch",
             id="film",
-            revision=2,
-            patch={"environment": {"lastSnapshot": "7", "lastRunAt": "2026-11-19T20:00:00Z"}},
+            revision=1,
+            patch={
+                "name": "Edited on B",
+                "environment": {
+                    "id": "a" * 32,
+                    "lastSnapshot": "7",
+                    "lastRunAt": "2026-11-19T20:00:00Z",
+                },
+            },
         )["project"]
-    assert (
-        _run(source, "project-select", "film", "--revision", "3", "--yes")[1]["project"] == project
-    )
-    assert _run(target, "project-check", "film")[0] == 1
-    assert _run(target, "project-select", "film", "--revision", "1", "--yes")[0] == 1
-    code, planned = _run(target, "project-select", "film", "--revision", "3", "--plan")
-    assert code == 0 and planned["project"] == project, planned
-    code, moved = _run(target, "project-select", "film", "--revision", "3", "--yes")
-    assert code == 0, moved
-    assert moved["project"]["environment"] == {
-        "id": "b" * 32,
-        "lastSnapshot": None,
-        "lastRunAt": None,
-    }
-    assert _run(source, "project-check", "film")[0] == 1
     assert _run(target, "project-check", "film")[0] == 0
+    assert _run(target, "project-select", "film", "--revision", "1", "--yes")[0] == 1
+    code, planned = _run(target, "project-select", "film", "--revision", "2", "--plan")
+    assert code == 0 and planned["project"] == project, planned
+    assert planned["preferredEnvironmentId"] is None
+    code, moved = _run(target, "project-select", "film", "--revision", "2", "--yes")
+    assert code == 0, moved
+    assert moved["project"] == project
+    for machine, root in (("a", source), ("b", target)):
+        monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / f"machine-{machine}"))
+        code, checked = _run(root, "project-check", "film")
+        assert code == 0 and checked["project"] == project
+        assert checked["preferredEnvironmentId"] == machine * 32
     assert _run(target, "project-get", "missing")[0] == 1
     with LibraryClient(library) as helper:
         assert helper.call("projects.get", id="other")["project"] == other
-        helper.call("projects.delete", id="film", revision=4)
+        helper.call("projects.delete", id="film", revision=2)
     assert _run(target, "project-get", "film")[0] == 1
     settings = target / "environment.json"
     settings_before = settings.read_bytes()
@@ -4608,6 +4722,10 @@ def test_confirmed_offline_setup_update_rollback_and_busy_refusal(
     # Software-state comparisons must not read the live library's Windows byte lock.
     library = tmp_path / "library"
     monkeypatch.setenv("DINKSTER_LIBRARY_ROOT", str(library))
+    from dinkster_library import LibraryClient
+
+    with LibraryClient(library) as helper:
+        helper.call("projects.list")
     base = json.loads(Path(fixture["baseManifest"]).read_bytes())
     base_id = base["id"][7:]
     port = free_port()
@@ -4836,6 +4954,8 @@ environment.main()
                     reviewed.channel.engine_release,
                     "--base-id",
                     base["id"],
+                    "--approve",
+                    selection_plan["approval"],
                     "--yes",
                 )
                 with pytest.raises(TimeoutError):
@@ -5706,6 +5826,7 @@ def test_inference_requests_report_oldest_containing_release(
         if operation == "update":
             _generation(root, 1)
             (root / "current").write_text("1\n")
+            (root / "store").write_text(str(tmp_path / "dinkster-data") + "\n")
             (root / "environment.json").write_text(
                 json.dumps(
                     {

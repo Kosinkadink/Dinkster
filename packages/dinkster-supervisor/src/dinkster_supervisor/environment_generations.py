@@ -918,10 +918,16 @@ def build_generation(
     from .environment_tools import library_command
 
     engine_manifest = object_path(store / "engines", engine_release) / "release-manifest.json"
+    # Provenance pins a required helper acquisition, but does not request a
+    # replacement when the installed helper already supports this engine.
+    channel = cast("dict[str, object]", (artifact_sources or {}).get("channel", {}))
     library_command(
         root,
         read_document(engine_manifest) if engine_manifest.is_file() else {},
-        sources=artifact_sources,
+        sources={**artifact_sources, "channel": channel.get("channel", "stable")}
+        if artifact_sources is not None
+        else None,
+        expected_tools=cast("dict[str, object] | None", channel.get("tools")),
     )
     try:
         prepare_engine_interpreter(

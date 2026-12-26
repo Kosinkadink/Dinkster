@@ -32,6 +32,10 @@ Routing, in order:
   and so do the bytes of a listed project's saved workflow
   (``GET /api/assets/{digest}``) and the shared thumbnail of its output
   (``GET /api/assets/{digest}/thumbnail``, or its fixed-size ``/preview`` image);
+- the loopback machine owner can also upload editor workflow bytes
+  (``POST /api/assets``) and create, read or revision-check local workflow
+  records (``POST /api/library``, ``GET/PATCH /api/library/{id}``) without
+  granting general asset, scope or engine authority;
 - everything else passes to the open engine when it is ready, else 503
   ``engine-not-ready``. The events socket is refused the same way, and every
   proxied socket closes with 1012 when the open engine changes or stops, so
@@ -97,9 +101,9 @@ allocation as null; a report that cannot be read answers 503.
 ``GET /supervisor/installations/usage`` returns ``{root, projects}`` for the
 installation's effective project bindings in its library, excluding deleted projects.
 No recorded identity means ``projects: null``; unreadable usage answers 503.
-``GET /supervisor/projects/{id}/installation`` returns ``{root, project}`` using
-the saved environment, or the open/first installation in that library when unbound.
-``PUT`` accepts ``{root, revision}`` and saves the project's environment selection.
+``GET /supervisor/projects/{id}/installation`` returns the project, local
+preferredEnvironmentId and its available root. A missing choice has no root.
+``PUT`` accepts ``{root, revision}`` and remembers the choice only on this machine.
 ``internetAddresses`` lists effective exact HTTPS origins with ``source`` of
 ``pack`` or ``user``; ``graphicsCard`` reports nullable ``requested`` and
 ``granted`` booleans. These describe next-start sandbox policy, not live devices.
@@ -164,7 +168,7 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import Awaitable, Callable, Coroutine, Generator, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Generator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, cast
@@ -189,8 +193,10 @@ from dinkster_library.previews import (
     file_thumbnail,
     thumbnail_etag,
 )
+from dinkster_shared_routes.identity import PRINCIPALS_KEY
 from dinkster_shared_routes.library import AVAILABLE_ASSETS_KEY, LIBRARY_LIST_KEY, LibraryQuery
 from dinkster_shared_routes.projects import PROJECT_CALL_KEY
+from dinkster_shared_routes.records import RECORD_CONTROLS_KEY, RecordControls
 from dinkster_store.http_endpoints import (
     EndpointError,
     Handler,
@@ -203,6 +209,7 @@ from dinkster_store.primitives import read_text, replace_file
 from filelock import FileLock
 from yarl import URL
 
+from .desktop_update import DesktopUpdate
 from .environment_state import dinkster_home, shared_library, write_document
 from .home_context import (
     WslContext,
@@ -234,6 +241,7 @@ from .home_setup import (
     start,
 )
 from .home_sources import destination_space, git_refs
+from .home_workflows import HomeWorkflows
 from .routes import HOME_LIBRARY_ROUTES
 from .routes.folders import FOLDER_CONTROLS_KEY
 from .routes.folders import routes as folder_routes
@@ -597,7 +605,8 @@ class LibraryReaders:
 def project_installation(
     project: str, known: frozenset[Path], readers: LibraryReaders | None = None
 ) -> Path | None:
-    """The installation whose environment the library names for ``project``."""
+    """Resolve the local choice for provisional editor metadata."""
+    from .environment_library import project_preference
     from .environment_state import EnvironmentError
 
     libraries: dict[str, tuple[dict[str, Path], Path]] = {}
@@ -631,9 +640,8 @@ def project_installation(
                 selected = cast(
                     "dict[str, object] | None", helper.call("projects.get", id=project)["project"]
                 )
-            environment = selected.get("environment") if selected is not None else None
-            if isinstance(environment, dict):
-                found = identities.get(str(cast("dict[str, object]", environment).get("id")))
+            if selected is not None and not selected["deleted"]:
+                found = identities.get(project_preference(selected) or "")
                 if found is not None:
                     return found
     return None
@@ -656,7 +664,9 @@ def managed_engine_stopped(target: OpenTarget) -> bool:
     return any(row["name"] == target.engine and row["state"] == "stopped" for row in rows)
 
 
-async def start_managed_engine(target: OpenTarget, found: Callable[[str], None]) -> str:
+async def start_managed_engine(
+    target: OpenTarget, found: Callable[[str], None], *, owner: str | None = None
+) -> str:
     """Start (or adopt) the installation's engine; return its supervisor address.
 
     ``found`` receives the supervisor address as soon as the engine's record
@@ -717,6 +727,7 @@ async def start_managed_engine(target: OpenTarget, found: Callable[[str], None])
             *command,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
+            env={**os.environ, "DINKSTER_LAUNCHING_HOME": owner} if owner else None,
         )
     )
     output = None
@@ -772,6 +783,7 @@ class Home:
     ) -> None:
         self.link = EngineLink(state="stopped")
         self.home_id = uuid4().hex
+        self.desktop_update = DesktopUpdate(self)
         self.updating = False
         self.selection_epoch = 0
         self.target: OpenTarget | None = None
@@ -780,7 +792,11 @@ class Home:
         self._installations = installations
         self._discovering: asyncio.Task[frozenset[Path]] | None = None
         self.default_root = (default_root or dinkster_home() / "project").resolve()
-        self._start = start
+        self._start: StartEngine = (
+            (lambda target, found: start_managed_engine(target, found, owner=self.home_id))
+            if start is start_managed_engine
+            else start
+        )
         self._stop = stop
         self._stopped = stopped
         self._watch_interval = watch_interval
@@ -1031,6 +1047,8 @@ class Home:
             return stopped, failed
 
     async def close(self) -> None:
+        if self.desktop_update.state == "prepared":
+            await self.desktop_update.release("aborted")
         await self.setup.close()
         await self._cancel()
         await asyncio.to_thread(self.readers.close)
@@ -1253,6 +1271,12 @@ class HomeLibrary:
 
     async def call(self, operation: str, **arguments: object) -> dict[str, object]:
         """Raises _EngineOpening when an engine is starting or running."""
+        async with self.borrow() as client:
+            return await client.call(operation, **arguments)
+
+    @contextlib.asynccontextmanager
+    async def borrow(self) -> AsyncGenerator[AsyncLibraryClient]:
+        """Keep a compound saved-work operation on one admitted library binding."""
         async with self._lock:
             if not self._home.engine_absent or self._home.setup.busy:
                 raise _EngineOpening
@@ -1292,7 +1316,7 @@ class HomeLibrary:
                 self._client = await AsyncLibraryClient.start(self.root, command=command)
                 self._binding = binding
             try:
-                return await self._client.call(operation, **arguments)
+                yield self._client
             except LibraryError as error:
                 if error.code in {"disconnected", "timeout", "binding", "message"}:
                     failed, self._client = self._client, None
@@ -1422,6 +1446,24 @@ async def _library_guard(request: web.Request, handler: Handler) -> web.StreamRe
     except _EngineOpening:
         # No helper operation ran. Forward the same request, including its cached body.
         return await _route(request)
+
+
+async def _local_person(request: web.Request) -> web.Response:
+    if not is_loopback(request) or "Authorization" in request.headers:
+        raise EndpointError(403, "not-local", "An engine is required for remote identities.")
+    return web.json_response(
+        [
+            {
+                "principalId": "local",
+                "kind": "human",
+                "local": True,
+                "categories": {},
+                "scopes": ["local"],
+                "self": True,
+            }
+        ],
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 async def _library_project_call(
@@ -1572,12 +1614,6 @@ async def _execution_status(request: web.Request, project: str | None) -> dict[s
         ):
             return None
         installation = cast("dict[str, object]", before["installation"])
-        environment = record.get("environment")
-        if environment is not None and (
-            not isinstance(environment, dict)
-            or cast("dict[str, object]", environment).get("id") != installation["id"]
-        ):
-            return None
         after = await asyncio.to_thread(engine_provenance, target.root, target.engine)
         if (
             before != after
@@ -1590,7 +1626,7 @@ async def _execution_status(request: web.Request, project: str | None) -> dict[s
             return None
         binding = digest_bytes(
             json.dumps(
-                [home.home_id, epoch, host, before, project, record["revision"], environment],
+                [home.home_id, epoch, host, before, project, record["revision"], record.get("uid")],
                 sort_keys=True,
             ).encode()
         )
@@ -1867,18 +1903,20 @@ def _plan_refusal(error: OSError | ValueError, unavailable: str) -> EndpointErro
     )
 
 
-async def _plan_update(request: web.Request, value: str) -> web.Response:
+async def _plan_update(
+    request: web.Request, value: str, channel: str | None = None
+) -> web.Response:
     root = await _known_root(request, value)
     try:
         jobs = request.app[SETUP_KEY]
-        plan = await jobs.plan_update(root)
+        plan = await jobs.plan_update(root, channel)
         return web.json_response({"plan": plan, "activeJob": jobs.active_job})
     except (OSError, ValueError) as error:
         raise _plan_refusal(error, "update-unavailable") from error
 
 
 async def _plan_maintenance(
-    request: web.Request, value: str, operation: Literal["check", "cleanup"]
+    request: web.Request, value: str, operation: Literal["check", "cleanup", "repair"]
 ) -> web.Response:
     root = await _known_root(request, value)
     try:
@@ -1902,7 +1940,13 @@ async def _plan_restore(request: web.Request, query: RestoreQuery) -> web.Respon
 def installation_facts(root: Path) -> dict[str, object]:
     from .environment_hardware import build_label
     from .environment_runtime import engine_status
-    from .environment_state import EnvironmentError, Generation, read_current
+    from .environment_state import (
+        EnvironmentError,
+        Generation,
+        read_current,
+        read_document,
+        read_environment_identity,
+    )
 
     context = installation_context(root)
     if context is not None:
@@ -1928,11 +1972,17 @@ def installation_facts(root: Path) -> dict[str, object]:
             "baseId": recorded.base,
             "source": recorded.source,
         }
+        if recorded.source == "published" and (root / "environment.json").is_file():
+            channel = read_document(root / "environment.json").get("channel")
+            if channel in ("stable", "nightly"):
+                build["channel"] = str(channel)
     engines = list(engine_status(root))
+    identity = read_environment_identity(root)
     if read_current(root) != current:
         raise EnvironmentError("the selected snapshot changed while reading installation facts")
     return {
         "root": str(root),
+        **({"environmentId": identity} if identity else {}),
         "host": {"kind": "local"},
         "current": current,
         "build": build,
@@ -2010,13 +2060,25 @@ def project_installation_roots(
     return identities, fallback
 
 
-def effective_project_installation(
-    project: dict[str, object], identities: dict[str, Path], fallback: Path | None
-) -> Path | None:
-    environment = project.get("environment")
-    if environment is None:
-        return fallback
-    return identities.get(str(cast("dict[str, object]", environment)["id"]))
+def installation_project_impact(root: Path) -> dict[str, object]:
+    """Snapshot the local users of a proposed shared software change."""
+    from .environment_state import EnvironmentError
+
+    running = running_status()
+    if running is None and (dinkster_home() / "home.json").exists():
+        raise EnvironmentError("cannot confirm the active installation; reopen Home and retry")
+    opened = running[1].get("open") if running else None
+    preferred = (
+        Path(str(cast("dict[str, object]", opened)["root"]))
+        if isinstance(opened, dict)
+        else (dinkster_home() / "project").resolve()
+    )
+    usage = installation_project_usage(
+        root, known_installations() | {root}, preferred, details=True
+    )
+    if usage["projects"] is None:
+        raise EnvironmentError("cannot review projects without an installation identity")
+    return {"projects": usage["items"], "preferredRoot": str(preferred)}
 
 
 def installation_project_usage(
@@ -2024,7 +2086,10 @@ def installation_project_usage(
     known: frozenset[Path] | None = None,
     preferred: Path | None = None,
     readers: LibraryReaders | None = None,
+    *,
+    details: bool = False,
 ) -> dict[str, object]:
+    from .environment_library import project_preference
     from .environment_state import EnvironmentError, read_environment_identity
 
     context = installation_context(root)
@@ -2042,6 +2107,7 @@ def installation_project_usage(
                 context.guest_path(str(preferred))
                 if preferred is not None and installation_context(preferred) == context
                 else None,
+                details,
             ),
         )
         if "errorCode" in result:
@@ -2063,6 +2129,7 @@ def installation_project_usage(
             raise FileNotFoundError("the installation's project library is missing")
     identities, fallback = project_installation_roots(root, known or frozenset({root}), preferred)
     count = 0
+    items: list[dict[str, object]] = []
     cursor = ""
     with (
         readers.borrow(library, root)
@@ -2071,16 +2138,26 @@ def installation_project_usage(
     ) as helper:
         while True:
             page = helper.call("projects.list", cursor=cursor, limit=1000)
-            count += sum(
-                effective_project_installation(project, identities, fallback) == root
-                for project in cast("list[dict[str, object]]", page["items"])
-            )
+            for project in cast("list[dict[str, object]]", page["items"]):
+                preference = project_preference(project)
+                if (identities.get(preference) if preference else fallback) == root:
+                    count += 1
+                    if details:
+                        items.append(
+                            {
+                                "id": project["id"],
+                                "uid": project["uid"],
+                                "name": project["name"],
+                                "revision": project["revision"],
+                                "fallback": preference is None,
+                            }
+                        )
             if page["cursor"] is None:
                 break
             cursor = cast("str", page["cursor"])
     if read_environment_identity(root) != identity or installation_library(root) != library:
         raise EnvironmentError("the installation's project library binding changed while reading")
-    return {"root": str(root), "projects": count}
+    return {"root": str(root), "projects": count, **({"items": items} if details else {})}
 
 
 async def _installation_usage(request: web.Request, value: str) -> web.Response:
@@ -2108,7 +2185,8 @@ def project_installation_choice(
     revision: int | None = None,
     readers: LibraryReaders | None = None,
 ) -> dict[str, object]:
-    """Read a project's effective installation, or save an observed-revision selection."""
+    """Resolve a machine-local preference without selecting a fallback for execution."""
+    from .environment_library import project_preference
     from .environment_state import read_environment_identity
 
     context = installation_context(root)
@@ -2144,7 +2222,7 @@ def project_installation_choice(
                 pass
         if not (library / "records.sqlite").is_file():
             raise FileNotFoundError("the installation's project library is missing")
-    identities, fallback = project_installation_roots(root, known, preferred)
+    identities, _ = project_installation_roots(root, known, preferred)
     with (
         readers.borrow(library, root)
         if readers is not None
@@ -2155,21 +2233,20 @@ def project_installation_choice(
         )
         if selected is None or selected["deleted"]:
             raise LibraryError("missing", "project is unavailable")
+        identity = None
         if revision is not None:
+            if revision != selected["revision"]:
+                raise LibraryError("stale", "project changed; review the installation again")
             identity = read_environment_identity(root)
-            if identity is None:
+            if identity is None or identities.get(identity) != root:
                 raise ValueError("the installation has no recorded identity")
-            selected = cast(
-                "dict[str, object]",
-                helper.call(
-                    "projects.patch",
-                    id=project,
-                    revision=revision,
-                    patch={"environment": {"id": identity}},
-                )["project"],
-            )
-    resolved = effective_project_installation(selected, identities, fallback)
-    return {"project": selected, "root": str(resolved) if resolved is not None else None}
+        preference = project_preference(selected, remember=identity)
+    resolved = identities.get(preference) if preference else None
+    return {
+        "project": selected,
+        "preferredEnvironmentId": preference,
+        "root": str(resolved) if resolved is not None else None,
+    }
 
 
 def installation_library(root: Path) -> Path:
@@ -2542,7 +2619,31 @@ def create_home_app(
             or origins[0] not in {*app[CORS_KEY], f"{request.scheme}://{request.host}"}
         ):
             return web.json_response({"error": "origin-not-allowed"}, status=403)
-        return await handler(request)
+        update = home.desktop_update
+        if request.method in {"GET", "HEAD", "OPTIONS"} or request.path.startswith(
+            "/supervisor/desktop-update/"
+        ):
+            return await handler(request)
+        if request.path == "/supervisor/shutdown" and "X-Dinkster-Desktop-Owner" in request.headers:
+            if (
+                update.state != "stopped"
+                or not update.authorized(request)
+                or request.transport is not update.connection
+            ):
+                return web.json_response({"error": "invalid-attempt"}, status=409)
+            return await handler(request)
+        if update.frozen:
+            if (
+                update.state != "prepared"
+                or request.path.startswith("/supervisor/")
+                or request.path == "/api/jobs"
+            ):
+                return web.json_response({"error": "update-pending"}, status=409)
+        update.writers += 1
+        try:
+            return await handler(request)
+        finally:
+            update.writers -= 1
 
     app.middlewares.append(browser_boundary)
     install_cors(app, app[CORS_KEY])
@@ -2619,6 +2720,9 @@ def create_home_app(
         stop_engine=_stop_engine,
         engine_log=_engine_log,
         shutdown=_shutdown,
+        desktop_update=lambda request, action, body: home.desktop_update.answer(
+            request, action, body, instance
+        ),
         mark_updating=_mark_updating,
         open_project_folder=_open_project_folder,
         project_installation=_project_installation,
@@ -2658,9 +2762,17 @@ def create_home_app(
         setup_routes,
     ):
         install_routes(app, routes)
+    app[PRINCIPALS_KEY] = _local_person
     app[PROJECT_CALL_KEY] = _library_project_call
     app[LIBRARY_LIST_KEY] = _library_list
     app[AVAILABLE_ASSETS_KEY] = _available_assets
+    workflows = HomeWorkflows(app[LIBRARY_KEY])
+    app[RECORD_CONTROLS_KEY] = RecordControls(
+        upload=workflows.upload,
+        create=workflows.create,
+        get=workflows.get,
+        update=workflows.update,
+    )
     for routes in HOME_LIBRARY_ROUTES:
         install_routes(app, routes, guard=_library_guard)
     install_gates(

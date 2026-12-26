@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import gzip
 import json
+import os
 import subprocess
 import sys
 from collections.abc import Callable
@@ -997,6 +998,74 @@ def test_start_with_nothing_open_opens_the_default_installation_or_says_why(
     run_scenario(scenario())
 
 
+def test_desktop_restart_requires_owner_and_freezes_both_listeners(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path))
+    monkeypatch.setenv("DINKSTER_DESKTOP_UPDATE_OWNER", "private")
+
+    async def scenario() -> None:
+        home = Home(installations=frozenset)
+        app = create_home_app(home, frontend=None, instance="owned")
+        other = create_home_app(home, frontend=None, instance="owned", installation=True)
+        prefix = "/supervisor/desktop-update/"
+        headers = {"X-Dinkster-Desktop-Owner": "private"}
+        body = {
+            "attempt": "a",
+            "protocol": 1,
+            "homeInstance": "owned",
+            "desktopPid": os.getppid(),
+            "offerSha256": "b" * 64,
+        }
+        async with TestClient(TestServer(app)) as client, TestClient(TestServer(other)) as second:
+            assert (await client.post(prefix + "prepare", json=body)).status == 403
+            browser = headers | {"Origin": str(client.make_url("/").origin())}
+            assert (await client.post(prefix + "prepare", headers=browser, json=body)).status == 403
+            for attempt, action in (("a", "abort"), ("b", "commit")):
+                body["attempt"] = attempt
+                prepared = await (
+                    await client.post(prefix + "prepare", headers=headers, json=body)
+                ).json()
+                assert prepared["state"] == "prepared"
+                assert (await second.post("/supervisor/shutdown")).status == 409
+                assert (await second.post("/api/jobs", json={})).status == 409
+                finish = {key: prepared[key] for key in ("protocol", "attempt", "epoch", "token")}
+                assert (
+                    await second.post(prefix + action, headers=headers, json=finish)
+                ).status == 409
+                response = await client.post(prefix + action, headers=headers, json=finish)
+                assert (await response.json())["state"] == (
+                    "aborted" if action == "abort" else "stopped"
+                )
+                status = await (
+                    await client.get(
+                        prefix + "status", headers=headers, params={"attempt": attempt}
+                    )
+                ).json()
+                assert "token" not in status
+            assert (
+                await client.post(prefix + "commit", headers=headers, json=finish)
+            ).status == 409
+            assert (await second.post("/supervisor/shutdown", headers=headers)).status == 409
+            await client.session.close()
+            async with asyncio.timeout(3):
+                while home.desktop_update.frozen:
+                    await asyncio.sleep(0.01)
+            assert (
+                await second.post(prefix + "commit", headers=headers, json=finish)
+            ).status == 409
+            body["attempt"] = "c"
+            retry = await (await second.post(prefix + "prepare", headers=headers, json=body)).json()
+            assert retry["state"] == "prepared" and retry["epoch"] > finish["epoch"]
+            finish = {key: retry[key] for key in ("protocol", "attempt", "epoch", "token")}
+            assert (
+                await second.post(prefix + "commit", headers=headers, json=finish)
+            ).status == 200
+            assert (await second.post("/supervisor/shutdown", headers=headers)).status == 200
+
+    asyncio.run(scenario())
+
+
 def test_shutdown_stops_every_engine_it_opened_then_exits(tmp_path: Path) -> None:
     async def scenario() -> None:
         first, second = (tmp_path / name for name in ("first", "second"))
@@ -1916,9 +1985,11 @@ def test_execution_binding_tracks_managed_target_and_host_changes(
                 helper.call(
                     "projects.patch", id="film", revision=2, patch={"environment": {"id": "b" * 32}}
                 )
-            assert (await (await client.get("/supervisor/status?project=film")).json())[
+            foreign = (await (await client.get("/supervisor/status?project=film")).json())[
                 "execution"
-            ] is None
+            ]
+            assert foreign["installation"] == revised["execution"]["installation"]
+            assert foreign["filesystem"] != revised["execution"]["filesystem"]
             with LibraryClient(roots[0] / "library") as helper:
                 helper.call("projects.patch", id="film", revision=3, patch={"environment": None})
             settings_path = roots[0] / "environment.json"
@@ -2298,6 +2369,10 @@ def test_projects_page_data_answers_from_the_library_with_no_engine(tmp_path: Pa
             TestClient(TestServer(engine_app)) as engine,
             TestClient(TestServer(home_app)) as process,
         ):
+            people = await (await process.get("/api/principals")).json()
+            assert [row["principalId"] for row in people if row["self"]] == ["local"]
+            remote = await process.get("/api/principals", headers={"Authorization": "Bearer other"})
+            assert remote.status == 403
             # Each content film's outputs, imports and workflows refer to counts once;
             # four outputs, not its uploads, another project's output or a model.
             for client in (engine, process):
@@ -3265,6 +3340,7 @@ def test_installation_facts_read_selected_records_without_starting_or_migrating(
     (nightly / "current").write_text("2\n")
     _generation(stable, 1)
     (stable / "current").write_text("1\n")
+    (stable / "environment.json").write_text(json.dumps({"channel": "stable"}))
     runtime = nightly / "runtime" / "2"
     runtime.mkdir(parents=True)
     (runtime / "main.json").write_text(
@@ -3331,6 +3407,7 @@ def test_installation_facts_read_selected_records_without_starting_or_migrating(
             assert other["current"] == 1 and other["build"]["version"] == "0.3.1"
             assert other["build"]["variant"] == "linux-cpu" and other["engines"] == []
             assert other["build"]["label"] == "CPU only"
+            assert other["build"]["channel"] == "stable"
             assert await (await client.get(endpoint, params={"root": str(empty)})).json() == {
                 "root": str(empty),
                 "host": {"kind": "local"},
@@ -3369,6 +3446,8 @@ def test_project_installation_choice_and_usage_share_saved_and_unbound_projects(
     from contextlib import closing
 
     from dinkster_library import LibraryClient
+    from dinkster_supervisor import home as home_module
+    from dinkster_supervisor.environment_library import project_preference
 
     monkeypatch.delenv("DINKSTER_LIBRARY_ROOT", raising=False)
     libraries = [tmp_path / "library-a", tmp_path / "library-b"]
@@ -3396,13 +3475,21 @@ def test_project_installation_choice_and_usage_share_saved_and_unbound_projects(
                 )
             helper.call("projects.delete", id=f"project-{count:04}", revision=2)
             helper.call("projects.register", id="unassigned-decoy")
-            helper.call("projects.register", id="other-environment-decoy")
-            helper.call(
-                "projects.patch",
-                id="other-environment-decoy",
-                revision=1,
-                patch={"environment": {"id": "f" * 32}},
-            )
+            decoy = helper.call("projects.register", id="other-environment-decoy")["project"]
+            project_preference(cast(dict[str, object], decoy), remember="f" * 32)
+
+    monkeypatch.setattr(home_module, "known_installations", lambda: frozenset(roots))
+    monkeypatch.setattr(
+        home_module, "running_status", lambda: ("local", {"open": {"root": str(roots[2])}})
+    )
+    impact = home_module.installation_project_impact(roots[2])
+    affected = cast(list[dict[str, object]], impact["projects"])
+    assert len(affected) == 1003 and all(row["fallback"] for row in affected)
+    assert {row["id"] for row in affected} == {
+        "default",
+        "unassigned-decoy",
+        *(f"project-{i:04}" for i in range(1001)),
+    }
 
     async def scenario() -> None:
         home = Home(installations=lambda: frozenset(roots))
@@ -3423,14 +3510,14 @@ def test_project_installation_choice_and_usage_share_saved_and_unbound_projects(
                 assert response.status == 200
                 assert await response.json() == {"root": str(root), "projects": expected}
             choice = "/supervisor/projects/unassigned-decoy/installation"
-            assert (await (await client.get(choice)).json())["root"] == str(roots[0])
+            assert (await (await client.get(choice)).json())["root"] is None
             ownership = {
                 name: (libraries[0] / name).stat().st_ino
                 for name in ("records-format.lock", "records-lifetime.lock")
             }
             for response in await asyncio.gather(*(client.get(choice) for _ in range(5))):
                 assert response.status == 200
-                assert (await response.json())["root"] == str(roots[0])
+                assert (await response.json())["root"] is None
             assert {
                 name: (libraries[0] / name).stat().st_ino
                 for name in ("records-format.lock", "records-lifetime.lock")
@@ -3440,13 +3527,15 @@ def test_project_installation_choice_and_usage_share_saved_and_unbound_projects(
             changed = await client.put(choice, json={"root": str(roots[2]), "revision": 1})
             assert changed.status == 200
             saved = await changed.json()
-            assert saved["project"]["environment"] == {
-                "id": "c" * 32,
-                "lastSnapshot": None,
-                "lastRunAt": None,
-            }
+            assert saved["project"]["environment"] is None
+            assert saved["project"]["revision"] == 1
+            assert saved["preferredEnvironmentId"] == "c" * 32
             assert saved["root"] == str(roots[2])
             assert (await (await client.get(choice)).json())["root"] == str(roots[2])
+            with LibraryClient(libraries[0]) as helper:
+                helper.call(
+                    "projects.patch", id="unassigned-decoy", revision=1, patch={"name": "Edited"}
+                )
             assert (
                 await client.put(choice, json={"root": str(roots[0]), "revision": 1})
             ).status == 409
@@ -3459,6 +3548,17 @@ def test_project_installation_choice_and_usage_share_saved_and_unbound_projects(
             for root, expected in ((roots[0], 1002), (roots[2], 1)):
                 response = await client.get(endpoint, params={"root": str(root)})
                 assert await response.json() == {"root": str(root), "projects": expected}
+            monkeypatch.setattr(home_module, "running_status", lambda: None)
+            reviewed = await asyncio.to_thread(home_module.installation_project_impact, roots[2])
+            assert reviewed["projects"] == [
+                {
+                    "uid": saved["project"]["uid"],
+                    "id": "unassigned-decoy",
+                    "name": "Edited",
+                    "revision": 2,
+                    "fallback": False,
+                }
+            ]
             assert not (roots[3] / "environment-id").exists()
             missing = await client.get(endpoint, params={"root": str(roots[4])})
             assert missing.status == 503
@@ -3489,6 +3589,7 @@ def test_saved_projects_follow_their_installation_through_update_and_rollback(
     import shutil
 
     from dinkster_library import LibraryClient
+    from dinkster_supervisor.environment_library import project_preference
     from dinkster_supervisor.environment_stores import (
         installation_roots,
         register_installation,
@@ -3521,7 +3622,10 @@ def test_saved_projects_follow_their_installation_through_update_and_rollback(
             ("independent-project", "c" * 32),
             ("missing-project", "d" * 32),
         ):
-            helper.call("projects.register", id=project)
+            project_preference(
+                cast(dict[str, object], helper.call("projects.register", id=project)["project"]),
+                remember=identity,
+            )
             helper.call(
                 "projects.patch", id=project, revision=1, patch={"environment": {"id": identity}}
             )
@@ -3598,7 +3702,13 @@ def test_saved_projects_follow_their_installation_through_update_and_rollback(
                 )
             )
             with LibraryClient(library) as helper:
-                helper.call("projects.register", id="reused-project")
+                project_preference(
+                    cast(
+                        dict[str, object],
+                        helper.call("projects.register", id="reused-project")["project"],
+                    ),
+                    remember="e" * 32,
+                )
                 helper.call(
                     "projects.patch",
                     id="reused-project",
@@ -3967,6 +4077,7 @@ def test_provisional_nodes_read_the_current_snapshots_catalogs_in_its_interprete
 
 def test_provisional_nodes_for_a_project_come_from_its_installation(tmp_path: Path) -> None:
     from dinkster_library import LibraryClient
+    from dinkster_supervisor.environment_library import project_preference
 
     library = tmp_path / "z-local-library"
     library.mkdir()
@@ -3992,7 +4103,10 @@ def test_provisional_nodes_for_a_project_come_from_its_installation(tmp_path: Pa
             ("film", "b" * 32),
             ("foreign", "c" * 32),
         ):
-            helper.call("projects.register", id=project)
+            project_preference(
+                cast(dict[str, object], helper.call("projects.register", id=project)["project"]),
+                remember=identity,
+            )
             helper.call(
                 "projects.patch", id=project, revision=1, patch={"environment": {"id": identity}}
             )

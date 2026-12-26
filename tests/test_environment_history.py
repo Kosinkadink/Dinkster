@@ -971,7 +971,6 @@ def test_managed_pack_install_requires_exact_security_approval(
     repair_action: str,
 ):
     import tomllib
-    from importlib.metadata import version
     from uuid import UUID
 
     import test_installer
@@ -979,11 +978,11 @@ def test_managed_pack_install_requires_exact_security_approval(
     from dinkster_registry import LockedPack, Lockfile, artifact_digest
     from dinkster_security.store import SecurityStore
     from dinkster_workers.pack_lock import LockedDistribution, LockedWheel, PackLock
+    from packaging.utils import parse_wheel_filename
     from test_security_notices import NOTICE, _feed, _signed, _trust
 
     from dinkster.pack_archive import build_pack_archive
 
-    engine_range = f">={version('dinkster-api')},<3"
     original_run = _run
     original_server = test_installer._serve_artifacts
     registry_files: dict[str, bytes] = {}
@@ -999,6 +998,8 @@ def test_managed_pack_install_requires_exact_security_approval(
     def run(root: Path, *arguments, **kwargs):
         if not arguments or arguments[0] != "packs-apply":
             return original_run(root, *arguments, **kwargs)
+        api_wheel = next((tmp_path / "api-wheels").glob("*.whl"))
+        engine_range = f">={parse_wheel_filename(api_wheel.name)[1]},<3"
         registry = tomllib.loads((root / "registries.toml").read_text())["registries"]["official"][
             "endpoint"
         ]
@@ -1553,6 +1554,7 @@ def test_fresh_install_engine_update_pack_install_and_exact_restore(
     from dinkster_security.store import SecurityStore
     from dinkster_workers.boundary import PROTOCOL_VERSION
     from dinkster_workers.pack_lock import LockedDistribution, LockedWheel, PackLock
+    from packaging.utils import parse_wheel_filename
     from test_doctor import HEALTHY_MANIFEST, HEALTHY_NODES
     from test_environment_generations import _workspace_tree
     from test_installer import _serve_artifacts, _static_indexes, _static_release, run_cli
@@ -1562,7 +1564,6 @@ def test_fresh_install_engine_update_pack_install_and_exact_restore(
     from tests.fixtures.environments import build as publisher
 
     original_wheel, encode = publisher.wheel, publisher.canonical_json
-    engine_range = f">={version('dinkster-api')},<3"
     api_wheels = tmp_path / "api-wheels"
     subprocess.run(
         ["uv", "build", "--package", "dinkster-api", "--wheel", "--out-dir", str(api_wheels)],
@@ -1570,6 +1571,8 @@ def test_fresh_install_engine_update_pack_install_and_exact_restore(
         check=True,
     )
     api_wheel = next(api_wheels.glob("*.whl"))
+    api_version = str(parse_wheel_filename(api_wheel.name)[1])
+    engine_range = f">={api_version},<3"
 
     def published_wheel(*args, **kwargs):
         path = original_wheel(*args, **kwargs, pack_tools=True)
@@ -1589,8 +1592,8 @@ def test_fresh_install_engine_update_pack_install_and_exact_restore(
                 {
                     **publisher.artifact(api_wheel.name, api_wheel.read_bytes(), key="filename"),
                     "name": "dinkster-api",
-                    "version": version("dinkster-api"),
-                    "lockedVersion": version("dinkster-api"),
+                    "version": api_version,
+                    "lockedVersion": api_version,
                     "index": "https://pypi.org/simple",
                     "url": "https://example.invalid/" + api_wheel.name,
                     "verification": "lock",
@@ -1783,6 +1786,7 @@ def test_fresh_install_engine_update_pack_install_and_exact_restore(
             assert "Shared inference members: healthy" in output
         else:
             from dinkster_library import LibraryClient
+            from dinkster_supervisor.environment_library import project_preference
 
             project_arguments: tuple[str, ...] = ()
             scope_arguments: tuple[str, ...] = ()
@@ -1801,7 +1805,13 @@ def test_fresh_install_engine_update_pack_install_and_exact_restore(
                         "sibling",
                         *(f"shared-{index:03}" for index in range(199)),
                     ):
-                        helper.call("projects.register", id=identifier)
+                        project_preference(
+                            cast(
+                                dict[str, object],
+                                helper.call("projects.register", id=identifier)["project"],
+                            ),
+                            remember=identity,
+                        )
                         helper.call(
                             "projects.patch",
                             id=identifier,
@@ -1983,16 +1993,13 @@ def test_fresh_install_engine_update_pack_install_and_exact_restore(
                     selected = cast(
                         dict[str, object], helper.call("projects.get", id="film")["project"]
                     )
-                    assert selected["revision"] == 3
-                    assert selected["environment"] == {
-                        "id": fork_id,
-                        "lastSnapshot": None,
-                        "lastRunAt": None,
-                    }
+                    assert selected == planned["packPlan"]["projectReview"]["project"]
+                    assert result["preferredEnvironmentId"] == fork_id
+                    assert project_preference(selected) == fork_id
                     assert helper.call("projects.get", id="sibling")["project"] == sibling
                     shared = helper.call("projects.list", environment=identity, limit=200)
                     assert len(cast(list[object], shared["items"])) == 200
-                    assert shared["cursor"] is None
+                    assert shared["cursor"] is not None
                 assert (
                     Lockfile.from_record_json(
                         (fork_destination / "builds/1/dinkster.lock").read_text()
@@ -2056,8 +2063,11 @@ def test_fresh_install_engine_update_pack_install_and_exact_restore(
                 "members": ["healthy"],
                 "environment": "inference/shared-inference",
                 "parentVersions": {
-                    name: version(name)
-                    for name in ("torch", "dinkster-inference", "comfy-aimdo", "dinkster-api")
+                    **{
+                        name: version(name)
+                        for name in ("torch", "dinkster-inference", "comfy-aimdo")
+                    },
+                    "dinkster-api": api_version,
                 },
             }
             if pack_route == "command"
@@ -3160,9 +3170,17 @@ def test_project_restore_binds_scope_and_rechecks_affected_projects(
         identity = (source / "environment-id").read_text().strip()
         library = Path(json.loads((source / "environment.json").read_text())["libraryRoot"])
         with LibraryClient(library) as helper:
+            from dinkster_supervisor.environment_library import project_preference
+
             projects = {}
             for identifier in ("film", "sibling"):
-                helper.call("projects.register", id=identifier, name=identifier)
+                project_preference(
+                    cast(
+                        dict[str, object],
+                        helper.call("projects.register", id=identifier, name=identifier)["project"],
+                    ),
+                    remember=identity,
+                )
                 projects[identifier] = helper.call(
                     "projects.patch",
                     id=identifier,
@@ -3219,13 +3237,9 @@ def test_project_restore_binds_scope_and_rechecks_affected_projects(
             assert engine_status(source)[0]["state"] == "ready"
             assert history(source) == original_history
             assert restored["current"] == 1
-            assert film["uid"] == projects["film"]["uid"] and film["revision"] == 3
-            assert film["environment"] == {
-                "id": (target / "environment-id").read_text().strip(),
-                "lastSnapshot": None,
-                "lastRunAt": None,
-            }
-            assert film["environment"]["id"] != identity
+            assert film == projects["film"]
+            assert project_preference(film) == (target / "environment-id").read_text().strip()
+            assert restored["preferredEnvironmentId"] != identity
             assert history(target)[0]["snapshot"] == original_history[0]["snapshot"]
         else:
             assert restored["current"] == 3

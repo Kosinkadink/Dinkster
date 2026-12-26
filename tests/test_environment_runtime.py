@@ -499,7 +499,6 @@ def test_managed_environment_identity_survives_restart_and_snapshot_change(tmp_p
                     "environment": identity,
                     "snapshot": str(snapshot),
                     "identityVersion": 1,
-                    "installationEnvironments": [identity],
                 }
                 assert (root / "environment-id").read_text().strip() == identity
             finally:

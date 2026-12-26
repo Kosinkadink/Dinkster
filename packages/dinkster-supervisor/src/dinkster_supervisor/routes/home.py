@@ -54,6 +54,26 @@ class ProvisionalNodesQuery:
     project: str | None = None
 
 
+@dataclass(frozen=True)
+class UpdateAttempt:
+    attempt: str
+
+
+@dataclass(frozen=True)
+class PrepareUpdate(UpdateAttempt):
+    protocol: int
+    homeInstance: str
+    desktopPid: int
+    offerSha256: str
+
+
+@dataclass(frozen=True)
+class FinishUpdate(UpdateAttempt):
+    protocol: int
+    epoch: int
+    token: str
+
+
 Answer = Callable[[web.Request], Awaitable[web.Response]]
 
 
@@ -65,6 +85,7 @@ class HomeControls:
     stop_engine: Answer
     engine_log: Answer
     shutdown: Answer
+    desktop_update: Callable[[web.Request, str, UpdateAttempt], Awaitable[web.Response]]
     mark_updating: Answer
     open_project_folder: Callable[[web.Request, str], Awaitable[web.Response]]
     project_installation: Callable[
@@ -94,6 +115,46 @@ async def engine_log(request: web.Request) -> web.Response:
 @routes.post("/supervisor/shutdown", audience={"operator"}, capability=None)
 async def shutdown(request: web.Request) -> web.Response:
     return await request.app[HOME_CONTROLS_KEY].shutdown(request)
+
+
+@routes.post(
+    "/supervisor/desktop-update/prepare",
+    audience={"operator"},
+    capability="loopback",
+    body=PrepareUpdate,
+)
+async def prepare(request: web.Request, *, body: PrepareUpdate) -> web.Response:
+    return await request.app[HOME_CONTROLS_KEY].desktop_update(request, "prepare", body)
+
+
+@routes.post(
+    "/supervisor/desktop-update/commit",
+    audience={"operator"},
+    capability="loopback",
+    body=FinishUpdate,
+)
+async def commit(request: web.Request, *, body: FinishUpdate) -> web.Response:
+    return await request.app[HOME_CONTROLS_KEY].desktop_update(request, "commit", body)
+
+
+@routes.post(
+    "/supervisor/desktop-update/abort",
+    audience={"operator"},
+    capability="loopback",
+    body=FinishUpdate,
+)
+async def abort(request: web.Request, *, body: FinishUpdate) -> web.Response:
+    return await request.app[HOME_CONTROLS_KEY].desktop_update(request, "abort", body)
+
+
+@routes.get(
+    "/supervisor/desktop-update/status",
+    audience={"operator"},
+    capability="loopback",
+    query=UpdateAttempt,
+)
+async def update_status(request: web.Request, *, query: UpdateAttempt) -> web.Response:
+    return await request.app[HOME_CONTROLS_KEY].desktop_update(request, "status", query)
 
 
 @routes.post("/supervisor/updating", audience={"operator"}, capability="loopback")

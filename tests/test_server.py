@@ -2973,7 +2973,14 @@ def test_queue_endpoints_over_http(monkeypatch: pytest.MonkeyPatch) -> None:
             assert (await client.post("/api/queue/pause")).status == 200
             dispatch_checked.clear()
             graph = Graph(nodes={"n": GraphNode("test.sleeper", {"tag": "x"})})
+            headers = {"X-Dinkster-Update-Lease": "x" * 32, "X-Dinkster-Update-Action": "reserve"}
+            assert (await client.post("/api/queue/update", headers=headers)).status == 200
+            blocked = await client.post("/api/jobs", json=submit_body(graph, ["n"]))
+            assert blocked.status == 409 and (await blocked.json())["error"] == "update-pending"
+            release = headers | {"X-Dinkster-Update-Action": "release"}
+            assert (await client.post("/api/queue/update", headers=release)).status == 200
             assert (await client.post("/api/jobs", json=submit_body(graph, ["n"]))).status == 202
+            assert (await client.post("/api/queue/update", headers=headers)).status == 409
             await asyncio.wait_for(dispatch_checked.wait(), 5)
             status = await (await client.get("/api/jobs/c1/j1")).json()
             assert status["state"] == "queued"

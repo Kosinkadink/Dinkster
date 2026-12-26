@@ -1391,6 +1391,7 @@ class ServerState:
         # One RAM relief at a time runs beside the jobs; see on_engine_event.
         self.ram_relief: asyncio.Task[None] | None = None
         self.history = history
+        self.update_lease: tuple[str, float] | None = None
         self.queue = JobQueue(
             self.engine,
             max_running_jobs=max_running_jobs,
@@ -3352,7 +3353,9 @@ async def handle_submit(
     project = body.get("project", "default")
     from .projects import validate_project
 
-    project_uid = await validate_project(request, project)
+    project_uid = await validate_project(
+        request, project, expected=body.get("expectedEnvironmentId")
+    )
     asset_folders = _project_asset_folders(library, project)
     parsed = parse_asset_consent(body)
     if isinstance(parsed, str):
@@ -3796,6 +3799,9 @@ async def handle_submit(
         )
         if await validate_project(request, project) != project_uid:
             raise invalid_request("project is unavailable")
+        # No await between this check and submit: preparation must not race an upload.
+        if state.update_lease is not None and time.monotonic() < state.update_lease[1]:
+            raise EndpointError(409, "update-pending", "Desktop is preparing to restart.")
         try:
             job = state.queue.submit(
                 client_id,

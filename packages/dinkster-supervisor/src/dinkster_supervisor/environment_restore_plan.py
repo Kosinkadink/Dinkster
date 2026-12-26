@@ -43,7 +43,13 @@ from .environment_constraints import (
     selected_wheel_rows,
 )
 from .environment_downloads import artifact_available, fetch_artifact, read_metadata
-from .environment_frontend import frontend_filename, frontend_requirements, select_frontend
+from .environment_frontend import (
+    compiler_filename,
+    frontend_filename,
+    frontend_requirements,
+    select_compiler,
+    select_frontend,
+)
 from .environment_generations import ACQUIRE_PACK_SOURCES, retained_pack_archive, verify_base_inputs
 from .environment_history import history, validate_import
 from .environment_state import (
@@ -53,6 +59,7 @@ from .environment_state import (
     digest,
     interpreter,
     read_current,
+    read_document,
     relative_file,
 )
 
@@ -289,6 +296,7 @@ def missing_inputs(
         else:
             continue
         check("engine", recorded_engine["release"], row, "name", engine_roots, cached)
+    compiler = select_compiler(engine, cast("dict[str, object]", provenance["channel"]))
     if "dependencies" in engine:
         variant = cast("str", provenance.get("dependencyVariant", recorded_base["variant"]))
         selection = provenance.get("inference") or cast(
@@ -301,6 +309,8 @@ def missing_inputs(
         if package_index is not None and not isinstance(package_index, str):
             raise EnvironmentError("snapshot package index must be a string or null")
         for row in dependency_wheels(selection):
+            if compiler is not None and row["name"] == "dinkster-workflow":
+                continue
             if row["name"] in owned:
                 continue
             cached = object_path(store / "wheels", "sha256:" + cast("str", row["sha256"])) / cast(
@@ -336,15 +346,17 @@ def missing_inputs(
                 cached,
             )
     frontend = select_frontend(engine, cast("dict[str, object]", provenance["channel"]))
-    if frontend is not None:
-        name = frontend_filename(frontend)
-        cached = object_path(store / "wheels", "sha256:" + cast("str", frontend["sha256"])) / name
+    for component, filename in ((frontend, frontend_filename), (compiler, compiler_filename)):
+        if component is None:
+            continue
+        name = filename(component)
+        cached = object_path(store / "wheels", "sha256:" + cast("str", component["sha256"])) / name
         check(
-            "frontend",
-            cast("str", frontend["version"]),
-            {**frontend, "filename": name},
+            "compiler" if component is compiler else "frontend",
+            cast("str", component["version"]),
+            {**component, "filename": name},
             "filename",
-            (str(cached.parent) if offline else cast("str", frontend["url"]).rsplit("/", 1)[0],),
+            (str(cached.parent) if offline else cast("str", component["url"]).rsplit("/", 1)[0],),
             cached,
         )
     return [*missing, *_pack_missing_inputs(snapshot, store, offline=offline)]
@@ -442,6 +454,9 @@ def _pack_missing_inputs(
         for row in dependency_rows:
             if row["name"] not in cast("list[str]", base["replaces"]):
                 versions[cast("str", row["name"])] = cast("str", row["version"])
+    compiler = select_compiler(engine, cast("dict[str, object]", provenance.get("channel", {})))
+    if compiler is not None:
+        versions["dinkster-workflow"] = cast("str", compiler["version"])
     if "inference-process.json" in metadata:
         process = parse_metadata(metadata["inference-process.json"].encode("utf-8"))
         parent_versions = process.get("parentVersions", {})
@@ -833,6 +848,9 @@ def _replacement_wheel_receipt(
     frontend = select_frontend(engine, channel)
     if frontend is not None:
         rows.append({**frontend, "filename": frontend_filename(frontend)})
+    compiler = select_compiler(engine, channel)
+    if compiler is not None:
+        rows.append({**compiler, "filename": compiler_filename(compiler)})
     wheels = selected_wheel_rows(
         metadata["constraints.txt"], rows, {"tags": tags, "markers": markers}
     )
@@ -1199,6 +1217,7 @@ def plan_restore(
     return {
         "format": "dinkster.restore-plan/1",
         "entry": entry_id,
+        "nextUpdateChannel": read_document(root / "environment.json")["channel"],
         "observed": observed,
         "missing": missing,
         "alternatives": alternatives,

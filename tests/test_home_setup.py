@@ -21,7 +21,7 @@ from test_environment_runtime import free_port
 
 from tests.account_model_settings import save_model_settings
 from tests.async_scenarios import run_scenario
-from tests.fixtures.environments.build import KEYS, build, wheel
+from tests.fixtures.environments.build import KEYS, build, channel_json, read_channel, wheel
 
 
 @pytest.mark.parametrize(
@@ -1494,10 +1494,11 @@ environment_state.preparation_progress = progress
 
 @pytest.mark.usefixtures("signed_channels")
 @pytest.mark.parametrize("opened", [False, True])
-@pytest.mark.parametrize("operation", ["update", "restore"])
+@pytest.mark.parametrize("operation", ["update", "restore", "repair"])
 def test_installation_job_binds_review_and_cancels_real_cli_without_opening_stopped_installation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, opened: bool, operation: str
 ) -> None:
+    from dinkster_library import LibraryClient
     from dinkster_supervisor.environment_runtime import (
         engine_assignments,
         engine_status,
@@ -1509,13 +1510,17 @@ def test_installation_job_binds_review_and_cancels_real_cli_without_opening_stop
     monkeypatch.setenv("DINKSTER_LIBRARY_ROOT", str(tmp_path / "library"))
     for variable in ("XDG_DATA_HOME", "LOCALAPPDATA"):
         monkeypatch.setenv(variable, str(tmp_path / "user-data"))
+    if operation == "update":
+        with LibraryClient(tmp_path / "library") as helper:
+            helper.call("projects.list")
     root = tmp_path / "installation"
     cancel = True
     change_before_launch = False
     launch = asyncio.create_subprocess_exec
+    command_operation = "doctor" if operation == "repair" else operation
 
     async def signed_process(executable: str, *arguments: str, **kwargs: Any):
-        if change_before_launch and operation in arguments and "--yes" in arguments:
+        if change_before_launch and command_operation in arguments and "--yes" in arguments:
             settings_path = root / "environment.json"
             changed = json.loads(settings_path.read_text())
             changed["responseCompression"] = True
@@ -1525,7 +1530,7 @@ def test_installation_job_binds_review_and_cancels_real_cli_without_opening_stop
                 "from dinkster_supervisor import environment, environment_channel_signatures; "
                 f"environment_channel_signatures.CHANNEL_KEYS = {KEYS!r}\n"
             )
-            if cancel and operation in arguments and "--yes" in arguments:
+            if cancel and command_operation in arguments and "--yes" in arguments:
                 module = "environment_restore" if operation == "restore" else "environment"
                 script += f"from dinkster_supervisor import {module} as observed\n"
                 script += """
@@ -1568,6 +1573,9 @@ observed.preparation_progress = progress
         channel = Path(fixture["mirror"]) / "channels/nightly.json"
         original_channel = channel.read_bytes()
         channel.write_bytes(Path(fixture["updatedChannel"]).read_bytes())
+        if operation == "update":
+            stable = {**read_channel(channel), "channel": "stable"}
+            channel.with_name("stable.json").write_bytes(channel_json(stable, "stable"))
         if operation == "restore":
             assert (await home_setup.environment_command(root, "update", "--yes"))["current"] == 2
         await asyncio.to_thread(stop_engine, root, "main")
@@ -1577,6 +1585,8 @@ observed.preparation_progress = progress
         home = Home(watch_interval=0.01)
         path = "/supervisor/installations/" + operation
         params = {"root": str(root), **({"entry": "1"} if operation == "restore" else {})}
+        if operation == "update":
+            params["channel"] = "nightly"
         async with TestClient(TestServer(create_home_app(home, frontend=None))) as client:
             if opened:
                 await home.open(root, "main")
@@ -1596,6 +1606,17 @@ observed.preparation_progress = progress
                     assert (
                         await client.get(path, params={"root": str(root), "entry": entry})
                     ).status == 400
+            if operation == "update":
+                response = await client.get(path, params={"root": str(root), "channel": "stable"})
+                assert response.status == 200, await response.text()
+                switch = (await response.json())["plan"]
+                assert switch["sourceChannel"] == "nightly" and switch["channel"] == "stable"
+                assert switch["channelChanged"] and switch["impact"] is not None
+                assert (root / "environment.json").read_bytes() == settings
+                response = await client.get(path, params={"root": str(root)})
+                assert response.status == 200, await response.text()
+                saved = (await response.json())["plan"]
+                assert saved["channel"] == "nightly" and not saved["channelChanged"]
             response = await client.get(path, params=params)
             assert response.status == 200, await response.text()
             plan = (await response.json())["plan"]
@@ -1603,8 +1624,12 @@ observed.preparation_progress = progress
                 assert plan["observed"]["current"] == current and plan["exact"] is True
                 plan_id = plan["alternatives"][0]["planId"]
             else:
-                assert plan["current"] == 1 and plan["version"] == "2.0"
+                assert plan["current"] == 1 and plan["version"] == (
+                    "1.0" if operation == "repair" else "2.0"
+                )
                 plan_id = plan["id"]
+                if operation == "update":
+                    assert plan["channel"] == "nightly" and plan["downloadBytes"] is None
             assert (root / "environment.json").read_bytes() == settings
             assert (root / "builds" / str(current) / "build.json").read_bytes() == previous
             expected_state = "ready" if opened else "stopped"
@@ -1692,7 +1717,7 @@ observed.preparation_progress = progress
                     assert (root / "current").read_text() == f"{current + 1}\n"
                     assert json.loads(
                         (root / "builds" / str(current + 1) / "build.json").read_text()
-                    )["engine"]["version"] == ("1.0" if operation == "restore" else "2.0")
+                    )["engine"]["version"] == ("2.0" if operation == "update" else "1.0")
                 engines = engine_status(root)
                 assert len(engines) == 1 and engines[0]["state"] == expected_state
                 assignments = engine_assignments(root, current if cancelling else current + 1)
@@ -2119,7 +2144,7 @@ environment.preparation_progress = progress
                     (unrelated / "keep.txt").write_text("not setup state")
                     for params in (
                         {"root": str(root), "variant": "different-build"},
-                        {"root": str(root), "channel": "stable"},
+                        {"root": str(root), "channel": "nightly"},
                         {"root": str(unrelated)},
                     ):
                         other = await (await client.get("/supervisor/setup", params=params)).json()

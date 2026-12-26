@@ -64,8 +64,11 @@ def test_tools_cli_acquires_channel_publication_without_engine_payloads(
     )
     output, payloads = tools_publication
     mirror = tmp_path / "mirror"
-    _, _, channel = _mirror(mirror)
-    data = (output / "tools-manifest.json").read_bytes()
+    _, engine, channel = _mirror(mirror)
+    manifest = json.loads((output / "tools-manifest.json").read_bytes())
+    manifest["commit"] = engine["commit"]
+    data = json.dumps(manifest).encode("ascii")
+    (output / "tools-manifest.json").write_bytes(data)
     sha = hashlib.sha256(data).hexdigest()
     label = f"{json.loads(data)['label']}-{sha[:8]}"
     release = mirror / "tools" / label
@@ -79,7 +82,9 @@ def test_tools_cli_acquires_channel_publication_without_engine_payloads(
     (mirror / "channels/nightly.json").write_bytes(
         environment_channel_signatures.sign_channel(channel, "nightly", key)
     )
-    shutil.rmtree(mirror / "engine")
+    for path in (mirror / "engine").rglob("*"):
+        if path.is_file() and path.name != "release-manifest.json":
+            path.unlink()
     shutil.rmtree(mirror / "base")
     destination = tmp_path / "acquired"
     local_label = json.loads(data)["label"]
@@ -105,6 +110,8 @@ def test_tools_cli_acquires_channel_publication_without_engine_payloads(
         "tools",
         "--mirror",
         str(mirror),
+        "--channel",
+        "nightly",
         "--json",
     ]
     monkeypatch.setattr(sys, "argv", [*arguments, "--plan"])
@@ -406,11 +413,13 @@ def tools_publication(tmp_path: Path) -> tuple[Path, dict[str, bytes]]:
 
 @pytest.mark.usefixtures("signed_channels")
 @pytest.mark.parametrize("nightly_exists", [True, False])
+@pytest.mark.parametrize("matching_source", [True, False])
 def test_stable_publication_only_writes_stable(
     tools_publication: tuple[Path, dict[str, bytes]],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     nightly_exists: bool,
+    matching_source: bool,
 ):
     from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
     from dinkster_supervisor.environment_channel_signatures import verify_channel
@@ -426,12 +435,13 @@ def test_stable_publication_only_writes_stable(
     base_path = mirror / "base/fixture-cpu" / base["id"][7:] / "manifest.json"
     nightly = mirror / "channels/nightly.json"
     before = nightly.read_bytes()
+    stable_before = (mirror / "channels/stable.json").read_bytes()
     if not nightly_exists:
         nightly.unlink()
     output, _ = tools_publication
     path = output / "tools-manifest.json"
     manifest = json.loads(path.read_bytes())
-    manifest["commit"] = engine["commit"]
+    manifest["commit"] = engine["commit"] if matching_source else "f" * 40
     path.write_text(json.dumps(manifest), encoding="ascii")
     label = f"{manifest['label']}-{sha256(path)[:8]}"
     shutil.copytree(output, mirror / "tools" / label)
@@ -464,6 +474,12 @@ def test_stable_publication_only_writes_stable(
         "urlopen",
         lambda *a, **kw: io.BytesIO((release / "release-manifest.json").read_bytes()),
     )
+    if not matching_source:
+        with pytest.raises(ValueError, match="must come from the same commit"):
+            publisher.publish(release, [base_path], "stable", "0.7.1", tools_release=output)
+        assert (mirror / "channels/stable.json").read_bytes() == stable_before
+        assert nightly.read_bytes() == before if nightly_exists else not nightly.exists()
+        return
     publisher.publish(release, [base_path], "stable", "0.7.1", tools_release=output)
     stable = verify_channel((mirror / "channels/stable.json").read_bytes(), "stable")
     assert stable["minimumDesktopVersion"] == "0.7.1"
@@ -716,7 +732,7 @@ def test_tools_archive_runs_from_relocated_path_without_host_tools(
 
     monkeypatch.setattr(environment_channel_signatures, "CHANNEL_KEYS", KEYS)
     mirror = tmp_path / "tools mirror"
-    _, _, channel = _mirror(mirror)
+    _, engine, channel = _mirror(mirror)
     publication = tmp_path / "new-tools"
     publication.mkdir()
     for name in TOOLS_ARCHIVES:
@@ -737,6 +753,8 @@ def test_tools_archive_runs_from_relocated_path_without_host_tools(
                     )
                 archive.writestr(member, data)
     manifest = build_tools_release.build(ROOT, publication)
+    manifest["commit"] = engine["commit"]
+    (publication / "tools-manifest.json").write_text(json.dumps(manifest), encoding="ascii")
     identity = sha256(publication / "tools-manifest.json")
     label = f"{manifest['label']}-{identity[:8]}"
     release = mirror / "tools" / label
@@ -754,6 +772,16 @@ def test_tools_archive_runs_from_relocated_path_without_host_tools(
         "libraryApi": 1,
         "libraryCapabilities": ["fixture.scan", "index.scan.selected"],
     }
+    with pytest.raises(EnvironmentError, match="Tools proposal changed"):
+        library_command(
+            capability_project,
+            needed,
+            sources=sources,
+            expected_tools={
+                key: value.replace(identity[:8], "0" * 8) for key, value in channel["tools"].items()
+            },
+        )
+    assert not (capability_project / "library-tools.json").exists()
     capable = library_command(capability_project, needed, sources=sources)
     assert Path(capable[0]).is_relative_to(capability_project / "tools")
     with LibraryClient(capability_project / "library", command=capable) as helper:

@@ -122,6 +122,8 @@ from dinkster_shared_routes.library import (
     LibraryQuery,
     availability_routes,
 )
+from dinkster_shared_routes.records import RECORD_CONTROLS_KEY, RecordControls, upload_routes
+from dinkster_shared_routes.records import routes as shared_record_routes
 from dinkster_store.http_endpoints import EndpointError, StreamBody
 from dinkster_store.primitives import open_read, read_text, replace_file
 from dinkster_values import (
@@ -2611,6 +2613,14 @@ def add_library_routes(
     app.cleanup_ctx.append(cleanup_policy)
     app[AVAILABLE_ASSETS_KEY] = available_assets
     install_routes(app, availability_routes)
+    app[RECORD_CONTROLS_KEY] = RecordControls(
+        upload=handle_upload,
+        create=handle_library_create,
+        get=handle_library_get,
+        update=handle_library_update,
+    )
+    install_routes(app, upload_routes)
+    install_routes(app, shared_record_routes)
     install_routes(app, asset_routes)
     app[LIBRARY_LIST_KEY] = list_library
     install_routes(app, storage_cleanup_routes)
