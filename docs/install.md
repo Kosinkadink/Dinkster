@@ -75,18 +75,30 @@ An approximate restore requires its displayed proposal approval; `--yes` alone
 does not approve substitutions. These operations use the same snapshot
 management as Desktop and leave models, outputs and workflows untouched.
 
+## Upgrade a pip installation
+
+For library use or trusted torch nodes in the serving process, run these
+commands in the Python environment that hosts them. They also work for a
+clean install:
+
+```sh
+python -m pip install --upgrade "dinkster[inference]"
+python -m pip check
+```
+
+`dinkster` pins matching versions of `dinkster-api` and `dinkster-engine`.
+Upgrading either companion alone can leave the installed set inconsistent.
+Use the command above to upgrade them together and select the matching
+inference runtime. For the CLI alone, omit `[inference]` to avoid installing
+torch. Neither command changes the managed snapshot used by Desktop or the CLI.
+
 ## Inspect a wheel release
 
-The `dinkster` wheel does not require torch or `dinkster-inference` by default.
-For trusted torch nodes hosted in the serving process, install `dinkster[inference]`
-from the same release. The extra pins the inference runtime for explicit library
-or in-process use; it does not change public CLI setup or serving. Pip setup and
-Desktop build the same managed snapshot, where locked packs share the
-snapshot's inference and torch distributions.
+A package-only release contains the `dinkster`, `dinkster-api` and
+`dinkster-engine` wheels. It does not select a new managed channel version.
+A full engine release contains:
 
-Each `vX.Y.Z` release contains:
-
-- the `dinkster`, `dinkster-api` and `dinkster-supervisor` wheels, with the
+- the `dinkster`, `dinkster-api`, `dinkster-engine` and `dinkster-supervisor` wheels, with the
   browser application embedded in the engine;
 - `constraints.txt`, exported from `uv.lock` with hashes;
 - `release-manifest.json` with exact per-variant dependency identities and `SHA256SUMS`;
