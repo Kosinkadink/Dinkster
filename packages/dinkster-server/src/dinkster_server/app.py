@@ -338,6 +338,7 @@ from dinkster_values import (
     CORE_STRING,
     ENGINE_EVENT_FRAME_LIMIT_BYTES,
     ENGINE_EVENT_QUEUE_LIMIT_BYTES,
+    IMAGE_TYPE,
     MEBIBYTE,
     VIDEO_TYPE,
     DetachedPayload,
@@ -1216,7 +1217,9 @@ class _SurfaceValidation:
     replacement_problems: tuple[ReplacementProblem, ...]
 
 
-ResidentPng = Callable[[str, Value, str | None, Mapping[str, str]], Awaitable[Rendition | None]]
+ResidentPng = Callable[
+    [str, Value, str, str | None, Mapping[str, str]], Awaitable[Rendition | None]
+]
 
 
 class ServerState:
@@ -4103,16 +4106,17 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Stream
         return _rendition_problem(404, "rendition_unavailable", "rendition source is unavailable")
     document_rendition = library is not None and _mime == IMAGE_DOCUMENT_MEDIA_TYPE
     not_modified = any(tag.value in (etag_value, "*") for tag in (request.if_none_match or ()))
+    cache_headers = {
+        "ETag": f'"{etag_value}"',
+        "Cache-Control": cache_control,
+        "Vary": "Authorization",
+    }
     if not_modified and not document_rendition and not playback:
-        return web.Response(
-            status=304,
-            headers={
-                "ETag": f'"{etag_value}"',
-                "Cache-Control": cache_control,
-                "Vary": "Authorization",
-            },
-        )
-    cacheable_thumbnail = not document_rendition and spec.kind in ("png", "frame", "poster")
+        return web.Response(status=304, headers=cache_headers)
+    image_thumbnail = value.type_id == IMAGE_TYPE and spec.kind == "thumbnail"
+    cacheable_thumbnail = not document_rendition and (
+        image_thumbnail or spec.kind in ("png", "frame", "poster")
+    )
 
     async def _produce_value() -> Rendition:
         # A value still resident in a worker is read for this request only,
@@ -4140,9 +4144,13 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Stream
                         result if spec.kind == "frame" else Rendition("poster", _mime, result.data)
                     )
                 handle = value.payload.handle_ref
-                if handle and spec.kind == "png" and state.resident_png is not None:
+                if (
+                    handle
+                    and (image_thumbnail or spec.kind == "png")
+                    and state.resident_png is not None
+                ):
                     png = await state.resident_png(
-                        handle[0], value, spec.version, normalized_parameters or {}
+                        handle[0], value, spec.kind, spec.version, normalized_parameters or {}
                     )
                     if png is not None:
                         return png
@@ -4324,21 +4332,12 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Stream
             },
         )
     if not_modified:
-        return web.Response(
-            status=304,
-            headers={
-                "ETag": f'"{etag_value}"',
-                "Cache-Control": cache_control,
-                "Vary": "Authorization",
-            },
-        )
+        return web.Response(status=304, headers=cache_headers)
     return web.Response(
         body=media_body(request, rendition.data),
         content_type=rendition.mime,
         headers={
-            "ETag": f'"{etag_value}"',
-            "Cache-Control": cache_control,
-            "Vary": "Authorization",
+            **cache_headers,
             "X-Dinkster-Type-Id": value.type_id,
             "X-Dinkster-Fingerprint": value.fingerprint,
             "X-Dinkster-Rendition": rendition.kind,

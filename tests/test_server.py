@@ -4290,7 +4290,7 @@ def test_values_endpoint_image_batch_selects_exact_pixels_without_changing_sourc
     from PIL import Image
 
     colors = ((17, 34, 51), (68, 85, 102), (119, 136, 153))
-    pixels = np.zeros((3, 2, 4, 3), dtype=np.float32)
+    pixels = np.zeros((3, 150, 300, 3), dtype=np.float32)
     for index, color in enumerate(colors):
         pixels[index] = np.array(color, dtype=np.float32) / 255
     source = encode_image_array(pixels)
@@ -4336,6 +4336,20 @@ def test_values_endpoint_image_batch_selects_exact_pixels_without_changing_sourc
             discovery = await (await client.get(url)).json()
             png = next(item for item in discovery["renditions"] if item["kind"] == "png")
             assert "batch" in png["parameters"]
+            assert png["default"]
+            thumb = next(item for item in discovery["renditions"] if item["kind"] == "thumbnail")
+            small = url + "&rendition=" + thumb["cacheKey"]
+            tags: set[str] = set()
+            for suffix, width in (("", 256), ("&size=128", 128), ("&size=512", 300)):
+                response = await client.get(small + "&batch=2" + suffix)
+                assert response.status == 200
+                tags.add(response.headers["ETag"])
+                with Image.open(io.BytesIO(await response.read())) as image:
+                    assert image.size == (width, width // 2)
+                    assert image.getpixel((0, 0)) == colors[2]
+            assert len(tags) == 3
+            for invalid in ("size=129", "size=-1", "batch=3", "size=128&size=512"):
+                assert (await client.get(small + "&" + invalid)).status == 400
             rendition_url = url + "&rendition=" + png["cacheKey"]
             bodies: list[bytes] = []
             etags: list[str] = []
@@ -4344,8 +4358,8 @@ def test_values_endpoint_image_batch_selects_exact_pixels_without_changing_sourc
                 assert response.status == 200
                 body = await response.read()
                 with Image.open(io.BytesIO(body)) as image:
-                    assert image.size == (4, 2)
-                    assert image.convert("RGB").tobytes() == bytes(color) * 8
+                    assert image.size == (300, 150)
+                    assert image.convert("RGB").tobytes() == bytes(color) * (300 * 150)
                 bodies.append(body)
                 etags.append(response.headers["ETag"])
             assert len(set(etags)) == 3

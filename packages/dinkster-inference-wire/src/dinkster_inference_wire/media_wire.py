@@ -49,7 +49,11 @@ from dinkster_values import (
 )
 from dinkster_values.audio_codec import audio_window, effective_audio_facts
 from dinkster_values.audio_lazy import AUDIO_WINDOW_LIMIT
-from dinkster_values.image_codec import normalize_image_png_request, normalize_mask_png_request
+from dinkster_values.image_codec import (
+    normalize_image_png_request,
+    normalize_mask_png_request,
+    register_image_thumbnail,
+)
 from dinkster_values.image_edits import is_edited_media, materialize_media
 from dinkster_values.model import BufferDecoder
 
@@ -184,6 +188,7 @@ def register_media_types(
                     else normalize_mask_png_request
                 ),
             )
+    register_image_thumbnail(registry, IMAGE_TYPE)
     if registry.asset_decoder_for(IMAGE_TYPE) is None:
         registry.register_asset_decoder(
             IMAGE_TYPE, provider_id=IMAGE_FILE_DECODER_ID, decode=decode_image_file
