@@ -58,6 +58,7 @@ from dinkster_protocol import (
     PreviewPolicy,
     SavedArtifact,
     attention_policy_config_to_wire,
+    dispatch_timing,
 )
 from dinkster_schema.reporting import ImageDocumentArtifact
 from dinkster_values import (
@@ -449,7 +450,8 @@ class JobQueue:
             # cannot be written, the raise propagates, the submission is
             # refused, and the queue is untouched - no in-memory state for
             # a job the disk never heard of.
-            self._store.job_accepted(job)
+            with dispatch_timing.work("queue.record_accepted", run=job.run_id):
+                self._store.job_accepted(job)
         if existing is not None:
             # Resubmitting a key retires its terminal predecessor completely:
             # its run must not resolve to the new job, and its history slot
@@ -667,10 +669,12 @@ class JobQueue:
                 job.started_at = time.time()
                 if self._store is not None:
                     try:
-                        self._store.job_started(job)
+                        with dispatch_timing.work("queue.record_started", run=job.run_id):
+                            self._store.job_started(job)
                     except Exception:  # noqa: BLE001 - must not kill the dispatcher
                         log.exception("durable job-started write failed for job %s", job.key)
                 self._running.add(job.key)
+                dispatch_timing.mark("queue.dispatched", run=job.run_id)
                 job.task = asyncio.get_running_loop().create_task(self._run_job(job))
                 self._emit(job)
 
@@ -680,13 +684,15 @@ class JobQueue:
         error: dict[str, Any] | None = None
         try:
             if self._prepare_job is not None:
-                await self._prepare_job(job)
+                with dispatch_timing.wait("queue.prepare_job", run=job.run_id):
+                    await self._prepare_job(job)
             if self._job_context is not None:
-                context = self._job_context(job)
-                if isinstance(context, AbstractAsyncContextManager):
-                    await ownership.enter_async_context(context)
-                else:
-                    ownership.enter_context(context)
+                with dispatch_timing.wait("queue.job_context", run=job.run_id):
+                    context = self._job_context(job)
+                    if isinstance(context, AbstractAsyncContextManager):
+                        await ownership.enter_async_context(context)
+                    else:
+                        ownership.enter_context(context)
             if job.execution is not None:
 
                 def receive_artifacts(artifacts: tuple[SavedArtifact, ...]) -> None:

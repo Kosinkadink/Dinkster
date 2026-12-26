@@ -26,6 +26,13 @@ async def main():
     gc.collect()
     dispatch_timing.mark("instant")
 
+class Helper:
+    def call(self, operation, **arguments):
+        return operation, arguments
+
+helper = Helper()
+dispatch_timing.time_calls(helper, "call", "helper.call")
+assert helper.call("read", id=3) == ("read", {"id": 3})
 asyncio.run(main())
 print(dispatch_timing.enabled())
 """
@@ -58,6 +65,8 @@ def test_each_kind_of_record_carries_its_clock_reading_task_and_facts(tmp_path: 
     assert inner["kind"] == "work" and inner["loop"] is True and inner["size"] == 3
     assert instant["kind"] == "mark" and instant["dur"] == 0
     assert outer["t"] <= inner["t"] <= instant["t"]
+    helper = records["helper.call"]
+    assert helper["kind"] == "work" and helper["operation"] == "read" and helper["loop"] is False
     assert inner["task"] == outer["task"] == instant["task"]
     collection = records["gc.collect"]
     assert collection["kind"] == "collect" and collection["generation"] == 2

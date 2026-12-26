@@ -81,7 +81,7 @@ from dinkster_memory import (
     parse_budgets,
     parse_size,
 )
-from dinkster_protocol import AttentionPolicy, validate_attention_policy
+from dinkster_protocol import AttentionPolicy, dispatch_timing, validate_attention_policy
 from dinkster_registry import ArtifactError, InstallError
 from dinkster_schema import (
     LOG_LEVEL_ENV,
@@ -1539,6 +1539,7 @@ def main(argv: list[str] | None = None) -> None:
                 if engine_identity is not None:
                     engine_lifetime = stack.enter_context(EngineLifetime(library, engine_identity))
                     library_helper = stack.enter_context(LibraryClient(library))
+                    dispatch_timing.time_calls(library_helper, "call", "library.call")
             _serve(
                 args,
                 parser,

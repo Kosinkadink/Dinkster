@@ -228,6 +228,24 @@ def finish_wait(name: str, started_ns: int, **detail: object) -> None:
         _record("wait", name, started_ns, now() - started_ns, detail, loop=True)
 
 
+def time_calls(target: object, method: str, name: str) -> None:
+    """Record, from now on, every call of ``target.method`` as synchronous work.
+
+    Each record carries the call's first positional argument as ``operation``. The
+    method is replaced on that one object by a wrapper that passes every argument and
+    the result through. Does nothing when timing is off.
+    """
+    if _path is None:
+        return
+    call = getattr(target, method)
+
+    def timed(*args: Any, **arguments: Any) -> Any:
+        with work(name, operation=args[0] if args else None):
+            return call(*args, **arguments)
+
+    setattr(target, method, timed)
+
+
 def watch_loop() -> None:
     """Report, from now on, every time the running event loop wakes late.
 
@@ -270,6 +288,7 @@ __all__ = [
     "mark",
     "now",
     "task_of",
+    "time_calls",
     "wait",
     "watch_loop",
     "work",

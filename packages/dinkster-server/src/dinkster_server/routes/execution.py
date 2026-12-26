@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
 from aiohttp import web
+from dinkster_protocol import dispatch_timing
 from dinkster_store.http_endpoints import (
     WORKFLOW_BODY_LIMIT,
     EndpointError,
@@ -51,7 +52,8 @@ async def plan(request: web.Request, *, body: JsonBody) -> web.Response:
 )
 async def submit(request: web.Request, *, body: JsonBody) -> web.Response:
     # The graph, policies, and asset consent use their domain decoders at admission.
-    return await handle_submit(request, body.value)
+    with dispatch_timing.wait("server.submit"):
+        return await handle_submit(request, body.value)
 
 
 @routes.post(

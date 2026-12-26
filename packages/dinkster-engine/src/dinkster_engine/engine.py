@@ -4251,6 +4251,7 @@ class Engine:
         run_id = run_id if run_id is not None else uuid.uuid4().hex[:12]
         if run_id in self._run_schemas or run_id in self._compiling_run_ids:
             raise ActiveRunIdError(f"run_id {run_id!r} is already active")
+        dispatch_timing.mark("engine.run_entered", run=run_id)
         runtime = execution or self.pin_execution()
         # Every admission hook reads an immutable graph captured at run entry.
         graph = snapshot_graph(graph)
@@ -4325,17 +4326,18 @@ class Engine:
             # One elaboration pass per run (hazard H10): the SAME effective map
             # feeds validation, cache keys, and invocations, so what validation
             # approved is exactly what executes - no re-elaboration anywhere.
-            effective, diagnostics = elaborate_graph(graph, schemas)
-            # The registry supplies type names, equivalences, and coercion providers.
-            diagnostics = diagnostics + validate(
-                graph,
-                schemas,
-                targets,
-                effective,
-                known_types=runtime.known_types
-                if runtime.known_types is not None
-                else self._registry,
-            )
+            with dispatch_timing.work("engine.elaborate_and_validate", run=run_id):
+                effective, diagnostics = elaborate_graph(graph, schemas)
+                # The registry supplies type names, equivalences, and coercion providers.
+                diagnostics = diagnostics + validate(
+                    graph,
+                    schemas,
+                    targets,
+                    effective,
+                    known_types=runtime.known_types
+                    if runtime.known_types is not None
+                    else self._registry,
+                )
             if has_errors(diagnostics):
                 raise GraphValidationError(diagnostics)
             for node_id, output_ids in (requested_outputs or {}).items():
@@ -4362,7 +4364,8 @@ class Engine:
                             },
                         )
                     )
-            await self._validate_admission(graph, effective)
+            with dispatch_timing.wait("engine.validate_admission", run=run_id):
+                await self._validate_admission(graph, effective)
             needed = reachable_from(graph, targets)
 
             def needs_full_precision_in_graph(
