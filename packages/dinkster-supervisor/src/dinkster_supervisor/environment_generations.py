@@ -712,6 +712,7 @@ def prepare_registry_inputs(
     project: Path,
     installed_lock: Path | None = None,
     additions: tuple[str, ...] = (),
+    reviewed_registry: dict[str, object] | None = None,
     pack_locks: tuple[Path, ...] = (),
     prepare_locks: Callable[[Path, Path, Path, Path], tuple[Path, ...]] | None = None,
     preflight: Callable[[Path, Path, Path], None] | None = None,
@@ -761,6 +762,22 @@ def prepare_registry_inputs(
                 ) from exc
             return cast("dict[str, object]", raw)
 
+        reviewed = None
+        if reviewed_registry is not None:
+            reviewed = cast("dict[str, list[dict[str, str]]]", reviewed_registry["sources"])[
+                "packs"
+            ]
+            additions = tuple(
+                f"{row['pack']}@{row['version']}"
+                for row in reviewed
+                if row["publisher"] == "dinkster" and row["source"].partition(":")[0] == "registry"
+            )
+            if not pack_locks and prepare_locks is None:
+                output.mkdir()
+                locks = cast("dict[str, dict[str, object]]", reviewed_registry["dependencyLocks"])
+                for number, lock in enumerate(locks.values()):
+                    write_document(output / f"{number}.json", lock)
+                pack_locks = tuple(sorted(output.glob("*.json")))
         selection = (
             ["--installed-lock", str(installed_lock), "--retain-sources"]
             if installed_lock is not None
@@ -813,6 +830,13 @@ def prepare_registry_inputs(
             raise EnvironmentError(
                 "target registry preparation returned inconsistent source inputs"
             )
+        if reviewed is not None:
+            admitted = cast("list[dict[str, str]]", read_document(catalog)["packs"])
+            # Claims are derived from the digest-checked wheel during admission.
+            if [dict(row, claims=[]) for row in admitted] != [
+                dict(row, claims=[]) for row in reviewed
+            ]:
+                raise EnvironmentError("Registry source changed; review a new plan")
         if preflight is not None:
             preflight(scratch / "engine", catalog, artifacts)
         if pack_locks:

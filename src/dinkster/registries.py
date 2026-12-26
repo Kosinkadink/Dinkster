@@ -1339,6 +1339,7 @@ def plan_registry_changes(
     *,
     selections: tuple[str, ...] = (),
     updates: tuple[str, ...] | None = None,
+    engine_update: bool = False,
     engine_version: str,
     variant: str,
     base_id: str,
@@ -1350,11 +1351,20 @@ def plan_registry_changes(
     errors: list[str] | None = None,
 ) -> tuple[Lockfile, tuple[PackLock, ...]]:
     """Inspect published replacements, retaining every unselected source verbatim."""
+    if engine_update and (selections or updates is not None):
+        raise InstallError("engine update cannot be combined with explicit pack changes")
     if selections and updates is not None:
         raise InstallError("exact selections and compatible updates are mutually exclusive")
     current = {entry.pack: entry for entry in installed.packs}
     requested: dict[str, str | None] = {}
-    if updates is not None:
+    if engine_update:
+        requested = {
+            entry.pack: None
+            for entry in installed.packs
+            if entry.publisher == "dinkster"
+            and (entry.source == "registry" or entry.source.startswith("registry:"))
+        }
+    elif updates is not None:
         for name in updates or tuple(
             entry.pack
             for entry in installed.packs
@@ -1422,7 +1432,16 @@ def plan_registry_changes(
             replacements.append(entry)
         except (InstallError, OSError, ValueError, http.client.HTTPException) as exc:
             failures.append(f"{name}: {exc}")
-    sources = Lockfile.of(replacements)
+    retained = [entry for entry in installed.packs if entry.pack not in requested]
+    sources = Lockfile.of(
+        replacements
+        + [
+            entry
+            for entry in retained
+            if engine_update
+            and (entry.source == "registry" or entry.source.startswith("registry:"))
+        ]
+    )
     locks = read_registry_pack_locks(
         config,
         sources,
@@ -1438,12 +1457,7 @@ def plan_registry_changes(
         errors.extend(failures)
     elif failures:
         raise InstallError("registry pack changes refused:\n" + "\n".join(failures))
-    return (
-        Lockfile.of(
-            [entry for entry in installed.packs if entry.pack not in requested] + replacements
-        ),
-        locks,
-    )
+    return Lockfile.of(retained + replacements), locks
 
 
 def prepare_registry_pack_locks(

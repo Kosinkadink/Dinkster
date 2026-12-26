@@ -410,11 +410,16 @@ class SetupJobs:
         root = await asyncio.to_thread(resolve_installation_root, root)
         if root not in await asyncio.to_thread(self._installations):
             raise SetupRefused("unknown-installation", "Choose a registered installation.")
-        if self.busy and self._running_plan is not None:
-            if self._running_plan.get("operation") == "update" and self._running_plan[
-                "root"
-            ] == str(root):
-                return self._running_plan
+        running = self._running_plan
+        if (
+            self.busy
+            and running is not None
+            and running.get("operation") == "update"
+            and running["root"] == str(root)
+        ):
+            if (channel or running["sourceChannel"]) != running["channel"]:
+                raise SetupRefused("setup-active", "An update for another channel is running.")
+            return running
         facts = await self._plan_command(
             root, "update", *(("--channel", channel) if channel is not None else ())
         )
