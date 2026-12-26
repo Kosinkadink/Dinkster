@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import itertools
 import json
 import math
 import statistics
@@ -17,6 +18,7 @@ from typing import Any
 
 from dinkster_graph import GraphNode, graph_from_wire
 
+from tools.workflow_benchmark_guard import LIMITS, PressureGuard
 from tools.workflow_benchmark_observer import validate_free_response, validate_window
 
 REPORT_KIND = "workflow_http"
@@ -146,15 +148,61 @@ def seeded_workflow(graph: dict[str, Any], bindings: list[str], seed: int) -> di
     return result
 
 
+def job_texts(workload: dict[str, Any]) -> list[dict[str, str]]:
+    """Text each job submits under the workload's literal text inputs.
+
+    A workload without changed text varies only seeds, so a warm job reuses the
+    text encoding cached by the job before it. With changed text the cold job
+    keeps the source graph's text and every warm job replaces it; no two jobs
+    share text, so each one encodes its own.
+    """
+    seeds = workload["seeds"]
+    if "changed_text" not in workload:
+        return [{} for _ in seeds]
+    changed = workload["changed_text"]
+    if not isinstance(changed, list) or not changed or len(changed) != len(seeds) - 1:
+        raise ValueError("changed text needs exactly one entry per warm run")
+    if not isinstance(changed[0], dict) or not changed[0]:
+        raise ValueError("changed text entries must map text inputs to strings")
+    graph = workload["graph"]
+    source = {}
+    for binding in changed[0]:
+        node, separator, name = binding.rpartition(".")
+        inputs = graph[node].get("inputs", {}) if separator and node in graph else {}
+        if type(inputs.get(name)) is not str:
+            raise ValueError(f"text input is not a literal string: {binding}")
+        source[binding] = inputs[name]
+    for entry in changed:
+        if (
+            not isinstance(entry, dict)
+            or entry.keys() != source.keys()
+            or any(type(text) is not str for text in entry.values())
+        ):
+            raise ValueError("changed text entries must give strings for the same inputs")
+    texts = [source, *changed]
+    if len({json_digest(text) for text in texts}) != len(texts):
+        raise ValueError("every job needs text that no other job submits")
+    return texts
+
+
+def job_workflow(workload: dict[str, Any], index: int) -> dict[str, Any]:
+    """Source API graph of one job: its seed and, when the workload changes text, its text."""
+    result = seeded_workflow(workload["graph"], workload["seed_inputs"], workload["seeds"][index])
+    for binding, text in job_texts(workload)[index].items():
+        node, _, name = binding.rpartition(".")
+        result[node]["inputs"][name] = text
+    return result
+
+
 def native_job_request(workload: dict[str, Any], index: int) -> dict[str, Any]:
     """Authenticate a compiler export without converting or rewriting its graph."""
     export = workload["native_jobs"]
     seed = workload["seeds"][index]
-    source = seeded_workflow(workload["graph"], workload["seed_inputs"], seed)
+    source = job_workflow(workload, index)
     if (
         not isinstance(export, dict)
         or export.get("api_sha256") != workload["api_sha256"]
-        or not _hex(export.get("frontend_commit"), 40)
+        or not _native_origin(export)
         or not isinstance(export.get("jobs"), list)
         or len(export["jobs"]) != len(workload["seeds"])
     ):
@@ -165,7 +213,7 @@ def native_job_request(workload: dict[str, Any], index: int) -> dict[str, Any]:
         or row.get("seed") != seed
         or row.get("source_graph_sha256") != json_digest(source)
     ):
-        raise ValueError("native job export source graph or seed differs")
+        raise ValueError("native job export source graph, seed or text differs")
     body = row.get("request")
     if not isinstance(body, dict) or set(body) - {
         "clientId",
@@ -185,15 +233,130 @@ def native_job_request(workload: dict[str, Any], index: int) -> dict[str, Any]:
         or any(not isinstance(target, str) or target not in graph.nodes for target in targets)
     ):
         raise ValueError("native job export targets must name graph nodes")
-    for binding in workload["seed_inputs"]:
-        node_id, _, input_id = binding.rpartition(".")
+    literals: dict[str, int | str] = {binding: seed for binding in workload["seed_inputs"]}
+    literals.update(job_texts(workload)[index])
+    bindings = export.get("bindings", {})
+    if (
+        not isinstance(bindings, dict)
+        or set(bindings) - set(literals)
+        or any(not isinstance(native, str) for native in bindings.values())
+    ):
+        raise ValueError("native job export bindings must rename varied source inputs")
+    for binding, expected in literals.items():
+        node_id, _, input_id = bindings.get(binding, binding).rpartition(".")
         node = graph.nodes.get(node_id)
         value = node.inputs.get(input_id) if isinstance(node, GraphNode) else None
-        if type(value) is not int or value != seed:
-            raise ValueError(f"native job export literal seed differs: {binding}")
+        if type(value) is not type(expected) or value != expected:
+            kind = "seed" if type(expected) is int else "text"
+            raise ValueError(f"native job export literal {kind} differs: {binding}")
+    nonce = workload.get("job_nonce")
+    if nonce is not None and not _hex(nonce, 16):
+        raise ValueError("job nonce is malformed")
     result = copy.deepcopy(body)
-    result.update(clientId="workflow-benchmark", jobId=f"run-{index}")
+    result.update(
+        clientId="workflow-benchmark",
+        jobId=f"run-{index}" if nonce is None else f"{nonce}-run-{index}",
+    )
     return result
+
+
+def _native_origin(export: dict[str, Any]) -> bool:
+    """A compiler export names its frontend commit; any other export states its origin."""
+    if "frontend_commit" in export:
+        return _hex(export["frontend_commit"], 40)
+    origin = export.get("origin")
+    return isinstance(origin, str) and bool(origin.strip())
+
+
+def step_node(workload: dict[str, Any], system: str) -> str:
+    """Node whose progress marks sampling steps, as each system names it."""
+    node = workload["step_progress"]["node"]
+    if system == "dinkster":
+        node = workload["native_jobs"].get("step_node", node)
+    if not isinstance(node, str) or not node:
+        raise ValueError("step progress node is malformed")
+    return node
+
+
+def comfyui_step_ticks(events: Any, prompt_id: str, node: str, total: int) -> list[list[float]]:
+    """Progress ticks the benchmark shim recorded for one node of one prompt."""
+    return [
+        [event["t"], event["value"]]
+        for event in events
+        if event.get("event") == "progress"
+        and event.get("prompt_id") == prompt_id
+        and event.get("node") == node
+        and event.get("max") == total
+    ]
+
+
+def dinkster_step_ticks(records: Any, node: str, total: int) -> list[list[float]]:
+    """Progress ticks journaled while a job ran.
+
+    The record kept after the job ends repeats the last tick at the terminal
+    time; it is durable, unlike a live tick, and is not a step boundary.
+    """
+    ticks = []
+    for record in records:
+        payload = record.get("payload")
+        if (
+            record.get("name") != "progress"
+            or record.get("durable") is not False
+            or not isinstance(payload, dict)
+        ):
+            continue
+        data = payload.get("data")
+        if payload.get("nodeId") == node and isinstance(data, dict) and data.get("total") == total:
+            ticks.append([record["timestamp"], data["step"]])
+    return ticks
+
+
+def step_summary(node: str, total: int, ticks: list[list[float]]) -> dict[str, Any]:
+    """Median time of the steps between a node's progress ticks.
+
+    The first step has no opening tick, so its load and warm-up are never
+    counted. A system that publishes progress at a bounded rate skips ticks of
+    fast steps; each step inside such a span gets the span's mean.
+    """
+    if type(total) is not int or total < 2:
+        raise ValueError("step progress total must be an integer above one")
+    intervals: list[float] = []
+    averaged = 0
+    for earlier, later in itertools.pairwise(ticks):
+        steps = later[1] - earlier[1]
+        if steps >= 1 and steps == int(steps):
+            intervals += [(later[0] - earlier[0]) / steps] * int(steps)
+            averaged += int(steps) if steps > 1 else 0
+    if not intervals or any(not math.isfinite(value) or value < 0 for value in intervals):
+        raise ValueError("no step progress interval was observed")
+    median = statistics.median(intervals)
+    if median <= 0:
+        raise ValueError("step progress carries no measurable interval")
+    return {
+        "node": node,
+        "total": total,
+        "ticks": ticks,
+        "interval_count": len(intervals),
+        "averaged_steps": averaged,
+        "median_seconds": median,
+    }
+
+
+def system_memory_summary(
+    summary: dict[str, Any], first: dict[str, int], sample: dict[str, int]
+) -> dict[str, int]:
+    """Fold one host sample into the lowest free RAM, peak swap and swap traffic."""
+    available = summary.get("sampled_minimum_available_bytes")
+    return {
+        "sampled_minimum_available_bytes": sample["available_bytes"]
+        if available is None
+        else min(available, sample["available_bytes"]),
+        "sampled_peak_swap_used_bytes": max(
+            summary.get("sampled_peak_swap_used_bytes") or 0, sample["swap_used_bytes"]
+        ),
+        "swap_in_bytes": sample["swap_in_bytes"] - first["swap_in_bytes"],
+        "swap_out_bytes": sample["swap_out_bytes"] - first["swap_out_bytes"],
+    }
 
 
 def summary(values: list[float]) -> dict[str, float]:
@@ -298,6 +461,18 @@ def validate_workload(workload: dict[str, Any]) -> None:
         raise ValueError("need a cold seed and distinct seeds")
     for seed in seeds:
         seeded_workflow(graph, bindings, seed)
+    job_texts(workload)
+    if "step_progress" in workload:
+        step = workload["step_progress"]
+        if (
+            not isinstance(step, dict)
+            or set(step) != {"node", "total"}
+            or not isinstance(step["node"], str)
+            or not step["node"]
+            or type(step["total"]) is not int
+            or step["total"] < 2
+        ):
+            raise ValueError("step progress must name a node and its step total")
     if not _hex(workload["api_sha256"], 64):
         raise ValueError("invalid workflow export digest")
     if workload["graph_sha256"] != json_digest(graph):
@@ -329,7 +504,7 @@ def validate_workflow_report(report: dict[str, Any]) -> tuple[str, ...]:
     if (
         report.get("report_kind") != REPORT_KIND
         or type(report.get("report_version")) is not int
-        or report["report_version"] not in (1, 2)
+        or report["report_version"] not in (1, 2, 3)
     ):
         problems.append("unsupported workflow report kind/version")
     version = report.get("report_version")
@@ -337,6 +512,7 @@ def validate_workflow_report(report: dict[str, Any]) -> tuple[str, ...]:
     if isinstance(device, dict) and (version, device.get("kind")) not in (
         (1, "cpu"),
         (2, "cuda"),
+        (3, "cuda"),
     ):
         problems.append("workflow report version does not match device kind")
     if report.get("system") not in ("dinkster", "comfyui"):
@@ -345,6 +521,13 @@ def validate_workflow_report(report: dict[str, Any]) -> tuple[str, ...]:
         problems.append("run failed or is incomplete")
     if report.get("cleanup_verified") is not True:
         problems.append("owned process cleanup is not verified")
+    shutdown = report.get("shutdown")
+    if shutdown is not None and (
+        not isinstance(shutdown, dict)
+        or shutdown.get("job_outstanding") is not False
+        or "terminated" in shutdown
+    ):
+        problems.append("the server was stopped with a job outstanding")
     sources = report.get("sources")
     if not isinstance(sources, dict):
         problems.append("missing source provenance")
@@ -368,7 +551,7 @@ def validate_workflow_report(report: dict[str, Any]) -> tuple[str, ...]:
         if not isinstance(workload, dict) or not isinstance(rows, list):
             raise ValueError("missing workload/runs")
         validate_workload(workload)
-        graph, bindings, seeds = workload["graph"], workload["seed_inputs"], workload["seeds"]
+        seeds = workload["seeds"]
         if len(rows) != len(seeds):
             raise ValueError("run count differs from workload")
         identities = set()
@@ -379,9 +562,9 @@ def validate_workflow_report(report: dict[str, Any]) -> tuple[str, ...]:
                 raise ValueError("Dinkster allocator observer identity is missing")
             observer_sha256 = observer["source_sha256"]
         for index, (row, seed) in enumerate(zip(rows, seeds, strict=True)):
-            expected = seeded_workflow(graph, bindings, seed)
+            expected = job_workflow(workload, index)
             if row["seed"] != seed or row["submitted_sha256"] != json_digest(expected):
-                raise ValueError("submitted graph/seed differs from workload")
+                raise ValueError("submitted graph, seed or text differs from workload")
             if "native_jobs" in workload and (
                 report.get("system") != "dinkster"
                 or row.get("native_request_sha256")
@@ -453,6 +636,12 @@ def validate_workflow_report(report: dict[str, Any]) -> tuple[str, ...]:
                 elif not _valid_comfyui_window(row, report.get("device")):
                     raise ValueError("ComfyUI allocator window identity or counters are invalid")
                 window_nonces.add(nonce)
+            if "step_progress" in workload and row["steps"] != step_summary(
+                step_node(workload, report["system"]),
+                workload["step_progress"]["total"],
+                row["steps"]["ticks"],
+            ):
+                raise ValueError("step summary differs from its progress ticks")
             if not _positive(row["client_wall_seconds"]):
                 raise ValueError("invalid client wall interval")
             if (
@@ -504,7 +693,7 @@ def validate_workflow_report(report: dict[str, Any]) -> tuple[str, ...]:
         or memory.get("errors") != []
         or not _positive(memory.get("count"))
     )
-    if version == 1:
+    if version in (1, 3):
         allocator_memory_invalid = (
             not isinstance(memory, dict)
             or not {"allocator_peak_bytes", "unload_residual_bytes"}.issubset(memory)
@@ -591,6 +780,13 @@ def validate_workflow_report(report: dict[str, Any]) -> tuple[str, ...]:
                 allocator_memory_invalid = revalidated != unload
     if base_memory_invalid or allocator_memory_invalid:
         problems.append("missing sampled memory evidence")
+    guard = memory.get("pressure_guard") if isinstance(memory, dict) else None
+    if guard is not None and (
+        not isinstance(guard, dict)
+        or guard.get("limits") != LIMITS
+        or guard.get("stopped") is not None
+    ):
+        problems.append("memory pressure guard stopped the run or ran other limits")
     if (
         not isinstance(device, dict)
         or device.get("kind") not in ("cpu", "cuda")
@@ -649,6 +845,7 @@ def validate_workflow_files(report: dict[str, Any], directory: Path) -> tuple[st
             }:
                 raise ValueError("retained Dinkster execution receipt differs")
             history = json.loads(local(row["history_file"]).read_text())
+            journal: dict[str, Any] = {}
             if system == "comfyui":
                 _, success = comfyui_history_status(history, row["job_id"], body["prompt"])
             else:
@@ -664,6 +861,20 @@ def validate_workflow_files(report: dict[str, Any], directory: Path) -> tuple[st
                 path = local(output["file"])
                 if path.stat().st_size != output["bytes"] or file_digest(path) != output["sha256"]:
                     raise ValueError("retained output digest/size differs")
+            if "step_progress" in workload:
+                node, total = step_node(workload, system), workload["step_progress"]["total"]
+                ticks = (
+                    comfyui_step_ticks(
+                        json.loads(local(row["step_events_file"]).read_text()),
+                        row["job_id"],
+                        node,
+                        total,
+                    )
+                    if system == "comfyui"
+                    else dinkster_step_ticks(journal["records"], node, total)
+                )
+                if ticks != row["steps"]["ticks"]:
+                    raise ValueError("retained step progress differs")
             if report["report_version"] == 2:
                 allocator = json.loads(local(row["allocator_file"]).read_text())
                 if allocator != row["allocator"]:
@@ -681,19 +892,36 @@ def validate_workflow_files(report: dict[str, Any], directory: Path) -> tuple[st
             unload = report["memory"]["unload_record"]
             if full_free != {"request": unload["request"], "response": unload["response"]}:
                 raise ValueError("retained full-free response differs")
-        count, rss, device_used = 0, 0, None
+        count, rss, private, device_used = 0, 0, None, None
+        system_summary: dict[str, Any] = {}
+        first_system = None
+        guard = PressureGuard()
         with local(report["memory"]["samples_file"]).open() as stream:
             for line in stream:
                 sample = json.loads(line)
                 count += 1
                 rss = max(rss, sample["tree_rss_bytes"])
+                if sample.get("tree_private_bytes") is not None:
+                    private = max(private or 0, sample["tree_private_bytes"])
                 if sample["device"] is not None:
                     device_used = max(device_used or 0, sample["device"]["used"])
+                if "system" in sample:
+                    first_system = first_system or sample["system"]
+                    system_summary = system_memory_summary(
+                        system_summary, first_system, sample["system"]
+                    )
+                if "pressure" in sample:
+                    guard.observe(
+                        sample["monotonic_seconds"], sample["epoch_ns"], sample["pressure"]
+                    )
         memory = report["memory"]
         if (
             count != memory["count"]
             or rss != memory["sampled_peak_tree_rss_bytes"]
+            or private != memory.get("sampled_peak_tree_private_bytes")
             or device_used != memory["sampled_peak_device_used_bytes"]
+            or any(memory.get(name) != value for name, value in system_summary.items())
+            or memory.get("pressure_guard") != (guard.summary() if guard.state["samples"] else None)
         ):
             raise ValueError("sampled memory summary differs from retained readings")
     except (OSError, KeyError, TypeError, ValueError, AttributeError) as error:
@@ -720,7 +948,7 @@ def workflow_comparability_problems(
         {
             key: value
             for key, value in report["workload"].items()
-            if key not in {"native_jobs", "native_jobs_sha256"}
+            if key not in {"native_jobs", "native_jobs_sha256", "job_nonce"}
         }
         for report in (ours, theirs)
     ]
@@ -746,6 +974,43 @@ def workflow_comparability_problems(
     return tuple(problems)
 
 
+def warm_jobs_change(workload: dict[str, Any]) -> str:
+    """What separates each warm job from the job before it."""
+    return "seed and text" if "changed_text" in workload else "seed only"
+
+
+def step_medians(report: dict[str, Any]) -> dict[str, float | None]:
+    """Median step interval of the cold job and the median of the warm jobs' medians."""
+    medians = [row["steps"]["median_seconds"] for row in report["runs"]]
+    return {"cold": medians[0], "warm": statistics.median(medians[1:]) if medians[1:] else None}
+
+
+COPIED_INPUTS_SCOPE = (
+    "inputs the server loaded from a copy made after they were hashed; their file "
+    "cache preparation is not matched with the other system. Null where not recorded"
+)
+
+
+def host_memory(report: dict[str, Any]) -> dict[str, Any]:
+    """Host-wide RAM, swap and paging readings of one report; absent before they were sampled."""
+    guard = report["memory"].get("pressure_guard") or {}
+    return {
+        **{
+            name: report["memory"].get(name)
+            for name in (
+                "sampled_minimum_available_bytes",
+                "sampled_peak_swap_used_bytes",
+                "swap_in_bytes",
+                "swap_out_bytes",
+            )
+        },
+        **{
+            name: guard.get(name)
+            for name in ("pages_out", "peak_rolling_pages_out", "peak_ram_percent")
+        },
+    }
+
+
 def compare_workflows(ours: dict[str, Any], theirs: dict[str, Any]) -> dict[str, Any]:
     def pair(a: float, b: float) -> dict[str, Any]:
         return {"dinkster": a, "comfyui": b, "ratio": None if b == 0 else a / b}
@@ -760,6 +1025,7 @@ def compare_workflows(ours: dict[str, Any], theirs: dict[str, Any]) -> dict[str,
         "cold_client_wall_seconds": pair(
             ours["runs"][0]["client_wall_seconds"], theirs["runs"][0]["client_wall_seconds"]
         ),
+        "warm_jobs_change": warm_jobs_change(ours["workload"]),
         "warm_client_wall_seconds": {
             key: pair(ours["warm_summary"][key], theirs["warm_summary"][key])
             for key in ours["warm_summary"]
@@ -773,6 +1039,16 @@ def compare_workflows(ours: dict[str, Any], theirs: dict[str, Any]) -> dict[str,
             "comfyui": theirs["memory"].get("sampled_peak_device_used_bytes"),
             "scope": "NVML device-global; includes unrelated allocations, no ratio",
         },
+        "host_memory": {
+            "dinkster": host_memory(ours),
+            "comfyui": host_memory(theirs),
+            "scope": "host-wide; includes unrelated processes, no ratio",
+        },
+        "copied_inputs": {
+            "dinkster": ours.get("copied_inputs"),
+            "comfyui": theirs.get("copied_inputs"),
+            "scope": COPIED_INPUTS_SCOPE,
+        },
         "notes": [
             "Ratios are Dinkster / ComfyUI; complete HTTP graphs include output "
             "saving and polling.",
@@ -782,6 +1058,18 @@ def compare_workflows(ours: dict[str, Any], theirs: dict[str, Any]) -> dict[str,
             "Selected kernels and spill avoidance are unassessed.",
         ],
     }
+    if "step_progress" in ours["workload"]:
+        comparison["step_median_seconds"] = {
+            phase: pair(mine, reference)
+            for phase in ("cold", "warm")
+            for mine, reference in [(step_medians(ours)[phase], step_medians(theirs)[phase])]
+            if mine is not None and reference is not None
+        }
+        comparison["notes"].append(
+            "Step medians are per-step times between progress ticks: in-process clocks "
+            "for ComfyUI, engine event times for Dinkster, where one tick can cover "
+            "several steps."
+        )
     if ours["report_version"] == 2:
         comparison.update(
             {
@@ -810,5 +1098,7 @@ def compare_workflows(ours: dict[str, Any], theirs: dict[str, Any]) -> dict[str,
             "device-wide concurrency."
         )
     else:
-        comparison["notes"].append("Allocator peaks and unload residue are unassessed in v1.")
+        comparison["notes"].append(
+            "Allocator peaks and unload residue are unassessed without allocator windows."
+        )
     return comparison

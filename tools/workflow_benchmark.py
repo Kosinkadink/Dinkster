@@ -1,8 +1,9 @@
 """Run an exported API workflow against a fresh ordinary Dinkster or ComfyUI server.
 
-Use scripts/benchmark_inference.py or scripts/benchmark_comfyui.py from the
-dinkster-evidence checkout with --workflow to select this contract before Torch
-or residency bootstrap. Example from the Dinkster checkout:
+Run `python -m tools.workflow_benchmark dinkster|comfyui OPTIONS` from the
+checkout, or use scripts/benchmark_inference.py or scripts/benchmark_comfyui.py
+from the dinkster-evidence checkout with --workflow to select this contract
+before Torch or residency bootstrap. Example from the Dinkster checkout:
 
   python ../dinkster-evidence/scripts/benchmark_inference.py \
     --workflow tests/fixtures/lumina2-workflow-api.json \
@@ -16,15 +17,23 @@ artifacts.json is a list of {path, category, name, sha256}; paths are absolute,
 category is a ComfyUI model-folder category (or input), and name is its relative
 workflow filename. export.json records template_commit, template_path,
 template_sha256, api_sha256 and exporter. Dinkster also requires native_jobs_sha256
-and --native-jobs containing one native frontend compiler export per seed.
+and --native-jobs containing one native frontend compiler export per job.
+Warm runs change only the seed unless --changed-text gives each of them new text
+for the same literal text inputs; the cold run keeps the exported text.
 No fixed model or reference revision is embedded here. --offline-check authenticates
 inputs and prepares commands without starting servers, querying GPUs or importing Torch.
 
-The executor currently uses POSIX session containment. Hold normal host/GPU
-locks around physical runs; this tool neither grants nor steals a GPU claim.
-Reports retain public histories, output files, sampled RSS/device memory and
-client wall intervals. GPU reports require source-hashed per-worker allocator
-windows; CPU v1 reports leave allocator fields null. Raw logs are local evidence.
+With --installation the Dinkster server is a supervisor-managed installation,
+started and stopped through its supervisor and otherwise left as it is; see
+docs/workflow-benchmark.md for its isolation rules. --step-progress adds the
+median step time of one node to every job.
+
+Hold normal host/GPU locks around physical runs; this tool neither grants nor
+steals a GPU claim. Reports retain public histories, output files, sampled
+RSS/device memory, host RAM and swap, and client wall intervals. GPU v2 reports
+require source-hashed per-worker allocator windows; CPU v1 reports and
+--sampled-memory-only GPU v3 reports leave allocator fields null. Raw logs are
+local evidence.
 """
 
 from __future__ import annotations
@@ -32,6 +41,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import errno
+import functools
 import hashlib
 import json
 import math
@@ -41,13 +51,14 @@ import secrets
 import shutil
 import socket
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Iterator, Sequence
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import IO, Any
 
 from tools.workflow_benchmark_observer import (
     ObserverInstallation,
@@ -59,11 +70,16 @@ from tools.workflow_benchmark_report import (
     ALLOCATOR_PEAK_SCOPE,
     REPORT_KIND,
     comfyui_history_status,
+    comfyui_step_ticks,
     dinkster_journal_completed,
+    dinkster_step_ticks,
     file_digest,
+    job_workflow,
     json_digest,
     native_job_request,
     seeded_workflow,
+    step_node,
+    step_summary,
     summary,
     validate_workflow_files,
     validate_workflow_report,
@@ -96,11 +112,28 @@ def source_identity(root: Path, expected: str | None = None) -> dict[str, Any]:
     }
 
 
-def authenticate_artifacts(manifest: Path) -> list[dict[str, Any]]:
+# A file's volume, file index, size and modification time.
+FileIdentity = tuple[int, int, int, int]
+
+
+def _identity(stream: IO[bytes]) -> FileIdentity | None:
+    """Which file is open and its state; None where the system gives files no index."""
+    stat = os.fstat(stream.fileno())
+    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns) if stat.st_ino else None
+
+
+def authenticate_artifacts(
+    manifest: Path,
+) -> tuple[list[dict[str, Any]], list[FileIdentity | None]]:
+    """Hash every file the manifest names.
+
+    Each entry comes with the identity of the file that was hashed, or None when
+    that file changed while it was read or cannot be identified.
+    """
     entries = json.loads(manifest.read_text())
     if not isinstance(entries, list) or not entries:
         raise ValueError("artifact manifest must be a nonempty list")
-    result, seen = [], set()
+    result, identities, seen = [], [], set()
     for entry in entries:
         path = Path(entry["path"])
         name, category = entry["name"], entry["category"]
@@ -122,7 +155,10 @@ def authenticate_artifacts(manifest: Path) -> list[dict[str, Any]]:
         seen.add(key)
         if not path.is_absolute() or not path.is_file():
             raise ValueError("artifact path must name an absolute local file")
-        digest = file_digest(path)
+        with path.open("rb") as stream:
+            before = _identity(stream)
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            identities.append(before if before == _identity(stream) else None)
         if digest != entry["sha256"]:
             raise ValueError(f"artifact digest differs: {category}/{name}")
         size = path.stat().st_size
@@ -137,10 +173,21 @@ def authenticate_artifacts(manifest: Path) -> list[dict[str, Any]]:
                 "bytes": size,
             }
         )
-    return result
+    return result, identities
 
 
-def server_command(args: argparse.Namespace, artifacts: list[dict[str, Any]]) -> list[str]:
+def server_command(
+    args: argparse.Namespace,
+    artifacts: list[dict[str, Any]],
+    identities: list[FileIdentity | None],
+) -> tuple[list[str], list[str]]:
+    """Stage the authenticated inputs under the output directory and name the server's command.
+
+    No staged file is read again. A hard link must be the very file that was
+    hashed, in the state it was hashed in. A copy, made only across filesystems,
+    must have the hashed size and come from a file still in that state. The
+    copied inputs are returned with the command.
+    """
     output = args.output
     for name in (
         "images",
@@ -191,11 +238,13 @@ def server_command(args: argparse.Namespace, artifacts: list[dict[str, Any]]) ->
         model_paths["custom_nodes"] = str(
             Path(__file__).resolve().parents[1] / "scripts/comfyui_benchmark_nodes"
         )
-    for artifact in artifacts:
+    copied = []
+    for artifact, identity in zip(artifacts, identities, strict=True):
         category = artifact["category"]
         directory = output / "base" / ("input" if category == "input" else "models/" + category)
         target = directory / artifact["name"]
         target.parent.mkdir(parents=True, exist_ok=True)
+        hashed = target
         try:
             os.link(artifact["path"], target)
         except OSError as error:
@@ -206,8 +255,14 @@ def server_command(args: argparse.Namespace, artifacts: list[dict[str, Any]]) ->
                     "insufficient space to stage an input on another filesystem"
                 ) from error
             shutil.copyfile(artifact["path"], target)
-        if file_digest(target) != artifact["sha256"]:
-            raise ValueError("staged artifact changed during authentication")
+            hashed = Path(artifact["path"])
+            copied.append(f"{category}/{artifact['name']}")
+        with hashed.open("rb") as stream:
+            unchanged = identity is not None and _identity(stream) == identity
+        if not unchanged or target.stat().st_size != artifact["bytes"]:
+            raise ValueError(
+                f"input changed between hashing and staging: {category}/{artifact['name']}"
+            )
         if category != "input":
             model_paths[category] = str(directory)
     save(output / "models.yaml", {"benchmark": model_paths})
@@ -241,7 +296,7 @@ def server_command(args: argparse.Namespace, artifacts: list[dict[str, Any]]) ->
             "--port",
             str(args.port),
             *common,
-        ]
+        ], copied
     (output / "library/mounts.toml").write_text(
         "[mounts.comfy-output]\npath = "
         + json.dumps(str(output / "images"))
@@ -266,7 +321,137 @@ def server_command(args: argparse.Namespace, artifacts: list[dict[str, Any]]) ->
         "--aimdo",
         "auto",
         *["--comfy-arg=" + value for value in common],
+    ], copied
+
+
+def installation_identity(root: Path, engine: dict[str, Any]) -> dict[str, Any]:
+    """Active snapshot of a managed environment and the local sources it was built from."""
+    generation = (root / "current").read_text().strip()
+    if not generation.isdigit():
+        raise ValueError("managed installation has no active snapshot")
+    build = root / "builds" / generation
+    development = json.loads((build / "development-sources.json").read_text())
+    sources = [
+        {key: value for key, value in source.items() if key != "files"}
+        for source in development["sources"]
     ]
+    engines = [source for source in sources if source.get("kind") == "engine"]
+    if (
+        len(engines) != 1
+        or engines[0].get("commit") != engine["commit"]
+        or engines[0].get("dirty") is not False
+    ):
+        raise ValueError("managed installation was not built from the recorded Dinkster checkout")
+    return {
+        "root": str(root),
+        "generation": int(generation),
+        "engine_version": development.get("engineVersion"),
+        "python": str(build / "python" / ("python.exe" if os.name == "nt" else "bin/python3")),
+        "sources": sources,
+    }
+
+
+def isolation(args: argparse.Namespace) -> dict[str, Any]:
+    """Refuse a managed start whose installation or home directories leave the isolated root.
+
+    The engine grants its account's default model folders as writable mounts
+    when it starts, so the directories it derives them from are checked first.
+    """
+    root = args.isolated_root.resolve()
+    names = ("USERPROFILE", "APPDATA", "LOCALAPPDATA") if os.name == "nt" else ("HOME",)
+    found = {}
+    for name in ("DINKSTER_HOME", *names):
+        value = os.environ.get(name)
+        if not value or not Path(value).resolve().is_relative_to(root):
+            raise ValueError(f"{name} must name a directory inside --isolated-root")
+        found[name] = str(Path(value).resolve())
+    if not args.installation.resolve().is_relative_to(root):
+        raise ValueError("--installation must be inside --isolated-root")
+    return {"root": str(root), "environment": found}
+
+
+def require_isolated_mounts(
+    mounts: dict[str, Any], root: Path, artifacts: list[dict[str, Any]]
+) -> None:
+    """Every mount stays inside the isolated root or is a read-only home of an input."""
+    paths = {row["id"]: Path(row["path"]).resolve() for row in mounts["mounts"]}
+    inputs = [Path(artifact["path"]) for artifact in artifacts]
+    for row in mounts["mounts"]:
+        path = paths[row["id"]]
+        if path.is_relative_to(root.resolve()) or (
+            row["mode"] == "read" and any(file.is_relative_to(path) for file in inputs)
+        ):
+            continue
+        raise ValueError(f"mount {row['id']} leaves the isolated root: {path}")
+    for file in inputs:
+        if not any(file.is_relative_to(path) for path in paths.values()):
+            raise ValueError(f"input artifact is outside every mount: {file}")
+
+
+def managed_log(installation: dict[str, Any]) -> Path:
+    """Where the supervisor appends the engine's output for the active snapshot."""
+    return Path(installation["root"], "runtime", str(installation["generation"]), "main.log")
+
+
+def supervisor_command(args: argparse.Namespace, *operation: str) -> list[str]:
+    return [
+        str(args.supervisor_python),
+        "-B",
+        "-m",
+        "dinkster_supervisor.environment",
+        "--root",
+        str(args.installation),
+        *operation,
+        "--yes",
+        "--json",
+    ]
+
+
+def run_supervisor(
+    command: list[str], environment: dict[str, str], output: Path, name: str, timeout: float
+) -> dict[str, Any]:
+    """Run one supervisor operation, retaining its receipt and diagnostics."""
+    receipt, log = output / f"supervisor-{name}.json", output / f"supervisor-{name}.log"
+    with receipt.open("xb") as stdout, log.open("xb") as stderr:
+        try:
+            code = subprocess.run(
+                command, env=environment, stdout=stdout, stderr=stderr, timeout=timeout
+            ).returncode
+        except subprocess.TimeoutExpired:
+            # That error's text is the command line.
+            raise RuntimeError(
+                f"supervisor {name} did not finish in {timeout:g} seconds; inspect {log.name}"
+            ) from None
+    try:
+        result = json.loads(receipt.read_text())
+    except ValueError:
+        result = None
+    if code or not isinstance(result, dict) or result.get("status") != "applied":
+        raise RuntimeError(f"supervisor {name} was not applied; inspect {receipt.name}")
+    return result
+
+
+def check_jobs(workload: dict[str, Any], base: str, deadline: float) -> None:
+    """Have the engine accept every job before any is timed.
+
+    A fresh engine answers 409 until it has indexed the mounted inputs.
+    """
+    for index in range(len(workload["seeds"])):
+        while True:
+            try:
+                checked = request(
+                    base, "/api/workflows/check", native_job_request(workload, index), timeout=30
+                )
+            except urllib.error.HTTPError as error:
+                if error.code != 409 or time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        f"workflow check refused job {index}: HTTP {error.code}"
+                    ) from error
+                time.sleep(2)
+                continue
+            if not isinstance(checked, dict) or checked.get("checked") is not True:
+                raise RuntimeError(f"workflow check did not accept job {index}")
+            break
 
 
 def request(base: str, path: str, body: Any = None, *, timeout: float = 10) -> Any:
@@ -322,7 +507,7 @@ def paused_queue(base: str) -> Iterator[None]:
 
 
 def runtime_identity(
-    python: Path, root: Path, environment: dict[str, str], system: str
+    python: Path, root: Path, environment: dict[str, str], system: str, *, installed: bool
 ) -> dict[str, Any]:
     code = """
 import importlib.metadata, importlib.util, json, platform, sys
@@ -339,63 +524,78 @@ print(json.dumps({
             cwd=root,
             env={**environment, "CUDA_VISIBLE_DEVICES": "-1"},
             text=True,
-            timeout=30,
+            timeout=120,
         )
     )
+    # A managed installation runs installed wheels; its build record names their checkout.
     if system == "dinkster" and (
         not value["dinkster_origin"]
-        or not Path(value["dinkster_origin"]).resolve().is_relative_to(root)
+        or not (installed or Path(value["dinkster_origin"]).resolve().is_relative_to(root))
     ):
         raise ValueError("server interpreter does not import Dinkster from the recorded checkout")
     return value
 
 
-def collect_journal(base: str, identity: str, scope: str, destination: Path) -> None:
-    if not scope or scope != scope.strip() or any(character.isspace() for character in scope):
-        raise ValueError("terminal history has no valid journal scope")
-    after, records = 0, []
-    deadline = time.monotonic() + 10
-    route = (
-        "/api/runs/"
-        + urllib.parse.quote(identity, safe="")
-        + "/journal?"
-        + urllib.parse.urlencode({"scope": scope, "limit": 1000})
-    )
-    while time.monotonic() < deadline:
+class JournalReader:
+    """Pages one run's journal, during the job when its progress is wanted.
+
+    The engine prunes live progress when a run ends, so step ticks exist
+    only in pages read before then.
+    """
+
+    def __init__(self, base: str, identity: str, destination: Path):
+        self.base, self.identity, self.destination = base, identity, destination
+        self.after = 0
+        self.records: list[dict[str, Any]] = []
+        self.watermarks: dict[str, Any] = {}
+
+    def page(self, scope: Any) -> bool:
+        """Read one page; true once the terminal record and all before it are held."""
+        if (
+            not isinstance(scope, str)
+            or not scope
+            or any(character.isspace() for character in scope)
+        ):
+            raise ValueError("job has no valid journal scope")
+        route = (
+            "/api/runs/"
+            + urllib.parse.quote(self.identity, safe="")
+            + "/journal?"
+            + urllib.parse.urlencode({"scope": scope, "limit": 1000, "after": self.after})
+        )
         try:
-            page = request(base, route + f"&after={after}")
+            page = request(self.base, route)
         except urllib.error.HTTPError as error:
             if error.code != 404:
                 raise
-            time.sleep(0.1)
-            continue
-        records.extend(page["records"])
-        save(
-            destination,
-            {
-                "records": records,
-                "latestSeq": page["latestSeq"],
-                "coalescedBelow": page["coalescedBelow"],
-            },
-        )
-        if dinkster_journal_completed(records, identity) and (
-            not page["records"] or page["records"][-1]["seq"] >= page["latestSeq"]
-        ):
-            return
+            return False
+        self.watermarks = {key: page[key] for key in ("latestSeq", "coalescedBelow")}
         if page["records"]:
             cursor = page["records"][-1]["seq"]
-            if cursor <= after:
+            if cursor <= self.after:
                 raise ValueError("journal cursor did not advance")
-            after = cursor
-        time.sleep(0.1)
-    raise TimeoutError("terminal journal evidence did not arrive")
+            self.records.extend(page["records"])
+            self.after = cursor
+        return (
+            dinkster_journal_completed(self.records, self.identity)
+            and self.after >= page["latestSeq"]
+        )
+
+    def finish(self, scope: Any) -> None:
+        deadline = time.monotonic() + 10
+        while not self.page(scope):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("terminal journal evidence did not arrive")
+            time.sleep(0.1)
+        save(self.destination, {"records": self.records, **self.watermarks})
 
 
-def wait_ready(args: argparse.Namespace, server: OwnedServer, base: str) -> Any:
+def wait_ready(args: argparse.Namespace, server: OwnedServer, base: str) -> dict[str, Any] | None:
+    """Retain the ready server's startup answer; a Dinkster server also returns its mounts."""
     deadline = time.monotonic() + args.startup_timeout
     route = "/object_info" if args.system == "comfyui" else "/api/composition"
     while time.monotonic() < deadline:
-        if server.process.poll() is not None:
+        if server.exit_code() is not None:
             raise RuntimeError("server exited before readiness; inspect server.log")
         try:
             response = request(base, route, timeout=min(10, max(0.01, deadline - time.monotonic())))
@@ -403,16 +603,20 @@ def wait_ready(args: argparse.Namespace, server: OwnedServer, base: str) -> Any:
             time.sleep(args.poll_interval)
             continue
         server.assert_listener(args.port)
-        if args.system == "comfyui" or not response.get("composing"):
-            if args.system == "dinkster":
-                mounts = request(base, "/api/mounts")
-                save(args.output / "mounts.json", mounts)
-                if any(row["state"] in ("pending", "scanning") for row in mounts["mounts"]):
-                    time.sleep(args.poll_interval)
-                    continue
-                if any(row["state"] == "failed" for row in mounts["mounts"]):
-                    raise ValueError("model/input mount scan failed")
-            return response
+        if args.system == "comfyui":
+            save(args.output / "startup.json", response)
+            return None
+        packs = [entry.get("state") for entry in response.get("packs", {}).values()]
+        if "failed" in packs:
+            raise RuntimeError("a pack failed to load; inspect startup.json and server.log")
+        if not response.get("composing") and "pending" not in packs:
+            mounts = request(base, "/api/mounts")
+            save(args.output / "mounts.json", mounts)
+            if any(row["state"] == "failed" for row in mounts["mounts"]):
+                raise ValueError("model/input mount scan failed")
+            if not any(row["state"] in ("pending", "scanning") for row in mounts["mounts"]):
+                save(args.output / "startup.json", response)
+                return mounts
         time.sleep(args.poll_interval)
     raise TimeoutError("server readiness deadline exceeded")
 
@@ -428,20 +632,15 @@ def output_snapshot(root: Path) -> dict[str, tuple[int, int]]:
     return files
 
 
-def retain_outputs(
-    output: Path, index: int, before: dict[str, tuple[int, int]]
-) -> list[dict[str, Any]]:
+def retain_outputs(output: Path, index: int, sources: dict[str, Path]) -> list[dict[str, Any]]:
     rows = []
-    for name, stat in output_snapshot(output / "images").items():
-        if before.get(name) == stat:
-            continue
-        source = output / "images" / name
+    for name, source in sources.items():
         retained = output / "outputs" / str(index) / name
         retained.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, retained)
         rows.append(
             {
-                "file": str(retained.relative_to(output)),
+                "file": retained.relative_to(output).as_posix(),
                 "source_name": name,
                 "sha256": file_digest(retained),
                 "bytes": retained.stat().st_size,
@@ -450,6 +649,26 @@ def retain_outputs(
     if not rows:
         raise ValueError("job completed without new output files")
     return rows
+
+
+def changed_outputs(root: Path, before: dict[str, tuple[int, int]]) -> dict[str, Path]:
+    after = output_snapshot(root)
+    return {name: root / name for name, stat in after.items() if before.get(name) != stat}
+
+
+def published_outputs(history: dict[str, Any], mounts: dict[str, Any]) -> dict[str, Path]:
+    """Files a managed engine published for one job, by their mount-relative names."""
+    roots = {row["id"]: Path(row["path"]) for row in mounts["mounts"]}
+    sources = {}
+    for artifact in history.get("artifacts", ()):
+        kind, mount, *parts = PurePosixPath(artifact["virtualPath"]).parts
+        if kind != "mounts" or mount not in roots or not parts or ".." in parts:
+            raise ValueError("published output is outside the known mounts")
+        source = roots[mount].joinpath(*parts)
+        if source.is_symlink() or source.stat().st_size != artifact["size"]:
+            raise ValueError("published output differs from its history entry")
+        sources["/".join((mount, *parts))] = source
+    return sources
 
 
 def dinkster_execution_receipt(accepted: dict[str, Any], commit: str) -> dict[str, str]:
@@ -463,6 +682,11 @@ def dinkster_execution_receipt(accepted: dict[str, Any], commit: str) -> dict[st
     return receipt
 
 
+def job_outstanding(report: dict[str, Any]) -> bool:
+    """Whether a submitted job has not ended, so its workers may still allocate."""
+    return any("start_epoch_ns" in row and "end_epoch_ns" not in row for row in report["runs"])
+
+
 def run_jobs(
     args: argparse.Namespace,
     report: dict[str, Any],
@@ -470,11 +694,13 @@ def run_jobs(
     base: str,
     sampler: MemorySampler,
     observer: ObserverInstallation | None,
+    mounts: dict[str, Any] | None,
 ) -> None:
     workload = report["workload"]
+    steps = workload.get("step_progress")
     for index, seed in enumerate(workload["seeds"]):
-        sampler.check()
-        graph = seeded_workflow(workload["graph"], workload["seed_inputs"], seed)
+        sampler.admit()
+        graph = job_workflow(workload, index)
         body = (
             native_job_request(workload, index)
             if args.system == "dinkster"
@@ -495,7 +721,7 @@ def run_jobs(
         report["runs"].append(row)
         save(args.output / row["submitted_file"], body)
         endpoint = "/prompt" if args.system == "comfyui" else "/api/jobs"
-        before = output_snapshot(args.output / "images")
+        before = output_snapshot(args.output / "images") if mounts is None else None
         server.assert_listener(args.port)
         row["start_epoch_ns"] = time.time_ns()
         start = time.monotonic()
@@ -507,7 +733,7 @@ def run_jobs(
         )
         row["allocator_window_nonce"] = nonce
         reset: dict[str, Any] | None = None
-        if args.gpu_uuid and args.system == "comfyui":
+        if args.allocator_windows and args.system == "comfyui":
             reset = request(
                 base,
                 "/dinkster_benchmark/reset",
@@ -536,13 +762,19 @@ def run_jobs(
         route = (
             "/history/" if args.system == "comfyui" else "/api/jobs/by-ref/"
         ) + urllib.parse.quote(identity, safe="")
+        journal = (
+            JournalReader(base, identity, args.output / (prefix + "-journal.json"))
+            if args.system == "dinkster"
+            else None
+        )
         deadline = start + args.job_timeout
         while time.monotonic() < deadline:
             sampler.check()
-            if server.process.poll() is not None:
+            if server.exit_code() is not None:
                 raise RuntimeError("server exited while a job was outstanding")
             response = request(base, route, timeout=min(10, max(0.01, deadline - time.monotonic())))
             received = time.monotonic()
+            sampler.check()
             history = response.get(identity) if args.system == "comfyui" else response
             if history:
                 save(args.output / row["history_file"], history)
@@ -559,16 +791,35 @@ def run_jobs(
                     row["end_epoch_ns"] = time.time_ns()
                     if not success:
                         raise RuntimeError("job failed; inspect retained history and server.log")
-                    row["outputs"] = retain_outputs(args.output, index, before)
-                    if args.system == "dinkster":
-                        row["journal_file"] = prefix + "-journal.json"
-                        collect_journal(
-                            base,
-                            identity,
-                            history.get("scope"),
-                            args.output / row["journal_file"],
-                        )
-                    if args.gpu_uuid:
+                    if mounts is None:
+                        assert before is not None
+                        sources = changed_outputs(args.output / "images", before)
+                    else:
+                        sources = published_outputs(history, mounts)
+                    row["outputs"] = retain_outputs(args.output, index, sources)
+                    if journal is not None:
+                        if index == 0 and "cached" in history.get("nodeStates", {}).values():
+                            raise RuntimeError(
+                                "cold job reused results of an earlier run; "
+                                "the first job of a report must execute every node"
+                            )
+                        row["journal_file"] = journal.destination.name
+                        journal.finish(history.get("scope"))
+                    if steps is not None:
+                        node = step_node(workload, args.system)
+                        if journal is not None:
+                            ticks = dinkster_step_ticks(journal.records, node, steps["total"])
+                        else:
+                            row["step_events_file"] = prefix + "-step-events.json"
+                            events = [
+                                event
+                                for event in request(base, "/dinkster_benchmark/state")["events"]
+                                if event.get("prompt_id") == identity
+                            ]
+                            save(args.output / row["step_events_file"], events)
+                            ticks = comfyui_step_ticks(events, identity, node, steps["total"])
+                        row["steps"] = step_summary(node, steps["total"], ticks)
+                    if args.allocator_windows:
                         if args.system == "dinkster":
                             assert observer is not None
                             reset_instances = {
@@ -651,6 +902,9 @@ def run_jobs(
                     row["completed"] = True
                     save(args.output / "report.json", report)
                     break
+            if journal is not None and steps is not None:
+                # Live step ticks are gone once the run ends; read them between polls.
+                journal.page(accepted.get("scope"))
             time.sleep(args.poll_interval)
         else:
             raise TimeoutError("job completion deadline exceeded")
@@ -663,17 +917,38 @@ def parse_arguments(system: str, argv: Sequence[str] | None = None) -> argparse.
         "workflow-provenance",
         "artifacts",
         "repo",
-        "server-python",
         "reference-root",
         "output",
     ):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument(
+        "--server-python", type=Path, help="server interpreter; required without --installation"
+    )
+    parser.set_defaults(installation=None, supervisor_python=None, isolated_root=None)
     if system == "dinkster":
         parser.add_argument(
             "--native-jobs",
             type=Path,
             required=True,
-            help="per-seed native job requests exported by the frontend importer/compiler",
+            help="per-job native job requests: a frontend compiler export, or hand-built "
+            "requests that state their origin",
+        )
+        parser.add_argument(
+            "--installation",
+            type=Path,
+            help="managed installation root to start and stop through its supervisor; "
+            "its mounts are used as registered and nothing is staged",
+        )
+        parser.add_argument(
+            "--supervisor-python",
+            type=Path,
+            help="interpreter that imports dinkster_supervisor; required with --installation",
+        )
+        parser.add_argument(
+            "--isolated-root",
+            type=Path,
+            help="directory that must hold the installation, the home directories and "
+            "every writable mount; required with --installation",
         )
     parser.add_argument(
         "--reference-commit", required=True, help="exact full reference revision actually run"
@@ -685,6 +960,12 @@ def parse_arguments(system: str, argv: Sequence[str] | None = None) -> argparse.
         "--seed-input", action="append", required=True, help="literal NODE_ID.INPUT to vary"
     )
     parser.add_argument("--seed", type=int, default=1064)
+    parser.add_argument(
+        "--changed-text",
+        type=Path,
+        help="JSON list with one {NODE_ID.INPUT: text} object per warm run; "
+        "without it warm runs change only the seed",
+    )
     parser.add_argument(
         "--warm-runs",
         type=int,
@@ -698,9 +979,36 @@ def parse_arguments(system: str, argv: Sequence[str] | None = None) -> argparse.
     device = parser.add_mutually_exclusive_group(required=True)
     device.add_argument("--cpu", action="store_true")
     device.add_argument("--gpu-uuid")
+    parser.add_argument(
+        "--sampled-memory-only",
+        action="store_true",
+        help="with --gpu-uuid, sample device memory without allocator windows on either system",
+    )
+    parser.add_argument(
+        "--step-progress",
+        metavar="NODE_ID=TOTAL",
+        help="time steps from this node's progress ticks that count to TOTAL",
+    )
     parser.add_argument("--offline-check", action="store_true")
     args = parser.parse_args(argv)
     args.system = system
+    managed = (args.installation, args.supervisor_python, args.isolated_root)
+    if any(managed) and not all(managed):
+        parser.error("--installation, --supervisor-python and --isolated-root go together")
+    if (args.server_python is None) == (args.installation is None):
+        parser.error("give exactly one of --server-python and --installation")
+    if args.sampled_memory_only and not args.gpu_uuid:
+        parser.error("--sampled-memory-only needs --gpu-uuid")
+    if args.installation is not None and args.gpu_uuid and not args.sampled_memory_only:
+        parser.error(
+            "a managed installation takes no allocator observer; add --sampled-memory-only"
+        )
+    args.allocator_windows = bool(args.gpu_uuid) and not args.sampled_memory_only
+    if args.step_progress is not None:
+        node, _, total = args.step_progress.rpartition("=")
+        if not node or not total.isdecimal() or int(total) < 2:
+            parser.error("--step-progress must be NODE_ID=TOTAL with a total above one")
+        args.step_progress = {"node": node, "total": int(total)}
     if len(args.reference_commit) != 40 or any(
         c not in "0123456789abcdef" for c in args.reference_commit
     ):
@@ -719,9 +1027,14 @@ def parse_arguments(system: str, argv: Sequence[str] | None = None) -> argparse.
         "server_python",
         "reference_root",
         "output",
+        "changed_text",
+        "installation",
+        "supervisor_python",
+        "isolated_root",
     ):
         # Preserve a venv interpreter symlink; resolving it would select the base environment.
-        setattr(args, name, getattr(args, name).absolute())
+        if getattr(args, name) is not None:
+            setattr(args, name, getattr(args, name).absolute())
     return args
 
 
@@ -730,7 +1043,7 @@ def main(system: str, argv: Sequence[str] | None = None) -> int:
     args.output.mkdir(parents=True, exist_ok=False)
     report: dict[str, Any] = {
         "report_kind": REPORT_KIND,
-        "report_version": 1 if args.cpu else 2,
+        "report_version": 1 if args.cpu else 2 if args.allocator_windows else 3,
         "system": system,
         "all_ok": False,
         "cleanup_verified": False,
@@ -741,8 +1054,12 @@ def main(system: str, argv: Sequence[str] | None = None) -> int:
         "poll_interval_seconds": args.poll_interval,
         "offline_check": args.offline_check,
     }
-    server = sampler = observer = None
+    server = sampler = observer = log = None
+    log_offset = 0
+    managed = args.installation is not None
     try:
+        if managed:
+            report["isolation"] = isolation(args)
         report["sources"] = {
             "harness": source_identity(Path(__file__).resolve().parents[1]),
             "dinkster": source_identity(args.repo),
@@ -779,6 +1096,13 @@ def main(system: str, argv: Sequence[str] | None = None) -> int:
             "seed_inputs": args.seed_input,
             "seeds": seeds,
         }
+        if args.changed_text is not None:
+            report["workload"]["changed_text"] = json.loads(args.changed_text.read_text())
+        if args.step_progress is not None:
+            report["workload"]["step_progress"] = args.step_progress
+        if managed:
+            # A managed installation keeps its job history, so job names are new each report.
+            report["workload"]["job_nonce"] = secrets.token_hex(8)
         if system == "dinkster":
             native_bytes = args.native_jobs.read_bytes()
             report["workload"]["native_jobs"] = json.loads(native_bytes)
@@ -787,8 +1111,17 @@ def main(system: str, argv: Sequence[str] | None = None) -> int:
             (args.output / "native-jobs.json").write_bytes(native_bytes)
         else:
             validate_workload(report["workload"])
-        report["artifacts"] = authenticate_artifacts(args.artifacts)
-        command = server_command(args, report["artifacts"])
+        report["artifacts"], identities = authenticate_artifacts(args.artifacts)
+        if managed:
+            report["installation"] = installation_identity(
+                args.installation, report["sources"]["dinkster"]
+            )
+            args.server_python = Path(report["installation"]["python"])
+            gpu = ("--gpu", args.gpu_uuid) if args.gpu_uuid else ()
+            command = supervisor_command(args, "start", *gpu)
+            report["copied_inputs"] = []
+        else:
+            command, report["copied_inputs"] = server_command(args, report["artifacts"], identities)
         report["command"] = command
         report["device"] = {"kind": "cpu"} if args.cpu else {"kind": "cuda", "uuid": args.gpu_uuid}
         save(args.output / "report.json", report)
@@ -799,37 +1132,85 @@ def main(system: str, argv: Sequence[str] | None = None) -> int:
         environment = {
             key: value
             for key, value in os.environ.items()
-            if not key.startswith("DINKSTER_") and key not in ("PYTHONPATH", "PYTHONHOME")
+            if (not key.startswith("DINKSTER_") or (managed and key == "DINKSTER_HOME"))
+            and key not in ("PYTHONPATH", "PYTHONHOME")
         }
         environment["PYTHONNOUSERSITE"] = "1"
-        environment["DINKSTER_SERVING_PYTHON"] = str(args.server_python)
-        environment["DINKSTER_ACCELERATOR"] = "cpu" if args.cpu else "cuda"
-        environment["CUDA_VISIBLE_DEVICES"] = "-1" if args.cpu else args.gpu_uuid
-        if args.gpu_uuid and system == "dinkster":
+        if not managed:
+            # The supervisor assigns a managed engine its interpreter and devices.
+            environment["DINKSTER_SERVING_PYTHON"] = str(args.server_python)
+            environment["DINKSTER_ACCELERATOR"] = "cpu" if args.cpu else "cuda"
+            environment["CUDA_VISIBLE_DEVICES"] = "-1" if args.cpu else args.gpu_uuid
+        if args.allocator_windows and system == "dinkster":
             observer = ObserverInstallation.create(args.server_python, args.output)
             environment.update(observer.environment())
             report["allocator_observer"] = {
                 "source_sha256": observer.source_sha256,
                 "records_file": observer.records_path.name,
             }
-        cwd = args.repo if system == "dinkster" else args.reference_root
-        report["runtime"] = runtime_identity(args.server_python, cwd, environment, system)
+        cwd = (
+            args.installation
+            if managed
+            else args.repo
+            if system == "dinkster"
+            else args.reference_root
+        )
+        report["runtime"] = runtime_identity(
+            args.server_python, cwd, environment, system, installed=managed
+        )
         if args.gpu_uuid:
             with NvmlDevice(args.gpu_uuid) as device:
                 report["device"] = device.identity()
         with socket.socket() as reservation:
             reservation.bind(("127.0.0.1", args.port))
-        start = time.monotonic()
-        server = OwnedServer(command, cwd, environment, args.output / "server.log")
-        sampler = MemorySampler(server, args.output / "memory.jsonl", args.gpu_uuid)
-        sampler.start()
         base = f"http://127.0.0.1:{args.port}"
-        save(args.output / "startup.json", wait_ready(args, server, base))
+        start = time.monotonic()
+        if managed:
+            log = managed_log(report["installation"])
+            log_offset = log.stat().st_size if log.exists() else 0
+            stop = functools.partial(
+                run_supervisor,
+                supervisor_command(args, "stop"),
+                environment,
+                args.output,
+                "stop",
+                120,
+            )
+            try:
+                started = run_supervisor(
+                    command, environment, args.output, "start", args.startup_timeout
+                )
+                if started.get("url") != base:
+                    raise ValueError("installation listens elsewhere than --port")
+                server = OwnedServer.attach(args.port, stop)
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    stop()
+                raise
+        else:
+            server = OwnedServer(command, cwd, environment, args.output / "server.log")
+        sampler = MemorySampler(
+            server,
+            args.output / "memory.jsonl",
+            args.gpu_uuid,
+            functools.partial(job_outstanding, report),
+        )
+        sampler.start()
+        mounts = wait_ready(args, server, base)
         report["startup_seconds"] = time.monotonic() - start
+        if managed:
+            assert mounts is not None
+            require_isolated_mounts(mounts, args.isolated_root, report["artifacts"])
+            check_jobs(report["workload"], base, start + args.startup_timeout)
+            report["owned_processes"] = sorted(process.name() for process in server.members())
+            status = request(base, "/supervisor/status")
+            report["engine_process"] = server.name_engine(
+                status["supervisor"]["pid"], status["engine"]["pid"]
+            )
         if observer is not None:
             observer.wait_for_registration("local")
-        run_jobs(args, report, server, base, sampler, observer)
-        if args.gpu_uuid:
+        run_jobs(args, report, server, base, sampler, observer, mounts if managed else None)
+        if args.allocator_windows:
             windows = [row["allocator"] for row in report["runs"]]
             report["allocator_memory"] = {
                 "allocator_peak_scope": ALLOCATOR_PEAK_SCOPE,
@@ -929,29 +1310,70 @@ def main(system: str, argv: Sequence[str] | None = None) -> int:
             ("comfyui", args.reference_root),
         ):
             source_identity(root, report["sources"][name]["commit"])
-        if authenticate_artifacts(args.artifacts) != report["artifacts"]:
-            raise ValueError("artifacts changed during execution")
+        if managed and report["installation"] != installation_identity(
+            args.installation, report["sources"]["dinkster"]
+        ):
+            raise ValueError("managed installation changed during execution")
     except (Exception, KeyboardInterrupt) as error:
-        report["errors"].append(f"{type(error).__name__}: {error}")
+        failure = f"{type(error).__name__}: {error}"
+        if sampler is not None and sampler.guard.stopped is not None:
+            # A guard stop halts the server, so what the caller met may be its effect.
+            cause = "RuntimeError: memory pressure: " + sampler.guard.stopped["reason"]
+            if cause != failure:
+                report["errors"].append(cause)
+        report["errors"].append(failure)
     finally:
+        # Sampling outlasts the server, so the record shows the memory it gave back.
         try:
-            if sampler is not None:
-                report["memory"] = sampler.stop()
-                report["memory"].update(report.get("allocator_memory", {}))
-                report["errors"].extend(report["memory"]["errors"])
-                if not report["memory"]["cleanup_verified"]:
-                    report["errors"].append("memory sampler still running; retain GPU claim")
+            if server is not None:
+                begun = time.monotonic()
+                shutdown: dict[str, Any] = {
+                    "start_epoch_ns": time.time_ns(),
+                    "job_outstanding": job_outstanding(report),
+                }
+                report["shutdown"] = shutdown
+                try:
+                    if shutdown["job_outstanding"]:
+                        server.halt()
+                finally:
+                    shutdown.update(server.halted())
+                    report["cleanup_verified"] = server.stop()
+                    shutdown["seconds"] = time.monotonic() - begun
+                report["server_exit_code"] = server.exit_code()
+                if log is not None:
+                    with (
+                        log.open("rb") as stream,
+                        (args.output / "server.log").open("xb") as retained,
+                    ):
+                        stream.seek(log_offset)
+                        shutil.copyfileobj(stream, retained)
+        except Exception as error:
+            report["errors"].append(f"server cleanup: {type(error).__name__}: {error}")
         finally:
             try:
-                if server is not None:
-                    report["cleanup_verified"] = server.stop()
-                    report["server_exit_code"] = server.process.poll()
-            except Exception as error:
-                report["errors"].append(f"server cleanup: {type(error).__name__}: {error}")
+                if sampler is not None:
+                    report["memory"] = sampler.stop()
+                    report["memory"].update(report.get("allocator_memory", {}))
+                    report["errors"].extend(report["memory"]["errors"])
+                    if not report["memory"]["cleanup_verified"]:
+                        report["errors"].append("memory sampler still running; retain GPU claim")
             finally:
-                if observer is not None:
-                    observer.close()
-                save(args.output / "report.json", report)
+                try:
+                    if observer is not None:
+                        observer.close()
+                except Exception as error:
+                    report["errors"].append(f"observer cleanup: {type(error).__name__}: {error}")
+                finally:
+                    save(args.output / "report.json", report)
+    if not report["errors"] and report["cleanup_verified"]:
+        # Reading the inputs again fills RAM the server would have to give up, so it
+        # waits until the server is gone and the sampler has stopped; a sampler still
+        # running is an error above. The report saved above fails until this passes.
+        try:
+            if authenticate_artifacts(args.artifacts)[0] != report["artifacts"]:
+                raise ValueError("artifacts changed during execution")
+        except (Exception, KeyboardInterrupt) as error:
+            report["errors"].append(f"{type(error).__name__}: {error}")
     report["all_ok"] = not report["errors"] and report["cleanup_verified"]
     report["validation_errors"] = list(validate_workflow_report(report))
     if not report["validation_errors"]:
@@ -960,3 +1382,9 @@ def main(system: str, argv: Sequence[str] | None = None) -> int:
     save(args.output / "report.json", report)
     print(f"workflow report: {args.output / 'report.json'}")
     return 0 if report["all_ok"] else 1
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2 or sys.argv[1] not in ("dinkster", "comfyui"):
+        raise SystemExit("usage: python -m tools.workflow_benchmark dinkster|comfyui OPTIONS")
+    raise SystemExit(main(sys.argv[1], sys.argv[2:]))
