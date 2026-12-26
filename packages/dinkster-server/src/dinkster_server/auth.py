@@ -20,6 +20,7 @@ import time
 import tomllib
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
+from dataclasses import fields as dataclass_fields
 from pathlib import Path
 from types import MappingProxyType
 from typing import Protocol, cast
@@ -27,6 +28,7 @@ from typing import Protocol, cast
 from aiohttp import web
 from aiohttp.web_urldispatcher import ResourceRoute, SystemRoute
 from dinkster_library import LibraryClient, LibraryError
+from dinkster_security.forwarding import CALLER_HEADER, verify_caller
 from dinkster_store.http_endpoints import EndpointError, endpoint_for
 from dinkster_store.primitives import open_sqlite, read_text
 from dinkster_token_verifier import TokenVerifier  # pyright: ignore[reportMissingTypeStubs]
@@ -1056,8 +1058,14 @@ def install_auth(
     federated_asset_paths: frozenset[str] = frozenset(),
     permission_store: PrincipalPermissionStore | None = None,
     agent_presence_seconds: Callable[[], int | None] = lambda: None,
+    forwarded_by: bytes | None = None,
 ) -> None:
-    """Attach one principal per request and enforce route capabilities."""
+    """Attach one principal per request and enforce route capabilities.
+
+    A private forwarded listener requires the pinned entry on every request,
+    including loopback requests without credentials. Ordinary direct listeners
+    retain local use. An unsolicited caller assertion never selects either mode.
+    """
     app[WS_TICKETS_KEY] = WebSocketTicketStore()
     store = permission_store or PrincipalPermissionStore()
     app[PRINCIPAL_PERMISSIONS_KEY] = store
@@ -1122,13 +1130,35 @@ def install_auth(
             and request.headers.get("Upgrade", "").lower() == "websocket"
             else None
         )
+        forwarded = None
+        if forwarded_by is not None or CALLER_HEADER in request.headers:
+            try:
+                headers = request.headers.getall(CALLER_HEADER, [])
+                if forwarded_by is None or len(headers) != 1:
+                    raise ValueError("missing pinned caller")
+                record, _local = verify_caller(
+                    forwarded_by,
+                    headers[0],
+                    method=request.method,
+                    target=request.rel_url.raw_path_qs,
+                )
+                if set(record) != {field.name for field in dataclass_fields(Principal)}:
+                    raise ValueError("invalid principal fields")
+                forwarded = Principal(**record)  # type: ignore[arg-type]
+                if forwarded.expires_at is not None and forwarded.expires_at <= time.time():
+                    raise ValueError("expired principal")
+            except (ValueError, TypeError, KeyError, AttributeError):
+                return refusal(403, "invalid-forwarded-caller")
         browser = request.app.get(BROWSER_AUTH_KEY)
         browser_principal = (
             browser.authenticate(request)
-            if browser is not None and "Authorization" not in request.headers
+            if forwarded is None and browser is not None and "Authorization" not in request.headers
             else None
         )
-        if browser_principal is not None:
+        if forwarded is not None:
+            request[RAW_PRINCIPAL_KEY] = forwarded
+            request[PRINCIPAL_KEY] = store.apply(forwarded)
+        elif browser_principal is not None:
             if ticket is not None:
                 ticket_principal = request.app[WS_TICKETS_KEY].redeem(ticket)
                 if ticket_principal is None or (
@@ -1234,7 +1264,7 @@ def install_auth(
             )
         if (
             capability is None
-            and authenticator is not None
+            and (authenticator is not None or forwarded_by is not None)
             and not isinstance(request.match_info.route, SystemRoute)
         ):
             return refusal(

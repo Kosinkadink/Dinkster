@@ -1,5 +1,10 @@
 ## Remote nodes
 
+- Home has an [opt-in private directory connection](../home-remote-access.md).
+  Consent defaults off and persists once per Home across installation changes
+  and restarts. Sign-in does not enable it. Explicit enrollment adds outbound
+  account-bound presence and discovery. Remote execution remains disabled;
+  enrollment grants no machine, Library, installation or spending authority.
 - Default-installed `dinkster.remote.*` nodes are discovered from the Dinkster
   catalog and execute through its authenticated job gateway. Asset inputs,
   progress, previews, cancellation, and verified asset outputs are supported.

@@ -1557,6 +1557,22 @@
     {
       "listener": "supervisor",
       "area": "home",
+      "name": "prepareEnrollment",
+      "method": "POST",
+      "path": "/supervisor/remote-enrollment",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "loopback",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "supervisor",
+      "area": "home",
       "name": "projectInstallation",
       "method": "GET",
       "path": "/supervisor/projects/{project}/installation",
@@ -1591,6 +1607,22 @@
     {
       "listener": "supervisor",
       "area": "home",
+      "name": "remoteAccess",
+      "method": "GET",
+      "path": "/supervisor/remote-access",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "loopback",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "home",
       "name": "setProjectInstallation",
       "method": "PUT",
       "path": "/supervisor/projects/{project}/installation",
@@ -1601,6 +1633,22 @@
         "frontend"
       ],
       "capability": null,
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": 1048576
+    },
+    {
+      "listener": "supervisor",
+      "area": "home",
+      "name": "setRemoteAccess",
+      "method": "POST",
+      "path": "/supervisor/remote-access",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "loopback",
       "operator": false,
       "socketTicket": false,
       "personOnly": false,
