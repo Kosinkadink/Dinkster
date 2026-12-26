@@ -82,7 +82,9 @@
 - Runtime and pack preferences use revision-checked helper records. Unknown
   fields survive edits, stale saves refuse, and helper failure does not fall
   back to file writes. Incompatible snapshots are disclosed and refused before
-  an engine starts, based on library helper capability rather than version order.
+  an engine starts. Home, CLI and engine selection check helper capabilities and
+  the library's stored minimum code. Engine rollback keeps compatible newer tools;
+  unavailable tools block the switch without downgrading the library.
 - Routes: health/auth, node catalog, extension/composition diagnostics,
   choices, pack assets, jobs (status, cancellation, event
   replay), values, queue control, live WebSocket events, settings, memory

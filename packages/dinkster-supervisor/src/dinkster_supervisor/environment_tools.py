@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass
 from datetime import datetime
 from http.client import HTTPException
 from pathlib import Path
@@ -16,7 +17,7 @@ from typing import cast
 from urllib.parse import urlsplit
 from zipfile import BadZipFile
 
-from dinkster_library.client import API_VERSION, CAPABILITIES, COMMAND_ENV, helper_command
+from dinkster_library.client import API_VERSION, COMMAND_ENV, helper_command
 from dinkster_store import object_path, readable_label, relative_path
 from filelock import FileLock
 from packaging.version import InvalidVersion, Version
@@ -30,6 +31,7 @@ from .environment_state import (
     Channel,
     EnvironmentError,
     interpreter,
+    library_root,
     read_document,
     write_document,
 )
@@ -38,12 +40,30 @@ TOOLS_ARCHIVES = frozenset(
     f"dinkster-tools-{platform}.zip"
     for platform in ("linux-x86_64", "windows-x86_64", "macos-arm64")
 )
+_REQUIRED = frozenset({"records.coordination", "grants.sources"})
 
 
-def describe_library_helper(command: list[str]) -> tuple[int, int, frozenset[str]]:
+@dataclass(frozen=True)
+class _Helper:
+    command: list[str]
+    low: int
+    high: int
+    capabilities: frozenset[str]
+    code: int
+    minimum: int
+
+    def supports(self, api: int, needed: frozenset[str]) -> bool:
+        return (
+            self.low <= min(api, API_VERSION) <= max(api, API_VERSION) <= self.high
+            and needed <= self.capabilities
+            and self.code >= max(1, self.minimum)
+        )
+
+
+def _describe(command: list[str], library: str) -> _Helper:
     try:
         result = subprocess.run(
-            [*command, "--describe"],
+            [*command, "--describe", *(["--library", library] if library else [])],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -58,44 +78,56 @@ def describe_library_helper(command: list[str]) -> tuple[int, int, frozenset[str
             not isinstance(value, str) for value in cast("list[object]", capabilities)
         ):
             raise EnvironmentError("library helper capabilities must be a list of strings")
+        # Older helpers describe only the wire API, not their storage compatibility.
+        code = description.get("codeVersion", 0) if "minimumCode" in description else 0
+        minimum = description.get("minimumCode", 0)
+        if type(code) is not int or type(minimum) is not int or min(code, minimum) < 0:
+            raise EnvironmentError("invalid library code requirements")
         if type(low) is int and type(high) is int and 0 < low <= high:
-            return low, high, frozenset(cast("list[str]", capabilities))
+            return _Helper(
+                command, low, high, frozenset(cast("list[str]", capabilities)), code, minimum
+            )
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        raise EnvironmentError(f"library helper compatibility check failed: {exc}") from exc
+        raise EnvironmentError("library helper compatibility check failed") from exc
+    if description.get("error") == "storage":
+        raise EnvironmentError("Cannot read the library database", reason={"code": "storage"})
     raise EnvironmentError("library helper returned an invalid API range")
 
 
-def _installed_helper(root: Path) -> tuple[list[str], int, int, frozenset[str]]:
-    command = [sys.executable, "-I", "-m", "dinkster_library"]
-    selection = root / "library-tools.json"
-    if selection.is_file():
-        directory = relative_path(read_document(selection).get("directory"))
-        if "/" in directory:
-            raise EnvironmentError("invalid selected library tools directory")
-        selected = [
-            str(interpreter(root / "tools" / directory / "runtime")),
-            "-I",
-            "-m",
-            "dinkster_library",
-        ]
-        low, high, capabilities = describe_library_helper(selected)
-        if low <= API_VERSION <= high:
-            return selected, low, high, capabilities
-    if COMMAND_ENV in os.environ:
-        command = helper_command()
-        return command, *describe_library_helper(command)
-    return command, API_VERSION, API_VERSION, frozenset(CAPABILITIES)
+def _runtime_helper(runtime: Path, library: str) -> _Helper:
+    return _describe([str(interpreter(runtime)), "-I", "-m", "dinkster_library"], library)
+
+
+def _installed_helper(root: Path | None, library: str) -> _Helper:
+    if root is not None and (selection := root / "library-tools.json").is_file():
+        try:
+            directory = relative_path(read_document(selection).get("directory"))
+            if "/" in directory:
+                raise EnvironmentError("invalid selected library tools directory")
+            selected = _runtime_helper(root / "tools" / directory / "runtime", library)
+        except (OSError, ValueError):
+            pass  # A stale pointer must not hide a compatible bundled helper.
+        else:
+            if selected.supports(API_VERSION, _REQUIRED):
+                return selected
+    command = (
+        helper_command()
+        if COMMAND_ENV in os.environ
+        else [sys.executable, "-I", "-m", "dinkster_library"]
+    )
+    return _describe(command, library)
 
 
 def library_command(
-    root: Path,
+    root: Path | None,
     manifest: dict[str, object],
     *,
     sources: dict[str, object] | None = None,
     expected_tools: dict[str, object] | None = None,
     acquire: bool = True,
+    library: str | None = None,
 ) -> list[str]:
-    """Admit tools before engine installation or shutdown, without opening the library."""
+    """Check the bound library without migrating it before installation or shutdown."""
     required = manifest.get("libraryApi")
     if required is not None and (type(required) is not int or required < 1):
         raise EnvironmentError("engine libraryApi must be a positive integer")
@@ -108,7 +140,10 @@ def library_command(
     if needed and required is None:
         raise EnvironmentError("engine libraryCapabilities requires libraryApi")
     required = API_VERSION if required is None else required
-    needed |= {"records.coordination"}
+    needed |= _REQUIRED
+    if library is None:
+        assert root is not None
+        library = library_root(root)
     selected_channel = (sources or {}).get("channel")
     explicit: dict[str, object] | None = (
         {**tools_reference(cast("dict[str, object]", selected_channel)["tools"])}
@@ -122,22 +157,36 @@ def library_command(
     ):
         raise EnvironmentError("Tools proposal changed; review a new update plan")
 
-    def selected() -> bool:
+    def selected(helper: _Helper) -> bool:
+        if not helper.supports(required, needed):
+            return False
+        if explicit is None:
+            return True
+        assert root is not None
         pointer = root / "library-tools.json"
-        return explicit is None or (
-            pointer.is_file() and read_document(pointer).get("sha256") == explicit["sha256"]
+        return (
+            Path(helper.command[0]).is_relative_to(root / "tools")
+            and pointer.is_file()
+            and read_document(pointer).get("sha256") == explicit["sha256"]
         )
 
-    command, low, high, capabilities = _installed_helper(root)
-    if low <= required <= high and needed <= capabilities and selected():
-        return command
-    if not acquire:
+    installed = _installed_helper(root, library)
+    if selected(installed):
+        return installed.command
+    if not acquire or root is None:
+        if installed.code < installed.minimum:
+            raise EnvironmentError(
+                f"This library needs library code {installed.minimum} or later. "
+                f"This helper carries {installed.code}. Update library tools first.",
+                reason={"code": "library-code", "minimum": str(installed.minimum)},
+            )
         raise EnvironmentError(
             "installed library tools cannot open this engine; update tools first"
         )
-    if required < low:
+    if required < installed.low:
         raise EnvironmentError(
-            f"Engine requests library API {required}; helper offers {low} to {high}."
+            f"Engine requests library API {required}; helper offers "
+            f"{installed.low} to {installed.high}."
         )
     settings = sources or (
         read_document(root / "environment.json") if (root / "environment.json").is_file() else {}
@@ -155,16 +204,21 @@ def library_command(
     tools = root / "tools"
     tools.mkdir(parents=True, exist_ok=True)
     with FileLock(tools / ".update.lock"):
-        command, low, high, capabilities = _installed_helper(root)
-        if low <= required <= high and needed <= capabilities and selected():
-            return command
-        row = acquire_tools(
-            tuple(cast("list[str]", mirrors)),
-            cast("str", channel),
-            tools,
-            download=True,
-            expected=explicit if explicit is not None else expected_tools,
-        )
+        installed = _installed_helper(root, library)
+        if selected(installed):
+            return installed.command
+        try:
+            row = acquire_tools(
+                tuple(cast("list[str]", mirrors)),
+                cast("str", channel),
+                tools,
+                download=True,
+                expected=explicit if explicit is not None else expected_tools,
+            )
+        except (OSError, ValueError, HTTPException) as error:
+            raise EnvironmentError(
+                f"Cannot update library tools; check the update source: {error}"
+            ) from error
         directory = Path(cast("str", row["archive"])).parent
         runtime = directory / "runtime"
         if not runtime.exists():
@@ -174,38 +228,30 @@ def library_command(
                     extract_tools(Path(cast("str", row["archive"])), staged)
                 except (OSError, BadZipFile) as exc:
                     raise EnvironmentError(f"tools archive extraction failed: {exc}") from exc
-                candidate = [str(interpreter(staged)), "-I", "-m", "dinkster_library"]
-                candidate_low, candidate_high, candidate_capabilities = describe_library_helper(
-                    candidate
-                )
-                missing = (capabilities | needed) - candidate_capabilities
-                if missing:
-                    raise EnvironmentError(
-                        "New library helper lacks capabilities: " + ", ".join(sorted(missing))
-                    )
-                if not candidate_low <= min(low, required) <= max(high, required) <= candidate_high:
-                    raise EnvironmentError(
-                        f"Engine requests library API {required}; new helper offers "
-                        f"{candidate_low} to {candidate_high}."
-                    )
                 staged.rename(runtime)
-        command = [str(interpreter(runtime)), "-I", "-m", "dinkster_library"]
-        candidate_low, candidate_high, candidate_capabilities = describe_library_helper(command)
-        missing = (capabilities | needed) - candidate_capabilities
+        candidate = _runtime_helper(runtime, library)
+        missing = (installed.capabilities | needed) - candidate.capabilities
         if missing:
             raise EnvironmentError(
                 "New library helper lacks capabilities: " + ", ".join(sorted(missing))
             )
-        if not candidate_low <= min(low, required) <= max(high, required) <= candidate_high:
+        if (
+            not candidate.low
+            <= min(installed.low, required)
+            <= max(installed.high, required)
+            <= candidate.high
+        ):
             raise EnvironmentError(
                 f"Engine requests library API {required}; new helper offers "
-                f"{candidate_low} to {candidate_high}."
+                f"{candidate.low} to {candidate.high}."
             )
+        if candidate.code < max(1, candidate.minimum, installed.minimum, installed.code):
+            raise EnvironmentError("New library helper cannot preserve the required library code")
         write_document(
             root / "library-tools.json",
             {"directory": directory.name, "sha256": row["manifestSha256"]},
         )
-        return command
+        return candidate.command
 
 
 def validate_tools_manifest(data: bytes, sha256: str) -> dict[str, object]:

@@ -115,16 +115,28 @@ def _target(root: Path, number: int, *, helper: bool = False, overlap: bool = Tr
 
 @pytest.mark.parametrize(
     "requirements",
-    [{"libraryApi": 2}, {"libraryApi": 1, "libraryCapabilities": ["index.unavailable"]}],
+    [{"libraryApi": 2}, {"libraryApi": 1, "libraryCapabilities": ["index.unavailable"]}, {}],
 )
 def test_unavailable_library_tools_leave_the_running_engine_untouched(
-    tmp_path: Path, requirements: dict[str, object]
+    tmp_path: Path, requirements: dict[str, object], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    library = tmp_path / "library"
+    monkeypatch.setenv("DINKSTER_LIBRARY_ROOT", str(library))
     _target(tmp_path, 1)
     first = start_engine(tmp_path, 1, "main", free_port())
     try:
         with urlopen(str(first["url"]) + "/api/pid", timeout=5) as response:
             original = json.load(response)
+        if not requirements:
+            from contextlib import closing
+
+            from dinkster_library import LibraryClient
+            from dinkster_store.primitives import open_sqlite
+
+            with LibraryClient(library):
+                pass
+            with closing(open_sqlite(library / "records.sqlite")) as db, db:
+                db.execute("UPDATE metadata SET minimum_code = 999")
         journal = begin_activation(tmp_path, 2, "update")
         target = _target(tmp_path, 2)
         manifest = json.loads((target / "engine-manifest.json").read_bytes())
@@ -141,7 +153,7 @@ def test_unavailable_library_tools_leave_the_running_engine_untouched(
         with urlopen(str(first["url"]) + "/api/pid", timeout=5) as response:
             assert json.load(response) == original
     finally:
-        stop_engine(tmp_path, "main", generation=1)
+        stop_engine(tmp_path, "main", generation=read_current(tmp_path))
 
 
 @pytest.mark.parametrize("existing", [False, True])

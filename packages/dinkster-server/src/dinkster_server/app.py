@@ -4884,7 +4884,7 @@ def create_app(
     async def settle_job(job: Job, terminal_state: JobState) -> None:
         from dinkster_library import LibraryError
 
-        from .cleanup import POLICY_WAKE_KEY, RECOVERY_KEY, recover_produced_publications
+        from .cleanup import RECOVERY_KEY, recover_produced_publications
         from .library import run_owned_thread
         from .projects import record_project_run
 
@@ -4950,17 +4950,14 @@ def create_app(
                     lambda: recover_produced_publications(
                         vault,
                         scratch,
-                        job=job.run_id,
+                        owner=(job.run_id, job.attempt),
                         store=recovery_store,
                         preview_vaults=preview_vaults,
                     )
                 )
                 app[RECOVERY_KEY].update(recovery)
         finally:
-            try:
-                await run_owned_thread(persist_terminal)
-            finally:
-                app[POLICY_WAKE_KEY].set()
+            await run_owned_thread(persist_terminal)
 
     @contextlib.asynccontextmanager
     async def job_context(job: Job) -> AsyncGenerator[None]:
@@ -4968,6 +4965,8 @@ def create_app(
             hold_produced_asset_read,
             use_produced_asset_path_owner,
         )
+
+        from .cleanup import POLICY_WAKE_KEY
 
         try:
             await run_owned_thread(state.inspection.pause)
@@ -4985,6 +4984,10 @@ def create_app(
                     yield
         finally:
             state.inspection.resume()
+            if library is not None:
+                if library.engine_references is not None:
+                    library.engine_references.settled += 1
+                app[POLICY_WAKE_KEY].set()
 
     async def prepare_job(job: Job) -> None:
         from .projects import project_for_run
@@ -5352,10 +5355,15 @@ def create_app(
         await run_owned_thread(state.inspection.close)
         if export_grants is not None:
             await asyncio.to_thread(export_grants.close)
-        if library is not None and not library.keep_temporary_files:
+        if library is not None:
             from .cleanup import inspect_engine_temporary
 
-            inspect_engine_temporary(app, collect=True, clear_staging=True)
+            await inspect_engine_temporary(
+                app,
+                collect=not library.keep_temporary_files,
+                clear_staging=not library.keep_temporary_files,
+                retire=True,
+            )
         if history is not None:
             # Queue close just wrote its terminal transitions inline
             # through the store; nothing writes after this point.

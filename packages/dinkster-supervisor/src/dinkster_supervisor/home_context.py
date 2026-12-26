@@ -319,15 +319,13 @@ def main() -> None:
         arguments = [
             context.guest_path(value) if _UNC.fullmatch(value) else value for value in sys.argv[3:]
         ]
-        module = (
-            "dinkster_supervisor.environment"
-            if sys.argv[1] == "--environment-owner"
-            else "dinkster_library"
-        )
-        os.execv(
-            sys.executable,
-            [sys.executable, "-I", "-m", module, *arguments],
-        )
+        if sys.argv[1] == "--library-owner":
+            from .environment_tools import library_command
+
+            command = library_command(Path(arguments.pop(0)), {}, acquire=False)
+        else:
+            command = [sys.executable, "-I", "-m", "dinkster_supervisor.environment"]
+        os.execv(command[0], [*command, *arguments])
     try:
         request = json.load(sys.stdin)
         distribution = request["distribution"]

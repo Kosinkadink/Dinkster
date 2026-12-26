@@ -146,6 +146,82 @@ def test_recovery_preserves_corrupt_source_for_a_retry(tmp_path: Path) -> None:
     assert vault.resolve(digest) is None
 
 
+@pytest.mark.parametrize("jobs", [("first",), ("first", "second")])
+def test_storage_retires_job_copies_only_after_reader_release(
+    tmp_path: Path, jobs: tuple[str, ...]
+) -> None:
+    from dinkster_assets import open_verified
+    from dinkster_assets.produced import ProducedAssetInventory
+    from dinkster_engine import Engine
+    from dinkster_server import HistoryStore
+    from dinkster_server.cleanup import CleanupPolicy, EngineReferences
+
+    scratch = tmp_path / "scratch"
+    vault = AssetVault(tmp_path / "vault")
+    ProducedAssetInventory.initialize_vault(vault.root, existing_empty=True)
+    data = b"shared output"
+    digest = digest_bytes(data)
+    copies: list[Path] = []
+    for job in jobs:
+        with closing(hold_produced_job(scratch, job)), use_produced_output_job(job, 1):
+            source = produced_output_scratch(
+                {"DINKSTER_PACK_SCRATCH": str(scratch / "groups" / "media")}
+            )
+            assert source is not None
+            with source.writer(digest) as writer:
+                writer.write(data)
+                copies.append(writer.commit())
+            ProducedScratchState(source.root).offer([digest])
+
+    async def scenario() -> None:
+        with LibraryClient(tmp_path / "library") as helper:
+            history = HistoryStore(helper, accepted_path=tmp_path / "accepted.sqlite")
+
+            def bind(engine: Engine) -> ServerLibrary:
+                return ServerLibrary(
+                    vault,
+                    LibraryStore(helper),
+                    scratch_root=scratch,
+                    cleanup_policy=CleanupPolicy(helper),
+                    engine_references=EngineReferences(
+                        helper,
+                        "ab" * 16,
+                        engine.cache,
+                        history,
+                        engine.registry,
+                        scratch,
+                        vaults=(vault,),
+                    ),
+                )
+
+            app = create_app(make_engine, SCHEMAS, history=history, make_library=bind)
+            client = TestClient(TestServer(app))
+            try:
+                with open_verified(copies[0], digest) as reader:
+                    await client.start_server()
+                    async with asyncio.timeout(10):
+                        while True:
+                            status = await (await client.get("/api/library/storage")).json()
+                            if status["lastPolicyCollection"] is not None:
+                                break
+                    expected = sum(
+                        path.stat().st_size for copy in copies for path in copy.parent.iterdir()
+                    )
+                    assert status["scratchBytes"] == status["temporaryBytes"] == expected
+                    assert status["vaultBytes"] == 0 and status["scratchMetadataBytes"] > 0
+                    assert reader.read() == data
+                cleared = await (await client.post("/api/library/storage/clear", json={})).json()
+                assert cleared["reclaimedBytes"] == expected
+                assert cleared["temporaryBytes"] == 0
+                assert not any(path.exists() for path in copies)
+                durable = vault.resolve(digest)
+                assert durable is not None and durable.read_bytes() == data
+            finally:
+                await client.close()
+
+    run_scenario(scenario())
+
+
 def test_storage_routes_are_operator_only_and_reject_paths(tmp_path: Path) -> None:
     async def scenario() -> None:
         library = ServerLibrary(AssetVault(tmp_path / "vault"), LibraryStore(tmp_path / "library"))

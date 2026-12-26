@@ -1192,9 +1192,14 @@ channel publication.
 
 The non-default `engine-base` dependency group carries numpy 2.5.1 and
 contrib-headless OpenCV 5.0.0.93 in `uv.lock`. The release export explicitly
-includes that group and the `dinkster[inference]` extra. The extra holds the
-single authored inference version pin; release selections and constraints keep
-it in managed snapshots. Source setup exports the same extra. Workspace pack
+includes that group and the `dinkster[inference]` extra. Select a verified
+release with `python tools/verify_pinned_inference.py --select-wheel WHEEL SHA256`
+using the digest from the approved producer. This regenerates the extra and the
+direct Kitchen and AIMDO requirements from wheel metadata, then checks that
+`uv lock` selected those exact bytes. The configured index must already serve
+the wheel. Commit `pyproject.toml` and `uv.lock` together. Every platform uses
+the same inference digest and its own locked provider wheels.
+Source setup exports the same extra. Workspace pack
 dependencies also require inference, so `uv sync --all-packages` retains torch
 and torchvision. Bare `pip install dinkster` does not install those runtimes;
 in-process torch packs require `dinkster[inference]` in the serving interpreter.

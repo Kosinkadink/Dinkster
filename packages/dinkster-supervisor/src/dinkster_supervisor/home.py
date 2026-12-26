@@ -179,7 +179,6 @@ from aiohttp import web
 from dinkster_library import AsyncLibraryClient, LibraryClient, LibraryError
 from dinkster_library._helper_locks import inspect_pause
 from dinkster_library.asset_identity import digest_bytes
-from dinkster_library.client import API_VERSION, helper_command
 from dinkster_library.http_routes import (
     ERROR_STATUS,
     library_error_message,
@@ -513,22 +512,25 @@ def supersede_from_catalogs(table: dict[str, object], generation: Path) -> dict[
     }
 
 
-def _reader_command(context: WslContext | None) -> list[str]:
+def _reader_command(installation: Path | None, library: Path) -> list[str]:
     from .environment_state import EnvironmentError
-    from .environment_tools import describe_library_helper
+    from .environment_tools import library_command
 
-    command = (
-        context.command("dinkster_supervisor.home_context", "--library-owner", context.distribution)
-        if context is not None
-        else helper_command()
-    )
     try:
-        low, high, capabilities = describe_library_helper(command)
-        if not low <= API_VERSION <= high or "records.coordination" not in capabilities:
-            raise EnvironmentError("Update the selected library helper before opening")
+        if installation is not None and (context := installation_context(installation)) is not None:
+            return context.command(
+                "dinkster_supervisor.home_context",
+                "--library-owner",
+                context.distribution,
+                str(installation),
+            )
+        return library_command(installation, {}, library=str(library), acquire=False)
     except EnvironmentError as error:
-        raise LibraryError("api", str(error)) from error
-    return command
+        code = (error.reason or {}).get("code")
+        raise LibraryError(
+            "storage" if code == "storage" else "format" if code == "library-code" else "api",
+            str(error),
+        ) from error
 
 
 class LibraryReaders:
@@ -567,7 +569,7 @@ class LibraryReaders:
                 self._clients.pop(obsolete).close()
             kept = self._clients.get(key)
             if kept is None:
-                command = _reader_command(context)
+                command = _reader_command(installation, library)
                 helper = LibraryClient(library, command=command)
                 try:
                     if helper.database_identity is None:
@@ -633,7 +635,7 @@ def project_installation(
             with (
                 readers.borrow(Path(library), source)
                 if readers is not None
-                else LibraryClient(Path(library), command=_reader_command(None))
+                else LibraryClient(Path(library), command=_reader_command(source, Path(library)))
             ) as helper:
                 selected = cast(
                     "dict[str, object] | None", helper.call("projects.get", id=project)["project"]
@@ -1259,16 +1261,10 @@ class HomeLibrary:
     installation maintenance. A failed operation is never replayed.
     """
 
-    def __init__(
-        self,
-        root: Path,
-        usable: Callable[[], bool],
-        target: Callable[[], OpenTarget | None] = lambda: None,
-    ) -> None:
+    def __init__(self, root: Path, home: Home) -> None:
         self.root = root
         self._native_root = root
-        self._target = target
-        self._usable = usable
+        self._home = home
         self._client: AsyncLibraryClient | None = None
         self._binding: tuple[Path, WslContext | None] | None = None
         self._lock = asyncio.Lock()
@@ -1282,9 +1278,9 @@ class HomeLibrary:
     async def borrow(self) -> AsyncGenerator[AsyncLibraryClient]:
         """Keep a compound saved-work operation on one admitted library binding."""
         async with self._lock:
-            if not self._usable():
+            if not self._home.engine_absent or self._home.setup.busy:
                 raise _EngineOpening
-            target = self._target()
+            target = self._home.target
             context = None if target is None else installation_context(target.root)
             root = self._native_root
             if context is not None and target is not None:
@@ -1298,7 +1294,23 @@ class HomeLibrary:
                 await old.close()
             if self._client is None:
                 self.root = root
-                command = await asyncio.to_thread(_reader_command, context)
+                installation = target.root if target else None
+                if installation is None:
+                    with contextlib.suppress(ValueError):
+                        known = await self._home.installations()
+                        for candidate in sorted(
+                            known, key=lambda p: (p != self._home.default_root, p)
+                        ):
+                            if installation_context(candidate) is not None:
+                                continue
+                            if (
+                                await asyncio.to_thread((candidate / "library-tools.json").is_file)
+                                and await asyncio.to_thread(installation_library, candidate)
+                                == root.resolve()
+                            ):
+                                installation = candidate
+                                break
+                command = await asyncio.to_thread(_reader_command, installation, root)
                 if context is None:
                     await asyncio.to_thread(self.root.mkdir, parents=True, exist_ok=True)
                 self._client = await AsyncLibraryClient.start(self.root, command=command)
@@ -2122,7 +2134,7 @@ def installation_project_usage(
     with (
         readers.borrow(library, root)
         if readers is not None
-        else LibraryClient(library, command=_reader_command(None))
+        else LibraryClient(library, command=_reader_command(root, library))
     ) as helper:
         while True:
             page = helper.call("projects.list", cursor=cursor, limit=1000)
@@ -2214,7 +2226,7 @@ def project_installation_choice(
     with (
         readers.borrow(library, root)
         if readers is not None
-        else LibraryClient(library, command=_reader_command(None))
+        else LibraryClient(library, command=_reader_command(root, library))
     ) as helper:
         selected = cast(
             "dict[str, object] | None", helper.call("projects.get", id=project)["project"]
@@ -2586,9 +2598,7 @@ def create_home_app(
     app[INSTALLATION_KEY] = installation
     app[LIBRARY_KEY] = None
     if library is not None:
-        app[LIBRARY_KEY] = shared = HomeLibrary(
-            library, lambda: home.engine_absent and not home.setup.busy, lambda: home.target
-        )
+        app[LIBRARY_KEY] = shared = HomeLibrary(library, home)
         home.on_change(shared.close)
     app[LINK_KEY] = home.link
     app[WEBSOCKETS_KEY] = set()
