@@ -144,7 +144,7 @@ class LibraryClient:
         environment: Mapping[str, str] | None = None,
         wait_notice: bool = False,
     ) -> None:
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._api = api
         self._chunked = False
         self._progress = False
@@ -183,6 +183,16 @@ class LibraryClient:
     @property
     def pid(self) -> int:
         return self._process.pid
+
+    def retire_scratch(self, **location: object) -> dict[str, object]:
+        # A writer on this pipe would get 'busy' inside our own reservation.
+        # Let it wait for just one store, never the entire cleanup backlog.
+        with self._lock:
+            lease = self.call("references.acquire")["lease"]
+            try:
+                return self.call("references.retire", lease=lease, **location)
+            finally:
+                self.call("references.release", lease=lease)
 
     def call(self, operation: str, **arguments: object) -> dict[str, object]:
         chunked = self._chunked

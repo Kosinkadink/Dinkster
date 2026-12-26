@@ -119,7 +119,9 @@ def collect_vault(
 
 
 @contextmanager
-def claim_produced_vaults(selected: object) -> Generator[list[Path]]:
+def claim_produced_vaults(
+    selected: object, *, handoffs: set[str] | None = None
+) -> Generator[list[Path]]:
     """Keep trusted host-selected vaults stable for collection or quarantine."""
     if not isinstance(selected, list) or not selected:
         raise LibraryError("invalid", "collection needs produced vault directories")
@@ -130,6 +132,11 @@ def claim_produced_vaults(selected: object) -> Generator[list[Path]]:
         root = Path(value)
         if any(is_link_or_junction(path) for path in (root, *root.parents)):
             raise LibraryError("invalid", "produced vault directories must not contain links")
+        # A legacy preview lookup root may only contain engine directories.
+        # Retirement needs proof of each handoff, not an inventory of unrelated
+        # roots. Recheck every offered file under the claims before unlinking.
+        if handoffs is not None and not any(_path(root, d).exists() for d in handoffs):
+            continue
         if any(root.samefile(previous) for previous in roots):
             raise LibraryError("invalid", "produced vault directories must be distinct")
         roots.append(root)
@@ -184,7 +191,8 @@ def retire_reserved_scratch(
             if state.owner() != (job, attempt):
                 raise AssetError("scratch job location disagrees with its owner")
             publications = state.publications()
-            with claim_produced_vaults(arguments["vaults"]) as vaults:
+            handoffs = {digest for digest, _, offered in publications if offered}
+            with claim_produced_vaults(arguments["vaults"], handoffs=handoffs) as vaults:
                 inventories = {
                     vault: {row.digest: row for row in ProducedAssetInventory(vault).entries()}
                     for vault in vaults
