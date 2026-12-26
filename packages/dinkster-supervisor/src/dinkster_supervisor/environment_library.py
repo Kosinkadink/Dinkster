@@ -91,13 +91,15 @@ def library_list(
             wait_notice=not already_noticed,
         ) as helper:
             return {"kind": kind, **helper.call(operations[kind], **arguments)}
-    except LibraryError as error:
-        if error.code in _PASSTHROUGH_LIBRARY_CODES:
+    except (LibraryError, OSError, ValueError) as error:
+        if (
+            isinstance(error, EnvironmentError)
+            and error.reason
+            and error.reason.get("code") == "library-code"
+        ):
+            raise
+        if isinstance(error, LibraryError) and error.code in _PASSTHROUGH_LIBRARY_CODES:
             raise EnvironmentError(str(error)) from error
-        raise EnvironmentError(
-            "By the way, these projects and files cannot be shown with the installed tools."
-        ) from error
-    except (OSError, ValueError) as error:
         raise EnvironmentError(
             "By the way, these projects and files cannot be shown with the installed tools."
         ) from error
