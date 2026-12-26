@@ -1027,15 +1027,15 @@ def test_setup_adds_imports_to_existing_projects_without_resetting_preferences(
     before = json.loads(project_path.read_text("utf-8"))
 
     if interrupt_settings_write:
-        replace = setup.os.replace
+        from dinkster_store.primitives import replace_file
 
-        def interrupt(source: str | Path, destination: str | Path) -> None:
-            if Path(destination) == project_path:
+        def interrupt(source: Path, destination: Path, *, durable: bool = True) -> None:
+            if destination == project_path:
                 raise OSError("project settings could not be published")
-            replace(source, destination)
+            replace_file(source, destination, durable=durable)
 
         with monkeypatch.context() as patch:
-            patch.setattr(setup.os, "replace", interrupt)
+            patch.setattr("dinkster.project_folders.replace_file", interrupt)
             with pytest.raises(OSError, match="project settings could not be published"):
                 setup.ensure_default_mounts(library)
         assert any(mount.id == "imports" for mount in load_mounts(config))

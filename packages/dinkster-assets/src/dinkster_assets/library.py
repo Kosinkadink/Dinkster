@@ -302,7 +302,12 @@ class LocalAssetLibrary:
                             or member == self._index_path
                         ):
                             continue
-                        metadata = entry.stat(follow_symlinks=False)
+                        # Windows DirEntry omits the file identity and link count.
+                        metadata = (
+                            member.stat(follow_symlinks=False)
+                            if os.name == "nt"
+                            else entry.stat(follow_symlinks=False)
+                        )
                         if stat.S_ISLNK(metadata.st_mode) or getattr(
                             metadata, "st_file_attributes", 0
                         ) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0):

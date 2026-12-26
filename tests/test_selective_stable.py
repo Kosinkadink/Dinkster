@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import io
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -813,7 +814,9 @@ else:
             timeout=30,
         )
     assert result.returncode == 0, result.stderr.decode()
-    assert result.stdout == b"writer excluded before planning or object writes\n"
+    assert (
+        result.stdout == b"writer excluded before planning or object writes" + os.linesep.encode()
+    )
     assert (fixture.root / "channels/stable.json").read_bytes() == fixture.channel
     assert not (fixture.root / "selections").exists()
 

@@ -258,10 +258,12 @@ def _render(source: _VerifiedSource, size: int) -> Thumbnail:
 def _verified_snapshot(
     path: Path, digest: str, check: Callable[[], None] | None = None
 ) -> Generator[_VerifiedSource]:
-    size, fp = _verify_file_identity(path, digest, check)
-    if fp is not None:
-        yield _VerifiedSource(path, digest, size, fp)
-        return
+    # Windows needs a private copy; hash that copy as it is made, not twice.
+    if os.name == "posix":
+        size, fp = _verify_file_identity(path, digest, check)
+        if fp is not None:
+            yield _VerifiedSource(path, digest, size, fp)
+            return
     with tempfile.TemporaryDirectory(prefix="dinkster-thumbnail-") as directory:
         snapshot = Path(directory) / "asset"
         hasher = new_hasher()

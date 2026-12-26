@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-import io
-import mmap
 from collections import deque
 from collections.abc import Iterator
-from contextlib import nullcontext
 from typing import Any
 
-from .media_containers import MediaBuffer, transport_packet_size
+from .media_containers import MediaBuffer, media_buffer, transport_packet_size
 from .media_work import check_media_work
 
 _WRAP = 1 << 33
@@ -36,12 +33,7 @@ def _shift(packet: Any, correction: int) -> Any:
 
 def transport_packets(container: Any, stream: Any) -> Iterator[Any]:
     """Correct timestamps before decode so B pictures retain their own epoch."""
-    handle = container.file.file
-    with (
-        nullcontext(handle.getvalue())
-        if isinstance(handle, io.BytesIO)
-        else mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ)
-    ) as data:
+    with media_buffer(container.file.file) as data:
         size = transport_packet_size(data)
         if not size:
             raise ValueError("invalid MPEG transport video framing")
