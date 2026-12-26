@@ -155,10 +155,15 @@ async def _publish_generation(state: ServerState, composition: Composition) -> i
 
 @asynccontextmanager
 async def startup_generation(
-    state: ServerState, composer: ServingComposer, report_keys: dict[str, str], *, strict: bool
+    state: ServerState,
+    composer: ServingComposer,
+    report_keys: dict[str, str],
+    *,
+    strict: bool,
+    installed_generation: Path | None = None,
 ) -> AsyncIterator[ServingComposer]:
     """Queue live edits behind startup. No await separates publication from completion."""
-    async with composer.stage_startup() as staged:
+    async with composer.stage_startup(installed_generation=installed_generation) as staged:
         yield staged
         staged.prepare_startup_topology()
         while incomplete := staged.incomplete_generation_removals():

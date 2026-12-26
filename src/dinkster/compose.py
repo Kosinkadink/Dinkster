@@ -700,14 +700,40 @@ class _ManifestsReadOnce:
     files again, so a manifest that changed on disk is seen exactly as before.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, installed: _InstalledManifests | None = None) -> None:
         self._read: dict[tuple[Path, str | None], PackManifest] = {}
+        self._installed = installed
 
     def load(self, path: Path | str, *, part: str | None = None) -> PackManifest:
         key = (Path(path), part)
         manifest = self._read.get(key)
+        if manifest is None and self._installed is not None:
+            manifest = self._installed.load(key)
         if manifest is None:
             manifest = self._read[key] = load_manifest(key[0], part=part)
+        return manifest
+
+
+class _InstalledManifests:
+    """The manifests of the installed generation a startup serves, each read once.
+
+    The files of an installed generation were checked against its lock before the
+    startup began and do not change while it is served, so every pack the startup adds
+    looks at one reading of them. A manifest outside the generation, such as a live
+    development source, is never kept here: each step reads it as before. The startup
+    drops its instance when it publishes, so a reload, a later add and the activation
+    of another generation read their files anew. A worker is still launched only after
+    its sources are compared with the catalog it was composed from.
+    """
+
+    def __init__(self, generation: Path) -> None:
+        self._generation = generation.resolve()
+        self._read: dict[tuple[Path, str | None], PackManifest] = {}
+
+    def load(self, key: tuple[Path, str | None]) -> PackManifest | None:
+        manifest = self._read.get(key)
+        if manifest is None and key[0].resolve().is_relative_to(self._generation):
+            manifest = self._read[key] = load_manifest(key[0], part=key[1])
         return manifest
 
 
@@ -1843,6 +1869,7 @@ class ServingComposer:
         self._cache_disk_budget = cache_disk_budget
         self._private_staging = _private_staging
         self._startup = False
+        self._startup_manifests: _InstalledManifests | None = None
         self._reusable_in_process = dict(_reusable_in_process or {})
         self._planned_manifests: dict[str, PackManifest] = {}
         if composition_mode not in ("production", "development"):
@@ -2010,12 +2037,20 @@ class ServingComposer:
         )
 
     @asynccontextmanager
-    async def stage_startup(self) -> AsyncIterator[ServingComposer]:
-        """Keep the diagnostic host empty until the startup transaction commits."""
+    async def stage_startup(
+        self, *, installed_generation: Path | None = None
+    ) -> AsyncIterator[ServingComposer]:
+        """Keep the diagnostic host empty until the startup transaction commits.
+
+        ``installed_generation`` is the installed generation the startup serves, when it
+        serves one: its manifests are then read once for the whole startup.
+        """
         async with self.generation_transaction():
             staged = self.spawn_empty()
             staged._private_staging = False  # Initial imports, not live activation.
             staged._startup = True
+            if installed_generation is not None:
+                staged._startup_manifests = _InstalledManifests(installed_generation)
             staged._planned_manifests = self._planned_manifests.copy()
             # The empty host's engine and disk cache retain this registry by identity.
             staged.composition._registry = self.composition._registry
@@ -2051,6 +2086,7 @@ class ServingComposer:
         self._apply_inference_unavailable(unavailable, self.composition.packs)
         self._publish_runtime(topology, snapshot, samplers, compilers, transport)
         self._startup = False
+        self._startup_manifests = None
         await self._commit_published_generation(snapshot, None)
         # Keep optional schema-only declarations for future worker attachment,
         # but never offer them as executable nodes without a dispatch arm.
@@ -5271,7 +5307,7 @@ class ServingComposer:
         composition = self.composition
         spec = entry if isinstance(entry, PackSpec) else PackSpec(manifest=entry)
         # Each check below names every manifest of the pack's worker group.
-        read = _ManifestsReadOnce()
+        read = _ManifestsReadOnce(self._startup_manifests)
         self.validate_specs((spec,), read=read)
         spec = self._policy_group_spec(spec, read)
         manifest = read.load(resolve_manifest_path(spec.manifest), part=spec.part)
