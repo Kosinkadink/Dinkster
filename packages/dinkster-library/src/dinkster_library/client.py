@@ -52,6 +52,7 @@ CAPABILITIES = (
     "assets.list.digest",
     "assets.list.digests",
     "grants",
+    "grants.sources",
     "results.offers",
     "results.renditions",
     "results.terminal",

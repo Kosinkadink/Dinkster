@@ -14,7 +14,7 @@ from pathlib import Path
 
 from ._framing import MessageReader, message_frames
 from ._helper_locks import stopped_cutover
-from ._records import FORMAT, Records, object_value
+from ._records import CODE_VERSION, FORMAT, Records, minimum_code, object_value
 from .client import API_VERSION, CAPABILITIES, MAX_MESSAGE, LibraryError
 
 
@@ -29,8 +29,21 @@ def main() -> None:
     parser.add_argument("--environment")
     args = parser.parse_args()
     if args.describe:
+        try:
+            minimum = minimum_code(args.library) if args.library else 0
+        except (LibraryError, OSError, sqlite3.Error):
+            print(json.dumps({"error": "storage"}))
+            return
         print(
-            json.dumps({"apiMin": API_VERSION, "apiMax": API_VERSION, "capabilities": CAPABILITIES})
+            json.dumps(
+                {
+                    "apiMin": API_VERSION,
+                    "apiMax": API_VERSION,
+                    "capabilities": CAPABILITIES,
+                    "codeVersion": CODE_VERSION,
+                    "minimumCode": minimum,
+                }
+            )
         )
         return
     if args.library is None:

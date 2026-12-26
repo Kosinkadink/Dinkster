@@ -9,7 +9,7 @@ import sqlite3
 import time
 import uuid
 from collections.abc import Callable, Mapping
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
@@ -23,6 +23,21 @@ from .client import LibraryError
 FORMAT = 2
 CODE_VERSION = 4
 UNSUPPORTED_FORMAT = "The library format is not supported by these tools."
+
+
+def minimum_code(root: Path) -> int:
+    """Inspect the stored floor without creating, migrating or retiring records."""
+    try:
+        database_identity(root)
+    except FileNotFoundError:
+        return 0
+    with closing(open_sqlite(root / "records.sqlite", mode="ro")) as db:
+        if not db.execute("PRAGMA user_version").fetchone()[0]:
+            return 0
+        row = db.execute("SELECT minimum_code FROM metadata").fetchone()
+        if row is None or type(row[0]) is not int or row[0] < 1:
+            raise LibraryError("storage", "Invalid library code requirement")
+        return row[0]
 
 
 def direct_engine_library(root: Path) -> bool:

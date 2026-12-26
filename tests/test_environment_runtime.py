@@ -1614,6 +1614,27 @@ def test_listener_refuses_invalid_settings_without_saving(
     assert project.read_text() == original
 
 
+def override_supervisor(monkeypatch: pytest.MonkeyPatch, script: str) -> None:
+    if sys.platform == "darwin":
+        from dinkster_supervisor.macos_process_family import launch_supervisor
+
+        def launch_job(command, *args):
+            launch_supervisor([command[0], "-c", script, *command[3:]], *args)
+
+        monkeypatch.setattr(
+            "dinkster_supervisor.macos_process_family.launch_supervisor", launch_job
+        )
+    else:
+        popen = subprocess.Popen
+
+        def launch(command, **kwargs):
+            if command[1:3] == ["-m", "dinkster_supervisor.supervisor"]:
+                command = [command[0], "-c", script, *command[3:]]
+            return popen(command, **kwargs)
+
+        monkeypatch.setattr(subprocess, "Popen", launch)
+
+
 @pytest.mark.parametrize("delayed_exit", [False, True])
 def test_public_listener_binding_failure_releases_other_addresses(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delayed_exit: bool
@@ -1629,22 +1650,7 @@ def test_public_listener_binding_failure_releases_other_addresses(
             "    time.sleep(1)\n"
             "    raise\n"
         )
-        if sys.platform == "darwin":
-            from dinkster_supervisor.macos_process_family import launch_supervisor
-
-            def launch_job(command, *args):
-                launch_supervisor([command[0], "-c", wrapper, *command[3:]], *args)
-
-            monkeypatch.setattr(
-                "dinkster_supervisor.macos_process_family.launch_supervisor", launch_job
-            )
-        else:
-            popen = subprocess.Popen
-
-            def launch(command, **kwargs):
-                return popen([command[0], "-c", wrapper, *command[3:]], **kwargs)
-
-            monkeypatch.setattr("dinkster_supervisor.environment_runtime.subprocess.Popen", launch)
+        override_supervisor(monkeypatch, wrapper)
     with socket.create_server(("127.0.0.1", 0)) as occupied:
         port = occupied.getsockname()[1]
         (tmp_path / "environment.json").write_text(
@@ -1738,22 +1744,7 @@ def test_start_failure_preserves_exit_code_and_current_output(
         "print('startup stderr', file=sys.stderr, flush=True); sys.exit(37)"
     )
     if supervisor_exit:
-        popen = subprocess.Popen
-
-        def launch(command, **kwargs):
-            return popen([sys.executable, "-c", failure], **kwargs)
-
-        if sys.platform == "darwin":
-            from dinkster_supervisor.macos_process_family import launch_supervisor
-
-            def launch_job(command, *args):
-                launch_supervisor([sys.executable, "-c", failure], *args)
-
-            monkeypatch.setattr(
-                "dinkster_supervisor.macos_process_family.launch_supervisor", launch_job
-            )
-        else:
-            monkeypatch.setattr("dinkster_supervisor.environment_runtime.subprocess.Popen", launch)
+        override_supervisor(monkeypatch, failure)
     else:
         (tmp_path / "dinkster/serve.py").write_text(failure)
     runtime = tmp_path / "runtime/1"
