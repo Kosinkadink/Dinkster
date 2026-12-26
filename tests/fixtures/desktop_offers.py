@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from dinkster_supervisor import environment_channel_signatures
+from dinkster_supervisor.security.signatures import parse_signed_json
 
 from scripts.desktop_offers import desktop_offers
 
@@ -22,7 +23,7 @@ def main() -> None:
         raise ValueError("expected reviewed Desktop commit")
 
     def pin(path: str):
-        return json.loads(
+        return parse_signed_json(
             subprocess.check_output(["git", "-C", desktop, "show", f"{commit}:{path}"])
         )
 
@@ -35,9 +36,8 @@ def main() -> None:
         offers = desktop_offers(
             assets,
             key,
-            frontend_version=frontend["version"],
-            frontend_sha256=frontend["sha256"],
-            tools_sha256=tools["manifest"]["sha256"],
+            frontend=frontend,
+            tools=tools,
             **policy,
         )
     output.mkdir()

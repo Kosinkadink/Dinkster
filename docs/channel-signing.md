@@ -24,8 +24,11 @@ that Subject as `publisher`. Receipts are cross-checks, never approvals.
 Qualify all installers with the same immutable tools manifest and frontend
 wheel. Home and the editor must support protocol 1 restart coordination,
 including with the engine stopped. Verify library compatibility before
-selecting tools. Pass approved component digests separately from the
-read-only Desktop `release-assets` tree. Never execute its contents in the
+selecting tools. Every receipt must contain both complete `frontend` and
+`tools` objects from the reviewed Desktop source. On Mac, `tools` is the
+original source pin. The notarized app archive digest covers the separately
+sealed tools manifest inside the app. Supply the approved objects independently
+of the read-only Desktop `release-assets` tree. Never execute its contents in the
 signing job. Only the three returned `desktop-{channel}-{platform}-{arch}.json`
 files belong alongside the verified installers in the corresponding release.
 

@@ -109,20 +109,24 @@ def test_channel_signer_refuses_numbers_that_readers_cannot_canonicalize_identic
 @pytest.mark.parametrize(("channel", "version"), [("stable", "1.2.3"), ("rc", "1.2.3-rc.2")])
 def test_desktop_offers_bind_the_approved_native_set(tmp_path: Path, channel: str, version: str):
     subject = "CN=Example, O=Example Inc"
-    frontend = {"version": "0.2.1", "sha256": "f" * 64}
+    frontend: dict[str, object] = {
+        "version": "0.2.1",
+        "sha256": "f" * 64,
+        "engineApi": {"min": 1, "max": 3},
+    }
+    tools: dict[str, object] = {"manifest": {"sha256": "a" * 64, "size": 762}, "commit": "c" * 40}
     approved: dict[str, str] = {}
     for folder, suffix, fields in [
         (
             "release",
             "-Setup.exe",
-            {"publisher": subject, "tools": {"manifest": {"sha256": "a" * 64}}},
+            {"publisher": subject},
         ),
         (
             "linux-release",
             "-linux-x86_64.AppImage",
             {
                 "platform": {"os": "linux", "arch": "x64"},
-                "frontend": frontend,
             },
         ),
         (
@@ -130,7 +134,6 @@ def test_desktop_offers_bind_the_approved_native_set(tmp_path: Path, channel: st
             "-macos-arm64.zip",
             {
                 "platform": {"os": "macos", "arch": "arm64"},
-                "frontend": frontend,
                 "signed": True,
                 "notarized": True,
                 "team": "ABC1234567",
@@ -149,6 +152,8 @@ def test_desktop_offers_bind_the_approved_native_set(tmp_path: Path, channel: st
             json.dumps(
                 {
                     **fields,
+                    "frontend": frontend,
+                    "tools": tools,
                     "repository": "Kosinkadink/Dinkster-Desktop",
                     "commit": "b" * 40,
                     "version": version,
@@ -174,9 +179,8 @@ def test_desktop_offers_bind_the_approved_native_set(tmp_path: Path, channel: st
             minimum_desktop="1.2.2",
             maximum_desktop_exclusive=maximum,
             notes="Release notes",
-            frontend_version="0.2.1",
-            frontend_sha256="f" * 64,
-            tools_sha256="a" * 64,
+            frontend=frontend,
+            tools=tools,
             windows_subject=subject,
             apple_team="ABC1234567",
             approved_archives=approved,
@@ -198,7 +202,7 @@ def test_desktop_offers_bind_the_approved_native_set(tmp_path: Path, channel: st
             "maximumDesktopExclusive": maximum,
             "homeProtocol": 1,
             "desktopState": 1,
-            "frontend": frontend,
+            "frontend": {"version": "0.2.1", "sha256": "f" * 64},
             "tools": {"manifestSha256": "a" * 64},
         }
         assert filename == f"desktop-{channel}-{payload['platform']}-{payload['arch']}.json"
@@ -209,6 +213,22 @@ def test_desktop_offers_bind_the_approved_native_set(tmp_path: Path, channel: st
         produce("rc" if channel == "stable" else "stable", 26)
     with pytest.raises(ValueError, match="approval"):
         produce(channel, 16)
+    for folder in ("release", "linux-release", "macos-release"):
+        receipt = tmp_path / folder / f"desktop-{folder}.json"
+        original = receipt.read_bytes()
+        for field, changed in (
+            ("frontend", {**frontend, "engineApi": {"min": True, "max": 3}}),
+            ("tools", {**tools, "commit": "d" * 40}),
+        ):
+            metadata = json.loads(original)
+            del metadata[field]
+            receipt.write_text(json.dumps(metadata))
+            with pytest.raises(ValueError, match=field):
+                produce(channel)
+            receipt.write_text(json.dumps({**metadata, field: changed}))
+            with pytest.raises(ValueError, match=field):
+                produce(channel)
+        receipt.write_bytes(original)
     windows = tmp_path / "release/desktop-release.json"
     original = windows.read_bytes()
     windows.write_text(json.dumps({**json.loads(original), "publisher": "CN=Example, O=Other"}))

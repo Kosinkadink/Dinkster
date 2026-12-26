@@ -10,6 +10,7 @@ from pathlib import Path
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from dinkster_supervisor import environment_channel_signatures
 from dinkster_supervisor.security.signatures import (
+    canonical,
     parse_signed_json,
     sign_envelope,
     verify_envelope,
@@ -42,9 +43,8 @@ def desktop_offers(
     minimum_desktop: str,
     maximum_desktop_exclusive: str | None = None,
     notes: str,
-    frontend_version: str,
-    frontend_sha256: str,
-    tools_sha256: str,
+    frontend: dict[str, object],
+    tools: dict[str, object],
     windows_subject: str,
     apple_team: str,
     approved_archives: dict[str, str],
@@ -60,6 +60,9 @@ def desktop_offers(
     bounds = [version, minimum_desktop]
     if maximum_desktop_exclusive is not None:
         bounds.append(maximum_desktop_exclusive)
+    frontend_version = frontend.get("version")
+    frontend_sha256 = frontend.get("sha256")
+    tools_sha256 = _fields(tools.get("manifest")).get("sha256")
     if (
         tag != f"desktop-v{version}"
         or channel != ("rc" if "-rc." in version else "stable")
@@ -79,15 +82,18 @@ def desktop_offers(
             and Version(maximum_desktop_exclusive) <= Version(minimum_desktop)
         )
         or len(notes.encode("utf-16-le")) > 2 * 65536
+        or not isinstance(frontend_version, str)
         or not re.fullmatch(r"[a-zA-Z0-9.+_-]+", frontend_version)
-        or not all(re.fullmatch(r"[0-9a-f]{64}", h) for h in (frontend_sha256, tools_sha256))
+        or not all(
+            isinstance(h, str) and re.fullmatch(r"[0-9a-f]{64}", h)
+            for h in (frontend_sha256, tools_sha256)
+        )
         or not re.fullmatch(r"[^\r\n]+", windows_subject)
         or len(windows_subject.encode("utf-16-le")) > 2048
         or not re.fullmatch(r"[A-Z0-9]{10}", apple_team)
     ):
         raise ValueError("invalid Desktop approval")
 
-    frontend = {"version": frontend_version, "sha256": frontend_sha256}
     installers = (
         ("windows", "x64", "release", "-Setup.exe", "authenticode", windows_subject),
         ("linux", "x64", "linux-release", "-linux-x86_64.AppImage", "signed-offer", key_id),
@@ -137,16 +143,9 @@ def desktop_offers(
                 or apple.get("status") != "Accepted"
             ):
                 raise ValueError("Mac approval differs from notarized installer")
-        # Windows records tools; the other native jobs record the editor.
-        # Check both when present, never infer approval from the receipts.
-        if platform != "windows" or "frontend" in row:
-            editor = _fields(row.get("frontend"))
-            if any(editor.get(k) != v for k, v in frontend.items()):
-                raise ValueError("Desktop frontend differs from approval")
-        if platform == "windows" or "tools" in row:
-            manifest = _fields(_fields(row.get("tools")).get("manifest"))
-            if manifest.get("sha256") != tools_sha256:
-                raise ValueError("Desktop tools differ from approval")
+        for field, pin in (("frontend", frontend), ("tools", tools)):
+            if canonical(row.get(field)) != canonical(pin):
+                raise ValueError(f"{platform} {field} differs from the reviewed source pin")
         offers[f"desktop-{channel}-{platform}-{arch}.json"] = {
             "format": "dinkster.desktop/1",
             "repository": REPOSITORY,
@@ -166,7 +165,7 @@ def desktop_offers(
                 "maximumDesktopExclusive": maximum_desktop_exclusive,
                 "homeProtocol": 1,
                 "desktopState": 1,
-                "frontend": frontend,
+                "frontend": {"version": frontend_version, "sha256": frontend_sha256},
                 "tools": {"manifestSha256": tools_sha256},
             },
         }
