@@ -9,11 +9,14 @@ import re
 import secrets
 import time
 from datetime import UTC, datetime, timedelta
+from http.client import HTTPException
+from importlib.metadata import version
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from aiohttp import web
 from dinkster_store.http_endpoints import EndpointError
+from packaging.version import Version
 
 from .environment_collection import automatic_generation_collection
 from .environment_runtime import desktop_admission, desktop_engines, stop_engine
@@ -50,6 +53,23 @@ class DesktopUpdate:
                 request.headers.get("X-Dinkster-Desktop-Owner", "").encode(), self.owner.encode()
             )
         )
+
+    async def tools(self, request: web.Request) -> web.Response:
+        from .environment_tools import select_tools
+        from .home_setup import RELEASE_MIRROR
+
+        if not self.authorized(request):
+            raise EndpointError(403, "not-owner", "Only the owning Desktop may check Home tools.")
+        try:
+            envelope, _, manifest = await asyncio.to_thread(
+                select_tools, (RELEASE_MIRROR,), "stable"
+            )
+            newer = Version(str(manifest["version"])) > Version(version("dinkster-supervisor"))
+        except (OSError, ValueError, HTTPException) as exc:
+            raise EndpointError(
+                503, "tools-unavailable", "Cannot verify Stable Home tools."
+            ) from exc
+        return web.json_response({"envelope": envelope.decode("ascii") if newer else None})
 
     @property
     def frozen(self) -> bool:

@@ -411,6 +411,61 @@ def tools_publication(tmp_path: Path) -> tuple[Path, dict[str, bytes]]:
     return output, payloads
 
 
+def test_owned_home_offers_only_engine_compatible_stable_tools(
+    tools_publication: tuple[Path, dict[str, bytes]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from aiohttp.test_utils import TestClient, TestServer
+    from dinkster_supervisor import desktop_update, home_setup
+    from dinkster_supervisor import environment_channel_signatures as signatures
+    from dinkster_supervisor.home import Home, create_home_app
+
+    from tests.async_scenarios import run_scenario
+    from tests.fixtures.environments.build import KEY, KEYS
+
+    mirror = tmp_path / "mirror"
+    _, engine, channel = _mirror(mirror)
+    monkeypatch.setattr(signatures, "CHANNEL_KEYS", KEYS)
+    monkeypatch.setattr(home_setup, "RELEASE_MIRROR", str(mirror))
+    monkeypatch.setenv("DINKSTER_DESKTOP_UPDATE_OWNER", "private")
+    monkeypatch.setenv("DINKSTER_HOME", str(tmp_path / "home"))
+    manifest = json.loads((tools_publication[0] / "tools-manifest.json").read_bytes())
+
+    async def scenario() -> None:
+        app = create_home_app(Home(installations=frozenset), frontend=None, instance="owned")
+        async with TestClient(TestServer(app)) as client:
+            path = "/supervisor/desktop-update/tools"
+            assert (await client.post(path)).status == 403
+            for commit in ("f" * 40, engine["commit"]):
+                data = json.dumps(dict(manifest, commit=commit)).encode()
+                digest = hashlib.sha256(data).hexdigest()
+                label = f"{manifest['label']}-{digest[:8]}"
+                release = mirror / "tools" / label
+                release.mkdir(parents=True)
+                (release / "tools-manifest.json").write_bytes(data)
+                channel["tools"] = {
+                    "manifest": str(release / "tools-manifest.json"),
+                    "sha256": digest,
+                    "release": str(release),
+                    "label": label,
+                }
+                envelope = signatures.sign_channel(channel, "stable", KEY)
+                (mirror / "channels/stable.json").write_bytes(envelope)
+                response = await client.post(path, headers={"X-Dinkster-Desktop-Owner": "private"})
+                if commit != engine["commit"]:
+                    assert response.status == 503
+                else:
+                    assert await response.json() == {"envelope": envelope.decode("ascii")}
+                    monkeypatch.setattr(desktop_update, "version", lambda _: manifest["version"])
+                    current = await client.post(
+                        path, headers={"X-Dinkster-Desktop-Owner": "private"}
+                    )
+                    assert await current.json() == {"envelope": None}
+
+    run_scenario(scenario())
+
+
 @pytest.mark.usefixtures("signed_channels")
 @pytest.mark.parametrize("nightly_exists", [True, False])
 @pytest.mark.parametrize("matching_source", [True, False])

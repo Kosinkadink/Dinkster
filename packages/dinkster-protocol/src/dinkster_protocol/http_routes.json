@@ -1558,6 +1558,22 @@
     {
       "listener": "supervisor",
       "area": "home",
+      "name": "desktopTools",
+      "method": "POST",
+      "path": "/supervisor/desktop-update/tools",
+      "params": [],
+      "audience": [
+        "operator"
+      ],
+      "capability": "loopback",
+      "operator": false,
+      "socketTicket": false,
+      "personOnly": false,
+      "bodyLimit": null
+    },
+    {
+      "listener": "supervisor",
+      "area": "home",
       "name": "engineLog",
       "method": "GET",
       "path": "/supervisor/engine/log",

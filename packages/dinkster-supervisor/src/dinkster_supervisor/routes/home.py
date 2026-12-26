@@ -85,6 +85,7 @@ class HomeControls:
     stop_engine: Answer
     engine_log: Answer
     shutdown: Answer
+    desktop_tools: Answer
     desktop_update: Callable[[web.Request, str, UpdateAttempt], Awaitable[web.Response]]
     mark_updating: Answer
     open_project_folder: Callable[[web.Request, str], Awaitable[web.Response]]
@@ -115,6 +116,11 @@ async def engine_log(request: web.Request) -> web.Response:
 @routes.post("/supervisor/shutdown", audience={"operator"}, capability=None)
 async def shutdown(request: web.Request) -> web.Response:
     return await request.app[HOME_CONTROLS_KEY].shutdown(request)
+
+
+@routes.post("/supervisor/desktop-update/tools", audience={"operator"}, capability="loopback")
+async def desktop_tools(request: web.Request) -> web.Response:
+    return await request.app[HOME_CONTROLS_KEY].desktop_tools(request)
 
 
 @routes.post(

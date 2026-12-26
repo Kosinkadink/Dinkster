@@ -2720,6 +2720,7 @@ def create_home_app(
         stop_engine=_stop_engine,
         engine_log=_engine_log,
         shutdown=_shutdown,
+        desktop_tools=home.desktop_update.tools,
         desktop_update=lambda request, action, body: home.desktop_update.answer(
             request, action, body, instance
         ),
