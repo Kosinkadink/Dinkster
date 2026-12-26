@@ -696,7 +696,8 @@ def test_startup_reads_an_installed_manifest_once_and_a_reload_reads_it_anew(
         )
         composer = ServingComposer()
         state = create_app(composer.composition.make_engine, {})[STATE_KEY]
-        keys = dict(zip(("alpha", "beta"), state.seed_composition(["alpha", "beta"]), strict=True))
+        names = ["alpha", "beta"]
+        keys = dict(zip(names, state.seed_composition(names), strict=True))
         try:
             async with startup_generation(
                 state,
