@@ -1,6 +1,8 @@
 name: Versioned wheel release
 
 on:
+  push:
+    branches: [publish-grant-wheels-0.0.25]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
@@ -30,6 +32,11 @@ permissions:
   contents: read
 
 env:
+  GRANT_SOURCE: 20af44a1bba9c5b474f9d652421ed4659c502bfb
+  GRANT_HASHES: |
+    e7b879de0007c83b5d2eb78a91706ba6aee5a9fddae4e921776a9c4f594512dd  dinkster_api-0.0.25-py3-none-any.whl
+    2e74c47614be7706c3fb2d079507c0615e2acd1ba7afb467911bd4ab91945204  dinkster_engine-0.0.25-py3-none-any.whl
+    9f2fc5a3aa254ccccae613b36112609217f31f9b821fec85dc91c8dc9574fed0  dinkster-0.0.25-py3-none-any.whl
   DINKSTER_RELEASE_COMMIT: ${{ github.sha }}
   # Raise only when engine layout or lifecycle needs a newer published Desktop;
   # publish that Desktop before offering an engine with the new requirement.
@@ -40,8 +47,154 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # The desk's source tag has no publishing trigger. This one-shot branch
+  # carries only this workflow and builds its exact landed parent, never HEAD.
+  grant-build:
+    if: github.repository == 'Kosinkadink/Dinkster' && github.event_name == 'push' && github.ref == 'refs/heads/publish-grant-wheels-0.0.25' && github.event.created && !github.event.deleted
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require the exact source, tag and workflow-only child
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git log -1 --format=%P)" = "$GRANT_SOURCE"
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/release.yml
+          test "$(git rev-parse 'refs/tags/v0.0.25^{commit}')" = "$GRANT_SOURCE"
+          git checkout --detach "$GRANT_SOURCE"
+          test "$(git rev-parse 'HEAD^{tree}')" = c0f3177ae61ef6bedb58c6f3ab08eb2f89a33bbc
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: '0.13.9'
+          python-version: '3.12'
+          enable-cache: false
+      - name: Build only the approved packages
+        run: |
+          set -euo pipefail
+          echo 'hatchling==1.33.0' > "$RUNNER_TEMP/build-constraints.txt"
+          export UV_BUILD_CONSTRAINT="$RUNNER_TEMP/build-constraints.txt"
+          uv run --no-project --python 3.12 --with packaging==26.2 python - <<'PY'
+          import json, subprocess
+          from pathlib import Path
+          from scripts.build_release import versioned_sources, validate_engine_wheels, check_pypi_wheels
+          from scripts.download_frontend import download, verify_and_extract
+
+          root = Path.cwd()
+          sources = json.loads((root / 'scripts/release_sources.json').read_bytes())
+          editor = root / 'editor.whl'
+          download(sources, editor)
+          output = root / 'grant'
+          output.mkdir()
+          with versioned_sources(root, '0.0.25') as staged:
+              verify_and_extract(editor.read_bytes(), sources, staged / 'src/dinkster/frontend_bundle/static')
+              for name in ('dinkster-api', 'dinkster-engine', 'dinkster'):
+                  subprocess.run(['uv', 'build', '--package', name, '--wheel', '--out-dir', str(output)], cwd=staged, check=True)
+          wheels = list(output.glob('*.whl'))
+          validate_engine_wheels(wheels)
+          check_pypi_wheels(wheels, allow_unpublished=True)
+          PY
+          cd grant
+          test "$(find . -type f -name '*.whl' | wc -l)" -eq 3
+          sha256sum --check --strict <<< "$GRANT_HASHES"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: grant-wheels
+          path: grant/*.whl
+          if-no-files-found: error
+
+  grant-api:
+    needs: grant-build
+    runs-on: ubuntu-latest
+    environment: pypi-dinkster-api
+    env:
+      PACKAGE: dinkster_api
+    permissions:
+      id-token: write
+    steps: &publish-wheel
+      - uses: actions/download-artifact@v7
+        with:
+          name: grant-wheels
+          path: grant
+      - name: Isolate one exact wheel for this publisher
+        run: |
+          set -euo pipefail
+          (cd grant && sha256sum --check --strict <<< "$GRANT_HASHES")
+          test "$(curl -fsS https://api.github.com/repos/Kosinkadink/Dinkster/commits/refs/tags/v0.0.25 | jq -r .sha)" = "$GRANT_SOURCE"
+          mkdir publish
+          cp "grant/$PACKAGE-0.0.25-py3-none-any.whl" publish/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: publish/
+          skip-existing: true
+      - name: Verify the dependency is available before publishing its consumer
+        run: |
+          set -euo pipefail
+          wheel="$PACKAGE-0.0.25-py3-none-any.whl"
+          curl -fsS --retry 5 --retry-all-errors "https://pypi.org/pypi/${PACKAGE//_/-}/0.0.25/json" |
+            jq -e --arg name "$wheel" --arg hash "$(sha256sum "publish/$wheel" | cut -d' ' -f1)" \
+              '.urls | length == 1 and .[0].filename == $name and .[0].digests.sha256 == $hash and .[0].yanked == false'
+
+  grant-engine:
+    needs: grant-api
+    runs-on: ubuntu-latest
+    environment: pypi-dinkster-engine
+    env:
+      PACKAGE: dinkster_engine
+    permissions:
+      id-token: write
+    steps: *publish-wheel
+
+  grant-root:
+    needs: grant-engine
+    runs-on: ubuntu-latest
+    environment: pypi
+    env:
+      PACKAGE: dinkster
+    permissions:
+      id-token: write
+    steps: *publish-wheel
+
+  grant-mirror:
+    needs: grant-root
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.GRANT_SOURCE }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: grant-wheels
+          path: grant
+      - name: Require identical public wheels and preserve the latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          (cd grant && sha256sum --check --strict <<< "$GRANT_HASHES")
+          python3 - <<'PY'
+          from pathlib import Path
+          from scripts.build_release import check_pypi_wheels
+          wheels = list(Path('grant').iterdir())
+          if len(wheels) != 3:
+              raise ValueError('unexpected mirror assets')
+          check_pypi_wheels(wheels)
+          PY
+          test "$(gh api repos/Kosinkadink/Dinkster/commits/refs/tags/v0.0.25 --jq .sha)" = "$GRANT_SOURCE"
+          gh release create v0.0.25 --verify-tag --latest=false --title '0.0.25 Python packages only' \
+            --notes 'Upgrade the three wheels together. No installer or channel change.' grant/*.whl
+          gh release download v0.0.25 --dir readback
+          cd readback
+          test "$(find . -type f | wc -l)" -eq 3
+          sha256sum --check --strict <<< "$GRANT_HASHES"
+
   changes:
-    if: ${{ !github.event.pull_request.draft }}
+    if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     outputs:
       engine: ${{ steps.inputs.outputs.engine }}
