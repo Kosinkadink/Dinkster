@@ -15,7 +15,8 @@ from types import MappingProxyType
 from typing import Any, cast
 
 from dinkster_assets.privacy import check_secret_data
-from dinkster_protocol import InvocationResult
+from dinkster_protocol import Invocation, InvocationResult
+from dinkster_protocol.partner_operations import PARTNER_OPERATIONS, validate_partner_message
 from dinkster_schema import RunExecutionContext
 from dinkster_values import Value
 
@@ -194,6 +195,23 @@ class BoundaryRunContext:
             raise RuntimeError(error)
         return header, reply_blobs
 
+    async def partner_operation(
+        self, operation: str, document: Mapping[str, object], payload: bytes = b""
+    ) -> tuple[dict[str, object], bytes]:
+        if operation not in PARTNER_OPERATIONS:
+            raise ValueError("Unsupported partner operation")
+        validate_partner_message(document, payload)
+        async with asyncio.timeout(30):
+            header, blobs = await self._request(
+                "partner", {"partnerOperation": operation, "document": dict(document)}, [payload]
+            )
+        reply = header.get("document")
+        if not isinstance(reply, dict) or len(blobs) != 1:
+            raise BoundaryError("Malformed partner operation reply")
+        reply = cast(dict[str, object], reply)
+        validate_partner_message(reply, blobs[0])
+        return reply, blobs[0]
+
     async def get_graph(self) -> Mapping[str, object]:
         _, blobs = await self._request("getGraph")
         if len(blobs) != 1:
@@ -254,6 +272,37 @@ class BoundaryRunContext:
 
     async def override_node(self, node_id: str, inputs: Mapping[str, object]) -> None:
         await self._request("overrideNode", {"nodeId": node_id}, [_document(inputs)])
+
+
+async def dispatch_partner_operation(
+    invocation: Invocation, header: Mapping[str, Any], blobs: list[bytes], send: Send
+) -> None:
+    reply: dict[str, object] = {
+        "type": "runControlResult",
+        "invocationId": invocation.invocation_id,
+        "requestId": header.get("requestId"),
+    }
+    reply_blobs: list[bytes] = []
+    try:
+        operation, document = header.get("partnerOperation"), header.get("document")
+        if (
+            operation not in PARTNER_OPERATIONS
+            or not isinstance(document, dict)
+            or len(blobs) != 1
+            or invocation.partner_operation is None
+        ):
+            raise ValueError("Partner operation unavailable")
+        document = cast(dict[str, object], document)
+        validate_partner_message(document, blobs[0])
+        async with asyncio.timeout(25):
+            result, data = await invocation.partner_operation(operation, document, blobs[0])
+        validate_partner_message(result, data)
+        reply["document"] = result
+        reply_blobs = [data]
+    except Exception:
+        # Worker-facing errors cannot include engine credentials or upstream exception text.
+        reply["error"] = "Partner operation refused"
+    await send(reply, reply_blobs, [])
 
 
 async def dispatch_run_control(

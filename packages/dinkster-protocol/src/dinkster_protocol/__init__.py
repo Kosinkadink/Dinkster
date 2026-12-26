@@ -115,6 +115,7 @@ from .pack_surfaces import (
     PackSettingsSchema,
     report_pack_event,
 )
+from .partner_operations import PartnerOperation
 from .preview import (
     PREVIEW_ANIMATIONS,
     PREVIEW_MODES,
@@ -460,6 +461,8 @@ class Invocation:
     """Stable server-job identity used to fence resumable boundary work."""
     run_control: RunExecutionContext | None = field(default=None, compare=False, repr=False)
     """Host-local run binding. Worker connections relay calls, never this object."""
+    partner_operation: PartnerOperation | None = field(default=None, compare=False, repr=False)
+    """Host-bound partner authority. Only negotiated operations cross the worker boundary."""
     resolve_secret: Callable[[str], str | None] | None = field(
         default=None, compare=False, repr=False
     )

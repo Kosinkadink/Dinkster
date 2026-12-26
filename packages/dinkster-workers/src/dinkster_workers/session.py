@@ -73,6 +73,7 @@ from dinkster_protocol.pack_functions import (
     secret_arguments,
 )
 from dinkster_protocol.pack_surfaces import PackRoute, pack_surfaces_from_wire
+from dinkster_protocol.partner_operations import PARTNER_OPERATIONS_VERSION
 from dinkster_schema import (
     NodeSchema,
     TypeExpr,
@@ -549,6 +550,7 @@ class BoundarySession:
         self._registry = registry
         self._trusted_secret_channel = trusted_secret_channel
         self._allow_soft_handles = allow_soft_handles
+        self._partner_operations = False
         self._lease_capabilities = LeaseCapabilities()
         self._role = role
         # The handshake replaces _pack with the advertised pack, not the configured endpoint.
@@ -1018,6 +1020,10 @@ class BoundarySession:
             )
         self._pack = str(header.get("pack", self._pack))
         self._image_storage_float16 = header.get("imageStorageFloat16") is True
+        partner_version = header.get("partnerOperations")
+        self._partner_operations = (
+            type(partner_version) is int and partner_version == PARTNER_OPERATIONS_VERSION
+        )
         self._soft_handles = self._allow_soft_handles and (header.get("softHandles") is True)
         raw_packs = header.get("supportedPacks")
         supported_packs = (
@@ -1982,6 +1988,14 @@ class BoundarySession:
         invocation: Invocation,
         on_event: OnInvocationEvent | None = None,
     ) -> InvocationResult:
+        if invocation.partner_operation is not None and not self._partner_operations:
+            return InvocationResult(
+                error=NodeError(
+                    invocation.node_id,
+                    invocation.node_type,
+                    "This worker does not support restricted partner operations",
+                )
+            )
         if self._secret_channel_unavailable(
             invocation.effective_schema, invocation.inputs, invocation.resolve_secret
         ):
@@ -2037,7 +2051,7 @@ class BoundarySession:
         if self._resumable:
             future.add_done_callback(_retrieve_future_exception)
         self._pending[invocation.invocation_id] = future
-        if invocation.run_control is not None:
+        if invocation.run_control is not None or invocation.partner_operation is not None:
             self._run_controls[invocation.invocation_id] = invocation
         if on_event is not None:
             self._event_sinks[invocation.invocation_id] = on_event
@@ -2673,6 +2687,8 @@ class BoundarySession:
             segments: list[SharedMemory] = []
             try:
                 header, blobs, segments, stats = encode_invocation(self._codec, invocation)
+                if invocation.partner_operation is not None:
+                    header["partnerOperations"] = PARTNER_OPERATIONS_VERSION
                 pending = self._codec.take_pending_store_blobs()
                 if header_updates is not None:
                     header.update(header_updates)
@@ -2991,16 +3007,27 @@ class BoundarySession:
                             await self.send(response, reply_blobs, reply_segments)
 
                         try:
-                            assert request_invocation.run_control is not None
-                            await dispatch_run_control(
-                                request_invocation.run_control,
-                                self._codec,
-                                request_header,
-                                request_blobs,
-                                send_control_reply,
-                                publish,
-                                self._prepare_control_values,
-                            )
+                            if request_header.get("operation") == "partner":
+                                from .run_control import dispatch_partner_operation
+
+                                await dispatch_partner_operation(
+                                    request_invocation,
+                                    request_header,
+                                    request_blobs,
+                                    send_control_reply,
+                                )
+                            else:
+                                if request_invocation.run_control is None:
+                                    raise BoundaryError("Run control unavailable")
+                                await dispatch_run_control(
+                                    request_invocation.run_control,
+                                    self._codec,
+                                    request_header,
+                                    request_blobs,
+                                    send_control_reply,
+                                    publish,
+                                    self._prepare_control_values,
+                                )
                         finally:
                             self._run_control_tasks.pop(request_key, None)
                             if self._blob_store is not None:
