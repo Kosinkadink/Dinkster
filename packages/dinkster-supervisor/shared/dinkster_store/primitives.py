@@ -153,7 +153,7 @@ def _windows_replace(source: str, destination: Path) -> None:
         wintypes.DWORD,
     ]
     kernel.SetFileInformationByHandle.restype = wintypes.BOOL
-    name = str(destination.absolute()).encode("utf-16-le", errors="surrogatepass")
+    name = str(destination).encode("utf-16-le", errors="surrogatepass")
 
     class RenameInfo(ctypes.Structure):
         _fields_ = [
@@ -196,6 +196,9 @@ def replace_file(source: Path, target: Path, *, durable: bool = True) -> None:
     only where the filesystem supports FileRenameInfoEx with POSIX semantics;
     other filesystems use ordinary replacement.
     """
+    if os.name == "nt":
+        source = filesystem_path(source)
+        target = filesystem_path(target)
     if durable:
         with source.open("r+b" if os.name == "nt" else "rb") as handle:
             os.fsync(handle.fileno())

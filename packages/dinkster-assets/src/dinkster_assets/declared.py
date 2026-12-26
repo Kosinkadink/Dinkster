@@ -35,6 +35,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import TracebackType
 
+from dinkster_store.primitives import filesystem_path
+
 from .fetch import ChainResolver
 from .identity import AssetError
 from .kind import require_asset_kind
@@ -150,6 +152,8 @@ class _ProducedWriter(VaultWriter):
 class _ProducedVault(AssetVault):
     def __init__(self, root: Path, job: _ProducedJob, *, managed_scratch: bool) -> None:
         self._job = job
+        # Writers look up the journal by the vault's filesystem path.
+        root = filesystem_path(root)
         if root not in job.leases:
             job.leases[root] = ProducedScratchLease(root)
         if managed_scratch and root not in job.states:
@@ -223,7 +227,7 @@ class _ProducedOutputResolver:
         return resolution.path if resolution is not None else None
 
     def resolve_asset(self, digest: str) -> AssetResolution | None:
-        root = _produced_root(self._scratch)
+        root = filesystem_path(_produced_root(self._scratch))
         return AssetVault(root).resolve_asset(digest) if root.is_dir() else None
 
 
