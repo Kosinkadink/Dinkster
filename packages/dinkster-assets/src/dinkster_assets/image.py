@@ -148,6 +148,9 @@ def _publish_array(
         for block in np.nditer(
             arr,
             flags=["external_loop", "buffered", "zerosize_ok"],
+            # A view with one stride throughout would otherwise arrive as strided
+            # blocks, which have no byte view; contiguous pixels are still borrowed.
+            op_flags=[["readonly", "contig"]],
             order="C",
             buffersize=MEBIBYTE // arr.itemsize,
         ):
