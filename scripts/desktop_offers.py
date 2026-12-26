@@ -38,7 +38,9 @@ def desktop_offers(
     channel: str,
     commit: str,
     release: int,
+    previous_releases: dict[str, int],
     minimum_desktop: str,
+    maximum_desktop_exclusive: str | None = None,
     notes: str,
     frontend_version: str,
     frontend_sha256: str,
@@ -54,23 +56,32 @@ def desktop_offers(
     if keys.get(key_id) != public:
         raise ValueError("untrusted Desktop signing authority")
     version = tag.removeprefix("desktop-v")
+    previous = previous_releases.get(channel)
+    bounds = [version, minimum_desktop]
+    if maximum_desktop_exclusive is not None:
+        bounds.append(maximum_desktop_exclusive)
     if (
         tag != f"desktop-v{version}"
-        or not re.fullmatch(VERSION, version)
         or channel != ("rc" if "-rc." in version else "stable")
         or not re.fullmatch(r"[0-9a-f]{40}", commit)
         or type(release) is not int
-        or not 1 <= release <= MAX_SAFE
-        or not re.fullmatch(VERSION, minimum_desktop)
+        or type(previous) is not int
+        or not 0 <= previous < release <= MAX_SAFE
         or any(
-            len(v) > 256 or any(int(n) > MAX_SAFE for n in re.findall(r"[0-9]+", v))
-            for v in (version, minimum_desktop)
+            len(v) > 256
+            or not re.fullmatch(VERSION, v)
+            or any(int(n) > MAX_SAFE for n in re.findall(r"[0-9]+", v))
+            for v in bounds
         )
         or Version(minimum_desktop) >= Version(version)
+        or (
+            maximum_desktop_exclusive is not None
+            and Version(maximum_desktop_exclusive) <= Version(minimum_desktop)
+        )
         or len(notes.encode("utf-16-le")) > 2 * 65536
         or not re.fullmatch(r"[a-zA-Z0-9.+_-]+", frontend_version)
         or not all(re.fullmatch(r"[0-9a-f]{64}", h) for h in (frontend_sha256, tools_sha256))
-        or not re.fullmatch(r"CN=[^\r\n]+, .+", windows_subject)
+        or not re.fullmatch(r"[^\r\n]+", windows_subject)
         or len(windows_subject.encode("utf-16-le")) > 2048
         or not re.fullmatch(r"[A-Z0-9]{10}", apple_team)
     ):
@@ -152,7 +163,7 @@ def desktop_offers(
             "publisher": {"kind": kind, "identity": identity},
             "compatibility": {
                 "minimumDesktop": minimum_desktop,
-                "maximumDesktopExclusive": None,
+                "maximumDesktopExclusive": maximum_desktop_exclusive,
                 "homeProtocol": 1,
                 "desktopState": 1,
                 "frontend": frontend,

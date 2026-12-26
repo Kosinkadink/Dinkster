@@ -159,15 +159,20 @@ def test_desktop_offers_bind_the_approved_native_set(tmp_path: Path, channel: st
             )
         )
 
-    def produce(requested: str):
+    previous = {channel: 16, "rc" if channel == "stable" else "stable": 25}
+    maximum = "1.2.3" if channel == "rc" else None
+
+    def produce(requested: str, release: int = 17):
         return desktop_offers(
             tmp_path,
             KEY,
             tag=f"desktop-v{version}",
             channel=requested,
             commit="b" * 40,
-            release=17,
+            release=release,
+            previous_releases=previous,
             minimum_desktop="1.2.2",
+            maximum_desktop_exclusive=maximum,
             notes="Release notes",
             frontend_version="0.2.1",
             frontend_sha256="f" * 64,
@@ -188,12 +193,22 @@ def test_desktop_offers_bind_the_approved_native_set(tmp_path: Path, channel: st
     }
     for filename, data in offers.items():
         payload = verify_envelope(data, KEYS)
+        assert payload["compatibility"] == {
+            "minimumDesktop": "1.2.2",
+            "maximumDesktopExclusive": maximum,
+            "homeProtocol": 1,
+            "desktopState": 1,
+            "frontend": frontend,
+            "tools": {"manifestSha256": "a" * 64},
+        }
         assert filename == f"desktop-{channel}-{payload['platform']}-{payload['arch']}.json"
         assert payload["sha256"] == approved[str(payload["archive"])]
         with pytest.raises(EnvironmentError):
             verify_channel(data, "stable")
     with pytest.raises(ValueError, match="approval"):
-        produce("rc" if channel == "stable" else "stable")
+        produce("rc" if channel == "stable" else "stable", 26)
+    with pytest.raises(ValueError, match="approval"):
+        produce(channel, 16)
     windows = tmp_path / "release/desktop-release.json"
     original = windows.read_bytes()
     windows.write_text(json.dumps({**json.loads(original), "publisher": "CN=Example, O=Other"}))

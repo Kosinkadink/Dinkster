@@ -14,7 +14,8 @@ Tests use disposable authority. Desktop `desktop-vX.Y.Z` selects `stable`;
 
 A protected Dinkster caller must verify the Desktop tag and commit, qualify
 the minimum installed version and allocate an increasing release number per
-feed. Reuse a number only for an identical retry. Independently approve the
+feed. Pass the last authenticated number per channel (zero for a new feed).
+Retry by reusing the exact prepared bytes. Independently approve the
 exact installer names and hashes after native verification, including the
 timestamped Windows installer and installed app's matching full certificate
 Subject, and the notarized Mac app's team. The Windows receipt must preserve
@@ -27,6 +28,20 @@ selecting tools. Pass approved component digests separately from the
 read-only Desktop `release-assets` tree. Never execute its contents in the
 signing job. Only the three returned `desktop-{channel}-{platform}-{arch}.json`
 files belong alongside the verified installers in the corresponding release.
+
+For offline cross-reader tests only, run in the contributor environment:
+
+```sh
+python -m tests.fixtures.desktop_offers ../Desktop ../desktop-release-assets approval.json offers > keys.json
+```
+
+Use a fresh output directory and supply `keys.json` only to the isolated
+Desktop verifier. The fixture generates an ephemeral key and reads the two
+component pins from the reviewed Desktop Git commit. `approval.json` contains
+`commit`, `tag`, `channel`, `release`, `previous_releases` (for example
+`{"stable": 16, "rc": 3}`), `minimum_desktop`, optional nullable
+`maximum_desktop_exclusive`, `notes`, `windows_subject`, `apple_team` and
+`approved_archives` (three installer filenames mapped to approved SHA256s).
 
 ## Signed bytes and trust
 
