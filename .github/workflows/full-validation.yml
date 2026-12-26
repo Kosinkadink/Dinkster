@@ -139,6 +139,7 @@ jobs:
           DINKSTER_SLOW_TESTS: "1"
       - run: >
           python scripts/develop.py run -- python -m pytest -q ${{ matrix.pytest_args }}
+          --case-shard-file tests/test_environment_cli.py
           --case-shard-file tests/test_environment_history.py
           --case-shard-file tests/test_environment_generations.py
           --case-shard-file tests/test_security_notices.py
