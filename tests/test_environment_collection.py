@@ -1618,12 +1618,10 @@ def test_successful_cli_stop_attempts_cleanup_without_turning_failure_into_faile
 def test_acknowledged_shutdown_collects_without_periodic_maintenance(
     cleanup_project: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    from dinkster_supervisor import environment_runtime as runtime
     from dinkster_supervisor.environment_runtime import start_engine, stop_engine
-    from test_environment_runtime import free_port
+    from test_environment_runtime import free_port, override_supervisor
 
     root = cleanup_project
-    launch = subprocess.Popen
     script = (
         "from dinkster_supervisor import environment_collection as c, supervisor\n"
         "async def disabled(root, stopped):\n"
@@ -1632,10 +1630,7 @@ def test_acknowledged_shutdown_collects_without_periodic_maintenance(
         "supervisor.main()\n"
     )
 
-    def no_periodic_maintenance(command, **kwargs):
-        return launch([command[0], "-c", script, *command[3:]], **kwargs)
-
-    monkeypatch.setattr(runtime.subprocess, "Popen", no_periodic_maintenance)
+    override_supervisor(monkeypatch, script)
     write_document(root / "cleanup.json", {"format": "dinkster.cleanup/1", "automatic": False})
     try:
         start_engine(root, 2, "old", free_port())
