@@ -153,7 +153,7 @@ def test_installed_wheel_pack_add_and_update_without_index_resolution(
             HEALTHY_MANIFEST.replace('name = "healthy-nodes"', f'name = "{name}"')
             .replace("healthy_nodes:", f"{module}:")
             .replace('requires = ["numpy>=1.26"]', 'requires = ["fixture-helper>=1"]')
-            .replace("[pack]\n", f'[pack]\nversion = "{version}"\nengine = ">=1,<3"\n')
+            .replace("[pack]\n", f'[pack]\nversion = "{version}"\nengine = ">=0.0.2.dev0,<3"\n')
         )
         (pack / module).mkdir()
         (pack / module / "__init__.py").write_text(HEALTHY_NODES + f"\nVALUE = {value}\n")
@@ -209,7 +209,7 @@ def test_installed_wheel_pack_add_and_update_without_index_resolution(
         lock_url = "locks/" + artifact_digest(lock).replace(":", "/") + ".json"
         release = {
             **_static_release(entry, payload),
-            "engine": ">=1,<3",
+            "engine": ">=0.0.2.dev0,<3",
             "installLocks": {
                 "fixture-cpu": {
                     "baseId": initial["base"]["fixture-cpu"]["id"],
@@ -938,6 +938,34 @@ def test_installed_wheel_pack_add_and_update_without_index_resolution(
         assert (root / "current").read_text() == "4\n"
         assert _run(root, "doctor")[1]["status"] == "clean"
         assert_part_values(root / "builds/4", 31)
+
+        files.update(_static_indexes(releases[:1]))
+        code, previous = _run(root, "update", "--plan")
+        assert code == 0, previous
+        assert not next(row for row in previous["components"] if row["kind"] == "pack")["changed"]
+        files.update(_static_indexes(releases))
+        code, refused = _run(root, "update", "--approve", previous["approval"], "--yes")
+        assert code != 0 and refused["errorCode"] == "plan-changed", refused
+        code, proposal = _run(root, "update", "--plan")
+        assert code == 0, proposal
+        pack = next(row for row in proposal["components"] if row["kind"] == "pack")
+        assert pack["target"] == {"version": "1.1.0", "digest": entries[1].artifact_digest}
+
+        # Even an equivalent lock with different published bytes needs fresh consent.
+        part = releases[1]["installLocks"]["fixture-cpu"]["parts"]["shared"]
+        raw = files["/static/" + part["url"]] + b"\n"
+        digest = artifact_digest(raw)
+        part.update(digest=digest, size=len(raw), url="locks/" + digest.replace(":", "/") + ".json")
+        files["/static/" + part["url"]] = raw
+        files.update(_static_indexes(releases))
+        code, refused = _run(root, "update", "--approve", proposal["approval"], "--yes")
+        assert code != 0 and refused["errorCode"] == "plan-changed", refused
+        assert (root / "current").read_text() == "4\n" and not (root / "builds/5").exists()
+        code, fresh = _run(root, "update", "--plan")
+        assert code == 0, fresh
+        code, applied = _run(root, "update", "--approve", fresh["approval"], "--yes")
+        assert code == 0 and applied["current"] == 5, applied
+        assert_part_values(root / "builds/5", 79)
         commands = [json.loads(line) for line in log.read_text().splitlines()]
         assert any(row[:2] == ["pip", "sync"] for row in commands), commands
         assert not any(row[:2] == ["pip", "compile"] for row in commands)
