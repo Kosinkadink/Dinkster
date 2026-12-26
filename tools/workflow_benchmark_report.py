@@ -985,6 +985,12 @@ def step_medians(report: dict[str, Any]) -> dict[str, float | None]:
     return {"cold": medians[0], "warm": statistics.median(medians[1:]) if medians[1:] else None}
 
 
+COPIED_INPUTS_SCOPE = (
+    "inputs the server loaded from a copy made after they were hashed; their file "
+    "cache preparation is not matched with the other system. Null where not recorded"
+)
+
+
 def host_memory(report: dict[str, Any]) -> dict[str, Any]:
     """Host-wide RAM, swap and paging readings of one report; absent before they were sampled."""
     guard = report["memory"].get("pressure_guard") or {}
@@ -1037,6 +1043,11 @@ def compare_workflows(ours: dict[str, Any], theirs: dict[str, Any]) -> dict[str,
             "dinkster": host_memory(ours),
             "comfyui": host_memory(theirs),
             "scope": "host-wide; includes unrelated processes, no ratio",
+        },
+        "copied_inputs": {
+            "dinkster": ours.get("copied_inputs"),
+            "comfyui": theirs.get("copied_inputs"),
+            "scope": COPIED_INPUTS_SCOPE,
         },
         "notes": [
             "Ratios are Dinkster / ComfyUI; complete HTTP graphs include output "
