@@ -43,6 +43,9 @@ def test_only_an_identical_declaration_reuses_an_earlier_decoding() -> None:
     # Equal in Python, different as declarations.
     assert type(default(decode_schema(with_default(1.0)))) is float
     assert type(default(decode_schema(with_default(1)))) is int
+    # A tuple has the text of a list without being that JSON value.
+    assert type(default(decode_schema(with_default([1, 2])))) is list
+    assert type(default(decode_schema(with_default((1, 2))))) is tuple
 
     # A declaration that does not decode is refused every time it is offered.
     broken = copy.deepcopy(wire)
