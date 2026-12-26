@@ -26,6 +26,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import sys
 import uuid
 from collections.abc import Callable, Iterable
 from pathlib import Path
@@ -245,7 +246,9 @@ class VaultWriter(_StagedAsset):
         Returns the byte count, or None with nothing staged where the platform has
         no such copy or secret-output protection must read every chunk; the caller
         then writes the bytes. The commit digests the staged file itself."""
-        if secret_output_protection_active() or not hasattr(os, "copy_file_range"):
+        if sys.platform != "linux" or not hasattr(os, "copy_file_range"):
+            return None
+        if secret_output_protection_active():
             return None
         self._handle.flush()
         count = 0

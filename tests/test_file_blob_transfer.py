@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, BinaryIO, cast
@@ -83,7 +84,7 @@ def test_adoption_keeps_source_snapshot_during_path_replacement(
             replace_file(staged, source, durable=False)
 
     if kernel_copy:
-        if not hasattr(os, "copy_file_range"):
+        if sys.platform != "linux" or not hasattr(os, "copy_file_range"):
             pytest.skip("this platform adopts by streaming only")
         copy = os.copy_file_range
 
