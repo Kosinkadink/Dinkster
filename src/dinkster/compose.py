@@ -691,15 +691,37 @@ def training_pack_specs(journal_path: Path | str) -> tuple[PackSpec, PackSpec]:
     )
 
 
-def _group_manifests(spec: PackSpec) -> tuple[PackManifest, ...]:
+class _ManifestsReadOnce:
+    """The manifests one step names, each read from disk once.
+
+    Every member of a worker group names all of the group's manifests, so a step that
+    looks at each member would otherwise parse every file once per member. An instance
+    serves one step that does not await and is then dropped: the next step reads the
+    files again, so a manifest that changed on disk is seen exactly as before.
+    """
+
+    def __init__(self) -> None:
+        self._read: dict[tuple[Path, str | None], PackManifest] = {}
+
+    def load(self, path: Path | str, *, part: str | None = None) -> PackManifest:
+        key = (Path(path), part)
+        manifest = self._read.get(key)
+        if manifest is None:
+            manifest = self._read[key] = load_manifest(key[0], part=part)
+        return manifest
+
+
+def _group_manifests(
+    spec: PackSpec, read: _ManifestsReadOnce | None = None
+) -> tuple[PackManifest, ...]:
     parts = spec.group_parts or (None,) * len(spec.group_manifests)
     if len(parts) != len(spec.group_manifests):
         raise CompositionError(
             f"worker group {spec.worker_group!r} requires one selector per manifest"
         )
+    load = load_manifest if read is None else read.load
     return tuple(
-        load_manifest(path, part=part)
-        for path, part in zip(spec.group_manifests, parts, strict=True)
+        load(path, part=part) for path, part in zip(spec.group_manifests, parts, strict=True)
     )
 
 
@@ -2252,14 +2274,18 @@ class ServingComposer:
             spec.vram_budgets or spec.aimdo != "off" or visible_devices not in ("", "-1")
         )
 
-    def _policy_group_spec(self, spec: PackSpec) -> PackSpec:
+    def _policy_group_spec(
+        self, spec: PackSpec, read: _ManifestsReadOnce | None = None
+    ) -> PackSpec:
         if spec.worker_group is None:
             return spec
         gpu_granted = self._sandbox_policy is None or self._sandbox_gpu_host_grant(
             spec, {**self._worker_env, **spec.env}
         )
-        manifests = _group_manifests(spec)
-        selected_name = canonical_name(load_manifest(spec.manifest, part=spec.part).name)
+        if read is None:
+            read = _ManifestsReadOnce()
+        manifests = _group_manifests(spec, read)
+        selected_name = canonical_name(read.load(spec.manifest, part=spec.part).name)
         allowed = tuple(
             manifest
             for manifest in manifests
@@ -2755,9 +2781,16 @@ class ServingComposer:
         if record.worker.instance_token == instance_token:
             self._on_schema_reload(pack)
 
-    def validate_specs(self, entries: Sequence[PackSpec | Path | str]) -> None:
+    def validate_specs(
+        self,
+        entries: Sequence[PackSpec | Path | str],
+        *,
+        read: _ManifestsReadOnce | None = None,
+    ) -> None:
         """Fail closed on contradictory group launch contracts before startup."""
         _validate_worker_group_specs(entries, self._worker_env)
+        if read is None:
+            read = _ManifestsReadOnce()
         for entry in entries:
             if isinstance(entry, PackSpec):
                 if entry.worker_group is None and entry.group_parts:
@@ -2767,8 +2800,8 @@ class ServingComposer:
                         raise CompositionError(
                             f"worker group {entry.worker_group!r} has no group manifests"
                         )
-                    manifests = _group_manifests(entry)
-                    selected = load_manifest(resolve_manifest_path(entry.manifest), part=entry.part)
+                    manifests = _group_manifests(entry, read)
+                    selected = read.load(resolve_manifest_path(entry.manifest), part=entry.part)
                     if selected.execution_id not in {item.execution_id for item in manifests}:
                         raise CompositionError(
                             f"execution part {selected.execution_id!r} is not a member of "
@@ -2871,14 +2904,19 @@ class ServingComposer:
 
     def validate_catalogs(self, entries: Sequence[PackSpec | Path | str]) -> None:
         """Require installed declarations before a serving host binds."""
+        read = _ManifestsReadOnce()
+        looked_up: set[tuple[Path, str | None]] = set()
         for entry in entries:
             if not isinstance(entry, PackSpec) or not entry.require_catalog:
                 continue
             manifests = (
-                load_manifest(resolve_manifest_path(entry.manifest), part=entry.part),
-                *_group_manifests(entry),
+                read.load(resolve_manifest_path(entry.manifest), part=entry.part),
+                *_group_manifests(entry, read),
             )
             for manifest in manifests:
+                if (manifest.path, manifest.part) in looked_up:
+                    continue
+                looked_up.add((manifest.path, manifest.part))
                 if read_catalog(manifest) is None:
                     raise CompositionError(
                         f"{manifest.name}: schema catalog is missing or stale; "
@@ -5232,9 +5270,11 @@ class ServingComposer:
     async def _add_pack_locked(self, entry: PackSpec | Path | str) -> PackDelta:
         composition = self.composition
         spec = entry if isinstance(entry, PackSpec) else PackSpec(manifest=entry)
-        self.validate_specs((spec,))
-        spec = self._policy_group_spec(spec)
-        manifest = load_manifest(resolve_manifest_path(spec.manifest), part=spec.part)
+        # Each check below names every manifest of the pack's worker group.
+        read = _ManifestsReadOnce()
+        self.validate_specs((spec,), read=read)
+        spec = self._policy_group_spec(spec, read)
+        manifest = read.load(resolve_manifest_path(spec.manifest), part=spec.part)
         # From here the pack is either composed or not installed at all.
         self._planned_manifests.pop(canonical_name(manifest.execution_id), None)
         offline_partner = self._runtime_offline and manifest.node_source == "remote-gateway-catalog"
@@ -5249,7 +5289,7 @@ class ServingComposer:
         if (
             catalog is not None
             and spec.worker_group is not None
-            and any(read_catalog(member) is None for member in _group_manifests(spec))
+            and any(read_catalog(member) is None for member in _group_manifests(spec, read))
         ):
             catalog = None
         if spec.require_catalog and catalog is None:
