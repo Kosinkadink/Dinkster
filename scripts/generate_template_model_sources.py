@@ -1,4 +1,7 @@
-"""Package declared model sources from a fixed official workflow-template checkout."""
+"""Package declared model sources from a fixed official workflow-template checkout.
+
+The supplement beside this script declares official files that no official template names.
+"""
 
 from __future__ import annotations
 
@@ -51,6 +54,11 @@ def main() -> None:
         type=Path,
         default=Path(__file__).resolve().parents[1] / "src/dinkster/template-model-sources.json",
     )
+    parser.add_argument(
+        "--supplement",
+        type=Path,
+        default=Path(__file__).with_name("template-model-sources-supplement.json"),
+    )
     args = parser.parse_args()
     head = subprocess.check_output(
         ["git", "-C", str(args.checkout), "rev-parse", "HEAD"], text=True
@@ -68,6 +76,9 @@ def main() -> None:
     for path in templates:
         for row in declarations(json.loads(path.read_text(encoding="utf-8"))):
             rows[json.dumps(row, sort_keys=True)] = row
+    supplement = json.loads(args.supplement.read_text(encoding="utf-8"))
+    for row in declarations({"properties": {"models": supplement["models"]}}):
+        rows[json.dumps(row, sort_keys=True)] = row
     args.output.write_text(
         json.dumps(
             {
