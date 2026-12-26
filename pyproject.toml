@@ -75,6 +75,7 @@ dev = [
 ]
 
 [tool.uv]
+no-build-package = ["dinkster-inference"]
 # Model validation and pack manifests use this tokenizer/transformer combination.
 constraint-dependencies = [
     "sentencepiece==0.2.1",
@@ -110,6 +111,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.dinkster]
+inference-sha256 = "fed18b45c197eb9c5c3ea67789c6f6b865458cb49d5c6b39db92e95d52fe7b61"
 base-worker-protocols = [14, 15]
 engine-capabilities = ["bound-endpoint/1", "build-metadata/1", "library-helper/1", "library-overlap/1", "node-table-record/1", "library-move-health/2"]
 library-api = 1

@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import importlib
 import importlib.metadata
 import re
+import subprocess
 import tomllib
+import zipfile
+from email.parser import BytesParser
 from pathlib import Path
 
 from packaging.requirements import Requirement
@@ -13,6 +17,81 @@ from packaging.utils import canonicalize_name
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REQUIREMENT_PATTERN = re.compile(r"dinkster-inference==([0-9]+\.[0-9]+\.[0-9]+(?:\.dev[0-9]+)?)")
+PROVIDERS = ("comfy-aimdo", "comfy-kitchen")
+
+
+def provider_pins(requirements: list[str]) -> dict[str, str]:
+    pins = {}
+    for text in requirements:
+        req = Requirement(text)
+        name = canonicalize_name(req.name)
+        if name not in PROVIDERS:
+            continue
+        # One unconditional engine requirement must cover every supported base.
+        match = re.fullmatch(r"==([0-9]+\.[0-9]+\.[0-9]+)", str(req.specifier))
+        if not match or req.marker or req.extras or name in pins:
+            raise ValueError(f"expected one unconditional exact {name} requirement")
+        pins[name] = match[1]
+    if pins.keys() != set(PROVIDERS):
+        raise ValueError("inference and engine must both require Kitchen and AIMDO")
+    return pins
+
+
+def verify_lock(root: Path, lock: dict) -> str:
+    project = tomllib.loads((root / "pyproject.toml").read_text())
+    expected = project["tool"]["dinkster"]["inference-sha256"]
+    pins = provider_pins(project["project"]["dependencies"])
+    requirement, pins["dinkster-inference"] = pinned_requirement(root)
+    for name, version in pins.items():
+        [package] = [p for p in lock["package"] if p["name"] == name]
+        if package["version"] != version:
+            raise ValueError(f"locked {name} differs from the engine requirement")
+        if name == "dinkster-inference":
+            [wheel] = package["wheels"]
+            if not re.fullmatch("[0-9a-f]{64}", expected) or wheel["hash"] != "sha256:" + expected:
+                raise ValueError("inference lock must select only the approved wheel digest")
+    return f"{requirement} --hash=sha256:{expected}"
+
+
+def select_wheel(root: Path, path: Path, sha256: str) -> None:
+    with path.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != sha256:
+            raise ValueError("inference wheel digest mismatch")
+        with zipfile.ZipFile(stream) as archive:
+            [info] = [n for n in archive.namelist() if n.endswith(".dist-info/METADATA")]
+            metadata = BytesParser().parsebytes(archive.read(info))
+    version = str(metadata["Version"])
+    requirement = f"dinkster-inference=={version}"
+    if (
+        not REQUIREMENT_PATTERN.fullmatch(requirement)
+        or canonicalize_name(str(metadata["Name"])) != "dinkster-inference"
+        or path.name != f"dinkster_inference-{version}-py3-none-any.whl"
+    ):
+        raise ValueError("expected an inference release wheel")
+    pins = provider_pins(metadata.get_all("Requires-Dist", []))
+    project, lock = root / "pyproject.toml", root / "uv.lock"
+    original, previous_lock = project.read_bytes(), lock.read_bytes()
+    text = original.decode()
+    current = tomllib.loads(text)
+    old = provider_pins(current["project"]["dependencies"])
+    replacements = {
+        pinned_requirement(root)[0]: requirement,
+        current["tool"]["dinkster"]["inference-sha256"]: sha256,
+    }
+    for name, pin in pins.items():
+        replacements[f"{name}=={old[name]}"] = f"{name}=={pin}"
+    for before, after in replacements.items():
+        if text.count(f'"{before}"') != 1:
+            raise ValueError(f"expected a unique pin for {before}")
+        text = text.replace(f'"{before}"', f'"{after}"')
+    try:
+        project.write_bytes(text.encode())
+        subprocess.run(["uv", "lock"], cwd=root, check=True)
+        verify_lock(root, tomllib.loads(lock.read_text()))
+    except BaseException:
+        project.write_bytes(original)
+        lock.write_bytes(previous_lock)
+        raise
 
 
 def pinned_requirement(repo_root: Path = REPO_ROOT) -> tuple[str, str]:
@@ -92,18 +171,31 @@ def verify_installed(pin: str) -> None:
             f"installed inference version {distribution.version!r} does not match pin {pin}"
         )
 
+    project = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())
+    pins = provider_pins(distribution.requires or [])
+    if pins != provider_pins(project["project"]["dependencies"]):
+        raise RuntimeError("engine provider pins differ from the inference wheel")
+    for name, version in pins.items():
+        if importlib.metadata.version(name) != version:
+            raise RuntimeError(f"installed {name} differs from the inference wheel")
     package_root = Path(distribution.locate_file("dinkster_inference"))
     verify_source_contracts(package_root)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--print-requirement", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--print-requirement", action="store_true")
+    mode.add_argument("--select-wheel", nargs=2, metavar=("WHEEL", "SHA256"))
     args = parser.parse_args()
+    if args.select_wheel:
+        select_wheel(REPO_ROOT, Path(args.select_wheel[0]), args.select_wheel[1])
+        return 0
     requirement, pin = pinned_requirement()
     if args.print_requirement:
         print(requirement)
         return 0
+    verify_lock(REPO_ROOT, tomllib.loads((REPO_ROOT / "uv.lock").read_text()))
     verify_installed(pin)
     print(f"verified installed dinkster-inference {pin}")
     return 0
