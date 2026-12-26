@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from tools.workflow_benchmark_report import (
+    COPIED_INPUTS_SCOPE,
     REPORT_KIND,
     host_memory,
     validate_workflow_files,
@@ -109,6 +110,11 @@ def compare_series(ours: Reports, theirs: Reports) -> dict[str, Any]:
         "host_memory": {
             "dinkster": [host_memory(report) for report in ours],
             "comfyui": [host_memory(report) for report in theirs],
+        },
+        "copied_inputs": {
+            "dinkster": [report.get("copied_inputs") for report in ours],
+            "comfyui": [report.get("copied_inputs") for report in theirs],
+            "scope": COPIED_INPUTS_SCOPE,
         },
         "notes": [
             "Ratios are Dinkster / ComfyUI medians; a warm sample is one report's warm median.",

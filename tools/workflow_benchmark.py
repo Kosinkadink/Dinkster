@@ -180,13 +180,13 @@ def server_command(
     args: argparse.Namespace,
     artifacts: list[dict[str, Any]],
     identities: list[FileIdentity | None],
-) -> list[str]:
+) -> tuple[list[str], list[str]]:
     """Stage the authenticated inputs under the output directory and name the server's command.
 
-    A staged hard link that is the very file that was hashed, in the state it was
-    hashed in, has the hashed content and is not read again. A copy, and a link
-    whose identity differs or is unknown, is hashed in full. How each input was
-    staged and verified is retained in staged-inputs.json.
+    No staged file is read again. A hard link must be the very file that was
+    hashed, in the state it was hashed in. A copy, made only across filesystems,
+    must have the hashed size and come from a file still in that state. The
+    copied inputs are returned with the command.
     """
     output = args.output
     for name in (
@@ -238,13 +238,13 @@ def server_command(
         model_paths["custom_nodes"] = str(
             Path(__file__).resolve().parents[1] / "scripts/comfyui_benchmark_nodes"
         )
-    staging = []
+    copied = []
     for artifact, identity in zip(artifacts, identities, strict=True):
         category = artifact["category"]
         directory = output / "base" / ("input" if category == "input" else "models/" + category)
         target = directory / artifact["name"]
         target.parent.mkdir(parents=True, exist_ok=True)
-        staged = "link"
+        hashed = target
         try:
             os.link(artifact["path"], target)
         except OSError as error:
@@ -255,22 +255,16 @@ def server_command(
                     "insufficient space to stage an input on another filesystem"
                 ) from error
             shutil.copyfile(artifact["path"], target)
-            staged = "copy"
-        with target.open("rb") as stream:
-            same = staged == "link" and identity is not None and _identity(stream) == identity
-            if not same and hashlib.file_digest(stream, "sha256").hexdigest() != artifact["sha256"]:
-                raise ValueError("staged artifact changed during authentication")
-        staging.append(
-            {
-                "category": category,
-                "name": artifact["name"],
-                "staged": staged,
-                "verified_by": "identity" if same else "digest",
-            }
-        )
+            hashed = Path(artifact["path"])
+            copied.append(f"{category}/{artifact['name']}")
+        with hashed.open("rb") as stream:
+            unchanged = identity is not None and _identity(stream) == identity
+        if not unchanged or target.stat().st_size != artifact["bytes"]:
+            raise ValueError(
+                f"input changed between hashing and staging: {category}/{artifact['name']}"
+            )
         if category != "input":
             model_paths[category] = str(directory)
-    save(output / "staged-inputs.json", staging)
     save(output / "models.yaml", {"benchmark": model_paths})
     common = [
         "--base-directory",
@@ -302,7 +296,7 @@ def server_command(
             "--port",
             str(args.port),
             *common,
-        ]
+        ], copied
     (output / "library/mounts.toml").write_text(
         "[mounts.comfy-output]\npath = "
         + json.dumps(str(output / "images"))
@@ -327,7 +321,7 @@ def server_command(
         "--aimdo",
         "auto",
         *["--comfy-arg=" + value for value in common],
-    ]
+    ], copied
 
 
 def installation_identity(root: Path, engine: dict[str, Any]) -> dict[str, Any]:
@@ -1125,8 +1119,9 @@ def main(system: str, argv: Sequence[str] | None = None) -> int:
             args.server_python = Path(report["installation"]["python"])
             gpu = ("--gpu", args.gpu_uuid) if args.gpu_uuid else ()
             command = supervisor_command(args, "start", *gpu)
+            report["copied_inputs"] = []
         else:
-            command = server_command(args, report["artifacts"], identities)
+            command, report["copied_inputs"] = server_command(args, report["artifacts"], identities)
         report["command"] = command
         report["device"] = {"kind": "cpu"} if args.cpu else {"kind": "cuda", "uuid": args.gpu_uuid}
         save(args.output / "report.json", report)
