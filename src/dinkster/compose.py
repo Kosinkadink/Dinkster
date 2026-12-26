@@ -697,7 +697,8 @@ class _ManifestsReadOnce:
     Every member of a worker group names all of the group's manifests, so a step that
     looks at each member would otherwise parse every file once per member. An instance
     serves one step that does not await and is then dropped: the next step reads the
-    files again, so a manifest that changed on disk is seen exactly as before.
+    files again, so a manifest that changed on disk is seen exactly as before. The one
+    exception is a startup's reading of the installed generation it serves.
     """
 
     def __init__(self, installed: _InstalledManifests | None = None) -> None:
