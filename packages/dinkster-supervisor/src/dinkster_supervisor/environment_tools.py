@@ -351,6 +351,33 @@ def tools_reference(value: object) -> dict[str, str]:
     return result
 
 
+def select_tools(
+    mirrors: tuple[str, ...],
+    channel_name: str,
+    expected: dict[str, object] | None = None,
+) -> tuple[bytes, dict[str, str], dict[str, object]]:
+    """Return the exact signed envelope only after checking its engine and tools together."""
+    if channel_name not in {"nightly", "stable"}:
+        raise EnvironmentError("channel must be stable or nightly")
+    for mirror in mirrors:
+        try:
+            envelope = read_metadata(mirror, f"channels/{channel_name}.json")
+            document = verify_channel(envelope, channel_name)
+            channel = Channel.parse(document)
+            break
+        except (OSError, ValueError, HTTPException):
+            continue
+    else:
+        raise EnvironmentError("no mirror supplied a valid trusted channel")
+    reference = tools_reference(document.get("tools"))
+    if expected is not None and reference != tools_reference(expected):
+        raise EnvironmentError("Tools proposal changed; review a new update plan")
+    data = read_metadata(reference["release"], "tools-manifest.json")
+    engine, _, _ = discover_manifest(channel.engine_locations, mirrors, channel.engine_release)
+    manifest = validate_tools_selection(engine, data, document)
+    return envelope, reference, manifest
+
+
 def acquire_tools(
     mirrors: tuple[str, ...],
     channel_name: str,
@@ -360,33 +387,13 @@ def acquire_tools(
     expected: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Resolve native tools independently of engine/base payloads, then verify transport."""
-    if channel_name not in {"nightly", "stable"}:
-        raise EnvironmentError("channel must be stable or nightly")
     architecture = machine().lower()
     architecture = {"amd64": "x86_64", "aarch64": "arm64"}.get(architecture, architecture)
     system = {"win32": "windows", "darwin": "macos", "linux": "linux"}.get(sys.platform)
     name = f"dinkster-tools-{system}-{architecture}.zip"
     if name not in TOOLS_ARCHIVES:
         raise EnvironmentError(f"unsupported native tools host: {sys.platform}/{architecture}")
-    channel = None
-    document: dict[str, object] = {}
-    for mirror in mirrors:
-        try:
-            document = verify_channel(
-                read_metadata(mirror, f"channels/{channel_name}.json"), channel_name
-            )
-            channel = Channel.parse(document)
-            break
-        except (OSError, ValueError, HTTPException):
-            continue
-    if channel is None:
-        raise EnvironmentError("no mirror supplied a valid trusted channel")
-    reference = tools_reference(document.get("tools"))
-    if expected is not None and reference != tools_reference(expected):
-        raise EnvironmentError("Tools proposal changed; review a new update plan")
-    data = read_metadata(reference["release"], "tools-manifest.json")
-    engine, _, _ = discover_manifest(channel.engine_locations, mirrors, channel.engine_release)
-    manifest = validate_tools_selection(engine, data, document)
+    _, reference, manifest = select_tools(mirrors, channel_name, expected)
     label = reference["label"]
     sources = (reference["release"],)
     row = next(
