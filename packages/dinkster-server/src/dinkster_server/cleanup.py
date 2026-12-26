@@ -9,6 +9,7 @@ import stat
 import threading
 from collections.abc import Generator
 from contextlib import AsyncExitStack, ExitStack, closing, contextmanager, nullcontext
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import cast
@@ -39,12 +40,98 @@ POLICY_KEY = web.AppKey("produced_policy_collection", dict[str, object])
 POLICY_WAKE_KEY = web.AppKey("produced_policy_wakeup", asyncio.Event)
 
 
-def inspect_engine_temporary(
+@dataclass
+class _ScratchUsage:
+    size: int = 0
+    metadata: int = 0
+    failed: int = 0
+    offered: set[str] = field(default_factory=set[str])
+    pending: dict[Path, tuple[Path, str, int]] = field(
+        default_factory=dict[Path, tuple[Path, str, int]]
+    )
+
+
+def _measure_scratch(scratch: Path, drained: set[Path]) -> _ScratchUsage:
+    usage = _ScratchUsage()
+    try:
+        for pack, root in _scratch_roots(scratch):
+            try:
+                state = ProducedScratchState(root)
+                files, _, metadata = state.contents()
+                usage.size += sum(size for _, size in files)
+                usage.metadata += metadata
+                # A new publication writes its payload before journaling the offer.
+                # Revisit reused attempts, but don't reopen every retired SQLite DB.
+                if not files and root in drained:
+                    continue
+                job, attempt = state.owner()
+                if root != produced_job_scratch_root(pack, job, attempt):
+                    raise AssetError("scratch job location disagrees with its owner")
+                publications = state.publications()
+                if files or publications:
+                    drained.discard(root)
+                    usage.pending[root] = (pack, job, attempt)
+                    usage.offered.update(d for d, _, offered in publications if offered)
+                else:
+                    drained.add(root)
+            except (AssetError, OSError):
+                usage.failed += 1
+    except (AssetError, OSError):
+        usage.failed += 1
+    return usage
+
+
+async def inspect_engine_temporary(
     app: web.Application,
     *,
     collect: bool = False,
     limit_bytes: int | None = None,
     clear_staging: bool = False,
+    retire: bool = False,
+) -> dict[str, object]:
+    from .library import LIBRARY_KEY
+
+    library = app[LIBRARY_KEY]
+    refs = library.engine_references
+    scratch = library.scratch_root
+    reclaimed = {"reclaimedBytes": 0, "reclaimedFiles": 0}
+    async with refs.cleanup_lock if refs is not None else nullcontext():
+        settled = refs.settled if refs is not None else 0
+        usage = _ScratchUsage()
+        if scratch is not None:
+            drained = refs.drained if refs is not None else set[Path]()
+            usage = await run_owned_thread(lambda: _measure_scratch(scratch, drained))
+            if refs is not None and (collect or retire) and not usage.failed:
+                await refs.retire(usage, reclaimed, library.vault, library.preview_vaults)
+                if usage.pending:
+                    usage = await run_owned_thread(lambda: _measure_scratch(scratch, drained))
+        # A job that finished during the scan may have offers in neither the
+        # snapshot nor the running queue. Its wake will run a fresh pass.
+        changed = refs is not None and settled != refs.settled
+        result = _inspect_vaults(app, usage, collect and not changed, limit_bytes, clear_staging)
+        if collect and changed:
+            cast("list[str]", result["blocked"]).append("jobs_changed")
+            result["collectionEnabled"] = False
+        result.update(
+            scratchBytes=usage.size,
+            scratchMetadataBytes=usage.metadata,
+            scratchPendingStores=len(usage.pending),
+            scratchFailedInspections=usage.failed,
+            temporaryBytes=cast(int, result["vaultBytes"]) + usage.size,
+        )
+        if collect or retire:
+            for key, value in reclaimed.items():
+                result[key] = cast(int, result.get(key, 0)) + value
+            result["scratchReclaimedBytes"] = reclaimed["reclaimedBytes"]
+        return result
+
+
+def _inspect_vaults(
+    app: web.Application,
+    usage: _ScratchUsage,
+    collect: bool,
+    limit_bytes: int | None,
+    clear_staging: bool,
 ) -> dict[str, object]:
     from .app import STATE_KEY
     from .library import LIBRARY_KEY
@@ -52,7 +139,7 @@ def inspect_engine_temporary(
     from .temporary_cleanup import inspect_temporary
 
     library = app[LIBRARY_KEY]
-    protected: set[str] = set()
+    protected = usage.offered
     started: list[int] = []
     state = app.get(STATE_KEY)
     for job in state.queue.jobs() if state is not None else ():
@@ -66,7 +153,7 @@ def inspect_engine_temporary(
         for outputs in job.result_offers.values():
             for offer in outputs.values():
                 protected.update(cast("list[str]", offer["digests"]))
-    if clear_staging and not started:
+    if clear_staging and not started and not usage.failed:
         # Startup and clean stop have no writers; an interrupted ingest has no CAS name.
         for vault in library.temporary_vaults:
             if is_link_or_junction(vault.root):
@@ -76,13 +163,17 @@ def inspect_engine_temporary(
                     path.unlink(missing_ok=True)
     # Selection and unlink stay on the queue's event loop: a new submission
     # cannot arrive between taking its input snapshot and deleting a file.
-    return inspect_temporary(
+    result = inspect_temporary(
         library.temporary_vaults,
         frozenset(protected),
-        collect=collect,
-        limit_bytes=limit_bytes,
+        collect=collect and not usage.failed,
+        limit_bytes=None if limit_bytes is None else max(0, limit_bytes - usage.size),
         active_since_ns=min(started) if started else None,
     )
+    if usage.failed:
+        cast("list[str]", result["blocked"]).append("scratch_unavailable")
+        result.update(collectionEnabled=False, reclaimableBytes=None, failedItems=usage.failed)
+    return result
 
 
 class CleanupPolicy:
@@ -140,6 +231,9 @@ class EngineReferences:
         self._disks: dict[Path, DiskCacheStore] = {}
         self._lock = threading.Lock()
         self._publication_lock = asyncio.Lock()
+        self.cleanup_lock = asyncio.Lock()
+        self.settled = 0
+        self.drained: set[Path] = set()
         self._complete = False
         attachment: dict[str, object] = {"engine": engine}
         if lifetime is not None:
@@ -227,6 +321,8 @@ class EngineReferences:
             roots.update(accepted)
             held_jobs: set[str] = set()
             for pack, root in _scratch_roots(self._scratch_root):
+                if root in self.drained and not ProducedScratchState(root).contents()[0]:
+                    continue
                 state = owners.enter_context(
                     _hold_scratch_job(self._scratch_root, pack, root, held_jobs=held_jobs)
                 )
@@ -234,6 +330,59 @@ class EngineReferences:
             with self._lock:
                 # Accepted jobs can create scratch directories after this scan.
                 return self._patch(digests=sorted(roots), complete=idle)
+
+    async def retire(
+        self,
+        usage: _ScratchUsage,
+        reclaimed: dict[str, int],
+        vault: AssetVault,
+        preview_vaults: tuple[AssetVault, ...],
+    ) -> None:
+        """Publish before reserving; an intervening admission invalidates the snapshot."""
+        if not usage.pending and self._complete:
+            return
+        try:
+            manifest = await self.publish()
+            if not manifest["complete"]:
+                return
+            for root, (pack, job, attempt) in usage.pending.items():
+                if not self._complete:
+                    break
+                retire = partial(
+                    self._library.retire_scratch,
+                    scratch=str(self._scratch_root.absolute()),
+                    scope=pack.parent.name,
+                    pack=pack.name,
+                    job=job,
+                    attempt=attempt,
+                    vaults=manifest["vaults"],
+                )
+                try:
+                    removed = await run_owned_thread(retire)
+                except LibraryError as error:
+                    if error.code != "collection":
+                        break
+                    # A reader may have blocked adoption at startup or job exit.
+                    recovery = await run_owned_thread(
+                        partial(
+                            recover_produced_publications,
+                            vault,
+                            self._scratch_root,
+                            owner=(job, attempt),
+                            preview_vaults=preview_vaults,
+                        )
+                    )
+                    if recovery["blockedInspections"] or not recovery["verifiedPublications"]:
+                        continue
+                    removed = await run_owned_thread(retire)
+                self.drained.add(root)
+                for key in reclaimed:
+                    reclaimed[key] += cast(int, removed[key])
+            if self._complete and self.drained.intersection(usage.pending):
+                await self.publish()
+        except (AssetError, OSError, LibraryError, sqlite3.Error):
+            # Pending offers remain protected and are retried by the next idle pass.
+            return
 
 
 async def maintain_cleanup_policy(app: web.Application) -> None:
@@ -264,10 +413,13 @@ async def maintain_cleanup_policy(app: web.Application) -> None:
             result["blocked"] = ["policy_state_unavailable"]
         else:
             result["limitBytes"] = limit
+            result.update(
+                await inspect_engine_temporary(
+                    app, collect=limit is not None, limit_bytes=limit, retire=True
+                )
+            )
             if limit is None:
-                result["blocked"] = ["policy_unlimited"]
-            else:
-                result.update(inspect_engine_temporary(app, collect=True, limit_bytes=limit))
+                cast("list[str]", result["blocked"]).append("policy_unlimited")
         app[POLICY_KEY].clear()
         app[POLICY_KEY].update(result)
 
@@ -372,7 +524,7 @@ def recover_produced_publications(
     vault: AssetVault,
     scratch: Path,
     *,
-    job: str | None = None,
+    owner: tuple[str, int] | None = None,
     store: LibraryStore | None = None,
     preview_vaults: tuple[AssetVault, ...] = (),
 ) -> dict[str, int]:
@@ -382,12 +534,10 @@ def recover_produced_publications(
     reclaimed = {"reclaimedBytes": 0, "reclaimedFiles": 0}
     eligible = False
     try:
-        for pack, root in _scratch_roots(scratch):
+        for pack, root in _scratch_roots(scratch, owner=owner):
             try:
-                if job is not None and ProducedScratchState(root).owner()[0] != job:
-                    continue
                 with _hold_scratch_job(scratch, pack, root) as state:
-                    if job is not None and state.owner()[0] != job:
+                    if owner is not None and state.owner() != owner:
                         raise AssetError("scratch job changed during terminal recovery")
                     publications = state.publications()
                     destinations = {

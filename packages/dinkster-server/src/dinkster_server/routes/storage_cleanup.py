@@ -26,7 +26,7 @@ routes = Routes("storageCleanup", error_headers={"Cache-Control": "no-store"})
 )
 async def status(request: web.Request) -> web.Response:
     library = request.app[LIBRARY_KEY]
-    result = inspect_engine_temporary(request.app)
+    result = await inspect_engine_temporary(request.app)
     result["lastPublicationRecovery"] = request.app.get(RECOVERY_KEY)
     result["lastPolicyCollection"] = request.app[POLICY_KEY] or None
     try:
@@ -94,7 +94,7 @@ class EmptyBody:
     strict=True,
 )
 async def clear(request: web.Request, *, body: EmptyBody) -> web.Response:
-    result = inspect_engine_temporary(request.app, collect=True)
+    result = await inspect_engine_temporary(request.app, collect=True)
     if result.get("reclaimedFiles"):
         announce_asset_kinds(request.app, None)
     return web.json_response(
