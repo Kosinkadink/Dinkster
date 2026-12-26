@@ -1685,6 +1685,18 @@ observed.preparation_progress = progress
                     job = await (await client.get(job_path)).json()
                     if cancelling and not requested and progress.with_suffix(".boundary").exists():
                         assert job["progress"] is not None
+                        if operation == "update":
+                            for query in (params, {"root": str(root)}):
+                                repeated = await client.get(path, params=query)
+                                assert repeated.status == 200
+                                assert (await repeated.json())["plan"]["approval"] == plan[
+                                    "approval"
+                                ]
+                            conflict = await client.get(
+                                path, params={**params, "channel": "stable"}
+                            )
+                            assert conflict.status == 409
+                            assert (await conflict.json())["error"] == "setup-active"
                         for start_path in (path, "/supervisor/setup"):
                             assert (
                                 await client.post(start_path, json={"planId": plan_id})

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
+import tempfile
 from pathlib import Path
 from typing import cast
 
@@ -17,10 +19,89 @@ from .environment_state import (
     EnvironmentError,
     Generation,
     content_digest,
+    interpreter,
     read_current,
     read_document,
     update_selection_identity,
+    write_document,
 )
+
+
+def review_registry(
+    root: Path, source: Path, catalog: EnvironmentCatalog, base: dict[str, object]
+) -> dict[str, object] | None:
+    selected = source / "dinkster.lock"
+    if not selected.is_file():
+        return None
+    installed = read_document(selected)
+    rows = cast("list[dict[str, str]]", installed["packs"])
+    registry = {row["pack"] for row in rows if row["source"].partition(":")[0] == "registry"}
+    if not registry:
+        return None
+    generation = Generation.read(source / "build.json")
+    if generation.drift(source):
+        raise EnvironmentError("Repair changed software before reviewing registry updates")
+    # The planner uses adjacent installed-wheels.json when present. Give it only
+    # the target manifests and the installed source selection, never old wheels.
+    with tempfile.TemporaryDirectory(prefix="dinkster-update-plan-") as directory:
+        scratch = Path(directory)
+        (scratch / "engine-manifest.json").write_bytes(catalog.engine_bytes)
+        write_document(scratch / "base-manifest.json", base)
+        write_document(scratch / selected.name, installed)
+        result = subprocess.run(
+            [
+                str(interpreter(source)),
+                "-I",
+                "-B",
+                "-m",
+                "dinkster.manager",
+                "--root",
+                str(root),
+                "plan-registry-sources",
+                "--engine-update",
+                "--engine-manifest",
+                str(scratch / "engine-manifest.json"),
+                "--engine-release",
+                catalog.channel.engine_release,
+                "--installed-lock",
+                str(scratch / selected.name),
+                "--variant",
+                str(base["variant"]),
+                "--base-id",
+                str(base["id"]),
+            ],
+            capture_output=True,
+            text=True,
+        )
+    if result.returncode:
+        raise EnvironmentError("Registry update review refused: " + result.stderr.strip())
+    plan = cast("dict[str, object]", json.loads(result.stdout))
+    bindings = cast("dict[str, dict[str, object]]", plan["publishedBindings"])
+    executions = registry | {
+        f"{name}~{part}"
+        for name, binding in bindings.items()
+        for part in cast("dict[str, object]", binding.get("parts", {}))
+    }
+    if (
+        plan["previousSources"] != installed
+        or plan["engineRelease"] != catalog.channel.engine_release
+        or plan["baseId"] != base["id"]
+        or plan["variant"] != base["variant"]
+        or bindings.keys() != registry
+        or cast("dict[str, object]", plan["sourceWheels"]).keys() != registry
+        or cast("dict[str, object]", plan["dependencyLocks"]).keys() != executions
+    ):
+        raise EnvironmentError("Incomplete registry update review")
+    return {
+        key: plan[key]
+        for key in (
+            "sources",
+            "sourceWheels",
+            "publishedBindings",
+            "dependencyLocks",
+            "securityRegistries",
+        )
+    }
 
 
 def review_update(
@@ -166,14 +247,18 @@ def review_update(
         else {}
     )
     target_lock = inputs.get("catalogLock")
+    registry = cast("dict[str, object] | None", inputs.get("registry"))
+    target = (
+        read_document(Path(target_lock))
+        if isinstance(target_lock, str)
+        else (cast("dict[str, object]", registry["sources"]) if registry else None)
+    )
     proposed = (
         {
             cast("str", row["pack"]): row
-            for row in cast(
-                "list[dict[str, object]]", read_document(Path(target_lock)).get("packs", [])
-            )
+            for row in cast("list[dict[str, object]]", target.get("packs", []))
         }
-        if isinstance(target_lock, str)
+        if target is not None
         else installed
     )
     for name in sorted(installed.keys() | proposed.keys()):
@@ -186,6 +271,18 @@ def review_update(
             after.get("version"),
             after.get("artifactDigest"),
         )
+        if registry and name in cast("dict[str, object]", registry["publishedBindings"]):
+            locks = cast("dict[str, object]", registry["dependencyLocks"])
+            current_locks = {
+                path.parent.name: read_document(path)
+                for path in (source / "packs").glob("*/pack-lock.json")
+                if path.parent.name.partition("~")[0] == name
+            }
+            target_locks = {
+                key: lock for key, lock in locks.items() if key.partition("~")[0] == name
+            }
+            if current_locks != target_locks:
+                components[-1].update(changed=True, dependenciesChanged=True)
     impact: dict[str, object] | None = None
     if switching:
         from .home import installation_project_impact

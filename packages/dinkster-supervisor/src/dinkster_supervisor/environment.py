@@ -1074,11 +1074,16 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
             raise EnvironmentError("environment changed during planning; request a new plan")
     plan.extend(f"input {path}: {identity}" for path, identity in supplied_inputs.items())
     update_review = None
+    reviewed_registry = None
     if args.operation == "update" and source_engine is None:
-        from .environment_update import review_update
+        from .environment_update import review_registry, review_update
 
-        assert catalog is not None
+        assert catalog is not None and previous_root is not None
+        review_base = custom or catalog.bases[dependency_variant]
+        if args.catalog_lock is None:
+            reviewed_registry = review_registry(root, previous_root, catalog, review_base)
         update_inputs = {
+            "registry": reviewed_registry,
             "files": {str(path): identity for path, identity in supplied_inputs.items()},
             "inference": deepcopy(inference),
             "retainedLibraries": deepcopy(retained_libraries),
@@ -1087,7 +1092,6 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
             "inProcessPacks": list(in_process),
             "isolatedInferencePacks": sorted(isolated_inference),
         }
-        review_base = custom or catalog.bases[dependency_variant]
         review_base_id = (
             cast("str", custom["id"])
             if custom
@@ -1371,6 +1375,7 @@ def _install(args: argparse.Namespace, result: dict[str, object]) -> int:
                                 if previous_root is not None
                                 else None,
                                 project=root,
+                                reviewed_registry=reviewed_registry,
                                 pack_locks=pack_locks,
                                 prepare_locks=custom_locks if custom is not None else None,
                                 preflight=preflight_workflow if workflow is not None else None,
