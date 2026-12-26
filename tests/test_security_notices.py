@@ -2053,6 +2053,7 @@ def test_security_repair_offers_only_compatible_clean_metadata_without_applying(
     tmp_path: Path, case: str
 ):
     from dinkster_supervisor.environment_state import Generation, content_digest
+    from dinkster_workers import load_manifest
     from dinkster_workers.pack_lock import LockedDistribution, LockedWheel, PackLock
     from test_environment_generations import _standalone_tree, _workspace_tree
     from test_installer import _serve_artifacts, _static_indexes, _static_release
@@ -2224,6 +2225,16 @@ def test_security_repair_offers_only_compatible_clean_metadata_without_applying(
     )
     record.write(generation / "build.json")
     rows = []
+    for entry in entries:
+        if entry.pack == "provider":
+            continue
+        row = _static_release(entry, entry.pack.encode())
+        manifest = load_manifest(generation / "pack-sources" / entry.pack / "dinkster-pack.toml")
+        row["dependencies"] = [
+            {"packName": dependency.pack, "versionRange": dependency.version}
+            for dependency in manifest.dependencies
+        ]
+        rows.append(row)
     for version, sha in (
         [(f"1.{number}.0", bad_sha) for number in range(600)]
         if case == "search-incomplete"
@@ -2299,6 +2310,9 @@ def test_security_repair_offers_only_compatible_clean_metadata_without_applying(
                 },
             }
         ).encode()
+        row["dependencies"] = json.loads(documents[f"/v1/packs/provider/versions/{version}"])[
+            "manifest"
+        ]["dependencies"]
     if case in {"joint", "joint-conflict", "new-dependency"}:
         repaired = replace(entries[2], version="1.1.0", artifact_digest="blake3:" + "3" * 64)
         row = _static_release(repaired, b"unrelated fixed")
@@ -2336,6 +2350,9 @@ def test_security_repair_offers_only_compatible_clean_metadata_without_applying(
                 },
             }
         ).encode()
+        row["dependencies"] = json.loads(documents["/v1/packs/unrelated/versions/1.1.0"])[
+            "manifest"
+        ]["dependencies"]
     documents.update(_static_indexes(rows))
     key = Ed25519PrivateKey.generate()
     store = _store(tmp_path, key)

@@ -365,6 +365,37 @@ def test_installed_wheel_pack_add_and_update_without_index_resolution(
                     label=label,
                 )
 
+            if number == 2:
+                releases[0]["dependencies"] = [
+                    {"packName": "absent-provider", "versionRange": ">=2,<3"}
+                ]
+                files.update(_static_indexes(releases))
+                requests.clear()
+                before = retained_snapshot()
+                conflict = run_with_diagnostics(
+                    [
+                        str(python),
+                        "-I",
+                        "-m",
+                        "dinkster.cli",
+                        "pack",
+                        "--root",
+                        str(root),
+                        *args,
+                        "--yes",
+                    ],
+                    label="incompatible pack preparation refuses before payload acquisition",
+                    cwd=tmp_path,
+                    stdin=subprocess.DEVNULL,
+                    timeout=120,
+                )
+                assert conflict.returncode != 0
+                assert "requires absent-provider>=2,<3" in conflict.stdout + conflict.stderr
+                assert not any(path.startswith("/static/wheels/") for path, _ in requests)
+                assert retained_snapshot() == before
+                releases[0]["dependencies"] = []
+                files.update(_static_indexes(releases))
+
             base_id = initial["base"]["fixture-cpu"]["id"]
             base = object_path(store / "bases", base_id)
             unavailable_base = tmp_path / f"unavailable-base-{number}"
@@ -971,7 +1002,6 @@ def test_managed_pack_install_requires_exact_security_approval(
     repair_action: str,
 ):
     import tomllib
-    from importlib.metadata import version
     from uuid import UUID
 
     import test_installer
@@ -983,7 +1013,9 @@ def test_managed_pack_install_requires_exact_security_approval(
 
     from dinkster.pack_archive import build_pack_archive
 
-    engine_range = f">={version('dinkster-api')},<3"
+    api_project = Path(__file__).resolve().parents[1] / "packages/dinkster-api/pyproject.toml"
+    api_version = tomllib.loads(api_project.read_text())["project"]["version"]
+    engine_range = f">={api_version},<3"
     original_run = _run
     original_server = test_installer._serve_artifacts
     registry_files: dict[str, bytes] = {}
@@ -1290,7 +1322,7 @@ environment.main()
         original_sources = (current / "dinkster.lock").read_bytes()
         original_lock = (current / "packs/healthy/pack-lock.json").read_bytes()
         code, preview = repair("--pack", "healthy")
-        assert code == 0 and preview["status"] == "planned", preview
+        assert code == 0 and preview["status"] == "planned", json.dumps(preview)
         expected_lock = (
             PackLock(
                 "healthy",
@@ -1553,6 +1585,7 @@ def test_fresh_install_engine_update_pack_install_and_exact_restore(
     from dinkster_security.store import SecurityStore
     from dinkster_workers.boundary import PROTOCOL_VERSION
     from dinkster_workers.pack_lock import LockedDistribution, LockedWheel, PackLock
+    from packaging.utils import parse_wheel_filename
     from test_doctor import HEALTHY_MANIFEST, HEALTHY_NODES
     from test_environment_generations import _workspace_tree
     from test_installer import _serve_artifacts, _static_indexes, _static_release, run_cli
@@ -1562,7 +1595,6 @@ def test_fresh_install_engine_update_pack_install_and_exact_restore(
     from tests.fixtures.environments import build as publisher
 
     original_wheel, encode = publisher.wheel, publisher.canonical_json
-    engine_range = f">={version('dinkster-api')},<3"
     api_wheels = tmp_path / "api-wheels"
     subprocess.run(
         ["uv", "build", "--package", "dinkster-api", "--wheel", "--out-dir", str(api_wheels)],
@@ -1570,6 +1602,8 @@ def test_fresh_install_engine_update_pack_install_and_exact_restore(
         check=True,
     )
     api_wheel = next(api_wheels.glob("*.whl"))
+    api_version = str(parse_wheel_filename(api_wheel.name)[1])
+    engine_range = f">={api_version},<3"
 
     def published_wheel(*args, **kwargs):
         path = original_wheel(*args, **kwargs, pack_tools=True)
@@ -1589,8 +1623,8 @@ def test_fresh_install_engine_update_pack_install_and_exact_restore(
                 {
                     **publisher.artifact(api_wheel.name, api_wheel.read_bytes(), key="filename"),
                     "name": "dinkster-api",
-                    "version": version("dinkster-api"),
-                    "lockedVersion": version("dinkster-api"),
+                    "version": api_version,
+                    "lockedVersion": api_version,
                     "index": "https://pypi.org/simple",
                     "url": "https://example.invalid/" + api_wheel.name,
                     "verification": "lock",
@@ -2056,7 +2090,7 @@ def test_fresh_install_engine_update_pack_install_and_exact_restore(
                 "members": ["healthy"],
                 "environment": "inference/shared-inference",
                 "parentVersions": {
-                    name: version(name)
+                    name: api_version if name == "dinkster-api" else version(name)
                     for name in ("torch", "dinkster-inference", "comfy-aimdo", "dinkster-api")
                 },
             }

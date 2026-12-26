@@ -1757,6 +1757,7 @@ def _static_release(entry: LockedPack, data: bytes) -> dict[str, object]:
         "publisher": entry.publisher,
         "library": False,
         "requires": [],
+        "dependencies": [],
         "engine": ">=0.0.2.dev0,<1",
         "wheels": [
             {
@@ -1794,6 +1795,126 @@ def _static_indexes(releases: Sequence[Mapping[str, object]]) -> dict[str, bytes
         ).encode()
     files["/static/packs/index.json"] = json.dumps({"schemaVersion": 2, "items": catalog}).encode()
     return files
+
+
+@pytest.mark.parametrize(
+    ("operation", "provider_version"),
+    [
+        (operation, version)
+        for operation in ("setup", "update", "install")
+        for version in (None, "1.0", "2.0", "3.0")
+    ]
+    + [("install-provider", version) for version in ("1.0", "2.0", "3.0")],
+)
+def test_registry_plans_validate_the_complete_pack_dependency_set(
+    operation: str, provider_version: str | None
+) -> None:
+    from dinkster_registry import artifact_digest
+    from dinkster_workers.pack_lock import PackLock
+
+    from dinkster.registries import (
+        NamedRegistry,
+        RegistryConfig,
+        StaticPackIndex,
+        plan_registry_changes,
+        plan_registry_sources,
+    )
+
+    base = "sha256:" + "a" * 64
+    consumer = LockedPack("consumer", "4.0", artifact_digest(b"consumer"), "acme", ())
+    entries = [consumer]
+    if provider_version is not None:
+        entries.append(
+            LockedPack("provider", provider_version, artifact_digest(b"provider"), "acme", ())
+        )
+    rows, files = [], {}
+    for entry in entries:
+        row = _static_release(entry, entry.pack.encode())
+        if entry.pack == "consumer":
+            row["dependencies"] = [{"packName": "provider", "versionRange": ">=2,<3"}]
+        payload = PackLock(entry.pack, "fixture-cpu", ">=3.12", (), (), ()).to_json().encode()
+        digest = artifact_digest(payload)
+        path = "locks/" + digest.replace(":", "/") + ".json"
+        row["installLocks"] = {
+            "fixture-cpu": {
+                "baseId": base,
+                "artifactDigest": entry.artifact_digest,
+                "digest": digest,
+                "size": len(payload),
+                "url": path,
+            }
+        }
+        rows.append(row)
+        files["/static/" + path] = payload
+    files.update(_static_indexes(rows))
+    requests: list[tuple[str, str | None]] = []
+    server = _serve_artifacts(files, requests)
+    try:
+        registry = NamedRegistry("", f"http://127.0.0.1:{server.server_port}")
+        installed = Lockfile.of(
+            [
+                replace(entry, source=registry.source)
+                for entry in entries
+                if entry.pack != "consumer"
+            ]
+        )
+        errors: list[str] = []
+        if operation == "setup":
+            sources, _ = plan_registry_sources(
+                RegistryConfig(),
+                registry,
+                {entry.pack: entry.version for entry in entries},
+                engine_version="0.5",
+                variant="fixture-cpu",
+                base_id=base,
+                index=StaticPackIndex(),
+                errors=errors,
+            )
+        else:
+            if operation == "update":
+                installed = Lockfile.of(
+                    (*installed.packs, replace(consumer, source=registry.source))
+                )
+            elif operation == "install-provider":
+                installed = Lockfile.of(
+                    [
+                        replace(entry, source=registry.source, version="2.0")
+                        if entry.pack == "provider"
+                        else replace(entry, source=registry.source)
+                        for entry in entries
+                    ]
+                )
+            selections = (
+                (f"provider@{provider_version}",)
+                if operation == "install-provider"
+                else ("consumer@4.0",)
+            )
+            sources, _ = plan_registry_changes(
+                RegistryConfig(),
+                installed,
+                selections=selections if operation != "update" else (),
+                updates=("consumer",) if operation == "update" else None,
+                engine_version="0.5",
+                variant="fixture-cpu",
+                base_id=base,
+                selected=registry,
+                index=StaticPackIndex(),
+                errors=errors,
+            )
+        assert {entry.pack: entry.version for entry in sources.packs} == {
+            entry.pack: entry.version for entry in entries
+        }
+        if provider_version == "2.0":
+            assert errors == []
+        else:
+            actual = f"provider@{provider_version}" if provider_version else "no provider"
+            assert errors == [
+                f"consumer@4.0 requires provider>=2,<3; selected pack set contains {actual}"
+            ]
+        assert all(path.startswith("/static/") for path, _ in requests)
+        assert all("/wheels/" not in path for path, _ in requests)
+    finally:
+        server.shutdown()
 
 
 def test_exact_library_release_resolves_and_downloads_without_node_discovery(
@@ -2245,6 +2366,15 @@ def test_resolve_release_is_exact_or_refusal(tmp_path: Path) -> None:
             resolve_release(registry, "demo", "1.0.0")
         files[good] = b"not json"
         with pytest.raises(InstallError, match="invalid JSON"):
+            resolve_release(registry, "demo", "1.0.0")
+        record = _static_release(release, b"wheel")
+        record.pop("dependencies")
+        files.update(_static_indexes([record]))
+        with pytest.raises(InstallError, match="must declare pack dependencies"):
+            resolve_release(registry, "demo", "1.0.0")
+        record["dependencies"] = [{"packName": "provider", "versionRange": "not-a-range"}]
+        files.update(_static_indexes([record]))
+        with pytest.raises(InstallError, match="invalid dependency range"):
             resolve_release(registry, "demo", "1.0.0")
         record = _static_release(release, b"wheel")
         record["publisher"] = 7

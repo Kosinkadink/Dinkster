@@ -125,6 +125,11 @@
   missing nodes. Only verified incompatibility permits an older compatible selection.
   Missing or corrupt published locks refuse the update with the affected version
   rather than silently selecting an older cached source.
+- Registry setup, exact installation and update plans validate declared pack
+  dependencies against the complete selected source set, including retained packs.
+  Missing providers, out-of-range versions and missing registry dependency metadata
+  refuse the plan before pack archives are acquired. Plans do not silently downgrade
+  another pack to satisfy a dependency.
 - Equivalent requirement spelling and unordered namespace or base replacement
   declarations do not refuse admission. Namespaces must still match their grants,
   replacement names remain unique, and selected wheel identities stay exact.

@@ -1403,6 +1403,7 @@ def _cmd_plan_registry_sources(args: argparse.Namespace) -> None:
     selector = args.registry or ("" if config.registries else "https://registry.dinkster.org")
     index = StaticPackIndex(args.index_snapshot, offline=args.offline, read_only=True)
     installed = Lockfile()
+    planning_errors: list[str] = []
     if args.installed_lock is not None:
         try:
             installed = Lockfile.from_record_json(read_text(args.installed_lock, encoding="utf-8"))
@@ -1425,10 +1426,12 @@ def _cmd_plan_registry_sources(args: argparse.Namespace) -> None:
                 selected=select_registry(config, args.registry) if args.registry else None,
                 index=index,
                 errors=errors if args.collect_errors else None,
+                planning_errors=planning_errors,
             )
         except InstallError as exc:
             if not args.collect_errors:
                 raise
+            planning_errors.append(str(exc))
             errors.append(str(exc))
             sources, locks = installed, ()
     else:
@@ -1492,6 +1495,7 @@ def _cmd_plan_registry_sources(args: argparse.Namespace) -> None:
                 },
                 "skippedPackVersions": skipped,
                 "errors": errors,
+                "planningErrors": planning_errors,
                 "maximumPackPayloadBytes": sum(payloads.values()),
                 "plan": skipped
                 + [
