@@ -1599,11 +1599,21 @@ class Engine:
                 # syntax, registration, shape), so it wraps with the stamp
                 # instead of the destination type - the wildcard/union input
                 # case where the destination has no runtime type to offer.
+                try:
+                    wrapped = self._registry.wrap(raw.type_id, raw.value)
+                except Exception as exc:
+                    raise ExecutionError(
+                        NodeError(
+                            node_id,
+                            node.node_type,
+                            f"input '{spec.id}': {exc}",
+                        )
+                    ) from exc
                 resolved[spec.id] = self._admit_input_value(
                     node_id,
                     node.node_type,
                     spec,
-                    self._registry.wrap(raw.type_id, raw.value),
+                    wrapped,
                     limits,
                 )
             elif isinstance(raw, AbsentInput):
@@ -1625,7 +1635,18 @@ class Engine:
                     raise ValueError(
                         f"{node_id}: literal on non-runtime-resolvable input {spec.id}"
                     )
-                resolved[spec.id] = wrap_declared_value(literal_type, raw, self._registry)
+                try:
+                    resolved[spec.id] = wrap_declared_value(
+                        literal_type, raw, self._registry
+                    )
+                except Exception as exc:
+                    raise ExecutionError(
+                        NodeError(
+                            node_id,
+                            node.node_type,
+                            f"input '{spec.id}': {exc}",
+                        )
+                    ) from exc
             resolved[spec.id] = self._fit_color(spec, resolved[spec.id])
         return resolved
 
