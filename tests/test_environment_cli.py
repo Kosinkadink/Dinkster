@@ -2997,7 +2997,7 @@ def test_catalog_offers_linux_intel_without_vendor_tools(
     from dinkster_supervisor import environment, environment_hardware
 
     mirror, root = tmp_path / "mirror", tmp_path / "prospective"
-    base, _, channel = _mirror(mirror)
+    base, _, channel = _mirror(mirror, target=("linux", "x86_64"))
     base = copy.deepcopy(base)
     base.update(
         variant="linux-intel",
@@ -3017,18 +3017,27 @@ def test_catalog_offers_linux_intel_without_vendor_tools(
     }
     (mirror / "channels/nightly.json").write_bytes(_channel_json(channel, "nightly"))
     pci = tmp_path / "pci"
-    device = pci / "0000:63:00.0"
+    device = pci / "device"
     device.mkdir(parents=True)
     (device / "vendor").write_text("0x8086")
     (device / "class").write_text("0x030000")
     (device / "product_name").write_text("Intel Arc B570")
     (device / "drm/renderD128").mkdir(parents=True)
+
+    # Expose Linux sysfs names without creating colon paths or privileged links.
+    class Device:
+        name = "0000:63:00.0"
+
+        def __truediv__(self, child: str) -> Path:
+            return bound if child == "driver" else device / child
+
+    devices = SimpleNamespace(is_dir=pci.is_dir, iterdir=lambda: iter([Device()]))
     monkeypatch.setattr(environment_hardware, "sys", SimpleNamespace(platform="linux"))
     monkeypatch.setattr(environment_hardware.platform, "machine", lambda: "x86_64")
     monkeypatch.setattr(
         environment_hardware,
         "Path",
-        lambda path: pci if path == "/sys/bus/pci/devices" else Path(path),
+        lambda path: devices if path == "/sys/bus/pci/devices" else Path(path),
     )
     runtime = compared_floor
 
@@ -3065,7 +3074,6 @@ def test_catalog_offers_linux_intel_without_vendor_tools(
     for driver in ("xe", "i915"):
         bound = tmp_path / driver
         bound.mkdir()
-        (device / "driver").symlink_to(bound, target_is_directory=True)
         result = catalog()
         assert result["variant"] == "linux-intel", result
         assert result["buildLabel"] == "Intel graphics"
@@ -3079,8 +3087,6 @@ def test_catalog_offers_linux_intel_without_vendor_tools(
         assert result["detectedCards"][0]["pciAddress"] == "0000:63:00.0"
         assert result["detectedCards"][0]["driver"] == compared_floor
         assert result["gpus"] == ["0"]
-        (device / "driver").unlink()
-    (device / "driver").symlink_to(bound, target_is_directory=True)
     runtime = "1.18." + str(int(compared_floor.split(".")[-1]) - 1)
     result = catalog()
     assert [choice["variant"] for choice in result["choices"]] == ["fixture-cpu"]

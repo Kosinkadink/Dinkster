@@ -4303,11 +4303,7 @@ def test_engine_vault_coverage_survives_restart_and_cannot_be_narrowed(tmp_path:
             "dict[str, object]", helper.call("references.engine.attach", engine=engine)["manifest"]
         )
         assert attached["vaults"] == sorted(vaults[:2])
-        alias = (
-            Path("\\\\?\\" + str(previous.root))
-            if os.name == "nt"
-            else Path("//" + str(previous.root).lstrip("/"))
-        )
+        alias = tmp_path / "old" if os.name == "nt" else Path("//" + str(previous.root).lstrip("/"))
         assert alias != previous.root and alias.samefile(previous.root)
         configured = cast(
             "dict[str, object]",
@@ -5766,22 +5762,22 @@ def test_scan_pauses_between_files_when_execution_starts_mid_scan(
     gate = tmp_path / "read-gate.lock"
     output = tmp_path / "index.json"
     command = f"""
-import os, runpy, sys
+import runpy
 from pathlib import Path
 from filelock import FileLock
+from dinkster_library import _index
 
-def observe(event, arguments):
-    if event != "open" or not isinstance(arguments[0], (str, os.PathLike)):
-        return
-    path = Path(arguments[0])
+open_read = _index.open_read
+def observe(path, *args, **kwargs):
     if path == Path({str(root / "a.bin")!r}):
         Path({str(first_open)!r}).touch()
         with FileLock({str(gate)!r}, timeout=15):
             pass
     elif path == Path({str(root / "b.bin")!r}):
         Path({str(second_open)!r}).touch()
+    return open_read(path, *args, **kwargs)
 
-sys.addaudithook(observe)
+_index.open_read = observe
 runpy.run_module("dinkster_library", run_name="__main__")
 """
     with LibraryClient(tmp_path / "library", command=[sys.executable, "-c", command]) as helper:

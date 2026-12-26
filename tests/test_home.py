@@ -1624,6 +1624,13 @@ def test_installation_rename_updates_home_labels_and_refuses_invalid_names(
     run_scenario(scenario())
 
 
+def _switch_release(replacement: Path, pointer: Path) -> None:
+    # Windows cannot replace an existing directory symlink with MoveFileEx.
+    if os.name == "nt":
+        pointer.unlink()
+    replacement.replace(pointer)
+
+
 @pytest.mark.parametrize("rolled_back", [False, True])
 def test_retained_release_is_not_an_installation_after_update_or_existing_rollback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rolled_back: bool
@@ -1700,7 +1707,7 @@ def test_retained_release_is_not_an_installation_after_update_or_existing_rollba
             assert denied.status == 404
             replacement = tmp_path / "current.new"
             symlink_or_skip(replacement, new if rolled_back else old, target_is_directory=True)
-            replacement.replace(pointer)
+            _switch_release(replacement, pointer)
             changed = new if rolled_back else old
             code, registered = await asyncio.to_thread(
                 _run,
@@ -1723,7 +1730,7 @@ def test_retained_release_is_not_an_installation_after_update_or_existing_rollba
             }
             replacement = tmp_path / "current.previous"
             symlink_or_skip(replacement, active, target_is_directory=True)
-            replacement.replace(pointer)
+            _switch_release(replacement, pointer)
             assert await listed() == {str(active): "Feature branch", str(independent): None}
             assert json.loads((store / "projects.json").read_text()) == projects
             assert (old / "environment.json").is_file() and (new / "environment.json").is_file()
@@ -3638,7 +3645,7 @@ def test_saved_projects_follow_their_installation_through_update_and_rollback(
             for active in (old, new, old):
                 replacement = tmp_path / "next"
                 symlink_or_skip(replacement, active, target_is_directory=True)
-                replacement.replace(pointer)
+                _switch_release(replacement, pointer)
                 listed = await (await client.get("/supervisor/installations")).json()
                 assert {row["root"] for row in listed["installations"]} == {
                     str(active),

@@ -88,9 +88,9 @@ class VideoCache:
                     with open_read(target, "rb", buffering=0) as handle:
                         data = reader(handle)
                 result = Rendition("frame", "image/png", data, index, timing["time"])
-                with suppress(OSError):
+                with suppress(OSError, NotImplementedError):
                     os.utime(sidecar, follow_symlinks=False)
-            with suppress(OSError):
+            with suppress(OSError, NotImplementedError):
                 os.utime(target, follow_symlinks=False)
             return result
         except (OSError, KeyError, ValueError, TypeError):

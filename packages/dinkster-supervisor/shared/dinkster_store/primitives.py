@@ -18,13 +18,20 @@ if TYPE_CHECKING:
     from io import BufferedReader, FileIO
 
 
+def _windows_path_name(name: str) -> str:
+    if name.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + name[8:]
+    return name.removeprefix("\\\\?\\")
+
+
 class LockIdentityError(OSError):
     """A lock path does not identify an ordinary file with exactly one name."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
+        name = _windows_path_name(str(path)) if os.name == "nt" else str(path)
         super().__init__(
-            f"Cannot lock {path}: it is not an ordinary file, is a link, or has a second name. "
+            f"Cannot lock {name}: it is not an ordinary file, is a link, or has a second name. "
             "Close Dinkster, delete that file, and try again."
         )
 
@@ -105,7 +112,9 @@ def open_read(
     handle = kernel.CreateFileW(name, 0x80000000, 7, None, 3, 0x80, None)
     if handle == ctypes.c_void_p(-1).value:
         error = getattr(ctypes, "get_last_error")()  # noqa: B009 - Linux stubs omit it
-        raise getattr(ctypes, "WinError")(error)  # noqa: B009 - Linux stubs omit it
+        failure = getattr(ctypes, "WinError")(error)  # noqa: B009 - Linux stubs omit it
+        failure.filename = os.fspath(path)
+        raise failure
     try:
         fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY | os.O_NOINHERIT)
     except BaseException:
@@ -258,11 +267,7 @@ def open_sqlite(
         if long_path:
             filename = "/" + str(filesystem_path(Path(path)))
         elif os.name == "nt":
-            if filename.startswith("\\\\?\\UNC\\"):
-                filename = "\\\\" + filename[8:]
-            elif filename.startswith("\\\\?\\"):
-                filename = filename[4:]
-            filename = filename.replace("\\", "/")
+            filename = _windows_path_name(filename).replace("\\", "/")
             if not filename.startswith("/"):
                 filename = "/" + filename
         # Keep UNC hosts in the path, not SQLite's restricted URI authority.
@@ -345,9 +350,8 @@ def lock_file(
 
         kernel = _windows_file_api()
         # OPEN_REPARSE_POINT avoids following links; full sharing retains identity.
-        path = filesystem_path(path)
         native = kernel.CreateFileW(
-            str(path), 0xC0000000, 7, None, 3 if existing else 4, 0x00200000, None
+            str(filesystem_path(path)), 0xC0000000, 7, None, 3 if existing else 4, 0x00200000, None
         )
         if native == ctypes.c_void_p(-1).value:
             error = getattr(ctypes, "get_last_error")()  # noqa: B009

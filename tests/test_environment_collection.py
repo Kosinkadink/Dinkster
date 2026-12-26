@@ -1493,7 +1493,7 @@ def test_generation_cleanup_retry_recovers_without_shared_store_cleanup(
         original = collection.shutil.rmtree
 
         def refuse(path, *args, **kwargs):
-            if Path(path).is_relative_to(root / ".garbage"):
+            if Path(path).is_relative_to(collection.filesystem_path(root / ".garbage")):
                 raise PermissionError("fixture Windows sharing violation")
             return original(path, *args, **kwargs)
 
@@ -2192,7 +2192,7 @@ if sys.argv[3] == 'quarantine':
 else:
     original = c.shutil.rmtree
     def stop(path, *args, **kwargs):
-        if path.is_relative_to(store): os._exit(73)
+        if path.is_relative_to(c.filesystem_path(store)): os._exit(73)
         return original(path, *args, **kwargs)
     c.shutil.rmtree = stop
 sys.argv = ['dinkster-env', '--root', sys.argv[1], 'gc', '--yes', '--json']
