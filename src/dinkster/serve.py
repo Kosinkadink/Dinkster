@@ -3172,7 +3172,11 @@ def _serve(
                 try:
                     if total:
                         async with startup_generation(
-                            state, composer, pack_report_keys, strict=args.strict_packs
+                            state,
+                            composer,
+                            pack_report_keys,
+                            strict=args.strict_packs,
+                            installed_generation=args.generation,
                         ) as staged:
                             await register(staged)
                     else:
