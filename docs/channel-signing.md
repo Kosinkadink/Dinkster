@@ -41,6 +41,27 @@ provenance remains historical; restoring it does not relabel it as newly signed
 or silently substitute today's channel. Git refs remain explicit unpublished
 source choices.
 
+## Development candidates
+
+The read-only `Verified development candidate` workflow follows an approved
+`engine-node-declaration-preview-<commit>` tag. It waits for the exact
+`release.yml` push run to succeed. An artifacts-only tag can supply the wheels
+but cannot select Nightly. When using both tags, finish the artifacts release
+before starting the preview. No candidate job signs, publishes or promotes.
+
+Download `development-candidate-<commit>` from the successful run. Pass the
+contents of `acceptance-candidate.json` unchanged to Desktop Full's
+`acceptance_candidate` input. Desktop still checks its own tools and editor
+pins and the current signed selection. A displaced selection cannot be replayed
+by passing old JSON.
+
+`nightly.json` and the two manifests preserve the signed selection and its
+inputs. `evidence.json` records the release attempt, build artifact digests and
+actual wheel producers. `packs/` holds the official wheels and source lock for
+the engine's `DEFAULT_PACKS_REF`; `pack-resolution.json` records the minimums
+and installer checks. The pack build is qualification evidence, not a registry
+write or an override of the engine's signed default pack selection.
+
 ## Initial publication
 
 The Stable workflow publishes the matching strict tools, signs and self-verifies
