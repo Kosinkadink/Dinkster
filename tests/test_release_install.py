@@ -605,8 +605,12 @@ def test_release_wheels_pin_the_workspace_and_frontend_without_changing_the_lock
     assert f"Requires-Dist: dinkster-api=={version}\n" in metadata
     assert f"Requires-Dist: dinkster-engine=={version}\n" in metadata
     assert "dinkster-frontend" not in metadata
-    assert "Requires-Dist: dinkster-inference==0.1.19.dev6412\n" not in metadata
-    assert "Requires-Dist: dinkster-inference==0.1.19.dev6412; extra == 'inference'\n" in metadata
+    inference, _ = pinned_requirement()
+    assert [
+        line
+        for line in metadata.splitlines()
+        if line.startswith("Requires-Dist: dinkster-inference")
+    ] == [f"Requires-Dist: {inference}; extra == 'inference'"]
     assert "Requires-Dist: aiohttp>=3.10\n" in metadata
     subprocess.run(
         [

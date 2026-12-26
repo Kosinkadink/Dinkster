@@ -274,6 +274,9 @@ def write_constraints(
     wheels: list[Path],
     uv: str,
 ) -> Path:
+    from tools.verify_pinned_inference import verify_lock
+
+    inference = verify_lock(root, tomllib.loads((root / "uv.lock").read_text()))
     constraints = output / "constraints.txt"
     with tempfile.TemporaryDirectory(prefix="dinkster-external-") as directory:
         temporary = Path(directory) / "constraints.txt"
@@ -290,6 +293,9 @@ def write_constraints(
                 "engine-base",
                 "--no-emit-project",
                 "--no-emit-workspace",
+                # uv exports the sdist hash too. Only the selected wheel is admissible.
+                "--no-emit-package",
+                "dinkster-inference",
                 "--no-annotate",
                 "--no-header",
                 "--output-file",
@@ -299,7 +305,7 @@ def write_constraints(
             check=True,
         )
         external = temporary.read_text(encoding="utf-8").rstrip()
-    local = []
+    local = [inference]
     for wheel in sorted(wheels):
         name, version = wheel_metadata(wheel)
         local.append(f"{name}=={version} --hash=sha256:{sha256(wheel)}")
@@ -364,6 +370,8 @@ def select_dependency_wheels(root: Path, uv: str, base_manifests: list[Path]) ->
     from packaging.tags import compatible_tags, cpython_tags, mac_platforms
     from packaging.utils import canonicalize_name, parse_wheel_filename
     from packaging.version import Version
+
+    from tools.verify_pinned_inference import PROVIDERS
 
     lock = tomllib.loads((root / "uv.lock").read_text(encoding="utf-8"))
     if not base_manifests:
@@ -464,6 +472,9 @@ def select_dependency_wheels(root: Path, uv: str, base_manifests: list[Path]) ->
             if distribution in selected and selected[distribution] != row:
                 raise ValueError(f"conflicting locked artifact: {name}")
             selected[distribution] = row
+        for name in ("dinkster-inference", *PROVIDERS):
+            if name in owned or name not in selected:
+                raise ValueError(f"{variant} must use the engine lock for {name}")
         variants[variant] = {
             "base": manifest["id"],
             "wheels": sorted(selected.values(), key=lambda row: row["filename"]),
@@ -571,9 +582,6 @@ def build(
     base_manifests: list[Path] | None = None,
     payload_artifacts: list[Path] | None = None,
 ) -> dict[str, object]:
-    from tools.verify_pinned_inference import pinned_requirement
-
-    pinned_requirement(root)
     version = release_version(root, tag) if tag else development_version(root)
     sources = json.loads((root / "scripts/release_sources.json").read_text(encoding="utf-8"))
     if output.exists() and any(output.iterdir()):
