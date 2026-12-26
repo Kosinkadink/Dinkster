@@ -891,11 +891,8 @@ def test_declared_model_plan_pins_metadata_without_downloading_and_respects_fold
             from dinkster import model_settings
 
             # Other requests in the same process still need real kernel32 file handles.
-            kernel = (
-                ctypes.WinDLL("kernel32", use_last_error=True)
-                if hasattr(ctypes, "WinDLL")
-                else Mock()
-            )
+            win_dll = getattr(ctypes, "WinDLL", None)
+            kernel = win_dll("kernel32", use_last_error=True) if win_dll else Mock()
             for free in (4096, 136, 0, None):
                 with monkeypatch.context() as disk:
 
