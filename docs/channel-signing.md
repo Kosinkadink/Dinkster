@@ -5,6 +5,29 @@ mirror serving them. The private key belongs only to the channel publication
 steps in the Dinkster release workflows. Mirrors, Desktop, installers, the
 registry service and Git source checkouts never receive it.
 
+## Offline Desktop offers
+
+`scripts.desktop_offers.desktop_offers` prepares three `dinkster.desktop/1`
+envelopes in memory. It has no workflow, key loader or publication step.
+Tests use disposable authority. Desktop `desktop-vX.Y.Z` selects `stable`;
+`desktop-vX.Y.Z-rc.N` selects `rc`, independently of engine Nightly.
+
+A protected Dinkster caller must verify the Desktop tag and commit, qualify
+the minimum installed version and allocate an increasing release number per
+feed. Reuse a number only for an identical retry. Independently approve the
+exact installer names and hashes after native verification, including the
+timestamped Windows installer and installed app's matching full certificate
+Subject, and the notarized Mac app's team. The Windows receipt must preserve
+that Subject as `publisher`. Receipts are cross-checks, never approvals.
+
+Qualify all installers with the same immutable tools manifest and frontend
+wheel. Home and the editor must support protocol 1 restart coordination,
+including with the engine stopped. Verify library compatibility before
+selecting tools. Pass approved component digests separately from the
+read-only Desktop `release-assets` tree. Never execute its contents in the
+signing job. Only the three returned `desktop-{channel}-{platform}-{arch}.json`
+files belong alongside the verified installers in the corresponding release.
+
 ## Signed bytes and trust
 
 Channels reuse the release security notices' Ed25519 envelope:

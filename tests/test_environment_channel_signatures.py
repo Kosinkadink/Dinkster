@@ -5,11 +5,16 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+from pathlib import Path
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from dinkster_supervisor.environment_channel_signatures import sign_channel, verify_channel
 from dinkster_supervisor.environment_state import EnvironmentError
+from dinkster_supervisor.security.signatures import verify_envelope
+
+from scripts.desktop_offers import desktop_offers
+from tests.fixtures.environments.build import KEY, KEYS
 
 
 def _payload() -> dict[str, object]:
@@ -98,3 +103,109 @@ def test_channel_signer_refuses_numbers_that_readers_cannot_canonicalize_identic
     payload = {**_payload(), "extension": number}
     with pytest.raises(EnvironmentError):
         sign_channel(payload, "nightly", Ed25519PrivateKey.generate())
+
+
+@pytest.mark.usefixtures("signed_channels")
+@pytest.mark.parametrize(("channel", "version"), [("stable", "1.2.3"), ("rc", "1.2.3-rc.2")])
+def test_desktop_offers_bind_the_approved_native_set(tmp_path: Path, channel: str, version: str):
+    subject = "CN=Example, O=Example Inc"
+    frontend = {"version": "0.2.1", "sha256": "f" * 64}
+    approved: dict[str, str] = {}
+    for folder, suffix, fields in [
+        (
+            "release",
+            "-Setup.exe",
+            {"publisher": subject, "tools": {"manifest": {"sha256": "a" * 64}}},
+        ),
+        (
+            "linux-release",
+            "-linux-x86_64.AppImage",
+            {
+                "platform": {"os": "linux", "arch": "x64"},
+                "frontend": frontend,
+            },
+        ),
+        (
+            "macos-release",
+            "-macos-arm64.zip",
+            {
+                "platform": {"os": "macos", "arch": "arm64"},
+                "frontend": frontend,
+                "signed": True,
+                "notarized": True,
+                "team": "ABC1234567",
+                "signer": "Developer ID Application: Example (ABC1234567)",
+                "apple": {"status": "Accepted"},
+            },
+        ),
+    ]:
+        directory = tmp_path / folder
+        directory.mkdir()
+        name = f"Dinkster-{version}{suffix}"
+        data = name.encode()
+        approved[name] = hashlib.sha256(data).hexdigest()
+        (directory / name).write_bytes(data)
+        (directory / f"desktop-{folder}.json").write_text(
+            json.dumps(
+                {
+                    **fields,
+                    "repository": "Kosinkadink/Dinkster-Desktop",
+                    "commit": "b" * 40,
+                    "version": version,
+                    "archive": name,
+                    "sha256": approved[name],
+                    "size": len(data),
+                }
+            )
+        )
+
+    def produce(requested: str):
+        return desktop_offers(
+            tmp_path,
+            KEY,
+            tag=f"desktop-v{version}",
+            channel=requested,
+            commit="b" * 40,
+            release=17,
+            minimum_desktop="1.2.2",
+            notes="Release notes",
+            frontend_version="0.2.1",
+            frontend_sha256="f" * 64,
+            tools_sha256="a" * 64,
+            windows_subject=subject,
+            apple_team="ABC1234567",
+            approved_archives=approved,
+        )
+
+    offers = produce(channel)
+    assert set(offers) == {
+        f"desktop-{channel}-{target}.json"
+        for target in (
+            "linux-x64",
+            "macos-arm64",
+            "windows-x64",
+        )
+    }
+    for filename, data in offers.items():
+        payload = verify_envelope(data, KEYS)
+        assert filename == f"desktop-{channel}-{payload['platform']}-{payload['arch']}.json"
+        assert payload["sha256"] == approved[str(payload["archive"])]
+        with pytest.raises(EnvironmentError):
+            verify_channel(data, "stable")
+    with pytest.raises(ValueError, match="approval"):
+        produce("rc" if channel == "stable" else "stable")
+    windows = tmp_path / "release/desktop-release.json"
+    original = windows.read_bytes()
+    windows.write_text(json.dumps({**json.loads(original), "publisher": "CN=Example, O=Other"}))
+    with pytest.raises(ValueError, match="Authenticode"):
+        produce(channel)
+    windows.write_bytes(original)
+    # A replacement with a matching replacement receipt is still unauthorized.
+    mac = tmp_path / "macos-release/desktop-macos-release.json"
+    row = json.loads(mac.read_bytes())
+    replacement = b"other installer"
+    (mac.parent / row["archive"]).write_bytes(replacement)
+    row.update(size=len(replacement), sha256=hashlib.sha256(replacement).hexdigest())
+    mac.write_text(json.dumps(row))
+    with pytest.raises(ValueError, match="macos installer"):
+        produce(channel)
