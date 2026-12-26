@@ -231,9 +231,10 @@ def test_rgb_source_transcode_tags_match_yuv_conversion() -> None:
     np.testing.assert_allclose(actual[0].astype(float), pixels.astype(float), rtol=0, atol=2)
 
 
+@pytest.mark.parametrize("layout", ["fortran", "channel-stride", "reversed"])
 @pytest.mark.parametrize("asset_limit", [512 * 1024, 300 * 1024])
 def test_video_batch_survives_inline_limit_and_reload(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, asset_limit: int
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, asset_limit: int, layout: str
 ) -> None:
     from dinkster_assets import AssetVault, image, register_video_value_type
     from dinkster_values import VIDEO_TYPE, TypeRegistry, video_codec
@@ -243,7 +244,15 @@ def test_video_batch_survives_inline_limit_and_reload(
     monkeypatch.setattr(video_codec, "VIDEO_BYTE_LIMIT", 64 * 1024)
     registry = TypeRegistry()
     register_video_value_type(registry, VIDEO_TYPE, AssetVault(tmp_path))
-    frames = np.asfortranarray(np.arange(4 * 128 * 64 * 3, dtype=np.float32).reshape(4, 128, 64, 3))
+    frames = np.arange(4 * 128 * 64 * 3, dtype=np.float32).reshape(4, 128, 64, 3)
+    if layout == "fortran":
+        frames = np.asfortranarray(frames)
+    elif layout == "channel-stride":
+        # Every second channel of six: one stride over the whole clip.
+        frames = np.stack([frames, -frames], axis=-1).reshape(4, 128, 64, 6)[..., ::2]
+    else:
+        frames = frames[::-1, ::-1, ::-1, ::-1].copy()[::-1, ::-1, ::-1, ::-1]
+    assert not frames.flags.c_contiguous
     clip = assemble_video(frames, fps=Fraction(24000, 1001))
     with pytest.raises(ValueError, match=r"VIDEO media .*65536 bytes"):
         encode_video(clip)

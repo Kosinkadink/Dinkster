@@ -34,6 +34,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import TracebackType
+from typing import BinaryIO
 
 from dinkster_store.primitives import filesystem_path
 
@@ -123,6 +124,10 @@ class _ProducedWriter(VaultWriter):
         with self._job.publication():
             super().write(chunk)
 
+    def copy_from(self, source: BinaryIO, limit: int) -> int | None:
+        with self._job.publication():
+            return super().copy_from(source, limit)
+
     def commit(self, *, before_publish: Callable[[int], None] | None = None) -> Path:
         with self._job.publication():
             path = super().commit(before_publish=before_publish)
@@ -167,10 +172,10 @@ class _ProducedVault(AssetVault):
             path = self._path(expected_digest)
             return _ProducedWriter(self.root, path, expected_digest, self._job)
 
-    def publish_generated(self, chunks: Iterable[bytes]) -> str:
+    def publish_generated(self, chunks: Iterable[bytes], *, digest_staged: bool = False) -> str:
         # Keep the job's root lease until the digest and publication are recorded.
         with self._job.publication():
-            digest = super().publish_generated(chunks)
+            digest = super().publish_generated(chunks, digest_staged=digest_staged)
             if state := self._job.states.get(self.root):
                 state.published(digest, self._path(digest).stat().st_size)
             return digest

@@ -514,10 +514,8 @@ def grant_produced_publications(
                 path = vault.resolve(digest)
                 if path is None:
                     raise AssetError("offered publication has no scratch bytes")
-                with open_verified(path, digest) as handle:
-                    if os.fstat(handle.fileno()).st_size != size:
-                        raise AssetError("publication size disagrees with its journal")
-                    store.grant_asset(scope, digest, path)
+                # One verified open proves the digest and the journal's size together.
+                store.grant_asset(scope, digest, path, expected_size=size)
 
 
 def recover_produced_publications(
