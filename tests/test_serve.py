@@ -1403,19 +1403,25 @@ import runpy
 import sys
 from pathlib import Path
 from typing import Any
-original = os.replace
+original_run = runpy.run_path
 before_publish = sys.argv[1] == "5"
 
-def replace(source, destination):
-    if Path(destination).name == "state.json":
-        if not before_publish:
-            original(source, destination)
-        os._exit(73)
-    return original(source, destination)
+def load(path, *args, **kwargs):
+    module = original_run(path, *args, **kwargs)
+    if Path(path).name == "primitives.py":
+        original = module["replace_file"]
+        def replace(source, destination, **options):
+            if destination.name == "state.json":
+                if not before_publish:
+                    original(source, destination, **options)
+                os._exit(73)
+            return original(source, destination, **options)
+        module["replace_file"] = replace
+    return module
 
-os.replace = replace
+runpy.run_path = load
 sys.argv = sys.argv[2:]
-runpy.run_path(sys.argv[0], run_name="__main__")
+original_run(sys.argv[0], run_name="__main__")
 """,
                     str(snapshot),
                     *command[1:],
@@ -1578,10 +1584,10 @@ import os
 import sys
 from pathlib import Path
 from typing import Any
-from dinkster.serve import main
+from dinkster import serve
 
 point = sys.argv[1]
-original_dump, original_replace = json.dump, os.replace
+original_dump, original_replace = json.dump, serve.replace_file
 
 def dump(value, stream, *args, **kwargs):
     if isinstance(value, dict) and value.get("format") == "dinkster.engine-state/1":
@@ -1594,15 +1600,15 @@ def dump(value, stream, *args, **kwargs):
             os._exit(73)
     return original_dump(value, stream, *args, **kwargs)
 
-def replace(source, destination):
+def replace(source, destination, **options):
     if Path(destination).name == "owner.json":
         if point == "after-publish":
-            original_replace(source, destination)
+            original_replace(source, destination, **options)
         os._exit(73)
-    return original_replace(source, destination)
+    return original_replace(source, destination, **options)
 
-json.dump, os.replace = dump, replace
-main(sys.argv[2:])
+json.dump, serve.replace_file = dump, replace
+serve.main(sys.argv[2:])
 """,
             point,
             *command[3:],

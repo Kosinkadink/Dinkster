@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import io
 import mmap
+import os
 import struct
+from collections.abc import Generator
+from contextlib import contextmanager
 from typing import BinaryIO
 
 MediaBuffer = bytes | mmap.mmap
@@ -12,12 +15,27 @@ _STRUCTURE_ITEM_LIMIT = 100_000
 GIF_DEFAULT_DELAY = 10  # Centiseconds, matching FFmpeg's GIF default.
 
 
+@contextmanager
+def media_buffer(handle: BinaryIO) -> Generator[MediaBuffer]:
+    """Inspect the same bytes without moving an active decoder's read cursor."""
+    if isinstance(handle, io.BytesIO):
+        yield handle.getvalue()
+        return
+    fd = handle.fileno()
+    # Windows mmap rewinds the descriptor. Buffered readers may have read ahead,
+    # so the position to restore before demuxing is not handle.tell().
+    if os.name == "nt":
+        position = os.lseek(fd, 0, os.SEEK_CUR)
+    with mmap.mmap(fd, 0, access=mmap.ACCESS_READ) as data:
+        if os.name == "nt":
+            os.lseek(fd, position, os.SEEK_SET)
+        yield data
+
+
 def gif_source_frames(
     handle: BinaryIO, *, timing_controls: list[tuple[int, bytes]] | None = None
 ) -> tuple[int, int, tuple[int | None, ...]]:
-    if isinstance(handle, io.BytesIO):
-        return gif_frames(handle.getvalue(), timing_controls=timing_controls)
-    with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
+    with media_buffer(handle) as data:
         return gif_frames(data, timing_controls=timing_controls)
 
 

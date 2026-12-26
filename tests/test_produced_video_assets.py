@@ -189,6 +189,8 @@ def test_produced_scratch_claim_handles_more_past_owners_than_open_files(tmp_pat
 
 
 def test_produced_scratch_isolates_concurrent_jobs_and_attempts(tmp_path: Path) -> None:
+    from dinkster_store.primitives import filesystem_path
+
     env = {"DINKSTER_PACK_SCRATCH": str(tmp_path / "scratch")}
     resolver = resolver_from_env(env)
     assert resolver is not None
@@ -221,9 +223,8 @@ def test_produced_scratch_isolates_concurrent_jobs_and_attempts(tmp_path: Path) 
 
     paths = run_scenario(scenario())
     assert len(set(paths)) == 3
-    assert all(
-        path.is_relative_to(tmp_path / "scratch" / "produced-assets" / "jobs") for path in paths
-    )
+    jobs = filesystem_path(tmp_path / "scratch" / "produced-assets" / "jobs")
+    assert all(path.is_relative_to(jobs) for path in paths)
     assert resolver.resolve(digest) is None
     with use_produced_output_job("../job with spaces", 1):
         assert resolver.resolve(digest) == paths[0]

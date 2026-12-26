@@ -900,7 +900,7 @@ def test_public_mount_roots_in_ordinary_hosts(
 def test_failed_folder_persistence_preserves_live_and_saved_settings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restart: bool, operation: str
 ) -> None:
-    import os
+    from dinkster_store.primitives import replace_file
 
     config = tmp_path / "mounts.toml"
     snapshot = tmp_path / "snapshot.json"
@@ -913,17 +913,17 @@ def test_failed_folder_persistence_preserves_live_and_saved_settings(
     service.persist()
     before = config.read_bytes()
     snapshot_before = snapshot.read_bytes()
-    replace = os.replace
 
-    def fail_settings_replace(source: object, destination: object) -> None:
+    def fail_settings_replace(source: Path, destination: Path, *, durable: bool = True) -> None:
         target = tmp_path / (
             "project-folders.json" if operation in ("project", "add-project") else "mounts.toml"
         )
         if destination == target:
             raise OSError("settings volume is unavailable")
-        replace(source, destination)  # type: ignore[arg-type]
+        replace_file(source, destination, durable=durable)
 
-    monkeypatch.setattr(os, "replace", fail_settings_replace)
+    monkeypatch.setattr("dinkster.mounts_api.replace_file", fail_settings_replace)
+    monkeypatch.setattr("dinkster.project_folders.replace_file", fail_settings_replace)
 
     async def scenario() -> None:
         client = await make_client(service)
