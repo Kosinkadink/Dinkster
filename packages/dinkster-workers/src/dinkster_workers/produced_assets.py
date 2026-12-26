@@ -309,12 +309,17 @@ class ProducedAssetAuthority:
             inventory = ProducedAssetInventory(self._vault.root)
             inventory.pending(ref.digest, ref.size)
             with open_read(path, "rb") as handle, self._vault.writer(ref.digest) as writer:
-                count = 0
-                while chunk := handle.read(_COPY_BYTES):
-                    count += len(chunk)
+                count = writer.copy_from(handle, ref.size + 1)
+                if count is not None:
                     if count > ref.size:
                         raise AssetError("source transfer exceeds its declared byte size")
-                    writer.write(chunk)
+                else:
+                    count = 0
+                    while chunk := handle.read(_COPY_BYTES):
+                        count += len(chunk)
+                        if count > ref.size:
+                            raise AssetError("source transfer exceeds its declared byte size")
+                        writer.write(chunk)
                 if count != ref.size:
                     raise AssetError("source transfer is truncated")
                 writer.commit()

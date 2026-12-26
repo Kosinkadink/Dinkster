@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, BinaryIO, cast
@@ -54,8 +55,9 @@ def large_source(path: Path) -> bytes:
     return data
 
 
+@pytest.mark.parametrize("kernel_copy", [True, False])
 def test_adoption_keeps_source_snapshot_during_path_replacement(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kernel_copy: bool
 ) -> None:
     source = tmp_path / "producer.bin"
     data = large_source(source)
@@ -73,15 +75,38 @@ def test_adoption_keeps_source_snapshot_during_path_replacement(
     staged = tmp_path / "replacement"
     replacement = b"new producer publication"
     staged.write_bytes(replacement)
-    write = VaultWriter.write
+    moved_before_swap: list[int] = []
 
-    def publish(writer: VaultWriter, chunk: bytes) -> None:
+    def swap(moved: int) -> None:
         if staged.exists():
+            moved_before_swap.append(moved)
             replace_file(staged, source, durable=False)
-        write(writer, chunk)
 
-    monkeypatch.setattr(VaultWriter, "write", publish)
+    if kernel_copy:
+        if not hasattr(os, "copy_file_range"):
+            pytest.skip("this platform adopts by streaming only")
+        copy = os.copy_file_range
+
+        def copy_part(src: int, dst: int, count: int, *offsets: int | None) -> int:
+            # Move a first part, replace the path, and let the copy continue.
+            part = min(count, len(data) // 2) if staged.exists() else count
+            copied = copy(src, dst, part, *offsets)
+            swap(copied)
+            return copied
+
+        monkeypatch.setattr(os, "copy_file_range", copy_part)
+    else:
+        monkeypatch.delattr(os, "copy_file_range", raising=False)
+        write = VaultWriter.write
+
+        def publish(writer: VaultWriter, chunk: bytes) -> None:
+            swap(len(chunk))
+            write(writer, chunk)
+
+        monkeypatch.setattr(VaultWriter, "write", publish)
     ProducedAssetAuthority(engine, Resolver()).capture({"source": value})
+    # The path was replaced after adoption began and before it had every byte.
+    assert len(moved_before_swap) == 1 and 0 < moved_before_swap[0] < len(data)
     landed = engine.resolve(digest)
     assert landed is not None
     assert landed.read_bytes() == data

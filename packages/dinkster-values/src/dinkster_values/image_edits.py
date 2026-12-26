@@ -1719,19 +1719,29 @@ class MediaWindowReader:
             arr = np.load(handle, allow_pickle=False)
             return {idx: np.ascontiguousarray(arr[idx]) for idx in unique_indices}
 
-        frames: dict[int, Any] = {}
-        for idx in sorted(unique_indices):
+        # Read every frame straight into one writable block instead of copying it out of bytes.
+        ordered = sorted(unique_indices)
+        block = np.empty((len(ordered), *frame_shape), dtype=dtype)
+        target = memoryview(block).cast("B")
+        for position, idx in enumerate(ordered):
             shard, local = source.locate(idx)
             handle = self._open_npy_asset(shard)
             handle.seek(shard.data_offset + local * frame_bytes)
-            raw = handle.read(frame_bytes)
-            if len(raw) != frame_bytes:
+            frame = target[position * frame_bytes : (position + 1) * frame_bytes]
+            filled = 0
+            if hasattr(handle, "readinto"):
+                while filled < frame_bytes and (got := handle.readinto(frame[filled:])):
+                    filled += got
+            else:
+                raw = handle.read(frame_bytes)
+                filled = len(raw)
+                frame[:filled] = raw
+            if filled != frame_bytes:
                 raise ValueError(
                     f"truncated .npy asset while reading frame {idx}: "
-                    f"expected {frame_bytes} bytes, got {len(raw)}"
+                    f"expected {frame_bytes} bytes, got {filled}"
                 )
-            frames[idx] = np.frombuffer(raw, dtype=dtype).reshape(frame_shape).copy()
-        return frames
+        return {idx: block[position] for position, idx in enumerate(ordered)}
 
     def _frame_output_bytes(self, *, normalize: bool) -> int:
         c = 1 if self._is_mask else cast(int, self._channels)

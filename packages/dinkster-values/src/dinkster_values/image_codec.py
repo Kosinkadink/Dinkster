@@ -33,7 +33,7 @@ import zlib
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, cast
 
-from .limits import MEDIA_HEADER_LIMIT, MEDIA_INLINE_LIMIT, MEDIA_MAX_ARRAY_SHARDS
+from .limits import MEBIBYTE, MEDIA_HEADER_LIMIT, MEDIA_INLINE_LIMIT, MEDIA_MAX_ARRAY_SHARDS
 from .media_bytes import MediaBytes, MediaExtent, media_view
 from .media_edits import (
     MASK_INTERPRETATIONS,
@@ -1083,13 +1083,15 @@ def _array_fingerprint(type_id: str, array: Any) -> str:
     from blake3 import blake3
 
     pixels = memoryview(array).cast("B") if array.size else b""
+    # One pass over a large batch is several times faster with every core sharing it.
+    threads = blake3.AUTO if len(pixels) >= MEBIBYTE else 1
     return stable_hash(
         [
             b"pixels:blake3",
             type_id.encode("utf-8"),
             str(array.dtype).encode("utf-8"),
             repr(array.shape).encode("utf-8"),
-            blake3(pixels).digest(),
+            blake3(pixels, max_threads=threads).digest(),
         ]
     )
 

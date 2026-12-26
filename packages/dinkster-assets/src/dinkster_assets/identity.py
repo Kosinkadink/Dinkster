@@ -16,6 +16,9 @@ from dinkster_library.asset_identity import (
     digest_file as digest_file,
 )
 from dinkster_library.asset_identity import (
+    digest_open_file as digest_open_file,
+)
+from dinkster_library.asset_identity import (
     is_digest as is_digest,
 )
 from dinkster_library.asset_identity import (
