@@ -77,7 +77,6 @@ from dinkster_schema import (
     NodeSchema,
     TypeExpr,
     combo_choices_json_bytes,
-    schema_from_wire,
     schema_to_wire,
     validate_claim,
     validate_name,
@@ -117,6 +116,7 @@ from .boundary import (
     release_segment,
     write_frame,
 )
+from .decoded_schemas import decode_schema
 from .devices import DeviceMap
 from .diagnostics import BoundaryDiagnostic, DiagnosticListener, EdgeCost
 from .lease import LeaseCapabilities
@@ -420,7 +420,7 @@ class PackDeclarations:
         if not isinstance(schemas_wire, dict):
             raise RuntimeError(f"{role} '{pack}' hello carried no schemas")
         self.schemas = {
-            str(name): schema_from_wire(dict(cast("Mapping[str, Any]", schema)))
+            str(name): decode_schema(cast("Mapping[str, Any]", schema))
             for name, schema in cast("dict[str, Any]", schemas_wire).items()
         }
         if any(name != schema.node_type for name, schema in self.schemas.items()):
