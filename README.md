@@ -1,5 +1,28 @@
 # Dinkster
 
+Build image, video and audio workflows on your computer. Connect nodes, adjust
+their settings, and inspect each result in the same canvas.
+
+![Dusk ridges composed and saved in Dinkster](docs/site/assets/composition-editor.png)
+
+Three original image layers supply the sky, sun and mountain ridges. Two
+Composite Images nodes combine them, and Save Image writes the finished PNG.
+This composition ran on CPU; it does not use a generative model.
+
+## Install with Python
+
+Follow [Install with Python](docs/install.md#install-with-python) for the tested
+Linux x86-64 CPU path. The Python package downloads the current signed native
+tools, which install and start the Nightly runtime. Use those tools for setup;
+the older `dinkster setup` command in CLI 0.0.23 cannot read the current Nightly
+frontend selection. Desktop downloads are not recommended by this quickstart.
+
+Then try the [four-node first image](docs/install.md#make-your-first-image).
+It creates two colors, places one over the other, and saves a 768 x 512 PNG
+without downloading a model. Local use works signed out.
+
+## Develop from source
+
 Dinkster is a pre-release local engine and browser editor for image, video,
 audio, and model-training workflows. Workflows are node graphs executed by
 isolated packs, with typed values, content-addressed caching, managed memory,
@@ -55,7 +78,7 @@ the [pack authoring guide](docs/pack-authoring.md) and
   against published Dinkster packages.
 - Companion frontend: [Dinkster-Frontend](https://github.com/Kosinkadink/Dinkster-Frontend)
 
-Status: in progress. No stable package or Desktop release exists yet. See
+Status: pre-release. See
 [installation](docs/install.md) for prerequisites and platform limits. Model
 workflows and ComfyUI-compatibility workflows run through the same typed graph,
 server, and worker boundaries. The exact model, node, dtype, training, and
