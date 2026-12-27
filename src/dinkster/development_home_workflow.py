@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hmac
 import json
 import secrets
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
@@ -51,7 +53,7 @@ class DevelopmentWorkflow:
         self.root = Path(library_root(relay.target.root)).resolve(strict=True)
         self._database = database_identity(self.root)[:2]
         self._binding: tuple[OwnerSelection | None, str] = (None, "")
-        self._pending: tuple[str, bytes, float, Principal] | None = None
+        self._pending: tuple[str, bytes, float, Principal, object] | None = None
         self._execution: tuple[str, Path, tuple[str, ...]] | None = None
         relay.workflow = self
 
@@ -110,23 +112,74 @@ class DevelopmentWorkflow:
             )
         )
 
-    async def authorize_run(self, proof: dict[str, object]) -> None:
-        binding = self._binding
-        permit, token = binding
+    async def shared_offer(self, proof: Mapping[str, object]) -> dict[str, object]:
+        """Bind a teammate to this exact host selection without releasing owner handles."""
+        permit, _ = self._binding
+        share = proof.get("share")
         denied = EndpointError(403, "workflow-unavailable", "Workflow unavailable")
         if (
             not permit
+            or not isinstance(share, dict)
+            or not share.get("id")
+            or not proof.get("subject")
+            or proof["subject"] == permit.account
+        ):
+            raise denied
+        offer = await self.offer(permit.grant)
+        if (
+            not offer
             or not self._execution
-            or proof.get("handle") != self._execution[0]
-            or proof.get("grant") != permit.grant
+            or share
+            != {
+                "id": share["id"],
+                "owner": permit.account,
+                "installation": permit.handle,
+                "generation": offer["generation"],
+                "project": permit.project,
+                "expectedProjectUid": permit.uid,
+                "record": permit.record,
+                "revision": permit.revision,
+            }
+            or any(
+                proof[k] != share[k]
+                for k in ("project", "expectedProjectUid", "record", "revision")
+                if k in proof
+            )
+        ):
+            raise denied
+        await self.relay.resolve({"grant": permit.grant, "handle": permit.handle})
+        rows = await self.relay.resolve({"grant": proof.get("grant"), "read": "/supervisor/status"})
+        active = next((r for r in rows if r["selected"]), None)
+        if not active or self._binding[0] is not permit or not self._execution:
+            raise denied
+        binding = json.dumps(
+            [share["id"], proof["subject"], proof["grant"], self._execution[0]]
+        ).encode()
+        offer.update(
+            handle=active["handle"],
+            runHandle=hmac.digest(self.relay.handle_key, binding, "sha256").hex(),
+        )
+        return offer
+
+    async def authorize_run(self, proof: dict[str, object]) -> tuple[dict, list[str]]:
+        binding = self._binding
+        permit, token = binding
+        denied = EndpointError(403, "workflow-unavailable", "Workflow unavailable")
+        shared = await self.shared_offer(proof) if "share" in proof else None
+        if (
+            not permit
+            or not self._execution
+            or proof.get("handle") != (shared["runHandle"] if shared else self._execution[0])
+            or (not shared and proof.get("grant") != permit.grant)
             or proof.get("project") != permit.project
             or proof.get("expectedProjectUid") != permit.uid
-            or proof.get("subject") != permit.account
-            or proof.get("targets") != list(self._execution[2])
+            or (not shared and proof.get("subject") != permit.account)
         ):
             raise denied
         try:
-            await self.relay.resolve({**proof, "handle": permit.handle})
+            await self.relay.resolve(
+                {**proof, "handle": shared["handle"] if shared else permit.handle}
+            )
             original = await read_selected_workflow(
                 self.relay.listener, token, permit.handle, permit.record
             )
@@ -135,10 +188,15 @@ class DevelopmentWorkflow:
                 self._binding is not binding
                 or not self._execution
                 or not self._allowed(permit, self._execution[1])
-                or json.dumps(proof.get("graph"), sort_keys=True, allow_nan=False)
-                != json.dumps(expected, sort_keys=True, allow_nan=False)
             ):
                 raise denied
+            targets = list(self._execution[2])
+            if not shared or "graph" in proof or "targets" in proof:
+                if proof.get("targets") != targets or json.dumps(
+                    proof.get("graph"), sort_keys=True, allow_nan=False
+                ) != json.dumps(expected, sort_keys=True, allow_nan=False):
+                    raise denied
+            return expected, targets
         except (
             aiohttp.ClientError,
             OSError,
@@ -194,11 +252,12 @@ class DevelopmentWorkflow:
         binding = self._binding
         permit, token = binding
         denied = EndpointError(403, "workflow-unavailable", "Workflow unavailable")
+        shared = await self.shared_offer(message) if "share" in message else None
         if (
             permit is None
-            or message.get("subject") != permit.account
-            or message.get("grant") != permit.grant
-            or message.get("handle") != permit.handle
+            or (not shared and message.get("subject") != permit.account)
+            or (not shared and message.get("grant") != permit.grant)
+            or message.get("handle") != (shared["handle"] if shared else permit.handle)
             or message.get("project") != permit.project
             or message.get("expectedProjectUid") != permit.uid
             or message.get("record") != permit.record
@@ -235,6 +294,7 @@ class DevelopmentWorkflow:
                 or message["confirm"] != pending[0]
                 or time.monotonic() >= pending[2]
                 or principal != pending[3]
+                or message.get("grant") != pending[4]
             ):
                 raise denied
             self._pending = None
@@ -243,7 +303,7 @@ class DevelopmentWorkflow:
         key = AESGCM.generate_key(bit_length=256)
         nonce = secrets.token_bytes(12)
         sealed = nonce + AESGCM(key).encrypt(nonce, data, stamp.encode())
-        self._pending = (stamp, key, time.monotonic() + 25, principal)
+        self._pending = (stamp, key, time.monotonic() + 25, principal, message.get("grant"))
         return {"stamp": stamp, "document": base64.b64encode(sealed).decode()}
 
     def _matches(self, permit: OwnerSelection) -> bool:

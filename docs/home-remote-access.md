@@ -72,7 +72,8 @@ Account login material goes only to the configured identity service.
 
 Home owns outbound presence across engine and installation changes and process
 restarts. It contacts the configured issuer every 15 seconds without redirects
-or an inbound listener. Discovery returns only the caller's active enrollments;
+or an inbound listener. Discovery returns active enrollments owned by the caller
+and, in QA, Homes explicitly shared with that account;
 an entry becomes offline after 45 seconds without presence. Identity checks the
 source machine sign-in family, account, client and QA invitation on each pulse.
 Revoking that sign-in or the enrollment denies further presence.
@@ -111,3 +112,38 @@ unsupported. Admission and dispatch both check the live selection and grants.
 Desktop uses a separate opaque run choice, receives only job keys and state,
 and can look up a lost admission response without repeating the submission.
 The mailbox is transient and does not provide a production transport.
+
+## One saved workflow for a QA teammate
+
+Use `DINKSTER_SERVICES=qa` and a QA relay host configured for `/homes`, not
+the development mailbox. Normal startup does not host runs. The operator must
+select a record for the owner's sign-in as above. Both people must already be
+admitted to QA and belong to the same team. No command sends an invitation.
+
+Each person uses their own signed-in installation for `ROOT`. Get `HOME_ID`
+from `dinkster remote-access list --root ROOT`. The owner checks the selection
+and grants one teammate access to that revision and its small inline results:
+
+```
+dinkster remote-access selected --root ROOT --home HOME_ID
+dinkster remote-access share --root ROOT --home HOME_ID --record RECORD --team TEAM_ID --email EMAIL
+dinkster remote-access shares --root ROOT --home HOME_ID
+```
+
+The teammate lists Homes, checks the selection and runs the saved workflow
+without supplying a graph. If submission is interrupted, check the printed job
+ID instead of submitting again. Use the same sign-in for lookup.
+
+```
+dinkster remote-access selected --root ROOT --home HOME_ID
+dinkster remote-access run-shared --root ROOT --home HOME_ID --record RECORD
+dinkster remote-access shared-result --root ROOT --home HOME_ID --job JOB_ID
+```
+
+Only the caller's own job state and registry-approved inline target values
+(up to 7168 JSON bytes total) return through Identity. Files and media stay on
+Home. No project browsing, personal secrets, paid calls or machine trust are
+granted. The owner removes access with `dinkster remote-access unshare --root
+ROOT --home HOME_ID --share-id SHARE_ID`. Removal blocks queued dispatch and
+further reads; it cannot recall results or stop work already dispatched.
+Leaving the team deletes access. Reselecting the workflow requires a new share.

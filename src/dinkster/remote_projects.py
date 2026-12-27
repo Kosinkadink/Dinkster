@@ -29,6 +29,7 @@ class _Inspection:
 @dataclass
 class _Choice:
     enrollment: UUID
+    owner: str
     installation: str
     revision: str
     inspection: _Inspection | None
@@ -67,7 +68,7 @@ class RemoteProjects:
         async with self.refresh:
             self.current()
             previous = {
-                (c.enrollment, c.installation, c.revision, c.inspection): c
+                (c.enrollment, c.owner, c.installation, c.revision, c.inspection): c
                 for c in self.choices.values()
             }
             choices = {
@@ -80,7 +81,8 @@ class RemoteProjects:
                 inventory = await asyncio.to_thread(self.account.homes)
                 for home in _rows(inventory.get("homes")):
                     self.current()
-                    if home.get("subject") != self.subject:
+                    owner = _text(home.get("subject"))
+                    if owner != self.subject and home.get("sharedWith") != self.subject:
                         raise AccountError("Different Home owner")
                     enrollment = UUID(_text(home.get("id")))
                     if only is not None and enrollment != only:
@@ -131,6 +133,7 @@ class RemoteProjects:
                             )
                         binding = (
                             enrollment,
+                            owner,
                             key if selected else "offline:" + key,
                             revision,
                             inspection,
@@ -196,8 +199,8 @@ class RemoteProjects:
                 dest = environment.get("runDestination")
                 if (
                     not isinstance(dest, dict)
-                    or dest.get("principalId") != self.subject
-                    or dest.get("ownerId") != self.subject
+                    or dest.get("principalId") != choice.owner
+                    or dest.get("ownerId") != choice.owner
                     or self.choices.get(choice.handle) is not choice
                 ):
                     raise AccountError("Destination changed")

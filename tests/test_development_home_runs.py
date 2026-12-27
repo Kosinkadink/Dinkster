@@ -586,6 +586,42 @@ def test_saved_run_checks_owner_record_and_live_dispatch_grant(tmp_path, monkeyp
                 assert await relay.read(lookup) == dict(
                     clientId="client", jobId="job", state="completed"
                 )
+                share = dict(
+                    id="share",
+                    owner="alice",
+                    installation=offer["handle"],
+                    generation=offer["generation"],
+                    project="film",
+                    expectedProjectUid=uid,
+                    record=saved.id,
+                    revision=offer["revision"],
+                )
+                guest = dict(common, grant="guest-login", subject="bob", share=share)
+                for field in ("installation", "expectedProjectUid", "record", "generation"):
+                    with pytest.raises(EndpointError):
+                        await reader.shared_offer(dict(guest, share={**share, field: "other"}))
+                shared = await reader.shared_offer(guest)
+                assert (
+                    shared["handle"] != offer["handle"]
+                    and shared["runHandle"] != offer["runHandle"]
+                )
+                guest_run = dict(
+                    guest,
+                    handle=shared["runHandle"],
+                    clientId="client",
+                    jobId="guest",
+                    destination=destination["runDestination"],
+                    expectedEnvironmentId="a" * 32,
+                )
+                checks["/operations/guest/check"] = guest_run
+                await relay.submit("guest", guest_run)
+                assert await terminal("guest") == "completed"
+                own = dict(guest, read="/api/jobs/client/guest", handle=shared["runHandle"])
+                assert (await relay.read(own))["outputs"] == {"b": {"out": "chosen"}}
+                with pytest.raises(EndpointError):
+                    await relay.read(dict(own, grant="another-login"))
+                with pytest.raises(EndpointError):
+                    await relay.read(dict(own, read=lookup["read"]))
                 queue.pause()
                 checks["/operations/two/check"] = dict(proof, jobId="second")
                 await relay.submit("two", checks["/operations/two/check"])

@@ -302,6 +302,16 @@ class DevelopmentHomeRuns:
             await self.resolve({**message, "destination": destination})
             return {"expectedProjectUid": uid, "runDestination": destination}
         if path == "/api/projects":
+            if "share" in message:
+                if not self.workflow or "cursor" in message:
+                    raise EndpointError(403, "workflow-unavailable", "Workflow unavailable")
+                offer = await self.workflow.shared_offer(message)
+                return {
+                    "items": [
+                        {"id": offer["project"], "uid": offer["uid"], "name": offer["projectName"]}
+                    ],
+                    "cursor": None,
+                }
             page = await self.projects(str(message.get("cursor", "")))
             await self.resolve(message)
             return page
@@ -311,9 +321,11 @@ class DevelopmentHomeRuns:
             if (
                 proof["handle"] == message["handle"]
                 and proof["grant"] == message["grant"]
+                and proof.get("share") == message.get("share")
+                and proof.get("subject") == message.get("subject")
                 and self.principal().allows_in(scope, "jobs:read")
             ):
-                await self.check_selection(proof)
+                _, targets = await self.check_selection(proof)
                 result = await self.forward(path)
                 if (
                     entry.run_id is not None
@@ -325,24 +337,41 @@ class DevelopmentHomeRuns:
                     and result.get("jobId") == match[2]
                 ):
                     await self.check_selection(proof)
-                    return {k: result[k] for k in ("clientId", "jobId", "state")}
+                    receipt = {k: result[k] for k in ("clientId", "jobId", "state")}
+                    if "share" in proof and result["state"] == "completed":
+                        # Only registry-approved inline values of this run's saved targets.
+                        outputs = cast(dict, result.get("outputs", {}))
+                        values = {
+                            node: {
+                                port: desc["value"]
+                                for port, desc in outputs[node].items()
+                                if "value" in desc
+                            }
+                            for node in targets
+                            if node in outputs
+                        }
+                        if len(json.dumps(values)) <= 7168:
+                            receipt["outputs"] = values
+                    return receipt
         raise EndpointError(404, "unknown-job", "No such job")
 
-    async def check_selection(self, proof: dict[str, object]) -> None:
+    async def check_selection(self, proof: dict[str, object]) -> tuple[dict, list[str]]:
         workflow = self.workflow
         if not workflow:
             raise EndpointError(403, "workflow-unavailable", "Choose a saved workflow")
-        await workflow.authorize_run(proof)
+        selected = await workflow.authorize_run(proof)
         if self.workflow is not workflow:
             raise EndpointError(403, "workflow-unavailable", "Choose a saved workflow")
+        return selected
 
-    async def check(self, entry: Submission) -> None:
+    async def check(self, entry: Submission) -> tuple[dict, list[str]]:
         if await self.mailbox(f"/operations/{entry.operation}/check") != entry.proof:
             raise EndpointError(403, "home-request-ended", "Request changed")
-        await self.check_selection(entry.proof)
+        selected = await self.check_selection(entry.proof)
         scope = "project:" + str(entry.proof["expectedProjectUid"])
         if not self.principal().allows_in(scope, "jobs:submit"):
             raise EndpointError(403, "home-project-ended", "Project access ended")
+        return selected
 
     async def prepare_remote_run(self, run_id: str, link: Mapping[str, object] | None) -> None:
         job = self.job_for_run(run_id)
@@ -350,15 +379,15 @@ class DevelopmentHomeRuns:
             entry = self.operations.get((job.key.client_id, job.key.job_id))
             if entry:
                 proof = entry.proof
+                graph, targets = await self.check(entry)
                 if (
                     job.principal_id == self.subject
                     and job.project == proof["project"]
                     and job.project_uid == proof["expectedProjectUid"]
                     and job.scope == "project:" + str(job.project_uid)
-                    and graph_to_wire(job.graph) == proof["graph"]
-                    and list(job.targets) == proof["targets"]
+                    and graph_to_wire(job.graph) == graph
+                    and list(job.targets) == targets
                 ):
-                    await self.check(entry)
                     return
         raise EndpointError(403, "home-request-required", "No matching private Home request")
 
@@ -384,13 +413,11 @@ class DevelopmentHomeRuns:
                 "expectedProjectUid",
                 "expectedEnvironmentId",
                 "destination",
-                "graph",
-                "targets",
             )
         }
         entry = self.operations[key] = Submission(operation, proof)
         try:
-            await self.check(entry)
+            body["graph"], body["targets"] = await self.check(entry)
             result = await self.forward(PROJECT_RUNS, body={**body, "scope": scope})
             if result.get("duplicate"):
                 raise EndpointError(409, "request-conflict", "Look up the existing job")
@@ -408,7 +435,16 @@ class DevelopmentHomeRuns:
             return None
         operation = str(message.pop("operation"))
         try:
-            if message.get("subject") != self.subject:
+            shared = None
+            if "share" in message:
+                if (
+                    not workflow
+                    or workflow is not self.workflow
+                    or await self.mailbox(f"/operations/{operation}/check") != message
+                ):
+                    raise EndpointError(403, "workflow-unavailable", "Workflow unavailable")
+                shared = await workflow.shared_offer(message)
+            elif message.get("subject") != self.subject:
                 raise EndpointError(403, "wrong-home-owner", "Different account")
             if message.get("read") == WORKFLOW_READ:
                 if (
@@ -421,7 +457,13 @@ class DevelopmentHomeRuns:
             elif "read" in message:
                 status, result = 200, await self.read(message)
                 if message["read"] == "/supervisor/status" and workflow and workflow.relay is self:
-                    offer = await workflow.offer(message.get("grant"))
+                    offer = shared or await workflow.offer(message.get("grant"))
+                    if shared:
+                        result["installations"] = [
+                            row
+                            for row in cast(list[dict], result["installations"])
+                            if row["handle"] == shared["handle"]
+                        ]
                     if offer:
                         result["inspection"] = offer
             else:
@@ -429,6 +471,6 @@ class DevelopmentHomeRuns:
         except EndpointError as error:
             status, result = error.status, {"error": error.code}
         await self.mailbox(f"/operations/{operation}/reply", {"status": status, "body": result})
-        if status == 200 and message.get("read") == "/supervisor/status":
+        if status == 200 and "share" not in message and message.get("read") == "/supervisor/status":
             return str(message["grant"])
         return None
