@@ -3322,13 +3322,18 @@ class ServingComposer:
                 if isinstance(node, RegionNode):
                     scan(node.body, path + "/")
                     continue
+                arms = _provider_arms(
+                    topology.get(node.node_type, ()), preferred_worker, remote_names
+                )
+                for arm in arms:
+                    worker = arm.owner_worker
+                    if arm.remote is None or not isinstance(worker, RemoteWorker):
+                        continue
+                    for asset in worker.declared_assets:
+                        if node.node_type in asset.nodes and asset.need.kind.startswith("model/"):
+                            requirements.setdefault(arm.remote, (worker, set()))[1].add(asset.id)
                 if node.node_type not in provider_nodes:
                     continue
-                arms = _provider_arms(
-                    topology.get(node.node_type, ()),
-                    preferred_worker,
-                    remote_names,
-                )
                 provider_value = node.inputs.get("provider")
                 if isinstance(provider_value, TypedLiteral):
                     provider_value = provider_value.value
@@ -3387,21 +3392,6 @@ class ServingComposer:
             remote_names=remote_names,
         )
 
-        def intrinsic(current: Graph) -> None:
-            for node in current.nodes.values():
-                if isinstance(node, RegionNode):
-                    intrinsic(node.body)
-                    continue
-                # Dispatch preparation reaches every arm before per-node selection.
-                for arm in topology.get(node.node_type, ()):
-                    worker = arm.owner_worker
-                    if arm.remote is None or not isinstance(worker, RemoteWorker):
-                        continue
-                    for asset in worker.declared_assets:
-                        if node.node_type in asset.nodes and asset.need.kind.startswith("model/"):
-                            requirements.setdefault(arm.remote, (worker, set()))[1].add(asset.id)
-
-        intrinsic(graph)
         return [
             asset.need.to_wire()
             for worker, asset_ids in requirements.values()
@@ -3439,13 +3429,10 @@ class ServingComposer:
             selected_digests.update(
                 asset.need.digest for asset in worker.declared_assets if asset.id in asset_ids
             )
-            plan.extend(
-                await worker.preflight_provider_assets(
-                    sorted(asset_ids),
-                    consented,
-                    hinted_sources,
-                )
-            )
+            for entry in await worker.preflight_provider_assets(
+                sorted(asset_ids), consented, hinted_sources
+            ):
+                plan.append({**entry, "worker": remote_name})
         return frozenset(selected_digests), plan
 
     async def _plan_execution(
@@ -4177,6 +4164,10 @@ class ServingComposer:
                         else tuple(sorted(spec.nodes or ()))
                     ),
                     device_qualifiers=(f"@{spec.name}",),
+                    gpu_count=record.worker.lease_capabilities.gpu_count if record else 0,
+                    resident_models=record.worker.resident_models if record else None,
+                    held_assets=record.worker.held_assets if record else None,
+                    preflight_inputs=record.worker.preflight_inputs if record else None,
                     machine_id=record.worker.machine_id if record is not None else None,
                     last_machine_id=record.worker.last_machine_id if record is not None else None,
                     approve=record.worker.approve_machine if record is not None else None,
@@ -5857,6 +5848,7 @@ class ServingComposer:
             telemetry=self._telemetry,
             asset_endpoint=self._remote_asset_endpoint,
             asset_endpoint_token=self._remote_asset_token,
+            require_transfer_review=True,
             value_store=self._remote_value_store,
             soft_handles=True,
             tls_ca_file=spec.tls_ca_file,

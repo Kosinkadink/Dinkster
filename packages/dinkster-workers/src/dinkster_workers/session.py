@@ -773,6 +773,18 @@ class BoundarySession:
         qualifier = None if self._device_map is None else self._device_map.qualifier
         return {"mapping": mapping, "qualifier": qualifier}
 
+    def resident_models(self) -> frozenset[str]:
+        relay = self._relay
+        if not relay or not self._alive:
+            return frozenset()
+        return frozenset(
+            key
+            for name in self._memory_consumers or ()
+            for item in relay.details(name)
+            if any(size and device != "disk" for device, size in item.bytes_by_residency.items())
+            for key in (item.item_id, item.display_name)
+        )
+
     async def full_release(
         self,
         request_id: str,
