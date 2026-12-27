@@ -1,0 +1,13 @@
+[pack]
+name = "local"
+version = "0.0.1"
+engine = ">=0.0.23,<0.1"
+publisher = "dinkster"
+namespaces = ["local.replay", "dinkster.video"]
+type-namespaces = ["INTERP_MODEL", "OPTICAL_FLOW"]
+[pack.contracts]
+host = "dinkster-pack-host/1"
+api = "dinkster-api/v1"
+[pack.entry]
+nodes = "export_fixture:NODES"
+types = "export_fixture:register_types"
