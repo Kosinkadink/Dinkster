@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
-import math
 import re
 import secrets
 from dataclasses import dataclass, field
@@ -14,6 +12,7 @@ from uuid import UUID
 from dinkster_server.routes.identity import RemoteProjectsBody
 
 from .account import AccountError, AccountSession
+from .workflow_overview import OVERVIEW_FORMAT
 
 
 @dataclass(frozen=True)
@@ -46,35 +45,6 @@ def _text(value: object) -> str:
     if not isinstance(value, str) or not value or len(value) > 2048:
         raise AccountError("Invalid Home field")
     return value
-
-
-def _overview(data: bytes) -> dict[str, object]:
-    """Only inert root geometry crosses the renderer boundary. No values or schemas."""
-    try:
-        doc = json.loads(data)
-        root = doc["root"]
-        graph = doc["graphs"][root]
-        view = doc["view"]["graphs"][root]["nodes"]
-        nodes = []
-        indices: dict[str, int] = {}
-        for key, node in graph["nodes"].items():
-            position = view[key]["position"]
-            x, y = position["x"], position["y"]
-            if not all(
-                type(n) in (int, float) and math.isfinite(n) and abs(n) <= 1e7 for n in (x, y)
-            ):
-                raise ValueError
-            indices[key] = len(nodes)
-            nodes.append({"label": _text(node["type"]), "x": x, "y": y})
-        links = [
-            {"from": indices[link["from"]["node"]], "to": indices[link["to"]["node"]]}
-            for link in graph["links"].values()
-        ]
-        if not nodes:
-            raise ValueError
-        return {"nodes": nodes, "links": links}
-    except (KeyError, AttributeError, TypeError, ValueError, OverflowError, RecursionError):
-        raise AccountError("Unsupported workflow overview") from None
 
 
 class RemoteProjects:
@@ -134,7 +104,12 @@ class RemoteProjects:
                         key = _text(item.get("handle"))
                         selected = item.get("selected") is True and key != "offline"
                         inspection = None
-                        if selected and isinstance(offer, dict) and offer.get("handle") == key:
+                        if (
+                            selected
+                            and isinstance(offer, dict)
+                            and offer.get("handle") == key
+                            and offer.get("format") == OVERVIEW_FORMAT
+                        ):
                             version = offer.get("revision")
                             if (
                                 not isinstance(version, int)
@@ -205,7 +180,7 @@ class RemoteProjects:
             await self.homes(choice.enrollment)
             if self.choices.get(choice.handle) is not choice:
                 raise AccountError("Workflow changed")
-            return _overview(data)
+            return data
         if body.operation == "openOriginal":
             cursor = choice.listed.get((_text(body.id), _text(body.uid)))
         elif body.operation == "listProjects":

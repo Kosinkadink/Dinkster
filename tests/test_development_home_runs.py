@@ -1,6 +1,7 @@
 """The selected Home, not the relay, binds remote project requests."""
 
 import asyncio
+import base64
 import json
 import threading
 from contextlib import AsyncExitStack
@@ -11,6 +12,7 @@ from typing import cast
 import aiohttp
 import pytest
 from aiohttp.test_utils import TestServer
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from dinkster_assets import AssetVault, LibraryStore, digest_bytes
 from dinkster_library import LibraryClient
 from dinkster_library._workflows import WORKFLOW_MEDIA_TYPE
@@ -34,6 +36,7 @@ from dinkster.development_home_workflow import (
     OwnerSelection,
     read_selected_workflow,
 )
+from dinkster.workflow_overview import decode_overview, project_overview
 from tests.async_scenarios import run_scenario
 from tests.platform_support import symlink_or_skip
 from tests.test_history import SCHEMAS, make_engine
@@ -195,6 +198,26 @@ def test_inventory_uses_live_home_selection_and_project_grants(
     run_scenario(scenario())
 
 
+def test_overview_refuses_partial_or_non_geometry_payloads() -> None:
+    nodes = {str(i): {"type": "a" * 1900} for i in range(4)}
+    positions = {key: {"position": {"x": 1, "y": 2}} for key in nodes}
+    document = {
+        "root": "r",
+        "graphs": {"r": {"nodes": nodes, "links": {}}},
+        "view": {"graphs": {"r": {"nodes": positions}}},
+    }
+    with pytest.raises(ValueError):
+        project_overview(json.dumps(document).encode())
+    nodes["0"]["type"] = "short"
+    view = decode_overview(project_overview(json.dumps(document).encode()))
+    assert len(cast(list, view["nodes"])) == 4
+    del positions["2"]
+    with pytest.raises(ValueError):
+        project_overview(json.dumps(document).encode())
+    with pytest.raises(ValueError):
+        decode_overview(json.dumps({**view, "prompt": "private"}).encode())
+
+
 @pytest.mark.parametrize("studio", [0, 1], ids=["first", "second"])
 def test_owner_selected_original(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, studio: int
@@ -208,7 +231,12 @@ def test_owner_selected_original(
         {
             "format": "dinkster-workflow",
             "formatVersion": 1,
-            "graphs": {"root": {"nodes": {}}},
+            "root": "root",
+            "graphs": {
+                "root": {"nodes": {"private": {"type": "#nested"}}, "links": {}},
+                "nested": {"prompt": "private" * 1100},
+            },
+            "view": {"graphs": {"root": {"nodes": {"private": {"position": {"x": -8, "y": 5}}}}}},
             "title": selected.name,
             "image": digest_bytes(media),
         }
@@ -309,7 +337,14 @@ def test_owner_selected_original(
             transfer = await reader.deliver(request)
             assert "key" not in transfer
             confirmation = {**request, "confirm": transfer["stamp"]}
-            assert "key" in await reader.deliver(confirmation)
+            release_key = await reader.deliver(confirmation)
+            sealed = base64.b64decode(str(transfer["document"]))
+            key = bytes.fromhex(str(release_key["key"]))
+            plain = AESGCM(key).decrypt(sealed[:12], sealed[12:], str(transfer["stamp"]).encode())
+            assert json.loads(plain) == {
+                "nodes": [{"label": "Subgraph", "x": -8, "y": 5}],
+                "links": [],
+            }
             with pytest.raises(EndpointError):
                 await reader.deliver(confirmation)
             transfer = await reader.deliver(request)

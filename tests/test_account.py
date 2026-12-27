@@ -479,6 +479,7 @@ def test_remote_project_choices_follow_live_browser_home_and_uid(identity, tmp_p
         "record": "b" * 32,
         "revision": 1,
         "generation": "private",
+        "format": "root-overview-v1",
     }
     enrollments = [PROJECT, "00000000-0000-0000-0000-000000000002"]
 
@@ -538,6 +539,11 @@ def test_remote_project_choices_follow_live_browser_home_and_uid(identity, tmp_p
             assert await (await request("checkInspection", handle=first)).json() == {
                 "current": True
             }
+            del offer["format"]
+            assert (await request("inspectWorkflow", handle=first)).status == 409
+            offer["format"] = "root-overview-v1"
+            homes = (await (await request("listHomes")).json())["homes"]
+            first, second = (home["handle"] for home in homes)
             for change in ({"revision": 2}, {"record": "c" * 32}, {"generation": "reselected"}):
                 offer.update(change)
                 assert (await request("checkInspection", handle=second)).status == 409

@@ -362,12 +362,13 @@ class AccountSession:
         uid: str,
         record: str,
         revision: int,
-    ) -> bytes:
-        """Read one owner-selected document without exposing either exchange to the editor."""
+    ) -> dict[str, object]:
+        """Read only the owner-selected root overview, never an editor document."""
         from cryptography.exceptions import InvalidTag
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
         from .development_home_runs import WORKFLOW_READ, loopback_origin
+        from .workflow_overview import MAX_OVERVIEW, decode_overview
 
         loopback_origin(self.services.identity_base)
         if self.authenticated_identity() != (session, subject):
@@ -391,7 +392,7 @@ class AccountSession:
         stamp = _text(first, "stamp")
         try:
             sealed = base64.b64decode(_text(first, "document"), validate=True)
-            if len(stamp) != 32 or not 28 < len(sealed) <= 7168 + 28:
+            if len(stamp) != 32 or not 28 < len(sealed) <= MAX_OVERVIEW + 28:
                 raise ValueError
             last = self._request(
                 path, token=token, document={**request, "confirm": stamp}, timeout=30
@@ -403,7 +404,7 @@ class AccountSession:
             ):
                 raise ValueError
             key = bytes.fromhex(_text(last, "key"))
-            return AESGCM(key).decrypt(sealed[:12], sealed[12:], stamp.encode())
+            return decode_overview(AESGCM(key).decrypt(sealed[:12], sealed[12:], stamp.encode()))
         except (InvalidTag, ValueError):
             raise AccountError("Workflow unavailable") from None
 
