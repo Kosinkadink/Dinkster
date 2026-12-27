@@ -133,8 +133,11 @@ Home accepts only plain root nodes with scalar inputs and direct links matching
 the saved record. Subgraphs, custom lowering and additional node fields are
 unsupported. Admission and dispatch both check the live selection and grants.
 
-For the owner's own runs Desktop uses a separate opaque run choice, receives only job keys and state,
-and can look up a lost admission response without repeating the submission.
+Desktop receives job keys and state on submission. The signed-in owner can
+look up a lost admission response without repeating the submission. After
+rechecking access, completed lookups can include registry-approved scalar
+values from the selected targets (up to 7168 JSON bytes total). A virtual file
+reference is text only. File bytes and the saved workflow stay on Home.
 The durable QA relay receives the record and revision with an opaque run
 handle. Home compiles the saved graph locally. This is not production hosting.
 
