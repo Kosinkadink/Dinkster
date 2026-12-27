@@ -410,6 +410,10 @@ class DevelopmentHomeRuns:
                 status, result = 200, await workflow.deliver(message)
             elif "read" in message:
                 status, result = 200, await self.read(message)
+                if message["read"] == "/supervisor/status" and workflow and workflow.relay is self:
+                    offer = await workflow.offer(message.get("grant"))
+                    if offer:
+                        result["inspection"] = offer
             else:
                 status, result = 202, await self.submit(operation, message)
         except EndpointError as error:

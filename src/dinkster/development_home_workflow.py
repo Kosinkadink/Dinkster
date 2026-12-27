@@ -55,7 +55,35 @@ class DevelopmentWorkflow:
         token = secrets.token_hex(32) if selection else ""
         self._pending = None
         self._binding = (selection, token)
+        self._generation = secrets.token_hex(32)
         return token
+
+    async def offer(self, grant: object) -> dict[str, object] | None:
+        """Advertise only the chosen record to its grant, never the listener token."""
+        binding = self._binding
+        permit, _ = binding
+        if not permit or grant != permit.grant:
+            return None
+        try:
+            if (
+                permit.account != self.relay.subject
+                or permit.home != self.relay.home.home_id
+                or not await asyncio.to_thread(self._matches, permit)
+                or self._binding is not binding
+                or permit.installation not in self.relay.authorized_installations()
+                or not self.relay.principal().allows_in("project:" + permit.uid, "assets:read")
+            ):
+                return None
+        except (LibraryError, OSError, ValueError, EndpointError):
+            return None
+        return {
+            "handle": permit.handle,
+            "project": permit.project,
+            "uid": permit.uid,
+            "record": permit.record,
+            "revision": permit.revision,
+            "generation": self._generation,
+        }
 
     async def deliver(self, message: dict[str, object]) -> dict[str, object]:
         binding = self._binding

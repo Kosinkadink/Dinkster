@@ -472,6 +472,14 @@ def test_remote_project_choices_follow_live_browser_home_and_uid(identity, tmp_p
     started, release = threading.Event(), threading.Event()
     release.set()
     uid, revision = "original", "read-1"
+    offer = {
+        "handle": "a" * 64,
+        "project": "film",
+        "uid": uid,
+        "record": "b" * 32,
+        "revision": 1,
+        "generation": "private",
+    }
     enrollments = [PROJECT, "00000000-0000-0000-0000-000000000002"]
 
     def remote(path):
@@ -485,6 +493,7 @@ def test_remote_project_choices_follow_live_browser_home_and_uid(identity, tmp_p
         if path.endswith("/supervisor/status"):
             return {
                 "readRevision": revision,
+                "inspection": offer,
                 "installations": [
                     {"handle": "a" * 64, "name": "Desk", "selected": True, "root": "/private"}
                 ],
@@ -525,6 +534,13 @@ def test_remote_project_choices_follow_live_browser_home_and_uid(identity, tmp_p
             homes = (await (await request("listHomes")).json())["homes"]
             first, second = (home["handle"] for home in homes)
             assert first != second and PROJECT not in str(homes) and "/private" not in str(homes)
+            assert homes[0]["inspectionProject"] == "film" and offer["record"] not in str(homes)
+            for change in ({"revision": 2}, {"record": "c" * 32}, {"generation": "reselected"}):
+                offer.update(change)
+                assert (await request("inspectWorkflow", handle=first)).status == 409
+                homes = (await (await request("listHomes")).json())["homes"]
+                assert first != homes[0]["handle"]
+                first, second = (home["handle"] for home in homes)
             page = await (await request("listProjects", handle=first)).json()
             cursor = page["cursor"]
             assert cursor and cursor != "art"
