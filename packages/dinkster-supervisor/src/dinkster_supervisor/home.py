@@ -728,7 +728,7 @@ async def start_managed_engine(
     ]
     context = installation_context(target.root)
     command = (
-        [sys.executable, "-I", "-m", "dinkster_supervisor.environment", *arguments]
+        [sys.executable, "-I", "-B", "-m", "dinkster_supervisor.environment", *arguments]
         if context is None
         else context.environment_command(*arguments)
     )
@@ -2872,7 +2872,7 @@ def ensure_running(
     if status is None:
         home = dinkster_home()
         home.mkdir(parents=True, exist_ok=True)
-        command = [sys.executable, "-m", "dinkster_supervisor.home", "--port", str(port)]
+        command = [sys.executable, "-B", "-m", "dinkster_supervisor.home", "--port", str(port)]
         if frontend_root is not None:
             command += ["--frontend-root", str(frontend_root)]
         if frontend_dev is not None:

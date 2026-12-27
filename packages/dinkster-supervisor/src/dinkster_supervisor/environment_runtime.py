@@ -507,6 +507,7 @@ def _start_engine(
 
     command = [
         sys.executable,
+        "-B",
         "-m",
         "dinkster_supervisor.supervisor",
         f"--instance={instance}",

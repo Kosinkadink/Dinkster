@@ -1619,7 +1619,8 @@ def override_supervisor(monkeypatch: pytest.MonkeyPatch, script: str) -> None:
         from dinkster_supervisor.macos_process_family import launch_supervisor
 
         def launch_job(command, *args):
-            launch_supervisor([command[0], "-c", script, *command[3:]], *args)
+            command[command.index("-m") : command.index("-m") + 2] = ["-c", script]
+            launch_supervisor(command, *args)
 
         monkeypatch.setattr(
             "dinkster_supervisor.macos_process_family.launch_supervisor", launch_job
@@ -1628,8 +1629,8 @@ def override_supervisor(monkeypatch: pytest.MonkeyPatch, script: str) -> None:
         popen = subprocess.Popen
 
         def launch(command, **kwargs):
-            if command[1:3] == ["-m", "dinkster_supervisor.supervisor"]:
-                command = [command[0], "-c", script, *command[3:]]
+            if "dinkster_supervisor.supervisor" in command:
+                command[command.index("-m") : command.index("-m") + 2] = ["-c", script]
             return popen(command, **kwargs)
 
         monkeypatch.setattr(subprocess, "Popen", launch)
@@ -2413,7 +2414,7 @@ def test_sigterm_stops_managed_engine_and_allows_restart(
 
         def launch(command, **kwargs):
             process = original_popen(command, **kwargs)
-            if command[1:3] == ["-m", "dinkster_supervisor.supervisor"]:
+            if "dinkster_supervisor.supervisor" in command:
                 supervisors.append(process)
             return process
 

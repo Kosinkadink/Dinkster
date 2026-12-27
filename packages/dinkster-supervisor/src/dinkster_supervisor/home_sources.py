@@ -200,6 +200,7 @@ async def git_refs(address: str) -> web.Response:
     process = await asyncio.create_subprocess_exec(
         sys.executable,
         "-I",
+        "-B",
         "-c",
         "import json,sys; from dinkster_supervisor.git_sources import git_refs; "
         "print(json.dumps(git_refs(sys.argv[1], symbolic=True)))",

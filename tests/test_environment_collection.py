@@ -522,7 +522,8 @@ def test_supervisor_stop_proves_blocked_import_worker_exit_before_collection(
     def no_periodic_maintenance(command, **kwargs):
         if "dinkster_supervisor.supervisor" not in command:
             return launch(command, **kwargs)
-        return launch([command[0], "-c", script, *command[3:]], **kwargs)
+        command[command.index("-m") : command.index("-m") + 2] = ["-c", script]
+        return launch(command, **kwargs)
 
     monkeypatch.setattr(runtime.subprocess, "Popen", no_periodic_maintenance)
     protected = {
@@ -733,7 +734,8 @@ def test_failed_owned_family_cleanup_cannot_make_generation_collectible(
     def launch(command, **kwargs):
         if "dinkster_supervisor.supervisor" not in command:
             return original(command, **kwargs)
-        process = original([command[0], "-c", script, *command[3:]], **kwargs)
+        command[command.index("-m") : command.index("-m") + 2] = ["-c", script]
+        process = original(command, **kwargs)
         processes.append(process)
         return process
 

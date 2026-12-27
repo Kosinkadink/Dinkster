@@ -68,6 +68,7 @@ async def environment_command(root: Path, *arguments: str) -> dict[str, object]:
     command = [
         sys.executable,
         "-I",
+        "-B",
         "-m",
         "dinkster_supervisor.environment",
         "--root",
