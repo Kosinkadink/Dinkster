@@ -229,6 +229,13 @@ class _PartnerRun:
             body = payload
         headers.update(extra_headers or {})
         if signed:
+            # Only the engine's operator selection can choose paid QA execution.
+            headers = {
+                name: value
+                for name, value in headers.items()
+                if name.lower() != "x-dinkster-partner-mode"
+            }
+            headers["X-Dinkster-Partner-Mode"] = self.services.partner_mode
             proof_payload = {
                 "iat": int(time.time()),
                 "method": method,

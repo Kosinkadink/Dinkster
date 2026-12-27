@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import time
@@ -15,6 +16,7 @@ from uuid import uuid4
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from dinkster_assets import digest_bytes
 from dinkster_caches import MemoryLRUCache
 from dinkster_engine import Engine
@@ -41,6 +43,53 @@ from dinkster.partner_run import PartnerRuns, _PartnerRun
 from dinkster.pending_run import PendingRunActions, PendingRunContext, PendingRunRequest
 from dinkster.services import Services
 from tests.async_scenarios import run_scenario
+
+
+@pytest.mark.parametrize(
+    ("environment", "selection", "expected"),
+    [("qa", "", "fake"), ("qa", "real", "real"), ("production", "", "real")],
+)
+def test_partner_mode_is_engine_selected_and_signed(
+    environment: str, selection: str, expected: str
+) -> None:
+    async def scenario() -> None:
+        def decode(value: str) -> bytes:
+            return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+
+        async def submit(request: web.Request) -> web.Response:
+            protected, payload, signature = request.headers["X-Dinkster-Run-Proof"].split(".")
+            Ed25519PublicKey.from_public_bytes(decode(run._public)).verify(
+                decode(signature), f"{protected}.{payload}".encode("ascii")
+            )
+            claims = json.loads(decode(payload))
+            assert request.headers.getall("X-Dinkster-Partner-Mode") == [expected]
+            assert claims["headers"]["x-dinkster-partner-mode"] == expected
+            assert claims["headers"]["idempotency-key"] == "original-invocation"
+            assert claims["body_sha256"] == hashlib.sha256(await request.read()).hexdigest()
+            return web.json_response({"accepted": True})
+
+        app = web.Application()
+        app.router.add_post("/v1/jobs", submit)
+        async with TestServer(app) as server:
+            base = str(server.make_url("")).rstrip("/")
+            run = _PartnerRun(
+                Services("test", base, base, base, "gateway", environment, partner_mode=selection),
+                str(uuid4()),
+                str(uuid4()),
+            )
+            run._token = "synthetic-authority"
+            run._expiry = int(time.time()) + 60
+            assert await run.gateway_request(
+                "POST",
+                "/v1/jobs",
+                {"prompt": "local fixture"},
+                headers={
+                    "x-Dinkster-Partner-Mode": "real" if expected == "fake" else "fake",
+                    "Idempotency-Key": "original-invocation",
+                },
+            ) == {"accepted": True}
+
+    run_scenario(scenario())
 
 
 @pytest.mark.parametrize(

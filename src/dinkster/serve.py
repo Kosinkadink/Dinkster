@@ -968,6 +968,12 @@ def main(argv: list[str] | None = None) -> None:
         help="hosted account and remote-node services (default: production)",
     )
     parser.add_argument(
+        "--remote-partner-mode",
+        choices=("fake", "real"),
+        default=os.environ.get(_REMOTE_PARTNER_MODE_ENV, "") or None,
+        help="operator partner mode (default: fake for QA, real for production)",
+    )
+    parser.add_argument(
         "--account-root",
         type=Path,
         default=os.environ.get("DINKSTER_ACCOUNT_ROOT"),
@@ -1605,9 +1611,12 @@ def _serve(
             catalog_base=args.remote_catalog_base,
             gateway_base=args.remote_gateway_base,
             machine_client_id=args.account_machine_client_id,
+            partner_mode=args.remote_partner_mode,
         )
     except ValueError as exc:
         parser.error(str(exc))
+    if partner_runs is not None:
+        partner_runs.services = services
     if args.generation is not None:
         if not args.generation.is_absolute():
             parser.error("--generation requires an absolute path")
@@ -1726,7 +1735,8 @@ def _serve(
         )
     except ValueError as exc:
         parser.error(f"DINKSTER_ATTENTION_POLICY: {exc}")
-    remote_partner_mode = os.environ.pop(_REMOTE_PARTNER_MODE_ENV, "")
+    os.environ.pop(_REMOTE_PARTNER_MODE_ENV, None)
+    remote_partner_mode = services.partner_mode
     remote_fake_outcome = os.environ.pop(_REMOTE_FAKE_OUTCOME_ENV, "")
     # The plain launcher inherits the host environment. Capture service
     # settings, then give them only to their owning PackSpec.

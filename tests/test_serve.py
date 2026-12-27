@@ -3804,7 +3804,7 @@ def test_sandboxed_serve_rotates_remote_bearer_without_exposing_private_credenti
         )
         helper.call("projects.register", id="unlinked")
     account = AccountSession(
-        resolve_services(identity_base=endpoint, catalog_base=endpoint),
+        resolve_services("qa", identity_base=endpoint, catalog_base=endpoint),
         home=credentials,
         install_root=install,
     )
@@ -3895,13 +3895,15 @@ def test_sandboxed_serve_rotates_remote_bearer_without_exposing_private_credenti
             "AccountSession.prepare_run = native\nAccountSession.finish_run = native\n"
             "AccountSession.refresh_runs = native\n"
             "original = serve._serve\n"
+            "manager = PartnerRuns(resolve_services(), refused)\n"
             "def selected(*args, **kwargs):\n"
-            "    return original(*args, **kwargs, "
-            "partner_runs=PartnerRuns(resolve_services(), refused))\n"
+            "    return original(*args, **kwargs, partner_runs=manager)\n"
             "serve._serve = selected\n"
             "original_account = serve.add_account_routes\n"
             "def account_routes(app, account):\n"
             "    assert account is not None\n"
+            "    assert manager.services.environment == 'qa'\n"
+            "    assert manager.services.partner_mode == 'fake'\n"
             "    assert not account.run_token_directory.exists()\n"
             "    original_account(app, account)\n"
             "serve.add_account_routes = account_routes\n"
@@ -3961,6 +3963,10 @@ def test_sandboxed_serve_rotates_remote_bearer_without_exposing_private_credenti
             *serve_command(port)[3:],
             "--library-root",
             str(published_library),
+            "--services",
+            "qa",
+            "--remote-partner-mode",
+            "fake",
             *extra,
             "--sandbox-packs",
             *(["--watch-packs"] if partner and source == "defaults" else []),
@@ -3977,7 +3983,7 @@ def test_sandboxed_serve_rotates_remote_bearer_without_exposing_private_credenti
             **os.environ,
             "HOME": str(tmp_path),
             "DINKSTER_HOME": str(credentials),
-            "DINKSTER_REMOTE_PARTNER_MODE": "fake",
+            "DINKSTER_REMOTE_PARTNER_MODE": "real",
             "DINKSTER_REMOTE_FAKE_OUTCOME": "slow",
             "DINKSTER_REMOTE_RUN_TOKEN_DIRECTORY": str(neighbor.parent),
             **({"DINKSTER_REMOTE_AUTH_TOKEN_FILE": str(token)} if partner else {}),
