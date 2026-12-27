@@ -349,6 +349,7 @@ from dinkster_values import (
     TypeRegistry,
     UnresolvablePayload,
     Value,
+    asset_type_id,
     iter_value_tree,
     list_children,
 )
@@ -3964,6 +3965,7 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Stream
             return _value_unavailable(410, "evicted", f"outputs of node {node_id!r} were evicted")
         value = held
 
+    video = value.type_id in (VIDEO_TYPE, asset_type_id(VIDEO_TYPE))
     playback = query.playback is not None
     if playback and (
         query.playback != "original-or-preview-v1"
@@ -4054,7 +4056,7 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Stream
         return _rendition_problem(400, "invalid_rendition_request", "offset requires a video frame")
 
     def unavailable(error: RenditionUnavailable) -> web.Response:
-        if value.type_id == VIDEO_TYPE and spec.kind == "preview":
+        if video and spec.kind == "preview":
             state.on_engine_event(
                 EngineEvent(
                     "node_event",
@@ -4115,7 +4117,7 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Stream
                     lambda digest=digest, library=library: library.asset_available(digest)
                 ):
                     available = False
-            if value.type_id == VIDEO_TYPE and library is not None and offer is not None:
+            if video and library is not None and offer is not None:
                 available = available and await run_owned_thread(
                     lambda library=library, offer=offer: library.store.result_source_available(
                         job.scope,
@@ -4125,10 +4127,10 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Stream
                     )
                 )
         except (web.HTTPException, EndpointError):
-            if value.type_id == VIDEO_TYPE:
+            if video:
                 await run_owned_thread(lambda: state.inspection.retire(inspection_ownership))
             raise
-        if not available and value.type_id == VIDEO_TYPE:
+        if not available and video:
             await run_owned_thread(lambda: state.inspection.retire(inspection_ownership))
         return available
 
@@ -4196,7 +4198,7 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Stream
         )
 
     async def _render_value() -> Rendition:
-        if value.type_id != VIDEO_TYPE:
+        if not video:
             return await _produce_value()
 
         if spec.kind == "frame":
@@ -4330,7 +4332,7 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Stream
     except RenditionUnavailable as error:
         return unavailable(error)
     except (AssetError, InvalidDocument):
-        if value.type_id == VIDEO_TYPE:
+        if video:
             await run_owned_thread(lambda: state.inspection.retire(inspection_ownership))
         return _rendition_problem(404, "rendition_unavailable", "rendition source is unavailable")
     except _ResidentValueGone:
@@ -4346,7 +4348,7 @@ async def handle_value(request: web.Request, *, query: ValueQuery) -> web.Stream
         ) from None
     finally:
         admission.close()
-    if value.type_id == VIDEO_TYPE and not await sources_available():
+    if video and not await sources_available():
         return _rendition_problem(404, "rendition_unavailable", "rendition source is unavailable")
     if playback:
         from .video_stream import completed_video

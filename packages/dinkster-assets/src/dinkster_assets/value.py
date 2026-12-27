@@ -20,6 +20,7 @@ import json
 import os
 from collections.abc import Iterator, Mapping
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import cast
 
@@ -28,8 +29,11 @@ from dinkster_values import (
     ASSET_BASE_TYPE,
     GIBIBYTE,
     MEBIBYTE,
+    VIDEO_TYPE,
+    RenditionUnavailable,
     TypeRegistry,
     Value,
+    asset_type_id,
     bind_video_sources,
     decode_video,
     effective_video_facts,
@@ -191,6 +195,8 @@ def register_asset_type(
         coerce=coerce,
         asset_references_complete=type_id == ASSET_TYPE,
     )
+    if type_id == ASSET_TYPE:
+        _register_asset_video_renditions(registry, VIDEO_TYPE, resolver)
 
 
 def _publish_video_source(source: bytes | Path) -> AssetRef:
@@ -388,3 +394,31 @@ def register_video_value_type(
         version="pts-v1",
         limits={"maxEdge": FRAME_EDGE, "maxOutputFrames": 1},
     )
+    _register_asset_video_renditions(registry, type_id, resolver)
+
+
+def _register_asset_video_renditions(
+    registry: TypeRegistry, type_id: str, resolver: AssetResolver | None
+) -> None:
+    if ASSET_TYPE not in registry:
+        return
+
+    def render_asset(obj: object, *, kind: str) -> bytes:
+        try:
+            source = admit_video_source(bind_asset_reference(obj, resolver))
+        except ValueError as error:
+            raise RenditionUnavailable("asset is not an admitted video source") from error
+        return registry.render(registry.wrap(type_id, source), kind).data
+
+    # An asset stamp is not a probe or original-playback admission. Offer only
+    # bounded renditions, after the ordinary source validation has succeeded.
+    for spec in registry.renditions_of(type_id):
+        if spec.kind in ("preview", "poster"):
+            registry.register_rendition(
+                asset_type_id(type_id),
+                spec.kind,
+                mime=spec.mime,
+                render=partial(render_asset, kind=spec.kind),
+                version=spec.version,
+                limits=spec.limits,
+            )

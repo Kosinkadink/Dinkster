@@ -4150,6 +4150,109 @@ def test_value_playback_streams_only_exact_admitted_originals_and_rechecks_acces
     run_scenario(scenario())
 
 
+def test_typed_video_asset_previews_preserve_identity_and_recheck_access(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dinkster_assets import (
+        AssetRef,
+        AssetVault,
+        LibraryStore,
+        digest_bytes,
+        register_asset_type,
+    )
+    from dinkster_assets.value import register_video_value_type
+    from dinkster_server import ServerLibrary
+    from dinkster_values import VIDEO_TYPE, asset_type_id
+    from dinkster_values.video_probe import probe_video
+
+    from tests.test_video_runtime import _source
+
+    data = _source(patterned=True)
+    vault = AssetVault(tmp_path / "vault")
+    digest = digest_bytes(data)
+    with vault.writer(digest) as writer:
+        writer.write(data)
+        writer.commit()
+    library = ServerLibrary(vault, LibraryStore(tmp_path / "library"))
+    library.store.grant_asset("local", digest, data)
+    registry = TypeRegistry()
+    register_core_types(registry)
+    register_asset_type(registry, vault)
+    register_video_value_type(registry, VIDEO_TYPE, vault)
+    value = registry.wrap(
+        asset_type_id(VIDEO_TYPE), AssetRef(digest, "clip.mp4", len(data), resolver=vault)
+    )
+
+    def factory(on_event: EventListener) -> Engine:
+        return Engine(
+            schemas=SCHEMAS,
+            registry=registry,
+            worker=InProcessWorker(build_node_types(NODES), registry),
+            cache=MemoryLRUCache(),
+            on_event=on_event,
+        )
+
+    async def scenario() -> None:
+        client = TestClient(TestServer(create_app(factory, SCHEMAS, library=library)))
+        await client.start_server()
+        try:
+            await finish_job(client, echo_graph(), ["s"])
+            job = client.app[STATE_KEY].queue.get("c1", "j1")
+            assert job is not None and job.result is not None
+            job.result = replace(job.result, outputs={"s": {"out": value}})
+            discovery = await (await client.get(values_url("s"))).json()
+            assert discovery["descriptor"]["typeId"] == asset_type_id(VIDEO_TYPE)
+            assert discovery["descriptor"]["fingerprint"] == digest
+            assert "playback" not in discovery
+            assert {item["kind"] for item in discovery["renditions"]} == {"preview", "poster"}
+            for kind, mime in (("preview", "video/mp4"), ("poster", "image/png")):
+                url = values_url("s", rendition=kind + "/pts-v1")
+                response = await client.get(url)
+                assert response.status == 200
+                assert response.headers["X-Dinkster-Fingerprint"] == digest
+                assert response.content_type == mime
+                rendered = await response.read()
+                if kind == "preview":
+                    assert probe_video(rendered)["width"] == 64
+                else:
+                    assert rendered.startswith(b"\x89PNG\r\n\x1a\n")
+                repeated = await client.get(url)
+                assert repeated.status == 200 and await repeated.read() == rendered
+                with monkeypatch.context() as access:
+                    access.setattr(ServerLibrary, "asset_access", lambda *_args: "denied")
+                    denied = await client.get(url, headers={"If-None-Match": "*"})
+                    assert denied.status == 404
+            original = await client.get(values_url("s", rendition="original"))
+            assert original.status == 406
+            unqualified = await client.get(
+                values_url(
+                    "s",
+                    rendition="preview/pts-v1",
+                    playback="original-or-preview-v1",
+                    fingerprint=digest,
+                )
+            )
+            assert unqualified.status == 400
+            invalid = b"not video bytes"
+            invalid_digest = digest_bytes(invalid)
+            with vault.writer(invalid_digest) as writer:
+                writer.write(invalid)
+                writer.commit()
+            library.store.grant_asset("local", invalid_digest, invalid)
+            forged = registry.wrap(
+                asset_type_id(VIDEO_TYPE),
+                AssetRef(invalid_digest, "forged.mp4", len(invalid), resolver=vault),
+            )
+            job.result = replace(job.result, outputs={"s": {"out": forged}})
+            refused = await client.get(values_url("s", rendition="preview/pts-v1"))
+            assert refused.status == 404
+            assert (await refused.json())["reason"] == "rendition_unavailable"
+        finally:
+            await client.close()
+
+    run_scenario(scenario())
+
+
 def test_values_endpoint_curve_points_rendition_is_authoritative_and_bounded() -> None:
     async def scenario() -> None:
         client = await make_values_client()

@@ -730,7 +730,7 @@ class TypeRegistry:
         The first registration for a type becomes its default; at most one
         rendition per type may be the default, so a later ``default=True``
         raises rather than silently re-pointing clients."""
-        if type_id not in self._types:
+        if type_id not in self:
             raise KeyError(f"unregistered value type: {type_id}")
         if not kind:
             raise ValueError(f"{type_id}: rendition kind must be non-empty")
