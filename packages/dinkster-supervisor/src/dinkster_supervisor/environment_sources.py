@@ -1109,11 +1109,31 @@ def _retain_checkout(source: Path, checkout: Path, files: dict[str, str]) -> Non
         raise EnvironmentError("retained source checkout differs from its recorded identity")
 
 
+def _recorded_git_source(manifest: dict[str, Any]) -> str:
+    from urllib.parse import urlencode
+
+    from .git_sources import parse_git_source
+
+    origin = manifest["sources"]["engine"]
+    checkout = manifest["checkout"]
+    value = (
+        origin["url"]
+        + "#"
+        + urlencode({"ref": origin["commit"], "subdirectory": origin["subdirectory"]})
+    )
+    _, ref, _ = parse_git_source(value)
+    if (
+        not re.fullmatch(r"[0-9a-f]{40}", ref or "")
+        or ref != origin["commit"]
+        or source_identity(checkout["files"]) != checkout["identity"]
+    ):
+        raise EnvironmentError("Git recovery requires a recorded commit and source identity")
+    return value
+
+
 @contextmanager
 def recorded_source_checkout(manifest: dict[str, Any], store: Path) -> Generator[Path]:
     """Reuse captured code or fetch only the recorded commit, never its moving branch."""
-    from urllib.parse import urlencode
-
     from .git_sources import fetched_git_source
 
     checkout = object_path(store / "engines", source_identity(manifest)) / "checkout"
@@ -1123,17 +1143,9 @@ def recorded_source_checkout(manifest: dict[str, Any], store: Path) -> Generator
         yield checkout
         return
     origin = manifest["sources"]["engine"]
-    value = (
-        origin["url"]
-        + "#"
-        + urlencode(
-            {
-                "ref": origin["commit"],
-                "subdirectory": origin["subdirectory"],
-            }
-        )
-    )
-    with fetched_git_source(value, mirror=manifest["sources"].get("gitMirror")) as (
+    with fetched_git_source(
+        _recorded_git_source(manifest), mirror=manifest["sources"].get("gitMirror")
+    ) as (
         source,
         resolved,
     ):
@@ -1210,6 +1222,10 @@ def source_missing_inputs(
         return missing
     try:
         checkout = object_path(store / "engines", engine_id) / "checkout"
+        if not offline and not checkout.exists():
+            # Check the exact download identity without cloning during review.
+            _recorded_git_source(manifest)
+            return missing
         if not checkout.is_dir():
             raise EnvironmentError("recorded checkout is not retained")
         if source_files(checkout) != manifest["checkout"]["files"]:

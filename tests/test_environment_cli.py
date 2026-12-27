@@ -2088,19 +2088,19 @@ def test_source_engine_ref_update_and_exact_commit_rollback(
         repository = pygit2.Repository(git_server["root"] / "source.git")
         repository.references["refs/heads/engine"].set_target(changed)
         repository.free()
-        shutil.rmtree(
-            object_path(Path(fixture["store"]) / "engines", original_release) / "checkout"
-        )
-        code, result = _run(root, "rollback", "--yes")
-        assert code == 0 and result["status"] == "approval-required", result
-        assert result["restorePlan"]["exact"] is False
-        assert any(row["kind"] == "Git source" for row in result["restorePlan"]["missing"])
-        assert _run(root, "status")[1]["sources"]["engine"]["commit"] == str(changed)
         checkout = object_path(Path(fixture["store"]) / "engines", original_release) / "checkout"
+        shutil.rmtree(checkout)
+        before_review = len(git_server["requests"])
+        code, result = _run(root, "rollback", "--plan")
+        assert code == 0 and result["restorePlan"]["exact"], result
+        availability = result["restorePlan"]["availability"]
+        assert not availability["availableLocally"]
+        assert any(row["artifact"] == str(commit) for row in availability["downloadRequired"])
+        assert len(git_server["requests"]) == before_review
         assert not checkout.exists()
-        shutil.copytree(source, checkout)
         code, result = _run(root, "rollback", "--yes")
         assert code == 0, result
+        assert len(git_server["requests"]) > before_review
         assert _run(root, "status")[1]["sources"]["engine"]["commit"] == str(commit)
         current = result["current"]
         assert (
