@@ -95,7 +95,7 @@ def _describe(command: list[str], library: str) -> _Helper:
 
 
 def _runtime_helper(runtime: Path, library: str) -> _Helper:
-    return _describe([str(interpreter(runtime)), "-I", "-m", "dinkster_library"], library)
+    return _describe([str(interpreter(runtime)), "-I", "-B", "-m", "dinkster_library"], library)
 
 
 def _installed_helper(root: Path | None, library: str) -> _Helper:
@@ -113,7 +113,7 @@ def _installed_helper(root: Path | None, library: str) -> _Helper:
     command = (
         helper_command()
         if COMMAND_ENV in os.environ
-        else [sys.executable, "-I", "-m", "dinkster_library"]
+        else [sys.executable, "-I", "-B", "-m", "dinkster_library"]
     )
     return _describe(command, library)
 
