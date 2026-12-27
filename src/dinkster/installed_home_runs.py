@@ -86,10 +86,13 @@ class InstalledRuns:
             return
         home = InstalledHome(home_id, epoch, target, self.enrollment)
         approval: str | None = None
+        acl = read_text(self.acl)
 
         def authorize() -> Principal | None:
             try:
-                if approval is not None and read_text(self.approval) != approval:
+                if read_text(self.acl) != acl or (
+                    approval is not None and read_text(self.approval) != approval
+                ):
                     return None
                 return load_authenticator(self.acl).principal(record["subject"])
             except (ValueError, OSError):
