@@ -245,10 +245,12 @@ class DevelopmentHomeRuns:
             ):
                 raise EndpointError(409, "destination-changed", "Choose the installation again")
             rows = await self.resolve(message)
+            scopes = json.dumps(sorted(self.principal().grants)).encode()
             return {k: status[k] for k in ("role", "state", "homeId", "protocol")} | {
+                "readRevision": hmac.digest(self.handle_key, scopes, "sha256").hex(),
                 "installations": [
                     {k: row[k] for k in ("handle", "name", "selected")} for row in rows
-                ]
+                ],
             }
         await self.resolve(message)
         if path == "/api/environment":
