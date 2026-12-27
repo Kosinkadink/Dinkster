@@ -290,13 +290,26 @@ class AccountSession:
             return self._object("/homes", token=self._oauth(state))
 
     def development_home_request(
-        self, enrollment: UUID, path: str, document: Mapping[str, object] | None = None
+        self,
+        enrollment: UUID,
+        path: str,
+        document: Mapping[str, object] | None = None,
+        *,
+        project: str | None = None,
+        expected_project_uid: str | None = None,
     ) -> dict[str, object]:
         """Use only the selected Home's read and guarded submission routes."""
         from .development_home_runs import JOB_PATH, PROJECT_RUNS, loopback_origin
 
         loopback_origin(self.services.identity_base)
-        if document is None:
+        discovering = path == "/api/environment" and document is None
+        if discovering:
+            if not project or not expected_project_uid:
+                raise AccountError("Choose the project again")
+            path += "?" + urlencode(
+                {"project": project, "expectedProjectUid": expected_project_uid}
+            )
+        elif document is None:
             if path.startswith("/api/jobs/"):
                 path = unquote(path)
             if path.startswith("/api/projects?"):
@@ -306,7 +319,6 @@ class AccountSession:
                 path
                 not in {
                     "/supervisor/status",
-                    "/api/environment",
                     "/api/projects",
                 }
                 and not path.startswith("/api/projects?")
@@ -316,13 +328,19 @@ class AccountSession:
         elif path != PROJECT_RUNS:
             raise AccountError("Unsupported Home submission")
         with hold_lock(self.lock_path, timeout=20):
-            token = self._oauth(self._read())
+            state = self._read()
+            session = _text(state, "session_id")
+            token = self._oauth(state)
         # Sign-out must not wait for a Home to answer.
         result = self._request(
             f"/development/homes/{enrollment}{path}", token=token, document=document, timeout=30
         )
+        if not self.matches_session(session):
+            raise AccountError("The signed-in account changed")
         if not isinstance(result, dict):
             raise AccountError("Invalid Home reply")
+        if discovering and result.get("expectedProjectUid") != expected_project_uid:
+            raise AccountError("Choose the project again")
         return cast("dict[str, object]", result)
 
     def enroll_home(self, record: Mapping[str, str]) -> dict[str, object]:

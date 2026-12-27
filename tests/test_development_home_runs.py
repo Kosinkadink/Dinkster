@@ -55,7 +55,28 @@ def test_inventory_uses_live_home_selection_and_project_grants(
                     home.link.base_url = str(engine.make_url("/")).rstrip("/")
                     status = await relay.read({"read": "/supervisor/status"})
                     assert str(tmp_path) not in str(status)
-                    environment = await relay.read({"read": "/api/environment"})
+                    page = await relay.read({"read": "/api/projects"})
+                    assert isinstance(page["items"], list)
+                    assert [row["uid"] for row in page["items"]] == [project["uid"]]
+                    chosen = page["items"][0]
+                    discovery = {
+                        "read": "/api/environment",
+                        "project": chosen["id"],
+                        "expectedProjectUid": chosen["uid"],
+                    }
+                    library.call("projects.delete", id="visible", revision=project["revision"])
+                    replacement = library.call("projects.register", id="visible")["project"]
+                    assert isinstance(replacement, dict) and replacement["uid"] != chosen["uid"]
+                    new_scope = "project:" + replacement["uid"]
+                    person = Principal(
+                        "alice", {scope: person.grants[scope], new_scope: person.grants[scope]}
+                    )
+                    with pytest.raises(EndpointError) as changed:
+                        await relay.read(discovery)
+                    assert changed.value.status == 409
+                    discovery["expectedProjectUid"] = replacement["uid"]
+                    environment = await relay.read(discovery)
+                    assert environment["expectedProjectUid"] == replacement["uid"]
                     assert environment["runDestination"] == {
                         "homeId": home.home_id,
                         "selection": str(home.selection_epoch),
@@ -64,17 +85,20 @@ def test_inventory_uses_live_home_selection_and_project_grants(
                         "environmentId": "a" * 32,
                         "snapshot": "3",
                     }
+                    assert "open" not in status
+                    person = Principal("alice", {new_scope: frozenset({"assets:read"})})
                     page = await relay.read({"read": "/api/projects"})
                     assert isinstance(page["items"], list)
-                    assert [row["uid"] for row in page["items"]] == [project["uid"]]
-                    person = Principal("alice", {scope: frozenset({"assets:read"})})
+                    assert [row["uid"] for row in page["items"]] == [replacement["uid"]]
                     with pytest.raises(EndpointError) as denied:
-                        await relay.read({"read": "/api/projects"})
+                        await relay.read(discovery)
                     assert denied.value.status == 403
-                    person = Principal("alice", {scope: frozenset({"assets:read", "jobs:submit"})})
+                    person = Principal(
+                        "alice", {new_scope: frozenset({"assets:read", "jobs:submit"})}
+                    )
                     await home.stop_open()
                     with pytest.raises(EndpointError) as stale:
-                        await relay.read({"read": "/api/environment"})
+                        await relay.read(discovery)
                     assert stale.value.status == 409
         await home.close()
 
