@@ -1,0 +1,626 @@
+"""Partner consent cannot keep cancelled queue work or shutdown alive."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import json
+import time
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
+from uuid import uuid4
+
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from dinkster_assets import digest_bytes
+from dinkster_caches import MemoryLRUCache
+from dinkster_engine import Engine
+from dinkster_graph import Graph, GraphNode, Link
+from dinkster_protocol import Invocation
+from dinkster_schema import (
+    Input,
+    Node,
+    NodeSchema,
+    Output,
+    TypeExpr,
+    build_node_types,
+    build_schemas,
+)
+from dinkster_server.journal import JournalStore
+from dinkster_server.partner_runs import partner_call_plan
+from dinkster_server.queue import Job, JobQueue
+from dinkster_values import CORE_STRING, TypeRegistry, register_core_types
+from dinkster_workers import InProcessWorker
+
+from dinkster.account import AccountError
+from dinkster.partner_operations import BoundPartnerOperation
+from dinkster.partner_run import PartnerRuns, _PartnerRun
+from dinkster.pending_run import PendingRunActions, PendingRunContext, PendingRunRequest
+from dinkster.services import Services
+from tests.async_scenarios import run_scenario
+
+
+@pytest.mark.parametrize(
+    ("environment", "selection", "expected"),
+    [("qa", "", "fake"), ("qa", "real", "real"), ("production", "", "real")],
+)
+def test_partner_mode_is_engine_selected_and_signed(
+    environment: str, selection: str, expected: str
+) -> None:
+    async def scenario() -> None:
+        def decode(value: str) -> bytes:
+            return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+
+        async def submit(request: web.Request) -> web.Response:
+            protected, payload, signature = request.headers["X-Dinkster-Run-Proof"].split(".")
+            Ed25519PublicKey.from_public_bytes(decode(run._public)).verify(
+                decode(signature), f"{protected}.{payload}".encode("ascii")
+            )
+            claims = json.loads(decode(payload))
+            assert request.headers.getall("X-Dinkster-Partner-Mode") == [expected]
+            assert claims["headers"]["x-dinkster-partner-mode"] == expected
+            assert claims["headers"]["idempotency-key"] == "original-invocation"
+            assert claims["body_sha256"] == hashlib.sha256(await request.read()).hexdigest()
+            return web.json_response({"accepted": True})
+
+        app = web.Application()
+        app.router.add_post("/v1/jobs", submit)
+        async with TestServer(app) as server:
+            base = str(server.make_url("")).rstrip("/")
+            run = _PartnerRun(
+                Services("test", base, base, base, "gateway", environment, partner_mode=selection),
+                str(uuid4()),
+                str(uuid4()),
+            )
+            run._token = "synthetic-authority"
+            run._expiry = int(time.time()) + 60
+            assert await run.gateway_request(
+                "POST",
+                "/v1/jobs",
+                {"prompt": "local fixture"},
+                headers={
+                    "x-Dinkster-Partner-Mode": "real" if expected == "fake" else "fake",
+                    "Idempotency-Key": "original-invocation",
+                },
+            ) == {"accepted": True}
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize(
+    ("node_type", "default_resolution", "selected_resolution"),
+    [
+        ("dinkster.remote.nanobanana3.image", "1K", "2K"),
+        ("dinkster.remote.kling45.video", "480p", "1080p"),
+        ("dinkster.remote.seedance26.video", "720p", "4K"),
+    ],
+)
+def test_paid_generation_admission_pins_resolution_and_refuses_executed_selectors(
+    node_type: str, default_resolution: str, selected_resolution: str
+) -> None:
+    text = TypeExpr.concrete(CORE_STRING)
+    schema = NodeSchema(
+        node_type,
+        version=1,
+        body=(
+            Input("resolution", text, default=default_resolution, required=False),
+            Output("video", text),
+        ),
+        io_bound=True,
+        idempotent=False,
+    )
+    source = NodeSchema("test.resolution", body=(Output("value", text),))
+    schemas = {schema.node_type: schema, source.node_type: source}
+    graph = Graph({"video": GraphNode(schema.node_type, {"resolution": selected_resolution})})
+    plan = partner_call_plan(graph, ["video"], schemas)
+    assert plan == {
+        "calls": [
+            {
+                "id": hashlib.sha256(b"video").hexdigest(),
+                "path": "video",
+                "nodeType": schema.node_type,
+                "schemaVersion": 1,
+                "inputs": {"resolution": selected_resolution},
+                "providedInputs": {},
+                "maxInvocations": 1,
+            }
+        ],
+        "problems": [],
+    }
+    default = partner_call_plan(Graph({"video": GraphNode(schema.node_type)}), ["video"], schemas)
+    assert cast(list[dict[str, object]], default["calls"])[0]["inputs"] == {
+        "resolution": default_resolution
+    }
+    graph = Graph(
+        {
+            "resolution": GraphNode(source.node_type),
+            "video": GraphNode(schema.node_type, {"resolution": Link("resolution", "value")}),
+        }
+    )
+    assert partner_call_plan(graph, ["video"], schemas) == {
+        "calls": [],
+        "problems": [
+            {"code": "partner-executed-selector", "nodeId": "video", "inputId": "resolution"}
+        ],
+    }
+    unknown = NodeSchema("dinkster.remote.unknown", body=(Output("value", text),))
+    assert partner_call_plan(
+        Graph({"other": GraphNode(unknown.node_type)}), ["other"], {unknown.node_type: unknown}
+    ) == {
+        "calls": [],
+        "problems": [{"code": "partner-unsupported-operation", "nodeId": "other", "inputId": ""}],
+    }
+
+
+def test_partner_media_is_private_and_reads_only_owned_verified_bytes() -> None:
+    async def scenario() -> None:
+        job_id = str(uuid4())
+        content = b"owned-media"
+        digest = digest_bytes(content)
+        downloads: list[str] = []
+
+        async def download(request: web.Request) -> web.Response:
+            assert "Authorization" not in request.headers and "Cookie" not in request.headers
+            assert request.query["signature"] == "private-canary"
+            downloads.append(request.path)
+            return web.Response(body=content)
+
+        app = web.Application()
+        app.router.add_get("/v1/downloads/{job}/{output}", download)
+        async with TestServer(app) as server:
+            base = str(server.make_url("")).rstrip("/")
+            descriptor = {
+                "digest": digest,
+                "size": len(content),
+                "mediaType": "image/png",
+                "downloadUrl": f"{base}/v1/downloads/{job_id}/images.0?signature=private-canary",
+                "expiresAt": "private-expiry",
+                "signature": "private-canary",
+                "extra": {"url": "private-canary"},
+                "width": 7,
+            }
+
+            async def gateway_request(*args: object, **kwargs: object) -> object:
+                return {
+                    "job": {
+                        "jobId": job_id,
+                        "previews": [descriptor],
+                        "outputs": {"nested": [{"image": descriptor}]},
+                    }
+                }
+
+            run = cast(
+                _PartnerRun,
+                SimpleNamespace(
+                    run_id=str(uuid4()),
+                    services=Services("test", base, base, base, "gateway"),
+                    require_live=lambda: None,
+                    gateway_request=gateway_request,
+                    _manifest={"steps": [{"id": "step", "schema_signature": "schema"}]},
+                ),
+            )
+            schema = NodeSchema("dinkster.remote.image")
+            invocation = Invocation("invocation", "image", schema.node_type, {}, schema)
+            operation = BoundPartnerOperation(run, invocation, "step")
+            request = {
+                "gateway": base,
+                "submission": {
+                    "nodeType": schema.node_type,
+                    "schemaVersion": schema.version,
+                    "schemaSignature": "schema",
+                    "inputs": {},
+                    "routing": {"mode": "pooled"},
+                    "resultDelivery": "client",
+                },
+            }
+            reply, _ = await operation("submit", request)
+            safe = {"digest": digest, "size": len(content), "mediaType": "image/png", "width": 7}
+            assert reply == {
+                "job": {
+                    "jobId": job_id,
+                    "previews": [safe],
+                    "outputs": {"nested": [{"image": safe}]},
+                }
+            }
+            assert "private-canary" not in json.dumps(reply)
+            read = {"gateway": base, "digest": digest, "offset": 2}
+            metadata, data = await operation("read", read)
+            assert metadata == {"size": len(content)} and data == content[2:]
+            with pytest.raises(AccountError, match="no owned"):
+                await operation("read", {**read, "digest": digest_bytes(b"other-invocation")})
+            with pytest.raises(AccountError, match="offset"):
+                await operation("read", {**read, "offset": len(content) + 1})
+            assert len(downloads) == 1
+            for changes in (
+                {"downloadUrl": f"{base}/v1/downloads/{uuid4()}/images.0"},
+                {"downloadUrl": f"{base}/v1/downloads/{job_id}/%2e%2e"},
+                {"downloadUrl": "https://other.example/private"},
+                {"digest": "invalid"},
+                {"size": True},
+                {"size": -1},
+                {"size": len(content) + 1},
+            ):
+                previous = dict(descriptor)
+                descriptor.update(changes)
+                with pytest.raises(AccountError):
+                    await operation("poll", {"gateway": base, "jobId": job_id})
+                descriptor.clear()
+                descriptor.update(previous)
+            descriptor["digest"] = digest_bytes(b"wrong-content")
+            await operation("poll", {"gateway": base, "jobId": job_id})
+            with pytest.raises(AccountError, match="does not match"):
+                await operation("read", {**read, "digest": descriptor["digest"]})
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize(
+    "delivery",
+    [
+        "late",
+        "unrelated",
+        "unrelated-timely",
+        "cancelled",
+        "cancelled-unrelated",
+        "expired",
+        "crossing",
+        "ambiguous",
+        "timely",
+        "acknowledged",
+        "ack-lost",
+        "ack-mismatch",
+        "ack-cancelled",
+        "ack-stale",
+        "ack-historical",
+        "ack-past-pending",
+    ],
+)
+def test_pending_return_cutoff_prevents_preparation_and_preserves_revocation(
+    tmp_path: Path, delivery: str
+) -> None:
+    async def scenario() -> None:
+        now = 100.0
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        registered: list[str] = []
+        gateway_ended: list[str] = []
+        dispatched: list[str] = []
+        revoked: set[str] = set()
+        acknowledgements: list[str] = []
+        stale = False
+        pass_id = str(uuid4())
+        claims: dict[str, object] = {}
+        manifest: dict[str, object] = {"steps": []}
+        journal = JournalStore(tmp_path / "pending.sqlite")
+
+        class PartnerNode(Node):
+            @classmethod
+            def define_schema(cls) -> NodeSchema:
+                return NodeSchema(
+                    "dinkster.remote.seedance.asset_group",
+                    body=(Output("group", TypeExpr.concrete("STRING")),),
+                )
+
+            @classmethod
+            async def execute(cls) -> dict[str, object]:
+                dispatched.append("partner")
+                return {"group": "completed"}
+
+        async def introspect(request: web.Request) -> web.Response:
+            if delivery == "expired" or pass_id in revoked:
+                return web.Response(status=401)
+            return web.json_response(claims)
+
+        async def register(request: web.Request) -> web.Response:
+            nonlocal now
+            registered.append(request.match_info["run_id"])
+            if delivery == "crossing":
+                now = 120.0
+            if delivery == "ambiguous":
+                assert request.transport is not None
+                request.transport.abort()
+            return web.Response(status=204)
+
+        async def derive(request: web.Request) -> web.Response:
+            return web.json_response({"manifest": manifest})
+
+        async def end_run(request: web.Request) -> web.Response:
+            gateway_ended.append(request.match_info["run_id"])
+            return web.Response(status=204)
+
+        async def end_pass(request: web.Request) -> web.Response:
+            assert request.headers["Authorization"] == "Bearer synthetic-renewal"
+            revoked.add(request.match_info["pass_id"])
+            return web.Response(status=204)
+
+        async def current(job: Job) -> PendingRunContext:
+            return PendingRunContext(
+                "requester",
+                "browser",
+                "machine",
+                "workflow",
+                "changed-link" if stale else "link",
+                base,
+                "user",
+                "payer",
+                7300,
+                may_submit=True,
+                account_id="account",
+            )
+
+        async def handoff(
+            request: PendingRunRequest,
+        ) -> tuple[Mapping[str, object], Mapping[str, object]]:
+            nonlocal now
+            document = json.loads(request.document)
+            issued = int(time.time())
+            claims.update(
+                {
+                    **document["binding"],
+                    "pass_id": pass_id,
+                    "iss": base,
+                    "aud": "gateway:run",
+                    "purpose": "partner-run",
+                    "sub": "account",
+                    "payer_type": "user",
+                    "payer_id": "payer",
+                    "max_cost_uc": 7300,
+                    "iat": issued,
+                    "exp": issued + 600,
+                    "deadline": issued + 86400,
+                    "manifest_digest": hashlib.sha256(
+                        json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("ascii")
+                    ).hexdigest(),
+                }
+            )
+            if delivery in {"late", "unrelated"}:
+                now = 120.0
+            else:
+                now = 119.999
+            if "unrelated" in delivery:
+                claims["run_id"] = str(uuid4())
+            entered.set()
+            if delivery.startswith("cancelled"):
+                await release.wait()
+            return {
+                "id": pass_id,
+                "access_token": "synthetic-access",
+                "renewal_token": "synthetic-renewal",
+            }, manifest
+
+        async def acknowledge(binding: Mapping[str, object]) -> Mapping[str, object]:
+            nonlocal stale, now
+            assert binding == {
+                key: value for key, value in claims.items() if key not in {"iat", "exp"}
+            }
+            records = journal.read("pending-partner-run/" + str(binding["run_id"])).records
+            assert [record.name for record in records] == ["pending", "consumed"]
+            assert dispatched == []
+            acknowledgements.append(pass_id)
+            if delivery == "ack-lost":
+                raise AccountError("Acknowledgement result was lost")
+            if delivery == "ack-stale":
+                stale = True
+            if delivery == "ack-historical":
+                revoked.add(pass_id)
+            if delivery == "ack-past-pending":
+                now = 120.0
+            if delivery == "ack-cancelled":
+                queue.cancel("client", "pending")
+            return {
+                "id": str(uuid4()) if delivery == "ack-mismatch" else pass_id,
+                "acknowledged": True,
+            }
+
+        identity = web.Application()
+        identity.router.add_post("/v1/run-passes/introspect", introspect)
+        identity.router.add_delete("/v1/run-passes/{pass_id}", end_pass)
+        identity.router.add_put("/v1/runs/{run_id}", register)
+        identity.router.add_delete("/v1/runs/{run_id}", end_run)
+        identity.router.add_post("/v1/run-manifests", derive)
+        try:
+            async with TestServer(identity) as server:
+                base = str(server.make_url("")).rstrip("/")
+                actions = PendingRunActions(
+                    journal, current, handoff, lifetime=20, clock=lambda: now
+                )
+                manager = PartnerRuns(
+                    Services("test", base, base, base, "gateway"),
+                    lambda *_: handoff(PendingRunRequest("", "")),
+                    pending_actions=actions,
+                    acknowledge=acknowledge if delivery.startswith("ack") else None,
+                )
+                registry = TypeRegistry()
+                register_core_types(registry)
+                engine = Engine(
+                    schemas=build_schemas([PartnerNode]),
+                    registry=registry,
+                    worker=InProcessWorker(build_node_types([PartnerNode]), registry),
+                    cache=MemoryLRUCache(),
+                )
+
+                async def prepare(job: Job) -> None:
+                    await manager.prepare_run(job, {"issuer": base, "id": str(uuid4())})
+
+                queue = JobQueue(engine, prepare_job=prepare, finish_run=manager.finish_run)
+                queue.start()
+                try:
+                    job = queue.submit(
+                        "client",
+                        "pending",
+                        Graph({"group": GraphNode(PartnerNode.define_schema().node_type)}),
+                        ["group"],
+                        principal_id="requester",
+                    )
+                    await asyncio.wait_for(entered.wait(), 10)
+                    assert job.task is not None
+                    if delivery.startswith("cancelled"):
+                        queue.cancel("client", "pending")
+                        await asyncio.sleep(0)
+                        release.set()
+                    done, _ = await asyncio.wait({job.task}, timeout=10)
+                    assert done, "consent did not settle"
+                    completed = delivery in {"timely", "acknowledged", "ack-past-pending"}
+                    attempted = delivery in {
+                        "crossing",
+                        "ambiguous",
+                        "timely",
+                    } or delivery.startswith("ack")
+                    expected = (
+                        "cancelled"
+                        if delivery.startswith("cancelled") or delivery == "ack-cancelled"
+                        else "completed"
+                        if completed
+                        else "failed"
+                    )
+                    assert job.state == expected
+                    assert dispatched == (["partner"] if completed else [])
+                    assert set(registered) == ({str(claims["run_id"])} if attempted else set())
+                    if delivery != "ambiguous":
+                        assert len(registered) == int(attempted)
+                    assert revoked == (
+                        set() if "unrelated" in delivery or delivery == "expired" else {pass_id}
+                    )
+                    assert set(gateway_ended) == set(registered)
+                    assert acknowledgements == ([pass_id] if delivery.startswith("ack") else [])
+                finally:
+                    release.set()
+                    await queue.close()
+        finally:
+            journal.close()
+
+    run_scenario(scenario())
+
+
+@pytest.mark.parametrize("action", ["cancel", "shutdown"])
+@pytest.mark.parametrize("delivery", ["abandoned", "late", "cancel-return"])
+def test_queue_cancellation_drains_consent_without_dispatch(action: str, delivery: str) -> None:
+    async def scenario() -> None:
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        stopped = asyncio.Event()
+        dispatched: list[str] = []
+        revoked: set[str] = set()
+        handoffs: list[asyncio.Task[object]] = []
+        pass_id = str(uuid4())
+        claims: dict[str, object] = {}
+
+        class PartnerNode(Node):
+            @classmethod
+            def define_schema(cls) -> NodeSchema:
+                return NodeSchema(
+                    "dinkster.remote.seedance.asset_group",
+                    body=(Output("group", TypeExpr.concrete("STRING")),),
+                )
+
+            @classmethod
+            async def execute(cls) -> dict[str, object]:
+                dispatched.append("partner")
+                return {"group": "must not run"}
+
+        async def end_pass(request: web.Request) -> web.Response:
+            assert request.headers["Authorization"] == "Bearer synthetic-renewal"
+            revoked.add(request.match_info["pass_id"])
+            return web.Response(status=204)
+
+        async def introspect(request: web.Request) -> web.Response:
+            return web.json_response(claims)
+
+        async def receive_grant(
+            binding: Mapping[str, str], calls: Sequence[Mapping[str, object]]
+        ) -> tuple[Mapping[str, object], Mapping[str, object]]:
+            assert binding["run_id"] and len(calls) == 1
+            task = asyncio.current_task()
+            assert task is not None
+            handoffs.append(task)
+            issued = int(time.time())
+            claims.update(
+                {
+                    **binding,
+                    "pass_id": pass_id,
+                    "iss": base,
+                    "aud": "gateway:run",
+                    "purpose": "partner-run",
+                    "iat": issued,
+                    "exp": issued + 600,
+                    "deadline": issued + 86400,
+                    "manifest_digest": hashlib.sha256(b"{}").hexdigest(),
+                }
+            )
+            entered.set()
+            try:
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    if delivery != "cancel-return":
+                        raise
+                if delivery == "abandoned":
+                    raise asyncio.CancelledError
+                return {
+                    "id": pass_id,
+                    "access_token": "synthetic-access",
+                    "renewal_token": "synthetic-renewal",
+                }, {}
+            finally:
+                stopped.set()
+
+        identity = web.Application()
+        identity.router.add_post("/v1/run-passes/introspect", introspect)
+        identity.router.add_delete("/v1/run-passes/{pass_id}", end_pass)
+        async with TestServer(identity) as server:
+            base = str(server.make_url("")).rstrip("/")
+            manager = PartnerRuns(Services("test", base, base, base, "gateway"), receive_grant)
+            registry = TypeRegistry()
+            register_core_types(registry)
+            engine = Engine(
+                schemas=build_schemas([PartnerNode]),
+                registry=registry,
+                worker=InProcessWorker(build_node_types([PartnerNode]), registry),
+                cache=MemoryLRUCache(),
+            )
+
+            async def prepare(job: Job) -> None:
+                await manager.prepare_run(job, {"issuer": base, "id": str(uuid4())})
+
+            queue = JobQueue(engine, prepare_job=prepare, finish_run=manager.finish_run)
+            queue.start()
+            job = queue.submit(
+                "client",
+                "pending",
+                Graph({"group": GraphNode(PartnerNode.define_schema().node_type)}),
+                ["group"],
+            )
+            closing: asyncio.Task[None] | None = None
+            try:
+                await asyncio.wait_for(entered.wait(), 10)
+                assert job.task is not None
+                if action == "cancel":
+                    queue.cancel("client", "pending")
+                    completion = job.task
+                else:
+                    closing = asyncio.create_task(queue.close())
+                    completion = closing
+                if delivery == "late":
+                    # Queue shutdown must enter cancellation before consent returns.
+                    await asyncio.sleep(0)
+                    release.set()
+                done, _ = await asyncio.wait({completion}, timeout=20)
+                assert done, "cancelled consent blocked queue cancellation or shutdown"
+                assert job.state == "cancelled"
+                assert stopped.is_set()
+                assert dispatched == []
+                assert revoked == (set() if delivery == "abandoned" else {pass_id})
+                assert all(task.done() for task in handoffs)
+            finally:
+                # Release the broken implementation too, so a failed regression cannot hang pytest.
+                release.set()
+                await queue.close()
+                if closing is not None:
+                    await closing
+
+    run_scenario(scenario())

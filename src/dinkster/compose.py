@@ -1724,6 +1724,7 @@ class ServingComposer:
         native_policy: NativeDispatchPolicy | None = None,
         runtime_worker_settings: Callable[[], tuple[str, int, Mapping[str, int], tuple[str, ...]]]
         | None = None,
+        runtime_pack_settings: Callable[[PackSpec], PackSpec] | None = None,
         headroom_base: int = 256 * MEBIBYTE,
         registry: TypeRegistry | None = None,
         tenant_registry: ModelTenantRegistry | None = None,
@@ -1776,6 +1777,7 @@ class ServingComposer:
         self._engine_instance_id = uuid.uuid4().hex
         self._native_policy = native_policy
         self._runtime_worker_settings = runtime_worker_settings
+        self._runtime_pack_settings = runtime_pack_settings
         self._tenant_registry = tenant_registry
         self._torch_capable = torch_capable or _probe_torch_capability
         self._runtime_versions = runtime_versions or (
@@ -2017,6 +2019,7 @@ class ServingComposer:
             telemetry=self._telemetry,
             native_policy=self._native_policy,
             runtime_worker_settings=self._runtime_worker_settings,
+            runtime_pack_settings=self._runtime_pack_settings,
             headroom_base=self._headroom_base,
             registry=self._base_registry.copy(),
             tenant_registry=self._tenant_registry,
@@ -5303,6 +5306,8 @@ class ServingComposer:
     async def _add_pack_locked(self, entry: PackSpec | Path | str) -> PackDelta:
         composition = self.composition
         spec = entry if isinstance(entry, PackSpec) else PackSpec(manifest=entry)
+        if self._runtime_pack_settings is not None:
+            spec = self._runtime_pack_settings(spec)
         # Each check below names every manifest of the pack's worker group.
         read = _ManifestsReadOnce(self._startup_manifests)
         self.validate_specs((spec,), read=read)
@@ -6567,6 +6572,8 @@ class ServingComposer:
             composition = self.composition
             if spec is None:
                 spec = record.spec
+            if self._runtime_pack_settings is not None:
+                spec = self._runtime_pack_settings(spec)
             if spec.runtime_settings and self._runtime_worker_settings is not None:
                 aimdo, reserve_vram, memory_budgets, comfy_args = self._runtime_worker_settings()
                 spec = replace(

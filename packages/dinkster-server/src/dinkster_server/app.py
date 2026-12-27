@@ -404,6 +404,7 @@ from .pack_functions import PackFunctionDispatch, install_pack_functions
 from .pack_settings import PackSettingsStore
 from .pack_surfaces import FrontendModuleRead, PackRouteDispatch, install_pack_surfaces
 from .paging import decode_cursor, encode_cursor
+from .partner_runs import PartnerRunService, partner_call_plan
 from .preflight import (
     ModelLicenseRequired,
     asset_preflight,
@@ -418,6 +419,7 @@ from .preflight import (
 )
 from .queue import TERMINAL_STATES, Job, JobGraphAdmissionError, JobQueue, JobState
 from .redaction import PathRedactor
+from .run_consent import RUN_CONSENT_KEY
 from .secrets import (
     SECRETS_KEY,
     SecretStore,
@@ -1274,6 +1276,7 @@ class ServerState:
             contextlib.nullcontext
         ),
         prepare_job: Callable[[Job], Awaitable[None]] | None = None,
+        finish_run: Callable[[str], Awaitable[None]] | None = None,
         complete_result: Callable[[Job, RunResult], Awaitable[RunResult]] | None = None,
         settle_job: Callable[[Job, JobState], Awaitable[None]] | None = None,
         job_context: (
@@ -1415,6 +1418,7 @@ class ServerState:
             redactor=self.redactor,
             store=history,
             prepare_job=prepare_job,
+            finish_run=finish_run,
             complete_result=complete_result,
             settle_job=settle_job,
             job_context=job_context,
@@ -3247,12 +3251,6 @@ async def handle_submit(
         raise invalid_request("request body must be an object")
     body = cast("dict[str, Any]", payload)
     principal = principal_for(request)
-    scope = resolve_scope(
-        principal,
-        "jobs:submit",
-        None if principal.local else body.get("scope"),
-    )
-    allow_local = scope == "local" and principal.allows_in(scope, "assets:read")
     client_id = body.get("clientId")
     job_id = body.get("jobId")
     if not isinstance(client_id, str) or not client_id:
@@ -3352,6 +3350,12 @@ async def handle_submit(
     project_uid = await validate_project(
         request, project, expected=body.get("expectedEnvironmentId")
     )
+    consent_host = request.app.get(RUN_CONSENT_KEY)
+    requested_scope = None if principal.local else body.get("scope")
+    if consent_host is not None and not principal.local and requested_scope is None:
+        requested_scope = await consent_host.project_scope(request, project, project_uid)
+    scope = resolve_scope(principal, "jobs:submit", requested_scope)
+    allow_local = scope == "local" and principal.allows_in(scope, "assets:read")
     check_destination = None
     if guarded or "destination" in body:
         check_destination = guard_run(request, body, project_uid, scope)
@@ -3816,6 +3820,12 @@ async def handle_submit(
         )
         if await validate_project(request, project) != project_uid:
             raise invalid_request("project is unavailable")
+        consent = request.app.get(RUN_CONSENT_KEY)
+        admitted = None
+        if consent is not None and execution.schemas is not None:
+            plan = partner_call_plan(preflight_graph, targets, execution.schemas)
+            if plan["calls"]:
+                admitted = await consent.admit(request, project, project_uid, scope)
         if check_destination is not None:
             check_destination()
         # No await between this check and submit: preparation must not race an upload.
@@ -3850,8 +3860,11 @@ async def handle_submit(
             )
         except JobGraphAdmissionError as exc:
             raise EndpointError(400, "selector-admission", str(exc)) from exc
+        wire = job_to_wire(job, None, state.engine.registry)
+        if admitted is not None:
+            wire["runConsent"] = admitted(job)
         return web.json_response(
-            job_to_wire(job, None, state.engine.registry),
+            wire,
             status=202,
         )
 
@@ -4731,6 +4744,7 @@ def create_app(
     prepare_project_run: Callable[[str], Awaitable[None]] | None = None,
     prepare_remote_run: Callable[[str, Mapping[str, object] | None], Awaitable[None]] | None = None,
     finish_remote_run: Callable[[str], Awaitable[None]] | None = None,
+    partner_runs: PartnerRunService | None = None,
     federated_asset_paths: Mapping[str, str] | None = None,
     federated_asset_store: ResolutionStore | None = None,
     federated_asset_sources: Sequence[AcquisitionSource] = (),
@@ -4753,6 +4767,10 @@ def create_app(
     """
     if library is not None and make_library is not None:
         raise ValueError("supply a library or its factory, not both")
+    if partner_runs is not None and (
+        prepare_remote_run is not None or finish_remote_run is not None
+    ):
+        raise ValueError("partner runs cannot share legacy remote credentials")
     has_library = library is not None or make_library is not None
     export_grants = (
         LibraryStore(":memory:") if asset_export is not None and not has_library else None
@@ -5141,12 +5159,21 @@ def create_app(
         project = await project_for_run(app, job.project, project_uid=job.project_uid)
         if prepare_project_run is not None:
             await prepare_project_run(job.project)
+        if partner_runs is not None:
+            link = (
+                cast("Mapping[str, object] | None", project["accountProject"]) if project else None
+            )
+            await partner_runs.prepare_run(job, link)
         if prepare_remote_run is not None:
             link = (
                 cast("Mapping[str, object] | None", project["accountProject"]) if project else None
             )
             await prepare_remote_run(job.run_id, link)
-        if prepare_project_run is not None or prepare_remote_run is not None:
+        if (
+            prepare_project_run is not None
+            or prepare_remote_run is not None
+            or partner_runs is not None
+        ):
             await project_for_run(app, job.project, project_uid=job.project_uid)
 
     def prepare_engine(on_event: EventListener) -> Engine:
@@ -5212,6 +5239,7 @@ def create_app(
         execution_journal=execution_journal,
         full_free=full_free,
         prepare_job=prepare_job,
+        finish_run=partner_runs.finish_run if partner_runs is not None else None,
         complete_result=complete_result if has_library else None,
         settle_job=settle_job,
         job_context=job_context if has_library else None,

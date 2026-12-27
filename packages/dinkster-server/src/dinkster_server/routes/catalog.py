@@ -18,6 +18,7 @@ from ..app import CORE_PACK_ID, STATE_KEY, ChoiceOwnerGone, PackTemplateAsset, n
 from ..library import LIBRARY_KEY, effective_upload_limits
 from ..paging import decode_cursor, encode_cursor
 from ..projects import PROJECTS_KEY, project_needs
+from ..run_consent import RUN_CONSENT_KEY
 
 routes = Routes("catalog")
 template_routes = Routes("catalog")
@@ -58,6 +59,11 @@ async def nodes(request: web.Request, *, query: NodesQuery) -> web.Response:
             *(str(pack["pack"]) for pack in cast("list[dict[str, object]]", needs["packs"])),
         }
     wire = nodes_wire(state, enabled)
+    consent = request.app.get(RUN_CONSENT_KEY)
+    if consent is not None:
+        discovery = consent.discovery(cast("dict[str, object]", wire["nodes"]))
+        if discovery is not None:
+            wire["runConsent"] = discovery
     library = request.app.get(LIBRARY_KEY)
     if library is not None:
         limits = effective_upload_limits(request)
