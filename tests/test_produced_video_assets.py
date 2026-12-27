@@ -23,6 +23,7 @@ from dinkster_assets import (
     AssetResolver,
     AssetVault,
     digest_bytes,
+    register_asset_type,
     register_audio_value_type,
     register_video_value_type,
     resolver_from_env,
@@ -690,12 +691,14 @@ def producer_manifest(tmp_path: Path) -> Path:
 
 @pytest.mark.parametrize("remote", [False, True], ids=["shared-memory", "remote"])
 @pytest.mark.parametrize("adoption_failure", [False, True], ids=["durable", "failed-adoption"])
+@pytest.mark.parametrize("output", ["video", "asset"])
 def test_produced_video_survives_shutdown_and_transfer_eviction(
     producer_manifest: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     remote: bool,
     adoption_failure: bool,
+    output: str,
 ) -> None:
     engine = AssetVault(tmp_path / "engine")
     library = AssetVault(tmp_path / "library")
@@ -704,6 +707,7 @@ def test_produced_video_survives_shutdown_and_transfer_eviction(
     monkeypatch.setenv("DINKSTER_TEMPORARY_VAULT", str(engine.root))
     registry = TypeRegistry()
     register_video_value_type(registry, VIDEO_TYPE, engine)
+    register_asset_type(registry, engine)
     store = BudgetedDiskCAS(tmp_path / "transfer")
     diagnostics: list[BoundaryDiagnostic] = []
 
@@ -741,6 +745,7 @@ def test_produced_video_survives_shutdown_and_transfer_eviction(
             )
         try:
             await worker.start()
+            node_type = "vproducer.make" if output == "video" else "vproducer.asset"
             authority = worker._session._produced_assets
             capture = authority.capture
             if adoption_failure:
@@ -753,9 +758,9 @@ def test_produced_video_survives_shutdown_and_transfer_eviction(
                 Invocation(
                     invocation_id="produce",
                     node_id="produce",
-                    node_type="vproducer.make",
+                    node_type=node_type,
                     inputs={},
-                    effective_schema=worker.schemas["vproducer.make"],
+                    effective_schema=worker.schemas[node_type],
                 )
             )
             if adoption_failure:
@@ -766,21 +771,25 @@ def test_produced_video_survives_shutdown_and_transfer_eviction(
                     Invocation(
                         invocation_id="retry",
                         node_id="produce",
-                        node_type="vproducer.make",
+                        node_type=node_type,
                         inputs={},
-                        effective_schema=worker.schemas["vproducer.make"],
+                        effective_schema=worker.schemas[node_type],
                     )
                 )
             assert result.error is None, result.error
             assert result.outputs is not None
             assert not worker._session._received_asset_pins
-            value = result.outputs["video"]
-            refs = cast(list[dict[str, object]], value.meta.get("asset_refs"))
+            value = result.outputs[output]
+            refs = (
+                cast(list[dict[str, object]], value.meta.get("asset_refs"))
+                if output == "video"
+                else [dict(value.meta.entries)]
+            )
             assert len(refs) == 1
             ref = AssetRef.from_wire(refs[0], engine)
             assert ref.size > 256 * 1024
             assert engine.has(ref.digest)
-            if remote and not adoption_failure:
+            if remote and not adoption_failure and output == "video":
                 edge = diagnostics[0].outputs[0]
                 assert edge.network_bytes >= ref.size
             if not remote:
@@ -791,8 +800,11 @@ def test_produced_video_survives_shutdown_and_transfer_eviction(
             shutil.rmtree(producer)
             shutil.rmtree(store.root)
             # Decode only after the producing process and both transient stores are gone.
-            video = cast(Mapping[str, object], value.resolve())
-            source = cast(AssetRef, video["source"])
+            resolved = value.resolve()
+            source = cast(
+                AssetRef,
+                cast(Mapping[str, object], resolved)["source"] if output == "video" else resolved,
+            )
             assert source.local_path() == ref.local_path()
             assert digest_bytes(source.read_bytes()) == ref.digest
         finally:
