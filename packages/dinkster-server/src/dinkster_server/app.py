@@ -3247,7 +3247,7 @@ async def _with_source_document(
 
 
 async def handle_submit(
-    request: web.Request, payload: object, *, check_only: bool = False
+    request: web.Request, payload: object, *, check_only: bool = False, guarded: bool = False
 ) -> web.Response:
     state = request.app[STATE_KEY]
     if not isinstance(payload, dict):
@@ -3354,11 +3354,18 @@ async def handle_submit(
         raise invalid_request(previews)
     library = request.app.get(LIBRARY_KEY)
     project = body.get("project", "default")
-    from .projects import validate_project
+    from .projects import guard_run, validate_project
 
     project_uid = await validate_project(
         request, project, expected=body.get("expectedEnvironmentId")
     )
+    check_destination = None
+    if guarded or "destination" in body:
+        check_destination = guard_run(request, body, project_uid, scope)
+    elif "expectedProjectUid" in body and (
+        not project_uid or body["expectedProjectUid"] != project_uid
+    ):
+        raise EndpointError(409, "project-changed", "Choose the project again.")
     asset_folders = _project_asset_folders(library, project)
     parsed = parse_asset_consent(body)
     if isinstance(parsed, str):
@@ -3432,6 +3439,9 @@ async def handle_submit(
         fingerprint_payload["workflowName"] = workflow_name
     if "project" in body:
         fingerprint_payload["project"] = project
+    if check_destination is not None:
+        fingerprint_payload["destination"] = body["destination"]
+        fingerprint_payload["projectUid"] = project_uid
     if export_snapshot is not None:
         fingerprint_payload["exportSnapshot"] = {
             "prompt": export_snapshot.prompt,
@@ -3469,7 +3479,11 @@ async def handle_submit(
     ).hexdigest()
     async with state.job_admission(client_id, job_id):
         existing = state.queue.get(client_id, job_id)
-        if not check_only and existing is not None and existing.state not in TERMINAL_STATES:
+        if (
+            not check_only
+            and existing is not None
+            and (check_destination is not None or existing.state not in TERMINAL_STATES)
+        ):
             if (
                 existing.authority_id != principal.authority_id
                 or existing.fingerprint != fingerprint
@@ -3802,6 +3816,8 @@ async def handle_submit(
         )
         if await validate_project(request, project) != project_uid:
             raise invalid_request("project is unavailable")
+        if check_destination is not None:
+            check_destination()
         # No await between this check and submit: preparation must not race an upload.
         if state.update_lease is not None and time.monotonic() < state.update_lease[1]:
             raise EndpointError(409, "update-pending", "Desktop is preparing to restart.")
@@ -3815,6 +3831,7 @@ async def handle_submit(
                 scope=scope,
                 project=project,
                 project_uid=project_uid,
+                check_destination=check_destination,
                 principal_id=principal.principal_id,
                 principal_kind=principal.kind,
                 owner_id=principal.owner_id,
