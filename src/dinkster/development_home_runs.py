@@ -85,7 +85,7 @@ class DevelopmentHomeRuns:
             local_model_node,
         )
 
-    async def check_installation(self) -> None:
+    async def check_installation(self) -> list[dict[str, object]]:
         # A retained release can still exist after its current pointer moves.
         # Neither a reused address nor a copied environment-id selects a host.
         expected = self.gate.destination
@@ -103,19 +103,35 @@ class DevelopmentHomeRuns:
                 and installation_id(selected.root) == self.installation
                 and read_environment_identity(selected.root) == expected["environmentId"]
                 and str(read_current(selected.root)) == expected["snapshot"]
-                and not any(
-                    installation_id(root) == self.installation
-                    or read_environment_identity(root) == expected["environmentId"]
-                    for root in roots
-                    if root != selected.root
-                )
             ):
-                return
+                inventory: list[dict[str, object]] = []
+                environments: set[str] = set()
+                pointers: set[str] = set()
+                for root in sorted(roots):
+                    pointer = installation_id(root)
+                    environment = read_environment_identity(root)
+                    snapshot = read_current(root)
+                    if pointer in pointers or environment in environments:
+                        raise ValueError("Ambiguous installation")
+                    pointers.add(pointer)
+                    if environment:
+                        environments.add(environment)
+                        if snapshot and resolve_installation_root(Path(pointer)) == root:
+                            inventory.append(
+                                {
+                                    "environmentId": environment,
+                                    "snapshot": str(snapshot),
+                                    "selected": root == selected.root,
+                                }
+                            )
+                return inventory
         except (OSError, ValueError):
             pass
         raise EndpointError(409, "destination-changed", "Choose the installation again.")
 
-    def principal(self, subject: str, project: str, *, engine: bool) -> Principal:
+    def principal(
+        self, subject: str, project: str, *, engine: bool, discovery: bool = False
+    ) -> Principal:
         policy = self.engine_policy if engine else self.home_policy
         grants = self.engine_grants if engine else self.home_grants
         if (
@@ -136,7 +152,48 @@ class DevelopmentHomeRuns:
         person = load_authenticator(grants).principal(subject)
         if person is None or person.kind != "human" or not person.allows_in(scope, "jobs:submit"):
             raise EndpointError(403, "home-project-denied", "Project execution is not allowed")
-        return replace(person, issuer=self.identity, grants={scope: frozenset({"jobs:submit"})})
+        capability = "assets:read" if discovery else "jobs:submit"
+        if discovery and not person.allows_in(scope, capability):
+            raise EndpointError(403, "home-project-denied", "Project discovery is not allowed")
+        return replace(person, issuer=self.identity, grants={scope: frozenset({capability})})
+
+    def headers(self, principal: Principal, method: str, path: str) -> dict[str, str]:
+        record = {field.name: getattr(principal, field.name) for field in fields(principal)}
+        record["grants"] = {key: sorted(value) for key, value in principal.grants.items()}
+        caller = sign_caller(self.key, record, method=method, target=path, local_to_machine=False)
+        return {CALLER_HEADER: caller, **self.home.run_headers()}
+
+    async def discover(self, subject: str, project: str) -> dict[str, object]:
+        await self.check_installation()
+        principal = self.principal(subject, project, engine=False, discovery=True)
+        scope = next(iter(principal.grants))
+        if scope not in self.principal(subject, project, engine=True, discovery=True).grants:
+            raise EndpointError(403, "home-project-changed", "Project identity changed")
+        path = "/api/environment"
+        async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=5), trust_env=False
+        ) as client:
+            async with client.get(
+                self.engine + path,
+                headers=self.headers(principal, "GET", path),
+                allow_redirects=False,
+            ) as response:
+                if response.status != 200:
+                    raise EndpointError(403, "home-project-denied", "Environment unavailable")
+                destination = (await response.json()).get("runDestination")
+        inventory = await self.check_installation()
+        if destination != self.gate.destination:
+            raise EndpointError(409, "destination-changed", "Choose the installation again.")
+        for engine in (False, True):
+            if scope not in self.principal(subject, project, engine=engine, discovery=True).grants:
+                raise EndpointError(403, "home-project-changed", "Project identity changed")
+        return {
+            "installations": inventory,
+            "project": project,
+            "expectedProjectUid": scope.removeprefix("project:"),
+            "expectedEnvironmentId": destination["environmentId"],
+            "runDestination": destination,
+        }
 
     async def identity_request(
         self, path: str, body: dict[str, object] | None = None
@@ -194,6 +251,16 @@ class DevelopmentHomeRuns:
         operation, request_id, subject, project = (
             str(message[key]) for key in ("operation", "requestId", "subject", "project")
         )
+        if message.get("discovery") is True:
+            try:
+                facts = await self.discover(subject, project)
+                status = 200
+            except EndpointError as error:
+                status, facts = error.status, {"error": error.code}
+            await self.identity_request(
+                "/operations/" + operation + "/reply", {"status": status, "body": facts}
+            )
+            return True
         # The mailbox offers one live request at a time. Do not retain expired
         # deliveries as apparent authority for queued work.
         self.operations = {request_id: operation}
@@ -208,21 +275,12 @@ class DevelopmentHomeRuns:
                 or message.get("expectedProjectUid") != scope.removeprefix("project:")
             ):
                 raise EndpointError(409, "destination-changed", "Choose the run destination again.")
-            record = {field.name: getattr(principal, field.name) for field in fields(principal)}
-            record["grants"] = {scope: ["jobs:submit"]}
-            caller = sign_caller(
-                self.key, record, method="POST", target=PROJECT_RUNS, local_to_machine=False
-            )
             async with aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=10), trust_env=False
             ) as client:
                 async with client.post(
                     self.engine + PROJECT_RUNS,
-                    headers={
-                        CALLER_HEADER: caller,
-                        "X-Dinkster-Home": self.home.home_id,
-                        "X-Dinkster-Selection": str(self.home.selection_epoch),
-                    },
+                    headers=self.headers(principal, "POST", PROJECT_RUNS),
                     json={
                         "clientId": self.record["id"],
                         "jobId": request_id,

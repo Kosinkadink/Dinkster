@@ -51,7 +51,6 @@ ENGINE_ROUTES: tuple[Routes, ...] = (
     catalog.template_routes,
     catalog.standalone_folder_routes,
     execution.routes,
-    execution.home_routes,
     execution.history_routes,
     execution.journal_routes,
     execution.plan_routes,
