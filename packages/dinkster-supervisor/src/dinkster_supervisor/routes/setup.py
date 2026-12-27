@@ -42,6 +42,7 @@ class SetupQuery:
 class UpdateQuery:
     root: str
     channel: str | None = None
+    selected: list[str] | None = None
 
     def __post_init__(self) -> None:
         InstallationRoot(self.root)
@@ -81,7 +82,7 @@ class SetupControls:
     """Home's answers to its job routes."""
 
     plan_setup: Callable[[web.Request, SetupQuery], Awaitable[web.Response]]
-    plan_update: Callable[[web.Request, str, str | None], Awaitable[web.Response]]
+    plan_update: Callable[[web.Request, str, str | None, list[str] | None], Awaitable[web.Response]]
     plan_maintenance: Callable[
         [web.Request, str, Literal["check", "cleanup", "repair"]], Awaitable[web.Response]
     ]
@@ -117,7 +118,7 @@ async def plan_setup(request: web.Request, *, query: SetupQuery) -> web.Response
     strict=True,
 )
 async def plan_update(request: web.Request, *, query: UpdateQuery) -> web.Response:
-    return await _controls(request).plan_update(request, query.root, query.channel)
+    return await _controls(request).plan_update(request, query.root, query.channel, query.selected)
 
 
 @routes.get(

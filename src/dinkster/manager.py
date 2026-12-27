@@ -1526,6 +1526,8 @@ def _cmd_prepare_registry_sources(args: argparse.Namespace) -> None:
         raise InstallError("--retain-sources requires an installed snapshot source lock")
     if args.add and not (args.installed_lock and args.retain_sources):
         raise InstallError("--add requires --installed-lock and --retain-sources")
+    if args.retain_only and (not args.retain_sources or args.add):
+        raise InstallError("--retain-only requires --retain-sources without --add")
     if args.installed_lock and args.installed_lock.resolve() == args.catalog_lock.resolve():
         raise InstallError("candidate source lock must differ from --installed-lock")
     minimums: dict[str, str] = {}
@@ -1588,6 +1590,8 @@ def _cmd_prepare_registry_sources(args: argparse.Namespace) -> None:
                     )
                     entries.append(entry)
                 lock = Lockfile.of(entries)
+            elif args.retain_only:
+                lock = installed
             else:
                 lock = prepare_registry_update_sources(
                     config,
@@ -2012,6 +2016,9 @@ def main() -> None:
         "--retain-sources",
         action="store_true",
         help="cache unchanged sources from the installed snapshot's pack-sources tree",
+    )
+    sources.add_argument(
+        "--retain-only", action="store_true", help="retain every installed source without updates"
     )
     sources.add_argument(
         "--add",

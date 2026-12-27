@@ -6,13 +6,14 @@ import hashlib
 import json
 import subprocess
 import tempfile
+from copy import deepcopy
 from pathlib import Path
 from typing import cast
 
 from packaging.utils import parse_wheel_filename
 from packaging.version import InvalidVersion, Version
 
-from .environment_artifacts import EnvironmentCatalog
+from .environment_artifacts import EnvironmentCatalog, runtime_inputs
 from .environment_frontend import select_compiler, select_frontend
 from .environment_history import is_software_metadata
 from .environment_state import (
@@ -28,14 +29,23 @@ from .environment_state import (
 
 
 def review_registry(
-    root: Path, source: Path, catalog: EnvironmentCatalog, base: dict[str, object]
+    root: Path,
+    source: Path,
+    catalog: EnvironmentCatalog,
+    base: dict[str, object],
+    *,
+    selections: dict[str, dict[str, object]] | None = None,
 ) -> dict[str, object] | None:
     selected = source / "dinkster.lock"
     if not selected.is_file():
         return None
     installed = read_document(selected)
     rows = cast("list[dict[str, str]]", installed["packs"])
-    registry = {row["pack"] for row in rows if row["source"].partition(":")[0] == "registry"}
+    registry = (
+        set(selections)
+        if selections is not None
+        else {row["pack"] for row in rows if row["source"].partition(":")[0] == "registry"}
+    )
     if not registry:
         return None
     generation = Generation.read(source / "build.json")
@@ -58,7 +68,15 @@ def review_registry(
                 "--root",
                 str(root),
                 "plan-registry-sources",
-                "--engine-update",
+                *(
+                    [
+                        argument
+                        for name, row in selections.items()
+                        for argument in ("--add", f"{name}@{row['version']}")
+                    ]
+                    if selections is not None
+                    else ["--engine-update"]
+                ),
                 "--engine-manifest",
                 str(scratch / "engine-manifest.json"),
                 "--engine-release",
@@ -76,7 +94,8 @@ def review_registry(
     if result.returncode:
         raise EnvironmentError("Registry update review refused: " + result.stderr.strip())
     plan = cast("dict[str, object]", json.loads(result.stdout))
-    bindings = cast("dict[str, dict[str, object]]", plan["publishedBindings"])
+    bindings = cast("dict[str, dict[str, object]]", plan.get("publishedBindings", {}))
+    locks = cast("dict[str, dict[str, object]]", plan["dependencyLocks"])
     executions = registry | {
         f"{name}~{part}"
         for name, binding in bindings.items()
@@ -87,21 +106,112 @@ def review_registry(
         or plan["engineRelease"] != catalog.channel.engine_release
         or plan["baseId"] != base["id"]
         or plan["variant"] != base["variant"]
-        or bindings.keys() != registry
+        or (selections is None and bindings.keys() != registry)
         or cast("dict[str, object]", plan["sourceWheels"]).keys() != registry
-        or cast("dict[str, object]", plan["dependencyLocks"]).keys() != executions
+        or (selections is None and locks.keys() != executions)
+        or {name.partition("~")[0] for name in locks} != registry
     ):
         raise EnvironmentError("Incomplete registry update review")
+    if selections is not None:
+        for row in cast(
+            "list[dict[str, object]]", cast("dict[str, object]", plan["sources"])["packs"]
+        ):
+            name = cast("str", row["pack"])
+            if name in selections and any(
+                row.get(key) != selections[name].get(key)
+                for key in ("version", "artifactDigest", "publisher")
+            ):
+                raise EnvironmentError(f"Registry source {name} changed; review a new plan")
     return {
-        key: plan[key]
-        for key in (
-            "sources",
-            "sourceWheels",
-            "publishedBindings",
-            "dependencyLocks",
-            "securityRegistries",
+        "sources": plan["sources"],
+        "sourceWheels": plan["sourceWheels"],
+        "publishedBindings": bindings,
+        "dependencyLocks": locks,
+        "securityRegistries": plan["securityRegistries"],
+    }
+
+
+def select_update_inputs(
+    source: Path,
+    catalog: EnvironmentCatalog,
+    registry: dict[str, object] | None,
+    review: dict[str, object],
+    store: Path,
+) -> tuple[EnvironmentCatalog, dict[str, object] | None]:
+    """Retain every unselected runtime and pack input through candidate construction."""
+    plan = cast("list[str]", review["plan"])
+    if "runtime" not in cast("list[str]", review["selected"]):
+        from .environment_library import library_plan
+        from .environment_sources import installed_release_catalog
+
+        root = source.parent.parent
+        previous_facts = set(library_plan(root, str(catalog.engine["version"])))
+        catalog = installed_release_catalog(source, catalog.channel_name)
+        plan[:] = [line for line in plan if line not in previous_facts]
+        plan.extend(library_plan(root, str(catalog.engine["version"])))
+    variant = cast("str", review["variant"])
+    runtime = runtime_inputs(catalog, variant, store)
+    review.update(
+        engineRelease=catalog.channel.engine_release,
+        version=catalog.engine["version"],
+        baseId=catalog.channel.base_for(variant),
+        runtimeInputs=runtime,
+        runtimeDownloadBytes=sum(cast("int", row["size"]) for row in runtime if not row["cached"]),
+    )
+    plan[0] = f"update engine {review['version']} with {variant} base {review['baseId']}"
+    plan[:] = [
+        line
+        for line in plan
+        if not line.startswith(("artifact payload size ", "runtime cache: ", "runtime input "))
+    ]
+    plan.append(
+        f"runtime cache: {review['runtimeDownloadBytes']} bytes missing; pack payloads are separate"
+    )
+    plan.extend(
+        f"runtime input {row['path']}: sha256:{row['sha256']} "
+        f"({row['size']} bytes; {'cached' if row['cached'] else 'not cached'})"
+        for row in runtime
+    )
+    if registry is None:
+        return catalog, None
+    chosen = {
+        row["name"]
+        for row in cast("list[dict[str, object]]", review["components"])
+        if row["kind"] == "pack" and row.get("selected")
+    }
+    merged = deepcopy(registry)
+    merged["retainSourcesOnly"] = not chosen
+    installed = read_document(source / "dinkster.lock")
+    targets = {
+        row["pack"]: row
+        for row in cast(
+            "list[dict[str, object]]", cast("dict[str, object]", registry["sources"])["packs"]
         )
     }
+    merged["sources"] = {
+        **installed,
+        "packs": [
+            targets[row["pack"]] if row["pack"] in chosen else row
+            for row in cast("list[dict[str, object]]", installed["packs"])
+        ],
+    }
+    locks = {
+        path.parent.name: read_document(path)
+        for path in (source / "packs").glob("*/pack-lock.json")
+        if path.parent.name.partition("~")[0] not in chosen
+    }
+    locks.update(
+        (name, lock)
+        for name, lock in cast("dict[str, dict[str, object]]", registry["dependencyLocks"]).items()
+        if name.partition("~")[0] in chosen
+    )
+    merged["dependencyLocks"] = locks
+    merged["sourceWheels"] = {
+        name: wheel
+        for name, wheel in cast("dict[str, object]", registry["sourceWheels"]).items()
+        if name in chosen
+    }
+    return catalog, merged
 
 
 def review_update(
@@ -114,6 +224,8 @@ def review_update(
     base: dict[str, object],
     base_id: str,
     desktop_version: str | None = None,
+    selected: list[str] | None = None,
+    refresh_registry: bool = False,
 ) -> dict[str, object]:
     """Describe immutable software inputs without changing local preferences or settings."""
     selection = update_selection_identity(root)
@@ -121,6 +233,24 @@ def review_update(
     current = read_current(root)
     source = root / "builds" / str(current)
     generation = Generation.read(source / "build.json")
+    if selected is not None and (
+        inputs.get("files")
+        or inputs.get("catalogLock")
+        or inputs.get("inference")
+        or base.get("source") == "user-defined"
+        or base_id == "pending local build"
+        or variant != generation.variant
+        or inputs.get("inProcessPacks") != list(generation.in_process_packs)
+        or inputs.get("isolatedInferencePacks") != sorted(generation.isolated_inference_packs)
+    ):
+        raise EnvironmentError("Selective updates require published channel and pack inputs")
+    if refresh_registry:
+        inputs = {
+            **inputs,
+            "registry": review_registry(root, source, catalog, base)
+            if inputs.get("catalogLock") is None
+            else None,
+        }
     if generation.source == "local":
         raise EnvironmentError(
             "Channel review requires a published installation, not local sources"
@@ -237,13 +367,15 @@ def review_update(
     components[-1]["inScope"] = False
     components[-1]["changed"] = False
     components[-1]["reference"] = reference
-    selected = source / "dinkster.lock"
+    selected_lock = source / "dinkster.lock"
     installed = (
         {
             cast("str", row["pack"]): row
-            for row in cast("list[dict[str, object]]", read_document(selected).get("packs", []))
+            for row in cast(
+                "list[dict[str, object]]", read_document(selected_lock).get("packs", [])
+            )
         }
-        if selected.is_file()
+        if selected_lock.is_file()
         else {}
     )
     target_lock = inputs.get("catalogLock")
@@ -283,12 +415,101 @@ def review_update(
             }
             if current_locks != target_locks:
                 components[-1].update(changed=True, dependenciesChanged=True)
+    runtime_changed = switching or any(
+        row["changed"]
+        for row in components
+        if row["kind"] in {"engine", "base", "editor", "compiler"}
+    )
+    choices: list[dict[str, object]] = []
+    if runtime_changed:
+        choices.append({"id": "runtime", "kind": "runtime", "name": "Runtime", "components": []})
+    for row in components:
+        row["choiceId"] = None
+        row["selected"] = False
+        if not row["changed"]:
+            continue
+        choice_id = "runtime"
+        if row["kind"] == "pack":
+            independent = not runtime_changed
+            name = cast("str", row["name"])
+            if (
+                runtime_changed
+                and not switching
+                and registry is not None
+                and name in installed
+                and name in proposed
+            ):
+                from .environment_sources import installed_release_catalog
+
+                old_catalog = installed_release_catalog(source, catalog.channel_name)
+                try:
+                    retained_review = review_registry(
+                        root,
+                        source,
+                        catalog,
+                        base,
+                        selections={name: installed[name]},
+                    )
+                    standalone_review = review_registry(
+                        root,
+                        source,
+                        old_catalog,
+                        old_catalog.bases[generation.variant],
+                        selections={name: proposed[name]},
+                    )
+                    current_locks = {
+                        path.parent.name: read_document(path)
+                        for path in (source / "packs").glob("*/pack-lock.json")
+                        if path.parent.name.partition("~")[0] == name
+                    }
+                    target_locks = {
+                        key: lock
+                        for key, lock in cast(
+                            "dict[str, object]", registry["dependencyLocks"]
+                        ).items()
+                        if key.partition("~")[0] == name
+                    }
+                    independent = bool(
+                        retained_review
+                        and standalone_review
+                        and retained_review["dependencyLocks"] == current_locks
+                        and standalone_review["dependencyLocks"] == target_locks
+                    )
+                except EnvironmentError:
+                    # A pack that cannot run on either runtime travels with the runtime.
+                    independent = False
+            if not independent:
+                row["couplingReason"] = "This pack requires the compatible runtime and lock set."
+            if independent:
+                choice_id = f"pack:{name}"
+                choices.append({"id": choice_id, "kind": "pack", "name": name, "components": []})
+        row["choiceId"] = choice_id
+        choice = next(choice for choice in choices if choice["id"] == choice_id)
+        cast("list[str]", choice["components"]).append(f"{row['kind']}:{row['name']}")
+    available = [cast("str", choice["id"]) for choice in choices]
+    if selected is not None and (
+        not selected or len(set(selected)) != len(selected) or not set(selected) <= set(available)
+    ):
+        raise EnvironmentError("Select distinct available update choices; request a new plan")
+    chosen = sorted(available if selected is None else selected)
+    if switching and chosen != sorted(available):
+        raise EnvironmentError("Changing channel requires the complete target selection")
+    for choice in choices:
+        choice["selected"] = choice["id"] in chosen
+    for row in components:
+        row["selected"] = row["choiceId"] in chosen
     impact: dict[str, object] | None = None
-    if switching:
+    if chosen:
+        from dinkster_library import LibraryError
+
         from .home import installation_project_impact
 
         # Unknown impact must never become an empty list of affected projects.
-        impact = installation_project_impact(root)
+        try:
+            impact = installation_project_impact(root)
+        except (OSError, ValueError, LibraryError):
+            if switching:
+                raise
     minimum = catalog.document.get("minimumDesktopVersion")
     if desktop_version is not None and isinstance(minimum, str):
         if Version(desktop_version) < Version(minimum):
@@ -312,6 +533,8 @@ def review_update(
         "retainedSoftware": retained,
         "impact": impact,
         "desktopVersion": desktop_version,
+        "selected": chosen,
+        "choices": choices,
     }
     approval = (
         "sha256:"
@@ -335,10 +558,23 @@ def review_update(
         "baseId": base_id,
         "version": catalog.engine["version"],
         "components": components,
+        "choices": choices,
+        "availableChangeCount": len(choices),
+        "selectedChangeCount": len(chosen),
+        "selected": chosen,
+        "restartRequired": bool(chosen),
+        "downloadEstimate": {
+            "kind": "unknown",
+            "bytes": None,
+            "reason": "The full pack and helper download total is unknown. "
+            "runtimeDownloadBytes counts verified missing runtime payloads only; "
+            "review stages no artifacts.",
+        },
         "downloadBytes": None,
-        "downgrade": any(row["downgrade"] for row in components),
+        "downgrade": any(row["downgrade"] and row["selected"] for row in components),
         "stale": catalog.cached_channel,
         "impact": impact,
+        "impactKnown": impact is not None,
         "approval": approval,
         "minimumDesktopVersion": minimum,
         "gpus": [],
