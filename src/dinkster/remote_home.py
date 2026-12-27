@@ -1,4 +1,4 @@
-"""Manage Home enrollment and local saved workflow approval."""
+"""Manage Home enrollment, local saved workflow approval and QA sharing."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import secrets
 import sys
 from pathlib import Path
 from typing import cast
+from uuid import UUID, uuid4
 
 from dinkster_library import LibraryClient, LibraryError
 from dinkster_library._workflows import WORKFLOW_MEDIA_TYPE
@@ -122,11 +123,11 @@ def main(argv: list[str] | None = None) -> int:
         return consent_main(argv)
     parser = argparse.ArgumentParser(description=__doc__)
     owner = ("allow-project", "pending-run", "approve-run", "withdraw-run")
-    parser.add_argument("operation", choices=("enroll", "list", *owner))
+    sharing = ("selected", "share", "shares", "unshare", "run-shared", "shared-result")
+    parser.add_argument("operation", choices=("enroll", "list", *owner, *sharing))
     parser.add_argument("--project")
     parser.add_argument("--uid")
     parser.add_argument("--challenge")
-    parser.add_argument("--record")
     parser.add_argument("--revision", type=int)
     parser.add_argument(
         "--node", action="append", help="trusted offline node type; repeat as needed"
@@ -136,6 +137,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--root", type=Path, required=True, help="installation with native sign-in")
     parser.add_argument("--name", help="name to show for this Home")
+    parser.add_argument("--home", type=UUID, help="Home id from list")
+    parser.add_argument("--team", type=UUID, help="existing team id for share")
+    parser.add_argument("--email", help="verified QA teammate email for share")
+    parser.add_argument("--record", help="saved workflow record to approve, share or run")
+    parser.add_argument("--share-id", type=UUID, help="grant from shares, for unshare")
+    parser.add_argument("--job", type=UUID, help="job from run-shared, for shared-result")
     args = parser.parse_args(argv)
     try:
         services = resolve_services(
@@ -151,6 +158,30 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.operation == "list":
             print(json.dumps(account.homes()))
+            return 0
+        if args.operation in sharing:
+            if not args.home:
+                parser.error("Choose --home from list")
+            if args.operation == "run-shared":
+                args.job = uuid4()
+                print(
+                    f"Check with shared-result --job {args.job}; do not resubmit if disconnected.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            print(
+                json.dumps(
+                    account.shared_workflow(
+                        args.home,
+                        args.operation,
+                        team=args.team,
+                        email=args.email,
+                        record=args.record,
+                        share=args.share_id,
+                        job=args.job,
+                    )
+                )
+            )
             return 0
         if not args.name:
             raise AccountError("enroll requires --name")

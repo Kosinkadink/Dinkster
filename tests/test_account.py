@@ -490,6 +490,18 @@ def test_remote_project_choices_follow_live_browser_home_and_uid(identity, tmp_p
         jobId="22222222-3333-4222-8222-111111111111",
     )
     graph = {"nodes": {"a": {"nodeType": "test.echo", "inputs": {"text": "chosen"}}}}
+    shared_id = "00000000-0000-4000-8000-000000000003"
+    shared = [
+        dict(
+            id=shared_id,
+            subject="other",
+            ownerHandle="alice",
+            sharedWith="account-id",
+            name="Shared",
+            online=True,
+        )
+    ]
+    outputs = {"a": {"out": "chosen"}}
 
     def remote(path, document=None):
         if path == "/homes":
@@ -498,12 +510,13 @@ def test_remote_project_choices_follow_live_browser_home_and_uid(identity, tmp_p
                     {"id": key, "subject": "account-id", "name": "Studio", "online": True}
                     for key in enrollments
                 ]
-                + [{"subject": "other", "sharedWith": "account-id"}]
+                + shared
             }
+        owner = "other" if shared_id in path else "account-id"
         if path.endswith("/supervisor/status"):
             return {
                 "readRevision": revision,
-                "inspection": offer,
+                "inspection": dict(offer, workflowName="Echo") if owner == "other" else offer,
                 "installations": [
                     {"handle": "a" * 64, "name": "Desk", "selected": True, "root": "/private"}
                 ],
@@ -517,9 +530,7 @@ def test_remote_project_choices_follow_live_browser_home_and_uid(identity, tmp_p
             }
             return {
                 "expectedProjectUid": uid,
-                "runDestination": dict(
-                    principalId="account-id", ownerId="account-id", environmentId="env"
-                ),
+                "runDestination": dict(principalId=owner, ownerId=owner, environmentId="env"),
             }
         if path.endswith("/api/project-runs"):
             assert document is not None
@@ -529,7 +540,7 @@ def test_remote_project_choices_follow_live_browser_home_and_uid(identity, tmp_p
             return dict(keys, state="queued", private="hidden")
         if "/api/jobs/" in path:
             assert query == {"handle": [offer["runHandle"]]}
-            return dict(keys, state="completed", outputs="hidden")
+            return dict(keys, state="completed", outputs=outputs)
         assert urlsplit(path).path == f"/homes/{PROJECT}/api/projects"
         assert query["handle"] == ["a" * 64]
         started.set()
@@ -591,6 +602,20 @@ def test_remote_project_choices_follow_live_browser_home_and_uid(identity, tmp_p
                 await request("submit", **run, graph=graph, targets=["a"])
             ).json() == dict(keys, state="queued")
             assert await (await request("lookup", **run)).json() == dict(keys, state="completed")
+            guest = (await (await request("listDestinations")).json())["items"][-1]
+            assert guest["homeLabel"] == "Shared"
+            assert guest["saved"] == dict(
+                name="Echo", owner="@alice", record=offer["record"], revision=1
+            )
+            job = dict(run, handle=guest["handle"])
+            assert (await request("listProjects", handle=guest["handle"])).status == 409
+            assert (await request("submit", **job, graph=graph, targets=["a"])).status == 409
+            assert await (await request("submit", **job)).json() == dict(keys, state="queued")
+            assert await (await request("lookup", **job)).json() == dict(
+                keys, state="completed", outputs=outputs
+            )
+            shared.clear()
+            assert (await request("lookup", **job)).status == 409
             del offer["runHandle"]
             assert (await request("lookup", **run)).status == 409
             first = (await (await request("listHomes")).json())["homes"][0]["handle"]

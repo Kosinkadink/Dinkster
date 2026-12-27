@@ -284,10 +284,97 @@ class AccountSession:
             return _text(state, "session_id"), _text(document, "sub")
 
     def homes(self) -> dict[str, object]:
-        """Discover only this account's Homes; login credentials stay at identity."""
+        """Discover owned and explicitly shared Homes; credentials stay at Identity."""
         with hold_lock(self.lock_path, timeout=20):
             state = self._read()
             return self._object("/homes", token=self._oauth(state))
+
+    def shared_workflow(
+        self,
+        enrollment: UUID,
+        operation: str,
+        *,
+        team: UUID | None = None,
+        email: str | None = None,
+        record: str | None = None,
+        share: UUID | None = None,
+        job: UUID | None = None,
+    ) -> dict[str, object]:
+        """Use one native QA sign-in throughout selection, admission or result lookup."""
+        from .development_home_runs import relay_origin
+
+        if self.services.environment != "qa":
+            raise AccountError("Sharing requires QA services")
+        relay_origin(self.services.identity_base)
+        with hold_lock(self.lock_path, timeout=20):
+            state = self._read()
+            session = _text(state, "session_id")
+            token = self._oauth(state)
+
+        def request(path: str, data: dict | None = None, *, method: str | None = None) -> dict:
+            if not self.matches_session(session):
+                raise AccountError("Account changed")
+            result = self._request(
+                f"/homes/{enrollment}{path}", token=token, document=data, method=method, timeout=30
+            )
+            if not isinstance(result, dict) or not self.matches_session(session):
+                raise AccountError("Home or account changed")
+            return result
+
+        if operation == "shares":
+            return request("/shares")
+        if operation == "unshare" and share:
+            return request(f"/shares/{share}", method="DELETE")
+        offer = request("/supervisor/status").get("inspection")
+        if not isinstance(offer, dict) or not offer.get("runHandle"):
+            raise AccountError("No runnable saved workflow selected on this Home")
+        project, uid = _text(offer, "project"), _text(offer, "uid")
+        installation = _text(offer, "handle")
+        if operation == "selected":
+            return {
+                k: offer.get(k)
+                for k in ("projectName", "project", "uid", "workflowName", "record", "revision")
+            }
+        if operation == "share" and team and email and record and record == offer.get("record"):
+            return request(
+                "/shares",
+                dict(
+                    team=str(team),
+                    email=email,
+                    installation=installation,
+                    project=project,
+                    expectedProjectUid=uid,
+                    record=record,
+                    revision=offer.get("revision"),
+                    generation=_text(offer, "generation"),
+                ),
+            )
+        handle = _text(offer, "runHandle")
+        if operation == "shared-result" and job:
+            return request(f"/api/jobs/shared/{job}?" + urlencode({"handle": handle}))
+        if operation == "run-shared" and job and record and record == offer.get("record"):
+            env = request(
+                "/api/environment?"
+                + urlencode(dict(handle=installation, project=project, expectedProjectUid=uid))
+            )
+            dest = env.get("runDestination")
+            if not isinstance(dest, dict) or env.get("expectedProjectUid") != uid:
+                raise AccountError("Destination changed")
+            return request(
+                "/api/project-runs",
+                dict(
+                    handle=handle,
+                    record=record,
+                    revision=offer.get("revision"),
+                    project=project,
+                    expectedProjectUid=uid,
+                    clientId="shared",
+                    jobId=str(job),
+                    destination=dest,
+                    expectedEnvironmentId=_text(dest, "environmentId"),
+                ),
+            )
+        raise AccountError("Missing sharing options or selected workflow changed")
 
     def development_home_request(
         self,

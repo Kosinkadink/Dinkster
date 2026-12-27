@@ -341,6 +341,16 @@ class DevelopmentHomeRuns:
             await self.resolve({**message, "destination": destination})
             return {"expectedProjectUid": uid, "runDestination": destination}
         if path == "/api/projects":
+            if "share" in message:
+                if not self.workflow or "cursor" in message:
+                    raise EndpointError(403, "workflow-unavailable", "Workflow unavailable")
+                offer = await self.workflow.shared_offer(message)
+                return {
+                    "items": [
+                        {"id": offer["project"], "uid": offer["uid"], "name": offer["projectName"]}
+                    ],
+                    "cursor": None,
+                }
             page = await self.projects(str(message.get("cursor", "")))
             await self.resolve(message)
             return page
@@ -350,9 +360,11 @@ class DevelopmentHomeRuns:
             if (
                 proof["handle"] == message["handle"]
                 and proof["grant"] == message["grant"]
+                and proof.get("share") == message.get("share")
+                and proof.get("subject") == message.get("subject")
                 and self.principal().allows_in(scope, "jobs:read")
             ):
-                await self.check_selection(proof)
+                _, targets = await self.check_selection(proof)
                 result = await self.forward(path)
                 if (
                     entry.run_id is not None
@@ -364,7 +376,22 @@ class DevelopmentHomeRuns:
                     and result.get("jobId") == match[2]
                 ):
                     await self.check_selection(proof)
-                    return {k: result[k] for k in ("clientId", "jobId", "state")}
+                    receipt = {k: result[k] for k in ("clientId", "jobId", "state")}
+                    if "share" in proof and result["state"] == "completed":
+                        outputs = cast(dict, result.get("outputs", {}))
+                        values = {
+                            node: {
+                                port: desc["value"]
+                                for port, desc in outputs[node].items()
+                                if "value" in desc
+                                and type(desc["value"]) in (str, int, float, bool, type(None))
+                            }
+                            for node in targets
+                            if node in outputs
+                        }
+                        if len(json.dumps(values, allow_nan=False)) <= 7168:
+                            receipt["outputs"] = values
+                    return receipt
         raise EndpointError(404, "unknown-job", "No such job")
 
     async def check_selection(self, proof: dict[str, object]) -> tuple[dict, list[str]]:
@@ -452,7 +479,16 @@ class DevelopmentHomeRuns:
             return None
         operation = str(message.pop("operation"))
         try:
-            if message.get("subject") != self.subject:
+            shared = None
+            if "share" in message:
+                if (
+                    not workflow
+                    or workflow is not self.workflow
+                    or await self.mailbox(f"/operations/{operation}/check") != message
+                ):
+                    raise EndpointError(403, "workflow-unavailable", "Workflow unavailable")
+                shared = await workflow.shared_offer(message)
+            elif message.get("subject") != self.subject:
                 raise EndpointError(403, "wrong-home-owner", "Different account")
             if (
                 "read" in message
@@ -466,7 +502,13 @@ class DevelopmentHomeRuns:
             elif "read" in message:
                 status, result = 200, await self.read(message)
                 if message["read"] == "/supervisor/status" and workflow and workflow.relay is self:
-                    offer = await workflow.offer(message.get("grant"))
+                    offer = shared or await workflow.offer(message.get("grant"))
+                    if shared:
+                        result["installations"] = [
+                            row
+                            for row in cast(list[dict], result["installations"])
+                            if row["handle"] == shared["handle"]
+                        ]
                     if offer:
                         result["inspection"] = offer
             else:
@@ -474,6 +516,6 @@ class DevelopmentHomeRuns:
         except EndpointError as error:
             status, result = error.status, {"error": error.code}
         await self.mailbox(f"/operations/{operation}/reply", {"status": status, "body": result})
-        if status == 200 and message.get("read") == "/supervisor/status":
+        if status == 200 and "share" not in message and message.get("read") == "/supervisor/status":
             return str(message["grant"])
         return None

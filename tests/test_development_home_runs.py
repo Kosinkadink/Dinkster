@@ -670,6 +670,49 @@ def test_saved_run_checks_owner_record_and_live_dispatch_grant(tmp_path, monkeyp
                 assert await relay.read(lookup) == dict(
                     clientId="client", jobId="job", state="completed"
                 )
+                share = dict(
+                    id="share",
+                    owner="alice",
+                    installation=offer["handle"],
+                    generation=offer["generation"],
+                    project="film",
+                    expectedProjectUid=uid,
+                    record=saved.id,
+                    revision=offer["revision"],
+                )
+                guest = dict(common, grant="guest-login", subject="bob", share=share)
+                for field in ("installation", "expectedProjectUid", "record", "generation"):
+                    with pytest.raises(EndpointError):
+                        await reader.shared_offer(dict(guest, share={**share, field: "other"}))
+                shared = await reader.shared_offer(guest)
+                assert (
+                    shared["handle"] != offer["handle"]
+                    and shared["runHandle"] != offer["runHandle"]
+                )
+                guest_run = dict(
+                    guest,
+                    handle=shared["runHandle"],
+                    record=saved.id,
+                    revision=offer["revision"],
+                    clientId="client",
+                    jobId="guest",
+                    destination=destination["runDestination"],
+                    expectedEnvironmentId="a" * 32,
+                )
+                assert shared["workflowName"] == "Saved" and "runFingerprint" not in shared
+                for change in ({"revision": 999}, {"graph": {}}, {"targets": ["b"]}):
+                    checks["/operations/bad/check"] = dict(guest_run, **change)
+                    with pytest.raises(EndpointError):
+                        await relay.submit("bad", checks["/operations/bad/check"])
+                checks["/operations/guest/check"] = guest_run
+                await relay.submit("guest", guest_run)
+                assert await terminal("guest") == "completed"
+                own = dict(guest, read="/api/jobs/client/guest", handle=shared["runHandle"])
+                assert (await relay.read(own))["outputs"] == {"b": {"out": "chosen"}}
+                with pytest.raises(EndpointError):
+                    await relay.read(dict(own, grant="another-login"))
+                with pytest.raises(EndpointError):
+                    await relay.read(dict(own, read=lookup["read"]))
                 queue.pause()
                 checks["/operations/output/check"] = dict(proof, jobId="output")
                 await relay.submit("output", checks["/operations/output/check"])
