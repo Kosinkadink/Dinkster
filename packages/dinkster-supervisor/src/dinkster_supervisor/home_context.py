@@ -55,6 +55,7 @@ class WslContext:
             f"DINKSTER_SERVICES={os.environ.get('DINKSTER_SERVICES', 'production')}",
             self.python,
             "-I",
+            "-B",
             "-m",
             module,
             *(self.guest_path(value) if _UNC.fullmatch(value) else value for value in arguments),
@@ -324,7 +325,7 @@ def main() -> None:
 
             command = library_command(Path(arguments.pop(0)), {}, acquire=False)
         else:
-            command = [sys.executable, "-I", "-m", "dinkster_supervisor.environment"]
+            command = [sys.executable, "-I", "-B", "-m", "dinkster_supervisor.environment"]
         os.execv(command[0], [*command, *arguments])
     try:
         request = json.load(sys.stdin)

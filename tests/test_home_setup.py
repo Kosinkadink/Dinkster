@@ -24,6 +24,11 @@ from tests.async_scenarios import run_scenario
 from tests.fixtures.environments.build import KEYS, build, channel_json, read_channel, wheel
 
 
+def environment_script(arguments: tuple[str, ...], script: str) -> tuple[str, ...]:
+    module = arguments.index("dinkster_supervisor.environment")
+    return (*arguments[: module - 1], "-c", script, *arguments[module + 1 :])
+
+
 @pytest.mark.parametrize(
     "case",
     [
@@ -411,7 +416,7 @@ def test_home_move_checks_rechecks_cancels_and_moves_real_installation(
     cancel = True
 
     async def process(executable: str, *arguments: str, **kwargs: Any):
-        if arguments[:3] == ("-I", "-m", "dinkster_supervisor.environment"):
+        if "dinkster_supervisor.environment" in arguments:
             script = (
                 "from dinkster_supervisor import environment, environment_channel_signatures; "
                 f"environment_channel_signatures.CHANNEL_KEYS = {KEYS!r}\n"
@@ -457,7 +462,7 @@ def progress(stage, completed=0, total=0):
     observe(stage, completed, total)
 environment_move.preparation_progress = progress
 """
-            arguments = ("-I", "-c", script + "environment.main()", *arguments[3:])
+            arguments = environment_script(arguments, script + "environment.main()")
         return await launch(executable, *arguments, **kwargs)
 
     monkeypatch.setattr(home_setup.asyncio, "create_subprocess_exec", process)
@@ -705,21 +710,17 @@ def test_home_development_build_records_history_and_restores_previous_snapshot(
     launch = asyncio.create_subprocess_exec
 
     async def process(executable: str, *arguments: str, **kwargs: Any):
-        if (
-            arguments[:3] == ("-I", "-m", "dinkster_supervisor.environment")
-            and "develop" in arguments
-        ):
+        if "dinkster_supervisor.environment" in arguments and "develop" in arguments:
             arguments = (*arguments, "--variants", str(variants), "--python", sys.executable)
         if (
             cancel
-            and arguments[:3] == ("-I", "-m", "dinkster_supervisor.environment")
+            and "dinkster_supervisor.environment" in arguments
             and "develop" in arguments
             and "--yes" in arguments
             and "--progress" in arguments
         ):
-            arguments = (
-                "-I",
-                "-c",
+            arguments = environment_script(
+                arguments,
                 """
 import sys, time
 from pathlib import Path
@@ -738,7 +739,6 @@ def progress(stage, completed=0, total=0):
 environment.preparation_progress = progress
 environment.main()
 """,
-                *arguments[3:],
             )
         return await launch(executable, *arguments, **kwargs)
 
@@ -1149,12 +1149,12 @@ def test_home_git_refs_preserves_symbolic_default_branch(
 
     async def trusted(executable: str, *arguments: str, **kwargs: Any):
         certificate = str(git_server["root"] / "certificate.pem")
-        if sys.platform != "win32" and arguments[:2] == ("-I", "-c"):
+        if sys.platform != "win32" and "-c" in arguments:
+            code = arguments.index("-c") + 1
             arguments = (
-                "-I",
-                "-c",
-                f"import pygit2; pygit2.settings.ssl_cert_file={certificate!r}; " + arguments[2],
-                *arguments[3:],
+                *arguments[:code],
+                f"import pygit2; pygit2.settings.ssl_cert_file={certificate!r}; " + arguments[code],
+                *arguments[code + 1 :],
             )
         return await launch(executable, *arguments, **kwargs)
 
@@ -1259,7 +1259,7 @@ def progress(stage, completed=0, total=0):
 environment_collection.preparation_progress = progress
 environment.main()
 """
-            arguments = ("-I", "-c", script, *arguments[3:])
+            arguments = environment_script(arguments, script)
         return await launch(executable, *arguments, **kwargs)
 
     monkeypatch.setattr(home_setup.asyncio, "create_subprocess_exec", process)
@@ -1375,7 +1375,7 @@ def test_installation_check_reports_drift_and_cancels_without_changing_engine(
     launch = asyncio.create_subprocess_exec
 
     async def signed_process(executable: str, *arguments: str, **kwargs: Any):
-        if arguments[:3] == ("-I", "-m", "dinkster_supervisor.environment"):
+        if "dinkster_supervisor.environment" in arguments:
             script = (
                 "from dinkster_supervisor import environment, environment_channel_signatures; "
                 f"environment_channel_signatures.CHANNEL_KEYS = {KEYS!r}\n"
@@ -1399,7 +1399,7 @@ def progress(stage, completed=0, total=0):
         observe(stage, completed, total)
 environment_state.preparation_progress = progress
 """
-            arguments = ("-I", "-c", script + "environment.main()", *arguments[3:])
+            arguments = environment_script(arguments, script + "environment.main()")
         return await launch(executable, *arguments, **kwargs)
 
     monkeypatch.setattr(home_setup.asyncio, "create_subprocess_exec", signed_process)
@@ -1551,7 +1551,7 @@ def test_installation_job_binds_review_and_cancels_real_cli_without_opening_stop
             changed = json.loads(settings_path.read_text())
             changed["responseCompression"] = True
             write_document(settings_path, changed)
-        if arguments[:3] == ("-I", "-m", "dinkster_supervisor.environment"):
+        if "dinkster_supervisor.environment" in arguments:
             script = (
                 "from dinkster_supervisor import environment, environment_channel_signatures; "
                 f"environment_channel_signatures.CHANNEL_KEYS = {KEYS!r}\n"
@@ -1575,7 +1575,7 @@ def progress(stage, completed=0, total=0):
     observe(stage, completed, total)
 observed.preparation_progress = progress
 """
-            arguments = ("-I", "-c", script + "environment.main()", *arguments[3:])
+            arguments = environment_script(arguments, script + "environment.main()")
         return await launch(executable, *arguments, **kwargs)
 
     monkeypatch.setattr(home_setup.asyncio, "create_subprocess_exec", signed_process)
@@ -2063,7 +2063,7 @@ def test_setup_route_runs_real_cli_completion_or_cancellation_cleanup(
     async def signed_process(
         executable: str, *arguments: str, **kwargs: Any
     ) -> asyncio.subprocess.Process:
-        if arguments[:3] == ("-I", "-m", "dinkster_supervisor.environment"):
+        if "dinkster_supervisor.environment" in arguments:
             script = (
                 "from dinkster_supervisor import environment, environment_channel_signatures; "
                 f"environment_channel_signatures.CHANNEL_KEYS = {KEYS!r}\n"
@@ -2101,12 +2101,7 @@ def progress(stage, completed=0, total=0):
 environment.preparation_progress = progress
 """
                 )
-            arguments = (
-                "-I",
-                "-c",
-                script + "environment.main()",
-                *arguments[3:],
-            )
+            arguments = environment_script(arguments, script + "environment.main()")
         return await launch(executable, *arguments, **kwargs)
 
     monkeypatch.setattr(home_setup.asyncio, "create_subprocess_exec", signed_process)
